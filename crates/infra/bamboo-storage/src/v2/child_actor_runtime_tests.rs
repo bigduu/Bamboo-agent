@@ -14,6 +14,108 @@ const ROOT: &str = "native-child-root";
 const CHILD: &str = "native-child";
 const WAIT: Duration = Duration::from_secs(10);
 
+#[tokio::test]
+async fn task_status_update_uses_the_current_native_child_writer() {
+    use bamboo_domain::{TaskItem, TaskItemStatus};
+
+    let fixture = Fixture::new().await;
+    let now = Utc::now();
+    let original = TaskList {
+        session_id: ROOT.into(),
+        title: "Shared plan".into(),
+        items: vec![TaskItem {
+            id: "step".into(),
+            description: "Work item".into(),
+            ..TaskItem::default()
+        }],
+        created_at: now,
+        updated_at: now,
+    };
+    let mut root = fixture.a.load_session(ROOT).await.unwrap().unwrap();
+    root.set_task_list(original.clone());
+    root.set_task_list_version_meta("7");
+    fixture.a.save_runtime_state(&root).await.unwrap();
+    let mut child = fixture.base.clone();
+    child.set_task_list(original.clone());
+    fixture.save(&mut child, true).await.unwrap();
+    let bound = crate::LockedSessionStore::new(fixture.a.clone())
+        .bind_child_actor_writer(
+            fixture.owner.clone(),
+            fixture.a.clone(),
+            fixture.publisher(),
+        )
+        .unwrap();
+    let observed = bound
+        .load_runtime_control_plane(CHILD)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(observed.task_list_version_meta().is_none());
+    let mut update = original;
+    update.items[0].status = TaskItemStatus::InProgress;
+    fixture
+        .a
+        .inject_runtime_task_transaction_fault(RuntimeTaskTransactionFault::SecondUpdatedWrite);
+    let error = bound
+        .commit_task_status_updates(&observed, &update, 2)
+        .await
+        .expect_err("the injected paired write must fail after version adoption");
+    assert!(error.to_string().contains("SecondUpdatedWrite"));
+    for id in [ROOT, CHILD] {
+        let saved = fixture
+            .a
+            .load_runtime_control_plane(id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.task_list_version_meta().as_deref(), Some("7"));
+        assert_eq!(
+            saved.task_list.unwrap().items[0].status,
+            TaskItemStatus::Pending
+        );
+    }
+    assert_eq!(
+        bound
+            .commit_task_status_updates(&observed, &update, 2)
+            .await
+            .unwrap(),
+        Some(8),
+    );
+
+    let observed = bound
+        .load_runtime_control_plane(CHILD)
+        .await
+        .unwrap()
+        .unwrap();
+    fixture
+        .b
+        .finish_activation(
+            &fixture.owner.fence,
+            Utc::now(),
+            ActorActivationFinish::Cancelled,
+        )
+        .await
+        .unwrap();
+    update.items[0].status = TaskItemStatus::Completed;
+    assert!(bound
+        .commit_task_status_updates(&observed, &update, 9)
+        .await
+        .is_err());
+    for id in [ROOT, CHILD] {
+        let saved = fixture
+            .a
+            .load_runtime_control_plane(id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.task_list_version_meta().as_deref(), Some("8"));
+        assert_eq!(
+            saved.task_list.unwrap().items[0].status,
+            TaskItemStatus::InProgress
+        );
+    }
+}
+
 struct Release(Arc<DefaultWriteHook>);
 impl Drop for Release {
     fn drop(&mut self) {

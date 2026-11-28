@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use bamboo_agent_core::{Tool, ToolCtx, ToolError, ToolOutcome, ToolResult};
-use bamboo_domain::{TaskItem, TaskItemStatus, TaskList};
+use bamboo_domain::{task_status_label, TaskItem, TaskItemStatus, TaskList};
 use bamboo_domain::{TaskPhase, TaskPriority};
 use serde::Deserialize;
 use serde_json::json;
@@ -9,7 +9,42 @@ use std::collections::HashSet;
 
 #[derive(Debug, Deserialize)]
 struct TaskArgsRaw {
-    tasks: Vec<TaskWriteItem>,
+    tasks: Option<Vec<TaskWriteItem>>,
+    updates: Option<Vec<TaskStatusUpdate>>,
+}
+
+enum TaskWrite {
+    Replace(Vec<TaskWriteItem>),
+    Update(Vec<TaskStatusUpdate>),
+}
+
+impl TaskWrite {
+    fn parse(args: serde_json::Value) -> Result<Self, ToolError> {
+        let args: TaskArgsRaw = serde_json::from_value(args)
+            .map_err(|error| ToolError::InvalidArguments(format!("Invalid Task args: {error}")))?;
+        match (args.tasks, args.updates) {
+            (Some(tasks), None) if !tasks.is_empty() => Ok(Self::Replace(tasks)),
+            (None, Some(updates)) if !updates.is_empty() => Ok(Self::Update(updates)),
+            (Some(_), None) => Err(ToolError::InvalidArguments(
+                "Task requires a non-empty `tasks` array".into(),
+            )),
+            (None, Some(_)) => Err(ToolError::InvalidArguments(
+                "Task requires a non-empty `updates` array".into(),
+            )),
+            _ => Err(ToolError::InvalidArguments(
+                "Invalid Task args: send exactly one of `tasks` or `updates`".into(),
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TaskStatusUpdate {
+    id: String,
+    status: TaskItemStatus,
+    #[serde(default, rename = "criteriaMet", alias = "criteria_met")]
+    criteria_met: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -150,6 +185,47 @@ fn missing_completion_criteria(required: &[String], criteria_met: &[String]) -> 
         .collect()
 }
 
+fn update_task_statuses(
+    updates: Vec<TaskStatusUpdate>,
+    existing: Option<&TaskList>,
+) -> Result<TaskList, ToolError> {
+    let mut list = existing
+        .ok_or_else(|| {
+            ToolError::InvalidArguments("Create a Task list before updating its steps".into())
+        })?
+        .clone();
+    let mut updated_ids = HashSet::new();
+    for update in updates {
+        let id = normalize_required_text(Some(update.id), "updates[].id")?;
+        let mut matching = list.items.iter_mut().filter(|item| item.id == id);
+        let item = matching
+            .next()
+            .ok_or_else(|| ToolError::InvalidArguments(format!("Unknown Task step ID '{id}'")))?;
+        if matching.next().is_some() || !updated_ids.insert(id.clone()) {
+            return Err(ToolError::InvalidArguments(format!(
+                "Task status update requires a unique step ID: '{id}'"
+            )));
+        }
+        if item.status == update.status {
+            continue;
+        }
+        if update.status == TaskItemStatus::Completed {
+            let missing =
+                missing_completion_criteria(&item.completion_criteria, &update.criteria_met);
+            if !missing.is_empty() {
+                return Err(ToolError::InvalidArguments(format!(
+                    "Task step '{id}' is {}. Include missing completion criteria in criteriaMet: {}",
+                    task_status_label(&item.status),
+                    missing.join(" | ")
+                )));
+            }
+        }
+        item.transition_to(update.status, None, None);
+    }
+    list.updated_at = chrono::Utc::now();
+    Ok(list)
+}
+
 fn parse_numeric_task_id(value: &str) -> Option<u64> {
     value
         .strip_prefix("task_")
@@ -223,6 +299,11 @@ impl TaskTool {
         session_id: &str,
         existing: Option<&TaskList>,
     ) -> Result<TaskList, ToolError> {
+        if args["updates"].is_array() {
+            return Err(ToolError::InvalidArguments(
+                "Private Work plans require the full `tasks` list".into(),
+            ));
+        }
         Self::parse_task_list(args, session_id, existing, None, false)
     }
 
@@ -233,17 +314,13 @@ impl TaskTool {
         default_phase: Option<TaskPhase>,
         enforce_completion_criteria: bool,
     ) -> Result<TaskList, ToolError> {
-        let parsed: TaskArgsRaw = serde_json::from_value(args.clone())
-            .map_err(|e| ToolError::InvalidArguments(format!("Invalid Task args: {e}")))?;
-        let incoming_count = parsed.tasks.len();
-
-        let items_source = if parsed.tasks.is_empty() {
-            return Err(ToolError::InvalidArguments(
-                "Task requires a non-empty `tasks` array".to_string(),
-            ));
-        } else {
-            parsed.tasks
+        let items_source = match TaskWrite::parse(args.clone())? {
+            TaskWrite::Replace(items) => items,
+            TaskWrite::Update(updates) => {
+                return update_task_statuses(updates, existing);
+            }
         };
+        let incoming_count = items_source.len();
 
         let existing_items = existing
             .map(|task_list| task_list.items.clone())
@@ -412,7 +489,7 @@ impl Tool for TaskTool {
     }
 
     fn description(&self) -> &str {
-        "Create or replace the task list shared by the current Root and its Children. Send the full list, including completed and waiting items. Keep stable IDs. Use parentId for groups and dependsOn for acyclic prerequisites within the same list. Start steps with satisfied prerequisites and keep one locally executing item in_progress. For completed items, include each verified completionCriteria in criteriaMet and preserve that evidence in later updates."
+        "Manage the current task list. Use updates to change existing step statuses by stable id and keep every other step. Use tasks to create or replace the entire list, including all steps to retain. Send only one of updates or tasks. In tasks, use parentId for groups and dependsOn for acyclic prerequisites. Start steps with satisfied prerequisites and keep one locally executing item in_progress. When completing a step, include each verified completion criterion in criteriaMet."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -421,7 +498,8 @@ impl Tool for TaskTool {
             "properties": {
                 "tasks": {
                     "type": "array",
-                    "description": "Canonical task items for the shared task list.",
+                    "minItems": 1,
+                    "description": "Complete list for creation, reordering or removal. Omitted steps are removed.",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -458,9 +536,29 @@ impl Tool for TaskTool {
                         "required": ["content", "status"],
                         "additionalProperties": false
                     }
+                },
+                "updates": {
+                    "type": "array",
+                    "minItems": 1,
+                    "description": "Status changes for existing steps. Each entry needs its current id. Omitted steps stay as they are.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string", "minLength": 1 },
+                            "status": {
+                                "type": "string",
+                                "enum": ["pending", "in_progress", "completed", "blocked"]
+                            },
+                            "criteriaMet": {
+                                "type": "array",
+                                "items": { "type": "string" }
+                            }
+                        },
+                        "required": ["id", "status"],
+                        "additionalProperties": false
+                    }
                 }
             },
-            "required": ["tasks"],
             "additionalProperties": false
         })
     }
@@ -470,18 +568,13 @@ impl Tool for TaskTool {
         args: serde_json::Value,
         _ctx: ToolCtx,
     ) -> Result<ToolOutcome, ToolError> {
-        let parsed: TaskArgsRaw = serde_json::from_value(args)
-            .map_err(|e| ToolError::InvalidArguments(format!("Invalid Task args: {e}")))?;
-        let count = parsed.tasks.len();
-        if count == 0 {
-            return Err(ToolError::InvalidArguments(
-                "Task requires a non-empty `tasks` array".to_string(),
-            ));
-        }
-
+        let result = match TaskWrite::parse(args)? {
+            TaskWrite::Replace(items) => format!("Task list updated with {} items", items.len()),
+            TaskWrite::Update(items) => format!("Validated {} Task status updates", items.len()),
+        };
         Ok(ToolOutcome::Completed(ToolResult {
             success: true,
-            result: format!("Task list updated with {count} items"),
+            result,
             display_preference: Some("Default".to_string()),
             images: Vec::new(),
         }))
@@ -550,6 +643,58 @@ mod tests {
         assert!(
             matches!(err, ToolError::InvalidArguments(msg) if msg.contains("Invalid Task args"))
         );
+    }
+
+    #[test]
+    fn task_status_updates_require_known_unique_ids_and_completion_evidence() {
+        let plan = TaskTool::task_list_from_args(
+            &json!({
+                "tasks": [{
+                    "id": "step1", "content": "Verify output", "status": "in_progress",
+                    "completionCriteria": ["Verified output"]
+                }]
+            }),
+            "session",
+        )
+        .unwrap();
+        for (args, expected_error) in [
+            (json!({ "updates": [] }), "non-empty"),
+            (
+                json!({ "tasks": [], "updates": [{"id":"step1","status":"blocked"}] }),
+                "exactly one",
+            ),
+            (
+                json!({ "updates": [{"id":"unknown","status":"blocked"}] }),
+                "Unknown Task step ID",
+            ),
+            (
+                json!({ "updates": [
+                    {"id":"step1","status":"blocked"}, {"id":" step1 ","status":"pending"}
+                ] }),
+                "unique step ID",
+            ),
+            (
+                json!({ "updates": [{"id":"step1","status":"completed"}] }),
+                "Verified output",
+            ),
+        ] {
+            let error =
+                TaskTool::task_list_from_args_with_existing(&args, "session", Some(&plan), None)
+                    .unwrap_err();
+            assert!(error.to_string().contains(expected_error), "{error}");
+        }
+        assert_eq!(plan.items[0].status, TaskItemStatus::InProgress);
+        let status_update = json!({ "updates": [{"id":"step1","status":"blocked"}] });
+        assert!(
+            TaskTool::task_list_from_work_args(&status_update, "session", Some(&plan))
+                .unwrap_err()
+                .to_string()
+                .contains("Private Work plans require the full")
+        );
+        assert!(TaskTool::task_list_from_args(&status_update, "session",)
+            .unwrap_err()
+            .to_string()
+            .contains("Create a Task list"));
     }
 
     #[test]
