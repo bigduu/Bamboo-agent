@@ -1597,7 +1597,7 @@ async fn apply_completed_tool_execution_outcome(
             super::task::track_task_progress(
                 ctx.task_context,
                 ctx.event_tx,
-                ctx.session_id,
+                ctx.session,
                 ctx.tool_call,
                 progress_result,
                 ctx.round,

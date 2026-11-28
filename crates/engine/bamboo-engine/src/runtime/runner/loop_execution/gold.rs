@@ -831,6 +831,7 @@ mod tests {
             metrics_collector: None,
             debug_logger: crate::runtime::runner::logging::DebugLogger::new(false),
             task_context: None,
+            terminal_usage_after_task: None,
             overflow_recovery: Default::default(),
             task_evaluation: Default::default(),
             gold_evaluation: crate::runtime::runner::loop_execution::startup::GoldEvaluationState {
@@ -1428,6 +1429,7 @@ mod tests {
             metrics_collector: None,
             debug_logger: crate::runtime::runner::logging::DebugLogger::new(false),
             task_context: None,
+            terminal_usage_after_task: None,
             overflow_recovery:
                 crate::runtime::runner::loop_execution::startup::OverflowRecoveryState::default(),
             task_evaluation:

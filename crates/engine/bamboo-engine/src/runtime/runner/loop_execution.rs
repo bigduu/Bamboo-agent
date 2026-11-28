@@ -392,6 +392,11 @@ async fn run_agent_loop_with_config_inner(
             &mut state.runtime_state,
         )
         .await;
+        if let Some(usage) = state.terminal_usage_after_task {
+            // The terminal frame closes the per-session stream. Send it after
+            // finalization has published any committed Task events.
+            let _ = event_tx.send(AgentEvent::Complete { usage }).await;
+        }
 
         Ok(())
     }

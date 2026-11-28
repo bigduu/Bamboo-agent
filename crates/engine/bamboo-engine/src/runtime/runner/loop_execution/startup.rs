@@ -155,6 +155,8 @@ pub(super) struct LoopRunState {
     pub(super) metrics_collector: Option<MetricsCollector>,
     pub(super) debug_logger: DebugLogger,
     pub(super) task_context: Option<TaskLoopContext>,
+    /// Terminal frame held until the ordinary Root's Task finalization.
+    pub(super) terminal_usage_after_task: Option<bamboo_domain::TokenUsage>,
     pub(super) overflow_recovery: OverflowRecoveryState,
     pub(super) task_evaluation: TaskEvaluationState,
     pub(super) gold_evaluation: GoldEvaluationState,
@@ -366,6 +368,7 @@ pub(super) async fn initialize_loop_state(
         metrics_collector,
         debug_logger,
         task_context,
+        terminal_usage_after_task: None,
         overflow_recovery: OverflowRecoveryState::default(),
         task_evaluation: TaskEvaluationState::default(),
         gold_evaluation: GoldEvaluationState::default(),
