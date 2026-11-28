@@ -3410,6 +3410,16 @@ impl RuntimeSessionPersistence for LockedSessionStore {
         self.load_child_runtime_control_plane(session_id).await
     }
 
+    async fn commit_inferred_task_progress(
+        &self,
+        session: &mut Session,
+        task_list: &bamboo_domain::TaskList,
+        minimum_version: u64,
+    ) -> std::io::Result<Option<u64>> {
+        self.commit_task_status_updates(session, task_list, minimum_version)
+            .await
+    }
+
     async fn update_task_list_control_plane(
         &self,
         session_id: &str,

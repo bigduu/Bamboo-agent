@@ -398,6 +398,41 @@ pub trait RuntimeSessionPersistence: Send + Sync {
         Ok(None)
     }
 
+    /// Commit the inferred plan at ordinary Root finalization. Atomic
+    /// persisters should use their exact Task writer. Existing embeddings
+    /// can retain their checkpoint contract without implementing the Task
+    /// tool's compare-and-set port.
+    async fn commit_inferred_task_progress(
+        &self,
+        session: &mut Session,
+        task_list: &TaskList,
+        minimum_version: u64,
+    ) -> io::Result<Option<u64>> {
+        if let Some(current) = self.load_runtime_control_plane(&session.id).await? {
+            if current.id != session.id
+                || current.created_at != session.created_at
+                || current.kind != session.kind
+                || current.task_list_version_meta() != session.task_list_version_meta()
+                || serde_json::to_value(&current.task_list).map_err(io::Error::other)?
+                    != serde_json::to_value(&session.task_list).map_err(io::Error::other)?
+            {
+                return Ok(None);
+            }
+        }
+        let mut staged = session.clone();
+        staged.set_task_list(task_list.clone());
+        staged.set_task_list_version_meta(minimum_version.to_string());
+        self.checkpoint_runtime_session(&mut staged).await?;
+        let same_plan = serde_json::to_value(&staged.task_list).map_err(io::Error::other)?
+            == serde_json::to_value(task_list).map_err(io::Error::other)?;
+        let committed = staged
+            .task_list_version_meta()
+            .and_then(|version| version.parse::<u64>().ok())
+            .filter(|version| same_plan && *version >= minimum_version);
+        *session = staged;
+        Ok(committed)
+    }
+
     /// Load the representation paired with
     /// [`save_runtime_control_plane`](Self::save_runtime_control_plane).
     ///
@@ -936,6 +971,17 @@ impl<T: RuntimeSessionPersistence + ?Sized> RuntimeSessionPersistence for Arc<T>
 
     async fn load_runtime_control_plane(&self, session_id: &str) -> io::Result<Option<Session>> {
         (**self).load_runtime_control_plane(session_id).await
+    }
+
+    async fn commit_inferred_task_progress(
+        &self,
+        session: &mut Session,
+        task_list: &TaskList,
+        minimum_version: u64,
+    ) -> io::Result<Option<u64>> {
+        (**self)
+            .commit_inferred_task_progress(session, task_list, minimum_version)
+            .await
     }
 
     async fn update_task_list_control_plane(

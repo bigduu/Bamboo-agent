@@ -356,7 +356,7 @@ async fn task_status_updates_persist_and_publish_the_complete_shared_plan() {
             super::track_task_progress(
                 &mut task_context,
                 &tx,
-                &session_id,
+                &executing,
                 &read,
                 &ToolResult::text(true, "Read the retained findings"),
                 round,
@@ -374,8 +374,17 @@ async fn task_status_updates_persist_and_publish_the_complete_shared_plan() {
         };
         assert_eq!(live.id, "step3");
         assert!(live_version > 8);
-        assert_eq!(live.status, TaskItemStatus::Completed);
+        let tracker = task_context.as_ref().unwrap();
+        let inferred = tracker.task_item_snapshot("step3").unwrap();
+        let inferred_version = tracker.version;
+        let expected_live_status = if from_child {
+            TaskItemStatus::Completed
+        } else {
+            TaskItemStatus::InProgress
+        };
+        assert_eq!(live.status, expected_live_status);
         assert_eq!(live.evidence.len(), 4);
+        assert_eq!(inferred.status, TaskItemStatus::Completed);
         let args = json!({ "updates": [
             {"id":"step1","status":"completed","criteriaMet":["c1"]},
             {"id":"step2","status":"in_progress"}
@@ -405,7 +414,7 @@ async fn task_status_updates_persist_and_publish_the_complete_shared_plan() {
         let AgentEvent::TaskListUpdated { task_list, version } = rx.try_recv().unwrap() else {
             panic!("expected the committed full plan");
         };
-        let committed_version = live_version + 1;
+        let committed_version = inferred_version + 1;
         assert_eq!(version, Some(committed_version));
         assert_eq!(task_list.created_at, original.created_at);
         assert_eq!(task_list.items[0].status, TaskItemStatus::Completed);
@@ -414,7 +423,7 @@ async fn task_status_updates_persist_and_publish_the_complete_shared_plan() {
         assert_eq!(task_list.items[1].depends_on, ["step1"]);
         assert_eq!(
             serde_json::to_value(&task_list.items[2]).unwrap(),
-            serde_json::to_value(&live).unwrap(),
+            serde_json::to_value(&inferred).unwrap(),
         );
         let task_context = task_context.as_ref().unwrap();
         assert!(!task_context.task_list_dirty);
@@ -748,7 +757,7 @@ async fn child_taskwrite_saves_child_and_shared_root_control_planes_without_full
     let mut read = tool_call;
     read.function.name = "Read".into();
     for round in 1..=4 {
-        super::track_task_progress(&mut task_context, &tx, "child-1", &read, &result, round).await;
+        super::track_task_progress(&mut task_context, &tx, &child, &read, &result, round).await;
     }
     let mut last_progress = None;
     while let Ok(event) = rx.try_recv() {

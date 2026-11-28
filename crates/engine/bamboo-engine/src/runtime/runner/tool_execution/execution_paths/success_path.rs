@@ -65,7 +65,7 @@ pub(super) async fn handle_successful_tool_result(mut ctx: SuccessPathContext<'_
         task::track_task_progress(
             ctx.task_context,
             ctx.event_tx,
-            ctx.session_id,
+            ctx.session,
             ctx.tool_call,
             progress_result,
             ctx.round,
