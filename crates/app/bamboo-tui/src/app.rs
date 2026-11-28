@@ -234,7 +234,7 @@ mod subagent_tree_navigation_tests {
     }
 
     #[test]
-    fn pending_permission_jump_selects_the_exact_child_request() {
+    fn pending_permission_jump_selects_the_exact_child_request_after_suspension() {
         let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
         app.chat.session_id = Some("root".to_string());
         app.chat.history_loaded = true;
@@ -253,6 +253,12 @@ mod subagent_tree_navigation_tests {
         assert_eq!(state.selected_id(), Some("child-b"));
         app.subagent_tree = Some(state);
 
+        app.handle_sse_event(AgentEvent::SubAgentCompleted {
+            child_session_id: "child-b".into(),
+            status: "suspended".into(),
+            error: None,
+        })
+        .unwrap();
         app.open_selected_subagent_pending();
 
         let question = app.pending_question.as_ref().expect("child modal opened");
@@ -264,7 +270,7 @@ mod subagent_tree_navigation_tests {
     }
 
     #[test]
-    fn pending_clarification_jump_opens_the_selected_child_context() {
+    fn pending_clarification_jump_opens_the_selected_child_context_after_suspension() {
         let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
         app.chat.session_id = Some("root".to_string());
         app.chat.history_loaded = true;
@@ -302,6 +308,12 @@ mod subagent_tree_navigation_tests {
         state.move_selection(1);
         app.subagent_tree = Some(state);
 
+        app.handle_sse_event(AgentEvent::SubAgentCompleted {
+            child_session_id: "child".into(),
+            status: "suspended".into(),
+            error: None,
+        })
+        .unwrap();
         app.open_selected_subagent_pending();
 
         assert_eq!(app.chat.session_id.as_deref(), Some("child"));
@@ -2746,6 +2758,7 @@ pub(crate) struct BudgetRunStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SubAgentRunPhase {
     Running,
+    Suspended,
     Completed,
     Failed,
     Cancelled,
@@ -2755,6 +2768,20 @@ enum SubAgentRunPhase {
 struct SubAgentRunStatus {
     id: String,
     phase: SubAgentRunPhase,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct SubAgentCounts {
+    pub(crate) running: usize,
+    pub(crate) suspended: usize,
+    pub(crate) completed: usize,
+    pub(crate) failed: usize,
+}
+
+impl SubAgentCounts {
+    pub(crate) fn total(&self) -> usize {
+        self.running + self.suspended + self.completed + self.failed
+    }
 }
 
 const MAX_RUN_TOOLS: usize = 32;
@@ -3189,7 +3216,11 @@ impl RunStatusState {
 
     fn subagent_started(&mut self, id: String, authoritative_successor: bool) {
         if let Some(child) = self.sub_agents.iter_mut().find(|child| child.id == id) {
-            if child.phase == SubAgentRunPhase::Running || authoritative_successor {
+            if matches!(
+                child.phase,
+                SubAgentRunPhase::Running | SubAgentRunPhase::Suspended
+            ) || authoritative_successor
+            {
                 child.phase = SubAgentRunPhase::Running;
             }
             return;
@@ -3205,8 +3236,7 @@ impl RunStatusState {
 
     fn subagent_heartbeat(&mut self, id: String) {
         if self.sub_agents.iter().any(|child| child.id == id) {
-            // A heartbeat confirms an already-running child but is not enough
-            // evidence to reopen a terminal child generation.
+            // A heartbeat cannot prove a suspended or terminal child resumed.
             return;
         }
         if self.sub_agents.len() >= MAX_RUN_SUBAGENTS {
@@ -3220,7 +3250,9 @@ impl RunStatusState {
 
     fn subagent_finished(&mut self, id: String, status: &str) {
         let normalized = status.to_ascii_lowercase();
-        let phase = if normalized.contains("error") || normalized.contains("fail") {
+        let phase = if normalized == "suspended" {
+            SubAgentRunPhase::Suspended
+        } else if normalized.contains("error") || normalized.contains("fail") {
             SubAgentRunPhase::Failed
         } else if normalized.contains("cancel") || normalized.contains("stop") {
             SubAgentRunPhase::Cancelled
@@ -3237,18 +3269,17 @@ impl RunStatusState {
         self.sub_agents.push_back(SubAgentRunStatus { id, phase });
     }
 
-    pub(crate) fn subagent_counts(&self) -> (usize, usize, usize) {
-        let mut running = 0;
-        let mut completed = 0;
-        let mut failed = 0;
+    pub(crate) fn subagent_counts(&self) -> SubAgentCounts {
+        let mut counts = SubAgentCounts::default();
         for child in &self.sub_agents {
             match child.phase {
-                SubAgentRunPhase::Running => running += 1,
-                SubAgentRunPhase::Completed => completed += 1,
-                SubAgentRunPhase::Failed | SubAgentRunPhase::Cancelled => failed += 1,
+                SubAgentRunPhase::Running => counts.running += 1,
+                SubAgentRunPhase::Suspended => counts.suspended += 1,
+                SubAgentRunPhase::Completed => counts.completed += 1,
+                SubAgentRunPhase::Failed | SubAgentRunPhase::Cancelled => counts.failed += 1,
             }
         }
-        (running, completed, failed)
+        counts
     }
 }
 
@@ -14937,11 +14968,15 @@ impl App {
                         .as_mut()
                         .filter(|tree| tree.contains_session(&parent_session_id))
                     {
+                        let resumes_suspended_child = tree
+                            .nodes
+                            .get(&child_session_id)
+                            .is_some_and(|child| child.status() == SubagentTreeStatus::Suspended);
                         tree.apply_started(
                             &parent_session_id,
                             &child_session_id,
                             tree_title,
-                            fresh_start || active_in_current_turn,
+                            fresh_start || active_in_current_turn || resumes_suspended_child,
                         );
                     }
                 }
@@ -36812,6 +36847,89 @@ mod run_status_tests {
     }
 
     #[test]
+    fn suspended_child_stays_waiting_in_summary_and_tree_until_resumed_and_completed() {
+        let mut app = running_app("suspended-parent", "parent-run");
+        let mut tree = SubagentTreeState::new(1, "suspended-parent".into());
+        tree.install_root(SessionTreeSummary::placeholder("suspended-parent"));
+        app.subagent_tree = Some(tree);
+        let mut terminal = Terminal::new(TestBackend::new(160, 30)).unwrap();
+        let started = || AgentEvent::SubAgentStarted {
+            child_session_id: "nested-child".into(),
+            title: Some("Nested child".into()),
+        };
+        let observed = |status: &str| AgentEvent::SubAgentCompleted {
+            child_session_id: "nested-child".into(),
+            status: status.into(),
+            error: None,
+        };
+        app.handle_sse_event(started()).unwrap();
+        app.handle_sse_event(observed("suspended")).unwrap();
+        app.handle_sse_event(AgentEvent::SubAgentHeartbeat {
+            child_session_id: "nested-child".into(),
+        })
+        .unwrap();
+        assert_eq!(app.chat.sub_agents[0].status, "suspended");
+        terminal
+            .draw(|frame| crate::ui::render(frame, &app))
+            .unwrap();
+        let tree_display = terminal_text(&terminal);
+        assert!(
+            tree_display
+                .lines()
+                .any(|line| { line.contains("‖ suspended") && line.contains("Nested child") }),
+            "{tree_display}"
+        );
+        let tree = app.subagent_tree.take();
+        terminal
+            .draw(|frame| crate::ui::render(frame, &app))
+            .unwrap();
+        let summary = terminal_text(&terminal);
+        assert!(summary.contains("1 suspended"), "{summary}");
+        assert!(summary.contains("0 done"), "{summary}");
+        app.notifications_visible = true;
+        terminal
+            .draw(|frame| crate::ui::render(frame, &app))
+            .unwrap();
+        let details = terminal_text(&terminal);
+        assert!(
+            details.contains("0 running, 1 suspended, 0 completed, 0 failed"),
+            "{details}"
+        );
+        app.notifications_visible = false;
+
+        // A child can resume after the parent turn's replay context is cleared.
+        app.subagent_tree = tree;
+        app.chat.clear_replay_reconciliation();
+        app.handle_sse_event(started()).unwrap();
+        let tree = app.subagent_tree.take().unwrap();
+        assert_eq!(
+            tree.nodes["nested-child"].status(),
+            SubagentTreeStatus::Running
+        );
+        terminal
+            .draw(|frame| crate::ui::render(frame, &app))
+            .unwrap();
+        let resumed = terminal_text(&terminal);
+        assert!(resumed.contains("agents 1 run/0 done"), "{resumed}");
+        assert!(!resumed.contains("1 suspended"), "{resumed}");
+
+        app.subagent_tree = Some(tree);
+        app.handle_sse_event(observed("completed")).unwrap();
+        let tree = app.subagent_tree.take().unwrap();
+        assert_eq!(
+            tree.nodes["nested-child"].status(),
+            SubagentTreeStatus::Completed
+        );
+        terminal
+            .draw(|frame| crate::ui::render(frame, &app))
+            .unwrap();
+        let finished = terminal_text(&terminal);
+        assert!(finished.contains("agents 0 run/1 done"), "{finished}");
+        assert!(!finished.contains("1 suspended"), "{finished}");
+        assert_eq!(app.chat.sub_agents.len(), 1);
+    }
+
+    #[test]
     fn reducer_bounds_parallel_tool_and_subagent_detail() {
         let mut state = RunStatusState::default();
         state.begin_local();
@@ -36828,7 +36946,14 @@ mod run_status_tests {
 
         state.subagent_finished("child-69".to_string(), "completed");
         state.subagent_heartbeat("child-69".to_string());
-        assert_eq!(state.subagent_counts(), (63, 1, 0));
+        assert_eq!(
+            state.subagent_counts(),
+            SubAgentCounts {
+                running: 63,
+                completed: 1,
+                ..Default::default()
+            }
+        );
     }
 
     #[test]
@@ -36947,7 +37072,13 @@ mod run_status_tests {
             .tools
             .iter()
             .all(|tool| tool.phase == ToolRunPhase::Completed));
-        assert_eq!(app.chat.run_status.subagent_counts(), (0, 1, 0));
+        assert_eq!(
+            app.chat.run_status.subagent_counts(),
+            SubAgentCounts {
+                completed: 1,
+                ..Default::default()
+            }
+        );
         assert!(!app.chat.run_status.compression.as_ref().unwrap().active);
         assert!(!app.chat.run_status.plan.active);
         assert_eq!(
