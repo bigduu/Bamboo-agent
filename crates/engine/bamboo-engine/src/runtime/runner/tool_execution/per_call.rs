@@ -1765,6 +1765,7 @@ mod task_progress_tests {
             created_at: now,
             updated_at: now,
             version: 0,
+            base_plan_digest: None,
             task_list_dirty: false,
         }
     }

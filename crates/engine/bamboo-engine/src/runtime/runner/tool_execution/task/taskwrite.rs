@@ -4,6 +4,7 @@ use crate::runtime::config::AgentLoopConfig;
 use crate::runtime::task_context::TaskLoopContext;
 use bamboo_agent_core::tools::{ToolCall, ToolResult};
 use bamboo_agent_core::{AgentEvent, Session, SessionKind};
+use bamboo_domain::TaskList;
 use bamboo_tools::TaskTool;
 
 enum TaskPersistenceOutcome {
@@ -32,9 +33,9 @@ pub(super) async fn maybe_handle_taskwrite(
     event_tx: &mpsc::Sender<AgentEvent>,
     config: &AgentLoopConfig,
     task_context: &mut Option<TaskLoopContext>,
-) {
+) -> Option<ToolResult> {
     if tool_call.function.name != "Task" || !result.success {
-        return;
+        return None;
     }
 
     if session
@@ -54,18 +55,37 @@ pub(super) async fn maybe_handle_taskwrite(
                 })
                 .await;
         }
-        return;
+        return None;
     }
 
-    let Ok(args) = serde_json::from_str::<serde_json::Value>(&tool_call.function.arguments) else {
-        return;
-    };
+    let args = serde_json::from_str::<serde_json::Value>(&tool_call.function.arguments).ok()?;
     let shared_session_id = match session.kind {
         SessionKind::Child => session.root_session_id.clone(),
         SessionKind::Root => session.id.clone(),
     };
 
+    let status_update = args["updates"].is_array();
     let existing_task_list = session.task_list.as_ref();
+    // Use the same plan projection that normal finalization persists. Its
+    // local tracker may be ahead of the durable plan the write compares.
+    let tracked_plan = existing_task_list
+        .filter(|_| status_update)
+        .and_then(|plan| {
+            task_context
+                .as_ref()
+                .filter(|context| {
+                    context.matches_task_plan(session)
+                        && context.session_id == plan.session_id
+                        && context.created_at == plan.created_at
+                        && context.items.len() == plan.items.len()
+                        && context
+                            .items
+                            .iter()
+                            .zip(&plan.items)
+                            .all(|(a, b)| a.id == b.id)
+                })
+                .map(|context| context.to_task_list_with_title(&plan.title))
+        });
     let is_plan_mode = session
         .agent_runtime_state
         .as_ref()
@@ -73,14 +93,36 @@ pub(super) async fn maybe_handle_taskwrite(
         .is_some();
     let default_phase = is_plan_mode.then_some(bamboo_domain::TaskPhase::Planning);
 
-    let Ok(task_list) = TaskTool::task_list_from_args_with_existing(
+    let candidate = TaskTool::task_list_from_args_with_existing(
         &args,
         &shared_session_id,
-        existing_task_list,
+        tracked_plan.as_ref().or(existing_task_list),
         default_phase,
-    ) else {
-        return;
-    };
+    );
+    if status_update {
+        let outcome = match candidate {
+            Ok(task_list) => {
+                apply_status_updates(
+                    config,
+                    session,
+                    task_list,
+                    event_tx,
+                    task_context,
+                    tracked_plan.is_some(),
+                )
+                .await
+            }
+            Err(error) => Err(error.to_string()),
+        };
+        let mut resolved = result.clone();
+        resolved.success = outcome.is_ok();
+        resolved.result = match outcome {
+            Ok(total) => format!("Task status updates saved. The plan contains {total} steps."),
+            Err(message) => message,
+        };
+        return Some(resolved);
+    }
+    let task_list = candidate.ok()?;
 
     // Keep the executing session in sync so this run's prompt context remains coherent.
     session.set_task_list(task_list.clone());
@@ -126,6 +168,75 @@ pub(super) async fn maybe_handle_taskwrite(
             reinitialize_task_context(task_context, session, session_id, false);
         }
     }
+    None
+}
+
+async fn apply_status_updates(
+    config: &AgentLoopConfig,
+    session: &mut Session,
+    task_list: TaskList,
+    event_tx: &mpsc::Sender<AgentEvent>,
+    task_context: &mut Option<TaskLoopContext>,
+    had_live_plan: bool,
+) -> Result<usize, String> {
+    const CONFLICT: &str =
+        "Task list changed or is unavailable. Reload the current plan before retrying.";
+    let current_version = session
+        .task_list_version_meta()
+        .as_deref()
+        .unwrap_or("0")
+        .parse::<u64>()
+        .map_err(|_| "The Task list revision is invalid")?;
+    // Live item progress shares this version space with full Task snapshots.
+    let minimum_version = current_version
+        .max(task_context.as_ref().map_or(0, |context| context.version))
+        .checked_add(1)
+        .ok_or("The Task list revision cannot advance")?;
+    let version = if let Some(persistence) = &config.persistence {
+        persistence
+            .commit_task_status_updates(session, &task_list, minimum_version)
+            .await
+            .map_err(|error| {
+                tracing::warn!(session_id = %session.id, %error, "Task status update could not commit");
+                CONFLICT
+            })?
+            .ok_or(CONFLICT)?
+    } else {
+        minimum_version
+    };
+
+    let total = task_list.items.len();
+    session.set_task_list(task_list.clone());
+    session.set_task_list_version_meta(version.to_string());
+    let mut rebuilt = TaskLoopContext::from_session(session);
+    if let (Some(current), Some(live)) = (
+        rebuilt.as_mut(),
+        task_context.take().filter(|_| had_live_plan),
+    ) {
+        current.current_round = live.current_round;
+        current.max_rounds = live.max_rounds;
+        current.task_list_dirty = live.task_list_dirty;
+        for (item, old) in current.items.iter_mut().zip(live.items) {
+            if item.status == old.status {
+                item.tool_calls = old.tool_calls;
+            }
+        }
+        if let Some(active) = live.active_item_id.filter(|id| {
+            current.items.iter().any(|item| {
+                item.id == *id && item.status == bamboo_domain::TaskItemStatus::InProgress
+            })
+        }) {
+            current.active_item_id = Some(active);
+        }
+    }
+    *task_context = rebuilt;
+    let _ = event_tx
+        .send(AgentEvent::TaskListUpdated {
+            task_list,
+            version: Some(version),
+        })
+        .await;
+    Ok(total)
 }
 
 async fn persist_shared_task_list(

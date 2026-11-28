@@ -2168,10 +2168,13 @@ async fn apply_completed_task_evaluation(
             };
 
             if persisted {
-                state.task_context = staged_task_context;
                 let event_version = new_version.parse::<u64>().ok();
                 session.set_task_list_version_meta(new_version);
                 session.set_task_list(task_list.clone());
+                if let Some(context) = staged_task_context.as_mut() {
+                    context.record_task_plan(session);
+                }
+                state.task_context = staged_task_context;
                 let _ = event_tx
                     .send(AgentEvent::TaskListUpdated {
                         task_list,

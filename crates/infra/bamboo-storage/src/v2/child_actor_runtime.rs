@@ -27,7 +27,7 @@ impl ChildActorWriteProof {
         &self.owner
     }
 
-    fn new(sessions: PathBuf, owner: ChildActorRuntimeWrite) -> io::Result<Self> {
+    pub(super) fn new(sessions: PathBuf, owner: ChildActorRuntimeWrite) -> io::Result<Self> {
         for id in [
             &owner.fence.actor_id,
             &owner.root_session_id,

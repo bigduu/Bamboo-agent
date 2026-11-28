@@ -395,6 +395,8 @@ impl WorkerLocalPlan for FrozenQuestionPlan {
 
 #[tokio::test]
 async fn ticket_child_creation_requires_host_packet_and_starts_with_no_parent_plan() {
+    use bamboo_domain::{RuntimeSessionPersistence, Storage};
+
     let f = Fixture::new();
     let workspace = tempfile::tempdir().unwrap();
     let mut parent = Session::new("fixture-supervisor", "fixture-model");
@@ -405,6 +407,7 @@ async fn ticket_child_creation_requires_host_packet_and_starts_with_no_parent_pl
         )
         .unwrap(),
     );
+    parent.set_task_list_version_meta("17");
     parent
         .messages
         .push(bamboo_domain::Message::user("Unrelated parent history"));
@@ -441,6 +444,7 @@ async fn ticket_child_creation_requires_host_packet_and_starts_with_no_parent_pl
         .unwrap();
     let child = port.saved.lock().unwrap().clone().unwrap();
     assert!(child.task_list.is_none());
+    assert!(child.task_list_version_meta().is_none());
     assert_eq!(
         child.metadata.get(TICKET_LOCAL_PLAN_KEY),
         Some(&f.assignment)
@@ -471,6 +475,41 @@ async fn ticket_child_creation_requires_host_packet_and_starts_with_no_parent_pl
             .await
             .is_err()
     );
+    let mut ordinary_input = input.clone();
+    ordinary_input.child_id = "ordinary-inherited-plan".into();
+    create_child_action(&port, ordinary_input).await.unwrap();
+    let ordinary = port.saved.lock().unwrap().clone().unwrap();
+    assert_eq!(ordinary.task_list_version_meta().as_deref(), Some("17"));
+    let storage = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        bamboo_storage::SessionStoreV2::new(storage.path().into())
+            .await
+            .unwrap(),
+    );
+    store.save_session(&port.parent).await.unwrap();
+    store.save_session(&ordinary).await.unwrap();
+    let request = json!({"updates":[{"id":"task_1","status":"in_progress"}]});
+    let updated = TaskTool::task_list_from_args_with_existing(
+        &request,
+        &port.parent.id,
+        ordinary.task_list.as_ref(),
+        None,
+    )
+    .unwrap();
+    let locked = bamboo_storage::LockedSessionStore::new(store.clone());
+    assert_eq!(
+        locked
+            .commit_task_status_updates(&ordinary, &updated, 18)
+            .await
+            .unwrap(),
+        Some(18)
+    );
+    let saved = store.load_session(&ordinary.id).await.unwrap().unwrap();
+    assert_eq!(
+        saved.task_list.unwrap().items[0].status,
+        TaskItemStatus::InProgress
+    );
+
     let mut forged = input;
     forged
         .runtime_metadata

@@ -194,6 +194,10 @@ pub(crate) fn resolve_classified_tool_catalog_for_session(
         {
             schema.function.description = "Update only this Assignment's private Steps. Include question:{prompt} with tasks to durably ask a User question and end this one-shot run. Answers arrive in a fresh Assignment's versioned context; a question never confers approval.".into();
             schema.function.parameters["properties"]["question"] = serde_json::json!({"type":"object","additionalProperties":false,"required":["prompt"],"properties":{"prompt":{"type":"string","minLength":1,"maxLength":2048}}});
+            if let Some(properties) = schema.function.parameters["properties"].as_object_mut() {
+                properties.remove("updates");
+            }
+            schema.function.parameters["required"] = serde_json::json!(["tasks"]);
         }
     }
     // A registry or MCP schema cannot supply these reserved Host identities.

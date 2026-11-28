@@ -1,4 +1,5 @@
 use bamboo_domain::{TaskItem, TaskItemStatus, TaskList};
+use sha2::{Digest, Sha256};
 
 use super::{TaskLoopContext, TaskLoopItem};
 
@@ -38,7 +39,21 @@ fn into_task_item(loop_item: TaskLoopItem) -> TaskItem {
     }
 }
 
+fn task_plan_digest(session: &bamboo_agent_core::Session) -> Option<[u8; 32]> {
+    let task_list = session.task_list.as_ref()?;
+    let serialized = serde_json::to_vec(&(session.task_list_version_meta(), task_list)).ok()?;
+    Some(Sha256::digest(serialized).into())
+}
+
 impl TaskLoopContext {
+    pub(crate) fn matches_task_plan(&self, session: &bamboo_agent_core::Session) -> bool {
+        self.base_plan_digest.is_some() && self.base_plan_digest == task_plan_digest(session)
+    }
+
+    pub(crate) fn record_task_plan(&mut self, session: &bamboo_agent_core::Session) {
+        self.base_plan_digest = task_plan_digest(session);
+    }
+
     /// Clone one loop item into the durable task projection used by SSE
     /// progress events. Keeping the conversion here prevents the live view
     /// from drifting from the snapshot representation.
@@ -116,6 +131,7 @@ impl TaskLoopContext {
                 created_at: task_list.created_at,
                 updated_at: task_list.updated_at,
                 version: existing_version,
+                base_plan_digest: task_plan_digest(session),
                 task_list_dirty: false,
             }
         })

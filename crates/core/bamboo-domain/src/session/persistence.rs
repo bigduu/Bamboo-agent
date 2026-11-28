@@ -384,6 +384,20 @@ pub trait RuntimeSessionPersistence: Send + Sync {
         self.save_runtime_session(session).await
     }
 
+    /// Commit a status-only Task update against the executing Session and the
+    /// exact plan it observed. A shared Child plan must commit in both Sessions.
+    /// Return the committed version, at least `minimum_version`. None means
+    /// the update cannot be confirmed, including unsupported
+    /// persisters. The existing full-list write has its own compatibility path.
+    async fn commit_task_status_updates(
+        &self,
+        _expected: &Session,
+        _task_list: &TaskList,
+        _minimum_version: u64,
+    ) -> io::Result<Option<u64>> {
+        Ok(None)
+    }
+
     /// Load the representation paired with
     /// [`save_runtime_control_plane`](Self::save_runtime_control_plane).
     ///

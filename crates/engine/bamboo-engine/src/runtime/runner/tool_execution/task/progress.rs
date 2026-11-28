@@ -76,6 +76,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             version: 8,
+            base_plan_digest: None,
             task_list_dirty: false,
         };
 
@@ -116,6 +117,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             version: 1,
+            base_plan_digest: None,
             task_list_dirty: false,
         });
         let call = ToolCall {

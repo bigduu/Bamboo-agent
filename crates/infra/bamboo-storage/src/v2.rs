@@ -123,6 +123,7 @@ mod scoped_loop_control_tests;
 pub(crate) mod scoped_transport_expiry;
 mod session_archive;
 mod session_fork;
+mod task_status_update;
 pub use session_fork::SessionForkError;
 mod side_chat;
 pub use side_chat::{SideChatRunLease, SIDE_CHAT_CLEAR_EPOCH_KEY, SIDE_CHAT_MAX_RECORD_BYTES};
@@ -142,6 +143,9 @@ pub use session_version_migration::{
 mod session_version_migration_tests;
 mod title_observations;
 pub use host_registry::FileHostRegistry;
+pub(crate) use task_status_update::{
+    validate_task_status_update_base, with_task_status_update_base,
+};
 #[cfg(test)]
 mod default_actor_context_tests;
 #[cfg(test)]
@@ -5323,6 +5327,7 @@ impl SessionStoreV2 {
     /// source: reading history for this fence must not copy it into Task state
     /// or change a compatible legacy sidecar's behavior-stamp encoding.
     async fn validate_runtime_task_execution_contract(&self, current: &Session) -> io::Result<()> {
+        validate_task_status_update_base(&current.id, Some(current))?;
         reject_incompatible_session_write(current)?;
         let rel = self.resolve_rel_path(&current.id).await.ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "Task target has no canonical path")
@@ -5694,6 +5699,7 @@ impl SessionStoreV2 {
             self.load_runtime_control_plane_boxed_unchecked(&incoming.id)
                 .await?
         };
+        validate_task_status_update_base(&incoming.id, durable.as_deref())?;
         if let Some(durable) = durable {
             if Self::ordinary_task_write_would_regress(incoming, &durable)? {
                 return Err(io::Error::new(
@@ -9547,6 +9553,23 @@ impl Storage for SessionStoreV2 {
         second_updated: &Session,
     ) -> io::Result<bool> {
         let _guard = self.lock_runtime_task_transaction_exclusive().await?;
+        if let Some(owner) = task_status_update::task_status_update_child_writer() {
+            let ids = [&first_original.id, &second_original.id];
+            if !ids.contains(&&owner.fence.actor_id) || !ids.contains(&&owner.root_session_id) {
+                return Ok(false);
+            }
+            // Actor and Session mutations take the shared Task guard. Hold the
+            // exclusive transaction across proof validation and both writes.
+            let proof =
+                child_actor_runtime::ChildActorWriteProof::new(self.sessions_dir.clone(), owner)?;
+            let task_guard = _guard.clone();
+            tokio::task::spawn_blocking(move || {
+                let _task_guard = task_guard;
+                proof.validate().map(|_| ())
+            })
+            .await
+            .map_err(io::Error::other)??;
+        }
         self.recover_runtime_task_transaction_for_pair_locked(
             &first_original.id,
             &second_original.id,
