@@ -7047,7 +7047,7 @@ async fn invoke_active_subagent(
     args: serde_json::Value,
     tool_call_id: &str,
 ) -> serde_json::Value {
-    use bamboo_agent_core::tools::{ToolCtx, ToolOutcome};
+    use bamboo_agent_core::tools::{ToolCtx, ToolError, ToolOutcome};
     let mut ctx = ToolCtx::none(tool_call_id.to_owned());
     ctx.session_id = Some(Arc::from(caller.id.as_str()));
     let output_cap = caller
@@ -7066,6 +7066,11 @@ async fn invoke_active_subagent(
                 && serde_json::to_vec(&result).is_ok_and(|bytes| bytes.len() <= 16 * 1024) =>
         {
             serde_json::json!({"result":result})
+        }
+        Err(ToolError::InvalidArguments(message))
+            if message == bamboo_domain::ChildContextPacketError::Budget.to_string() =>
+        {
+            serde_json::json!({"error":message})
         }
         _ => serde_json::json!({
             "error":"SubAgent operation failed or its result exceeded the limit; inspect logical child state before retrying"
@@ -9278,6 +9283,98 @@ mod tests {
                 serde_json::from_str::<Option<u32>>(&result.result).unwrap(),
                 cap
             );
+        }
+    }
+
+    struct SubAgentContextProbe<'a> {
+        caller: &'a Session,
+    }
+
+    #[async_trait]
+    impl bamboo_agent_core::tools::Tool for SubAgentContextProbe<'_> {
+        fn name(&self) -> &str {
+            "SubAgent"
+        }
+
+        fn description(&self) -> &str {
+            "Resolve the caller's required child context"
+        }
+
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type":"object"})
+        }
+
+        async fn invoke(
+            &self,
+            args: serde_json::Value,
+            ctx: bamboo_agent_core::tools::ToolCtx,
+        ) -> Result<bamboo_agent_core::tools::ToolOutcome, bamboo_agent_core::tools::ToolError>
+        {
+            use bamboo_agent_core::tools::{ToolError, ToolOutcome, ToolResult};
+
+            assert_eq!(ctx.session_id(), Some(self.caller.id.as_str()));
+            let Some(packet) = args.get("context_packet") else {
+                return Err(ToolError::InvalidArguments(
+                    "internal fixture detail".into(),
+                ));
+            };
+            let packet: bamboo_domain::ChildContextPacket =
+                serde_json::from_value(packet.clone()).unwrap();
+            packet
+                .resolve(self.caller, "Delegate the requested work.")
+                .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
+            Ok(ToolOutcome::Completed(ToolResult::text(
+                true,
+                "{}".to_string(),
+            )))
+        }
+    }
+
+    #[tokio::test]
+    async fn nested_subagent_bridge_returns_only_the_public_context_budget_error() {
+        use bamboo_agent_core::Message;
+        use bamboo_subagent::executor::{HostBridge, HostRequestKind};
+        use serde_json::json;
+
+        let mut caller = Session::new_child("context-child", "context-root", "model", "Child");
+        let instruction = Message::user(format!("{}\n", "x".repeat(1000)).repeat(20));
+        let message_id = instruction.id.clone();
+        caller.add_message(instruction);
+        let tool = SubAgentContextProbe { caller: &caller };
+        let (bridge, mut requests) = HostBridge::channel();
+        let packet = json!({
+            "version": 1,
+            "objective": "Continue the assignment",
+            "constraints": [],
+            "acceptance": ["Report results"],
+            "non_goals": [],
+            "necessary_user_instructions": [],
+            "recorded_decisions": [],
+            "source_user_message_ids": [message_id]
+        });
+        let budget = bamboo_domain::ChildContextPacketError::Budget.to_string();
+        let generic = "SubAgent operation failed or its result exceeded the limit; inspect logical child state before retrying";
+        for (id, args, expected) in [
+            (
+                "over-budget",
+                json!({"context_packet": packet}),
+                budget.as_str(),
+            ),
+            ("private-error", json!({}), generic),
+        ] {
+            let ((), result) = tokio::join!(
+                async {
+                    let request = requests.recv().await.unwrap();
+                    assert_eq!(request.kind, HostRequestKind::SubAgent);
+                    assert_eq!(request.body["tool_call_id"], id);
+                    let reply =
+                        invoke_active_subagent(&tool, &caller, request.body["args"].clone(), id)
+                            .await;
+                    request.reply.send(reply).unwrap();
+                },
+                bridge.subagent_call(args, id),
+            );
+            assert_eq!(result.unwrap_err(), expected, "{id}");
         }
     }
 
