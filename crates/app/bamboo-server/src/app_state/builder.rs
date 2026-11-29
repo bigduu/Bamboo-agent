@@ -1902,6 +1902,43 @@ fn parse_external_broker_snapshot(
 }
 
 #[cfg(test)]
+mod boot_model_limits_tests {
+    use super::AppState;
+
+    #[tokio::test]
+    async fn host_boot_applies_raw_model_limits_after_a_fresh_layout_split() {
+        let home = tempfile::tempdir().unwrap();
+        drop(bamboo_config::ConfigFacade::open_or_migrate(home.path()).unwrap());
+        let limits = serde_json::json!([{
+            "model_pattern": "fresh-profile-model",
+            "max_context_tokens": 48_000,
+            "max_output_tokens": 4_000
+        }]);
+        let path = home.path().join("model_limits.json");
+        std::fs::write(&path, serde_json::to_vec(&limits).unwrap()).unwrap();
+
+        let state = AppState::new(home.path().into()).await.unwrap();
+        let section = &state
+            .config_facade
+            .as_ref()
+            .unwrap()
+            .registry()
+            .model_limits;
+        let snapshot = section.snapshot();
+        assert_eq!(snapshot.status, bamboo_config::SectionStatus::Healthy);
+        assert_eq!(
+            serde_json::to_value(snapshot.data.as_ref()).unwrap(),
+            limits
+        );
+        let durable: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(durable["revision"], snapshot.revision);
+        assert_eq!(durable["data"], limits);
+        state.shutdown().await;
+    }
+}
+
+#[cfg(test)]
 mod fabric_boot_reconcile_tests {
     use super::*;
     use bamboo_config::cluster_fabric::{
