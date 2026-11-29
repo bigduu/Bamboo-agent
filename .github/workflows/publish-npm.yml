@@ -161,6 +161,7 @@ jobs:
     if: inputs.operation == 'publish'
     needs: prepare
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     environment: bamboo-release
     permissions:
       contents: read
@@ -177,16 +178,58 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if ! npm publish "$NPM_TARBALL" --access public --tag latest --provenance --ignore-scripts; then
+          package="@bigduu/bamboo-agent"
+          package_version="$package@$VERSION"
+          registry_url="https://registry.npmjs.org/@bigduu%2fbamboo-agent/$VERSION"
+          response="$(mktemp)"
+          trap 'rm -f "$response"' EXIT
+
+          registry_status() {
+            curl -q --silent --show-error --max-time 10 --header 'Cache-Control: no-cache' \
+              --output "$response" --write-out '%{http_code}' "$registry_url"
+          }
+
+          verify_response() {
+            if ! jq -e --arg package "$package" --arg version "$VERSION" --arg integrity "$INTEGRITY" \
+              '.name == $package and .version == $version and .dist.integrity == $integrity' "$response" > /dev/null; then
+              echo "::error::Registry metadata for $package_version does not match the prepared package and integrity"
+              return 1
+            fi
+            echo "Verified $package_version on npm"
+          }
+
+          status="$(registry_status)" || status=unavailable
+          case "$status" in
+            200)
+              verify_response
+              echo "Skipping upload for existing $package_version"
+              exit 0
+              ;;
+            404) ;;
+            *)
+              echo "::error::Could not check whether $package_version is already published (registry status: $status)"
+              exit 1
+              ;;
+          esac
+
+          if ! npm publish "$NPM_TARBALL" --access public --tag latest --provenance --ignore-scripts --fetch-retries=0; then
             echo "Checking the exact registry version after the publish error"
           fi
-          for attempt in 1 2 3 4 5 6; do
-            if npm view "@bigduu/bamboo-agent@$VERSION" dist.integrity --json --fetch-retries=0 2>/dev/null |
-              jq -e --arg integrity "$INTEGRITY" '. == $integrity' > /dev/null; then
-              echo "Verified @bigduu/bamboo-agent@$VERSION on npm"
+
+          wait_minutes=30
+          poll_seconds=15
+          deadline=$((SECONDS + wait_minutes * 60))
+          echo "Waiting up to $wait_minutes minutes for $package_version on npm"
+          while :; do
+            status="$(registry_status)" || status=unavailable
+            if [[ "$status" == 200 ]]; then
+              verify_response
               exit 0
             fi
-            if [[ "$attempt" != 6 ]]; then sleep 5; fi
+            remaining=$((deadline - SECONDS))
+            if (( remaining <= 0 )); then
+              echo "::error::npm did not confirm $package_version within $wait_minutes minutes (last registry status: $status)"
+              exit 1
+            fi
+            sleep "$((remaining < poll_seconds ? remaining : poll_seconds))"
           done
-          echo "::error::npm did not confirm the prepared archive integrity"
-          exit 1
