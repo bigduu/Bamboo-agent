@@ -559,13 +559,14 @@ impl SessionListIndex {
             .run(move |state| {
                 let tx = state.connection.transaction().map_err(sql)?;
                 let current = header(&tx)?;
-                let mut cached = cache.blocking_write();
                 if current.generation != state.cached_generation {
                     let mut index = load_snapshot(&tx, &current)?;
+                    let mut cached = cache.blocking_write();
                     index.retain_projections(&cached);
                     *cached = index;
                     state.cached_generation = current.generation;
                 }
+                let cached = cache.blocking_read();
                 Ok(cached
                     .sessions
                     .values()
@@ -847,6 +848,31 @@ mod tests {
             .database
             .run(|state| Ok(header(&state.connection)?.generation))
             .await
+    }
+
+    #[tokio::test]
+    async fn published_list_and_parent_links_are_available_while_sqlite_is_locked() -> io::Result<()>
+    {
+        let home = tempfile::tempdir()?;
+        let store = SessionStoreV2::new(home.path().to_owned()).await?;
+        let root = Session::new("snapshot-root", "model");
+        store.save_session(&root).await?;
+        let child = Session::new_child_of("snapshot-child", &root, "model", "fixture");
+        store.save_session(&child).await?;
+
+        let _catalog = store.session_list_index.database.connection.lock().await;
+        let (entries, links) = tokio::time::timeout(Duration::from_millis(500), async {
+            let entries = store.session_list_snapshot().await;
+            let links = store
+                .session_parent_links([child.id.as_str(), root.id.as_str()])
+                .await;
+            (entries, links)
+        })
+        .await
+        .map_err(io::Error::other)?;
+        assert_eq!(entries.len(), 2);
+        assert_eq!(links, vec![(child.id, root.id)]);
+        Ok(())
     }
 
     #[tokio::test]

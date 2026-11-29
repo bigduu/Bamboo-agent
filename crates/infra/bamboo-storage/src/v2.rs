@@ -1879,6 +1879,7 @@ pub struct SessionStoreV2 {
     search_index_queue: SearchIndexQueue,
     session_list_index: SessionListIndex,
     projection_changes: ProjectionChanges,
+    projection_refresh: Mutex<()>,
     index: Arc<RwLock<SessionsIndex>>,
     /// Serializes full and runtime-only writes for the same session while
     /// allowing unrelated session ids to make progress independently.
@@ -2202,6 +2203,7 @@ impl SessionStoreV2 {
         let storage = Self {
             bamboo_home_dir,
             projection_changes: ProjectionChanges::new(&sessions_dir),
+            projection_refresh: Mutex::new(()),
             sessions_dir,
             index_path,
             search_index,
@@ -3519,7 +3521,7 @@ impl SessionStoreV2 {
 
     /// Flush the compatibility snapshot at a controlled boundary.
     pub async fn export_session_index(&self) -> io::Result<()> {
-        self.refresh_index_catalog().await?;
+        self.refresh_session_list_snapshot().await?;
         self.session_list_index.export_now().await
     }
 
@@ -3595,16 +3597,53 @@ impl SessionStoreV2 {
     }
 
     pub async fn list_index_entries(&self) -> Vec<SessionIndexEntry> {
-        if let Err(error) = self.refresh_index_catalog().await {
+        if let Err(error) = self.refresh_session_list_snapshot().await {
             tracing::warn!(%error, "could not refresh the session list index");
         }
-        let index = self.index.read().await;
-        let mut items: Vec<_> = index.sessions.values().cloned().collect();
-        items.sort_by_key(|b| std::cmp::Reverse(b.updated_at));
+        self.snapshot_index_entries(false).await
+    }
+
+    /// The published Session list, without waiting for the catalog database or
+    /// filesystem. Local commits publish before returning. A serving Host
+    /// refreshes changes from other stores in the background.
+    pub async fn session_list_snapshot(&self) -> Vec<SessionIndexEntry> {
+        self.snapshot_index_entries(true).await
+    }
+
+    async fn snapshot_index_entries(&self, projected_only: bool) -> Vec<SessionIndexEntry> {
+        let mut items: Vec<_> = {
+            let index = self.index.read().await;
+            index
+                .sessions
+                .iter()
+                .filter(|(id, _)| !projected_only || index.projected_at.contains_key(*id))
+                .map(|(_, entry)| entry.clone())
+                .collect()
+        };
+        items.sort_by_key(|entry| std::cmp::Reverse(entry.updated_at));
         items
     }
 
-    async fn refresh_index_catalog(&self) -> io::Result<()> {
+    /// Read parent links for the requested Session IDs from the in-memory
+    /// catalog. Callers can combine the links with their own live run snapshot.
+    pub async fn session_parent_links<'a>(
+        &self,
+        ids: impl IntoIterator<Item = &'a str>,
+    ) -> Vec<(String, String)> {
+        let index = self.index.read().await;
+        ids.into_iter()
+            .filter_map(|id| {
+                let parent = index.sessions.get(id)?.parent_session_id.as_ref()?;
+                Some((id.to_owned(), parent.clone()))
+            })
+            .collect()
+    }
+
+    /// Bring the durable catalog and changed Session projections into memory.
+    /// Serialize refreshers so a foreground freshness read cannot overtake a
+    /// background pass that has already taken the file notifications.
+    pub async fn refresh_session_list_snapshot(&self) -> io::Result<()> {
+        let _refresh = self.projection_refresh.lock().await;
         let mut locations: HashMap<_, _> = self
             .session_list_index
             .refresh()
@@ -3765,7 +3804,7 @@ impl SessionStoreV2 {
     ) -> io::Result<()> {
         validate_session_id(session_id)?;
         if self.get_index_entry(session_id).await.is_none() {
-            self.refresh_index_catalog().await?;
+            self.refresh_session_list_snapshot().await?;
         }
         let entry = self
             .get_index_entry(session_id)

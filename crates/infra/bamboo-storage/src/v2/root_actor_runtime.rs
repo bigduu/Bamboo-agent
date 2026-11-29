@@ -162,7 +162,7 @@ impl RootActorWriteProof {
     }
 
     // Pure reads at the final boundary; never ensure/repair/claim authority.
-    fn validate_with_lease_expiry(&self) -> io::Result<(Session, DateTime<Utc>)> {
+    pub(super) fn validate_with_lease_expiry(&self) -> io::Result<(Session, DateTime<Utc>)> {
         let id = &self.owner.fence.actor_id;
         let regular = |name: &str| {
             actor_transcript::regular_bytes(&self.directory.join(name)).map_err(conflict)
@@ -258,15 +258,19 @@ impl RootActorWriteProof {
     }
 
     pub(super) fn validate_deadline(&self, deadline: DateTime<Utc>) -> io::Result<()> {
-        self.validate()?;
-        let bytes = actor_transcript::regular_bytes(&self.directory.join("actor-authority.json"))
-            .map_err(conflict)?;
-        let entry: ActorDirectoryEntry = actor_transcript::decode(&bytes).map_err(conflict)?;
+        let (_, current_deadline) = self.validate_with_lease_expiry()?;
         let now = Utc::now();
-        let current =
-            actor_directory::current_live(&entry, &self.owner.fence, now).map_err(conflict)?;
-        if deadline <= now || deadline > current.lease_expires_at {
+        if current_deadline <= now {
+            return Err(conflict("Root lease expired before Inbox write"));
+        }
+        if deadline > current_deadline {
             return Err(conflict("Inbox lease exceeds current Root lease"));
+        }
+        if deadline <= now {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                bamboo_domain::SessionInboxError::OwnedLeaseExpired,
+            ));
         }
         Ok(())
     }
