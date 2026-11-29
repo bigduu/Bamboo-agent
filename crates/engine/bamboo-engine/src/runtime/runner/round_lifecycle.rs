@@ -559,7 +559,6 @@ pub(crate) async fn execute_llm_round(
         },
         output_limit_recovery,
         budget: &prepared.budget,
-        provider_default_output: prepared.provider_default_output,
         observation_progress_hint,
         prompt_memory_exposure,
     };
@@ -669,7 +668,8 @@ pub(crate) async fn execute_llm_round(
     // Missing usage on these paths can hide reasoning spend. Keep reported
     // usage authoritative and reserve the entire wire cap as the fallback.
     let estimated_output = if response_rejected || is_recovery {
-        let reasoning_estimate = estimate_completion_tokens(&stream_output.reasoning_content, &[]);
+        let reasoning_estimate = estimate_completion_tokens(&stream_output.reasoning_content, &[])
+            .saturating_add(completion.repeated_reasoning_tokens());
         completion_tokens
             .saturating_add(reasoning_estimate.max(stream_output.thinking_tokens))
             .max(completion.output_limit().unwrap_or_default())

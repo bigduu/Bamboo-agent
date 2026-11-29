@@ -315,7 +315,7 @@ async fn routing_contract_title_config_managed_removed_instance_never_dispatches
         let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
         assert_eq!(body["model"], "cheap-b");
         assert_eq!(body["reasoning_effort"], "max");
-        assert_eq!(body["max_completion_tokens"], 4096);
+        assert!(body.get("max_completion_tokens").is_none());
         assert_eq!(managed_title_request_count(&chat).await, 0);
         assert_eq!(managed_title_request_count(&memory).await, 0);
 

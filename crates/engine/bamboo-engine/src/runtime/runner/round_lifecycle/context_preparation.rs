@@ -376,7 +376,6 @@ fn checkpoint_manual_archive_outcome<'a>(
 pub(super) struct PreparedRoundContext {
     pub prepared_context: PreparedContext,
     pub budget: TokenBudget,
-    pub provider_default_output: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -3217,7 +3216,6 @@ pub(super) async fn prepare_output_limit_recovery_context(
     Ok(PreparedRoundContext {
         prepared_context,
         budget,
-        provider_default_output: false,
     })
 }
 
@@ -3245,18 +3243,26 @@ pub(super) async fn prepare_round_context(
             llm.as_ref(),
         )
         .await;
-        budget.output_reserve_tokens = None;
         if let Some(host) = binding.payload.token_budget.as_ref() {
             let input_limit = host
                 .max_request_input_tokens()
                 .min(budget.max_request_input_tokens());
             budget.max_output_tokens = budget.max_output_tokens.min(host.max_output_tokens);
             budget.safety_margin = budget.safety_margin.min(host.safety_margin);
-            budget.max_context_tokens = budget.max_context_tokens.min(host.max_context_tokens).min(
-                input_limit
-                    .saturating_add(budget.max_output_tokens)
-                    .saturating_add(budget.safety_margin),
-            );
+            budget.max_input_tokens = (input_limit != u32::MAX)
+                .then_some(input_limit.saturating_add(budget.safety_margin));
+            if let Some(joint_limit) = budget
+                .joint_context_limit()
+                .into_iter()
+                .chain(host.joint_context_limit())
+                .min()
+            {
+                budget.max_context_tokens = joint_limit;
+                budget.context_window_is_estimate = false;
+            }
+        }
+        if budget.output_token_limit().is_some() {
+            budget.output_reserve_tokens = None;
         }
         let counter = TiktokenTokenCounter::default();
         let mut shadow = session.clone();
@@ -3287,7 +3293,6 @@ pub(super) async fn prepare_round_context(
                 return Ok(PreparedRoundContext {
                     prepared_context,
                     budget,
-                    provider_default_output: false,
                 });
             }
             let Some(index) = shadow
@@ -3341,9 +3346,8 @@ pub(super) async fn prepare_round_context(
         ocr_cache::maybe_cache_ocr_results(session, config, session_id).await;
     }
 
-    let (budget, provider_default_output) =
-        super::token_budget::resolve_round_token_budget(session, config, model_name, llm.as_ref())
-            .await;
+    let budget =
+        super::token_budget::resolve_token_budget(session, config, model_name, llm.as_ref()).await;
     ensure_compression_range(&budget)?;
 
     let counter = TiktokenTokenCounter::default();
@@ -3650,7 +3654,6 @@ pub(super) async fn prepare_round_context(
     Ok(PreparedRoundContext {
         prepared_context,
         budget,
-        provider_default_output,
     })
 }
 

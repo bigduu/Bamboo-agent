@@ -399,6 +399,10 @@ async fn empty_vision_descriptions_record_native_finish_reasons() {
             if protocol == "openai-responses" { "openai" } else { protocol },
             &vision.uri(),
         );
+        if protocol == "anthropic" {
+            configured.provider_instances.get_mut("vision-account").unwrap()
+                .extra.insert("max_tokens".into(), json!(8_000));
+        }
         if protocol == "openai-responses" {
             configured.provider_instances.get_mut("vision-account").unwrap()
                 .responses_only_models.push("same-name".into());
@@ -565,6 +569,16 @@ async fn configured_vision_factory_uses_native_protocols_only_at_the_selected_mo
     for protocol in ["openai", "anthropic", "gemini"] {
         let main = MockServer::start().await;
         let vision = MockServer::start().await;
+        if protocol == "anthropic" {
+            Mock::given(method("GET"))
+                .and(wiremock::matchers::path("/models"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":[
+                    {"id":"same-name","max_tokens":18_000}
+                ]})))
+                .expect(1)
+                .mount(&vision)
+                .await;
+        }
         Mock::given(method("POST"))
             .respond_with(
                 ResponseTemplate::new(200)
@@ -602,21 +616,26 @@ async fn configured_vision_factory_uses_native_protocols_only_at_the_selected_mo
         assert!(!result.result.contains("iVBORw0KGgo="));
         assert!(main.received_requests().await.unwrap().is_empty());
         let requests = vision.received_requests().await.unwrap();
-        assert_eq!(requests.len(), 1);
-        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
-        assert!(String::from_utf8_lossy(&requests[0].body)
+        let request_count = 1 + usize::from(protocol == "anthropic");
+        assert_eq!(requests.len(), request_count);
+        let request = requests
+            .iter()
+            .find(|request| request.method.as_str() == "POST")
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        assert!(String::from_utf8_lossy(&request.body)
             .contains("Describe the sidebar creation control"));
         match protocol {
             "openai" => {
-                assert_eq!(requests[0].url.path(), "/chat/completions");
+                assert_eq!(request.url.path(), "/chat/completions");
                 assert_eq!(body["model"], "same-name");
                 assert!(body.get("max_tokens").is_none());
                 assert!(body.get("max_completion_tokens").is_none());
                 assert_eq!(body["messages"][1]["content"][1]["type"], "image_url");
             }
             "anthropic" => {
-                assert_eq!(requests[0].url.path(), "/messages");
-                assert_eq!(body["max_tokens"], 16_384);
+                assert_eq!(request.url.path(), "/messages");
+                assert_eq!(body["max_tokens"], 18_000);
                 assert_eq!(body["messages"][0]["content"][1]["type"], "image");
                 assert_eq!(
                     body["messages"][0]["content"][1]["source"]["type"],
@@ -626,7 +645,7 @@ async fn configured_vision_factory_uses_native_protocols_only_at_the_selected_mo
             "gemini" => {
                 assert!(body.pointer("/generationConfig/maxOutputTokens").is_none());
                 assert_eq!(
-                    requests[0].url.path(),
+                    request.url.path(),
                     "/models/same-name:streamGenerateContent"
                 );
                 assert_eq!(
@@ -646,7 +665,10 @@ async fn configured_vision_factory_uses_native_protocols_only_at_the_selected_mo
             .unwrap()
             .enabled = false;
         assert!(resolve_vision_target(&loop_config).await.is_err());
-        assert_eq!(vision.received_requests().await.unwrap().len(), 1);
+        assert_eq!(
+            vision.received_requests().await.unwrap().len(),
+            request_count
+        );
         assert_eq!(
             config.read().await.defaults.as_ref().unwrap().chat.provider,
             "main-account"

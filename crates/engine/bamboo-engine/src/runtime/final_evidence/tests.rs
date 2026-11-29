@@ -140,7 +140,7 @@ fn frame<'a>(
         reasoning_effort: Some(ReasoningEffort::Max),
         timeout_context: timeout,
         cancel_token: cancel,
-        max_output_tokens: 4096,
+        max_output_tokens: Some(4096),
         auxiliary_max_concurrency: 1,
         token_budget: None,
     }

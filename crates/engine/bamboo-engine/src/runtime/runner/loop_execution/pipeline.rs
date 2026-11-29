@@ -4509,8 +4509,11 @@ async fn run_pipeline_inner(
                         .or_else(|| output_limit_recovery.filter(|attempt| reasoning_only && attempt.is_convergence()))
                         .filter(|candidate| candidate.allows_task_split());
                     if let Some(candidate) = split_candidate {
-                        let cost = previous_prompt_tokens.saturating_add(candidate.output_limit());
-                        if remaining_tokens.is_none_or(|remaining| cost.saturating_mul(2) <= remaining)
+                        if remaining_tokens.is_none_or(|remaining| {
+                            candidate.output_limit().is_some_and(|output| {
+                                previous_prompt_tokens.saturating_add(output).saturating_mul(2) <= remaining
+                            })
+                        })
                             && check_run_budget_exceeded(&spent, &config.run_budget).is_none()
                             && can_split_tasks(session, config, &state.runtime_state, turn_counter)
                         {
@@ -4539,8 +4542,11 @@ async fn run_pipeline_inner(
                             && (reasoning_only || candidate.is_truncated_client_tool_retry())
                             && attempt + usize::from(overflow_recovery_attempted) < MAX_LLM_TURN_ATTEMPTS
                     }) {
-                        let next_cost = previous_prompt_tokens.saturating_add(recovery.output_limit());
-                        if remaining_tokens.is_none_or(|remaining| next_cost <= remaining)
+                        if remaining_tokens.is_none_or(|remaining| {
+                            recovery.output_limit().is_some_and(|output| {
+                                previous_prompt_tokens.saturating_add(output) <= remaining
+                            })
+                        })
                             && check_run_budget_exceeded(&spent, &config.run_budget).is_none()
                         {
                             output_limit_recovery = Some(recovery);
@@ -11234,6 +11240,7 @@ mod tests {
             }
 
             let llm = bamboo_llm::AnthropicProvider::new("fixture")
+                .with_max_tokens(8_000)
                 .with_base_url(server.uri())
                 .with_client(reqwest::Client::builder().no_proxy().build().unwrap());
             let tools = bamboo_tools::BuiltinToolExecutor::new();

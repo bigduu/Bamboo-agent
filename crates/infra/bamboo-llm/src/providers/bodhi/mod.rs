@@ -29,8 +29,6 @@ use crate::providers::common::request_overrides;
 use bamboo_config::{KeywordMaskingConfig, RequestOverridesConfig};
 use bamboo_domain::{Message, ReasoningEffort, ToolSchema};
 
-const DEFAULT_MAX_TOKENS: u32 = 16384;
-
 pub struct BodhiProvider {
     #[cfg(feature = "litellm-wire-types")]
     litellm_wire_types: bool,
@@ -449,7 +447,8 @@ impl BodhiProvider {
         use std::sync::{Arc, Mutex};
 
         crate::image_budget::validate_tool_image_budget(messages).map_err(LLMError::Api)?;
-        let max_tokens = max_output_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
+        let max_tokens =
+            crate::provider::required_messages_output_limit(self, model, max_output_tokens).await?;
         let mut body = build_anthropic_proxy_request(
             messages,
             tools,
@@ -780,6 +779,16 @@ mod tests {
             ("gemini", "data: {\"candidates\":[{\"finishReason\":\"MAX_TOKENS\"}]}\n\n", "MAX_TOKENS"),
         ] {
             let server = MockServer::start().await;
+            if target == "anthropic" {
+                Mock::given(method("GET"))
+                    .and(path("/proxy/anthropic/v1/models"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(
+                        serde_json::json!({"data":[{"id":"model","max_tokens":9_000}]}),
+                    ))
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+            }
             Mock::given(method("POST"))
                 .respond_with(ResponseTemplate::new(200)
                     .insert_header("content-type", "text/event-stream")
@@ -794,6 +803,21 @@ mod tests {
             ).await.unwrap();
             while let Some(chunk) = stream.next().await { chunk.unwrap(); }
             assert_eq!(diagnostics.finish_reason(), expected, "{target}");
+            let request: Value = server.received_requests().await.unwrap()
+                .into_iter()
+                .find(|request| request.method.as_str() == "POST")
+                .unwrap()
+                .body_json()
+                .unwrap();
+            match target {
+                "anthropic" => assert_eq!(request["max_tokens"], 9_000),
+                "openai" => {
+                    assert!(request.get("max_tokens").is_none());
+                    assert!(request.get("max_completion_tokens").is_none());
+                }
+                "gemini" => assert!(request.pointer("/generationConfig/maxOutputTokens").is_none()),
+                _ => unreachable!(),
+            }
         }
     }
 

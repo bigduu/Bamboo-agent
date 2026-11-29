@@ -2,9 +2,8 @@
 //!
 //! `LlmSummarizer` is the infrastructure-coupled implementation of
 //! `bamboo_compression::Summarizer`: it calls the session model to produce a
-//! rich summary of compressed/removed messages. Callers without an explicit
-//! model budget use a conservative compatibility budget, so every LLM-backed
-//! path still runs through bounded map/reduce. Compatibility callers may fall
+//! rich summary of compressed/removed messages. Map/reduce uses a planning
+//! window when model limits are unavailable. Compatibility callers may fall
 //! back to the pure `HeuristicSummarizer`; explicitly budgeted production passes
 //! surface every failed stage so callers can preserve session state atomically.
 //! It lives in the engine (not in bamboo-compression) so that the compression
@@ -15,7 +14,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use futures::StreamExt;
 
-use bamboo_compression::limits::DEFAULT_MAX_OUTPUT_TOKENS;
+use bamboo_compression::limits::DEFAULT_MAX_CONTEXT_TOKENS;
 use bamboo_compression::{
     HeuristicSummarizer, MessageSegmenter, Summarizer, TiktokenTokenCounter, TokenBudget,
     TokenCounter,
@@ -29,7 +28,6 @@ use bamboo_llm::LLMChunk;
 use bamboo_llm::{LLMError, LLMProvider, LLMRequestOptions};
 use serde::Deserialize;
 
-pub(crate) const COMPATIBILITY_SUMMARY_INPUT_TOKENS: u32 = 32_000;
 const COMPATIBILITY_SAFETY_MARGIN_TOKENS: u32 = 1_000;
 const COMPATIBILITY_SAFE_WINDOW_PERCENT: u8 = 80;
 const MAX_MAP_REASONING_HEADROOM_TOKENS: u32 = 8_192;
@@ -46,12 +44,13 @@ pub enum SummaryMode {
     IncrementalMerge,
 }
 
-/// Hard request limits for a logical compression pass.
+/// Model limits and packing targets for a logical compression pass.
 #[derive(Debug, Clone)]
 pub struct SummaryRequestBudget {
     pub context_window_tokens: u32,
+    pub context_window_is_estimate: bool,
     pub max_input_tokens: Option<u32>,
-    pub max_output_tokens: u32,
+    pub max_output_tokens: Option<u32>,
     pub safety_margin_tokens: u32,
     pub safe_window_percent: u8,
     pub target_summary_tokens: u32,
@@ -67,8 +66,9 @@ impl SummaryRequestBudget {
     ) -> Self {
         Self {
             context_window_tokens: budget.max_context_tokens.max(1),
+            context_window_is_estimate: budget.context_window_is_estimate,
             max_input_tokens: budget.max_input_tokens,
-            max_output_tokens: budget.max_output_tokens.max(1),
+            max_output_tokens: budget.output_token_limit(),
             safety_margin_tokens: budget.safety_margin,
             safe_window_percent: safe_window_percent.clamp(10, 95),
             target_summary_tokens: target_summary_tokens.max(1),
@@ -81,10 +81,8 @@ impl SummaryRequestBudget {
     }
 
     fn safe_request_tokens(&self) -> u32 {
-        self.context_window_tokens
-            .saturating_mul(self.safe_window_percent as u32)
-            .saturating_div(100)
-            .max(1)
+        (u64::from(self.context_window_tokens) * u64::from(self.safe_window_percent) / 100).max(1)
+            as u32
     }
 
     fn input_ceiling(&self) -> u32 {
@@ -97,7 +95,7 @@ impl SummaryRequestBudget {
         if input_tokens > self.input_ceiling() {
             return 0;
         }
-        self.max_output_tokens.min(
+        self.max_output_tokens.unwrap_or(u32::MAX).min(
             self.safe_request_tokens()
                 .saturating_sub(self.safety_margin_tokens)
                 .saturating_sub(input_tokens),
@@ -600,9 +598,10 @@ impl LlmSummarizer {
             .map(|summary| counter.count_text(summary))
             .unwrap_or(0);
         SummaryRequestBudget {
-            context_window_tokens: COMPATIBILITY_SUMMARY_INPUT_TOKENS + DEFAULT_MAX_OUTPUT_TOKENS,
-            max_input_tokens: Some(COMPATIBILITY_SUMMARY_INPUT_TOKENS),
-            max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
+            context_window_tokens: DEFAULT_MAX_CONTEXT_TOKENS,
+            context_window_is_estimate: true,
+            max_input_tokens: None,
+            max_output_tokens: None,
             safety_margin_tokens: COMPATIBILITY_SAFETY_MARGIN_TOKENS,
             safe_window_percent: COMPATIBILITY_SAFE_WINDOW_PERCENT,
             target_summary_tokens: previous_summary_tokens
@@ -638,7 +637,7 @@ impl LlmSummarizer {
             .min(MAX_MAP_REASONING_HEADROOM_TOKENS);
         let reserved_output = target_tokens
             .saturating_add(headroom)
-            .min(budget.max_output_tokens)
+            .min(budget.max_output_tokens.unwrap_or(u32::MAX))
             .max(target_tokens);
         self.request_fits(
             &self.build_map_messages(units, target_tokens),
@@ -695,7 +694,9 @@ impl LlmSummarizer {
 
         let ratio = budget.target_ratio.max(0.01);
         let max_by_window = ((available as f64) / (1.0 + ratio)).floor() as u32;
-        let max_by_output = ((budget.max_output_tokens as f64) / ratio).floor() as u32;
+        let max_by_output = budget
+            .max_output_tokens
+            .map_or(u32::MAX, |limit| (f64::from(limit) / ratio).floor() as u32);
         let initial_piece_tokens = max_by_window.min(max_by_output).min(max_by_input).max(1);
 
         let mut remaining = unit.text;
@@ -1041,7 +1042,17 @@ impl LlmSummarizer {
             "Executing bounded summarization request"
         );
         let (content, finish_reason) = self
-            .collect_stream_response(messages, max_output_tokens)
+            .collect_stream_response(
+                messages,
+                budget.max_output_tokens.map(|limit| {
+                    if budget.context_window_is_estimate {
+                        limit
+                    } else {
+                        max_output_tokens
+                    }
+                }),
+                (!budget.context_window_is_estimate).then_some(max_output_tokens),
+            )
             .await
             .map_err(|error| {
                 bamboo_compression::types::BudgetError::SummaryGenerationError(format!(
@@ -1462,7 +1473,8 @@ impl LlmSummarizer {
     async fn collect_stream_response(
         &self,
         messages: &[Message],
-        max_output_tokens: u32,
+        max_output_tokens: Option<u32>,
+        model_window_limit: Option<u32>,
     ) -> Result<(String, &'static str), LLMError> {
         let options = LLMRequestOptions {
             session_id: None,
@@ -1473,13 +1485,14 @@ impl LlmSummarizer {
             request_purpose: Some("compression".to_string()),
             cache: None,
         };
-        let completion = CompletionDiagnostics::default();
+        let completion =
+            CompletionDiagnostics::default().with_model_window_limit(model_window_limit);
         let mut stream = scope_completion_diagnostics(
             completion.clone(),
             self.llm.chat_stream_with_options(
                 messages,
                 &[],
-                Some(max_output_tokens.max(1)),
+                max_output_tokens,
                 &self.model,
                 Some(&options),
             ),
@@ -2085,7 +2098,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compatibility_summarizer_uses_the_standard_output_allowance() {
+    async fn compatibility_summarizer_does_not_guess_the_output_allowance() {
         let provider = Arc::new(RequestOptionsCaptureProvider::default());
         let summarizer = LlmSummarizer::new(
             provider.clone(),
@@ -2118,10 +2131,7 @@ mod tests {
             .ceil()
             .max(1.0) as u32;
         assert_eq!(report.target_summary_tokens, expected_target);
-        assert_eq!(
-            captured_max_tokens.as_slice(),
-            [Some(DEFAULT_MAX_OUTPUT_TOKENS); 2],
-        );
+        assert_eq!(captured_max_tokens.as_slice(), [None, None]);
     }
 
     #[test]
@@ -2596,7 +2606,7 @@ mod tests {
                     <= budget.safe_request_tokens(),
                 "every map/reduce request must satisfy the 80% invariant"
             );
-            assert!(*output_tokens <= budget.max_output_tokens);
+            assert!(*output_tokens <= budget.max_output_tokens.unwrap());
         }
         assert!(
             requests.iter().any(|(request, _)| request

@@ -31,7 +31,7 @@ pub(crate) struct FinalEvidenceFrame<'a> {
     pub reasoning_effort: Option<ReasoningEffort>,
     pub timeout_context: &'a StreamTimeoutContext,
     pub cancel_token: &'a CancellationToken,
-    pub max_output_tokens: u32,
+    pub max_output_tokens: Option<u32>,
     pub auxiliary_max_concurrency: usize,
     /// Remaining run allowance, after the final main-model attempt was billed.
     pub token_budget: Option<u64>,
@@ -351,7 +351,8 @@ pub(crate) async fn evaluate_final_evidence(
             );
         }
         Some(remaining) => {
-            u64::from(frame.max_output_tokens).min(remaining - estimated_prompt_tokens) as u32
+            let available = (remaining - estimated_prompt_tokens).min(u64::from(u32::MAX)) as u32;
+            Some(available.min(frame.max_output_tokens.unwrap_or(u32::MAX)))
         }
         None => frame.max_output_tokens,
     };
@@ -392,7 +393,7 @@ pub(crate) async fn evaluate_final_evidence(
         llm.chat_stream_with_options(
             &messages,
             &[schema],
-            Some(max_output_tokens),
+            max_output_tokens,
             frame.model,
             Some(&options),
         ),

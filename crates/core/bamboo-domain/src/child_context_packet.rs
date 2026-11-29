@@ -326,7 +326,9 @@ impl ChildContextBinding {
             || self.payload.required_assignment.trim().is_empty()
             || self.payload.token_budget.as_ref().is_some_and(|budget| {
                 budget.max_context_tokens == 0
-                    || budget.max_output_tokens > budget.max_context_tokens
+                    || budget
+                        .output_token_limit()
+                        .is_some_and(|limit| limit > budget.max_context_tokens)
             })
             || self.payload.background.len() > 8
             || self
@@ -676,21 +678,22 @@ mod tests {
     }
 
     #[test]
-    fn only_actual_host_child_budget_is_bound_and_modified_budget_fails() {
-        let (mut child, mut binding) = binding();
-        child.token_budget = Some(crate::TokenBudget::with_safety_margin(
-            64_000,
-            1024,
-            Default::default(),
-            0,
-        ));
-        let previous = binding.assignment_sha256.clone();
-        binding.bind_host_budget(&child).unwrap();
-        assert_ne!(binding.assignment_sha256, previous);
-        binding.install(&mut child).unwrap();
-        child.messages = vec![binding.assignment_message()];
-        assert!(ChildContextBinding::from_session(&child).unwrap().is_some());
-        child.token_budget.as_mut().unwrap().max_context_tokens = 128_000;
-        assert!(ChildContextBinding::from_session(&child).is_err());
+    fn host_child_budget_is_bound_with_or_without_an_explicit_output_cap() {
+        for budget in [
+            crate::TokenBudget::with_safety_margin(64_000, 1024, Default::default(), 0),
+            crate::TokenBudget::default(),
+        ] {
+            let (mut child, mut binding) = binding();
+            let context = budget.max_context_tokens;
+            child.token_budget = Some(budget);
+            let previous = binding.assignment_sha256.clone();
+            binding.bind_host_budget(&child).unwrap();
+            assert_ne!(binding.assignment_sha256, previous);
+            binding.install(&mut child).unwrap();
+            child.messages = vec![binding.assignment_message()];
+            assert!(ChildContextBinding::from_session(&child).unwrap().is_some());
+            child.token_budget.as_mut().unwrap().max_context_tokens = context + 1;
+            assert!(ChildContextBinding::from_session(&child).is_err());
+        }
     }
 }

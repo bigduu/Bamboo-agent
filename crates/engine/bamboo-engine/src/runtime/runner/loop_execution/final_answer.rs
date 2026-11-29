@@ -44,7 +44,9 @@ pub(super) async fn check(
         reasoning_effort: config.reasoning_effort,
         timeout_context: &timeout,
         cancel_token,
-        max_output_tokens: 8192,
+        max_output_tokens: session
+            .effective_token_budget()
+            .and_then(|budget| budget.output_token_limit()),
         token_budget: config
             .run_budget
             .max_total_tokens
