@@ -204,6 +204,7 @@ async fn refresh_round_boundary_inner(
             config.session_inbox.as_ref(),
             config.guidance_active_run_id.as_deref(),
             execution_id,
+            super::state_bridge::InboxAdmissionBoundary::ProviderTurn,
         )
         .await
     } else {
