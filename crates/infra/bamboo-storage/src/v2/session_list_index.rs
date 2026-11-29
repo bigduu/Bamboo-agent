@@ -495,7 +495,7 @@ impl SessionListIndex {
         self.database.export(true).await.map(|_| ())
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     pub async fn test_sql(&self, sql_text: &'static str) -> io::Result<()> {
         self.database
             .run(move |state| state.connection.execute_batch(sql_text).map_err(sql))

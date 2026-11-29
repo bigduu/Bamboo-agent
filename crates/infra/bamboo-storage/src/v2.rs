@@ -3479,11 +3479,12 @@ impl SessionStoreV2 {
             .await
     }
 
-    #[cfg(test)]
-    async fn fail_index_publication(&self, enabled: bool) -> io::Result<()> {
+    /// Inject a transaction failure at the final session list publication boundary.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub async fn fail_index_publication(&self, enabled: bool) -> io::Result<()> {
         self.session_list_index
             .test_sql(if enabled {
-                "CREATE TRIGGER fail_index_publication BEFORE UPDATE ON index_metadata
+                "CREATE TRIGGER fail_index_publication BEFORE UPDATE OF generation ON index_metadata
              BEGIN SELECT RAISE(ABORT, 'injected index publication failure'); END;"
             } else {
                 "DROP TRIGGER fail_index_publication;"
