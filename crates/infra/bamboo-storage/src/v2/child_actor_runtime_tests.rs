@@ -76,12 +76,12 @@ async fn task_status_update_uses_the_current_native_child_writer() {
             TaskItemStatus::Pending
         );
     }
+    let bound = Arc::new(bound);
     assert_eq!(
-        bound
-            .commit_task_status_updates(&observed, &update, 2)
+        RuntimeSessionPersistence::commit_task_status_updates(&bound, &observed, &update, 11)
             .await
             .unwrap(),
-        Some(8),
+        Some(11),
     );
 
     let observed = bound
@@ -99,10 +99,11 @@ async fn task_status_update_uses_the_current_native_child_writer() {
         .await
         .unwrap();
     update.items[0].status = TaskItemStatus::Completed;
-    assert!(bound
-        .commit_task_status_updates(&observed, &update, 9)
-        .await
-        .is_err());
+    assert!(
+        RuntimeSessionPersistence::commit_task_status_updates(&bound, &observed, &update, 12)
+            .await
+            .is_err()
+    );
     for id in [ROOT, CHILD] {
         let saved = fixture
             .a
@@ -110,7 +111,7 @@ async fn task_status_update_uses_the_current_native_child_writer() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(saved.task_list_version_meta().as_deref(), Some("8"));
+        assert_eq!(saved.task_list_version_meta().as_deref(), Some("11"));
         assert_eq!(
             saved.task_list.unwrap().items[0].status,
             TaskItemStatus::InProgress
