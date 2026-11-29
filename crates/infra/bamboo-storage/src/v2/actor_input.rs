@@ -743,20 +743,33 @@ impl SessionStoreV2 {
                         });
                     }
                 }
-                #[cfg(test)]
-                if let Some(hook) = &hook {
-                    hook.before_readback(&path)?;
-                }
-                let actual = regular_bytes(&path)?;
-                if actual != output.as_ref().unwrap_or(&source.raw).as_bytes() {
-                    return Err(ActorInputCheckpointError::OutcomeUnconfirmed(
-                        io::Error::other("Actor claim seed readback unavailable"),
-                    ));
-                }
-                source.readback(&directory, decode(&actual)?).map_err(|_| {
-                    ActorInputCheckpointError::OutcomeUnconfirmed(io::Error::other(
-                        "Actor claim seed readback unavailable",
-                    ))
+                let readback = (|| -> std::result::Result<_, ActorTranscriptAppendError> {
+                    #[cfg(test)]
+                    if let Some(hook) = &hook {
+                        hook.before_readback(&path)?;
+                    }
+                    let actual = regular_bytes(&path)?;
+                    if actual != output.as_ref().unwrap_or(&source.raw).as_bytes() {
+                        return Err(ActorTranscriptAppendError::PrefixConflict);
+                    }
+                    source.readback(&directory, decode(&actual)?)
+                })();
+                // At this point an output implies the physical replacement
+                // succeeded. Confirmation can also be a read-only replay.
+                readback.map_err(|error| match (output.is_some(), error) {
+                    (true, ActorTranscriptAppendError::BeforePublication(error)) => {
+                        ActorInputCheckpointError::OutcomeUnconfirmed(error)
+                    }
+                    (true, error) => {
+                        ActorInputCheckpointError::OutcomeUnconfirmed(io::Error::other(error))
+                    }
+                    (false, ActorTranscriptAppendError::BeforePublication(error)) => {
+                        ActorInputCheckpointError::BeforePublication(error)
+                    }
+                    (false, ActorTranscriptAppendError::PrefixConflict) => {
+                        ActorInputCheckpointError::PrefixConflict
+                    }
+                    (false, error) => error.into(),
                 })
             })();
             Ok(operation)
