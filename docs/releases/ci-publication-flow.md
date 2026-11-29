@@ -278,6 +278,8 @@ same version using its retained native outputs.
 
 The desktop runtime consumer listens for the successful original `Publish Crate` workflow on protected Dev. A frozen v3 source with `browser-runtime/desktop.lock.json` opts into native desktop runtime packaging. The consumer authenticates the original executable manifest, packs the runtime for each of the five targets, and retains each archive before publication. The protected `bamboo-release` job verifies the original build outputs and uploads `bamboo-desktop-browser-runtimes-v1.json` after all five archives have been verified at the exact Bamboo release tag. The manifest binds the source and executable manifest SHA-256.
 
+When the frozen lock sets `publishDetachedReceipts`, the updated publisher also exposes each archive's exact `receipt.json` bytes as `bamboo-browser-runtime-v1-<target>.receipt.json` before the companion manifest. The existing manifest digest authenticates these bytes. Desktop clients can compare the receipt's runtime file inventory with a local installation before downloading the archive. A companion manifest already published by an older controller can be verified with its original five archives.
+
 Recover a publication failure by retrying the failed jobs of the same browser runtime workflow. Archives already verified by a successful pack step must be recovered from the original transport. This workflow uses the published executable release as its input and leaves its original asset digests and receipts intact.
 
 The frozen source selects the native executable contract. The five-target v3

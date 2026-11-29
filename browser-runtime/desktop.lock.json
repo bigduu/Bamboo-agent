@@ -1,5 +1,6 @@
 {
   "schemaVersion": 1,
+  "publishDetachedReceipts": true,
   "nodeVersion": "24.21.0",
   "playwrightCoreVersion": "1.62.1",
   "playwrightCoreIntegrity": "sha512-wPYSwEBJY9GHraISXqyqtx0na0LpO3XEX7jNDhntbex7tzUS7kLnZsOlFruFJB4Hi/rhDMjXGqHewDZ68nYZVw==",
