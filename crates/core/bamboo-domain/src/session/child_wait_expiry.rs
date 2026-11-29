@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    AgentRuntimeState, ConversationGenerationError, Session, SessionInboxReceipt,
+    AgentRuntimeState, AgentStatusState, ConversationGenerationError, Session, SessionInboxReceipt,
     SessionMessageBody, SessionMessageContent, SessionMessageEnvelope, SessionMessageId,
     SessionMessageKind, SessionMessageSource, SessionProviderMessage, SessionRuntimeInstruction,
     WaitingForChildrenState,
@@ -149,17 +149,30 @@ impl CommittedChildWaitExpiry {
         envelope: &SessionMessageEnvelope,
         generation: u64,
     ) -> bool {
-        Self::from_session(session).is_some_and(|proof| {
-            proof.generation == generation
-                && proof.id == envelope.id
-                && proof.expiry.envelope(&session.id).ok().as_ref() == Some(envelope)
-                && session.last_run_status().as_deref() == Some("suspended")
-                && session.agent_runtime_state.as_ref().is_some_and(|runtime| {
-                    runtime.run_id == proof.expiry.run_id
-                        && runtime.waiting_for_children.is_none()
-                        && runtime.waiting_for_bash.is_none()
-                })
-        })
+        session
+            .agent_runtime_state
+            .as_ref()
+            .and_then(|runtime| Self::awaiting_startup(session, runtime))
+            .is_some_and(|proof| {
+                proof.generation == generation
+                    && proof.id == envelope.id
+                    && proof.expiry.envelope(&session.id).ok().as_ref() == Some(envelope)
+            })
+    }
+
+    /// The expiry commit leaves a suspended index entry with an idle control
+    /// plane. A later suspension can share the same runtime run ID.
+    pub fn awaiting_startup(session: &Session, runtime: &AgentRuntimeState) -> Option<Self> {
+        if session.last_run_status().as_deref() != Some("suspended")
+            || session.metadata.contains_key("runtime.suspend_reason")
+            || runtime.status != AgentStatusState::Idle
+            || runtime.suspension.is_some()
+            || runtime.waiting_for_children.is_some()
+            || runtime.waiting_for_bash.is_some()
+        {
+            return None;
+        }
+        Self::from_session(session).filter(|proof| proof.expiry.run_id == runtime.run_id)
     }
 
     pub fn from_session(session: &Session) -> Option<Self> {
