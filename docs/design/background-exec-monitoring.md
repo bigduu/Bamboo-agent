@@ -57,8 +57,15 @@ against that durable state before saving a runner's older snapshot. Exact retrie
 completion never invokes legacy Bash PostToolUse hooks a second time.
 
 The existing shell-wait backstop covers completion during suspension finalization
-and re-arms after Host restart. It checks the captured handles rather than the
-legacy Bash-only registry listing. Losing a live handle or reaching the wait
+and re-arms after Host restart. If the session still records a background shell
+suspension and its wait is missing, startup and periodic reconciliation restore
+the wait using its saved exec handle or the session's live legacy Bash shells.
+When no handle can be recovered, the reconciler allows one sweep interval for
+the wait to settle, then resumes with an unconfirmed outcome notice. An
+ordinary Root commits that notice through its reserved, bound continuation.
+The commit checks the original wait and honors any previously recorded Stop.
+
+The backstop checks the captured handles. Losing a live handle or reaching the wait
 ceiling is an unknown outcome; the recovery notice requests a real status check
 with `write_stdin` and does not authorize replaying the command. Host restart does
 not reconstruct an OS process. Unread terminal output retains its existing
