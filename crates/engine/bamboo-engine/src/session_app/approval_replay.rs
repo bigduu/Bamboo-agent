@@ -11,7 +11,7 @@ use bamboo_agent_core::tools::{
     RetainedToolExecution, ToolCall, ToolExecutionSessionFlags, ToolExecutor, ToolResult,
     PENDING_TOOL_OPERATION_METADATA_KEY,
 };
-use bamboo_agent_core::{AgentError, PendingQuestionSource, Session};
+use bamboo_agent_core::{AgentError, Message, PendingQuestionSource, Role, Session};
 use bamboo_domain::{
     permission_request_generation, AgentRuntimeState, PermissionMode,
     SESSION_COORDINATION_TOOL_NAME,
@@ -23,6 +23,7 @@ use bamboo_tools::permission::{
 use serde::{Deserialize, Serialize};
 
 const PERMISSION_REPLAY_APPROVALS_METADATA_KEY: &str = "permission.replay_approvals.v1";
+const MAX_REPLAY_APPROVALS: usize = 64;
 
 /// Original host dispatch, retained through result application without reading
 /// a possibly replaced Session or trusting the tool's display payload.
@@ -117,6 +118,8 @@ impl PermissionReplayOrigin {
 struct PermissionReplayApproval {
     request: PermissionRequest,
     decision: PermissionDecision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    decided_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -544,6 +547,50 @@ fn validate_replay_approval(
     Ok(())
 }
 
+/// A later permission gate on the same tool result proves that its earlier
+/// decision entered continuation. Legacy entries retain the decision without
+/// its original timestamp.
+pub fn read_reparked_permission_decision(
+    session: &Session,
+    message: &Message,
+    request_id: &str,
+    generation: &str,
+) -> Option<(
+    PermissionDecisionKind,
+    Option<chrono::DateTime<chrono::Utc>>,
+)> {
+    if message.role != Role::Tool
+        || message.tool_call_id.as_deref() != Some(request_id)
+        || permission_request_generation(message)?.as_str() == generation
+    {
+        return None;
+    }
+    let approvals = Vec::<PermissionReplayApproval>::deserialize(
+        message
+            .metadata
+            .as_ref()?
+            .get(PERMISSION_REPLAY_APPROVALS_METADATA_KEY)?,
+    )
+    .ok()?;
+    if approvals.len() > MAX_REPLAY_APPROVALS {
+        return None;
+    }
+    let mut matches = approvals
+        .into_iter()
+        .filter(|approval| approval.request.request_generation == generation);
+    let approval = matches.next()?;
+    if matches.next().is_some()
+        || matches!(
+            approval.decision.decision,
+            PermissionDecisionKind::DenyOnce | PermissionDecisionKind::DenySession
+        )
+    {
+        return None;
+    }
+    validate_replay_approval(session, request_id, &approval).ok()?;
+    Some((approval.decision.decision, approval.decided_at))
+}
+
 fn selected_replay_matcher(
     approval: &PermissionReplayApproval,
 ) -> Result<bamboo_tools::permission::PermissionMatcher, AgentError> {
@@ -686,8 +733,9 @@ fn validated_replay_approvals(
     approvals.push(PermissionReplayApproval {
         request,
         decision: receipt.decision,
+        decided_at: Some(receipt.decided_at),
     });
-    if approvals.len() > 64 {
+    if approvals.len() > MAX_REPLAY_APPROVALS {
         return Err(AgentError::Tool(
             "permission replay approval ledger exceeded its safety bound".into(),
         ));
@@ -862,6 +910,7 @@ pub fn repark_permission_replay(
     let old_approval = PermissionReplayApproval {
         request: old_request,
         decision: old_receipt.decision,
+        decided_at: Some(old_receipt.decided_at),
     };
     validate_replay_approval(session, target.tool_call.id.as_str(), &old_approval)?;
 
@@ -892,10 +941,12 @@ pub fn repark_permission_replay(
             ))
         })?
         .unwrap_or_default();
-    if !approvals.iter().any(|approval| approval == &old_approval) {
+    if !approvals.iter().any(|approval| {
+        approval.request == old_approval.request && approval.decision == old_approval.decision
+    }) {
         approvals.push(old_approval);
     }
-    if approvals.len() > 64 {
+    if approvals.len() > MAX_REPLAY_APPROVALS {
         return Err(AgentError::Tool(
             "permission replay approval ledger exceeded its safety bound".to_string(),
         ));
@@ -929,6 +980,7 @@ pub fn repark_permission_replay(
         serde_json::to_value(&new_request).expect("permission request serializes"),
     );
     object.remove("permission_decision_receipt");
+    object.remove(bamboo_domain::PERMISSION_CONTINUATION_CLAIM_KEY);
     object.insert(
         bamboo_domain::PERMISSION_REPARKED_AT_KEY.into(),
         serde_json::json!(chrono::Utc::now()),
@@ -951,6 +1003,7 @@ pub fn repark_permission_replay(
         .metadata
         .remove(crate::session_app::respond::PERMISSION_REEXECUTE_GENERATION_METADATA_KEY);
     for stale_resume_marker in [
+        bamboo_domain::PENDING_PERMISSION_CONTINUATION_KEY,
         "clarification_resume_pending",
         "conclusion_with_options_resume_pending",
         "execute.startup_handoff_at",
@@ -1858,6 +1911,13 @@ mod tests {
         );
         let target =
             find_permission_replay_target(&session, "call-1", Some("generation-1")).unwrap();
+        let first_decided_at = message_permission_contract(&session, &target)
+            .unwrap()
+            .1
+            .decided_at;
+        let first_occurrence =
+            bamboo_domain::latest_response_occurrence(&session, "call-1").unwrap();
+        assert!(first_occurrence.record_continuation_claim(&mut session));
         let next_request = permission_request(
             &session.id,
             "generation-2",
@@ -1926,6 +1986,42 @@ mod tests {
             );
         let target =
             find_permission_replay_target(&session, "call-1", Some("generation-2")).unwrap();
+        let result = session.messages.last().unwrap();
+        assert!(result
+            .metadata
+            .as_ref()
+            .unwrap()
+            .get(bamboo_domain::PERMISSION_CONTINUATION_CLAIM_KEY)
+            .is_none());
+        assert_eq!(
+            read_reparked_permission_decision(&session, result, "call-1", "generation-1"),
+            Some((PermissionDecisionKind::AllowOnce, Some(first_decided_at)))
+        );
+        assert_eq!(
+            read_reparked_permission_decision(&session, result, "call-1", "generation-2"),
+            None
+        );
+        let mut legacy = session.clone();
+        let metadata = legacy
+            .messages
+            .last_mut()
+            .unwrap()
+            .metadata
+            .as_mut()
+            .unwrap();
+        metadata[PERMISSION_REPLAY_APPROVALS_METADATA_KEY][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("decided_at");
+        assert_eq!(
+            read_reparked_permission_decision(
+                &legacy,
+                legacy.messages.last().unwrap(),
+                "call-1",
+                "generation-1"
+            ),
+            Some((PermissionDecisionKind::AllowOnce, None))
+        );
         let restarted = PermissionConfig::new();
         restore_permission_replay_authorization(&restarted, &session, &target, "multi_context")
             .unwrap();

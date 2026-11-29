@@ -1,12 +1,12 @@
 //! Pending user-work / resume-marker helpers.
 
 use bamboo_agent_core::{Message, Role};
-use bamboo_domain::Session;
+use bamboo_domain::{
+    Session, CLARIFICATION_RESUME_PENDING_KEY, CONCLUSION_WITH_OPTIONS_RESUME_PENDING_KEY,
+    PENDING_PERMISSION_CONTINUATION_KEY,
+};
 use chrono::{DateTime, SecondsFormat, Utc};
 
-pub(crate) const CLARIFICATION_RESUME_PENDING_KEY: &str = "clarification_resume_pending";
-pub(crate) const CONCLUSION_WITH_OPTIONS_RESUME_PENDING_KEY: &str =
-    "conclusion_with_options_resume_pending";
 const STARTUP_HANDOFF_AT_KEY: &str = "execute.startup_handoff_at";
 
 /// Persist the start of a chat-to-execute or resume-to-run handoff.
@@ -74,6 +74,7 @@ pub(crate) fn is_paced_loop_iteration_message(message: &Message) -> bool {
 }
 
 pub fn consume_pending_clarification_resume(session: &mut Session) {
+    session.metadata.remove(PENDING_PERMISSION_CONTINUATION_KEY);
     session.metadata.remove(CLARIFICATION_RESUME_PENDING_KEY);
     session
         .metadata
