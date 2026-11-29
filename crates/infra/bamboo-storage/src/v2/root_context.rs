@@ -805,7 +805,7 @@ impl SessionStoreV2 {
         let bytes = fs::read(runtime)
             .await
             .map_err(|error| conflict(error.to_string()))?;
-        let current: Session = serde_json::from_slice(&bytes)
+        let mut current: Session = serde_json::from_slice(&bytes)
             .map_err(|error| conflict(format!("invalid canonical runtime: {error}")))?;
         incoming
             .check_conversation_generation(&current)
@@ -848,6 +848,9 @@ impl SessionStoreV2 {
                 .map_err(|error| conflict(error.to_string()))?;
             Self::validate_root_tool_authority_pair(&RootToolAuthorityMain::from(&main), &current)?;
         }
+        session_metadata::overlay(&directory, &mut current)
+            .await
+            .map_err(|error| conflict(error.to_string()))?;
         if incoming.metadata_version < current.metadata_version {
             return Err(conflict(
                 "metadata revision regressed; reload before saving",

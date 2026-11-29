@@ -113,12 +113,15 @@ GET/POST replay performs only strict authoritative/index/cache reconciliation;
 it never republishes workspace or `SessionCreated` projections and never
 replaces a newer live cache Arc.
 
-`sessions-index.sqlite3` stores the session list using WAL. Each transaction
-commits before the process updates its in-memory list. The store imports
-`sessions.json` on first open and records a resumable rebuild marker for old
-or corrupt imports. The rebuild scans the canonical session files under
-lifecycle locks. A fixed cross-process file claim serializes compatibility
-exports of `sessions.json` after the index has been idle and at server shutdown.
+`sessions-index.sqlite3` records Session locations using WAL. Creation, deletion
+and location repairs commit before the in-memory list changes. Run checkpoints
+refresh the in-memory row from the committed Session. Per-Session presentation
+changes use `metadata.json` alongside `session.json` and `runtime.json`. A store
+can reconstruct the list fields from those files and refresh entries changed by
+another process. The store imports `sessions.json` on first open and uses a
+resumable rebuild marker for old or corrupt imports. A fixed cross-process
+claim serializes `sessions.json` compatibility exports after the directory has
+been idle and at server shutdown.
 
 Account-journal sequence allocation and append are also serialized across
 processes. The writer resumes the newest underfilled journal, truncates a torn

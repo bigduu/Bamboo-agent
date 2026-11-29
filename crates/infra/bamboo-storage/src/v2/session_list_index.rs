@@ -4,11 +4,13 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
+use bamboo_domain::SessionKind;
 use chrono::{DateTime, Utc};
 use fs2::FileExt;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, Mutex, RwLock};
 
 use super::{
@@ -35,6 +37,7 @@ pub(super) struct SessionListIndex {
 struct Database {
     connection: Arc<Mutex<DatabaseState>>,
     directory: PathBuf,
+    cache: Cache,
 }
 
 #[derive(Debug)]
@@ -59,7 +62,7 @@ pub(super) struct Write<T> {
 }
 
 enum Change {
-    Entry(String, Option<Box<SessionIndexEntry>>),
+    Entry(String, Option<Box<SessionIndexEntry>>, bool),
     Snapshot(SessionsIndex),
 }
 
@@ -81,8 +84,41 @@ fn sql(error: rusqlite::Error) -> io::Error {
     io::Error::other(IndexError::Sql(error))
 }
 
+#[derive(Serialize, Deserialize)]
+struct Location {
+    id: String,
+    kind: SessionKind,
+    rel_path: String,
+    root_session_id: String,
+    parent_session_id: Option<String>,
+    spawn_depth: u32,
+    created_at: DateTime<Utc>,
+}
+
+impl From<Location> for SessionIndexEntry {
+    fn from(location: Location) -> Self {
+        Self {
+            id: location.id,
+            kind: location.kind,
+            rel_path: location.rel_path,
+            root_session_id: location.root_session_id,
+            parent_session_id: location.parent_session_id,
+            spawn_depth: location.spawn_depth,
+            created_at: location.created_at,
+            updated_at: location.created_at,
+            last_activity_at: location.created_at,
+            title_generated: true,
+            ..Self::default()
+        }
+    }
+}
+
 fn decode_entry(payload: &str) -> io::Result<SessionIndexEntry> {
-    serde_json::from_str(payload).map_err(|error| io::Error::other(IndexError::Entry(error)))
+    // Existing databases may carry a rich legacy snapshot. New records carry
+    // only the fields needed to locate the Session and its Root.
+    serde_json::from_str::<SessionIndexEntry>(payload)
+        .or_else(|_| serde_json::from_str::<Location>(payload).map(Into::into))
+        .map_err(|error| io::Error::other(IndexError::Entry(error)))
 }
 
 fn is_corrupt(error: &io::Error) -> bool {
@@ -150,6 +186,7 @@ fn load_snapshot(connection: &Connection, header: &Header) -> io::Result<Session
         updated_at: header.updated_at,
         rebuild_in_progress: header.rebuild_in_progress,
         sessions,
+        projected_at: Default::default(),
     })
 }
 
@@ -164,6 +201,15 @@ fn load_entry(connection: &Connection, id: &str) -> io::Result<Option<SessionInd
 }
 
 fn write_entry(connection: &Connection, id: &str, entry: &SessionIndexEntry) -> io::Result<()> {
+    let location = Location {
+        id: entry.id.clone(),
+        kind: entry.kind,
+        rel_path: entry.rel_path.clone(),
+        root_session_id: entry.root_session_id.clone(),
+        parent_session_id: entry.parent_session_id.clone(),
+        spawn_depth: entry.spawn_depth,
+        created_at: entry.created_at,
+    };
     connection
         .prepare_cached(
             "INSERT INTO index_entries (id, payload) VALUES (?1, ?2)
@@ -171,7 +217,7 @@ fn write_entry(connection: &Connection, id: &str, entry: &SessionIndexEntry) -> 
              WHERE index_entries.payload <> excluded.payload",
         )
         .map_err(sql)?
-        .execute(params![id, serde_json::to_string(entry)?])
+        .execute(params![id, serde_json::to_string(&location)?])
         .map_err(sql)?;
     Ok(())
 }
@@ -389,8 +435,10 @@ fn open_database(directory: &Path, rebuild: bool) -> io::Result<(Connection, Ses
         tx.execute("UPDATE index_metadata SET rebuilding = 1 WHERE id = 1", [])
             .map_err(sql)?;
     }
-    tx.pragma_update(None, "user_version", SCHEMA_VERSION)
-        .map_err(sql)?;
+    if schema != SCHEMA_VERSION {
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+            .map_err(sql)?;
+    }
     tx.commit().map_err(sql)?;
     Ok((connection, index, generation))
 }
@@ -414,11 +462,12 @@ impl Database {
         let path = self.directory.join("sessions.json");
         let claim = lock_index_file_exclusive_at(&self.directory).await?;
         let missing = !tokio::fs::try_exists(&path).await?;
+        let cache = self.cache.clone();
         let export = self
             .run(move |state| {
                 let tx = state.connection.transaction().map_err(sql)?;
                 let current = header(&tx)?;
-                if !missing && current.generation == current.exported_generation {
+                if !force && !missing && current.generation == current.exported_generation {
                     return Ok(Export::Clean);
                 }
                 if !force
@@ -429,7 +478,8 @@ impl Database {
                 {
                     return Ok(Export::Busy);
                 }
-                let index = load_snapshot(&tx, &current)?;
+                let mut index = load_snapshot(&tx, &current)?;
+                index.retain_projections(&cache.blocking_read());
                 Ok(Export::Snapshot(current.generation, index))
             })
             .await?;
@@ -449,8 +499,8 @@ impl Database {
             state
                 .connection
                 .execute(
-                    "UPDATE index_metadata SET exported_generation = MAX(exported_generation, ?1)
-                 WHERE id = 1",
+                    "UPDATE index_metadata SET exported_generation = ?1
+                 WHERE id = 1 AND exported_generation < ?1",
                     [generation],
                 )
                 .map_err(sql)?;
@@ -476,6 +526,7 @@ impl SessionListIndex {
         let database = Arc::new(Database {
             connection: Arc::new(Mutex::new(connection)),
             directory: directory.to_owned(),
+            cache: cache.clone(),
         });
         let (changed, receiver) = mpsc::channel(1);
         tokio::spawn(export_when_idle(Arc::downgrade(&database), receiver));
@@ -502,20 +553,83 @@ impl SessionListIndex {
             .await
     }
 
-    pub async fn refresh(&self) -> io::Result<()> {
+    pub async fn refresh(&self) -> io::Result<Vec<SessionIndexEntry>> {
         let cache = self.cache.clone();
         self.database
             .run(move |state| {
                 let tx = state.connection.transaction().map_err(sql)?;
                 let current = header(&tx)?;
+                let mut cached = cache.blocking_write();
                 if current.generation != state.cached_generation {
-                    let index = load_snapshot(&tx, &current)?;
-                    *cache.blocking_write() = index;
+                    let mut index = load_snapshot(&tx, &current)?;
+                    index.retain_projections(&cached);
+                    *cached = index;
                     state.cached_generation = current.generation;
                 }
-                Ok(())
+                Ok(cached
+                    .sessions
+                    .values()
+                    .filter(|entry| !cached.projected_at.contains_key(&entry.id))
+                    .cloned()
+                    .collect())
             })
             .await
+    }
+
+    /// Publish display and activity fields with an existing, unchanged
+    /// placement. Only membership and placement changes need a WAL commit.
+    pub async fn publish_existing(
+        &self,
+        mut entry: SessionIndexEntry,
+        preserve_newer: bool,
+        observed_at: SystemTime,
+        keep_cached_hint: bool,
+    ) -> Option<SessionIndexEntry> {
+        let mut index = self.cache.write().await;
+        let projected_at = index.projected_at.get(&entry.id).copied();
+        let newer_projection = projected_at.is_some_and(|current| current > observed_at);
+        let Some(cached) = index.sessions.get_mut(&entry.id) else {
+            return Some(entry);
+        };
+        if !cached.same_location(&entry) {
+            return Some(entry);
+        }
+        let id = entry.id.clone();
+        if !preserve_newer
+            || (!newer_projection
+                && (projected_at.is_none() || cached.updated_at <= entry.updated_at))
+        {
+            if keep_cached_hint && entry.material_notification_hint.is_none() {
+                entry.material_notification_hint = cached.material_notification_hint.take();
+            }
+            *cached = entry;
+        }
+        if !newer_projection {
+            index.projected_at.insert(id, observed_at);
+        }
+        None
+    }
+
+    pub async fn edit_cached<T>(
+        &self,
+        id: &str,
+        edit: impl FnOnce(&mut SessionIndexEntry) -> T,
+    ) -> Option<T> {
+        let mut cache = self.cache.write().await;
+        let result = edit(cache.sessions.get_mut(id)?);
+        cache.projected_at.insert(id.to_owned(), SystemTime::now());
+        Some(result)
+    }
+
+    pub async fn finish_projection_attempt(&self, location: &SessionIndexEntry, at: SystemTime) {
+        let mut cache = self.cache.write().await;
+        if cache
+            .sessions
+            .get(&location.id)
+            .is_some_and(|entry| entry.same_location(location))
+        {
+            cache.projected_at.entry(location.id.clone()).or_insert(at);
+        }
     }
 
     pub async fn entry(&self, id: &str) -> io::Result<Option<SessionIndexEntry>> {
@@ -531,18 +645,35 @@ impl SessionListIndex {
         guards: Option<Arc<dyn Send + Sync>>,
         edit: impl FnOnce(&mut Option<SessionIndexEntry>) -> io::Result<T> + Send + 'static,
     ) -> io::Result<Write<T>> {
+        let cache = self.cache.clone();
         self.write(guards, move |tx, _| {
-            let mut entry = load_entry(tx, &id)?;
+            let previous = load_entry(tx, &id)?;
+            let mut entry = previous.as_ref().map(|placement| {
+                cache
+                    .blocking_read()
+                    .sessions
+                    .get(&id)
+                    .filter(|cached| placement.same_location(cached))
+                    .unwrap_or(placement)
+                    .clone()
+            });
             let result = edit(&mut entry)?;
-            if let Some(entry) = &entry {
-                write_entry(tx, &id, entry)?;
-            } else {
-                tx.prepare_cached("DELETE FROM index_entries WHERE id = ?1")
-                    .map_err(sql)?
-                    .execute([&id])
-                    .map_err(sql)?;
+            let moved = match (&previous, &entry) {
+                (Some(previous), Some(entry)) => !previous.same_location(entry),
+                (None, None) => false,
+                _ => true,
+            };
+            if moved {
+                if let Some(entry) = &entry {
+                    write_entry(tx, &id, entry)?;
+                } else {
+                    tx.prepare_cached("DELETE FROM index_entries WHERE id = ?1")
+                        .map_err(sql)?
+                        .execute([&id])
+                        .map_err(sql)?;
+                }
             }
-            Ok((result, Change::Entry(id, entry.map(Box::new))))
+            Ok((result, Change::Entry(id, entry.map(Box::new), moved)))
         })
         .await
     }
@@ -551,12 +682,14 @@ impl SessionListIndex {
         &self,
         edit: impl FnOnce(&mut SessionsIndex) -> io::Result<T> + Send + 'static,
     ) -> io::Result<Write<T>> {
+        let cache = self.cache.clone();
         self.write(None, move |tx, current| {
             let mut index = load_snapshot(tx, current)?;
-            let old_ids: Vec<_> = index.sessions.keys().cloned().collect();
+            index.retain_projections(&cache.blocking_read());
+            let old_entries = index.sessions.clone();
             let result = edit(&mut index)?;
-            for id in old_ids {
-                if !index.sessions.contains_key(&id) {
+            for id in old_entries.keys() {
+                if !index.sessions.contains_key(id) {
                     tx.prepare_cached("DELETE FROM index_entries WHERE id = ?1")
                         .map_err(sql)?
                         .execute([id])
@@ -564,7 +697,12 @@ impl SessionListIndex {
                 }
             }
             for (id, entry) in &index.sessions {
-                write_entry(tx, id, entry)?;
+                if !old_entries
+                    .get(id)
+                    .is_some_and(|previous| previous.same_location(entry))
+                {
+                    write_entry(tx, id, entry)?;
+                }
             }
             Ok((result, Change::Snapshot(index)))
         })
@@ -592,45 +730,59 @@ impl SessionListIndex {
                 let held = Instant::now();
                 let mut current = header(&tx)?;
                 let needs_refresh = current.generation != state.cached_generation;
-                let (result, mut change) = operation(&tx, &current)?;
-                current.generation += 1;
-                current.updated_at = Utc::now();
+                let (result, change) = operation(&tx, &current)?;
                 if let Change::Snapshot(index) = &change {
                     current.version = index.version;
                     current.rebuild_in_progress = index.rebuild_in_progress;
                 }
-                tx.execute(
-                    "UPDATE index_metadata SET version=?1, updated_at=?2, rebuilding=?3,
-                 generation=?4 WHERE id=1",
-                    params![
-                        current.version,
-                        current.updated_at,
-                        current.rebuild_in_progress,
-                        current.generation
-                    ],
-                )
-                .map_err(sql)?;
-                if needs_refresh && matches!(change, Change::Entry(..)) {
-                    change = Change::Snapshot(load_snapshot(&tx, &current)?);
+                let changed_catalog = !matches!(change, Change::Entry(_, _, false));
+                if changed_catalog {
+                    current.generation += 1;
+                    current.updated_at = Utc::now();
+                    tx.execute(
+                        "UPDATE index_metadata SET version=?1, updated_at=?2, rebuilding=?3,
+                     generation=?4 WHERE id=1",
+                        params![
+                            current.version,
+                            current.updated_at,
+                            current.rebuild_in_progress,
+                            current.generation
+                        ],
+                    )
+                    .map_err(sql)?;
                 }
+                let refreshed = (needs_refresh && matches!(change, Change::Entry(..)))
+                    .then(|| load_snapshot(&tx, &current))
+                    .transpose()?;
                 tx.commit().map_err(sql)?;
                 let hold = held.elapsed();
 
                 // Commit and the local projection publish in the same owned job,
                 // so cancellation of the waiting caller cannot leave stale cache.
                 let mut index = cache.blocking_write();
+                if let Some(mut refreshed) = refreshed {
+                    refreshed.retain_projections(&index);
+                    *index = refreshed;
+                }
                 match change {
-                    Change::Entry(id, Some(entry)) => {
+                    Change::Entry(id, Some(entry), _) => {
+                        index.projected_at.insert(id.clone(), SystemTime::now());
                         index.sessions.insert(id, *entry);
                     }
-                    Change::Entry(id, None) => {
+                    Change::Entry(id, None, _) => {
                         index.sessions.remove(&id);
+                        index.projected_at.remove(&id);
                     }
-                    Change::Snapshot(snapshot) => *index = snapshot,
+                    Change::Snapshot(mut snapshot) => {
+                        snapshot.retain_projections(&index);
+                        *index = snapshot;
+                    }
                 }
                 index.updated_at = current.updated_at;
                 state.cached_generation = current.generation;
-                let _ = changed.try_send(());
+                if changed_catalog {
+                    let _ = changed.try_send(());
+                }
                 Ok(Write { result, wait, hold })
             })
             .await
@@ -662,10 +814,143 @@ async fn export_when_idle(database: Weak<Database>, mut changes: mpsc::Receiver<
 
 #[cfg(test)]
 mod tests {
-    use bamboo_domain::{Session, Storage};
+    use bamboo_domain::{
+        ActorDirectoryPort, Message, Session, SessionPresentationMutation, Storage,
+    };
 
     use super::super::SessionStoreV2;
     use super::*;
+
+    async fn generation(store: &SessionStoreV2) -> io::Result<i64> {
+        store
+            .session_list_index
+            .database
+            .run(|state| Ok(header(&state.connection)?.generation))
+            .await
+    }
+
+    #[tokio::test]
+    async fn checkpoints_and_metadata_edits_leave_the_existing_catalog_row_untouched(
+    ) -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let store = SessionStoreV2::new(home.path().to_owned()).await?;
+        let before_create = generation(&store).await?;
+        let mut root = Session::new("catalog-root", "model");
+        store.save_session(&root).await?;
+        assert_eq!(generation(&store).await?, before_create + 1);
+        let child = Session::new_child_of("catalog-child", &root, "model", "fixture");
+        store.save_session(&child).await?;
+        let after_create = generation(&store).await?;
+        assert_eq!(after_create, before_create + 2);
+        let payload: String = store
+            .session_list_index
+            .database
+            .run(|state| {
+                state
+                    .connection
+                    .query_row(
+                        "SELECT payload FROM index_entries WHERE id = 'catalog-root'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(sql)
+            })
+            .await?;
+        let location: serde_json::Value = serde_json::from_str(&payload)?;
+        assert!(location["title"].is_null());
+        assert!(location["message_count"].is_null());
+        let directory = home.path().join("sessions").join(&root.id);
+        assert!(directory
+            .join(super::super::session_metadata::FILE_NAME)
+            .is_file());
+        assert!(directory
+            .join("children")
+            .join(&child.id)
+            .join(super::super::session_metadata::FILE_NAME)
+            .is_file());
+
+        store
+            .ensure_actor(&root.id)
+            .await
+            .map_err(io::Error::other)?;
+        store.fail_index_publication(true).await?;
+        for turn in 0..10 {
+            root.add_message(Message::user(format!("turn {turn}")));
+            store.save_session(&root).await?;
+        }
+
+        let main_path = directory.join("session.json");
+        let runtime_path = directory.join("runtime.json");
+        let main = tokio::fs::read(&main_path).await?;
+        let runtime = tokio::fs::read(&runtime_path).await?;
+        let mut renamed = store.load_session(&root.id).await?.unwrap();
+        renamed.title = "Independent title file".into();
+        renamed.title_generated = true;
+        renamed.title_version += 1;
+        renamed.metadata_version += 1;
+        renamed.updated_at = Utc::now();
+        let committed = store
+            .save_presentation_metadata_committed(&renamed, SessionPresentationMutation::Title)
+            .await?;
+        store
+            .validate_presentation_metadata_observations(&committed)
+            .await?;
+        assert_eq!(tokio::fs::read(&main_path).await?, main);
+        assert_eq!(tokio::fs::read(&runtime_path).await?, runtime);
+        assert_eq!(generation(&store).await?, after_create);
+        assert_eq!(
+            store.get_index_entry(&root.id).await.unwrap().title,
+            renamed.title
+        );
+        store.fail_index_publication(false).await?;
+        store.flush_search_index().await;
+        drop(store);
+
+        let reopened = SessionStoreV2::new(home.path().to_owned()).await?;
+        let restored = reopened.get_index_entry(&root.id).await.unwrap();
+        assert_eq!(restored.title, renamed.title);
+        assert_eq!(restored.message_count, 10);
+        assert_eq!(
+            reopened.load_session(&root.id).await?.unwrap().title,
+            renamed.title
+        );
+        assert_eq!(generation(&reopened).await?, after_create);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn external_metadata_edit_refreshes_the_existing_reader_without_a_catalog_write(
+    ) -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let writer = SessionStoreV2::new(home.path().to_owned()).await?;
+        let mut root = Session::new("external-metadata-edit", "model");
+        writer.save_session(&root).await?;
+        let reader = SessionStoreV2::new(home.path().to_owned()).await?;
+        let initial_generation = generation(&writer).await?;
+        root.title = "Updated in another store".into();
+        root.title_version += 1;
+        root.metadata_version += 1;
+        root.title_generated = true;
+        root.updated_at = Utc::now();
+        writer.save_manual_title(&root).await?;
+        assert_eq!(generation(&writer).await?, initial_generation);
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                if reader
+                    .list_index_entries()
+                    .await
+                    .iter()
+                    .any(|entry| entry.title == root.title)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .map_err(io::Error::other)?;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn corrupt_sqlite_index_recovers_sessions_and_preserves_the_damaged_file(

@@ -448,11 +448,12 @@ mod supported {
         let bytes = directory
             .read_main_section(budget)?
             .ok_or(Error::InconsistentAuthority)?;
-        let main = super::super::compact_main::decode_v1_section(&bytes, budget.limits.file_bytes)
-            .map_err(|_| Error::InconsistentAuthority)?
-            .into_snapshot_session();
+        let mut main =
+            super::super::compact_main::decode_v1_section(&bytes, budget.limits.file_bytes)
+                .map_err(|_| Error::InconsistentAuthority)?
+                .into_snapshot_session();
         let side_bytes = directory.read(RUNTIME_SIDECAR_FILE, budget.limits.file_bytes, budget)?;
-        let side = side_bytes
+        let mut side = side_bytes
             .as_ref()
             .map(|bytes| decode::<Identity>(bytes).map(Identity::session))
             .transpose()?;
@@ -507,6 +508,19 @@ mod supported {
                     .ok_or(Error::InconsistentAuthority)?;
                 SessionStoreV2::validate_snapshot_supervisor_proof(side, &proof)
                     .map_err(|_| Error::StaleAuthority)?;
+            }
+        }
+        if let Some(bytes) = directory.read(
+            super::super::session_metadata::FILE_NAME,
+            budget.limits.file_bytes,
+            budget,
+        )? {
+            let metadata = decode::<super::super::session_metadata::Presentation>(&bytes)?;
+            metadata
+                .apply(&mut main)
+                .map_err(|_| Error::StaleAuthority)?;
+            if let Some(side) = &mut side {
+                metadata.apply(side).map_err(|_| Error::StaleAuthority)?;
             }
         }
         let metadata_pair_current = side

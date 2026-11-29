@@ -246,10 +246,14 @@ impl Collector {
             let valid = match name {
                 "session.json"
                 | RUNTIME_SIDECAR_FILE
+                | session_metadata::FILE_NAME
                 | "actor-authority.json"
                 | "actor-authority.initialized.json"
                 | SEARCH_INDEX_REVISION_FILE
                 | TOKEN_USAGE_FILE => meta.file_type().is_file(),
+                session_metadata::NOTIFICATION_HINT_FILE => {
+                    kind == SessionKind::Root && meta.file_type().is_file()
+                }
                 "attachments" => meta.file_type().is_dir(),
                 "children" => kind == SessionKind::Root && meta.file_type().is_dir(),
                 root_context::ROOT_TOOL_AUTHORITY_PROOF_FILE

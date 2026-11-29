@@ -7,7 +7,7 @@ use bamboo_domain::{
 };
 use sha2::{Digest, Sha256};
 
-pub(super) const ROOT_OBSERVATION: &str = "runtime.root_writer_observation_v1";
+pub(super) use crate::v2::ROOT_OBSERVATION;
 const PLANNED_UPDATE_COMPLETED: &str = "runtime.planned_update_completed_v1";
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
