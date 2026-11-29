@@ -5,8 +5,9 @@ use super::default_actor_context_tests::DefaultWriteHook;
 use super::*;
 use bamboo_domain::{
     ActorActivationClaim, ActorDirectoryPort, Message, RootActorRuntimeWrite,
-    SessionActivationPolicy, SessionInboxConsumerId, SessionInboxLeaseRequest, SessionInboxLimits,
-    SessionInboxOwnedClaim, SessionInboxPort, SessionMessageEnvelope, Storage,
+    SessionActivationPolicy, SessionInboxConsumerId, SessionInboxError, SessionInboxLeaseRequest,
+    SessionInboxLimits, SessionInboxOwnedClaim, SessionInboxPort, SessionInboxReceipt,
+    SessionMessageEnvelope, Storage,
 };
 use chrono::Duration as LeaseDuration;
 use std::sync::{
@@ -525,6 +526,103 @@ async fn root_claim_lease_expiring_behind_write_lock_leaves_input_available() {
     let claim = f.claim(LeaseDuration::seconds(5)).await;
     f.checkpoint(&claim).await.unwrap();
     assert!(f.raw.was_admitted(ROOT, &f.input.id).await.unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordinary_root_input_lease_starts_after_waiting_for_the_writer() {
+    let f = Fixture::new(LeaseDuration::seconds(30)).await;
+    let write_lock =
+        f.a.acquire_session_write_lock(ROOT, SaveKind::Full)
+            .await
+            .unwrap();
+    let inbox = f.bound.clone();
+    let start = Utc::now();
+    let mut claim = tokio::spawn(async move {
+        inbox
+            .claim_root_input(ROOT, "run-a", None, &SessionInboxConsumerId::new())
+            .await
+    });
+    assert!(tokio::time::timeout(Duration::from_millis(50), &mut claim)
+        .await
+        .is_err());
+    expire(start + LeaseDuration::seconds(5)).await;
+    let released_at = Utc::now();
+    drop(write_lock);
+
+    let claim = tokio::time::timeout(WAIT, claim)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .expect("the queued input remains claimable");
+    assert_eq!(claim.claim.envelope, f.input);
+    assert!(claim.lease.expires_at >= released_at + LeaseDuration::seconds(5));
+    assert!(claim.lease.expires_at <= f.root_expires_at);
+    f.checkpoint(&claim).await.unwrap();
+    assert!(f.raw.was_admitted(ROOT, &f.input.id).await.unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordinary_root_receipt_can_recover_expired_ack_without_appending_twice() {
+    let f = Fixture::new(LeaseDuration::seconds(30)).await;
+    let claim = f.claim(LeaseDuration::seconds(3)).await;
+    let deadline = claim.lease.expires_at;
+    let hook = Arc::new(move |event: &str, path: &Path| {
+        if event == "replace"
+            && path
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|part| part == "admitted")
+        {
+            tokio::runtime::Handle::current().block_on(expire(deadline));
+        }
+        Ok(())
+    });
+    let inbox = f.raw.with_owned_filesystem_hook_for_test(hook);
+    let bound =
+        f.a.bind_root_actor_inbox(&f.owner, Arc::new(inbox))
+            .unwrap();
+    let error =
+        f.a.save_root_actor_input(&f.owner, &f.candidate(&claim), bound, &claim, f.publisher())
+            .await
+            .unwrap_err();
+    assert!(SessionInboxError::is_owned_lease_expired(&error), "{error}");
+    assert!(!f.raw.was_admitted(ROOT, &f.input.id).await.unwrap());
+    let durable = f.b.load_session(ROOT).await.unwrap().unwrap();
+    assert!(durable
+        .messages
+        .iter()
+        .any(|message| bamboo_domain::is_matching_session_message(message, &f.input)));
+
+    let receipt = SessionInboxReceipt {
+        id: f.input.id.clone(),
+        generation: claim.claim.generation,
+    };
+    let consumer = SessionInboxConsumerId::new();
+    let retry = f
+        .bound
+        .claim_root_input(ROOT, "run-a", Some(&receipt), &consumer)
+        .await
+        .unwrap()
+        .expect("retry the exact delivery after expiry");
+    assert!(retry.lease.epoch > claim.lease.epoch);
+    f.checkpoint(&retry).await.unwrap();
+    assert!(f.raw.was_admitted(ROOT, &f.input.id).await.unwrap());
+    assert!(f
+        .bound
+        .claim_root_input(ROOT, "run-a", Some(&receipt), &consumer)
+        .await
+        .unwrap()
+        .is_none());
+    let after = f.b.load_session(ROOT).await.unwrap().unwrap();
+    assert_eq!(
+        after
+            .messages
+            .iter()
+            .filter(|message| bamboo_domain::is_matching_session_message(message, &f.input))
+            .count(),
+        1
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

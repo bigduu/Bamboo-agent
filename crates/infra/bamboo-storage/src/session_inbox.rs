@@ -753,6 +753,12 @@ type ManagedNoticePresentation = fn(
     Option<&str>,
 ) -> Option<bamboo_domain::SessionProviderMessage>;
 
+#[cfg(feature = "test-utils")]
+struct RootAckExpiry {
+    before_receipt: bool,
+    expired: Arc<tokio::sync::Notify>,
+}
+
 /// Filesystem SessionInbox implementation. Clone/share one instance per
 /// runtime so concurrent senders serialize only the small generation/backlog
 /// transaction for their target session.
@@ -771,7 +777,7 @@ pub struct FileSessionInbox {
     #[cfg(any(test, feature = "test-utils"))]
     observer_fault_failure: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(feature = "test-utils")]
-    root_ack_cleanup_expiry: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
+    root_ack_expiry: Arc<Mutex<Option<RootAckExpiry>>>,
     /// Runtime-owned path registry. Clones of this adapter share it, while
     /// independent AppState/SDK runtimes remain fully isolated.
     operation_locks: Arc<Mutex<HashMap<PathBuf, Weak<AsyncMutex<()>>>>>,
@@ -823,7 +829,7 @@ impl FileSessionInbox {
             #[cfg(any(test, feature = "test-utils"))]
             observer_fault_failure: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(feature = "test-utils")]
-            root_ack_cleanup_expiry: Arc::default(),
+            root_ack_expiry: Arc::default(),
             operation_locks: Arc::new(Mutex::new(HashMap::new())),
             scoped_runtime: Arc::new(Mutex::new(None)),
             #[cfg(test)]
@@ -2037,17 +2043,57 @@ impl FileSessionInbox {
     /// Cross the Inbox lease boundary after the next owned Root receipt commits.
     #[cfg(feature = "test-utils")]
     pub fn expire_next_root_ack_cleanup_for_testing(&self) -> Arc<tokio::sync::Notify> {
+        self.expire_next_root_ack_for_testing(false)
+    }
+
+    /// Checkpoint Main, then expire before writing the permanent Root receipt.
+    #[cfg(feature = "test-utils")]
+    pub fn expire_next_root_ack_receipt_for_testing(&self) -> Arc<tokio::sync::Notify> {
+        self.expire_next_root_ack_for_testing(true)
+    }
+
+    #[cfg(feature = "test-utils")]
+    fn expire_next_root_ack_for_testing(&self, before_receipt: bool) -> Arc<tokio::sync::Notify> {
         let expired = Arc::new(tokio::sync::Notify::new());
-        let previous = self
-            .root_ack_cleanup_expiry
-            .lock()
-            .unwrap()
-            .replace(expired.clone());
+        let previous = self.root_ack_expiry.lock().unwrap().replace(RootAckExpiry {
+            before_receipt,
+            expired: expired.clone(),
+        });
         assert!(
             previous.is_none(),
             "a Root ACK expiry fixture is already armed"
         );
         expired
+    }
+
+    #[cfg(feature = "test-utils")]
+    async fn wait_for_root_ack_expiry_for_testing(
+        &self,
+        lease: Option<&StoredLease>,
+        before_receipt: bool,
+    ) {
+        let Some(lease) = lease.filter(|_| self.root_owner.is_some()) else {
+            return;
+        };
+        let expired = {
+            let mut armed = self.root_ack_expiry.lock().unwrap();
+            if armed
+                .as_ref()
+                .is_some_and(|pause| pause.before_receipt == before_receipt)
+            {
+                armed.take().map(|pause| pause.expired)
+            } else {
+                None
+            }
+        };
+        if let Some(expired) = expired {
+            let deadline = lease.expires_at_for_testing();
+            if let Ok(remaining) = (deadline - Utc::now()).to_std() {
+                tokio::time::sleep(remaining + std::time::Duration::from_millis(1)).await;
+            }
+            assert!(Utc::now() >= deadline, "the Inbox lease must have expired");
+            expired.notify_one();
+        }
     }
 
     /// Read the real permanent receipt and validate this envelope's existing
@@ -3841,16 +3887,21 @@ impl FileSessionInbox {
             ))
         })?;
         authority.create_dir(admitted_dir).await.map_err(|error| {
-            SessionInboxError::Storage(format!(
-                "create admitted receipt directory {}: {error}",
-                admitted_dir.display()
-            ))
+            owned::lease_job_error(error, |error| {
+                format!(
+                    "create admitted receipt directory {}: {error}",
+                    admitted_dir.display()
+                )
+            })
         })?;
+        #[cfg(feature = "test-utils")]
+        self.wait_for_root_ack_expiry_for_testing(expected_lease, true)
+            .await;
         authority
             .write(&admitted_path, &receipt)
             .await
             .map_err(|error| {
-                SessionInboxError::Storage(format!("persist admitted receipt: {error}"))
+                owned::lease_job_error(error, |error| format!("persist admitted receipt: {error}"))
             })?;
 
         #[cfg(test)]
@@ -3861,17 +3912,8 @@ impl FileSessionInbox {
         }
 
         #[cfg(feature = "test-utils")]
-        if let Some(lease) = expected_lease.filter(|_| self.root_owner.is_some()) {
-            let expired = self.root_ack_cleanup_expiry.lock().unwrap().take();
-            if let Some(expired) = expired {
-                let deadline = lease.expires_at_for_testing();
-                if let Ok(remaining) = (deadline - Utc::now()).to_std() {
-                    tokio::time::sleep(remaining + std::time::Duration::from_millis(1)).await;
-                }
-                assert!(Utc::now() >= deadline, "the Inbox lease must have expired");
-                expired.notify_one();
-            }
-        }
+        self.wait_for_root_ack_expiry_for_testing(expected_lease, false)
+            .await;
 
         match authority.remove_committed_claim(&cur_path).await {
             Ok(()) => Ok(()),
@@ -4517,7 +4559,14 @@ impl SessionInboxPort for FileSessionInbox {
         let request = request.clone();
         owned::complete_owned(async move {
             inbox
-                .claim_owned_impl(&target, limit, run.as_deref(), &request, None, true)
+                .claim_owned_impl(
+                    &target,
+                    limit,
+                    run.as_deref(),
+                    owned::LeaseTiming::Absolute(&request),
+                    None,
+                    true,
+                )
                 .await
         })
         .await
@@ -4536,7 +4585,14 @@ impl SessionInboxPort for FileSessionInbox {
         let request = request.clone();
         owned::complete_owned(async move {
             inbox
-                .claim_owned_impl(&target, limit, run.as_deref(), &request, None, false)
+                .claim_owned_impl(
+                    &target,
+                    limit,
+                    run.as_deref(),
+                    owned::LeaseTiming::Absolute(&request),
+                    None,
+                    false,
+                )
                 .await
         })
         .await
@@ -4556,7 +4612,51 @@ impl SessionInboxPort for FileSessionInbox {
         let request = request.clone();
         owned::complete_owned(async move {
             inbox
-                .claim_owned_impl(&target, 1, run.as_deref(), &request, Some(&receipt), false)
+                .claim_owned_impl(
+                    &target,
+                    1,
+                    run.as_deref(),
+                    owned::LeaseTiming::Absolute(&request),
+                    Some(&receipt),
+                    false,
+                )
+                .await
+                .map(|mut claims| claims.pop())
+        })
+        .await
+    }
+
+    async fn claim_root_input(
+        &self,
+        target: &str,
+        run: &str,
+        receipt: Option<&SessionInboxReceipt>,
+        consumer: &bamboo_domain::SessionInboxConsumerId,
+    ) -> Result<Option<bamboo_domain::SessionInboxOwnedClaim>, SessionInboxError> {
+        if !self
+            .root_owner
+            .as_ref()
+            .is_some_and(|owner| owner.fence.run_id == run)
+        {
+            return Err(SessionInboxError::InvalidClaim(
+                "Root Inbox run differs from its execution capability".into(),
+            ));
+        }
+        let inbox = self.clone();
+        let target = target.to_owned();
+        let run = run.to_owned();
+        let receipt = receipt.cloned();
+        let consumer = consumer.clone();
+        owned::complete_owned(async move {
+            inbox
+                .claim_owned_impl(
+                    &target,
+                    1,
+                    Some(&run),
+                    owned::LeaseTiming::RootInput(&consumer),
+                    receipt.as_ref(),
+                    false,
+                )
                 .await
                 .map(|mut claims| claims.pop())
         })
