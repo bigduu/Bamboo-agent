@@ -3674,15 +3674,7 @@ impl SessionStoreV2 {
         let directory = self.abs_path_from_rel(&expected);
         if let Some(session) = self.load_session_from_dir(&directory, &location.id).await {
             let mut entry = self.project_index_entry(&session, expected, None).await;
-            let hint = session_metadata::NotificationHint::read(&directory)
-                .await
-                .ok()
-                .flatten()
-                .filter(|hint| hint.created_at == entry.created_at);
-            let keep_cached_hint = hint.is_none();
-            if let Some(hint) = hint {
-                entry.material_notification_hint = hint.receipt_id;
-            }
+            let keep_cached_hint = self.overlay_notification_hint(&session, &mut entry).await;
             let _ = self
                 .session_list_index
                 .publish_existing(entry, true, observed_at, keep_cached_hint)
@@ -3788,7 +3780,9 @@ impl SessionStoreV2 {
         let receipt_id = receipt_id.to_owned();
         session_metadata::NotificationHint {
             created_at,
-            receipt_id: Some(receipt_id.clone()),
+            status: session_metadata::NotificationHintStatus::Pending {
+                receipt_id: receipt_id.clone(),
+            },
         }
         .write(&self.abs_path_from_rel(&entry.rel_path))
         .await?;
@@ -3813,13 +3807,13 @@ impl SessionStoreV2 {
         let _lifecycle = self.lock_session_lifecycle_shared().await?;
         let _task = self.lock_runtime_task_sidecar_shared().await?;
         let _session = self.acquire_session_maintenance_lock(session_id).await?;
-        if !self
+        let Some(session) = self
             .load_authoritative_root_session(session_id)
             .await?
-            .is_some_and(|session| session.created_at == created_at)
-        {
+            .filter(|session| session.created_at == created_at)
+        else {
             return Ok(());
-        }
+        };
         let Some(entry) = self.get_index_entry(session_id).await.filter(|entry| {
             entry.created_at == created_at
                 && entry.kind == SessionKind::Root
@@ -3828,21 +3822,26 @@ impl SessionStoreV2 {
             return Ok(());
         };
         let directory = self.abs_path_from_rel(&entry.rel_path);
+        let canonical = Self::session_material_notification_hint(&session);
         let current = match session_metadata::NotificationHint::read(&directory).await? {
-            Some(hint) if hint.created_at == created_at => hint.receipt_id,
+            Some(hint) if hint.created_at == created_at => hint.project(&session, canonical),
             Some(_) => return Ok(()),
-            None => entry.material_notification_hint,
+            None => entry.material_notification_hint.or(canonical),
         };
         if current.as_deref() == Some(expected_hint) {
             session_metadata::NotificationHint {
                 created_at,
-                receipt_id: None,
+                status: session_metadata::NotificationHintStatus::Retired {
+                    hint: expected_hint.to_owned(),
+                },
             }
             .write(&directory)
             .await?;
             self.session_list_index
                 .edit_cached(session_id, |entry| {
-                    if entry.created_at == created_at {
+                    if entry.created_at == created_at
+                        && entry.material_notification_hint.as_deref() == Some(expected_hint)
+                    {
                         entry.material_notification_hint = None;
                     }
                 })
@@ -6226,19 +6225,23 @@ impl SessionStoreV2 {
         known_has_attachments: Option<bool>,
         guards: Option<Arc<dyn Send + Sync>>,
     ) -> io::Result<()> {
-        let entry = self
+        let mut entry = self
             .project_index_entry(session, rel_path, known_has_attachments)
             .await;
+        // Unmanaged Sessions have no material outcome to reconcile. Their
+        // saves preserve an existing pending hint without touching its file.
+        let keep_cached_hint = entry.material_notification_hint.is_none()
+            || self.overlay_notification_hint(session, &mut entry).await;
         let Some(mut entry) = self
             .session_list_index
-            .publish_existing(entry, preserve_newer, SystemTime::now(), true)
+            .publish_existing(entry, preserve_newer, SystemTime::now(), keep_cached_hint)
             .await
         else {
             return Ok(());
         };
         let session_id = entry.id.clone();
         self.update_index_entry(&session_id, guards, move |row| {
-            if entry.material_notification_hint.is_none() {
+            if keep_cached_hint && entry.material_notification_hint.is_none() {
                 entry.material_notification_hint = row
                     .as_ref()
                     .filter(|previous| previous.created_at == entry.created_at)
@@ -6261,6 +6264,40 @@ impl SessionStoreV2 {
             Ok(())
         })
         .await
+    }
+
+    // False means the durable hint also establishes an explicit retirement,
+    // so an old cached value must not be copied back over this projection.
+    async fn overlay_notification_hint(
+        &self,
+        session: &Session,
+        entry: &mut SessionIndexEntry,
+    ) -> bool {
+        let Some(hint) =
+            session_metadata::NotificationHint::read(&self.abs_path_from_rel(&entry.rel_path))
+                .await
+                .ok()
+                .flatten()
+                .filter(|hint| hint.created_at == entry.created_at)
+        else {
+            return true;
+        };
+        entry.material_notification_hint =
+            hint.project(session, entry.material_notification_hint.take());
+        false
+    }
+
+    fn session_material_notification_hint(session: &Session) -> Option<String> {
+        let outcomes = session
+            .runtime_metadata
+            .as_ref()?
+            .supervised_root_outcomes
+            .as_ref()?;
+        outcomes
+            .facts
+            .iter()
+            .rev()
+            .find_map(|fact| outcomes.material_hint_for(fact))
     }
 
     async fn project_index_entry(
@@ -6343,13 +6380,7 @@ impl SessionStoreV2 {
             .runtime_metadata
             .as_ref()
             .and_then(|metadata| metadata.supervised_root_outcomes.as_ref());
-        let material_notification_hint = outcomes.and_then(|outcomes| {
-            outcomes
-                .facts
-                .iter()
-                .rev()
-                .find_map(|fact| outcomes.material_hint_for(fact))
-        });
+        let material_notification_hint = Self::session_material_notification_hint(session);
         let has_pending_question = session.has_pending_question();
         let pending_material_run = has_pending_question.then(|| {
             outcomes.is_some_and(|outcomes| {

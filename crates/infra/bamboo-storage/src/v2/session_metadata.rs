@@ -122,10 +122,44 @@ impl Presentation {
 #[derive(Serialize, Deserialize)]
 pub(super) struct NotificationHint {
     pub created_at: DateTime<Utc>,
-    pub receipt_id: Option<String>,
+    #[serde(flatten)]
+    pub status: NotificationHintStatus,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub(super) enum NotificationHintStatus {
+    Pending { receipt_id: String },
+    Retired { hint: String },
 }
 
 impl NotificationHint {
+    pub fn project(self, session: &Session, canonical: Option<String>) -> Option<String> {
+        match self.status {
+            NotificationHintStatus::Pending { receipt_id }
+                if !session
+                    .runtime_metadata
+                    .as_ref()
+                    .and_then(|runtime| runtime.supervised_root_outcomes.as_ref())
+                    .is_some_and(|outcomes| {
+                        outcomes.facts.iter().any(|fact| {
+                            fact.inputs
+                                .iter()
+                                .any(|input| input.receipt_id.as_str() == receipt_id)
+                        })
+                    }) =>
+            {
+                Some(receipt_id)
+            }
+            NotificationHintStatus::Retired { hint }
+                if canonical.as_deref() == Some(hint.as_str()) =>
+            {
+                None
+            }
+            _ => canonical,
+        }
+    }
+
     pub async fn read(directory: &Path) -> io::Result<Option<Self>> {
         let path = directory.join(NOTIFICATION_HINT_FILE);
         match fs::symlink_metadata(&path).await {
