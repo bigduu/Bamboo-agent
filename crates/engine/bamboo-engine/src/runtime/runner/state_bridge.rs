@@ -13,6 +13,7 @@ use bamboo_domain::{
     SessionMessageEnvelope, SessionMessageId, SessionMessageKind, SessionMessageSource,
     SessionRuntimeInstruction,
 };
+use bamboo_storage::ChildOutcomeBudget;
 
 const METADATA_KEY: &str = "agent.runtime.state";
 const INBOX_ACK_UNRESOLVED: &str =
@@ -957,11 +958,17 @@ struct InboxAdmission {
     admission_error: Option<String>,
 }
 
+pub(crate) enum InboxAdmissionBoundary {
+    Explicit,
+    ProviderTurn,
+}
+
 async fn admit_session_inbox(
     session: &mut Session,
     inbox: &Arc<dyn SessionInboxPort>,
     persistence: Option<&Arc<dyn bamboo_domain::RuntimeSessionPersistence>>,
     active_run_id: Option<&str>,
+    boundary: InboxAdmissionBoundary,
 ) -> InboxAdmission {
     let Some(persistence) = persistence else {
         tracing::warn!(
@@ -1015,6 +1022,8 @@ async fn admit_session_inbox(
         observation_complete: count == 0,
         ..Default::default()
     };
+    let mut outcome_budget = matches!(boundary, InboxAdmissionBoundary::ProviderTurn)
+        .then(|| ChildOutcomeBudget::from_inbox(inbox.as_ref()));
     for (index, claim) in claims.into_iter().enumerate() {
         let permanently_admitted = match inbox.was_admitted(&session.id, &claim.envelope.id).await {
             Ok(value) => value,
@@ -1128,6 +1137,26 @@ async fn admit_session_inbox(
             break;
         }
 
+        let outcome_bytes = match outcome_budget.as_ref().map_or(Ok(Some(0)), |budget| {
+            budget.admission_bytes(&claim.envelope, transcript_has_id)
+        }) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                // The unacknowledged suffix remains claimable in Inbox order.
+                // This completed prefix can still dispatch to the provider.
+                admission.observation_complete = true;
+                break;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    session_id = %session.id,
+                    message_id = %claim.envelope.id,
+                    %error,
+                    "failed to measure typed SessionInbox outcome"
+                );
+                break;
+            }
+        };
         let before = session.clone();
         if !transcript_has_id {
             match claim.envelope.to_provider_message() {
@@ -1214,15 +1243,16 @@ async fn admit_session_inbox(
             admission.admission_error = Some(INBOX_ACK_UNRESOLVED.to_string());
             break;
         }
+        if let Some(budget) = &mut outcome_budget {
+            budget.record_committed(outcome_bytes);
+        }
         if !transcript_has_id {
             admission.merged += 1;
         }
         admission.observation_complete = index + 1 == count;
     }
-    // A claimed input must either reach its matching durable transcript and
-    // ACK, or stop this turn before provider dispatch. Several recoverable
-    // proof/checkpoint failures above deliberately keep `cur` intact; none may
-    // turn an incomplete observation into an empty successful prompt.
+    // A completed batch ends after its last ACK or at the intentional budget
+    // boundary. An unresolved proof or checkpoint still blocks the provider.
     if !admission.observation_complete && admission.admission_error.is_none() {
         admission.admission_error = Some(INBOX_CLAIM_UNRESOLVED.to_string());
     }
@@ -1249,14 +1279,24 @@ pub async fn refresh_turn_boundary_from_disk(
     refresh_turn_boundary_with_inbox(session, storage, persistence, None).await
 }
 
-/// Turn-boundary refresh with the first-class durable SessionInbox enabled.
+/// Explicit Inbox checkpoint with the existing complete-batch startup contract.
+/// The Worker startup handshake verifies custody of every supplied delivery.
 pub async fn refresh_turn_boundary_with_inbox(
     session: &mut Session,
     storage: Option<&Arc<dyn bamboo_agent_core::storage::Storage>>,
     persistence: Option<&Arc<dyn bamboo_domain::RuntimeSessionPersistence>>,
     inbox: Option<&Arc<dyn SessionInboxPort>>,
 ) -> TurnBoundaryRefresh {
-    refresh_turn_boundary_with_inbox_for_run(session, storage, persistence, inbox, None).await
+    refresh_turn_boundary_inner(
+        session,
+        storage,
+        persistence,
+        inbox,
+        None,
+        None,
+        InboxAdmissionBoundary::Explicit,
+    )
+    .await
 }
 
 pub(crate) async fn refresh_turn_boundary_with_inbox_for_run(
@@ -1266,7 +1306,16 @@ pub(crate) async fn refresh_turn_boundary_with_inbox_for_run(
     inbox: Option<&Arc<dyn SessionInboxPort>>,
     active_run_id: Option<&str>,
 ) -> TurnBoundaryRefresh {
-    refresh_turn_boundary_inner(session, storage, persistence, inbox, active_run_id, None).await
+    refresh_turn_boundary_inner(
+        session,
+        storage,
+        persistence,
+        inbox,
+        active_run_id,
+        None,
+        InboxAdmissionBoundary::ProviderTurn,
+    )
+    .await
 }
 
 pub(crate) async fn refresh_turn_boundary_with_observation(
@@ -1276,6 +1325,7 @@ pub(crate) async fn refresh_turn_boundary_with_observation(
     inbox: Option<&Arc<dyn SessionInboxPort>>,
     active_run_id: Option<&str>,
     execution_id: &str,
+    boundary: InboxAdmissionBoundary,
 ) -> (
     TurnBoundaryRefresh,
     crate::runtime::managers::lifecycle::InputObservation,
@@ -1288,6 +1338,7 @@ pub(crate) async fn refresh_turn_boundary_with_observation(
         inbox,
         active_run_id,
         Some((execution_id, &mut observation)),
+        boundary,
     )
     .await;
     (refresh, observation)
@@ -1303,6 +1354,7 @@ async fn refresh_turn_boundary_inner(
         &str,
         &mut crate::runtime::managers::lifecycle::InputObservation,
     )>,
+    boundary: InboxAdmissionBoundary,
 ) -> TurnBoundaryRefresh {
     let mut read_complete = true;
     let latest = match storage {
@@ -1399,7 +1451,8 @@ async fn refresh_turn_boundary_inner(
     }
 
     if let Some(inbox) = inbox {
-        let admission = admit_session_inbox(session, inbox, persistence, active_run_id).await;
+        let admission =
+            admit_session_inbox(session, inbox, persistence, active_run_id, boundary).await;
         if let Some((execution_id, observation)) = capture {
             if read_complete
                 && admission.observation_complete
@@ -1727,6 +1780,7 @@ mod tests {
             None,
             None,
             "sdk-actual",
+            InboxAdmissionBoundary::ProviderTurn,
         )
         .await;
         assert!(
@@ -1740,6 +1794,7 @@ mod tests {
             None,
             None,
             "sdk-actual",
+            InboxAdmissionBoundary::ProviderTurn,
         ))
         .await;
         assert!(same.is_successful_no_new_input());
@@ -1755,6 +1810,7 @@ mod tests {
             None,
             None,
             "sdk-actual",
+            InboxAdmissionBoundary::ProviderTurn,
         ))
         .await;
         assert!(changed.is_unavailable());
@@ -1765,6 +1821,7 @@ mod tests {
             None,
             None,
             "sdk-actual",
+            InboxAdmissionBoundary::ProviderTurn,
         ))
         .await;
         assert!(missing.is_unavailable());
@@ -1929,6 +1986,7 @@ mod tests {
                 Some(&inbox),
                 None,
                 "actual-sequence-run",
+                InboxAdmissionBoundary::ProviderTurn,
             )
             .await;
             assert_eq!(refresh.merged, count);
@@ -1981,6 +2039,7 @@ mod tests {
             Some(&inbox),
             None,
             "e",
+            InboxAdmissionBoundary::ProviderTurn,
         )
         .await;
         assert_eq!(
@@ -2005,6 +2064,7 @@ mod tests {
             Some(&inbox),
             None,
             "actual-cold-retry",
+            InboxAdmissionBoundary::ProviderTurn,
         )
         .await;
         assert_eq!(refresh.merged, 1);
@@ -2019,6 +2079,7 @@ mod tests {
             Some(&inbox),
             None,
             "actual-cold-retry",
+            InboxAdmissionBoundary::ProviderTurn,
         )
         .await;
         assert!(observation.is_successful_no_new_input());
@@ -2045,6 +2106,7 @@ mod tests {
                 Some(&inbox),
                 None,
                 "e",
+                InboxAdmissionBoundary::ProviderTurn,
             )
             .await;
             assert_eq!(
@@ -2065,6 +2127,7 @@ mod tests {
                 Some(&inbox),
                 None,
                 "cold-new-run",
+                InboxAdmissionBoundary::ProviderTurn,
             )
             .await;
             assert_eq!(refresh.merged, 0);
@@ -2110,6 +2173,7 @@ mod tests {
                 Some(&inbox),
                 None,
                 "actual-owned-root-run",
+                InboxAdmissionBoundary::ProviderTurn,
             )
             .await;
             assert!(refresh.admission_error.is_none());
@@ -2162,6 +2226,7 @@ mod tests {
             Some(&inbox),
             None,
             "e",
+            InboxAdmissionBoundary::ProviderTurn,
         )
         .await;
         let mut current = None;
@@ -2184,6 +2249,7 @@ mod tests {
             Some(&inbox),
             None,
             "e",
+            InboxAdmissionBoundary::ProviderTurn,
         )
         .await;
         assert_eq!(refresh.merged, 1);
@@ -2946,6 +3012,71 @@ mod tests {
             .await
             .unwrap();
         receipt
+    }
+
+    #[tokio::test]
+    async fn explicit_worker_startup_confirms_the_whole_initial_outcome_batch() {
+        let (_home, store, locked, _, parent) =
+            durable_inbox_fixture("explicit-worker-parent").await;
+        let mut child = Session::new_child_of("explicit-worker", &parent, "model", "worker");
+        store.save_session(&child).await.unwrap();
+        let limit = 2 * 1024;
+        let inbox: Arc<dyn SessionInboxPort> = Arc::new(bamboo_storage::FileSessionInbox::new(
+            store.clone(),
+            bamboo_domain::SessionInboxLimits {
+                max_payload_bytes: limit,
+                ..bamboo_domain::SessionInboxLimits::default()
+            },
+        ));
+        let outcomes = ["first-nested", "second-nested"].map(|child_id| SessionMessageEnvelope {
+            id: SessionMessageId::new(),
+            source: SessionMessageSource::Runtime {
+                subsystem: "child_completion_coordinator".into(),
+            },
+            target_session_id: child.id.clone(),
+            kind: SessionMessageKind::ChildOutcome,
+            body: SessionMessageBody::ChildOutcome(bamboo_domain::SessionChildOutcome {
+                child_session_id: child_id.into(),
+                status: "completed".into(),
+                result: Some("result ".repeat(170)),
+                error: None,
+                provider_message: None,
+            }),
+            created_at: chrono::Utc::now(),
+            thread_id: None,
+            in_reply_to: None,
+            attempt: None,
+            correlation_id: Some(format!("child_completion:{child_id}")),
+        });
+        let sizes = outcomes
+            .each_ref()
+            .map(|outcome| serde_json::to_vec(outcome).unwrap().len());
+        assert!(sizes.iter().all(|size| *size <= limit));
+        assert!(sizes.iter().sum::<usize>() > limit);
+        for outcome in &outcomes {
+            deliver_interrupt_eligible(&inbox, outcome).await;
+        }
+        let storage: Arc<dyn Storage> = store.clone();
+        let persistence: Arc<dyn bamboo_domain::RuntimeSessionPersistence> = locked;
+        // The checked Agent entry used by Worker startup calls this bridge
+        // before it verifies an exact receipt for each initial delivery.
+        let refresh = refresh_turn_boundary_with_inbox(
+            &mut child,
+            Some(&storage),
+            Some(&persistence),
+            Some(&inbox),
+        )
+        .await;
+        assert!(refresh.admission_error.is_none(), "{refresh:?}");
+        assert_eq!(refresh.merged, outcomes.len());
+        let durable = store.load_session(&child.id).await.unwrap().unwrap();
+        for outcome in &outcomes {
+            assert!(inbox.was_admitted(&child.id, &outcome.id).await.unwrap());
+            assert!(durable
+                .messages
+                .iter()
+                .any(|message| bamboo_domain::is_matching_session_message(message, outcome)));
+        }
     }
 
     #[tokio::test]

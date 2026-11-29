@@ -737,6 +737,7 @@ impl UntrustedExecutionInputs {
                 inbox,
                 None,
                 &execution_id,
+                crate::runtime::runner::state_bridge::InboxAdmissionBoundary::Explicit,
             )
             .await;
         // Compatibility slice is created only after complete aggregate fit.
