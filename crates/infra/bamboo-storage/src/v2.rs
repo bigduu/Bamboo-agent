@@ -9104,10 +9104,27 @@ impl Storage for SessionStoreV2 {
         supervisor: &bamboo_domain::SupervisorReference,
         target: &str,
     ) -> io::Result<bamboo_domain::SupervisorCurrentUserTarget> {
-        self.current_user_supervisor_target(supervisor, target)
-            .await?
-            // Excluded targets (pre-schema children, #2424) are absent from the
-            // directory; a direct inspection of them is "not found".
+        use bamboo_domain::ActorDirectoryError;
+
+        let target = match self
+            .current_user_supervisor_target(supervisor, target)
+            .await
+        {
+            Err(error)
+                if matches!(
+                    error
+                        .get_ref()
+                        .and_then(|source| source.downcast_ref::<ActorDirectoryError>()),
+                    Some(ActorDirectoryError::NotFound(_))
+                ) =>
+            {
+                None
+            }
+            result => result?,
+        };
+        // Exact inspection treats missing Actors and excluded pre-schema
+        // Children (#2424) as absent from its result.
+        target
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "current-user target not found"))
     }
 

@@ -77,6 +77,18 @@ impl Fixture {
     ) -> (StatusCode, Value) {
         call(self.state.clone(), method, target, body, false, false, None).await
     }
+    async fn directory(&self, query: &str) -> (StatusCode, Value) {
+        call_uri(
+            self.state.clone(),
+            Method::GET,
+            &format!("{URI}?{query}"),
+            None,
+            false,
+            false,
+            None,
+        )
+        .await
+    }
     async fn target_bytes(&self, id: &str) -> (Vec<u8>, Vec<u8>) {
         let directory = self.home.path().join("sessions").join(id);
         (
@@ -93,6 +105,19 @@ async fn call(
     state: web::Data<AppState>,
     method: Method,
     target: Option<&str>,
+    body: Option<Value>,
+    remote: bool,
+    worker: bool,
+    approved: Option<SupervisorManagementRequest>,
+) -> (StatusCode, Value) {
+    let uri = target.map_or_else(|| URI.to_string(), |id| format!("{URI}/{id}"));
+    call_uri(state, method, &uri, body, remote, worker, approved).await
+}
+
+async fn call_uri(
+    state: web::Data<AppState>,
+    method: Method,
+    uri: &str,
     body: Option<Value>,
     remote: bool,
     worker: bool,
@@ -118,10 +143,9 @@ async fn call(
             .configure(configure_routes),
     )
     .await;
-    let uri = target.map_or_else(|| URI.to_string(), |id| format!("{URI}/{id}"));
     let mut request = test::TestRequest::default()
         .method(method)
-        .uri(&uri)
+        .uri(uri)
         .peer_addr(
             if remote {
                 "192.0.2.1:12345"
@@ -140,6 +164,98 @@ async fn call(
     let value = serde_json::from_slice(&bytes)
         .unwrap_or_else(|_| json!({"non_json":String::from_utf8_lossy(&bytes)}));
     (status, value)
+}
+
+#[actix_web::test]
+async fn managed_directory_exact_child_opens_history_past_paged_child_census() {
+    let f = Fixture::new(false).await;
+    let parent = f
+        .state
+        .storage
+        .load_session("target-a")
+        .await
+        .unwrap()
+        .unwrap();
+    let mut child = Session::new_child_of("known-child", &parent, "test-model", "Known child");
+    child.set_project_id_meta(f.project.to_string());
+    child.add_message(Message::user("known child history"));
+    f.state.storage.save_session(&child).await.unwrap();
+
+    // Only the selected Child needs a complete Session. Other directory names
+    // are counted by the paged census without requiring their history files.
+    let children = f.home.path().join("sessions/target-a/children");
+    for index in 0..16_384 {
+        std::fs::create_dir(children.join(format!("unrelated-child-{index}"))).unwrap();
+    }
+    let (status, paged) = f.directory("query=known-child&limit=1").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{paged}");
+    assert!(paged.to_string().contains("directory scan budget exceeded"));
+
+    let (status, exact) = f.directory("target_id=known-child").await;
+    assert_eq!(status, StatusCode::OK, "{exact}");
+    let rows = exact["sessions"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["session_id"], "known-child");
+    assert_eq!(rows[0]["root_session_id"], "target-a");
+    assert_eq!(exact["next_after"], Value::Null);
+
+    let target = &rows[0]["current_user_target"];
+    let (status, history) = f
+        .call(
+            Method::POST,
+            Some("known-child/history"),
+            Some(json!({"supervisor": exact["scope"]["supervisor"], "target": target})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    assert_eq!(&history["current_user_target"], target);
+    assert_eq!(history["messages"][0]["content"], "known child history");
+    f.state.shutdown().await;
+}
+
+#[actix_web::test]
+async fn managed_directory_exact_selector_retains_search_and_pagination() {
+    let f = Fixture::new(false).await;
+    let (status, first) = f.directory("query=target&limit=1").await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(first["sessions"][0]["session_id"], "target-a");
+    assert_eq!(first["next_after"], "target-a");
+    let (status, next) = f.directory("query=target&limit=1&after=target-a").await;
+    assert_eq!(status, StatusCode::OK, "{next}");
+    assert_eq!(next["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(next["sessions"][0]["session_id"], "target-b");
+
+    let (status, exact) = f.directory("target_id=target-b").await;
+    assert_eq!(status, StatusCode::OK, "{exact}");
+    assert_eq!(exact["sessions"], next["sessions"]);
+    assert_eq!(exact["scope"], next["scope"]);
+    assert_eq!(exact["next_after"], Value::Null);
+    for query in ["target_id=target", "target_id=bamboo-default-supervisor"] {
+        let (status, absent) = f.directory(query).await;
+        assert_eq!(status, StatusCode::OK, "{query}: {absent}");
+        assert_eq!(absent["sessions"], json!([]));
+        assert_eq!(absent["next_after"], Value::Null);
+    }
+
+    for query in [
+        "target_id=",
+        "target_id=target-a&query=target",
+        "target_id=target-a&after=target-a",
+        "target_id=target-a&limit=1",
+    ] {
+        let (status, invalid) = f.directory(query).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {invalid}");
+        assert_eq!(invalid["code"], "invalid_directory_query");
+    }
+
+    std::fs::create_dir(f.home.path().join("sessions/incomplete-root")).unwrap();
+    let (status, incomplete) = f.directory("query=incomplete-root").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{incomplete}");
+    let (status, exact_absent) = f.directory("target_id=incomplete-root").await;
+    assert_eq!(status, StatusCode::OK, "{exact_absent}");
+    assert_eq!(exact_absent["sessions"], json!([]));
+    f.state.shutdown().await;
 }
 
 #[actix_web::test]
