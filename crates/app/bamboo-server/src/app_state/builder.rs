@@ -1666,6 +1666,7 @@ impl AppState {
             sessions: sessions.clone(),
             config_io_lock: config_io_lock.clone(),
         });
+        super::init::start_session_list_refresh(&session_store, mcp_proxy_shutdown.clone());
         Ok(Self {
             browser,
             app_data_dir: bamboo_home_dir,

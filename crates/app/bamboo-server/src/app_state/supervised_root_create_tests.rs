@@ -911,6 +911,15 @@ impl LLMProvider for ParallelRootProvider {
 
 #[actix_web::test]
 async fn supervisor_parallel_dispatch_survives_first_input_ack_cleanup_expiry() {
+    supervisor_parallel_dispatch_crossing_inbox_lease(false).await;
+}
+
+#[actix_web::test]
+async fn supervisor_parallel_dispatch_retries_expired_inbox_receipt_in_the_same_run() {
+    supervisor_parallel_dispatch_crossing_inbox_lease(true).await;
+}
+
+async fn supervisor_parallel_dispatch_crossing_inbox_lease(before_receipt: bool) {
     let (sent, mut calls) = mpsc::unbounded_channel();
     let release_siblings = CancellationToken::new();
     let _release_on_drop = release_siblings.clone().drop_guard();
@@ -963,7 +972,11 @@ async fn supervisor_parallel_dispatch_survives_first_input_ack_cleanup_expiry() 
         .unwrap()
         .downcast_ref::<bamboo_storage::FileSessionInbox>()
         .unwrap();
-    let expired = inbox.expire_next_root_ack_cleanup_for_testing();
+    let expired = if before_receipt {
+        inbox.expire_next_root_ack_receipt_for_testing()
+    } else {
+        inbox.expire_next_root_ack_cleanup_for_testing()
+    };
     let mut request = f.request(uuid::Uuid::new_v4());
     request["request"]["message"] = json!(PARALLEL_ROOT_INPUTS[2]);
     let third = f.invoke(request.clone()).await;

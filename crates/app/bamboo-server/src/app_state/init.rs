@@ -37,6 +37,32 @@ pub(super) type PermissionChecker = dyn bamboo_tools::permission::PermissionChec
 /// Type alias for the provider lock + handle pair returned by [`build_provider_handles`].
 type ProviderHandles = (Arc<RwLock<Arc<dyn LLMProvider>>>, Arc<dyn LLMProvider>);
 
+/// Refresh the published HTTP projections outside request handling. Local
+/// commits are visible immediately; this pass coalesces peer-store changes.
+pub(super) fn start_session_list_refresh(
+    store: &Arc<SessionStoreV2>,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    let store = Arc::downgrade(store);
+    tokio::spawn(async move {
+        let interval = Duration::from_secs(1);
+        let mut refresh =
+            tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+        refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => return,
+                _ = refresh.tick() => {}
+            }
+            let Some(store) = store.upgrade() else { return };
+            if let Err(error) = store.refresh_session_list_snapshot().await {
+                tracing::warn!(%error, "could not refresh Session list snapshot");
+            }
+        }
+    });
+}
+
 /// Initialize storage components (session store + storage trait object).
 ///
 /// Spawns a background task to rebuild the search index on startup.

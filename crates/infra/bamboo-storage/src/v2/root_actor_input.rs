@@ -3,7 +3,7 @@ use super::root_actor_runtime::{conflict, RootActorWriteProof};
 use super::*;
 use crate::session_inbox::{FileSessionInbox, InboxAuthority, OwnedFilesystem};
 use bamboo_domain::{
-    RootActorRuntimePublisher, RootActorRuntimeWrite, SessionActivationPolicy,
+    RootActorRuntimePublisher, RootActorRuntimeWrite, SessionActivationPolicy, SessionInboxError,
     SessionInboxOwnedClaim, SessionInboxPort, SessionMessageEnvelope,
 };
 
@@ -69,6 +69,13 @@ fn ensure_live_bootstrap_canonical_file_sizes(directory: &Path) -> io::Result<()
     Ok(())
 }
 
+fn input_claim_error(error: SessionInboxError) -> io::Error {
+    match error {
+        SessionInboxError::OwnedLeaseExpired => io::Error::new(io::ErrorKind::WouldBlock, error),
+        _ => conflict(error),
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct RootActorInputProof {
     root: RootActorWriteProof,
@@ -89,7 +96,7 @@ impl RootActorInputProof {
                 allow_terminal,
             )
             .map(|_| ())
-            .map_err(conflict)
+            .map_err(input_claim_error)
     }
 
     pub(super) fn validate_transcript(&self, session: &Session) -> io::Result<()> {
@@ -124,7 +131,7 @@ impl RootActorInputProof {
                 Utc::now(),
                 false,
             )
-            .map_err(conflict)?;
+            .map_err(input_claim_error)?;
         if envelope.is_child_wait_expiry_notice()
             && (intent.is_some()
                 || message_policy != Some(SessionActivationPolicy::RespectSpecificWait)
@@ -325,6 +332,16 @@ impl SessionStoreV2 {
             directory,
             filesystem.with_check(Arc::new(move || proof.validate().map(|_| ()))),
         ))
+    }
+
+    /// Read only while the Inbox operation retains the canonical Root writer.
+    pub(crate) fn root_inbox_live_deadline(
+        &self,
+        owner: &RootActorRuntimeWrite,
+    ) -> io::Result<DateTime<Utc>> {
+        RootActorWriteProof::new(self.sessions_dir.join(&owner.fence.actor_id), owner.clone())
+            .validate_with_lease_expiry()
+            .map(|(_, deadline)| deadline)
     }
 
     pub(crate) fn root_inbox_lease_check(
@@ -635,6 +652,6 @@ impl SessionStoreV2 {
                 Some(&cleanup),
             )
             .await
-            .map_err(conflict)
+            .map_err(input_claim_error)
     }
 }

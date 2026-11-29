@@ -1674,8 +1674,21 @@ pub enum SessionInboxError {
     InvalidClaim(String),
     #[error("session inbox lease expired before the claim could begin")]
     ClaimLeaseExpired,
+    #[error("session inbox owned lease expired")]
+    OwnedLeaseExpired,
     #[error("session inbox storage failure: {0}")]
     Storage(String),
+}
+
+impl SessionInboxError {
+    pub fn is_owned_lease_expired(error: &std::io::Error) -> bool {
+        matches!(
+            error
+                .get_ref()
+                .and_then(|cause| cause.downcast_ref::<Self>()),
+            Some(Self::OwnedLeaseExpired)
+        )
+    }
 }
 
 /// Durable delivery/claim/ack port. Implementations are scoped to one runtime,
@@ -1773,6 +1786,21 @@ pub trait SessionInboxPort: Send + Sync {
     ) -> Result<Option<SessionInboxOwnedClaim>, SessionInboxError> {
         Err(SessionInboxError::InvalidClaim(
             "exact-receipt owned Inbox leases unsupported".into(),
+        ))
+    }
+
+    /// Select one ordinary Root input under its bound execution, using a
+    /// fresh lease budget once the canonical writer and Inbox are held.
+    /// An exact receipt, when supplied, must never select a different input.
+    async fn claim_root_input(
+        &self,
+        _target_session_id: &str,
+        _active_run_id: &str,
+        _receipt: Option<&SessionInboxReceipt>,
+        _consumer: &SessionInboxConsumerId,
+    ) -> Result<Option<SessionInboxOwnedClaim>, SessionInboxError> {
+        Err(SessionInboxError::InvalidClaim(
+            "ordinary Root input claims unsupported".into(),
         ))
     }
 

@@ -1,7 +1,7 @@
 //! Explicit storage leases; no engine consumer opts in through this module.
 use super::*;
 use bamboo_domain::{
-    SessionInboxAdministrationPrincipal, SessionInboxDeadLetterInspection,
+    SessionInboxAdministrationPrincipal, SessionInboxConsumerId, SessionInboxDeadLetterInspection,
     SessionInboxFailureOutcome, SessionInboxFailureReport, SessionInboxLeaseInspection,
     SessionInboxLeaseRequest, SessionInboxLeaseToken, SessionInboxOwnedClaim, SessionInboxReceipt,
     SessionInboxWakeCandidate, SessionInboxWakeReadiness, SessionMessageId,
@@ -13,6 +13,25 @@ pub(super) const LEASE_KEY: &str = "session_inbox_lease";
 const OWNED_KIND: &str = "session_envelope_owned_v3";
 const DEAD_LETTER_DIR: &str = "dead";
 const MAX_EXPLICIT_FAILURES: u32 = 3;
+const ROOT_INPUT_LEASE: chrono::Duration = chrono::Duration::seconds(5);
+
+#[derive(Clone, Copy)]
+pub(super) enum LeaseTiming<'a> {
+    Absolute(&'a SessionInboxLeaseRequest),
+    RootInput(&'a SessionInboxConsumerId),
+}
+
+pub(super) fn lease_job_error(
+    error: std::io::Error,
+    describe: impl FnOnce(std::io::Error) -> String,
+) -> SessionInboxError {
+    if SessionInboxError::is_owned_lease_expired(&error) {
+        SessionInboxError::OwnedLeaseExpired
+    } else {
+        SessionInboxError::Storage(describe(error))
+    }
+}
+
 /// Tombstone comparisons are bounded by the same order of magnitude as
 /// transports themselves, so a replay check can never read unbounded evidence.
 const MAX_CANCEL_BYTES: usize = 8 * 1024 * 1024;
@@ -1280,7 +1299,7 @@ impl FileSessionInbox {
         filesystem
             .write(path, &bytes)
             .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))
+            .map_err(|error| lease_job_error(error, |error| error.to_string()))
     }
 
     fn owned_name(generation: u64, token: &SessionInboxLeaseToken) -> String {
@@ -1319,12 +1338,38 @@ impl FileSessionInbox {
         })
     }
 
+    async fn root_input_lease_request(
+        &self,
+        dir: &Path,
+        filesystem: &OwnedFilesystem,
+        consumer: &SessionInboxConsumerId,
+    ) -> Result<SessionInboxLeaseRequest, SessionInboxError> {
+        let owner = self
+            .root_owner
+            .clone()
+            .ok_or_else(|| invalid("Root Inbox owner missing"))?;
+        let sessions = self.sessions.clone();
+        let consumer = consumer.clone();
+        filesystem
+            .job("begin-root-input-lease", dir, move |_, _| {
+                let root_deadline = sessions.root_inbox_live_deadline(&owner)?;
+                let now = Utc::now();
+                Ok(SessionInboxLeaseRequest {
+                    consumer,
+                    now,
+                    duration: (root_deadline - now).min(ROOT_INPUT_LEASE),
+                })
+            })
+            .await
+            .map_err(|error| lease_job_error(error, |error| error.to_string()))
+    }
+
     pub(super) async fn claim_owned_impl(
         &self,
         target: &str,
         limit: usize,
         run: Option<&str>,
-        request: &SessionInboxLeaseRequest,
+        timing: LeaseTiming<'_>,
         receipt: Option<&SessionInboxReceipt>,
         scoped_only: bool,
     ) -> Result<Vec<SessionInboxOwnedClaim>, SessionInboxError> {
@@ -1350,28 +1395,27 @@ impl FileSessionInbox {
                 "Child Inbox run differs from its execution capability",
             ));
         }
-        let expires_at = request.expires_at()?;
+        let absolute = match timing {
+            LeaseTiming::Absolute(request) => Some((request, request.expires_at()?)),
+            LeaseTiming::RootInput(_) => None,
+        };
         #[cfg(test)]
         let _scope_drop = ScopeDrop(self.owned_scope_drop.clone());
         let (dir, filesystem) = self.owned_filesystem(target).await?;
-        let filesystem = self.root_lease_filesystem(filesystem, expires_at)?;
-        let actual_request;
-        let request = if self.root_owner.is_some() || self.child_owner.is_some() {
-            let now = Utc::now();
-            if expires_at <= now {
-                // No queue operation has started. A live owner can submit a
-                // fresh bounded request after dropping these physical guards.
-                return Err(SessionInboxError::ClaimLeaseExpired);
+        let (filesystem, absolute_request) = if let Some((request, deadline)) = absolute {
+            let filesystem = self.root_lease_filesystem(filesystem, deadline)?;
+            let mut request = request.clone();
+            if self.root_owner.is_some() || self.child_owner.is_some() {
+                request.now = Utc::now();
+                if deadline <= request.now {
+                    // No queue operation has started under this request.
+                    return Err(SessionInboxError::ClaimLeaseExpired);
+                }
+                request.duration = deadline - request.now;
             }
-            actual_request = SessionInboxLeaseRequest {
-                consumer: request.consumer.clone(),
-                now,
-                duration: expires_at - now,
-            };
-            actual_request.expires_at()?;
-            &actual_request
+            (filesystem, Some(request))
         } else {
-            request
+            (filesystem, None)
         };
         for queue in ["new", "cur", "corrupt", DEAD_LETTER_DIR] {
             filesystem
@@ -1387,6 +1431,19 @@ impl FileSessionInbox {
         let mut entries = Self::owned_queue_entries(&dir, "cur", &filesystem).await?;
         entries.extend(Self::owned_queue_entries(&dir, "new", &filesystem).await?);
         entries.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let request = match timing {
+            LeaseTiming::Absolute(_) => absolute_request.expect("validated absolute lease"),
+            LeaseTiming::RootInput(consumer) => {
+                // All canonical writer and Inbox guards, including the
+                // cross-process lock, are held before the lease clock starts.
+                self.root_input_lease_request(&dir, &filesystem, consumer)
+                    .await?
+            }
+        };
+        let expires_at = request.expires_at()?;
         let mut result = Vec::new();
         for (generation, _, path) in entries {
             if result.len() >= limit.min(self.limits.max_claim_batch) {
@@ -1567,7 +1624,7 @@ impl FileSessionInbox {
                 lease_filesystem
                     .rotate(&path, &canonical)
                     .await
-                    .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+                    .map_err(|error| lease_job_error(error, |error| error.to_string()))?;
             }
             result.push(Self::owned_claim(wrapper, generation, name, lease, target)?);
         }
@@ -1656,7 +1713,6 @@ impl FileSessionInbox {
             .transpose()?;
         if !stored.same_identity(&claim.lease)
             || stored.policy != claim.claim.activation_policy
-            || stored.token.expires_at <= now
             || Self::owned_name(claim.claim.generation, &stored.token) != claim.claim.claim_id
             || !Self::eligible(
                 claim.claim.generation,
@@ -1664,7 +1720,10 @@ impl FileSessionInbox {
                 activation_intent,
             )
         {
-            return Err(invalid("Inbox claim lost, expired or ineligible"));
+            return Err(invalid("Inbox claim lost or ineligible"));
+        }
+        if stored.token.expires_at <= now {
+            return Err(SessionInboxError::OwnedLeaseExpired);
         }
         let actual = Self::owned_claim(
             wrapper,
@@ -1705,10 +1764,12 @@ impl FileSessionInbox {
         let stored = stored.ok_or_else(|| invalid("Inbox lease missing"))?;
         if !stored.same_identity(&claim.lease)
             || stored.policy != claim.claim.activation_policy
-            || stored.token.expires_at <= now
             || Self::owned_name(claim.claim.generation, &stored.token) != claim.claim.claim_id
         {
-            return Err(invalid("Inbox lease lost or expired"));
+            return Err(invalid("Inbox lease lost"));
+        }
+        if stored.token.expires_at <= now {
+            return Err(SessionInboxError::OwnedLeaseExpired);
         }
         let actual = Self::owned_claim(
             wrapper.clone(),
