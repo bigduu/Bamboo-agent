@@ -355,6 +355,7 @@ impl SessionStoreV2 {
         {
             return Err(conflict("permission handoff identity changed"));
         }
+        let recorded_claim = occurrence.record_continuation_claim(&mut current);
         current.metadata.remove(marker_key);
         for &key in crate::session_merge::PERMISSION_REPLAY_KEYS {
             current.metadata.remove(key);
@@ -377,6 +378,7 @@ impl SessionStoreV2 {
                     && bamboo_domain::latest_response_occurrence(after, &occurrence.tool_call_id)
                         .as_ref()
                         == Some(&occurrence)
+                    && (!recorded_claim || occurrence.has_continuation_claim(after))
             }) {
                 return Err(error);
             }

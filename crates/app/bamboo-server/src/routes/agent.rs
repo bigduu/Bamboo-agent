@@ -134,6 +134,10 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
             web::get().to(agent::respond::list_supervisor_approval_cards),
         )
         .route(
+            "/supervisor/default/approvals/receipt",
+            web::get().to(agent::supervisor::read_approval_receipt),
+        )
+        .route(
             "/supervisor/default/sessions/{target_id}/history",
             web::post().to(agent::supervisor::inspect_managed_history),
         )
