@@ -465,6 +465,47 @@ impl AgentRuntimeState {
         }
     }
 
+    /// The start of an explicit, resumable child suspension whose wait record
+    /// is missing. This observation only describes the parent's saved state.
+    pub fn missing_child_wait_since(&self, session: &super::Session) -> Option<DateTime<Utc>> {
+        const CHILD_WAIT: &str = "waiting_for_children";
+        let reason = session
+            .metadata
+            .get("runtime.suspend_reason")
+            .map(String::as_str);
+        if session.last_run_status().as_deref() != Some("suspended")
+            || self.status != AgentStatusState::Suspended
+            || self.run_id.is_empty()
+            || self.waiting_for_children.is_some()
+            || self.waiting_for_bash.is_some()
+            || session.has_pending_question()
+            || session
+                .metadata
+                .contains_key(super::ONCE_RESPONSE_HANDOFF_KEY)
+            || self
+                .plan_mode
+                .as_ref()
+                .is_some_and(|plan| plan.status == PlanModeStatus::AwaitingApproval)
+            || reason.is_some_and(|reason| reason != CHILD_WAIT)
+        {
+            return None;
+        }
+        match self.suspension.as_ref() {
+            Some(suspension)
+                if suspension.reason == CHILD_WAIT
+                    && suspension.resumable
+                    && matches!(
+                        suspension.hook_point.as_deref(),
+                        None | Some("AfterToolExecution" | "ChildCompletion")
+                    ) =>
+            {
+                Some(suspension.suspended_at)
+            }
+            None if reason == Some(CHILD_WAIT) => Some(session.updated_at),
+            _ => None,
+        }
+    }
+
     /// Record the latest canonical Human UI input as the engagement mark.
     pub fn set_last_human_input(&mut self, mark: HumanInputMark) {
         self.last_human_input = Some(mark);

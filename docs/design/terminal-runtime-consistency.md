@@ -166,6 +166,16 @@ rollback remain separate [#2455](https://github.com/bigduu/Bamboo-agent/issues/2
 work; a repair snapshot is not their authority. Logical closure never certifies
 physical Worker stop.
 
+The child-wait watchdog also handles an ordinary Root that still records a
+resumable child suspension but has lost the wait registration. After the
+registration grace period, the watchdog prefers a saved resume or committed
+expiry receipt. With neither present, it uses bound Root startup to clear the
+stale suspension and append one continuation input that reports the child
+outcomes as unknown. The physical writer checks the saved wait, runtime and
+transcript again before publishing the continuation. A newly registered wait,
+Human response gate or changed conversation takes precedence. This path uses
+no Child outcome or Worker-stop inference.
+
 ## Separate continuation slice
 
 [#1055](https://github.com/bigduu/Bamboo-agent/issues/1055) remains the independent

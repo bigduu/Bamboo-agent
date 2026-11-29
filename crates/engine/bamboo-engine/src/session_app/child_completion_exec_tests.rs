@@ -1659,6 +1659,149 @@ async fn background_exec_owned_actor_preserves_native_human_receipt_selection() 
     binding.disarm_abandonment();
 }
 
+fn saved_child_suspension_without_wait(id: &str, hook_point: Option<&str>) -> Session {
+    let mut session = Session::new(id, "model");
+    session.title_generated = true;
+    session.add_message(Message::user("Follow up on the delegated work."));
+    session.add_message(Message::assistant("I am waiting for the child session.", None));
+    let suspended_at = Utc::now() - chrono::Duration::minutes(2);
+    let mut state = AgentRuntimeState::new(format!("prior-{id}"));
+    state.status = AgentStatusState::Suspended;
+    state.suspension = hook_point.map(|hook_point| SuspensionState {
+        reason: "waiting_for_children".into(),
+        suspended_at,
+        resumable: true,
+        hook_point: Some(hook_point.into()),
+    });
+    write_runtime_state(&mut session, &state);
+    session.set_last_run_status("suspended");
+    session
+        .metadata
+        .insert("runtime.suspend_reason".into(), "waiting_for_children".into());
+    session.updated_at = suspended_at;
+    session
+}
+
+#[tokio::test]
+async fn watchdog_recovers_missing_child_wait_on_owned_root() {
+    use bamboo_domain::{ActorActivationFinish, ChildWaitExpiry, CommittedChildWaitExpiry};
+
+    let (_temp, store, inbox, coordinator, provider) = actor_exec_fixture().await;
+    let cases = [
+        ("after-tool", Some("AfterToolExecution")),
+        ("after-child", Some("ChildCompletion")),
+        ("legacy-reason", None),
+    ];
+    for (index, (name, hook_point)) in cases.into_iter().enumerate() {
+        let mut root = saved_child_suspension_without_wait(&format!("missing-child-wait-{name}"), hook_point);
+        let state = read_runtime_state(&root);
+        if name == "after-child" {
+            // The ordinary runner can reuse the same runtime ID in a later
+            // suspension. Model the retained disposition of an earlier wait.
+            let old_wait = WaitingForChildrenState::for_children(
+                vec!["prior-child".into()],
+                ChildWaitPolicy::All,
+                Utc::now() - chrono::Duration::hours(7),
+            );
+            let old_expiry = ChildWaitExpiry::observe(&root, &state, "prior-actor".into(), old_wait).unwrap();
+            let old_input = old_expiry.envelope(&root.id).unwrap();
+            let receipt = bamboo_domain::SessionInboxReceipt { id: old_input.id.clone(), generation: 1 };
+            root.metadata.insert(bamboo_domain::CHILD_WAIT_EXPIRY_RECEIPT_KEY.into(),
+                serde_json::to_string(&CommittedChildWaitExpiry::new(old_expiry, &receipt)).unwrap());
+            assert!(CommittedChildWaitExpiry::from_session(&root).is_some());
+            assert!(!CommittedChildWaitExpiry::matches_input(&root, &old_input, receipt.generation));
+        }
+        store.save_session(&root).await.unwrap();
+        if hook_point.is_some() {
+            let mut prior = coordinator
+                .agent
+                .persistence()
+                .bind_root_actor_execution(&root, &state.run_id)
+                .await
+                .unwrap()
+                .unwrap();
+            prior
+                .directory
+                .finish_activation(&prior.owner.fence, Utc::now(), ActorActivationFinish::Succeeded)
+                .await
+                .unwrap();
+            prior.disarm_abandonment();
+        }
+        let child_id = format!("{name}-child");
+        let mut child = Session::new_child(&child_id, &root.id, "model", "Child");
+        child.set_last_run_status("skipped");
+        store.save_session(&child).await.unwrap();
+        let mut events = coordinator.get_or_create_event_sender(&root.id).await.subscribe();
+
+        coordinator.sweep_child_waits(&mut HashMap::new()).await;
+        let saved = store.load_session(&root.id).await.unwrap().unwrap();
+        let mut notices = saved.messages.iter().filter(|message| {
+            message.content.contains("saved child wait is missing")
+        });
+        let notice = notices.next().unwrap_or_else(|| {
+            panic!("the watchdog persists an outcome-unknown continuation for {name}")
+        });
+        assert!(notices.next().is_none());
+        assert_eq!(saved.created_at, root.created_at);
+        assert!(!saved.metadata.contains_key("runtime.suspend_reason"));
+        assert!(CommittedChildWaitExpiry::from_session(&saved).is_none());
+        assert!(read_runtime_state(&saved).waiting_for_children.is_none());
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                if matches!(events.recv().await.unwrap(), AgentEvent::Token { content } if content == "done") {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the original Root continues through its actual owned provider");
+        wait_for_actor_startup_to_settle(&coordinator, &root.id).await;
+
+        coordinator.sweep_child_waits(&mut HashMap::new()).await;
+        {
+            let calls = provider.0.lock().unwrap();
+            assert_eq!(calls.len(), index + 1);
+            assert!(calls[index].contains(&notice.id));
+        }
+        let saved_child = store.load_session(&child_id).await.unwrap().unwrap();
+        assert_eq!(saved_child.last_run_status().as_deref(), Some("skipped"));
+        assert!(saved_child.messages.is_empty());
+        assert_eq!(inbox.inspect(&root.id).await.unwrap().pending, 0);
+    }
+}
+
+#[tokio::test]
+async fn watchdog_leaves_fresh_and_gated_missing_child_waits_suspended() {
+    let (_temp, store, _, coordinator, provider) = actor_exec_fixture().await;
+    for reason in ["fresh", "nonresumable", "different-hook", "awaiting-user"] {
+        let mut root = saved_child_suspension_without_wait(reason, Some("AfterToolExecution"));
+        let mut state = read_runtime_state(&root);
+        let suspension = state.suspension.as_mut().unwrap();
+        match reason {
+            "fresh" => suspension.suspended_at = Utc::now(),
+            "nonresumable" => suspension.resumable = false,
+            "different-hook" => suspension.hook_point = Some("BeforeRound".into()),
+            "awaiting-user" => root.set_pending_question(
+                "question".into(),
+                "AskUserQuestion".into(),
+                "What should happen next?".into(),
+                Vec::new(),
+                true,
+            ),
+            _ => unreachable!(),
+        }
+        write_runtime_state(&mut root, &state);
+        store.save_session(&root).await.unwrap();
+
+        coordinator.sweep_one_suspended_session(&root.id, None).await;
+        let saved = store.load_session(&root.id).await.unwrap().unwrap();
+        assert_eq!(saved.last_run_status().as_deref(), Some("suspended"), "{reason}");
+        assert_eq!(saved.messages.len(), root.messages.len(), "{reason}");
+        assert_eq!(read_runtime_state(&saved).suspension, state.suspension, "{reason}");
+    }
+    assert!(provider.0.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn owned_child_wait_expiry_survives_commit_before_activation() {
     use bamboo_domain::{

@@ -91,6 +91,43 @@ fn validate_background_wait_startup(
     Ok(())
 }
 
+fn validate_missing_child_wait_startup(
+    observed: &Session,
+    current: &Session,
+    proposed: &Session,
+) -> io::Result<()> {
+    use super::child_wait_control_plane::runtime;
+
+    let expected = runtime(observed);
+    let Some(suspended_at) = expected.missing_child_wait_since(observed) else {
+        return Ok(());
+    };
+    if runtime(proposed)
+        .missing_child_wait_since(proposed)
+        .is_some()
+    {
+        return Ok(());
+    }
+    let saved = runtime(current);
+    if expected != saved
+        || saved.missing_child_wait_since(current) != Some(suspended_at)
+        || observed.host_run_id() != current.host_run_id()
+        || [
+            "runtime.suspend_reason",
+            "ticket.runtime.dispatch.v1",
+            bamboo_domain::CHILD_WAIT_EXPIRY_RECEIPT_KEY,
+        ]
+        .iter()
+        .any(|key| observed.metadata.get(*key) != current.metadata.get(*key))
+        || serde_json::to_value(&observed.messages)? != serde_json::to_value(&current.messages)?
+    {
+        return Err(conflict(
+            "missing child suspension changed before bound startup",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn sync_response_checkpoint(directory: &Path) -> io::Result<()> {
     for name in ["session.json", RUNTIME_SIDECAR_FILE] {
         let file = std::fs::OpenOptions::new()
@@ -672,6 +709,7 @@ impl SessionStoreV2 {
                 return Err(conflict("bound startup execution profile changed"));
             }
             validate_background_wait_startup(&observed, &current, &proposed)?;
+            validate_missing_child_wait_startup(&observed, &current, &proposed)?;
             proof.validate_candidate(&proposed)
         })
         .await?;

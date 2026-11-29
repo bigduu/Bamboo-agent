@@ -790,6 +790,85 @@ async fn bound_background_wait_startup_yields_to_stop_from_another_store() {
 }
 
 #[tokio::test]
+async fn bound_missing_child_wait_startup_yields_to_a_registered_wait_from_another_store() {
+    use bamboo_domain::{AgentRuntimeState, AgentStatusState, ChildWaitPolicy, SuspensionState};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let home = tempfile::tempdir().unwrap();
+    let first = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let mut root = Session::new("bound-missing-child-wait-startup", "model");
+    let mut runtime = AgentRuntimeState::new("previous-run");
+    runtime.status = AgentStatusState::Suspended;
+    runtime.suspension = Some(SuspensionState {
+        reason: "waiting_for_children".into(),
+        suspended_at: Utc::now(),
+        resumable: true,
+        hook_point: Some("AfterToolExecution".into()),
+    });
+    root.set_last_run_status("suspended");
+    root.agent_runtime_state = Some(runtime);
+    root.metadata.insert(
+        "runtime.suspend_reason".into(),
+        "waiting_for_children".into(),
+    );
+    first.save_session(&root).await.unwrap();
+    let original = first.load_session(&root.id).await.unwrap().unwrap();
+    let owner = activate(&first, &original).await;
+    let expected = first.load_session(&root.id).await.unwrap().unwrap();
+
+    let mut candidate = expected.clone();
+    let resumed = candidate.agent_runtime_state.as_mut().unwrap();
+    resumed.suspension = None;
+    resumed.status = AgentStatusState::Idle;
+    candidate.metadata.remove("runtime.suspend_reason");
+    candidate.add_message(bamboo_domain::Message::user(
+        "The saved child wait is missing.",
+    ));
+
+    let second = SessionStoreV2::new(home.path().into()).await.unwrap();
+    let (registered, count) = second
+        .register_child_wait_control_plane(
+            &expected,
+            &[("next-child".into(), None)],
+            ChildWaitPolicy::All,
+            false,
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+    let registered_wait = registered.agent_runtime_state.unwrap().waiting_for_children;
+    assert!(registered_wait.is_some());
+    let directory = first.sessions_dir.join(&root.id);
+    let durable_before = canonical(&directory);
+
+    let publications = Arc::new(AtomicUsize::new(0));
+    let count = publications.clone();
+    let storage: Arc<dyn Storage> = first.clone();
+    let bound = crate::session_merge::LockedSessionStore::new(storage)
+        .bind_root_actor_writer(
+            owner,
+            Arc::new(move |_| {
+                count.fetch_add(1, Ordering::SeqCst);
+            }),
+        )
+        .unwrap();
+    let error = bound
+        .merge_save_bound_startup(&mut candidate, &expected)
+        .await
+        .unwrap_err();
+    assert_conflict(error);
+    assert_eq!(publications.load(Ordering::SeqCst), 0);
+    assert_eq!(canonical(&directory), durable_before);
+    let saved = second.load_session(&root.id).await.unwrap().unwrap();
+    assert_eq!(
+        saved.agent_runtime_state.unwrap().waiting_for_children,
+        registered_wait
+    );
+    assert!(saved.messages.is_empty());
+}
+
+#[tokio::test]
 async fn scheduled_startup_commits_and_publishes_with_inherited_wait() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
