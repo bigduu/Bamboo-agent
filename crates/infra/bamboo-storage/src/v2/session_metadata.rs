@@ -54,6 +54,12 @@ pub(super) async fn overlay(directory: &Path, session: &mut Session) -> io::Resu
 }
 
 pub(super) fn read(directory: &Path) -> io::Result<Option<Presentation>> {
+    read_bytes(directory)?
+        .map(|bytes| serde_json::from_slice(&bytes).map_err(Into::into))
+        .transpose()
+}
+
+pub(super) fn read_bytes(directory: &Path) -> io::Result<Option<Vec<u8>>> {
     let path = directory.join(FILE_NAME);
     match std::fs::symlink_metadata(&path) {
         Ok(file) if file.is_file() => {}
@@ -66,22 +72,22 @@ pub(super) fn read(directory: &Path) -> io::Result<Option<Presentation>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     }
-    Ok(Some(serde_json::from_slice(&std::fs::read(&path)?)?))
+    std::fs::read(path).map(Some)
 }
 
 impl Presentation {
     pub fn apply(&self, session: &mut Session) -> io::Result<()> {
+        // An initial copy of the fields is not evidence of a version advance.
+        // Only a guarded presentation commit can supersede the canonical pair.
+        let Some(base) = self.base_metadata_version else {
+            return Ok(());
+        };
         if self.id != session.id || self.created_at != session.created_at {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Session metadata identity does not match its canonical files",
             ));
         }
-        // An initial copy of the fields is not evidence of a version advance.
-        // Only a guarded presentation commit can supersede the canonical pair.
-        let Some(base) = self.base_metadata_version else {
-            return Ok(());
-        };
         if session.metadata_version < base || self.metadata_version <= base {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,

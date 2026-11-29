@@ -15,7 +15,7 @@ use tokio::sync::{mpsc, Mutex, RwLock};
 
 use super::{
     atomic_rename_blocking, durable_atomic_write_blocking, lock_index_file_exclusive_at,
-    SessionIndexEntry, SessionsIndex, SESSIONS_INDEX_VERSION,
+    ProjectionStamp, SessionIndexEntry, SessionsIndex, SESSIONS_INDEX_VERSION,
 };
 
 const SNAPSHOT_IDLE: Duration = Duration::from_secs(5);
@@ -569,7 +569,12 @@ impl SessionListIndex {
                 Ok(cached
                     .sessions
                     .values()
-                    .filter(|entry| !cached.projected_at.contains_key(&entry.id))
+                    .filter(|entry| {
+                        !matches!(
+                            cached.projected_at.get(&entry.id),
+                            Some(ProjectionStamp::Full(_))
+                        )
+                    })
                     .cloned()
                     .collect())
             })
@@ -587,7 +592,7 @@ impl SessionListIndex {
     ) -> Option<SessionIndexEntry> {
         let mut index = self.cache.write().await;
         let projected_at = index.projected_at.get(&entry.id).copied();
-        let newer_projection = projected_at.is_some_and(|current| current > observed_at);
+        let newer_projection = projected_at.is_some_and(|stamp| stamp.observed_at() > observed_at);
         let Some(cached) = index.sessions.get_mut(&entry.id) else {
             return Some(entry);
         };
@@ -605,7 +610,9 @@ impl SessionListIndex {
             *cached = entry;
         }
         if !newer_projection {
-            index.projected_at.insert(id, observed_at);
+            index
+                .projected_at
+                .insert(id, ProjectionStamp::Full(observed_at));
         }
         None
     }
@@ -617,7 +624,12 @@ impl SessionListIndex {
     ) -> Option<T> {
         let mut cache = self.cache.write().await;
         let result = edit(cache.sessions.get_mut(id)?);
-        cache.projected_at.insert(id.to_owned(), SystemTime::now());
+        // A partial edit can race a directory notification for another
+        // field. Reject old in-flight reads and let the next refresh hydrate
+        // the entire row, regardless of the notification's mtime.
+        cache
+            .projected_at
+            .insert(id.to_owned(), ProjectionStamp::Partial(SystemTime::now()));
         Some(result)
     }
 
@@ -628,7 +640,13 @@ impl SessionListIndex {
             .get(&location.id)
             .is_some_and(|entry| entry.same_location(location))
         {
-            cache.projected_at.entry(location.id.clone()).or_insert(at);
+            let stamp = cache
+                .projected_at
+                .entry(location.id.clone())
+                .or_insert(ProjectionStamp::Full(at));
+            if matches!(stamp, ProjectionStamp::Partial(edited) if *edited <= at) {
+                *stamp = ProjectionStamp::Full(at);
+            }
         }
     }
 
@@ -766,7 +784,9 @@ impl SessionListIndex {
                 }
                 match change {
                     Change::Entry(id, Some(entry), _) => {
-                        index.projected_at.insert(id.clone(), SystemTime::now());
+                        index
+                            .projected_at
+                            .insert(id.clone(), ProjectionStamp::Full(SystemTime::now()));
                         index.sessions.insert(id, *entry);
                     }
                     Change::Entry(id, None, _) => {
@@ -949,6 +969,59 @@ mod tests {
         })
         .await
         .map_err(io::Error::other)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn partial_hint_edit_refreshes_a_peer_title_without_catalog_writes() -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let writer = SessionStoreV2::new(home.path().to_owned()).await?;
+        let mut root = Session::new("peer-title-before-hint", "model");
+        writer.save_session(&root).await?;
+        let reader = SessionStoreV2::new(home.path().to_owned()).await?;
+        let initial = reader.list_index_entries().await;
+        assert_eq!(initial[0].title, root.title);
+        let initial_generation = generation(&writer).await?;
+        let older_read = SystemTime::now();
+
+        root.title = "Title committed by the peer".into();
+        root.title_version += 1;
+        root.metadata_version += 1;
+        root.title_generated = true;
+        root.updated_at = Utc::now();
+        writer.save_manual_title(&root).await?;
+
+        {
+            let _writer = reader.acquire_session_maintenance_lock(&root.id).await?;
+            reader
+                .mark_material_notification_hint(&root.id, root.created_at, "new-receipt")
+                .await?;
+        }
+        assert!(reader
+            .session_list_index
+            .publish_existing(initial[0].clone(), true, older_read, false)
+            .await
+            .is_none());
+        reader
+            .session_list_index
+            .finish_projection_attempt(&initial[0], older_read)
+            .await;
+        assert_eq!(
+            reader
+                .get_index_entry(&root.id)
+                .await
+                .unwrap()
+                .material_notification_hint
+                .as_deref(),
+            Some("new-receipt")
+        );
+        let entries = reader.list_index_entries().await;
+        assert_eq!(entries[0].title, root.title);
+        assert_eq!(
+            entries[0].material_notification_hint.as_deref(),
+            Some("new-receipt")
+        );
+        assert_eq!(generation(&writer).await?, initial_generation);
         Ok(())
     }
 

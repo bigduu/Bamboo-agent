@@ -1267,13 +1267,34 @@ fn default_title_generated() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Copy)]
+enum ProjectionStamp {
+    Full(SystemTime),
+    Partial(SystemTime),
+}
+
+impl ProjectionStamp {
+    fn observed_at(self) -> SystemTime {
+        match self {
+            Self::Full(at) | Self::Partial(at) => at,
+        }
+    }
+
+    fn hydrated_at(self) -> Option<SystemTime> {
+        match self {
+            Self::Full(at) => Some(at),
+            Self::Partial(_) => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionsIndex {
     pub version: u32,
     pub updated_at: DateTime<Utc>,
     pub sessions: HashMap<String, SessionIndexEntry>,
     #[serde(skip)]
-    projected_at: HashMap<String, SystemTime>,
+    projected_at: HashMap<String, ProjectionStamp>,
     /// Durable crash-resume marker for an old/corrupt index rebuild. It lets a
     /// second constructor join an in-progress rebuild without clearing entries
     /// already recovered (or concurrently published by live session saves).
@@ -3614,7 +3635,10 @@ impl SessionStoreV2 {
                     let index = self.index.read().await;
                     (
                         index.sessions.get(id).cloned(),
-                        index.projected_at.get(id).copied(),
+                        index
+                            .projected_at
+                            .get(id)
+                            .and_then(|stamp| stamp.hydrated_at()),
                     )
                 };
                 if let Some(entry) = entry.filter(|entry| {

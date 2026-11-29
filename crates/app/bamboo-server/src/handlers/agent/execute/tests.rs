@@ -4323,15 +4323,15 @@ mod execution_input_http {
         } else {
             "owned-http-empty-child-race"
         };
-        let result = std::panic::AssertUnwindSafe(run_owned_http_child_selection_race_body(
+        // Pin the large debug fixture before composing it with catch_unwind.
+        let race = Box::pin(run_owned_http_child_selection_race_body(
             state.clone(),
             provider,
             id,
             initially_running,
             collide_on_retry,
-        ))
-        .catch_unwind()
-        .await;
+        ));
+        let result = std::panic::AssertUnwindSafe(race).catch_unwind().await;
         let cleanup =
             cleanup_child_http_race(&state, &[id, &format!("{id}-fast"), &format!("{id}-slow")])
                 .await;
@@ -4435,12 +4435,12 @@ mod execution_input_http {
         let mut contender = None;
         let mut prepared_run = None;
         let mut events = state.get_session_event_sender(id).await.subscribe();
-        let http = super::super::handler::handler(
+        let http = Box::pin(super::super::handler::handler(
             state.clone(),
             test::TestRequest::post().to_http_request(),
             web::Path::from(id.to_owned()),
             web::Json(serde_json::from_value(serde_json::json!({"model":"test-model"})).unwrap()),
-        );
+        ));
         let transition = async {
             assert!(!selected_rx.await.unwrap());
             if initially_running {

@@ -558,6 +558,7 @@ impl SessionStoreV2 {
                     || actual.record_bytes != original.record_bytes
                     || actual.marker_bytes != original.marker_bytes
                     || actual.proof_bytes != original.proof_bytes
+                    || actual.presentation_bytes != original.presentation_bytes
                 {
                     return Err(Error::InvalidSource);
                 }
