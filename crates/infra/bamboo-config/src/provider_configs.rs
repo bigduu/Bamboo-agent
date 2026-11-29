@@ -1,7 +1,7 @@
 //! Independently persisted legacy provider configuration (`providers.json`).
 
 use crate::{
-    config_module::{save_sidecar_with_sanitized_backup, with_legacy_module_write},
+    config_module::{save_sidecar_locked, with_legacy_module_write},
     AtomicJsonStore, Config, ConfigModule, ProviderConfigs,
 };
 use anyhow::Result;
@@ -46,16 +46,17 @@ impl ProviderConfigsModule {
         Ok(false)
     }
     pub(crate) fn save_sync(&self, data_dir: &Path) -> Result<()> {
-        // Reject modular directories before credential migration can make any
-        // changes. The physical write below checks again under the same lock
-        // as layout activation, covering activation after this early check.
         crate::config_module::ensure_legacy_module_layout(data_dir)?;
+        let sidecar = self.prepare_save()?;
+        with_legacy_module_write(data_dir, || sidecar.save_locked(data_dir))
+    }
+    pub(crate) fn prepare_save(&self) -> Result<PreparedProviderSidecar> {
         // The sidecar is metadata-only after credential-ref migration. Runtime
         // plaintext is skipped by serde and legacy ciphertext is explicitly
         // cleared. A new non-environment secret must be written through the
         // credential API so the credential + section transaction is explicit.
         let mut providers = self.0.clone();
-        let mut candidate_has_legacy_secret = false;
+        let mut has_legacy_ciphertext = false;
         macro_rules! sanitize {
             ($field:ident) => {
                 if let Some(provider) = providers.$field.as_mut() {
@@ -67,7 +68,7 @@ impl ProviderConfigsModule {
                             "provider secret requires credential API before section persistence"
                         );
                     }
-                    candidate_has_legacy_secret |= provider
+                    has_legacy_ciphertext |= provider
                         .api_key_encrypted
                         .as_deref()
                         .is_some_and(|value| !value.trim().is_empty());
@@ -82,12 +83,30 @@ impl ProviderConfigsModule {
             if !provider.api_key.trim().is_empty() && provider.credential_ref.is_none() {
                 anyhow::bail!("provider secret requires credential API before section persistence");
             }
-            candidate_has_legacy_secret |= provider
+            has_legacy_ciphertext |= provider
                 .api_key_encrypted
                 .as_deref()
                 .is_some_and(|value| !value.trim().is_empty());
             provider.api_key_encrypted = None;
         }
+        Ok(PreparedProviderSidecar {
+            providers,
+            has_legacy_ciphertext,
+        })
+    }
+}
+
+pub(crate) struct PreparedProviderSidecar {
+    providers: ProviderConfigs,
+    has_legacy_ciphertext: bool,
+}
+
+impl PreparedProviderSidecar {
+    pub(crate) fn save_locked(self, data_dir: &Path) -> Result<()> {
+        let Self {
+            providers,
+            has_legacy_ciphertext,
+        } = self;
         let path = data_dir.join(FILE_NAME);
 
         // A legacy secret must remain on disk until the credential migration
@@ -95,24 +114,18 @@ impl ProviderConfigsModule {
         // dependency, so publish them first: if an unrelated root migration
         // then fails, the independently owned sidecar remains durable.
         let migration_first =
-            candidate_has_legacy_secret || existing_sidecar_has_legacy_provider_secret(&path)?;
+            has_legacy_ciphertext || existing_sidecar_has_legacy_provider_secret(&path)?;
         if migration_first {
-            crate::migrate_provider_mcp_credentials(data_dir)?;
+            crate::credential_migration::migrate_legacy_provider_mcp_credentials_locked(data_dir)?;
             crate::ensure_provider_mcp_migration_ready(data_dir)?;
-            persist_provider_sidecar(&path, providers)?;
+            persist_provider_sidecar_locked(&path, providers)?;
         } else {
-            persist_provider_sidecar(&path, providers)?;
-            crate::migrate_provider_mcp_credentials(data_dir)?;
+            persist_provider_sidecar_locked(&path, providers)?;
+            crate::credential_migration::migrate_legacy_provider_mcp_credentials_locked(data_dir)?;
             crate::ensure_provider_mcp_migration_ready(data_dir)?;
         }
         Ok(())
     }
-}
-
-fn persist_provider_sidecar(path: &Path, providers: ProviderConfigs) -> Result<()> {
-    with_legacy_module_write(path.parent().unwrap_or_else(|| Path::new(".")), || {
-        persist_provider_sidecar_locked(path, providers)
-    })
 }
 
 fn persist_provider_sidecar_locked(path: &Path, mut providers: ProviderConfigs) -> Result<()> {
@@ -140,7 +153,7 @@ fn persist_provider_sidecar_locked(path: &Path, mut providers: ProviderConfigs) 
                 providers.extra.entry(key).or_insert(value);
             }
         }
-        save_sidecar_with_sanitized_backup(path, &providers)?;
+        save_sidecar_locked(path, &providers)?;
     }
     Ok(())
 }
