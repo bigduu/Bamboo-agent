@@ -105,10 +105,17 @@ pub fn auxiliary_output_limits(
     } else {
         0
     };
-    let available = budget.output_limit_for_input(input);
+    auxiliary_output_limits_for_input(budget, input)
+}
+
+pub(crate) fn auxiliary_output_limits_for_input(
+    budget: &TokenBudget,
+    input_tokens: u32,
+) -> Option<(Option<u32>, Option<u32>)> {
+    let available = budget.output_limit_for_input(input_tokens);
     (available > 0).then_some((
         budget.output_token_limit().map(|_| available),
-        has_joint_window.then_some(available),
+        budget.joint_context_limit().map(|_| available),
     ))
 }
 

@@ -10,12 +10,19 @@ use std::sync::Arc;
 use bamboo_agent_core::{AgentError, FunctionSchema, Message, Role, Session, ToolCall, ToolSchema};
 use bamboo_compression::{TiktokenTokenCounter, TokenCounter};
 use bamboo_domain::ReasoningEffort;
-use bamboo_llm::{LLMProvider, LLMRequestOptions};
+use bamboo_llm::{
+    provider::{scope_completion_diagnostics, CompletionDiagnostics},
+    LLMProvider, LLMRequestOptions,
+};
 use bamboo_metrics::TokenUsage;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
+use crate::runtime::config::AgentLoopConfig;
+use crate::runtime::runner::round_lifecycle::{
+    auxiliary_output_limits_for_input, resolve_auxiliary_token_budget,
+};
 use crate::runtime::stream::handler::{
     await_stream_bootstrap, consume_llm_stream_silent_with_context_and_partial,
     StreamTimeoutContext,
@@ -31,7 +38,7 @@ pub(crate) struct FinalEvidenceFrame<'a> {
     pub reasoning_effort: Option<ReasoningEffort>,
     pub timeout_context: &'a StreamTimeoutContext,
     pub cancel_token: &'a CancellationToken,
-    pub max_output_tokens: Option<u32>,
+    pub limits_config: &'a AgentLoopConfig,
     pub auxiliary_max_concurrency: usize,
     /// Remaining run allowance, after the final main-model attempt was billed.
     pub token_budget: Option<u64>,
@@ -344,17 +351,16 @@ pub(crate) async fn evaluate_final_evidence(
         u64::from(counter.count_messages(&messages)).saturating_add(u64::from(counter.count_text(
             &serde_json::to_string(&schema).expect("tool schema serialization is infallible"),
         )));
-    let max_output_tokens = match frame.token_budget {
+    let run_room = match frame.token_budget {
         Some(remaining) if remaining <= estimated_prompt_tokens => {
             return Err(
                 AgentError::Budget("final evidence token budget exhausted".to_string()).into(),
             );
         }
         Some(remaining) => {
-            let available = (remaining - estimated_prompt_tokens).min(u64::from(u32::MAX)) as u32;
-            Some(available.min(frame.max_output_tokens.unwrap_or(u32::MAX)))
+            Some((remaining - estimated_prompt_tokens).min(u64::from(u32::MAX)) as u32)
         }
-        None => frame.max_output_tokens,
+        None => None,
     };
     let options = LLMRequestOptions {
         session_id: Some(session.id.clone()),
@@ -372,6 +378,20 @@ pub(crate) async fn evaluate_final_evidence(
     if let Some(error) = llm.known_pre_dispatch_error() {
         return Err(AgentError::LLM(error.to_string()).into());
     }
+    let budget = tokio::select! {
+        biased;
+        _ = frame.cancel_token.cancelled() => return Err(AgentError::Cancelled.into()),
+        budget = resolve_auxiliary_token_budget(frame.limits_config, frame.model, llm.as_ref()) => budget,
+    };
+    let (output_ceiling, window_room) = auxiliary_output_limits_for_input(
+        &budget,
+        estimated_prompt_tokens.min(u64::from(u32::MAX)) as u32,
+    )
+    .ok_or_else(|| AgentError::Budget("final evidence exceeds the model's context".into()))?;
+    let max_output_tokens = match run_room {
+        Some(available) => Some(available.min(output_ceiling.or(window_room).unwrap_or(u32::MAX))),
+        None => output_ceiling,
+    };
     let _guard = tokio::select! {
         biased;
         _ = frame.cancel_token.cancelled() => return Err(AgentError::Cancelled.into()),
@@ -389,13 +409,19 @@ pub(crate) async fn evaluate_final_evidence(
     }
     let timeout_context = frame.timeout_context.clone().begin_request();
     on_dispatch();
+    let diagnostics = CompletionDiagnostics::default().with_model_window_limit(
+        window_room.map(|room| room.min(max_output_tokens.unwrap_or(u32::MAX))),
+    );
     let stream = await_stream_bootstrap(
-        llm.chat_stream_with_options(
-            &messages,
-            &[schema],
-            max_output_tokens,
-            frame.model,
-            Some(&options),
+        scope_completion_diagnostics(
+            diagnostics,
+            llm.chat_stream_with_options(
+                &messages,
+                &[schema],
+                max_output_tokens,
+                frame.model,
+                Some(&options),
+            ),
         ),
         frame.cancel_token,
         &session.id,

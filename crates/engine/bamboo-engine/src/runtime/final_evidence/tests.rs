@@ -135,12 +135,14 @@ fn frame<'a>(
     cancel: &'a CancellationToken,
     timeout: &'a StreamTimeoutContext,
 ) -> FinalEvidenceFrame<'a> {
+    static CONFIG: std::sync::LazyLock<AgentLoopConfig> =
+        std::sync::LazyLock::new(AgentLoopConfig::default);
     FinalEvidenceFrame {
         model: "fast-evidence-model",
         reasoning_effort: Some(ReasoningEffort::Max),
         timeout_context: timeout,
         cancel_token: cancel,
-        max_output_tokens: Some(4096),
+        limits_config: &CONFIG,
         auxiliary_max_concurrency: 1,
         token_budget: None,
     }
@@ -283,7 +285,7 @@ async fn dispatch_is_single_scoped_and_read_only_with_authoritative_usage() {
     assert_eq!(requests.len(), 1);
     let request = &requests[0];
     assert_eq!(request.model, "fast-evidence-model");
-    assert_eq!(request.max_output_tokens, Some(4096));
+    assert_eq!(request.max_output_tokens, None);
     assert_eq!(request.tools.len(), 1);
     assert_eq!(request.tools[0].function.name, REPORT_TOOL);
     assert_eq!(
@@ -621,6 +623,53 @@ async fn run_token_budget_checks_prompt_and_clamps_completion_before_dispatch() 
         provider.requests.lock().unwrap()[0].max_output_tokens,
         Some(37)
     );
+}
+
+#[tokio::test]
+async fn final_evidence_fits_the_remaining_model_window_after_counting_the_report_tool() {
+    let session = session_with_result("10 passed", true);
+    let candidate = "10 tests passed.";
+    let messages = build_messages(&collect_evidence(&session), candidate);
+    let counter = TiktokenTokenCounter::default();
+    let input_tokens = counter.count_messages(&messages)
+        + counter.count_text(&serde_json::to_string(&report_schema()).unwrap());
+    let root = tempfile::tempdir().unwrap();
+    for (output_ceiling, run_budget) in [
+        (Some(4096), None),
+        (None, Some(u64::from(input_tokens) + 4096)),
+    ] {
+        let config = AgentLoopConfig {
+            app_data_dir: Some(root.path().to_path_buf()),
+            legacy_model_limits: Some(json!([
+                {"model_pattern": session.model, "max_context_tokens": 65536, "max_output_tokens": 8192},
+                {
+                    "model_pattern": "fast-evidence-model",
+                    "max_context_tokens": input_tokens + 64 + 37,
+                    "max_output_tokens": output_ceiling,
+                    "safety_margin": 64
+                }
+            ])),
+            ..Default::default()
+        };
+        let cancel = CancellationToken::new();
+        let timeout = StreamTimeoutContext::default();
+        let mut request_frame = frame(&cancel, &timeout);
+        request_frame.limits_config = &config;
+        request_frame.token_budget = run_budget;
+        let provider = RecordingProvider::new(Response::Chunks(vec![
+            LLMChunk::ToolCalls(vec![report("supported", None, &["check-1"])]),
+            LLMChunk::Done,
+        ]));
+
+        evaluate_final_evidence(&session, candidate, provider.clone(), &request_frame, || {})
+            .await
+            .unwrap();
+
+        assert_eq!(
+            provider.requests.lock().unwrap()[0].max_output_tokens,
+            Some(37)
+        );
+    }
 }
 
 #[tokio::test]
