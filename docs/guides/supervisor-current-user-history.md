@@ -6,6 +6,15 @@ an identity-bound read. A client must still authenticate as the owner and retain
 both `scope.supervisor` and the selected row's `current_user_target`; neither
 value is an authorization grant.
 
+If the Session ID is already known, use
+`GET /api/v1/supervisor/default/sessions?target_id=<id>`. The response has the
+same directory fields, at most one matching Root or Child in `sessions`, and
+`next_after: null`. An unknown or excluded ID returns an empty list. The exact
+selector skips the paged candidate census and uses the canonical target reader.
+Send `query`, `after`, and `limit` only with paged requests. An invalid ID or
+a combination of exact and paged selectors returns HTTP 400 with
+`invalid_directory_query`.
+
 For a supported target, send one `POST` to
 `/api/v1/supervisor/default/sessions/{target_id}/history`:
 
