@@ -425,8 +425,8 @@ impl SessionStoreV2 {
         Ok(!permits_unfenced_context(&record, &marker, Some(session)))
     }
 
-    /// Project the installed, successful attempt. A read outside the physical
-    /// writer only supplies an observation for the definitive check under lock.
+    /// Find the successful Actor that owns the saved wait. A read outside the
+    /// physical writer only supplies an observation for the check under lock.
     pub(super) async fn child_wait_expiry_activation_id(
         &self,
         session: &Session,
@@ -448,13 +448,21 @@ impl SessionStoreV2 {
         {
             return Ok(None);
         }
-        Ok(record
-            .activation
-            .filter(|activation| {
-                activation.run_id == run_id
-                    && activation.status == bamboo_domain::ActorActivationStatus::Succeeded
-            })
-            .map(|activation| activation.activation_id))
+        let Some(activation) = record.activation.filter(|activation| {
+            activation.status == bamboo_domain::ActorActivationStatus::Succeeded
+        }) else {
+            return Ok(None);
+        };
+        // Ordinary runtime records can use the Session ID as their run ID.
+        // The writer observation binds the saved wait to the actual Actor.
+        let owns_wait = if Self::has_root_runtime_observation(session) {
+            super::child_wait_control_plane::runtime(session).run_id == run_id
+                && Self::root_runtime_matches_activation(session, &activation.fence())?
+        } else {
+            // Older snapshots can prove ownership through an exact run match.
+            activation.run_id == run_id
+        };
+        Ok(owns_wait.then_some(activation.activation_id))
     }
 
     /// File presence only selects a lock mode. It grants no identity, repair,

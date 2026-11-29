@@ -1803,6 +1803,94 @@ async fn watchdog_leaves_fresh_and_gated_missing_child_waits_suspended() {
 }
 
 #[tokio::test]
+async fn watchdog_expires_an_armed_wait_owned_by_the_saved_root_actor() {
+    use bamboo_domain::{ActorActivationFinish, CommittedChildWaitExpiry};
+
+    let (_temp, store, inbox, coordinator, provider) = actor_exec_fixture().await;
+    for superseded in [false, true] {
+        let mut root = Session::new(format!("ordinary-armed-expiry-{superseded}"), "model");
+        root.title_generated = true;
+        root.add_message(Message::user("Follow up on the delegated work."));
+        root.add_message(Message::assistant("I am waiting for the child session.", None));
+        store.save_session(&root).await.unwrap();
+
+        let child_id = format!("persisted-child-{superseded}");
+        let mut child = Session::new_child(&child_id, &root.id, "model", "Child");
+        child.set_last_run_status("running");
+        store.save_session(&child).await.unwrap();
+        let actor_run = uuid::Uuid::new_v4().to_string();
+        let mut prior = coordinator.agent.persistence()
+            .bind_root_actor_execution(&root, &actor_run).await.unwrap().unwrap();
+        let mut runtime = AgentRuntimeState::new(&root.id);
+        let wait = WaitingForChildrenState::for_children(vec![child_id.clone()], ChildWaitPolicy::All,
+            Utc::now() - chrono::Duration::hours(7));
+        runtime.status = AgentStatusState::Suspended;
+        runtime.suspension = Some(SuspensionState {
+            reason: "waiting_for_children".into(),
+            suspended_at: wait.registered_at,
+            resumable: true,
+            hook_point: Some("AfterToolExecution".into()),
+        });
+        runtime.waiting_for_children = Some(wait.clone());
+        write_runtime_state(&mut root, &runtime);
+        root.set_last_run_status("suspended");
+        root.metadata.insert("runtime.suspend_reason".into(), "waiting_for_children".into());
+        prior.persistence.save_runtime_session(&mut root).await.unwrap();
+        prior.directory.finish_root_activation_observed(
+            &prior.owner, Utc::now(), ActorActivationFinish::Succeeded, None,
+        ).await.unwrap();
+        prior.disarm_abandonment();
+        root = store.load_session(&root.id).await.unwrap().unwrap();
+        assert_eq!(prior.owner.fence.run_id, actor_run);
+        assert_ne!(actor_run, runtime.run_id);
+        assert!(bamboo_storage::SessionStoreV2::root_runtime_matches_activation(&root, &prior.owner.fence).unwrap());
+
+        if superseded {
+            // A later Actor with the old logic's matching runtime ID
+            // never persisted this suspension.
+            let mut later = coordinator.agent.persistence()
+                .bind_root_actor_execution(&root, &runtime.run_id).await.unwrap().unwrap();
+            later.directory.finish_activation(&later.owner.fence, Utc::now(), ActorActivationFinish::Succeeded)
+                .await.unwrap();
+            later.disarm_abandonment();
+        }
+
+        let mut events = coordinator.get_or_create_event_sender(&root.id).await.subscribe();
+        coordinator.sweep_one_suspended_session(&root.id, None).await;
+        let saved = store.load_session(&root.id).await.unwrap().unwrap();
+        if superseded {
+            assert_eq!(read_runtime_state(&saved).waiting_for_children, Some(wait));
+            assert!(CommittedChildWaitExpiry::from_session(&saved).is_none());
+            assert_eq!(inbox.inspect(&root.id).await.unwrap().pending, 0);
+            assert_eq!(provider.0.lock().unwrap().len(), 1);
+            continue;
+        }
+        let committed = CommittedChildWaitExpiry::from_session(&saved)
+            .expect("the Actor owning this armed wait authorizes its expiry");
+        assert_eq!(committed.expiry.actor_activation_id, prior.owner.fence.activation_id);
+        assert!(read_runtime_state(&saved).waiting_for_children.is_none());
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                if matches!(events.recv().await.unwrap(), AgentEvent::Token { content } if content == "done") {
+                    break;
+                }
+            }
+        }).await.expect("the ordinary Root continues through the owned provider");
+        wait_for_actor_startup_to_settle(&coordinator, &root.id).await;
+        coordinator.sweep_child_waits(&mut HashMap::new()).await;
+        {
+            let calls = provider.0.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert!(calls[0].iter().any(|id| id == committed.receipt().id.as_str()));
+        }
+        let saved_child = store.load_session(&child_id).await.unwrap().unwrap();
+        assert_eq!(saved_child.last_run_status().as_deref(), Some("running"));
+        assert!(saved_child.messages.is_empty());
+        assert_eq!(inbox.inspect(&root.id).await.unwrap().pending, 0);
+    }
+}
+
+#[tokio::test]
 async fn owned_child_wait_expiry_survives_commit_before_activation() {
     use bamboo_domain::{
         ActorActivationFinish, ChildWaitExpiry, CommittedChildWaitExpiry, PlanModeState,

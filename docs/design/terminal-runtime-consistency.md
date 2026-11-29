@@ -176,6 +176,14 @@ transcript again before publishing the continuation. A newly registered wait,
 Human response gate or changed conversation takes precedence. This path uses
 no Child outcome or Worker-stop inference.
 
+When a registered ordinary Root wait reaches its deadline, the existing
+expiry transaction uses the saved Root runtime observation to select the
+successful Actor that wrote the suspension. The logical runtime ID can be the
+Session ID while the Actor owns a separate execution ID. Storage checks the
+current observation against that Actor and confirms the unchanged wait under
+the physical writer before retiring the registration. Older
+snapshots without a writer observation still require an exact run ID match.
+
 ## Separate continuation slice
 
 [#1055](https://github.com/bigduu/Bamboo-agent/issues/1055) remains the independent
