@@ -7,7 +7,9 @@ use bamboo_agent_core::{Message, PendingQuestion, Session};
 use bamboo_domain::session::runtime_state::{AgentRuntimeState, PlanModeState, PlanModeStatus};
 use bamboo_domain::{
     latest_response_occurrence, ResponseOccurrence, SessionPermissionMode,
+    CLARIFICATION_RESUME_PENDING_KEY, CONCLUSION_WITH_OPTIONS_RESUME_PENDING_KEY,
     CONSUMED_CLARIFICATION_IDS_KEY, CONSUMED_RESPONSE_OCCURRENCES_KEY,
+    PENDING_PERMISSION_CONTINUATION_KEY,
 };
 use bamboo_tools::permission::{PermissionDecisionKind, PermissionDecisionReceipt, PermissionType};
 use chrono::Utc;
@@ -20,9 +22,6 @@ use super::execute::mark_startup_handoff;
 use super::provider_model::{derive_model_ref, persist_legacy_model_provider, persist_model_ref};
 use super::repository::SessionAccess;
 use super::types::RespondInput;
-
-const CLARIFICATION_RESUME_PENDING_KEY: &str = "clarification_resume_pending";
-const CONCLUSION_WITH_OPTIONS_RESUME_PENDING_KEY: &str = "conclusion_with_options_resume_pending";
 
 type AppliedPendingResponse = (
     String,
@@ -648,6 +647,15 @@ fn apply_pending_response(
     // ---- Clear pending question and set resume marker ----
     session.clear_pending_question();
     record_consumed_clarification(session, &tool_call_id);
+    session.metadata.remove(PENDING_PERMISSION_CONTINUATION_KEY);
+    if let Some(occurrence) =
+        permission_receipt.and_then(|_| latest_response_occurrence(session, &tool_call_id))
+    {
+        session.metadata.insert(
+            PENDING_PERMISSION_CONTINUATION_KEY.into(),
+            serde_json::to_string(&occurrence).expect("response occurrence is serializable"),
+        );
+    }
     session
         .metadata
         .remove(bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY);
@@ -1119,6 +1127,55 @@ mod tests {
             allow_custom: false,
             source: bamboo_agent_core::PendingQuestionSource::PauseTool,
         }
+    }
+
+    #[test]
+    fn progress_continue_keeps_the_previous_approval_unconfirmed() {
+        use crate::session_app::no_progress::{create_question, CONTINUE_OPTION};
+
+        let mut session = Session::new("sess-1", "test-model");
+        let mut earlier = Message::tool_result("approved-call", "Selected response: Approve");
+        earlier.metadata = Some(serde_json::json!({
+            "permission_request": {"request_generation": "old-generation"},
+            "permission_decision_receipt": {
+                "session_id": session.id,
+                "decision": {
+                    "request_id": "approved-call",
+                    "request_generation": "old-generation",
+                    "decision": "allow_session",
+                }
+            }
+        }));
+        session.add_message(earlier);
+        record_consumed_clarification(&mut session, "approved-call");
+        let approval = latest_response_occurrence(&session, "approved-call").unwrap();
+        session.metadata.insert(
+            PENDING_PERMISSION_CONTINUATION_KEY.into(),
+            serde_json::to_string(&approval).unwrap(),
+        );
+        session
+            .metadata
+            .insert(CLARIFICATION_RESUME_PENDING_KEY.into(), "true".into());
+        assert_eq!(
+            bamboo_domain::pending_permission_continuation(&session),
+            Some(approval.clone())
+        );
+
+        create_question(&mut session, &mut AgentRuntimeState::default());
+        let mut input = respond_input();
+        input.user_response = CONTINUE_OPTION.into();
+        apply_pending_response(&mut session, &input, None, ResponseSource::Human, None).unwrap();
+
+        assert_eq!(session.metadata[CLARIFICATION_RESUME_PENDING_KEY], "true");
+        assert_eq!(
+            serde_json::from_str::<Vec<ResponseOccurrence>>(
+                &session.metadata[CONSUMED_RESPONSE_OCCURRENCES_KEY]
+            )
+            .unwrap(),
+            vec![approval.clone()]
+        );
+        assert!(bamboo_domain::pending_permission_continuation(&session).is_none());
+        assert!(!approval.has_continuation_claim(&session));
     }
 
     #[tokio::test]

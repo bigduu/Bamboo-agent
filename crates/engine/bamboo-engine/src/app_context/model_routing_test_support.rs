@@ -96,6 +96,9 @@ pub(crate) struct RoutingContext {
     pub(crate) config: Arc<RwLock<Config>>,
     pub(crate) registry: Arc<ProviderRegistry>,
     pub(crate) providers: HashMap<String, Arc<CaptureProvider>>,
+    pub(crate) data_dir: tempfile::TempDir,
+    pub(crate) model_limits_section:
+        Option<Arc<bamboo_config::LiveSection<bamboo_config::ModelLimitsSection>>>,
     events: broadcast::Sender<AgentEvent>,
 }
 
@@ -156,6 +159,8 @@ impl RoutingContext {
             config: Arc::new(RwLock::new(config)),
             registry,
             providers,
+            data_dir: tempfile::tempdir().unwrap(),
+            model_limits_section: None,
             events: broadcast::channel(32).0,
         })
     }
@@ -204,6 +209,14 @@ impl AgentSessionContext for RoutingContext {
     }
     fn config(&self) -> &Arc<RwLock<Config>> {
         &self.config
+    }
+    fn app_data_dir(&self) -> Option<&Path> {
+        Some(self.data_dir.path())
+    }
+    fn model_limits_section(
+        &self,
+    ) -> Option<&Arc<bamboo_config::LiveSection<bamboo_config::ModelLimitsSection>>> {
+        self.model_limits_section.as_ref()
     }
     fn provider_registry(&self) -> &Arc<ProviderRegistry> {
         &self.registry

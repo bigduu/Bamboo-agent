@@ -1,14 +1,14 @@
 use std::sync::Arc;
 
 use bamboo_agent_core::{AgentEvent, Session, SessionKind};
-use bamboo_domain::{AgentRuntimeState, AgentStatusState};
-use bamboo_storage::session_merge::BACKGROUND_EXEC_STOP_RECEIPT_PREFIX;
-use bamboo_storage::v2::SIDE_CHAT_CLEAR_EPOCH_KEY;
+use bamboo_domain::{
+    AgentRuntimeState, AgentStatusState, BackgroundExecConversation,
+    BackgroundExecStopReceipt as StopReceipt, BACKGROUND_EXEC_STOP_RECEIPT_PREFIX,
+};
 use bamboo_tools::tools::exec_command::{
     stop_owned_background_exec, BackgroundExecStopOutcome as ProcessStop,
 };
-use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use chrono::Utc;
 
 use super::{
     read_runtime_state, session_resume_lock, write_runtime_state, ChildCompletionCoordinator,
@@ -20,40 +20,6 @@ pub enum BackgroundExecStopOutcome {
     Stopped,
     NotCurrent,
     Unconfirmed,
-}
-
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct StopReceipt {
-    conversation: BackgroundExecConversation,
-    run_id: Option<String>,
-    confirmed: bool,
-}
-
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct BackgroundExecConversation {
-    session_created_at: DateTime<Utc>,
-    conversation_reset_sha256: Option<String>,
-    legacy_clear_epoch: Option<String>,
-}
-
-impl BackgroundExecConversation {
-    pub(super) fn capture(session: &Session) -> std::io::Result<Self> {
-        Ok(Self {
-            session_created_at: session.created_at,
-            conversation_reset_sha256: session
-                .conversation_reset_sha256()
-                .map_err(std::io::Error::other)?,
-            legacy_clear_epoch: session.metadata.get(SIDE_CHAT_CLEAR_EPOCH_KEY).cloned(),
-        })
-    }
-
-    pub(super) fn matches(&self, session: &Session) -> bool {
-        session.created_at == self.session_created_at
-            && session.metadata.get(SIDE_CHAT_CLEAR_EPOCH_KEY) == self.legacy_clear_epoch.as_ref()
-            && session
-                .conversation_reset_sha256()
-                .is_ok_and(|reset| reset == self.conversation_reset_sha256)
-    }
 }
 
 fn receipt_key(handle: &str) -> String {
@@ -118,12 +84,12 @@ impl ChildCompletionCoordinator {
             }
             receipt
         } else {
-            let receipt = StopReceipt {
+            let mut receipt = StopReceipt {
                 conversation: BackgroundExecConversation::capture(&observed)?,
                 run_id: observed.host_run_id().map(str::to_owned),
+                native_run_id: None,
                 confirmed: false,
             };
-            let intent = serde_json::to_string(&receipt)?;
             let claimed =
                 self.persistence
                     .mutate_runtime_session_and_publish(
@@ -143,18 +109,26 @@ impl ChildCompletionCoordinator {
                                 || latest.has_pending_question()
                                 || !selected_wait(latest, &runtime, handle)
                             {
-                                return Err(());
+                                return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
                             }
+                            receipt.native_run_id = latest
+                                .background_exec_wait_run_id(handle)
+                                .map(str::to_owned);
+                            let intent = serde_json::to_string(&receipt)?;
                             latest.metadata.insert(key, intent);
                             Ok(())
                         },
                         |saved| self.cache_background_exec_stop(saved),
                     )
                     .await?;
-            if !matches!(claimed, Ok(Some(_))) {
-                return Ok(NotCurrent);
+            match claimed {
+                Ok(Some(_)) => receipt,
+                Ok(None) => return Ok(NotCurrent),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    return Ok(NotCurrent)
+                }
+                Err(error) => return Err(error),
             }
-            receipt
         };
         if stop_owned_background_exec(session_id, handle).await != ProcessStop::Stopped {
             // Keep the exact wait available for retry and suppress its wake.

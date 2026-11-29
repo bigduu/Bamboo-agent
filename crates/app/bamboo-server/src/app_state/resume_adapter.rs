@@ -396,6 +396,7 @@ impl AppStateResumeRef {
                 else {
                     return;
                 };
+                record_owned_permission_continuation(&mut session, &execution_reservation);
                 consume_pending_clarification_resume(&mut session);
                 SpawnAgentExecution {
                     state: state.clone(),
@@ -764,6 +765,7 @@ impl AppStateResumeRef {
                     );
                     return;
                 }
+                record_owned_permission_continuation(&mut session, &execution_reservation);
                 if let Some(persistence) = execution_reservation.execution_persistence() {
                     if let Err(error) = persistence.save_runtime_session(&mut session).await {
                         tracing::warn!(%session_id, %error, "Root replay checkpoint rejected before continuation");
@@ -821,6 +823,19 @@ impl AppStateResumeRef {
     }
 }
 
+/// The next owned checkpoint publishes a remembered choice's continuation.
+fn record_owned_permission_continuation(
+    session: &mut bamboo_domain::Session,
+    reservation: &bamboo_engine::execution::SessionExecutionReservation,
+) {
+    if reservation.root_actor_writer().is_none() {
+        return;
+    }
+    if let Some(response) = bamboo_domain::pending_permission_continuation(session) {
+        response.record_continuation_claim(session);
+    }
+}
+
 async fn claim_once_response_handoff(
     state: &AppState,
     session: &mut bamboo_domain::Session,
@@ -858,9 +873,13 @@ async fn claim_once_response_handoff(
         let _ = ack.send(Err(error));
         return None;
     }
-    session
+    if let Some(occurrence) = session
         .metadata
-        .remove(bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY);
+        .remove(bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY)
+        .and_then(|raw| serde_json::from_str::<bamboo_domain::ResponseOccurrence>(&raw).ok())
+    {
+        occurrence.record_continuation_claim(session);
+    }
     let _ = ack.send(Ok(()));
     Some(reservation)
 }

@@ -1556,7 +1556,7 @@ async fn managed_headers_policy_outlives_outer_bootstrap_idle_without_losing_can
     let context = timeout_context(1, 1, 1).begin_request();
     let cancel = CancellationToken::new();
     let result = await_stream_bootstrap(
-        provider.chat_stream(&[], &[], None, "controlled"),
+        provider.chat_stream(&[], &[], Some(128), "controlled"),
         &cancel,
         "managed-headers",
         &context,
@@ -1616,7 +1616,7 @@ async fn managed_send_does_not_disable_the_outer_watchdog_for_a_later_provider_h
     let provider = AnthropicProvider::new("fixture-only").with_base_url(server.uri());
     let future = async {
         let _stream = provider
-            .chat_stream(&[], &[], None, "controlled")
+            .chat_stream(&[], &[], Some(128), "controlled")
             .await
             .unwrap();
         std::future::pending::<()>().await;

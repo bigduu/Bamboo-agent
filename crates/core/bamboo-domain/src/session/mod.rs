@@ -11,6 +11,7 @@ pub mod actor;
 pub mod actor_snapshot;
 pub mod admission;
 pub mod authority;
+mod background_exec_stop;
 pub mod budget_types;
 pub mod caller;
 mod child_wait_expiry;
@@ -53,6 +54,7 @@ pub use actor::*;
 pub use actor_snapshot::*;
 pub use admission::*;
 pub use authority::*;
+pub use background_exec_stop::*;
 pub use budget_types::{
     BudgetStrategy, ProviderPromptUsage, TokenBudget, TokenBudgetUsage, TokenUsageBreakdown,
 };

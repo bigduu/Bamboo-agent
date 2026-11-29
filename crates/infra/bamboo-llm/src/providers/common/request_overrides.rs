@@ -492,52 +492,51 @@ pub(crate) fn mask_and_prepare_agent_request(
         _ => true,
     };
     let compatible_messages = endpoint == ENDPOINT_MESSAGES && diagnostics.is_compatible_messages();
-    let candidate = limit
-        .filter(|_| {
-            client_tools_only(endpoint, body) && !crate::retry::work_request_budget_active()
-        })
-        .and_then(|output_limit| {
-            let patches = overrides.map(|config| resolve_scope(config, endpoint, Some(model)));
-            let mut patches = patches.iter().flat_map(|scope| &scope.body_patch);
-            let effort_segments = parse_path(effort_path);
-            let control_is_pinned = patches.clone().any(|patch| {
-                let path = parse_path(&patch.path);
-                patches_reasoning_control(endpoint, &path)
-                    && !(effort == Some(ReasoningEffort::Low) && path == effort_segments)
-            });
-            // Altering effort and resuming unfinished work have separate
-            // prerequisites. A custom gateway can keep reasoning even when the
-            // operator removes, pins or replaces its reasoning controls.
-            let lowerable_effort = effort.filter(|effort| {
-                native_control
-                    && !control_is_pinned
-                    && (*effort == ReasoningEffort::Low || masking.apply_masking(low) == low)
-            });
-            if !compatible_messages && lowerable_effort.is_none() {
-                return None;
-            }
-            let (prompt_key, candidate_count) = match endpoint {
-                ENDPOINT_CHAT_COMPLETIONS => ("messages", body.get("n")),
-                ENDPOINT_MESSAGES => ("messages", None),
-                ENDPOINT_RESPONSES => ("input", None),
-                _ => ("contents", body.pointer("/generationConfig/candidateCount")),
-            };
-            if candidate_count.is_some_and(|count| count.as_u64() != Some(1)) {
-                return None;
-            }
-            let allows_convergence = !patches.any(|patch| match parse_path(&patch.path).first() {
-                Some(PathSegment::Key(key)) => key == prompt_key || key == "model",
-                _ => true,
-            }) && masking.apply_masking(OUTPUT_LIMIT_CONVERGENCE_HINT)
-                == OUTPUT_LIMIT_CONVERGENCE_HINT;
-            Some(OutputLimitRecoveryControls {
-                endpoint,
-                lowerable_effort,
-                output_limit,
-                allows_convergence,
-                compatible_messages,
-            })
+    let candidate = (client_tools_only(endpoint, body)
+        && !crate::retry::work_request_budget_active())
+    .then_some(limit)
+    .and_then(|output_limit| {
+        let patches = overrides.map(|config| resolve_scope(config, endpoint, Some(model)));
+        let mut patches = patches.iter().flat_map(|scope| &scope.body_patch);
+        let effort_segments = parse_path(effort_path);
+        let control_is_pinned = patches.clone().any(|patch| {
+            let path = parse_path(&patch.path);
+            patches_reasoning_control(endpoint, &path)
+                && !(effort == Some(ReasoningEffort::Low) && path == effort_segments)
         });
+        // Altering effort and resuming unfinished work have separate
+        // prerequisites. A custom gateway can keep reasoning even when the
+        // operator removes, pins or replaces its reasoning controls.
+        let lowerable_effort = effort.filter(|effort| {
+            native_control
+                && !control_is_pinned
+                && (*effort == ReasoningEffort::Low || masking.apply_masking(low) == low)
+        });
+        if !compatible_messages && lowerable_effort.is_none() {
+            return None;
+        }
+        let (prompt_key, candidate_count) = match endpoint {
+            ENDPOINT_CHAT_COMPLETIONS => ("messages", body.get("n")),
+            ENDPOINT_MESSAGES => ("messages", None),
+            ENDPOINT_RESPONSES => ("input", None),
+            _ => ("contents", body.pointer("/generationConfig/candidateCount")),
+        };
+        if candidate_count.is_some_and(|count| count.as_u64() != Some(1)) {
+            return None;
+        }
+        let allows_convergence = !patches.any(|patch| match parse_path(&patch.path).first() {
+            Some(PathSegment::Key(key)) => key == prompt_key || key == "model",
+            _ => true,
+        }) && masking.apply_masking(OUTPUT_LIMIT_CONVERGENCE_HINT)
+            == OUTPUT_LIMIT_CONVERGENCE_HINT;
+        Some(OutputLimitRecoveryControls {
+            endpoint,
+            lowerable_effort,
+            output_limit,
+            allows_convergence,
+            compatible_messages,
+        })
+    });
     if diagnostics.observe_agent_round_request(endpoint, limit, candidate)? {
         *body
             .pointer_mut(effort_path)
@@ -730,6 +729,35 @@ pub fn apply_overrides_to_body_with_env(
             }
         }
     }
+}
+
+/// Read an explicit numeric Messages cap before encoding the required field.
+pub(crate) fn configured_messages_output_limit(
+    overrides: Option<&RequestOverridesConfig>,
+    model: &str,
+) -> Option<u32> {
+    let scope = resolve_scope(overrides?, ENDPOINT_MESSAGES, Some(model));
+    let env_vars = bamboo_config::Config::current_env_vars();
+    let mut value = None;
+    for patch in scope.body_patch {
+        if !matches!(parse_path(&patch.path).as_slice(), [PathSegment::Key(key)] if key == "max_tokens")
+        {
+            continue;
+        }
+        match patch.op {
+            BodyPatchOp::Remove => value = None,
+            BodyPatchOp::Set => {
+                if let Some(resolved) = patch
+                    .value
+                    .as_ref()
+                    .and_then(|raw| resolve_patch_value(raw, &env_vars))
+                {
+                    value = resolved.as_u64().and_then(|raw| u32::try_from(raw).ok());
+                }
+            }
+        }
+    }
+    value
 }
 
 fn resolve_scope(

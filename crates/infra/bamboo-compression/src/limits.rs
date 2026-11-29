@@ -2,11 +2,7 @@
 //!
 //! Runtime model limits come from provider metadata and user settings in
 //! `model_limits.json`. The registry resolves the local settings and supplies
-//! the compatibility fallback for models with unknown limits.
-//!
-//! Anything without a match falls back to a single global default
-//! (`DEFAULT_MAX_CONTEXT_TOKENS` / `DEFAULT_MAX_OUTPUT_TOKENS`). This keeps the
-//! registry from going stale as models churn — see `token_budget.rs`.
+//! a planning estimate for models with unknown limits.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -16,14 +12,7 @@ use std::path::PathBuf;
 /// Sentinel pattern used for the single global fallback limit.
 pub const DEFAULT_MODEL_PATTERN: &str = "default";
 
-/// Compatibility window for models with no reported window or user override.
-pub const DEFAULT_MAX_CONTEXT_TOKENS: u32 = 475_000;
-
-/// Upper bound when deriving output allowance from a known window.
-pub const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 64_000;
-
-/// Output allowance when the model's limits are entirely unknown.
-pub const UNKNOWN_MODEL_OUTPUT_TOKENS: u32 = 4_096;
+pub use bamboo_domain::session::budget_types::DEFAULT_MAX_CONTEXT_TOKENS;
 
 /// Default safety margin for token counting errors (floor; scales with context
 /// window via [`ModelLimit::get_safety_margin`]).
@@ -31,19 +20,7 @@ pub const DEFAULT_SAFETY_MARGIN: u32 = 1000;
 
 /// Build the fallback for models with unknown context and output limits.
 pub fn default_model_limit() -> ModelLimit {
-    builtin_limit(
-        DEFAULT_MODEL_PATTERN,
-        DEFAULT_MAX_CONTEXT_TOKENS,
-        UNKNOWN_MODEL_OUTPUT_TOKENS,
-    )
-}
-
-/// Whether the numeric fields equal the compatibility defaults. An explicit
-/// row also constrains limits reported by the provider at runtime.
-pub fn is_default_limit(limit: &ModelLimit) -> bool {
-    limit.max_context_tokens == DEFAULT_MAX_CONTEXT_TOKENS
-        && limit.max_output_tokens == Some(UNKNOWN_MODEL_OUTPUT_TOKENS)
-        && limit.safety_margin.is_none()
+    ModelLimit::new(DEFAULT_MODEL_PATTERN, DEFAULT_MAX_CONTEXT_TOKENS)
 }
 
 /// Model limit configuration (user-overridable).
@@ -53,14 +30,9 @@ pub struct ModelLimit {
     pub model_pattern: String,
     /// Maximum total context window size (input + output) in tokens
     pub max_context_tokens: u32,
-    /// Maximum output tokens (defaults to min(max_context / 4,
-    /// DEFAULT_MAX_OUTPUT_TOKENS) when unset — see [`Self::get_max_output_tokens`])
+    /// Explicit output ceiling. An omitted value defers to the provider.
     #[serde(default)]
     pub max_output_tokens: Option<u32>,
-    /// Let ordinary agent rounds use the provider's default when the route
-    /// has no known output ceiling and the protocol accepts an absent cap.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub unlimited_output: bool,
     /// Safety margin for token counting (defaults to 1000)
     #[serde(default)]
     pub safety_margin: Option<u32>,
@@ -73,18 +45,8 @@ impl ModelLimit {
             model_pattern: model_pattern.into(),
             max_context_tokens,
             max_output_tokens: None,
-            unlimited_output: false,
             safety_margin: None,
         }
-    }
-
-    /// Get max output tokens with default calculation.
-    ///
-    /// When unset and no provider value is available, derive from the context
-    /// window (`max_context_tokens / 4`) capped at [`DEFAULT_MAX_OUTPUT_TOKENS`].
-    pub fn get_max_output_tokens(&self) -> u32 {
-        self.max_output_tokens
-            .unwrap_or_else(|| (self.max_context_tokens / 4).min(DEFAULT_MAX_OUTPUT_TOKENS))
     }
 
     /// Get safety margin, scaling proportionally with context window.
@@ -92,12 +54,6 @@ impl ModelLimit {
         self.safety_margin
             .unwrap_or_else(|| (self.max_context_tokens / 100).max(DEFAULT_SAFETY_MARGIN))
     }
-}
-
-fn builtin_limit(pattern: &str, max_context_tokens: u32, max_output_tokens: u32) -> ModelLimit {
-    let mut limit = ModelLimit::new(pattern.to_string(), max_context_tokens);
-    limit.max_output_tokens = Some(max_output_tokens);
-    limit
 }
 
 /// Registry for model limits with built-in defaults and user overrides.
@@ -305,15 +261,18 @@ pub fn create_budget_for_model(
     strategy: crate::BudgetStrategy,
     registry: &ModelLimitsRegistry,
 ) -> crate::TokenBudget {
-    let limit = registry.get_or_default(model);
-
+    let configured = registry.get(model);
+    let context_window_is_estimate = configured.is_none();
+    let limit = configured.unwrap_or_else(default_model_limit);
+    let safety_margin = limit.get_safety_margin();
     crate::TokenBudget {
         max_context_tokens: limit.max_context_tokens,
-        max_output_tokens: limit.get_max_output_tokens(),
+        context_window_is_estimate,
+        max_output_tokens: limit.max_output_tokens.unwrap_or(u32::MAX),
         max_input_tokens: None,
-        output_reserve_tokens: None,
+        output_reserve_tokens: limit.max_output_tokens.is_none().then_some(safety_margin),
         strategy,
-        safety_margin: limit.get_safety_margin(),
+        safety_margin,
         compression_trigger_percent: 85, // legacy — only used when working_reserve_tokens == 0
         compression_target_percent: 45,
         working_reserve_tokens: 50_000,
@@ -332,33 +291,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_limit_uses_475k_context_for_unknown_models() {
+    fn default_limit_estimates_context_without_an_output_ceiling() {
         let limit = default_model_limit();
         assert_eq!(limit.model_pattern, DEFAULT_MODEL_PATTERN);
         assert_eq!(limit.max_context_tokens, 475_000);
-        assert_eq!(limit.get_max_output_tokens(), 4_096);
-    }
-
-    #[test]
-    fn is_default_limit_compares_compatibility_values() {
-        // The pattern does not participate in the numeric comparison.
-        let mut noop = ModelLimit::new("gpt-4o", DEFAULT_MAX_CONTEXT_TOKENS);
-        noop.max_output_tokens = Some(UNKNOWN_MODEL_OUTPUT_TOKENS);
-        assert!(is_default_limit(&noop));
-
-        // The synthesized fallback matches its own defaults.
-        assert!(is_default_limit(&default_model_limit()));
-
-        // A different context window is a real override.
-        let mut smaller = ModelLimit::new("gpt-4o", 128_000);
-        smaller.max_output_tokens = Some(DEFAULT_MAX_OUTPUT_TOKENS);
-        assert!(!is_default_limit(&smaller));
-
-        // An explicit safety margin is a real override even at default size.
-        let mut custom_margin = ModelLimit::new("gpt-4o", DEFAULT_MAX_CONTEXT_TOKENS);
-        custom_margin.max_output_tokens = Some(UNKNOWN_MODEL_OUTPUT_TOKENS);
-        custom_margin.safety_margin = Some(500);
-        assert!(!is_default_limit(&custom_margin));
+        assert_eq!(limit.max_output_tokens, None);
     }
 
     #[test]
@@ -375,7 +312,7 @@ mod tests {
         let limit = registry.get_or_default("unknown-model-xyz");
         assert_eq!(limit.model_pattern, DEFAULT_MODEL_PATTERN);
         assert_eq!(limit.max_context_tokens, 475_000);
-        assert_eq!(limit.get_max_output_tokens(), 4_096);
+        assert_eq!(limit.max_output_tokens, None);
     }
 
     #[test]
@@ -403,26 +340,9 @@ mod tests {
     }
 
     #[test]
-    fn model_limit_calculates_default_output_tokens() {
+    fn window_only_model_limit_has_no_output_ceiling() {
         let limit = ModelLimit::new("test", 100_000);
-        // Default is min(max_context / 4, DEFAULT_MAX_OUTPUT_TOKENS)
-        //        = min(25_000, 64_000) = 25_000
-        assert_eq!(limit.get_max_output_tokens(), 25_000);
-    }
-
-    #[test]
-    fn user_override_without_explicit_output_is_not_capped_at_4096() {
-        // Issue #20 bug 4: a user override created with `ModelLimit::new` leaves
-        // `max_output_tokens = None`. The derived default must scale with the
-        // context window (context / 4) rather than collapsing to 4096.
-        let gpt4o = ModelLimit::new("gpt-4o", 128_000);
-        assert!(gpt4o.max_output_tokens.is_none());
-        assert_eq!(gpt4o.get_max_output_tokens(), 32_000);
-
-        // Very large context windows are still capped at the global default so a
-        // single override can't request an unbounded output budget.
-        let huge = ModelLimit::new("huge", 2_000_000);
-        assert_eq!(huge.get_max_output_tokens(), DEFAULT_MAX_OUTPUT_TOKENS);
+        assert_eq!(limit.max_output_tokens, None);
     }
 
     #[test]
@@ -446,14 +366,13 @@ mod tests {
     fn model_limit_uses_custom_output_tokens() {
         let mut limit = ModelLimit::new("test", 100_000);
         limit.max_output_tokens = Some(8192);
-        assert_eq!(limit.get_max_output_tokens(), 8192);
+        assert_eq!(limit.max_output_tokens, Some(8192));
     }
 
     #[test]
-    fn model_limit_calculates_small_context_output() {
+    fn small_context_only_override_leaves_output_unset() {
         let limit = ModelLimit::new("test", 8_192);
-        // Default is min(8192 / 4, 4096) = 2048
-        assert_eq!(limit.get_max_output_tokens(), 2048);
+        assert_eq!(limit.max_output_tokens, None);
     }
 
     #[test]
@@ -528,13 +447,13 @@ mod tests {
         // Persisted override is applied at runtime.
         let gpt4o = registry.get("gpt-4o").expect("override present");
         assert_eq!(gpt4o.max_context_tokens, 128_000);
-        assert_eq!(gpt4o.get_max_output_tokens(), 16_384);
+        assert_eq!(gpt4o.max_output_tokens, Some(16_384));
 
         // Unknown model with no override falls back to the single global default.
         let unknown = registry.get_or_default("brand-new-frontier-model");
         assert_eq!(unknown.model_pattern, DEFAULT_MODEL_PATTERN);
         assert_eq!(unknown.max_context_tokens, 475_000);
-        assert_eq!(unknown.get_max_output_tokens(), 4_096);
+        assert_eq!(unknown.max_output_tokens, None);
     }
 
     #[tokio::test]
@@ -567,7 +486,7 @@ mod tests {
             .get("dynamic-summary-model")
             .expect("revisioned override present");
         assert_eq!(limit.max_context_tokens, 96_000);
-        assert_eq!(limit.get_max_output_tokens(), 12_000);
+        assert_eq!(limit.max_output_tokens, Some(12_000));
         assert_eq!(limit.get_safety_margin(), 800);
     }
 
@@ -667,8 +586,7 @@ mod tests {
         // The runtime budget for the configured model matches the user limit...
         let budget = create_budget_for_model("gpt-4o", crate::BudgetStrategy::default(), &registry);
         assert_eq!(budget.max_context_tokens, 128_000);
-        // ...and the derived output budget is context/4 (32K), not the old 4096 cap.
-        assert_eq!(budget.max_output_tokens, 32_000);
+        assert_eq!(budget.output_token_limit(), None);
 
         // A model that does NOT contain the pattern is unaffected (bug-3 fix):
         // it resolves to the global default, not the gpt-4o override.
@@ -687,20 +605,21 @@ mod tests {
             &registry,
         );
         assert_eq!(budget.max_context_tokens, 475_000);
-        assert_eq!(budget.max_output_tokens, 4_096);
+        assert_eq!(budget.max_request_input_tokens(), 465_500);
+        assert_eq!(budget.output_token_limit(), None);
     }
 
     #[test]
-    fn default_output_allowance_leaves_dynamic_working_headroom_in_258k_context() {
+    fn context_only_override_leaves_working_headroom_in_258k_context() {
         let mut registry = ModelLimitsRegistry::new();
         registry.add_limit(ModelLimit::new("gpt-5.6-sol", 258_000));
 
         let budget =
             create_budget_for_model("gpt-5.6-sol", crate::BudgetStrategy::default(), &registry);
 
-        assert_eq!(budget.max_output_tokens, 64_000);
-        assert_eq!(budget.max_request_input_tokens(), 191_420);
-        assert_eq!(budget.compression_trigger_context_tokens(), 153_136);
+        assert_eq!(budget.output_token_limit(), None);
+        assert_eq!(budget.max_request_input_tokens(), 252_840);
+        assert_eq!(budget.compression_trigger_context_tokens(), 208_000);
     }
 
     #[test]
@@ -712,7 +631,6 @@ mod tests {
 
         let budget = create_budget_for_model("gpt-4o", crate::BudgetStrategy::default(), &registry);
         assert_eq!(budget.max_context_tokens, 128_000);
-        // And the derived output budget is the un-capped context/4 (bug 4), not 4096.
-        assert_eq!(budget.max_output_tokens, 32_000);
+        assert_eq!(budget.output_token_limit(), None);
     }
 }

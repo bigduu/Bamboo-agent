@@ -64,8 +64,8 @@ const ROOT_PROJECT_CONTEXT_KEYS: &[&str] = &[
     "runtime_prompt_snapshot",
 ];
 const PERMISSION_RESPONSE_RESUME_KEYS: &[&str] = &[
-    "clarification_resume_pending",
-    "conclusion_with_options_resume_pending",
+    bamboo_domain::CLARIFICATION_RESUME_PENDING_KEY,
+    bamboo_domain::CONCLUSION_WITH_OPTIONS_RESUME_PENDING_KEY,
     "execute.startup_handoff_at",
 ];
 pub(crate) const PERMISSION_REPLAY_KEYS: &[&str] = &[
@@ -75,6 +75,7 @@ pub(crate) const PERMISSION_REPLAY_KEYS: &[&str] = &[
 const RESPONSE_CONTROL_METADATA_KEYS: &[&str] = &[
     CONSUMED_CLARIFICATION_IDS_KEY,
     CONSUMED_RESPONSE_OCCURRENCES_KEY,
+    bamboo_domain::PENDING_PERMISSION_CONTINUATION_KEY,
     "runtime.suspend_reason",
     "retry_resume_pending",
     "retry_resume_reason",
@@ -94,6 +95,12 @@ const ACTOR_PARENT_QUESTION_HANDOFF_KEY: &str = "runtime.actor_parent_question_h
 /// consumption in the sidecar cannot clear the question until Main replaces
 /// the tool result with the decision receipt from that same response.
 pub(crate) fn retain_pending_permission_until_main(main: &Session, side: &mut Session) {
+    let pending_key = bamboo_domain::PENDING_PERMISSION_CONTINUATION_KEY;
+    if let Some(occurrence) = main.metadata.get(pending_key) {
+        side.metadata.insert(pending_key.into(), occurrence.clone());
+    } else {
+        side.metadata.remove(pending_key);
+    }
     let handoff_key = bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY;
     match main.metadata.get(handoff_key) {
         Some(marker) => {
@@ -163,6 +170,7 @@ pub(crate) fn reject_stale_permission_response(
     current: &Session,
     proposed: &Session,
     runtime_only: bool,
+    confirming: Option<&ResponseOccurrence>,
 ) -> std::io::Result<()> {
     let Some(raw) = current.metadata.get(CONSUMED_RESPONSE_OCCURRENCES_KEY) else {
         return Ok(());
@@ -199,7 +207,8 @@ pub(crate) fn reject_stale_permission_response(
                 });
             reopens
                 || reintroduces_replay
-                || (!runtime_only && changes_permission_receipt(current, proposed, entry))
+                || (!runtime_only
+                    && changes_permission_receipt(current, proposed, entry, confirming))
         });
     if stale {
         return Err(std::io::Error::new(
@@ -216,6 +225,7 @@ fn changes_permission_receipt(
     current: &Session,
     proposed: &Session,
     entry: &ResponseOccurrence,
+    confirming: Option<&ResponseOccurrence>,
 ) -> bool {
     fn result<'a>(
         session: &'a Session,
@@ -234,10 +244,23 @@ fn changes_permission_receipt(
         // entire occurrence after its handoff has been claimed.
         return false;
     };
-    let key = "permission_decision_receipt";
-    let saved = saved.metadata.as_ref().and_then(|value| value.get(key));
-    let candidate = candidate.metadata.as_ref().and_then(|value| value.get(key));
-    saved.is_some() && saved != candidate
+    fn metadata<'a>(
+        message: &'a bamboo_domain::Message,
+        key: &str,
+    ) -> Option<&'a serde_json::Value> {
+        message.metadata.as_ref().and_then(|value| value.get(key))
+    }
+    let receipt = "permission_decision_receipt";
+    let saved_receipt = metadata(saved, receipt);
+    let claim = bamboo_domain::PERMISSION_CONTINUATION_CLAIM_KEY;
+    let saved_claim = metadata(saved, claim);
+    let proposed_claim = metadata(candidate, claim);
+    let confirms_pending = saved_claim.is_none()
+        && confirming == Some(entry)
+        && proposed_claim.and_then(serde_json::Value::as_str)
+            == entry.permission_generation.as_deref();
+    (saved_receipt.is_some() && saved_receipt != metadata(candidate, receipt))
+        || (saved_claim != proposed_claim && !confirms_pending)
 }
 
 /// Sidecar-only reads need Main only when the response's sidecar could be ahead.
@@ -787,8 +810,7 @@ pub(crate) fn adopt_durable_tagged_child_wait(
     Some(registered_at)
 }
 
-/// Per-command stop receipts are owned by the background Stop transaction.
-pub const BACKGROUND_EXEC_STOP_RECEIPT_PREFIX: &str = "runtime.background_exec_stop.";
+pub use bamboo_domain::BACKGROUND_EXEC_STOP_RECEIPT_PREFIX;
 
 /// The handoff notice and wait are committed together. Once that notice exists
 /// in durable history, the monitor owns later clears of that exact wait. A

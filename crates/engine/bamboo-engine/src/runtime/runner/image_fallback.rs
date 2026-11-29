@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::runtime::config::ImageFallbackConfig;
+use crate::runtime::config::{AgentLoopConfig, ImageFallbackConfig};
 use bamboo_agent_core::storage::AttachmentReader;
 use bamboo_agent_core::{AgentError, Message};
 use bamboo_llm::{LLMProvider, ResolvedModel};
@@ -55,8 +55,15 @@ pub async fn apply_image_fallback_to_llm_messages(
     attachment_reader: Option<&dyn AttachmentReader>,
     llm: Option<&Arc<dyn LLMProvider>>,
 ) -> std::result::Result<(), AgentError> {
-    apply_image_fallback_to_llm_messages_reusing(messages, fallback, attachment_reader, llm, None)
-        .await
+    apply_image_fallback_to_llm_messages_reusing(
+        messages,
+        fallback,
+        attachment_reader,
+        llm,
+        None,
+        None,
+    )
+    .await
 }
 
 /// Legacy conversation conversion that may reuse a description this request
@@ -67,6 +74,7 @@ pub(crate) async fn apply_image_fallback_to_llm_messages_reusing(
     attachment_reader: Option<&dyn AttachmentReader>,
     llm: Option<&Arc<dyn LLMProvider>>,
     reuse: Option<&VisionDescriptionReuse>,
+    config: Option<&AgentLoopConfig>,
 ) -> std::result::Result<(), AgentError> {
     if fallback.mode == crate::runtime::config::ImageFallbackMode::Vision {
         bamboo_llm::validate_tool_image_budget(messages.iter()).map_err(AgentError::LLM)?;
@@ -76,9 +84,12 @@ pub(crate) async fn apply_image_fallback_to_llm_messages_reusing(
         fallback,
         attachment_reader,
         llm,
-        rewrite::VisionFailurePolicy::OmitImage,
-        None,
-        reuse,
+        rewrite::VisionDescriptionOptions {
+            failure_policy: rewrite::VisionFailurePolicy::OmitImage,
+            focus: None,
+            reuse,
+            config,
+        },
     )
     .await
 }
@@ -91,6 +102,7 @@ async fn apply_strict_image_fallback_to_llm_messages(
     attachment_reader: Option<&dyn AttachmentReader>,
     llm: Option<&Arc<dyn LLMProvider>>,
     focus: Option<&str>,
+    config: &AgentLoopConfig,
 ) -> std::result::Result<(), AgentError> {
     bamboo_llm::validate_tool_image_budget(messages.iter()).map_err(AgentError::LLM)?;
     tokio::time::timeout(
@@ -100,11 +112,13 @@ async fn apply_strict_image_fallback_to_llm_messages(
             fallback,
             attachment_reader,
             llm,
-            rewrite::VisionFailurePolicy::Error,
-            focus,
-            // A fresh ViewImage tool result is a new paid request by contract; it
-            // never reuses a conversation-history description.
-            None,
+            rewrite::VisionDescriptionOptions {
+                failure_policy: rewrite::VisionFailurePolicy::Error,
+                focus,
+                // A fresh ViewImage result has its own description request.
+                reuse: None,
+                config: Some(config),
+            },
         ),
     )
     .await
@@ -179,6 +193,7 @@ async fn resolve_checked_vision_target(
 }
 
 pub(crate) async fn describe_tool_images(
+    config: &AgentLoopConfig,
     target: &ResolvedModel,
     result: &mut bamboo_agent_core::ToolResult,
 ) -> Result<(), AgentError> {
@@ -208,6 +223,7 @@ pub(crate) async fn describe_tool_images(
         None,
         Some(&target.provider),
         focus.as_deref(),
+        config,
     )
     .await?;
     result.result = std::mem::take(&mut messages[0].content);
