@@ -474,29 +474,44 @@ impl AppState {
         require_root_owner: bool,
         protect_failed_user: bool,
     ) -> ResponseResult<ExecuteAdmissionCheck> {
-        let runners = self.agent_runners.read().await;
-        if let Some(reservation) = reservation {
-            if reservation.session_id() != id
-                || reservation.cancel_token().is_cancelled()
-                || !runners.get(id).is_some_and(|runner| {
-                    runner.run_id == reservation.run_id()
-                        && matches!(runner.status, crate::app_state::AgentStatus::Running)
-                })
-            {
-                return Err(error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "Root admission reservation is no longer current",
-                )
-                .into());
+        if require_root_owner && reservation.is_none() {
+            // This observation only decides whether to acquire a Root owner.
+            // The bound attempt reads and checks the durable input again.
+            if !runner_allows_chat_admission(&*self.agent_runners.read().await, id, None)? {
+                return Ok(ExecuteAdmissionCheck::Checked(Box::default()));
             }
-        } else if runners.get(id).is_some_and(|r| {
-            matches!(
-                r.status,
-                crate::app_state::AgentStatus::Pending | crate::app_state::AgentStatus::Running
-            )
-        }) {
+            let Some(session) = self
+                .storage
+                .load_session(id)
+                .await
+                .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e))?
+            else {
+                return Ok(ExecuteAdmissionCheck::Checked(Box::default()));
+            };
+            if crate::skill_runtime::registered_main(&session)
+                && chat_input_pending(
+                    self,
+                    id,
+                    session.metadata.contains_key("chat.queued_ingress.v1"),
+                )
+                .await?
+            {
+                return Ok(ExecuteAdmissionCheck::NeedsRootReservation);
+            }
+        }
+        let runners = self.agent_runners.read().await;
+        if !runner_allows_chat_admission(&runners, id, reservation)? {
             return Ok(ExecuteAdmissionCheck::Checked(Box::default()));
         }
+        // A bound admission already holds the exact Root writer and Inbox
+        // receipt. Legacy admission still pins its idle runner observation,
+        // including when it reads the inputs it might mutate.
+        let _legacy_guard = if reservation.is_none() {
+            Some(runners)
+        } else {
+            drop(runners);
+            None
+        };
         let selected = reservation
             .and_then(|r| r.execution_persistence())
             .and_then(|p| p.root_inbox_receipt().cloned());
@@ -532,15 +547,19 @@ impl AppState {
             )
             .into());
         }
-        // Inspection selects an attempt; it neither grants a sibling nor proves Fresh.
-        if queued_id.is_none()
-            && !self
-                .session_inbox
-                .inspect(id)
-                .await
-                .map_err(|e| error(StatusCode::SERVICE_UNAVAILABLE, e))?
-                .activation_pending()
+        let pending = chat_input_pending(self, id, queued_id.is_some()).await?;
+        if pending
+            && require_root_owner
+            && reservation.is_none()
+            && crate::skill_runtime::registered_main(&session)
         {
+            return Ok(ExecuteAdmissionCheck::NeedsRootReservation);
+        }
+
+        if reservation.is_some() {
+            runner_allows_chat_admission(&*self.agent_runners.read().await, id, reservation)?;
+        }
+        if !pending {
             if selected.is_some() {
                 return Err(error(
                     StatusCode::CONFLICT,
@@ -555,18 +574,10 @@ impl AppState {
                 })));
             }
             recover_user_handoff(self, &session).await?;
+            if reservation.is_some() {
+                runner_allows_chat_admission(&*self.agent_runners.read().await, id, reservation)?;
+            }
             return Ok(ExecuteAdmissionCheck::Checked(Box::default()));
-        }
-        if require_root_owner
-            && reservation.is_none()
-            && crate::skill_runtime::registered_main(&session)
-        {
-            // Eligibility was observed under this actual admission check, not
-            // the earlier HTTP selection. A referenced Legacy User remains
-            // Legacy data, but owned-format work still needs the same genuine
-            // Root writer. Reserving needs the registry writer.
-            drop(runners);
-            return Ok(ExecuteAdmissionCheck::NeedsRootReservation);
         }
         let persistence: std::sync::Arc<dyn bamboo_domain::RuntimeSessionPersistence> =
             match reservation {
@@ -664,6 +675,11 @@ impl AppState {
             )
             .into());
         }
+        if reservation.is_some() {
+            // A stop or replacement can run during the durable checkpoint.
+            // Preserve its committed messages, but do not start a stale run.
+            runner_allows_chat_admission(&*self.agent_runners.read().await, id, reservation)?;
+        }
         // The witness is derived solely from messages this admission actually
         // checkpointed and acknowledged under the current Root owner. It is
         // never reconstructed from durable history or a client-supplied ID.
@@ -684,6 +700,44 @@ impl AppState {
             retry_unprepared: false,
             fresh_sync,
         })))
+    }
+}
+
+async fn chat_input_pending(state: &AppState, id: &str, queued_user: bool) -> ResponseResult<bool> {
+    Ok(queued_user
+        || state
+            .session_inbox
+            .inspect(id)
+            .await
+            .map_err(|e| error(StatusCode::SERVICE_UNAVAILABLE, e))?
+            .activation_pending())
+}
+
+fn runner_allows_chat_admission(
+    runners: &std::collections::HashMap<String, crate::app_state::AgentRunner>,
+    id: &str,
+    reservation: Option<&SessionExecutionReservation>,
+) -> ResponseResult<bool> {
+    use crate::app_state::AgentStatus;
+    if let Some(reservation) = reservation {
+        if reservation.session_id() != id
+            || reservation.cancel_token().is_cancelled()
+            || !runners.get(id).is_some_and(|runner| {
+                runner.run_id == reservation.run_id()
+                    && matches!(runner.status, AgentStatus::Running)
+            })
+        {
+            return Err(error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Root admission reservation is no longer current",
+            )
+            .into());
+        }
+        Ok(true)
+    } else {
+        Ok(!runners.get(id).is_some_and(|runner| {
+            matches!(runner.status, AgentStatus::Pending | AgentStatus::Running)
+        }))
     }
 }
 
