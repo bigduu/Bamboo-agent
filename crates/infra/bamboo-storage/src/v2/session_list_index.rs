@@ -1,21 +1,26 @@
 //! SQLite authority for the derived V2 session list. The JSON file is an idle
 //! snapshot for readers that consume the legacy index format.
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
+use fs2::FileExt;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use tokio::sync::{mpsc, Mutex, RwLock};
 
 use super::{
-    durable_atomic_write_blocking, lock_index_file_exclusive_at, SessionIndexEntry, SessionsIndex,
-    SESSIONS_INDEX_VERSION,
+    atomic_rename_blocking, durable_atomic_write_blocking, lock_index_file_exclusive_at,
+    SessionIndexEntry, SessionsIndex, SESSIONS_INDEX_VERSION,
 };
 
 const SNAPSHOT_IDLE: Duration = Duration::from_secs(5);
 const SCHEMA_VERSION: u32 = 1;
+const DATABASE_FILE: &str = "sessions-index.sqlite3";
+const DATABASE_LIFETIME_LOCK: &str = ".sessions-index-database.lock";
+const RECOVERY_DIRECTORY: &str = ".sessions-index-recovery";
 
 type Cache = Arc<RwLock<SessionsIndex>>;
 
@@ -36,6 +41,7 @@ struct Database {
 struct DatabaseState {
     connection: Connection,
     cached_generation: i64,
+    _lifetime: File,
 }
 
 struct Header {
@@ -53,7 +59,7 @@ pub(super) struct Write<T> {
 }
 
 enum Change {
-    Entry(String, Option<SessionIndexEntry>),
+    Entry(String, Option<Box<SessionIndexEntry>>),
     Snapshot(SessionsIndex),
 }
 
@@ -63,8 +69,42 @@ enum Export {
     Snapshot(i64, SessionsIndex),
 }
 
+#[derive(Debug, thiserror::Error)]
+enum IndexError {
+    #[error("session list SQLite index: {0}")]
+    Sql(#[source] rusqlite::Error),
+    #[error("invalid persisted session list entry: {0}")]
+    Entry(#[source] serde_json::Error),
+}
+
 fn sql(error: rusqlite::Error) -> io::Error {
-    io::Error::other(format!("session list SQLite index: {error}"))
+    io::Error::other(IndexError::Sql(error))
+}
+
+fn decode_entry(payload: &str) -> io::Result<SessionIndexEntry> {
+    serde_json::from_str(payload).map_err(|error| io::Error::other(IndexError::Entry(error)))
+}
+
+fn is_corrupt(error: &io::Error) -> bool {
+    match error
+        .get_ref()
+        .and_then(|error| error.downcast_ref::<IndexError>())
+    {
+        Some(IndexError::Entry(_)) => true,
+        Some(IndexError::Sql(rusqlite::Error::SqliteFailure(failure, _))) => matches!(
+            failure.code,
+            rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+        ),
+        _ => false,
+    }
+}
+
+fn empty_rebuild() -> SessionsIndex {
+    SessionsIndex {
+        version: 0,
+        rebuild_in_progress: true,
+        ..SessionsIndex::empty()
+    }
 }
 
 fn read_header(connection: &Connection) -> io::Result<Option<Header>> {
@@ -103,7 +143,7 @@ fn load_snapshot(connection: &Connection, header: &Header) -> io::Result<Session
     let mut sessions = std::collections::HashMap::new();
     for row in rows {
         let (id, payload) = row.map_err(sql)?;
-        sessions.insert(id, serde_json::from_str(&payload)?);
+        sessions.insert(id, decode_entry(&payload)?);
     }
     Ok(SessionsIndex {
         version: header.version,
@@ -120,9 +160,7 @@ fn load_entry(connection: &Connection, id: &str) -> io::Result<Option<SessionInd
         .query_row([id], |row| row.get(0))
         .optional()
         .map_err(sql)?;
-    payload
-        .map(|payload| serde_json::from_str(&payload).map_err(Into::into))
-        .transpose()
+    payload.as_deref().map(decode_entry).transpose()
 }
 
 fn write_entry(connection: &Connection, id: &str, entry: &SessionIndexEntry) -> io::Result<()> {
@@ -161,14 +199,7 @@ fn import_legacy(directory: &Path) -> io::Result<(SessionsIndex, bool)> {
                     tracing::warn!(%backup_error, "could not preserve corrupt legacy session index");
                 }
                 tracing::warn!(%error, "rebuilding corrupt legacy session index from session files");
-                Ok((
-                    SessionsIndex {
-                        version: 0,
-                        rebuild_in_progress: true,
-                        ..SessionsIndex::empty()
-                    },
-                    false,
-                ))
+                Ok((empty_rebuild(), false))
             }
         },
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -178,8 +209,114 @@ fn import_legacy(directory: &Path) -> io::Result<(SessionsIndex, bool)> {
     }
 }
 
-fn open_database(directory: &Path) -> io::Result<(DatabaseState, SessionsIndex)> {
-    let mut connection = Connection::open(directory.join("sessions-index.sqlite3")).map_err(sql)?;
+fn has_pending_recovery(path: &Path) -> io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => Ok(true),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "session list recovery path must be a directory",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn open_index(directory: &Path) -> io::Result<(DatabaseState, SessionsIndex)> {
+    let lifetime = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(directory.join(DATABASE_LIFETIME_LOCK))?;
+    FileExt::lock_shared(&lifetime)?;
+
+    let opened = if has_pending_recovery(&directory.join(RECOVERY_DIRECTORY))? {
+        None
+    } else {
+        match open_database(directory, false) {
+            Ok(opened) => Some(opened),
+            Err(error) if is_corrupt(&error) => {
+                tracing::warn!(%error, "rebuilding corrupt SQLite session list index");
+                None
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    let (connection, index, generation) = match opened {
+        Some(opened) => opened,
+        None => {
+            // The caller holds the index file claim across the open, including
+            // the lock-mode change. Never rename a database with a live handle.
+            FileExt::unlock(&lifetime)?;
+            FileExt::try_lock_exclusive(&lifetime).map_err(|error| {
+                if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
+                    io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "session list index recovery waits for other stores to close",
+                    )
+                } else {
+                    error
+                }
+            })?;
+            let opened = quarantine_and_reopen(directory)?;
+            FileExt::unlock(&lifetime)?;
+            FileExt::lock_shared(&lifetime)?;
+            opened
+        }
+    };
+    Ok((
+        DatabaseState {
+            connection,
+            cached_generation: generation,
+            _lifetime: lifetime,
+        },
+        index,
+    ))
+}
+
+fn quarantine_and_reopen(directory: &Path) -> io::Result<(Connection, SessionsIndex, i64)> {
+    let pending = directory.join(RECOVERY_DIRECTORY);
+    if !has_pending_recovery(&pending)? {
+        let staging = directory.join(format!(".sessions-index-recovery-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&staging)?;
+        if let Err(error) = atomic_rename_blocking(&staging, &pending) {
+            let _ = std::fs::remove_dir(&staging);
+            return Err(error);
+        }
+    }
+    #[cfg(unix)]
+    File::open(directory)?.sync_all()?;
+
+    // A crash leaves the pending directory in place. Each retry has a fresh
+    // backup subdirectory and never overwrites an earlier copy or imports the
+    // possibly stale JSON snapshot as the new authority.
+    let backup = pending.join(format!("attempt-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&backup)?;
+    #[cfg(unix)]
+    File::open(&pending)?.sync_all()?;
+    for suffix in ["-wal", "-shm", "-journal", ""] {
+        let name = format!("{DATABASE_FILE}{suffix}");
+        let source = directory.join(&name);
+        if source.try_exists()? {
+            atomic_rename_blocking(&source, &backup.join(name))?;
+        }
+    }
+    #[cfg(unix)]
+    {
+        File::open(&backup)?.sync_all()?;
+        File::open(directory)?.sync_all()?;
+    }
+
+    let opened = open_database(directory, true)?;
+    let archive = directory.join(format!("{DATABASE_FILE}.corrupt.{}", uuid::Uuid::new_v4()));
+    atomic_rename_blocking(&pending, &archive)?;
+    #[cfg(unix)]
+    File::open(directory)?.sync_all()?;
+    Ok(opened)
+}
+
+fn open_database(directory: &Path, rebuild: bool) -> io::Result<(Connection, SessionsIndex, i64)> {
+    let mut connection = Connection::open(directory.join(DATABASE_FILE)).map_err(sql)?;
     connection
         .busy_timeout(Duration::from_secs(5))
         .map_err(sql)?;
@@ -225,7 +362,11 @@ fn open_database(directory: &Path) -> io::Result<(DatabaseState, SessionsIndex)>
     let (mut index, generation) = if let Some(current) = read_header(&tx)? {
         (load_snapshot(&tx, &current)?, current.generation)
     } else {
-        let (index, exported) = import_legacy(directory)?;
+        let (index, exported) = if rebuild {
+            (empty_rebuild(), false)
+        } else {
+            import_legacy(directory)?
+        };
         for (id, entry) in &index.sessions {
             write_entry(&tx, id, entry)?;
         }
@@ -251,13 +392,7 @@ fn open_database(directory: &Path) -> io::Result<(DatabaseState, SessionsIndex)>
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(sql)?;
     tx.commit().map_err(sql)?;
-    Ok((
-        DatabaseState {
-            connection,
-            cached_generation: generation,
-        },
-        index,
-    ))
+    Ok((connection, index, generation))
 }
 
 impl Database {
@@ -332,7 +467,7 @@ impl SessionListIndex {
         let home = directory.to_owned();
         let (connection, index) = tokio::task::spawn_blocking(move || {
             let _claim = claim;
-            open_database(&home)
+            open_index(&home)
         })
         .await
         .map_err(io::Error::other)??;
@@ -407,7 +542,7 @@ impl SessionListIndex {
                     .execute([&id])
                     .map_err(sql)?;
             }
-            Ok((result, Change::Entry(id, entry)))
+            Ok((result, Change::Entry(id, entry.map(Box::new))))
         })
         .await
     }
@@ -486,7 +621,7 @@ impl SessionListIndex {
                 let mut index = cache.blocking_write();
                 match change {
                     Change::Entry(id, Some(entry)) => {
-                        index.sessions.insert(id, entry);
+                        index.sessions.insert(id, *entry);
                     }
                     Change::Entry(id, None) => {
                         index.sessions.remove(&id);
@@ -522,5 +657,80 @@ async fn export_when_idle(database: Weak<Database>, mut changes: mpsc::Receiver<
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bamboo_domain::{Session, Storage};
+
+    use super::super::SessionStoreV2;
+    use super::*;
+
+    #[tokio::test]
+    async fn corrupt_sqlite_index_recovers_sessions_and_preserves_the_damaged_file(
+    ) -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path();
+        let session = Session::new("sqlite-index-recovery", "model");
+        {
+            let store = SessionStoreV2::new(path.to_owned()).await?;
+            store.save_session(&session).await?;
+            store.export_session_index().await?;
+            store.flush_search_index().await;
+        }
+
+        let damaged = b"invalid SQLite database".repeat(8);
+        std::fs::write(path.join(DATABASE_FILE), &damaged)?;
+        std::fs::write(
+            path.join("sessions.json"),
+            serde_json::to_vec(&SessionsIndex::empty())?,
+        )?;
+
+        let recovered = SessionStoreV2::new(path.to_owned()).await?;
+        assert!(recovered.get_index_entry(&session.id).await.is_some());
+        assert!(recovered.load_session(&session.id).await?.is_some());
+        let exported: SessionsIndex =
+            serde_json::from_slice(&std::fs::read(recovered.index_path())?)?;
+        assert!(exported.sessions.contains_key(&session.id));
+
+        let archive = std::fs::read_dir(path)?
+            .collect::<io::Result<Vec<_>>>()?
+            .into_iter()
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("sessions-index.sqlite3.corrupt.")
+            })
+            .expect("damaged database archive");
+        let mut attempts = std::fs::read_dir(archive.path())?;
+        let backup = attempts
+            .next()
+            .expect("original damaged database attempt")?;
+        assert_eq!(std::fs::read(backup.path().join(DATABASE_FILE))?, damaged);
+        assert!(!path.join(RECOVERY_DIRECTORY).exists());
+        recovered.flush_search_index().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pending_sqlite_recovery_waits_for_the_live_database_handle() -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path();
+        let (live, _, _) = SessionListIndex::open(path).await?;
+        std::fs::create_dir(path.join(RECOVERY_DIRECTORY))?;
+
+        let error = SessionListIndex::open(path)
+            .await
+            .expect_err("a live handle must prevent database relocation");
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(path.join(DATABASE_FILE).is_file());
+
+        drop(live);
+        let (_, _, rebuild) = SessionListIndex::open(path).await?;
+        assert!(rebuild);
+        assert!(!path.join(RECOVERY_DIRECTORY).exists());
+        Ok(())
     }
 }
