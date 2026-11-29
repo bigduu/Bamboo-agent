@@ -310,7 +310,17 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // Project scan uses native_work_acceptance in server-tests-1. Required-file
 // checks stay with default Tickets in packages-0, and summary parsing stays
 // with the default Orchestration owner. Additive case selections stay intact.
-const FEATURE_SOURCE_SHA256 = "9556d36ebdb3c4574485488845c4a39d64ca1bdf9148afbbe573e9442abe3385";
+// Skill quality uses the default Skills package and the existing list case in
+// server-handlers.
+// Tool-output previews use the default Engine (packages-3), Config and
+// Server Tools (packages-4), Domain (packages-2), and Compression and Storage
+// (packages-0) owners. The original-output regression uses session_history_read.
+// The existing five additive contexts and 23 cases retain their owners.
+// #957 covers missing-wait recovery in the default Engine owner (packages-3)
+// and cross-store Stop in the default Storage owner (packages-0).
+// #3309 registers session list migration and corruption recovery with the
+// existing default Storage and Server owners. Additive selections stay intact.
+const FEATURE_SOURCE_SHA256 = "2357c9b4680d869751b3bd5a879949c5bf8aa6e7dce628bfba308de1d10e8c62";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

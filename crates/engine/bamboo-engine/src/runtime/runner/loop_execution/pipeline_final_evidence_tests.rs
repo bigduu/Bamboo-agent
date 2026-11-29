@@ -291,6 +291,7 @@ fn fixture(enabled: bool) -> (Session, AgentLoopConfig, LoopRunState) {
         metrics_collector: None,
         debug_logger: crate::runtime::runner::logging::DebugLogger::new(false),
         task_context: None,
+        terminal_usage_after_task: None,
         overflow_recovery: Default::default(),
         task_evaluation: Default::default(),
         gold_evaluation: Default::default(),

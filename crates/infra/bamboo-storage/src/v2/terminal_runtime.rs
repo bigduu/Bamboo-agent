@@ -193,9 +193,15 @@ impl SessionStoreV2 {
                 || entry.last_run_error != after.last_run_error()
                 || entry.updated_at != after.updated_at
         }) {
-            self.upsert_index_from_session(after, rel.into())
-                .await
-                .map_err(storage)?;
+            self.upsert_index_from_session_inner(
+                after,
+                rel.into(),
+                false,
+                None,
+                Some(guards.clone()),
+            )
+            .await
+            .map_err(storage)?;
         }
         Ok(())
     }
@@ -409,7 +415,14 @@ impl SessionStoreV2 {
                 .await
                 .map_err(io::Error::other)?;
                 if let Some(ended) = ended {
-                    self.upsert_index_from_session(&ended, rel.clone()).await?;
+                    self.upsert_index_from_session_inner(
+                        &ended,
+                        rel.clone(),
+                        false,
+                        None,
+                        Some(guards.clone()),
+                    )
+                    .await?;
                     latest = ended;
                 }
             }

@@ -685,6 +685,9 @@ async fn create_child_action_inner(
     } else if !ticket_creator {
         if let Some(parent_task_list) = input.parent_session.task_list.clone() {
             child.set_task_list(parent_task_list);
+            if let Some(version) = input.parent_session.task_list_version_meta() {
+                child.set_task_list_version_meta(version);
+            }
         }
     }
 

@@ -289,6 +289,271 @@ fn task_list_value(session: &Session) -> serde_json::Value {
 }
 
 #[tokio::test]
+async fn task_status_updates_persist_and_publish_the_complete_shared_plan() {
+    use bamboo_agent_core::{Tool, ToolCtx, ToolOutcome};
+    use bamboo_domain::{TaskEvidence, TaskEvidenceKind};
+    use bamboo_tools::TaskTool;
+    use serde_json::json;
+
+    for from_child in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            bamboo_storage::SessionStoreV2::new(directory.path().to_path_buf())
+                .await
+                .unwrap(),
+        );
+        let (root_id, child_id) = ("task-progress-root", "task-progress-child");
+        let mut root = Session::new(root_id, "model");
+        root.add_message(Message::user("Make a three-step plan"));
+        let mut original = TaskTool::task_list_from_args(
+            &json!({ "tasks": [
+                {"id":"step1","content":"Verify inputs","status":"pending",
+                 "completionCriteria":["Inputs reviewed"]},
+                {"id":"step2","content":"Process inputs","status":"pending","dependsOn":["step1"]},
+                {"id":"step3","content":"Review collected evidence","status":"in_progress","priority":"high"}
+            ] }),
+            root_id,
+        )
+        .unwrap();
+        original.items[2].evidence.push(TaskEvidence {
+            kind: TaskEvidenceKind::Observation,
+            summary: "The output is awaiting review".into(),
+            ..Default::default()
+        });
+        root.set_task_list(original.clone());
+        root.set_task_list_version_meta("3");
+        store.save_session(&root).await.unwrap();
+        let mut executing = if from_child {
+            let mut child = Session::new_child(child_id, root_id, "model", "Worker");
+            child.add_message(Message::user("Continue the plan"));
+            child.set_task_list(original.clone());
+            child.set_task_list_version_meta("3");
+            store.save_session(&child).await.unwrap();
+            child
+        } else {
+            root
+        };
+        let mut stale = executing.clone();
+        let session_id = executing.id.clone();
+        let locked = Arc::new(bamboo_storage::LockedSessionStore::new(store.clone()));
+        let repository = Arc::new(crate::SessionRepository::new(
+            Default::default(),
+            store.clone(),
+            locked,
+        ));
+        repository.load(root_id).await.unwrap();
+        repository.load(&session_id).await.unwrap();
+        let config = AgentLoopConfig {
+            persistence: Some(repository.clone()),
+            ..Default::default()
+        };
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut task_context = TaskLoopContext::from_session(&executing);
+        task_context.as_mut().unwrap().version = 8;
+        let (mut read, _) = task_call_and_result();
+        read.function.name = "Read".into();
+        for round in 1..=4 {
+            super::track_task_progress(
+                &mut task_context,
+                &tx,
+                &executing,
+                &read,
+                &ToolResult::text(true, "Read the retained findings"),
+                round,
+            )
+            .await;
+        }
+        let observed = std::iter::from_fn(|| rx.try_recv().ok()).last().unwrap();
+        let AgentEvent::TaskListItemProgress {
+            item: Some(live),
+            version: live_version,
+            ..
+        } = observed
+        else {
+            panic!("expected live evidence from Read before the Task update");
+        };
+        assert_eq!(live.id, "step3");
+        assert!(live_version > 8);
+        let tracker = task_context.as_ref().unwrap();
+        let inferred = tracker.task_item_snapshot("step3").unwrap();
+        let inferred_version = tracker.version;
+        let expected_live_status = if from_child {
+            TaskItemStatus::Completed
+        } else {
+            TaskItemStatus::InProgress
+        };
+        assert_eq!(live.status, expected_live_status);
+        assert_eq!(live.evidence.len(), 4);
+        assert_eq!(inferred.status, TaskItemStatus::Completed);
+        let args = json!({ "updates": [
+            {"id":"step1","status":"completed","criteriaMet":["c1"]},
+            {"id":"step2","status":"in_progress"}
+        ] });
+        let (mut tool_call, _) = task_call_and_result();
+        tool_call.function.arguments = args.to_string();
+        let ToolOutcome::Completed(validated) = TaskTool::new()
+            .invoke(args, ToolCtx::none(tool_call.id.as_str()))
+            .await
+            .unwrap()
+        else {
+            panic!("Task should accept a status update");
+        };
+        let result = maybe_handle_taskwrite(
+            &tool_call,
+            &validated,
+            &mut executing,
+            &session_id,
+            &tx,
+            &config,
+            &mut task_context,
+        )
+        .await
+        .unwrap();
+        assert!(result.success, "{}", result.result);
+        assert!(result.result.contains("3 steps"));
+        let AgentEvent::TaskListUpdated { task_list, version } = rx.try_recv().unwrap() else {
+            panic!("expected the committed full plan");
+        };
+        let committed_version = inferred_version + 1;
+        assert_eq!(version, Some(committed_version));
+        assert_eq!(task_list.created_at, original.created_at);
+        assert_eq!(task_list.items[0].status, TaskItemStatus::Completed);
+        assert_eq!(task_list.items[0].completion_criteria, ["Inputs reviewed"]);
+        assert_eq!(task_list.items[1].status, TaskItemStatus::InProgress);
+        assert_eq!(task_list.items[1].depends_on, ["step1"]);
+        assert_eq!(
+            serde_json::to_value(&task_list.items[2]).unwrap(),
+            serde_json::to_value(&inferred).unwrap(),
+        );
+        let task_context = task_context.as_ref().unwrap();
+        assert!(!task_context.task_list_dirty);
+        assert_eq!(task_context.items[2].tool_calls.len(), 3);
+        assert_eq!(task_context.items[2].status, TaskItemStatus::Completed);
+        assert_eq!(
+            serde_json::to_value(task_context.to_task_list_with_title(&task_list.title)).unwrap(),
+            serde_json::to_value(&task_list).unwrap(),
+            "normal finalization must preserve the committed plan at the same version",
+        );
+        let committed = serde_json::to_value(task_list).unwrap();
+        // A stale runner with a higher live event version still cannot apply
+        // its edits over the committed generation.
+        let mut stale_context = TaskLoopContext::from_session(&stale);
+        stale_context.as_mut().unwrap().version = 20;
+        let refusal = maybe_handle_taskwrite(
+            &tool_call,
+            &validated,
+            &mut stale,
+            &session_id,
+            &tx,
+            &config,
+            &mut stale_context,
+        )
+        .await
+        .unwrap();
+        assert!(!refusal.success);
+        assert!(refusal.result.contains("Task list changed"));
+        assert_eq!(stale.task_list_version_meta().as_deref(), Some("3"));
+        assert!(rx.try_recv().is_err());
+        for id in [root_id, &session_id] {
+            let durable = store.load_session(id).await.unwrap().unwrap();
+            let cached = repository.load(id).await.unwrap();
+            assert_eq!(durable.messages.len(), 1);
+            assert_eq!(
+                durable.task_list_version_meta().as_deref(),
+                Some(committed_version.to_string().as_str()),
+            );
+            assert_eq!(task_list_value(&durable), committed);
+            assert_eq!(task_list_value(&cached), committed);
+        }
+    }
+}
+
+#[tokio::test]
+async fn task_status_updates_keep_a_concurrent_change_after_the_session_rebases() {
+    use bamboo_domain::{TaskEvidence, TaskEvidenceKind};
+    use bamboo_tools::TaskTool;
+    use serde_json::json;
+
+    let directory = tempfile::tempdir().unwrap();
+    let data = directory.path().to_path_buf();
+    let store = Arc::new(
+        bamboo_storage::SessionStoreV2::new(data.clone())
+            .await
+            .unwrap(),
+    );
+    let mut session = Session::new("task-progress-rebase-root", "model");
+    session.set_task_list(
+        TaskTool::task_list_from_args(
+            &json!({"tasks":[
+                {"id":"step1","content":"Write the draft","status":"pending"},
+                {"id":"step2","content":"Review the draft","status":"in_progress"}
+            ]}),
+            &session.id,
+        )
+        .unwrap(),
+    );
+    session.set_task_list_version_meta("3");
+    store.save_session(&session).await.unwrap();
+    let mut tracker = TaskLoopContext::from_session(&session);
+    tracker.as_mut().unwrap().version = 20;
+
+    let second_store = bamboo_storage::SessionStoreV2::new(data).await.unwrap();
+    let mut winner = session.clone();
+    winner.set_task_list_version_meta("4");
+    let item = &mut winner.task_list.as_mut().unwrap().items[1];
+    item.status = TaskItemStatus::Completed;
+    item.evidence.push(TaskEvidence {
+        kind: TaskEvidenceKind::Observation,
+        summary: "Concurrent review kept".into(),
+        ..Default::default()
+    });
+    let expected = serde_json::to_value(item).unwrap();
+    second_store.save_runtime_state(&winner).await.unwrap();
+
+    let repository = Arc::new(crate::SessionRepository::new(
+        Default::default(),
+        store.clone(),
+        Arc::new(bamboo_storage::LockedSessionStore::new(store.clone())),
+    ));
+    repository.save_runtime_session(&mut session).await.unwrap();
+    assert_eq!(session.task_list_version_meta().as_deref(), Some("4"));
+    assert!(!tracker.as_ref().unwrap().matches_task_plan(&session));
+
+    let config = AgentLoopConfig {
+        persistence: Some(repository),
+        ..Default::default()
+    };
+    let (tx, mut rx) = mpsc::channel(2);
+    let (mut call, validated) = task_call_and_result();
+    call.function.arguments =
+        json!({"updates":[{"id":"step1","status":"in_progress"}]}).to_string();
+    let session_id = session.id.clone();
+    let result = maybe_handle_taskwrite(
+        &call,
+        &validated,
+        &mut session,
+        &session_id,
+        &tx,
+        &config,
+        &mut tracker,
+    )
+    .await
+    .unwrap();
+    assert!(result.success, "{}", result.result);
+    let AgentEvent::TaskListUpdated { task_list, version } = rx.try_recv().unwrap() else {
+        panic!("expected a committed Task snapshot");
+    };
+    assert_eq!(version, Some(21));
+    assert_eq!(serde_json::to_value(&task_list.items[1]).unwrap(), expected);
+    assert!(tracker.as_ref().unwrap().matches_task_plan(&session));
+    let saved = store.load_session(&session_id).await.unwrap().unwrap();
+    assert_eq!(
+        task_list_value(&saved),
+        serde_json::to_value(task_list).unwrap()
+    );
+}
+
+#[tokio::test]
 async fn ticket_task_projection_never_patches_root_or_session_authority() {
     let mut fixture = crate::ticket_worker_plan::tests::Fixture::new();
     let plan = Arc::new(fixture.plan());
@@ -492,7 +757,7 @@ async fn child_taskwrite_saves_child_and_shared_root_control_planes_without_full
     let mut read = tool_call;
     read.function.name = "Read".into();
     for round in 1..=4 {
-        super::track_task_progress(&mut task_context, &tx, "child-1", &read, &result, round).await;
+        super::track_task_progress(&mut task_context, &tx, &child, &read, &result, round).await;
     }
     let mut last_progress = None;
     while let Ok(event) = rx.try_recv() {

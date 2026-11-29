@@ -258,7 +258,7 @@ impl SessionStoreV2 {
             }
         }
         if !revoked.is_empty() {
-            self.update_index(|index| {
+            self.update_index(move |index| {
                 index.sessions.retain(|id, entry| {
                     !revoked.contains(id) && !revoked.contains(&entry.root_session_id)
                 });
@@ -403,6 +403,7 @@ impl SessionStoreV2 {
         self.recover_all_runtime_task_transactions_locked(&_task)
             .await?;
         self.recover_all_session_copy_transactions_locked().await?;
+        let index_guards = Arc::new((_lifecycle, _task));
         if self.root_revocation(session_id).await?.is_none() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -414,8 +415,12 @@ impl SessionStoreV2 {
                 .load_authoritative_root_session(session_id)
                 .await?
                 .ok_or_else(|| invalid("recreated Root disappeared"))?;
-            self.repair_index_from_authoritative_session(&full, Self::root_rel_path(session_id))
-                .await?;
+            self.repair_index_from_authoritative_session(
+                &full,
+                Self::root_rel_path(session_id),
+                index_guards.clone(),
+            )
+            .await?;
             debug_assert_eq!(existing.created_at, full.created_at);
             return Ok(full);
         }
@@ -435,6 +440,7 @@ impl SessionStoreV2 {
             fs::create_dir(staging.join("attachments")).await?;
             durable_atomic_write(&staging.join("session.json"), &main_bytes).await?;
             durable_atomic_write(&staging.join(RUNTIME_SIDECAR_FILE), &runtime_bytes).await?;
+            session_metadata::write_initial(&staging, &session).await?;
             Self::stage_actor_tree_revision(&staging, &session).await?;
             Self::write_staged_root_tool_proof(&staging, &session).await?;
             sync_directory(&staging).await?;
@@ -443,8 +449,12 @@ impl SessionStoreV2 {
             sync_parent_directory_entry(&staging).await?;
             sync_parent_directory_entry(&destination).await?;
             self.maybe_fail_root_publication(RootPublicationFault::BeforeIndex)?;
-            self.repair_index_from_authoritative_session(&session, Self::root_rel_path(session_id))
-                .await?;
+            self.repair_index_from_authoritative_session(
+                &session,
+                Self::root_rel_path(session_id),
+                index_guards.clone(),
+            )
+            .await?;
             Ok(session.clone())
         }
         .await;

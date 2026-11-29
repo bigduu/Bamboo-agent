@@ -1,0 +1,1132 @@
+//! SQLite authority for the derived V2 session list. The JSON file is an idle
+//! snapshot for readers that consume the legacy index format.
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant, SystemTime};
+
+use bamboo_domain::SessionKind;
+use chrono::{DateTime, Utc};
+use fs2::FileExt;
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, Mutex, RwLock};
+
+use super::{
+    atomic_rename_blocking, durable_atomic_write_blocking, lock_index_file_exclusive_at,
+    ProjectionStamp, SessionIndexEntry, SessionsIndex, SESSIONS_INDEX_VERSION,
+};
+
+const SNAPSHOT_IDLE: Duration = Duration::from_secs(5);
+const SCHEMA_VERSION: u32 = 1;
+const DATABASE_FILE: &str = "sessions-index.sqlite3";
+const DATABASE_LIFETIME_LOCK: &str = ".sessions-index-database.lock";
+const RECOVERY_DIRECTORY: &str = ".sessions-index-recovery";
+
+type Cache = Arc<RwLock<SessionsIndex>>;
+
+#[derive(Debug)]
+pub(super) struct SessionListIndex {
+    database: Arc<Database>,
+    cache: Cache,
+    changed: mpsc::Sender<()>,
+}
+
+#[derive(Debug)]
+struct Database {
+    connection: Arc<Mutex<DatabaseState>>,
+    directory: PathBuf,
+    cache: Cache,
+}
+
+#[derive(Debug)]
+struct DatabaseState {
+    connection: Connection,
+    cached_generation: i64,
+    _lifetime: File,
+}
+
+struct Header {
+    version: u32,
+    updated_at: DateTime<Utc>,
+    rebuild_in_progress: bool,
+    generation: i64,
+    exported_generation: i64,
+}
+
+pub(super) struct Write<T> {
+    pub result: T,
+    pub wait: Duration,
+    pub hold: Duration,
+}
+
+enum Change {
+    Entry(String, Option<Box<SessionIndexEntry>>, bool),
+    Snapshot(SessionsIndex),
+}
+
+enum Export {
+    Clean,
+    Busy,
+    Snapshot(i64, SessionsIndex),
+}
+
+#[derive(Debug, thiserror::Error)]
+enum IndexError {
+    #[error("session list SQLite index: {0}")]
+    Sql(#[source] rusqlite::Error),
+    #[error("invalid persisted session list entry: {0}")]
+    Entry(#[source] serde_json::Error),
+}
+
+fn sql(error: rusqlite::Error) -> io::Error {
+    io::Error::other(IndexError::Sql(error))
+}
+
+#[derive(Serialize, Deserialize)]
+struct Location {
+    id: String,
+    kind: SessionKind,
+    rel_path: String,
+    root_session_id: String,
+    parent_session_id: Option<String>,
+    spawn_depth: u32,
+    created_at: DateTime<Utc>,
+}
+
+impl From<Location> for SessionIndexEntry {
+    fn from(location: Location) -> Self {
+        Self {
+            id: location.id,
+            kind: location.kind,
+            rel_path: location.rel_path,
+            root_session_id: location.root_session_id,
+            parent_session_id: location.parent_session_id,
+            spawn_depth: location.spawn_depth,
+            created_at: location.created_at,
+            updated_at: location.created_at,
+            last_activity_at: location.created_at,
+            title_generated: true,
+            ..Self::default()
+        }
+    }
+}
+
+fn decode_entry(payload: &str) -> io::Result<SessionIndexEntry> {
+    // Existing databases may carry a rich legacy snapshot. New records carry
+    // only the fields needed to locate the Session and its Root.
+    serde_json::from_str::<SessionIndexEntry>(payload)
+        .or_else(|_| serde_json::from_str::<Location>(payload).map(Into::into))
+        .map_err(|error| io::Error::other(IndexError::Entry(error)))
+}
+
+fn is_corrupt(error: &io::Error) -> bool {
+    match error
+        .get_ref()
+        .and_then(|error| error.downcast_ref::<IndexError>())
+    {
+        Some(IndexError::Entry(_)) => true,
+        Some(IndexError::Sql(rusqlite::Error::SqliteFailure(failure, _))) => matches!(
+            failure.code,
+            rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+        ),
+        _ => false,
+    }
+}
+
+fn empty_rebuild() -> SessionsIndex {
+    SessionsIndex {
+        version: 0,
+        rebuild_in_progress: true,
+        ..SessionsIndex::empty()
+    }
+}
+
+fn read_header(connection: &Connection) -> io::Result<Option<Header>> {
+    connection
+        .query_row(
+            "SELECT version, updated_at, rebuilding, generation, exported_generation
+             FROM index_metadata WHERE id = 1",
+            [],
+            |row| {
+                Ok(Header {
+                    version: row.get(0)?,
+                    updated_at: row.get(1)?,
+                    rebuild_in_progress: row.get(2)?,
+                    generation: row.get(3)?,
+                    exported_generation: row.get(4)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(sql)
+}
+
+fn header(connection: &Connection) -> io::Result<Header> {
+    read_header(connection)?.ok_or_else(|| io::Error::other("missing session list index metadata"))
+}
+
+fn load_snapshot(connection: &Connection, header: &Header) -> io::Result<SessionsIndex> {
+    let mut query = connection
+        .prepare_cached("SELECT id, payload FROM index_entries")
+        .map_err(sql)?;
+    let rows = query
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(sql)?;
+    let mut sessions = std::collections::HashMap::new();
+    for row in rows {
+        let (id, payload) = row.map_err(sql)?;
+        sessions.insert(id, decode_entry(&payload)?);
+    }
+    Ok(SessionsIndex {
+        version: header.version,
+        updated_at: header.updated_at,
+        rebuild_in_progress: header.rebuild_in_progress,
+        sessions,
+        projected_at: Default::default(),
+    })
+}
+
+fn load_entry(connection: &Connection, id: &str) -> io::Result<Option<SessionIndexEntry>> {
+    let payload: Option<String> = connection
+        .prepare_cached("SELECT payload FROM index_entries WHERE id = ?1")
+        .map_err(sql)?
+        .query_row([id], |row| row.get(0))
+        .optional()
+        .map_err(sql)?;
+    payload.as_deref().map(decode_entry).transpose()
+}
+
+fn write_entry(connection: &Connection, id: &str, entry: &SessionIndexEntry) -> io::Result<()> {
+    let location = Location {
+        id: entry.id.clone(),
+        kind: entry.kind,
+        rel_path: entry.rel_path.clone(),
+        root_session_id: entry.root_session_id.clone(),
+        parent_session_id: entry.parent_session_id.clone(),
+        spawn_depth: entry.spawn_depth,
+        created_at: entry.created_at,
+    };
+    connection
+        .prepare_cached(
+            "INSERT INTO index_entries (id, payload) VALUES (?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET payload = excluded.payload
+             WHERE index_entries.payload <> excluded.payload",
+        )
+        .map_err(sql)?
+        .execute(params![id, serde_json::to_string(&location)?])
+        .map_err(sql)?;
+    Ok(())
+}
+
+fn import_legacy(directory: &Path) -> io::Result<(SessionsIndex, bool)> {
+    let path = directory.join("sessions.json");
+    match std::fs::read(&path) {
+        Ok(bytes) => match serde_json::from_slice::<SessionsIndex>(&bytes) {
+            Ok(index) if index.version >= SESSIONS_INDEX_VERSION => Ok((index, true)),
+            Ok(index) if index.rebuild_in_progress => Ok((index, false)),
+            Ok(index) => Ok((
+                SessionsIndex {
+                    version: index.version,
+                    rebuild_in_progress: true,
+                    ..SessionsIndex::empty()
+                },
+                false,
+            )),
+            Err(error) => {
+                let backup = directory.join("sessions.json.bak");
+                // Keep the original until SQLite commits its rebuild marker.
+                if let Err(backup_error) =
+                    durable_atomic_write_blocking(&backup, &bytes, |_| Ok(()))
+                {
+                    tracing::warn!(%backup_error, "could not preserve corrupt legacy session index");
+                }
+                tracing::warn!(%error, "rebuilding corrupt legacy session index from session files");
+                Ok((empty_rebuild(), false))
+            }
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Ok((SessionsIndex::empty(), false))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn has_pending_recovery(path: &Path) -> io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => Ok(true),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "session list recovery path must be a directory",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn open_index(directory: &Path) -> io::Result<(DatabaseState, SessionsIndex)> {
+    let lifetime = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(directory.join(DATABASE_LIFETIME_LOCK))?;
+    FileExt::lock_shared(&lifetime)?;
+
+    let opened = if has_pending_recovery(&directory.join(RECOVERY_DIRECTORY))? {
+        None
+    } else {
+        match open_database(directory, false) {
+            Ok(opened) => Some(opened),
+            Err(error) if is_corrupt(&error) => {
+                tracing::warn!(%error, "rebuilding corrupt SQLite session list index");
+                None
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    let (connection, index, generation) = match opened {
+        Some(opened) => opened,
+        None => {
+            // The caller holds the index file claim across the open, including
+            // the lock-mode change. Never rename a database with a live handle.
+            FileExt::unlock(&lifetime)?;
+            FileExt::try_lock_exclusive(&lifetime).map_err(|error| {
+                if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
+                    io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "session list index recovery waits for other stores to close",
+                    )
+                } else {
+                    error
+                }
+            })?;
+            let opened = quarantine_and_reopen(directory)?;
+            FileExt::unlock(&lifetime)?;
+            FileExt::lock_shared(&lifetime)?;
+            opened
+        }
+    };
+    Ok((
+        DatabaseState {
+            connection,
+            cached_generation: generation,
+            _lifetime: lifetime,
+        },
+        index,
+    ))
+}
+
+fn quarantine_and_reopen(directory: &Path) -> io::Result<(Connection, SessionsIndex, i64)> {
+    let pending = directory.join(RECOVERY_DIRECTORY);
+    if !has_pending_recovery(&pending)? {
+        let staging = directory.join(format!(".sessions-index-recovery-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&staging)?;
+        if let Err(error) = atomic_rename_blocking(&staging, &pending) {
+            let _ = std::fs::remove_dir(&staging);
+            return Err(error);
+        }
+    }
+    #[cfg(unix)]
+    File::open(directory)?.sync_all()?;
+
+    // A crash leaves the pending directory in place. Each retry has a fresh
+    // backup subdirectory and never overwrites an earlier copy or imports the
+    // possibly stale JSON snapshot as the new authority.
+    let backup = pending.join(format!("attempt-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&backup)?;
+    #[cfg(unix)]
+    File::open(&pending)?.sync_all()?;
+    for suffix in ["-wal", "-shm", "-journal", ""] {
+        let name = format!("{DATABASE_FILE}{suffix}");
+        let source = directory.join(&name);
+        if source.try_exists()? {
+            atomic_rename_blocking(&source, &backup.join(name))?;
+        }
+    }
+    #[cfg(unix)]
+    {
+        File::open(&backup)?.sync_all()?;
+        File::open(directory)?.sync_all()?;
+    }
+
+    let opened = open_database(directory, true)?;
+    let archive = directory.join(format!("{DATABASE_FILE}.corrupt.{}", uuid::Uuid::new_v4()));
+    atomic_rename_blocking(&pending, &archive)?;
+    #[cfg(unix)]
+    File::open(directory)?.sync_all()?;
+    Ok(opened)
+}
+
+fn open_database(directory: &Path, rebuild: bool) -> io::Result<(Connection, SessionsIndex, i64)> {
+    let mut connection = Connection::open(directory.join(DATABASE_FILE)).map_err(sql)?;
+    connection
+        .busy_timeout(Duration::from_secs(5))
+        .map_err(sql)?;
+    let mode: String = connection
+        .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
+        .map_err(sql)?;
+    if mode != "wal" {
+        return Err(io::Error::other(format!(
+            "SQLite session list requires WAL, found {mode}"
+        )));
+    }
+    connection
+        .pragma_update(None, "synchronous", "FULL")
+        .map_err(sql)?;
+    // Keep the same power-loss sync boundary as File::sync_all on macOS.
+    #[cfg(target_os = "macos")]
+    connection
+        .pragma_update(None, "fullfsync", true)
+        .map_err(sql)?;
+    let schema: u32 = connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(sql)?;
+    if schema > SCHEMA_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unsupported session list SQLite schema {schema}"),
+        ));
+    }
+    let tx = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(sql)?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS index_metadata (
+             id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL,
+             updated_at TEXT NOT NULL, rebuilding INTEGER NOT NULL,
+             generation INTEGER NOT NULL, exported_generation INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS index_entries (
+             id TEXT PRIMARY KEY, payload TEXT NOT NULL
+         ) WITHOUT ROWID;",
+    )
+    .map_err(sql)?;
+    let (mut index, generation) = if let Some(current) = read_header(&tx)? {
+        (load_snapshot(&tx, &current)?, current.generation)
+    } else {
+        let (index, exported) = if rebuild {
+            (empty_rebuild(), false)
+        } else {
+            import_legacy(directory)?
+        };
+        for (id, entry) in &index.sessions {
+            write_entry(&tx, id, entry)?;
+        }
+        tx.execute(
+            "INSERT INTO index_metadata VALUES (1, ?1, ?2, ?3, 0, ?4)",
+            params![
+                index.version,
+                index.updated_at,
+                index.rebuild_in_progress,
+                if exported { 0 } else { -1 },
+            ],
+        )
+        .map_err(sql)?;
+        (index, 0)
+    };
+    if index.version < SESSIONS_INDEX_VERSION && !index.rebuild_in_progress {
+        // Keep known entries available while the existing canonical rebuild
+        // reconciles the new index version with files on disk.
+        index.rebuild_in_progress = true;
+        tx.execute("UPDATE index_metadata SET rebuilding = 1 WHERE id = 1", [])
+            .map_err(sql)?;
+    }
+    if schema != SCHEMA_VERSION {
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+            .map_err(sql)?;
+    }
+    tx.commit().map_err(sql)?;
+    Ok((connection, index, generation))
+}
+
+impl Database {
+    async fn run<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&mut DatabaseState) -> io::Result<T> + Send + 'static,
+    ) -> io::Result<T> {
+        // Queue on Tokio before entering the blocking pool. A burst of
+        // session saves needs just one blocking worker for this connection.
+        let mut state = self.connection.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || operation(&mut state))
+            .await
+            .map_err(io::Error::other)?
+    }
+
+    async fn export(&self, force: bool) -> io::Result<bool> {
+        // Serialize compatibility exports across processes, then read the
+        // newest committed revision. SQLite mutations can run during the write.
+        let path = self.directory.join("sessions.json");
+        let claim = lock_index_file_exclusive_at(&self.directory).await?;
+        let missing = !tokio::fs::try_exists(&path).await?;
+        let cache = self.cache.clone();
+        let export = self
+            .run(move |state| {
+                let tx = state.connection.transaction().map_err(sql)?;
+                let current = header(&tx)?;
+                if !force && !missing && current.generation == current.exported_generation {
+                    return Ok(Export::Clean);
+                }
+                if !force
+                    && !missing
+                    && Utc::now().signed_duration_since(current.updated_at)
+                        < chrono::Duration::from_std(SNAPSHOT_IDLE)
+                            .expect("valid snapshot interval")
+                {
+                    return Ok(Export::Busy);
+                }
+                let mut index = load_snapshot(&tx, &current)?;
+                index.retain_projections(&cache.blocking_read());
+                Ok(Export::Snapshot(current.generation, index))
+            })
+            .await?;
+        let (generation, index) = match export {
+            Export::Clean => return Ok(true),
+            Export::Busy => return Ok(false),
+            Export::Snapshot(generation, index) => (generation, index),
+        };
+        tokio::task::spawn_blocking(move || {
+            // Keep the claim through the rename even if the caller is cancelled.
+            let _claim = claim;
+            durable_atomic_write_blocking(&path, &serde_json::to_vec_pretty(&index)?, |_| Ok(()))
+        })
+        .await
+        .map_err(io::Error::other)??;
+        self.run(move |state| {
+            state
+                .connection
+                .execute(
+                    "UPDATE index_metadata SET exported_generation = ?1
+                 WHERE id = 1 AND exported_generation < ?1",
+                    [generation],
+                )
+                .map_err(sql)?;
+            Ok(())
+        })
+        .await?;
+        Ok(true)
+    }
+}
+
+impl SessionListIndex {
+    pub async fn open(directory: &Path) -> io::Result<(Self, Cache, bool)> {
+        let claim = lock_index_file_exclusive_at(directory).await?;
+        let home = directory.to_owned();
+        let (connection, index) = tokio::task::spawn_blocking(move || {
+            let _claim = claim;
+            open_index(&home)
+        })
+        .await
+        .map_err(io::Error::other)??;
+        let needs_rebuild = index.rebuild_in_progress || index.version < SESSIONS_INDEX_VERSION;
+        let cache = Arc::new(RwLock::new(index));
+        let database = Arc::new(Database {
+            connection: Arc::new(Mutex::new(connection)),
+            directory: directory.to_owned(),
+            cache: cache.clone(),
+        });
+        let (changed, receiver) = mpsc::channel(1);
+        tokio::spawn(export_when_idle(Arc::downgrade(&database), receiver));
+        let _ = changed.try_send(());
+        Ok((
+            Self {
+                database,
+                cache: cache.clone(),
+                changed,
+            },
+            cache,
+            needs_rebuild,
+        ))
+    }
+
+    pub async fn export_now(&self) -> io::Result<()> {
+        self.database.export(true).await.map(|_| ())
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub async fn test_sql(&self, sql_text: &'static str) -> io::Result<()> {
+        self.database
+            .run(move |state| state.connection.execute_batch(sql_text).map_err(sql))
+            .await
+    }
+
+    pub async fn refresh(&self) -> io::Result<Vec<SessionIndexEntry>> {
+        let cache = self.cache.clone();
+        self.database
+            .run(move |state| {
+                let tx = state.connection.transaction().map_err(sql)?;
+                let current = header(&tx)?;
+                if current.generation != state.cached_generation {
+                    let mut index = load_snapshot(&tx, &current)?;
+                    let mut cached = cache.blocking_write();
+                    index.retain_projections(&cached);
+                    *cached = index;
+                    state.cached_generation = current.generation;
+                }
+                let cached = cache.blocking_read();
+                Ok(cached
+                    .sessions
+                    .values()
+                    .filter(|entry| {
+                        !matches!(
+                            cached.projected_at.get(&entry.id),
+                            Some(ProjectionStamp::Full(_))
+                        )
+                    })
+                    .cloned()
+                    .collect())
+            })
+            .await
+    }
+
+    /// Publish display and activity fields with an existing, unchanged
+    /// placement. Only membership and placement changes need a WAL commit.
+    pub async fn publish_existing(
+        &self,
+        mut entry: SessionIndexEntry,
+        preserve_newer: bool,
+        observed_at: SystemTime,
+        keep_cached_hint: bool,
+    ) -> Option<SessionIndexEntry> {
+        let mut index = self.cache.write().await;
+        let projected_at = index.projected_at.get(&entry.id).copied();
+        let newer_projection = projected_at.is_some_and(|stamp| stamp.observed_at() > observed_at);
+        let Some(cached) = index.sessions.get_mut(&entry.id) else {
+            return Some(entry);
+        };
+        if !cached.same_location(&entry) {
+            return Some(entry);
+        }
+        let id = entry.id.clone();
+        if !preserve_newer
+            || (!newer_projection
+                && (projected_at.is_none() || cached.updated_at <= entry.updated_at))
+        {
+            if keep_cached_hint && entry.material_notification_hint.is_none() {
+                entry.material_notification_hint = cached.material_notification_hint.take();
+            }
+            *cached = entry;
+        }
+        if !newer_projection {
+            index
+                .projected_at
+                .insert(id, ProjectionStamp::Full(observed_at));
+        }
+        None
+    }
+
+    pub async fn edit_cached<T>(
+        &self,
+        id: &str,
+        edit: impl FnOnce(&mut SessionIndexEntry) -> T,
+    ) -> Option<T> {
+        let mut cache = self.cache.write().await;
+        let result = edit(cache.sessions.get_mut(id)?);
+        // A partial edit can race a directory notification for another
+        // field. Reject old in-flight reads and let the next refresh hydrate
+        // the entire row, regardless of the notification's mtime.
+        cache
+            .projected_at
+            .insert(id.to_owned(), ProjectionStamp::Partial(SystemTime::now()));
+        Some(result)
+    }
+
+    pub async fn finish_projection_attempt(&self, location: &SessionIndexEntry, at: SystemTime) {
+        let mut cache = self.cache.write().await;
+        if cache
+            .sessions
+            .get(&location.id)
+            .is_some_and(|entry| entry.same_location(location))
+        {
+            let stamp = cache
+                .projected_at
+                .entry(location.id.clone())
+                .or_insert(ProjectionStamp::Full(at));
+            if matches!(stamp, ProjectionStamp::Partial(edited) if *edited <= at) {
+                *stamp = ProjectionStamp::Full(at);
+            }
+        }
+    }
+
+    pub async fn entry(&self, id: &str) -> io::Result<Option<SessionIndexEntry>> {
+        let id = id.to_owned();
+        self.database
+            .run(move |state| load_entry(&state.connection, &id))
+            .await
+    }
+
+    pub async fn edit_entry<T: Send + 'static>(
+        &self,
+        id: String,
+        guards: Option<Arc<dyn Send + Sync>>,
+        edit: impl FnOnce(&mut Option<SessionIndexEntry>) -> io::Result<T> + Send + 'static,
+    ) -> io::Result<Write<T>> {
+        let cache = self.cache.clone();
+        self.write(guards, move |tx, _| {
+            let previous = load_entry(tx, &id)?;
+            let mut entry = previous.as_ref().map(|placement| {
+                cache
+                    .blocking_read()
+                    .sessions
+                    .get(&id)
+                    .filter(|cached| placement.same_location(cached))
+                    .unwrap_or(placement)
+                    .clone()
+            });
+            let result = edit(&mut entry)?;
+            let moved = match (&previous, &entry) {
+                (Some(previous), Some(entry)) => !previous.same_location(entry),
+                (None, None) => false,
+                _ => true,
+            };
+            if moved {
+                if let Some(entry) = &entry {
+                    write_entry(tx, &id, entry)?;
+                } else {
+                    tx.prepare_cached("DELETE FROM index_entries WHERE id = ?1")
+                        .map_err(sql)?
+                        .execute([&id])
+                        .map_err(sql)?;
+                }
+            }
+            Ok((result, Change::Entry(id, entry.map(Box::new), moved)))
+        })
+        .await
+    }
+
+    pub async fn edit<T: Send + 'static>(
+        &self,
+        edit: impl FnOnce(&mut SessionsIndex) -> io::Result<T> + Send + 'static,
+    ) -> io::Result<Write<T>> {
+        let cache = self.cache.clone();
+        self.write(None, move |tx, current| {
+            let mut index = load_snapshot(tx, current)?;
+            index.retain_projections(&cache.blocking_read());
+            let old_entries = index.sessions.clone();
+            let result = edit(&mut index)?;
+            for id in old_entries.keys() {
+                if !index.sessions.contains_key(id) {
+                    tx.prepare_cached("DELETE FROM index_entries WHERE id = ?1")
+                        .map_err(sql)?
+                        .execute([id])
+                        .map_err(sql)?;
+                }
+            }
+            for (id, entry) in &index.sessions {
+                if !old_entries
+                    .get(id)
+                    .is_some_and(|previous| previous.same_location(entry))
+                {
+                    write_entry(tx, id, entry)?;
+                }
+            }
+            Ok((result, Change::Snapshot(index)))
+        })
+        .await
+    }
+
+    async fn write<T: Send + 'static>(
+        &self,
+        guards: Option<Arc<dyn Send + Sync>>,
+        operation: impl FnOnce(&Transaction<'_>, &Header) -> io::Result<(T, Change)> + Send + 'static,
+    ) -> io::Result<Write<T>> {
+        let cache = self.cache.clone();
+        let changed = self.changed.clone();
+        let enqueued = Instant::now();
+        self.database
+            .run(move |state| {
+                // Retain the canonical writer's authority through the derived
+                // transaction, including when its waiting caller is cancelled.
+                let _guards = guards;
+                let tx = state
+                    .connection
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(sql)?;
+                let wait = enqueued.elapsed();
+                let held = Instant::now();
+                let mut current = header(&tx)?;
+                let needs_refresh = current.generation != state.cached_generation;
+                let (result, change) = operation(&tx, &current)?;
+                if let Change::Snapshot(index) = &change {
+                    current.version = index.version;
+                    current.rebuild_in_progress = index.rebuild_in_progress;
+                }
+                let changed_catalog = !matches!(change, Change::Entry(_, _, false));
+                if changed_catalog {
+                    current.generation += 1;
+                    current.updated_at = Utc::now();
+                    tx.execute(
+                        "UPDATE index_metadata SET version=?1, updated_at=?2, rebuilding=?3,
+                     generation=?4 WHERE id=1",
+                        params![
+                            current.version,
+                            current.updated_at,
+                            current.rebuild_in_progress,
+                            current.generation
+                        ],
+                    )
+                    .map_err(sql)?;
+                }
+                let refreshed = (needs_refresh && matches!(change, Change::Entry(..)))
+                    .then(|| load_snapshot(&tx, &current))
+                    .transpose()?;
+                tx.commit().map_err(sql)?;
+                let hold = held.elapsed();
+
+                // Commit and the local projection publish in the same owned job,
+                // so cancellation of the waiting caller cannot leave stale cache.
+                let mut index = cache.blocking_write();
+                if let Some(mut refreshed) = refreshed {
+                    refreshed.retain_projections(&index);
+                    *index = refreshed;
+                }
+                match change {
+                    Change::Entry(id, Some(entry), _) => {
+                        index
+                            .projected_at
+                            .insert(id.clone(), ProjectionStamp::Full(SystemTime::now()));
+                        index.sessions.insert(id, *entry);
+                    }
+                    Change::Entry(id, None, _) => {
+                        index.sessions.remove(&id);
+                        index.projected_at.remove(&id);
+                    }
+                    Change::Snapshot(mut snapshot) => {
+                        snapshot.retain_projections(&index);
+                        *index = snapshot;
+                    }
+                }
+                index.updated_at = current.updated_at;
+                state.cached_generation = current.generation;
+                if changed_catalog {
+                    let _ = changed.try_send(());
+                }
+                Ok(Write { result, wait, hold })
+            })
+            .await
+    }
+}
+
+async fn export_when_idle(database: Weak<Database>, mut changes: mpsc::Receiver<()>) {
+    while changes.recv().await.is_some() {
+        loop {
+            tokio::time::sleep(SNAPSHOT_IDLE).await;
+            let Some(open) = database.upgrade() else {
+                return;
+            };
+            let result = open.export(false).await;
+            drop(open);
+            match result {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "could not export the session list snapshot");
+                }
+            }
+            if changes.is_closed() {
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bamboo_domain::{
+        ActorDirectoryPort, Message, Session, SessionPresentationMutation, Storage,
+    };
+
+    use super::super::SessionStoreV2;
+    use super::*;
+
+    async fn generation(store: &SessionStoreV2) -> io::Result<i64> {
+        store
+            .session_list_index
+            .database
+            .run(|state| Ok(header(&state.connection)?.generation))
+            .await
+    }
+
+    #[tokio::test]
+    async fn published_list_and_parent_links_are_available_while_sqlite_is_locked() -> io::Result<()>
+    {
+        let home = tempfile::tempdir()?;
+        let store = SessionStoreV2::new(home.path().to_owned()).await?;
+        let root = Session::new("snapshot-root", "model");
+        store.save_session(&root).await?;
+        let child = Session::new_child_of("snapshot-child", &root, "model", "fixture");
+        store.save_session(&child).await?;
+
+        let _catalog = store.session_list_index.database.connection.lock().await;
+        let (entries, links) = tokio::time::timeout(Duration::from_millis(500), async {
+            let entries = store.session_list_snapshot().await;
+            let links = store
+                .session_parent_links([child.id.as_str(), root.id.as_str()])
+                .await;
+            (entries, links)
+        })
+        .await
+        .map_err(io::Error::other)?;
+        assert_eq!(entries.len(), 2);
+        assert_eq!(links, vec![(child.id, root.id)]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn checkpoints_and_metadata_edits_leave_the_existing_catalog_row_untouched(
+    ) -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let store = SessionStoreV2::new(home.path().to_owned()).await?;
+        let before_create = generation(&store).await?;
+        let mut root = Session::new("catalog-root", "model");
+        store.save_session(&root).await?;
+        assert_eq!(generation(&store).await?, before_create + 1);
+        let child = Session::new_child_of("catalog-child", &root, "model", "fixture");
+        store.save_session(&child).await?;
+        let after_create = generation(&store).await?;
+        assert_eq!(after_create, before_create + 2);
+        let payload: String = store
+            .session_list_index
+            .database
+            .run(|state| {
+                state
+                    .connection
+                    .query_row(
+                        "SELECT payload FROM index_entries WHERE id = 'catalog-root'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(sql)
+            })
+            .await?;
+        let location: serde_json::Value = serde_json::from_str(&payload)?;
+        assert!(location["title"].is_null());
+        assert!(location["message_count"].is_null());
+        let directory = home.path().join("sessions").join(&root.id);
+        assert!(directory
+            .join(super::super::session_metadata::FILE_NAME)
+            .is_file());
+        assert!(directory
+            .join("children")
+            .join(&child.id)
+            .join(super::super::session_metadata::FILE_NAME)
+            .is_file());
+
+        store
+            .ensure_actor(&root.id)
+            .await
+            .map_err(io::Error::other)?;
+        store.fail_index_publication(true).await?;
+        for turn in 0..10 {
+            root.add_message(Message::user(format!("turn {turn}")));
+            store.save_session(&root).await?;
+        }
+
+        let main_path = directory.join("session.json");
+        let runtime_path = directory.join("runtime.json");
+        let main = tokio::fs::read(&main_path).await?;
+        let runtime = tokio::fs::read(&runtime_path).await?;
+        let mut renamed = store.load_session(&root.id).await?.unwrap();
+        renamed.title = "Independent title file".into();
+        renamed.title_generated = true;
+        renamed.title_version += 1;
+        renamed.metadata_version += 1;
+        renamed.updated_at = Utc::now();
+        let committed = store
+            .save_presentation_metadata_committed(&renamed, SessionPresentationMutation::Title)
+            .await?;
+        store
+            .validate_presentation_metadata_observations(&committed)
+            .await?;
+        assert_eq!(tokio::fs::read(&main_path).await?, main);
+        assert_eq!(tokio::fs::read(&runtime_path).await?, runtime);
+        assert_eq!(generation(&store).await?, after_create);
+        assert_eq!(
+            store.get_index_entry(&root.id).await.unwrap().title,
+            renamed.title
+        );
+        store.fail_index_publication(false).await?;
+        store.flush_search_index().await;
+        drop(store);
+
+        let reopened = SessionStoreV2::new(home.path().to_owned()).await?;
+        let restored = reopened.get_index_entry(&root.id).await.unwrap();
+        assert_eq!(restored.title, renamed.title);
+        assert_eq!(restored.message_count, 10);
+        assert_eq!(
+            reopened.load_session(&root.id).await?.unwrap().title,
+            renamed.title
+        );
+        assert_eq!(generation(&reopened).await?, after_create);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn external_metadata_edit_refreshes_the_existing_reader_without_a_catalog_write(
+    ) -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let writer = SessionStoreV2::new(home.path().to_owned()).await?;
+        let mut root = Session::new("external-metadata-edit", "model");
+        writer.save_session(&root).await?;
+        let reader = SessionStoreV2::new(home.path().to_owned()).await?;
+        let prepared_mtime = SystemTime::now() - Duration::from_secs(5);
+        let initial_generation = generation(&writer).await?;
+        root.title = "Updated in another store".into();
+        root.title_version += 1;
+        root.metadata_version += 1;
+        root.title_generated = true;
+        root.updated_at = Utc::now();
+        writer.save_manual_title(&root).await?;
+        // A durable replacement can carry the mtime of a temporary file
+        // created before the reader's previous projection.
+        let path = home
+            .path()
+            .join("sessions")
+            .join(&root.id)
+            .join(super::super::session_metadata::FILE_NAME);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)?
+            .set_times(std::fs::FileTimes::new().set_modified(prepared_mtime))?;
+        assert_eq!(generation(&writer).await?, initial_generation);
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                if reader
+                    .list_index_entries()
+                    .await
+                    .iter()
+                    .any(|entry| entry.title == root.title)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .map_err(io::Error::other)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn partial_hint_edit_refreshes_a_peer_title_without_catalog_writes() -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let writer = SessionStoreV2::new(home.path().to_owned()).await?;
+        let mut root = Session::new("peer-title-before-hint", "model");
+        writer.save_session(&root).await?;
+        let reader = SessionStoreV2::new(home.path().to_owned()).await?;
+        let initial = reader.list_index_entries().await;
+        assert_eq!(initial[0].title, root.title);
+        let initial_generation = generation(&writer).await?;
+        let older_read = SystemTime::now();
+
+        root.title = "Title committed by the peer".into();
+        root.title_version += 1;
+        root.metadata_version += 1;
+        root.title_generated = true;
+        root.updated_at = Utc::now();
+        writer.save_manual_title(&root).await?;
+
+        {
+            let _writer = reader.acquire_session_maintenance_lock(&root.id).await?;
+            reader
+                .mark_material_notification_hint(&root.id, root.created_at, "new-receipt")
+                .await?;
+        }
+        assert!(reader
+            .session_list_index
+            .publish_existing(initial[0].clone(), true, older_read, false)
+            .await
+            .is_none());
+        reader
+            .session_list_index
+            .finish_projection_attempt(&initial[0], older_read)
+            .await;
+        assert_eq!(
+            reader
+                .get_index_entry(&root.id)
+                .await
+                .unwrap()
+                .material_notification_hint
+                .as_deref(),
+            Some("new-receipt")
+        );
+        let entries = reader.list_index_entries().await;
+        assert_eq!(entries[0].title, root.title);
+        assert_eq!(
+            entries[0].material_notification_hint.as_deref(),
+            Some("new-receipt")
+        );
+        assert_eq!(generation(&writer).await?, initial_generation);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn corrupt_sqlite_index_recovers_sessions_and_preserves_the_damaged_file(
+    ) -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path();
+        let session = Session::new("sqlite-index-recovery", "model");
+        {
+            let store = SessionStoreV2::new(path.to_owned()).await?;
+            store.save_session(&session).await?;
+            store.export_session_index().await?;
+            store.flush_search_index().await;
+        }
+
+        let damaged = b"invalid SQLite database".repeat(8);
+        std::fs::write(path.join(DATABASE_FILE), &damaged)?;
+        std::fs::write(
+            path.join("sessions.json"),
+            serde_json::to_vec(&SessionsIndex::empty())?,
+        )?;
+
+        let recovered = SessionStoreV2::new(path.to_owned()).await?;
+        assert!(recovered.get_index_entry(&session.id).await.is_some());
+        assert!(recovered.load_session(&session.id).await?.is_some());
+        let exported: SessionsIndex =
+            serde_json::from_slice(&std::fs::read(recovered.index_path())?)?;
+        assert!(exported.sessions.contains_key(&session.id));
+
+        let archive = std::fs::read_dir(path)?
+            .collect::<io::Result<Vec<_>>>()?
+            .into_iter()
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("sessions-index.sqlite3.corrupt.")
+            })
+            .expect("damaged database archive");
+        let mut attempts = std::fs::read_dir(archive.path())?;
+        let backup = attempts
+            .next()
+            .expect("original damaged database attempt")?;
+        assert_eq!(std::fs::read(backup.path().join(DATABASE_FILE))?, damaged);
+        assert!(!path.join(RECOVERY_DIRECTORY).exists());
+        recovered.flush_search_index().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pending_sqlite_recovery_waits_for_the_live_database_handle() -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path();
+        let (live, _, _) = SessionListIndex::open(path).await?;
+        std::fs::create_dir(path.join(RECOVERY_DIRECTORY))?;
+
+        let error = SessionListIndex::open(path)
+            .await
+            .expect_err("a live handle must prevent database relocation");
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(path.join(DATABASE_FILE).is_file());
+
+        drop(live);
+        let (_, _, rebuild) = SessionListIndex::open(path).await?;
+        assert!(rebuild);
+        assert!(!path.join(RECOVERY_DIRECTORY).exists());
+        Ok(())
+    }
+}

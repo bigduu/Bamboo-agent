@@ -92,6 +92,12 @@ enum BashResumeResult {
     RetryStorage { attempts: u8 },
 }
 
+enum BoundWaitResume {
+    Started,
+    Deferred,
+    Superseded,
+}
+
 fn record_paced_loop_outcome(run_id: String, adaptive_wakeup: bool) -> SessionCompletionHook {
     Box::new(move |outcome, session| {
         Box::pin(async move {
@@ -3359,6 +3365,21 @@ fn bash_completion_resume_message(bash_ids: &[String], timed_out: bool) -> Messa
             bash_ids.join(", ")
         )
     };
+    bash_resume_notice(body)
+}
+
+fn unconfirmed_bash_wait_resume_message(bash_ids: &[String]) -> Message {
+    let subject = if bash_ids.is_empty() {
+        "The saved background shell wait".to_string()
+    } else {
+        format!("The wait for background shells ({})", bash_ids.join(", "))
+    };
+    bash_resume_notice(format!(
+        "{subject} could not be verified. Completion is not confirmed. Check the command outcome before continuing dependent work or restarting it."
+    ))
+}
+
+fn bash_resume_notice(body: String) -> Message {
     let mut message = Message::user(body);
     message.metadata = Some(serde_json::json!({
         RUNTIME_RESUME_MESSAGE_HIDDEN_KEY: true,
@@ -3503,22 +3524,268 @@ async fn run_background_bash_post_tool_hooks(
 /// [`ChildCompletionCoordinator::perform_bash_resume`] and unit tests exercise the
 /// exact same transition.
 fn apply_bash_resume_transition(session: &mut Session, resume_message: &Message) -> bool {
-    let mut runtime_state = read_runtime_state(session);
+    let runtime_state = read_runtime_state(session);
     if runtime_state.waiting_for_bash.is_none() {
         return false;
     }
+    record_bash_wait_resume(session, runtime_state, resume_message.clone());
+    true
+}
+
+fn record_bash_wait_resume(
+    session: &mut Session,
+    mut runtime_state: AgentRuntimeState,
+    resume_message: Message,
+) {
     runtime_state.waiting_for_bash = None;
     runtime_state.status = AgentStatusState::Idle;
     runtime_state.suspension = None;
     write_runtime_state(session, &runtime_state);
     session.metadata.remove("runtime.suspend_reason");
     session.metadata.remove("runtime.background_exec_id");
-    session.add_message(resume_message.clone());
-    true
+    session.add_message(resume_message);
+}
+
+fn missing_bash_wait_started_at(
+    session: &Session,
+    runtime: &AgentRuntimeState,
+) -> Option<DateTime<Utc>> {
+    if session.last_run_status().as_deref() != Some("suspended")
+        || session
+            .metadata
+            .get("runtime.suspend_reason")
+            .map(String::as_str)
+            != Some("waiting_for_bash")
+        || runtime.status != AgentStatusState::Suspended
+        || runtime.waiting_for_bash.is_some()
+        || runtime.waiting_for_children.is_some()
+        || bash_resume_has_conflicting_gate(session)
+    {
+        return None;
+    }
+    match runtime.suspension.as_ref() {
+        Some(suspension) if suspension.resumable && suspension.reason == "waiting_for_bash" => {
+            Some(suspension.suspended_at)
+        }
+        None => Some(session.updated_at),
+        Some(_) => None,
+    }
+}
+
+fn bash_resume_has_conflicting_gate(session: &Session) -> bool {
+    session.has_pending_question()
+        || session.is_parked_for_planned_update()
+        || session
+            .metadata
+            .contains_key(bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY)
+}
+
+impl ChildCompletionCoordinator {
+    async fn resume_bound_wait(
+        &self,
+        session_id: &str,
+        transition: impl FnOnce(&Session, AgentRuntimeState) -> Result<Session, BoundWaitResume> + Send,
+    ) -> std::io::Result<BoundWaitResume> {
+        let sender = self.get_or_create_event_sender(session_id).await;
+        let SessionExecutionReserveOutcome::Reserved(mut reservation) =
+            self.reserve_session_execution(session_id, &sender).await
+        else {
+            return Ok(BoundWaitResume::Deferred);
+        };
+
+        let guard = self.persistence.acquire_lock(session_id).await;
+        let current = match self.storage.load_session(session_id).await {
+            Ok(Some(current)) => current,
+            other => {
+                drop(guard);
+                reservation.abandon().await;
+                return other.map(|_| BoundWaitResume::Superseded);
+            }
+        };
+        let runtime = read_runtime_state(&current);
+        let mut resumed = match transition(&current, runtime) {
+            Ok(resumed) => resumed,
+            Err(outcome) => {
+                drop(guard);
+                reservation.abandon().await;
+                return Ok(outcome);
+            }
+        };
+        let prepared = self
+            .prepare_root_continuation(&mut reservation, &current, None)
+            .await;
+        drop(guard);
+        if let Err(error) = prepared {
+            reservation.abandon().await;
+            return Err(error);
+        }
+
+        resumed.updated_at = Utc::now();
+        self.start_bound_root_continuation(resumed, &current, reservation)
+            .await?;
+        Ok(BoundWaitResume::Started)
+    }
 }
 
 /// Bash self-resume support (issue #84 Phase 2b; push follow-up).
 impl ChildCompletionCoordinator {
+    async fn resume_bound_bash_wait(
+        &self,
+        session_id: &str,
+        notice: Message,
+        matches_wait: impl FnOnce(&Session, &AgentRuntimeState) -> bool + Send,
+    ) -> std::io::Result<BoundWaitResume> {
+        self.resume_bound_wait(session_id, |current, runtime| {
+            if bash_resume_has_conflicting_gate(current) || runtime.waiting_for_children.is_some() {
+                return Err(BoundWaitResume::Deferred);
+            }
+            if !matches_wait(current, &runtime) {
+                return Err(BoundWaitResume::Superseded);
+            }
+            let mut resumed = current.clone();
+            record_bash_wait_resume(&mut resumed, runtime, notice);
+            Ok(resumed)
+        })
+        .await
+    }
+
+    async fn restore_missing_bash_wait(&self, observed: &Session, runtime: &AgentRuntimeState) {
+        let Some(started_at) = missing_bash_wait_started_at(observed, runtime) else {
+            return;
+        };
+        let guard = session_resume_lock(&observed.id);
+        let _held = guard.lock().await;
+        if self.runner_is_running(&observed.id).await {
+            return;
+        }
+        let Ok(conversation) = BackgroundExecConversation::capture(observed) else {
+            return;
+        };
+        let exec_id = observed.metadata.get("runtime.background_exec_id");
+        let bash_ids = match exec_id {
+            Some(handle) if !handle.is_empty() => vec![handle.clone()],
+            Some(_) => Vec::new(),
+            None => {
+                // The legacy end-of-turn wait covers all owned background
+                // Bash shells. This registry view excludes yielding execs.
+                let mut ids =
+                    bamboo_tools::tools::bash_runtime::running_shells_for_session(&observed.id);
+                ids.sort_unstable();
+                ids
+            }
+        };
+        if bash_ids.is_empty()
+            && Utc::now().signed_duration_since(started_at)
+                < chrono::Duration::seconds(CHILD_WAIT_SWEEP_INTERVAL_SECS as i64)
+        {
+            return;
+        }
+        let wait =
+            (!bash_ids.is_empty()).then(|| WaitingForBashState::for_bash(bash_ids, started_at));
+        let matches_wait = |latest: &Session, latest_runtime: &AgentRuntimeState| {
+            conversation.matches(latest)
+                && latest.host_run_id() == observed.host_run_id()
+                && latest_runtime.run_id == runtime.run_id
+                && missing_bash_wait_started_at(latest, latest_runtime) == Some(started_at)
+                && latest.metadata.get("runtime.background_exec_id") == exec_id
+                && !exec_id.is_some_and(|handle| has_background_exec_stop(latest, handle))
+        };
+        if wait.is_none()
+            && self
+                .agent
+                .persistence()
+                .root_actor_execution_required(observed)
+        {
+            match self
+                .resume_bound_bash_wait(
+                    &observed.id,
+                    unconfirmed_bash_wait_resume_message(&[]),
+                    matches_wait,
+                )
+                .await
+            {
+                Ok(BoundWaitResume::Started) => {
+                    tracing::warn!(session_id = %observed.id, "resumed Root with an unconfirmed background shell outcome");
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(session_id = %observed.id, %error, "could not resume Root with an unconfirmed background shell outcome")
+                }
+            }
+            return;
+        }
+        let mut runner_guard = None;
+        let repaired = self
+            .persistence
+            .mutate_runtime_session_and_publish(
+                &observed.id,
+                || None,
+                |latest| {
+                    let mut latest_runtime = read_runtime_state(latest);
+                    if !matches_wait(latest, &latest_runtime) {
+                        return Err(());
+                    }
+                    // Recheck physical admission after the durable load. A
+                    // nonblocking read avoids waiting on the inverse lock
+                    // order and excludes new admissions through the commit.
+                    let runners = self.agent_runners.try_read().map_err(|_| ())?;
+                    if runners.get(&latest.id).is_some_and(|runner| {
+                        runner.root_reset_admission_reserved()
+                            || matches!(runner.status, AgentStatus::Pending | AgentStatus::Running)
+                    }) {
+                        return Err(());
+                    }
+                    runner_guard = Some(runners);
+                    if let Some(wait) = &wait {
+                        latest_runtime.waiting_for_bash = Some(wait.clone());
+                        write_runtime_state(latest, &latest_runtime);
+                    } else {
+                        record_bash_wait_resume(
+                            latest,
+                            latest_runtime,
+                            unconfirmed_bash_wait_resume_message(&[]),
+                        );
+                        latest.updated_at = Utc::now();
+                    }
+                    Ok(())
+                },
+                |saved| {
+                    self.sessions.insert(
+                        saved.id.clone(),
+                        Arc::new(crate::SessionSnapshot::new(saved.clone())),
+                    );
+                },
+            )
+            .await;
+        drop(runner_guard);
+        let saved = match repaired {
+            Ok(Ok(Some(saved))) => saved,
+            Ok(_) => return,
+            Err(error) => {
+                tracing::warn!(session_id = %observed.id, %error, "could not restore background shell wait");
+                return;
+            }
+        };
+        let Some(wait) = wait else {
+            tracing::warn!(session_id = %saved.id, "releasing background shell wait without a recoverable command handle");
+            let _ = self.resume_parent(saved.id).await;
+            return;
+        };
+        tracing::warn!(session_id = %saved.id, shell_count = wait.bash_ids.len(), "restored missing background shell wait");
+        if let Some(job) = exec_id
+            .and_then(|id| bamboo_tools::tools::exec_command::reserve_background_job(&saved.id, id))
+        {
+            self.arrange_bound_exec_self_resume(job, &saved);
+        } else {
+            self.spawn_bash_backstop(
+                saved.id,
+                wait.bash_ids.clone(),
+                Some(saved.created_at),
+                Some(wait),
+            );
+        }
+    }
+
     // After recovery has pinned a Session, its saved wait authorizes the wake.
     async fn load_bash_recovery_session(
         &self,
@@ -3556,9 +3823,8 @@ impl ChildCompletionCoordinator {
     ) {
         let mut delay = Duration::from_secs(1);
         let max_delay = Duration::from_secs(30);
-        // Hard ceiling: the wait lease (6 h) + the registry GC TTL (5 min) +
-        // margin. After this the shells are gone from the registry regardless,
-        // so force-resume to avoid stranding the session on a GC edge case.
+        // Keep a monotonic safety ceiling for records without a saved expiry.
+        // It covers the six-hour wait lease plus registry retention and margin.
         let max_poll = Duration::from_secs(6 * 3600 + 600);
         let deadline = tokio::time::Instant::now() + max_poll;
         let mut attempts = 0;
@@ -3604,10 +3870,11 @@ impl ChildCompletionCoordinator {
                         && shell.status() == "running"
                 })
             });
-            let timed_out = tokio::time::Instant::now() >= deadline;
-            if session.metadata.contains_key("runtime.background_exec_id")
-                && self.runner_is_running(&session_id).await
-            {
+            let timed_out = tokio::time::Instant::now() >= deadline
+                || expected_wait
+                    .timeout_at
+                    .is_some_and(|expiry| Utc::now() >= expiry);
+            if self.runner_is_running(&session_id).await {
                 continue;
             }
             if !still_running || timed_out {
@@ -3621,16 +3888,28 @@ impl ChildCompletionCoordinator {
                     timed_out,
                     "bash self-resume backstop engaged (push lost or wait ceiling reached)"
                 );
+                let completed_shells_observed = !bash_ids.is_empty()
+                    && bash_ids.iter().all(|id| {
+                        bamboo_tools::tools::bash_runtime::get_shell(id).is_some_and(|shell| {
+                            shell.session_id.as_deref() == Some(session_id.as_str())
+                                && shell.status() != "running"
+                        })
+                    });
+                let notice = if !bash_ids.is_empty()
+                    && session.metadata.contains_key("runtime.background_exec_id")
+                {
+                    exec_wait_resume_message(&bash_ids, timed_out)
+                } else if bash_ids.is_empty() || (!timed_out && !completed_shells_observed) {
+                    unconfirmed_bash_wait_resume_message(&bash_ids)
+                } else {
+                    bash_completion_resume_message(&bash_ids, timed_out)
+                };
                 let result = {
                     let guard = session_resume_lock(&session_id);
                     let _held = guard.lock().await;
                     self.perform_bash_resume(
                         &session_id,
-                        if session.metadata.contains_key("runtime.background_exec_id") {
-                            exec_wait_resume_message(&bash_ids, timed_out)
-                        } else {
-                            bash_completion_resume_message(&bash_ids, timed_out)
-                        },
+                        notice,
                         created_at,
                         expected_wait,
                         attempts,
@@ -3694,8 +3973,9 @@ impl ChildCompletionCoordinator {
                 }
                 Err(_) => return BashResumeResult::RetryStorage { attempts: attempt },
             };
+            let runtime = read_runtime_state(&session);
             if session.created_at != created_at
-                || read_runtime_state(&session).waiting_for_bash.as_ref() != Some(expected_wait)
+                || runtime.waiting_for_bash.as_ref() != Some(expected_wait)
                 || matches!(expected_wait.bash_ids.as_slice(), [handle] if has_background_exec_stop(&session, handle))
             {
                 return BashResumeResult::Finished;
@@ -3703,10 +3983,39 @@ impl ChildCompletionCoordinator {
 
             // A Human may already be talking in the same session. Let that
             // owner receive the durable result at its normal inbox boundary.
-            if session.metadata.contains_key("runtime.background_exec_id")
-                && self.runner_is_running(session_id).await
-            {
+            if self.runner_is_running(session_id).await {
                 return BashResumeResult::DeferredForForeground { attempts: attempt };
+            }
+
+            if self
+                .agent
+                .persistence()
+                .root_actor_execution_required(&session)
+            {
+                let resumed = async {
+                    let conversation = BackgroundExecConversation::capture(&session)?;
+                    self.resume_bound_bash_wait(session_id, resume_message.clone(), |latest, state| {
+                        conversation.matches(latest)
+                            && latest.host_run_id() == session.host_run_id()
+                            && state.run_id == runtime.run_id
+                            && state.waiting_for_bash.as_ref() == Some(expected_wait)
+                            && latest.metadata.get("runtime.background_exec_id")
+                                == session.metadata.get("runtime.background_exec_id")
+                            && !matches!(expected_wait.bash_ids.as_slice(), [handle] if has_background_exec_stop(latest, handle))
+                    })
+                    .await
+                }
+                .await;
+                return match resumed {
+                    Ok(BoundWaitResume::Deferred) => {
+                        BashResumeResult::DeferredForForeground { attempts: attempt }
+                    }
+                    Ok(_) => BashResumeResult::Finished,
+                    Err(error) => {
+                        tracing::warn!(%session_id, %error, "bound Root background shell resume will retry");
+                        BashResumeResult::RetryStorage { attempts: attempt }
+                    }
+                };
             }
 
             if !apply_bash_resume_transition(&mut session, &resume_message) {
@@ -3921,16 +4230,11 @@ where
 }
 
 pub(crate) fn exec_wait_resume_message(ids: &[String], timed_out: bool) -> Message {
-    let mut message = Message::user(format!(
+    bash_resume_notice(format!(
         "Runtime notification: background command monitoring for {} {}. Completion is not confirmed by this notice. Reassess the approach or continue independent work. Use write_stdin with the original session_id when you need the current status or unread output. A missing handle (including after Host restart) is an unknown outcome, not permission to rerun the command.",
         ids.join(", "),
         if timed_out { "reached its wait ceiling" } else { "ended or lost its live handle" },
-    ));
-    message.metadata = Some(serde_json::json!({
-        RUNTIME_RESUME_MESSAGE_HIDDEN_KEY: true,
-        RUNTIME_RESUME_MESSAGE_KIND_KEY: BASH_COMPLETION_RESUME_KIND,
-    }));
-    message
+    ))
 }
 
 pub(crate) fn exec_completion_message(info: &BashCompletionInfo) -> Message {
@@ -4442,6 +4746,16 @@ fn child_wait_watchdog_resume_message(body: String) -> Message {
     message
 }
 
+fn has_pending_runtime_resume(session: &Session) -> bool {
+    session.messages.last().is_some_and(|message| {
+        matches!(message.role, Role::User)
+            && message
+                .metadata
+                .as_ref()
+                .is_some_and(|meta| meta.get(RUNTIME_RESUME_MESSAGE_KIND_KEY).is_some())
+    })
+}
+
 fn empty_child_wait_message() -> Message {
     let inspection = serde_json::json!({"intent": "inspect", "message": "tree"});
     child_wait_watchdog_resume_message(format!(
@@ -4626,9 +4940,8 @@ impl ChildCompletionCoordinator {
             .await;
         }
 
-        // (2) Sessions suspended on `waiting_for_bash`: their backstop poll was
-        // an in-memory task that died with the process. Re-arm it — with the
-        // shell registry empty after a restart it resumes on its first check.
+        // (2) Re-arm the background shell backstop that died with the process.
+        // Restore an incomplete wait from the saved suspension first.
         let suspended = self
             .storage
             .list_sessions_by_run_status("suspended")
@@ -4646,7 +4959,8 @@ impl ChildCompletionCoordinator {
             {
                 continue;
             }
-            if let Some(wait) = read_runtime_state(&control_plane).waiting_for_bash {
+            let runtime = read_runtime_state(&control_plane);
+            if let Some(wait) = runtime.waiting_for_bash {
                 tracing::warn!(
                     %session_id,
                     "boot reconciliation: re-arming bash self-resume backstop lost in restart"
@@ -4657,6 +4971,9 @@ impl ChildCompletionCoordinator {
                     Some(control_plane.created_at),
                     Some(wait),
                 );
+            } else {
+                self.restore_missing_bash_wait(&control_plane, &runtime)
+                    .await;
             }
         }
     }
@@ -4727,10 +5044,12 @@ impl ChildCompletionCoordinator {
             suspend_reason.as_str(),
             runtime_state.waiting_for_children.clone(),
         ) {
-            // Human-gated or bash-owned waits: not ours to time out.
-            ("waiting_for_bash", _)
-            | ("awaiting_clarification", _)
-            | ("awaiting_parent_approval", _) => None,
+            ("waiting_for_bash", _) => {
+                self.restore_missing_bash_wait(&session, &runtime_state)
+                    .await;
+                None
+            }
+            ("awaiting_clarification", _) | ("awaiting_parent_approval", _) => None,
             (_, Some(wait)) => {
                 let registration = ChildWaitRegistration {
                     session_created_at: session.created_at,
@@ -4757,10 +5076,10 @@ impl ChildCompletionCoordinator {
             // Suspended with NO armed wait: either the coordinator cleared the
             // wait but its resume never spawned, or state is half-cleared.
             ("waiting_for_children", None) | ("", None) => {
-                if let Some(expiry) =
-                    bamboo_domain::CommittedChildWaitExpiry::from_session(&session)
-                        .filter(|expiry| expiry.expiry.run_id == runtime_state.run_id)
-                {
+                if let Some(expiry) = bamboo_domain::CommittedChildWaitExpiry::awaiting_startup(
+                    &session,
+                    &runtime_state,
+                ) {
                     if let Err(error) = self
                         .request_expired_child_wait_startup(&session, &expiry)
                         .await
@@ -5385,23 +5704,14 @@ impl ChildCompletionCoordinator {
         Ok(())
     }
 
-    /// A parent whose wait was already cleared (resume message appended) but
-    /// whose resume never spawned — retry-budget exhaustion, root-tools not
-    /// yet initialized, or a restart between clear and spawn. Detected by: no
-    /// live runner, no armed wait, and a pending hidden runtime resume message
-    /// as the LAST message. Resume is all that's left to do.
+    /// Reuse the pending resume, or recover an explicit child suspension
+    /// whose registration and resume input are both missing.
     async fn rescue_stranded_resume(&self, session_id: &str) {
         let Some(session) = self.load_session(session_id).await else {
             return;
         };
-        let pending_runtime_resume = session.messages.last().is_some_and(|message| {
-            matches!(message.role, Role::User)
-                && message
-                    .metadata
-                    .as_ref()
-                    .is_some_and(|meta| meta.get(RUNTIME_RESUME_MESSAGE_KIND_KEY).is_some())
-        });
-        if !pending_runtime_resume {
+        if !has_pending_runtime_resume(&session) {
+            self.resume_missing_child_wait(&session).await;
             return;
         }
         tracing::warn!(
@@ -5410,6 +5720,65 @@ impl ChildCompletionCoordinator {
              spawned); resuming"
         );
         self.resume_parent(session_id.to_string()).await;
+    }
+
+    async fn resume_missing_child_wait(&self, observed: &Session) {
+        let expected = read_runtime_state(observed);
+        let Some(suspended_at) = expected.missing_child_wait_since(observed) else {
+            return;
+        };
+        if Utc::now().signed_duration_since(suspended_at)
+            < chrono::Duration::seconds(CHILD_WAIT_REGISTRATION_GRACE_SECS)
+            || !self
+                .agent
+                .persistence()
+                .root_actor_execution_required(observed)
+            || crate::ticket_runtime::is_managed_work_root(observed)
+        {
+            return;
+        }
+
+        let session_id = &observed.id;
+        let result = self
+            .resume_bound_wait(session_id, |current, mut runtime| {
+                if observed.created_at != current.created_at
+                    || observed.check_conversation_generation(current).is_err()
+                    || observed.host_run_id() != current.host_run_id()
+                    || runtime != expected
+                    || runtime.missing_child_wait_since(current) != Some(suspended_at)
+                    || has_pending_runtime_resume(current)
+                    || crate::ticket_runtime::is_managed_work_root(current)
+                {
+                    return Err(BoundWaitResume::Superseded);
+                }
+                let mut resumed = current.clone();
+                runtime.status = AgentStatusState::Idle;
+                runtime.suspension = None;
+                write_runtime_state(&mut resumed, &runtime);
+                resumed.metadata.remove("runtime.suspend_reason");
+                // An older expiry may have the same run ID. This transition
+                // has its own saved input and must not revive that receipt.
+                resumed
+                    .metadata
+                    .remove(bamboo_domain::CHILD_WAIT_EXPIRY_RECEIPT_KEY);
+                resumed.add_message(child_wait_watchdog_resume_message(
+                    "Runtime notification: the saved child wait is missing. Child outcomes are \
+                     unknown and children may still be running. Check their status before \
+                     drawing conclusions or launching replacements, then continue the task."
+                        .into(),
+                ));
+                Ok(resumed)
+            })
+            .await;
+        match result {
+            Ok(BoundWaitResume::Started) => {
+                tracing::warn!(%session_id, "resumed Root with an unknown outcome after its child wait record was lost");
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(%session_id, %error, "missing child wait remains pending");
+            }
+        }
     }
 
     /// Clear the parent's child wait, append `resume_message`, and drive the

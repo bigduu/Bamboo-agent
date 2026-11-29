@@ -27,7 +27,7 @@ impl ChildActorWriteProof {
         &self.owner
     }
 
-    fn new(sessions: PathBuf, owner: ChildActorRuntimeWrite) -> io::Result<Self> {
+    pub(super) fn new(sessions: PathBuf, owner: ChildActorRuntimeWrite) -> io::Result<Self> {
         for id in [
             &owner.fence.actor_id,
             &owner.root_session_id,
@@ -57,6 +57,9 @@ impl ChildActorWriteProof {
             .map_err(conflict)?;
         let mut side: Session = actor_transcript::decode(&side).map_err(conflict)?;
         supervisor::validate_overlay(&main, Some(&side)).map_err(conflict)?;
+        if let Some(presentation) = session_metadata::read(directory).map_err(conflict)? {
+            presentation.apply(&mut side).map_err(conflict)?;
+        }
         main.check_conversation_generation(&side)
             .map_err(conflict)?;
         for s in [&mut main, &mut side] {

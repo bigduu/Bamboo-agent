@@ -99,6 +99,9 @@ impl AppState {
         self.mcp_manager.shutdown_all().await;
         self.browser.shutdown().await;
         self.tickets.drain_cancellation_tasks().await;
+        if let Err(error) = self.session_store.export_session_index().await {
+            tracing::warn!(%error, "could not export the session list snapshot at shutdown");
+        }
         tracing::info!("MCP servers shut down complete");
     }
 

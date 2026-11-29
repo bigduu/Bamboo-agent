@@ -112,6 +112,7 @@ pub(super) struct Source {
     pub(super) record_bytes: Vec<u8>,
     pub(super) marker_bytes: Vec<u8>,
     pub(super) proof_bytes: Option<Vec<u8>>,
+    pub(super) presentation_bytes: Option<Vec<u8>>,
     pub(super) main: Session,
     pub(super) side: Session,
     pub(super) entry: ActorDirectoryEntry,
@@ -170,6 +171,13 @@ impl Source {
         let entry: ActorDirectoryEntry = decode(&record_bytes)?;
         let marker: Marker = decode(&marker_bytes)?;
         entry.validate()?;
+        let presentation_bytes = session_metadata::read_bytes(directory)?;
+        if let Some(bytes) = &presentation_bytes {
+            let presentation: session_metadata::Presentation = decode(bytes)?;
+            presentation
+                .apply(&mut side)
+                .map_err(|_| ActorTranscriptAppendError::InvalidSource)?;
+        }
         let session = overlay_runtime_sidecar(main.clone(), Some(side.clone()));
         let identity = ActorSession::from_session(&session)?;
         if !entry.actor.matches_session(&main)
@@ -196,6 +204,7 @@ impl Source {
             record_bytes,
             marker_bytes,
             proof_bytes,
+            presentation_bytes,
             main,
             side,
             entry,
@@ -207,6 +216,16 @@ impl Source {
             && self.record_bytes == other.record_bytes
             && self.marker_bytes == other.marker_bytes
             && self.proof_bytes == other.proof_bytes
+            && self.presentation_bytes == other.presentation_bytes
+    }
+
+    pub(super) fn readback(&self, directory: &Path, main: Session) -> Result<Session> {
+        if regular_bytes(&directory.join(RUNTIME_SIDECAR_FILE))? != self.side_bytes
+            || session_metadata::read_bytes(directory)? != self.presentation_bytes
+        {
+            return Err(ActorTranscriptAppendError::InvalidSource);
+        }
+        Ok(overlay_runtime_sidecar(main, Some(self.side.clone())))
     }
 
     pub(super) fn require_conversation_generation(
@@ -599,17 +618,12 @@ impl SessionStoreV2 {
                     hook.before_readback(&path)?;
                 }
                 let actual = regular_bytes(&path)?;
-                if actual != output.as_bytes()
-                    || regular_bytes(&directory.join(RUNTIME_SIDECAR_FILE))? != source.side_bytes
-                {
+                if actual != output.as_bytes() {
                     return Err(ActorTranscriptAppendError::InvalidSource);
                 }
                 compact_main::validate_full_main(&actual)
                     .map_err(|_| ActorTranscriptAppendError::InvalidSource)?;
-                Ok(overlay_runtime_sidecar(
-                    decode(&actual)?,
-                    Some(decode(&source.side_bytes)?),
-                ))
+                source.readback(&directory, decode(&actual)?)
             })();
             Ok(readback.map_err(|_| {
                 ActorTranscriptAppendError::OutcomeUnconfirmed(io::Error::other(

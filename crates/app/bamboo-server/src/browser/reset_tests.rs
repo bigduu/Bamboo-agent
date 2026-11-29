@@ -354,15 +354,20 @@ async fn partial_reset_evicts_revoked_children_even_when_index_publication_fails
         .insert(child.id.clone(), sender);
     let root = data.path().join("browser-profiles");
     let path = seed_profile(&root, &child.id);
-    // Actual filesystem error at the final index-publication boundary, after
-    // the real canonical Root revocation/tree deletion. Only this temp store.
-    let lock_path = data.path().join(".sessions-index.lock");
-    std::fs::remove_file(&lock_path).unwrap();
-    std::fs::create_dir(&lock_path).unwrap();
+    // Fail index publication after canonical Root revocation and tree deletion.
+    state
+        .session_store
+        .fail_index_publication(true)
+        .await
+        .unwrap();
     let failed = crate::handlers::agent::dev::reset(state.clone())
         .await
         .is_err();
-    std::fs::remove_dir(&lock_path).unwrap();
+    state
+        .session_store
+        .fail_index_publication(false)
+        .await
+        .unwrap();
     let absent = state
         .session_store
         .session_is_canonically_absent(&child.id)

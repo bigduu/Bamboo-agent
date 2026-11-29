@@ -4,8 +4,10 @@ use super::*;
 use bamboo_domain::{
     ActorActivationClaim, ActorActivationFinish, ActorDirectoryPort, ChildActorRuntimeSave,
     ChildActorRuntimeWrite, Message, RootActorRuntimeWrite, RuntimeSessionPersistence,
-    SessionActivationPolicy, SessionInboxConsumerId, SessionInboxLeaseRequest, SessionInboxLimits,
-    SessionInboxOwnedClaim, SessionInboxPort, SessionMessageEnvelope, Storage,
+    SessionActivationPolicy, SessionChildOutcome, SessionInboxConsumerId, SessionInboxLeaseRequest,
+    SessionInboxLimits, SessionInboxOwnedClaim, SessionInboxPort, SessionMessageBody,
+    SessionMessageContent, SessionMessageEnvelope, SessionMessageId, SessionMessageKind,
+    SessionMessageSource, SessionProviderMessage, Storage,
 };
 use chrono::Duration as LeaseDuration;
 use std::sync::Mutex as StdMutex;
@@ -13,6 +15,108 @@ use std::sync::Mutex as StdMutex;
 const ROOT: &str = "native-child-root";
 const CHILD: &str = "native-child";
 const WAIT: Duration = Duration::from_secs(10);
+
+#[tokio::test]
+async fn task_status_update_uses_the_current_native_child_writer() {
+    use bamboo_domain::{TaskItem, TaskItemStatus};
+
+    let fixture = Fixture::new().await;
+    let now = Utc::now();
+    let original = TaskList {
+        session_id: ROOT.into(),
+        title: "Shared plan".into(),
+        items: vec![TaskItem {
+            id: "step".into(),
+            description: "Work item".into(),
+            ..TaskItem::default()
+        }],
+        created_at: now,
+        updated_at: now,
+    };
+    let mut root = fixture.a.load_session(ROOT).await.unwrap().unwrap();
+    root.set_task_list(original.clone());
+    root.set_task_list_version_meta("7");
+    fixture.a.save_runtime_state(&root).await.unwrap();
+    let mut child = fixture.base.clone();
+    child.set_task_list(original.clone());
+    fixture.save(&mut child, true).await.unwrap();
+    let bound = crate::LockedSessionStore::new(fixture.a.clone())
+        .bind_child_actor_writer(
+            fixture.owner.clone(),
+            fixture.a.clone(),
+            fixture.publisher(),
+        )
+        .unwrap();
+    let observed = bound
+        .load_runtime_control_plane(CHILD)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(observed.task_list_version_meta().is_none());
+    let mut update = original;
+    update.items[0].status = TaskItemStatus::InProgress;
+    fixture
+        .a
+        .inject_runtime_task_transaction_fault(RuntimeTaskTransactionFault::SecondUpdatedWrite);
+    let error = bound
+        .commit_task_status_updates(&observed, &update, 2)
+        .await
+        .expect_err("the injected paired write must fail after version adoption");
+    assert!(error.to_string().contains("SecondUpdatedWrite"));
+    for id in [ROOT, CHILD] {
+        let saved = fixture
+            .a
+            .load_runtime_control_plane(id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.task_list_version_meta().as_deref(), Some("7"));
+        assert_eq!(
+            saved.task_list.unwrap().items[0].status,
+            TaskItemStatus::Pending
+        );
+    }
+    assert_eq!(
+        bound
+            .commit_task_status_updates(&observed, &update, 2)
+            .await
+            .unwrap(),
+        Some(8),
+    );
+
+    let observed = bound
+        .load_runtime_control_plane(CHILD)
+        .await
+        .unwrap()
+        .unwrap();
+    fixture
+        .b
+        .finish_activation(
+            &fixture.owner.fence,
+            Utc::now(),
+            ActorActivationFinish::Cancelled,
+        )
+        .await
+        .unwrap();
+    update.items[0].status = TaskItemStatus::Completed;
+    assert!(bound
+        .commit_task_status_updates(&observed, &update, 9)
+        .await
+        .is_err());
+    for id in [ROOT, CHILD] {
+        let saved = fixture
+            .a
+            .load_runtime_control_plane(id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.task_list_version_meta().as_deref(), Some("8"));
+        assert_eq!(
+            saved.task_list.unwrap().items[0].status,
+            TaskItemStatus::InProgress
+        );
+    }
+}
 
 struct Release(Arc<DefaultWriteHook>);
 impl Drop for Release {
@@ -517,6 +621,155 @@ async fn bound_locked_child_persistence_consumes_owned_inbox_through_runtime_hoo
     assert_eq!(next.merged, 0);
 }
 
+fn nested_outcome(child_id: &str, text: String) -> SessionMessageEnvelope {
+    SessionMessageEnvelope {
+        id: SessionMessageId::new(),
+        source: SessionMessageSource::Runtime {
+            subsystem: "child_completion_coordinator".into(),
+        },
+        target_session_id: CHILD.into(),
+        kind: SessionMessageKind::ChildOutcome,
+        body: SessionMessageBody::ChildOutcome(SessionChildOutcome {
+            child_session_id: child_id.into(),
+            status: "completed".into(),
+            result: Some(text.clone()),
+            error: None,
+            provider_message: Some(SessionProviderMessage {
+                content: SessionMessageContent {
+                    text,
+                    parts: Vec::new(),
+                    skill_request: None,
+                },
+                metadata: Default::default(),
+                never_compress: false,
+            }),
+        }),
+        created_at: Utc::now(),
+        thread_id: None,
+        in_reply_to: None,
+        attempt: None,
+        correlation_id: Some(format!("child_completion:{child_id}")),
+    }
+}
+
+#[tokio::test]
+async fn native_child_defers_fresh_nested_outcomes_at_the_provider_boundary() {
+    let f = Fixture::new().await;
+    let bound = crate::LockedSessionStore::new(f.a.clone())
+        .bind_child_actor_writer(f.owner.clone(), f.a.clone(), f.publisher())
+        .unwrap();
+    let limit = 8 * 1024;
+    let raw = Arc::new(crate::FileSessionInbox::new(
+        f.a.clone(),
+        SessionInboxLimits {
+            max_payload_bytes: limit,
+            ..SessionInboxLimits::default()
+        },
+    ));
+    let replay = nested_outcome("exact-replay", "r".repeat(1500));
+    let first = nested_outcome("first-nested", "a".repeat(1500));
+    let input = SessionMessageEnvelope::user_input(CHILD, "ordinary direction ".repeat(150));
+    let second = nested_outcome("second-nested", "b".repeat(1500));
+    let deferred = nested_outcome("deferred-nested", "c".repeat(1500));
+    let tail = nested_outcome("later-nested", "small result".into());
+    let size = |envelope: &SessionMessageEnvelope| serde_json::to_vec(envelope).unwrap().len();
+    let admitted_bytes = size(&first) + size(&second);
+    assert!(admitted_bytes + size(&tail) <= limit);
+    for envelope in [&replay, &input, &deferred] {
+        assert!(admitted_bytes + size(envelope) > limit);
+    }
+    let delivered = [&replay, &first, &input, &second, &deferred, &tail];
+    let mut receipts = Vec::new();
+    for envelope in delivered {
+        let policy = if envelope.kind == SessionMessageKind::ChildOutcome {
+            SessionActivationPolicy::RespectSpecificWait
+        } else {
+            SessionActivationPolicy::InterruptSpecificWait
+        };
+        let receipt = raw
+            .deliver_with_activation_intent(envelope, policy, None)
+            .await
+            .unwrap();
+        receipts.push(receipt);
+    }
+
+    // Model the durable state left by a checkpoint interrupted before ACK.
+    let mut session = f.base.clone();
+    session.add_message(replay.to_provider_message().unwrap());
+    session
+        .session_inbox_admission_mut()
+        .record(replay.id.clone(), receipts[0].generation);
+    f.save(&mut session, false).await.unwrap();
+    assert!(!raw.was_admitted(CHILD, &replay.id).await.unwrap());
+
+    let ids = |admission: bamboo_domain::RootInboxAdmission| {
+        assert!(admission.admission_error.is_none(), "{admission:?}");
+        assert_eq!(admission.merged, admission.committed_messages.len());
+        admission
+            .committed_messages
+            .into_iter()
+            .map(|message| message.id)
+            .collect::<Vec<_>>()
+    };
+    let initial = bound
+        .admit_root_inbox(&mut session, raw.clone(), Some(&f.owner.fence.run_id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ids(initial),
+        [&first, &input, &second].map(|envelope| envelope.id.to_string())
+    );
+    assert!(raw.was_admitted(CHILD, &replay.id).await.unwrap());
+    let snapshot = f.b.load_session(CHILD).await.unwrap().unwrap();
+    assert_eq!(
+        snapshot
+            .session_inbox_admission()
+            .unwrap()
+            .last_admitted_sequence,
+        receipts[3].generation
+    );
+    for envelope in [&deferred, &tail] {
+        assert!(!raw.was_admitted(CHILD, &envelope.id).await.unwrap());
+        assert!(snapshot
+            .messages
+            .iter()
+            .all(|m| m.id != envelope.id.as_str()));
+    }
+    let leases = raw
+        .inspect_owned_leases(CHILD, 8, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(leases.len(), 1);
+    assert_eq!(leases[0].generation, receipts[4].generation);
+    assert!(leases[0].expired);
+    assert_eq!(leases[0].failure_count, 0);
+    assert!(leases[0].retry_after.is_none());
+
+    let subsequent = bound
+        .admit_root_inbox(&mut session, raw.clone(), Some(&f.owner.fence.run_id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ids(subsequent),
+        [&deferred, &tail].map(|envelope| envelope.id.to_string())
+    );
+    let snapshot = f.b.load_session(CHILD).await.unwrap().unwrap();
+    for envelope in delivered {
+        assert!(raw.was_admitted(CHILD, &envelope.id).await.unwrap());
+        let mut matching = snapshot
+            .messages
+            .iter()
+            .filter(|m| m.id == envelope.id.as_str());
+        assert!(bamboo_domain::is_matching_session_message(
+            matching.next().unwrap(),
+            envelope
+        ));
+        assert!(matching.next().is_none());
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn aborted_child_input_publisher_keeps_started_job_and_inbox_physically_locked() {
     let f = Fixture::new().await;
@@ -840,6 +1093,36 @@ async fn native_child_question_default_writers_never_issue_parent_requests() {
         PendingQuestionSource::AgenticClarification
     );
     assert!(!saved.metadata.contains_key(PARENT_QUESTION_REQUEST_KEY));
+}
+
+#[tokio::test]
+async fn parent_answer_preserves_a_committed_child_title() {
+    let f = Fixture::new().await;
+    let mut candidate = native_question(&f);
+    f.save(&mut candidate, false).await.unwrap();
+    let mut parent = f.a.load_session(ROOT).await.unwrap().unwrap();
+    let request = bamboo_domain::ParentQuestion::for_pending(&parent, &candidate).unwrap();
+    parent.add_message(request.envelope().to_provider_message().unwrap());
+    f.b.save_session(&parent).await.unwrap();
+
+    f.b.inspect_actor(CHILD).await.unwrap();
+    let mut renamed = f.b.load_session(CHILD).await.unwrap().unwrap();
+    renamed.title = "Renamed while waiting for the parent".into();
+    renamed.title_version += 1;
+    renamed.metadata_version += 1;
+    renamed.updated_at = Utc::now();
+    f.b.save_manual_title(&renamed).await.unwrap();
+    let (answered, newly_answered) =
+        f.b.answer_parent_question(&request, "A", |_| {})
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(newly_answered);
+    assert_eq!(answered.title, renamed.title);
+    assert_eq!(answered.messages.last().unwrap().content, "A");
+    let committed = f.a.load_session(CHILD).await.unwrap().unwrap();
+    assert_eq!(committed.title, renamed.title);
+    assert_eq!(committed.messages.last().unwrap().content, "A");
 }
 
 #[tokio::test]

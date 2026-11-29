@@ -694,18 +694,18 @@ async fn title_observations_report_partial_io_and_validate_noop_truthfully() {
             true,
         ),
         (
-            RUNTIME_SIDECAR_FILE,
+            session_metadata::FILE_NAME,
             DurableWritePhase::BeforeReplace,
             false,
             true,
             true,
         ),
         (
-            "session.json",
-            DurableWritePhase::BeforeReplace,
+            session_metadata::FILE_NAME,
+            DurableWritePhase::AfterReplace,
             true,
             false,
-            false,
+            true,
         ),
         (
             SEARCH_INDEX_REVISION_FILE,
@@ -783,11 +783,6 @@ async fn title_observations_report_partial_io_and_validate_noop_truthfully() {
                     .unwrap_err(),
                 Error::StaleAuthority
             );
-        } else if file == "session.json" {
-            // Runtime carries the new metadata but Main is still the old
-            // generation. Historical projection cannot certify that partial
-            // canonical pair, even when their stable identity is unchanged.
-            assert_eq!(snapshot.unwrap_err(), Error::StaleAuthority);
         }
         assert_eq!(durable_tree(&f.home), before_validation);
         if !consistent {
@@ -911,12 +906,9 @@ async fn title_commit_checks_newer_runtime_even_when_stale_main_matches() {
             true,
         );
         hook.release();
-        let result = if changed_field == "title" {
-            f.store.save_manual_title(&second).await
-        } else {
-            f.store.save_session(&second).await
-        };
-        assert!(result.is_err());
+        // Generic saves still publish the two canonical files in order.
+        // Interrupt that path to retain the newer runtime on disk.
+        assert!(f.store.save_session(&second).await.is_err());
         let current = f.store.load_session(&first.id).await.unwrap().unwrap();
         assert_eq!(current.metadata_version, second.metadata_version);
         let before = durable_tree(&f.home);

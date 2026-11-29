@@ -45,6 +45,10 @@ pub struct TaskLoopContext {
     /// Version number for conflict detection
     pub version: u64,
 
+    /// Exact durable plan this tracker was built from. Live progress can
+    /// advance `version` without changing this base.
+    pub base_plan_digest: Option<[u8; 32]>,
+
     /// Set when the Task tool structurally rewrites the list, cleared once an
     /// evaluation has been spawned for that change. This is the single signal that
     /// gates async task evaluation to actual Task-tool writes, instead of firing

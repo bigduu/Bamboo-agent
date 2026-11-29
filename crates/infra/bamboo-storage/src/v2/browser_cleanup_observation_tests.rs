@@ -19,11 +19,16 @@ async fn large_history_fixture() -> (
     for session in [&root, &child, &survivor, &surviving_child] {
         store.save_session(session).await.unwrap();
     }
+    let unindexed = [
+        root.id.clone(),
+        child.id.clone(),
+        surviving_child.id.clone(),
+    ];
     store
-        .update_index(|index| {
-            index.sessions.remove(&root.id);
-            index.sessions.remove(&child.id);
-            index.sessions.remove(&surviving_child.id);
+        .update_index(move |index| {
+            for id in unindexed {
+                index.sessions.remove(&id);
+            }
             Ok(())
         })
         .await

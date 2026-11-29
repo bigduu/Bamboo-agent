@@ -1,10 +1,11 @@
 //! A bounded provider-boundary consumer for ordinary Root inputs.
 use super::*;
 use bamboo_domain::{
-    ActorActivationStatus, RootActorRuntimeWrite, RootInboxAdmission, SessionActivationPolicy,
-    SessionInboxConsumerId, SessionInboxError, SessionInboxLeaseRequest, SessionInboxOwnedClaim,
-    SessionInboxPort, SessionInboxReceipt, SessionRuntimeStartup,
+    ActorActivation, ActorActivationStatus, RootActorRuntimeWrite, RootInboxAdmission,
+    SessionActivationPolicy, SessionInboxConsumerId, SessionInboxError, SessionInboxLeaseRequest,
+    SessionInboxOwnedClaim, SessionInboxPort, SessionInboxReceipt, SessionRuntimeStartup,
 };
+use bamboo_storage::ChildOutcomeBudget;
 use std::io;
 
 struct PendingClaim {
@@ -32,22 +33,33 @@ impl Drop for PendingClaim {
     }
 }
 
-pub(super) async fn lease_request(
+async fn observe_inbox_owner(
     directory: &dyn bamboo_domain::ActorDirectoryPort,
     owner: &RootActorRuntimeWrite,
-    consumer: &SessionInboxConsumerId,
-) -> io::Result<SessionInboxLeaseRequest> {
+) -> io::Result<ActorActivation> {
+    // Preserve the directory's canonical metadata/lineage observation before
+    // admission, even at an empty provider boundary. The physical Inbox
+    // writer independently proves the owner before starting a claim lease.
     let current = directory
         .inspect_actor(&owner.fence.actor_id)
         .await
         .map_err(io::Error::other)?
         .activation
         .ok_or_else(|| io::Error::other("Root has no current activation"))?;
+    if current.fence() != owner.fence || current.status != ActorActivationStatus::Running {
+        return Err(io::Error::other("Root Inbox activation is lost or expired"));
+    }
+    Ok(current)
+}
+
+pub(super) async fn lease_request(
+    directory: &dyn bamboo_domain::ActorDirectoryPort,
+    owner: &RootActorRuntimeWrite,
+    consumer: &SessionInboxConsumerId,
+) -> io::Result<SessionInboxLeaseRequest> {
+    let current = observe_inbox_owner(directory, owner).await?;
     let now = chrono::Utc::now();
-    if current.fence() != owner.fence
-        || current.status != ActorActivationStatus::Running
-        || current.lease_expires_at <= now
-    {
+    if current.lease_expires_at <= now {
         return Err(io::Error::other("Root Inbox activation is lost or expired"));
     }
     Ok(SessionInboxLeaseRequest {
@@ -58,6 +70,7 @@ pub(super) async fn lease_request(
 }
 
 enum InputAdmission {
+    /// No further input can be admitted at this boundary.
     Empty,
     Recovered,
     New(Box<bamboo_domain::Message>),
@@ -89,10 +102,11 @@ impl SessionRepository {
         active_run_id: Option<&str>,
         expected_work_input: Option<&bamboo_domain::SessionMessageId>,
     ) -> io::Result<Option<RootInboxAdmission>> {
-        let Some((directory, owner)) = &self.root_actor_owner else {
+        let Some((_, owner)) = &self.root_actor_owner else {
             return Ok(None);
         };
         if session.id != owner.fence.actor_id
+            || active_run_id.is_some_and(|id| id != owner.fence.run_id)
             || expected_work_input.is_some() && active_run_id != Some(owner.fence.run_id.as_str())
             || expected_work_input
                 .zip(self.root_inbox_receipt.as_ref())
@@ -109,21 +123,18 @@ impl SessionRepository {
             (None, Some(id)) => RootInputSelection::Work(id),
             (None, None) => RootInputSelection::Any,
         };
-        let limit = if matches!(selection, RootInputSelection::Any) {
-            128
-        } else {
-            1
-        };
+        let admits_batch = matches!(selection, RootInputSelection::Any);
+        let mut outcome_budget =
+            admits_batch.then(|| ChildOutcomeBudget::from_inbox(inbox.as_ref()));
+        let limit = if admits_batch { 128 } else { 1 };
         for _ in 0..limit {
             match self
                 .admit_one_root_input(
                     session,
                     inbox.clone(),
-                    active_run_id,
-                    directory.as_ref(),
-                    owner,
                     &consumer,
                     selection,
+                    outcome_budget.as_mut(),
                 )
                 .await
             {
@@ -148,7 +159,7 @@ impl SessionRepository {
         startup: &SessionRuntimeStartup,
         run_id: &str,
     ) -> io::Result<bamboo_domain::Message> {
-        let (directory, owner) = self
+        let (_, owner) = self
             .root_actor_owner
             .as_ref()
             .ok_or_else(|| io::Error::other("Runtime Inbox startup requires an owned Root"))?;
@@ -184,11 +195,9 @@ impl SessionRepository {
             .admit_one_root_input(
                 &mut selected,
                 inbox,
-                Some(run_id),
-                directory.as_ref(),
-                owner,
                 &SessionInboxConsumerId::new(),
                 RootInputSelection::Runtime(&startup.receipt),
+                None,
             )
             .await?
         {
@@ -206,52 +215,36 @@ impl SessionRepository {
         &self,
         session: &mut Session,
         inbox: Arc<dyn SessionInboxPort>,
-        active_run_id: Option<&str>,
-        directory: &dyn bamboo_domain::ActorDirectoryPort,
-        owner: &RootActorRuntimeWrite,
         consumer: &SessionInboxConsumerId,
         selection: RootInputSelection<'_>,
+        outcome_budget: Option<&mut ChildOutcomeBudget>,
     ) -> io::Result<InputAdmission> {
-        let claim_once = async |request: &SessionInboxLeaseRequest| match selection.receipt() {
-            Some(receipt) => {
-                inbox
-                    .claim_owned_receipt(&session.id, receipt, Some(&owner.fence.run_id), request)
-                    .await
-            }
-            None => inbox
-                .claim_owned(&session.id, 1, active_run_id, request)
-                .await
-                .map(|claims| claims.into_iter().next()),
-        };
-        let request = lease_request(directory, owner, consumer).await?;
-        let claim = match claim_once(&request).await {
-            // This error comes from before the queue was touched. Refresh the
-            // request once, including a fresh check of the Root's authority.
-            Err(SessionInboxError::ClaimLeaseExpired) => {
-                let request = lease_request(directory, owner, consumer).await?;
-                claim_once(&request).await
-            }
-            result => result,
+        let (directory, owner) = self
+            .root_actor_owner
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Inbox admission requires an owned Root"))?;
+        observe_inbox_owner(directory.as_ref(), owner).await?;
+        let run_id = &owner.fence.run_id;
+        let receipt = selection.receipt();
+        let mut claim = inbox
+            .claim_root_input(&session.id, run_id, receipt, consumer)
+            .await;
+        // Even when the claim expired after a transport write, replaying the
+        // selected receipt cannot accidentally admit a neighboring input.
+        if receipt.is_some() && matches!(claim, Err(SessionInboxError::OwnedLeaseExpired)) {
+            claim = inbox
+                .claim_root_input(&session.id, run_id, receipt, consumer)
+                .await;
         }
-        .map_err(io::Error::other)?;
+        let claim = claim.map_err(io::Error::other)?;
         let Some(claim) = claim else {
             return Ok(InputAdmission::Empty);
         };
         let mut pending = PendingClaim {
             inbox: inbox.clone(),
             target: session.id.clone(),
-            claim: Some(claim),
+            claim: Some(claim.clone()),
         };
-        let request = lease_request(directory, owner, consumer).await?;
-        let claim = inbox
-            .renew_owned(
-                &session.id,
-                pending.claim.as_ref().expect("pending claim"),
-                &request,
-            )
-            .await
-            .map_err(io::Error::other)?;
-        pending.claim = Some(claim.clone());
         let envelope = &claim.claim.envelope;
         match selection {
             RootInputSelection::Work(expected) if &envelope.id != expected => {
@@ -308,6 +301,18 @@ impl SessionRepository {
                 "Root Inbox cursor has no matching typed transcript",
             ));
         }
+        let outcome_bytes = match outcome_budget.as_ref() {
+            Some(budget) => budget.admission_bytes(envelope, matching)?,
+            None => Some(0),
+        };
+        let Some(outcome_bytes) = outcome_bytes else {
+            inbox
+                .release_owned(&session.id, &claim)
+                .await
+                .map_err(io::Error::other)?;
+            pending.claim = None;
+            return Ok(InputAdmission::Empty);
+        };
         let before = session.clone();
         if !matching {
             let message = envelope.to_provider_message().map_err(io::Error::other)?;
@@ -333,15 +338,45 @@ impl SessionRepository {
                 }
             }
         }
-        if let Err(error) = self
+        let mut checkpoint = self
             .persistence
             .checkpoint_root_input(session, inbox.clone(), &claim)
-            .await
+            .await;
+        if checkpoint
+            .as_ref()
+            .err()
+            .is_some_and(SessionInboxError::is_owned_lease_expired)
         {
+            let receipt = SessionInboxReceipt {
+                id: envelope.id.clone(),
+                generation: claim.claim.generation,
+            };
+            match inbox
+                .claim_root_input(&session.id, run_id, Some(&receipt), consumer)
+                .await
+            {
+                Ok(Some(reclaimed)) => {
+                    // The full writer merges by typed message identity. If
+                    // Main already committed before ACK expired, the retry
+                    // confirms that same message and does not append it again.
+                    pending.claim = Some(reclaimed.clone());
+                    checkpoint = self
+                        .persistence
+                        .checkpoint_root_input(session, inbox.clone(), &reclaimed)
+                        .await;
+                }
+                Ok(None) => {}
+                Err(error) => checkpoint = Err(io::Error::other(error)),
+            }
+        }
+        if let Err(error) = checkpoint {
             *session = before;
             return Err(error);
         }
         pending.claim = None; // Main and exact ACK both confirmed.
+        if let Some(budget) = outcome_budget {
+            budget.record_committed(outcome_bytes);
+        }
         if !matching {
             let message = session
                 .messages

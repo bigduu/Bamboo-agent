@@ -1,8 +1,9 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use tokio::sync::mpsc;
 use tracing::Instrument;
 
-use crate::app_state::AppState;
+use crate::app_state::{AgentRunner, AppState};
 use bamboo_agent_core::AgentEvent;
 use bamboo_agent_core::NativeToolEventDisplay;
 use bamboo_engine::config::GoldConfig;
@@ -47,6 +48,35 @@ impl PreparedSessionEvent {
             Self::Legacy(account) => publish(account)
                 .then_some(())
                 .ok_or_else(|| std::io::Error::other("per-session event publication was retired")),
+        }
+    }
+
+    async fn publish_to_runner(
+        self,
+        runners: Arc<tokio::sync::RwLock<HashMap<String, AgentRunner>>>,
+        session_id: &str,
+        run_id: &str,
+        publish: impl FnOnce(&mut AgentRunner, Option<ReservedAccountEvent>) -> bool + Send + 'static,
+    ) -> std::io::Result<()> {
+        match self {
+            Self::Root(root) => {
+                root.publish_to_runner(runners, session_id, run_id, move |runner| {
+                    publish(runner, None)
+                })
+                .await
+            }
+            Self::Legacy(account) => {
+                let mut runners = runners.write().await;
+                let runner = runners
+                    .get_mut(session_id)
+                    .filter(|runner| runner.run_id == run_id)
+                    .ok_or_else(|| {
+                        std::io::Error::other("per-session event publication was retired")
+                    })?;
+                publish(runner, account).then_some(()).ok_or_else(|| {
+                    std::io::Error::other("per-session event publication was retired")
+                })
+            }
         }
     }
 }
@@ -154,12 +184,10 @@ pub(crate) fn spawn_event_forwarder_with_root_actor(
                 session_id: session_id.clone(),
                 started_at: chrono::Utc::now().to_rfc3339(),
             };
-            let startup_transport = if root_actor.as_ref().is_some_and(|owner| {
-                owner.fence.actor_id == session_id && owner.fence.run_id == run_id
-            }) {
+            let Some((publication, visible_messages, cancel_token)) =
                 capture_root_startup_transport(&state.agent_runners, &session_id, &run_id).await
-            } else {
-                None
+            else {
+                return;
             };
             let started = match prepare_session_event(
                 state.get_ref(), root_actor.as_ref(), &session_id, &started_event,
@@ -167,44 +195,29 @@ pub(crate) fn spawn_event_forwarder_with_root_actor(
                 Ok(prepared) => prepared,
                 Err(error) => {
                     tracing::warn!(%session_id, %run_id, %error, "Root start account reservation failed");
-                    if let Some((publication, visible, cancel_token)) = startup_transport {
-                        interrupt_root_on_authority_loss(
-                            &error, &session_id, &run_id, &state.agent_runners,
-                            &publication, &visible, &cancel_token,
-                        ).await;
-                    }
-                    return;
-                }
-            };
-            let (publication, visible_messages, cancel_token) = {
-                let mut runners = state.agent_runners.clone().write_owned().await;
-                let Some(runner) = runners
-                    .get(&session_id)
-                    .filter(|runner| runner.run_id == run_id)
-                else {
-                    return;
-                };
-                let publication = runner.event_publication.clone();
-                let visible_messages = runner.visible_messages.clone();
-                let cancel_token = runner.cancel_token.clone();
-                let publish_session = session_id.clone();
-                let publish_tx = session_tx.clone();
-                let result = started.publish(move |account| {
-                    let runner = runners.get_mut(&publish_session).expect("retained exact runner guard");
-                    runner.published_execution_started = Some(started_event.clone());
-                    if let Some(account) = account { account.enqueue(); }
-                    let _ = publish_tx.send(started_event);
-                    true
-                }).await;
-                if let Err(error) = result {
                     interrupt_root_on_authority_loss(
                         &error, &session_id, &run_id, &state.agent_runners,
                         &publication, &visible_messages, &cancel_token,
                     ).await;
                     return;
                 }
-                (publication, visible_messages, cancel_token)
             };
+            let publish_tx = session_tx.clone();
+            let result = started.publish_to_runner(
+                state.agent_runners.clone(), &session_id, &run_id, move |runner, account| {
+                    runner.published_execution_started = Some(started_event.clone());
+                    if let Some(account) = account { account.enqueue(); }
+                    let _ = publish_tx.send(started_event);
+                    true
+                }
+            ).await;
+            if let Err(error) = result {
+                interrupt_root_on_authority_loss(
+                    &error, &session_id, &run_id, &state.agent_runners,
+                    &publication, &visible_messages, &cancel_token,
+                ).await;
+                return;
+            }
             let mut forwarded_lifecycle_ids = HashSet::new();
             let mut tool_event_display = NativeToolEventDisplay::default();
             while let Some(event) = mpsc_rx.recv().await {
@@ -264,11 +277,7 @@ pub(crate) fn spawn_event_forwarder_with_root_actor(
                 let result = match prepared {
                     Err(error) => Err(error),
                     Ok(prepared) if needs_runner_update || tool_activity.is_some() => {
-                        let mut runners = state.agent_runners.clone().write_owned().await;
-                        if !runners.get(&session_id).is_some_and(|runner| runner.run_id == run_id) { return; }
-                        let publish_session = session_id.clone();
-                        prepared.publish(move |account| {
-                            let runner = runners.get_mut(&publish_session).expect("retained exact runner guard");
+                        prepared.publish_to_runner(state.agent_runners.clone(), &session_id, &run_id, move |runner, account| {
                             if is_critical_event(&event) { runner.push_critical_event(event.clone()); }
                             if matches!(&event, AgentEvent::TokenBudgetUpdated { .. }) { runner.last_budget_event = Some(event.clone()); }
                             let forward = || {

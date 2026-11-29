@@ -445,6 +445,7 @@ impl SessionStoreV2 {
         self.recover_all_runtime_task_transactions_locked(&_task)
             .await?;
         self.recover_all_session_copy_transactions_locked().await?;
+        let index_guards = Arc::new((_lifecycle, _task));
         let _session = self
             .acquire_session_maintenance_lock(DEFAULT_SUPERVISOR_SESSION_ID)
             .await?;
@@ -496,6 +497,7 @@ impl SessionStoreV2 {
             self.repair_index_from_authoritative_session(
                 &full,
                 Self::root_rel_path(DEFAULT_SUPERVISOR_SESSION_ID),
+                index_guards.clone(),
             )
             .await?;
             return Ok(SupervisorBootstrapReceipt {
@@ -549,6 +551,7 @@ impl SessionStoreV2 {
             fs::create_dir(staging.join("attachments")).await?;
             durable_atomic_write(&staging.join("session.json"), &main_bytes).await?;
             durable_atomic_write(&staging.join(RUNTIME_SIDECAR_FILE), &runtime_bytes).await?;
+            session_metadata::write_initial(&staging, &session).await?;
             Self::stage_actor_tree_revision(&staging, &session).await?;
             Self::write_staged_root_tool_proof(&staging, &session).await?;
             Self::write_staged_supervisor_proof(&staging, &session).await?;
@@ -561,6 +564,7 @@ impl SessionStoreV2 {
             self.repair_index_from_authoritative_session(
                 &session,
                 Self::root_rel_path(DEFAULT_SUPERVISOR_SESSION_ID),
+                index_guards.clone(),
             )
             .await?;
             Ok(SupervisorBootstrapReceipt {

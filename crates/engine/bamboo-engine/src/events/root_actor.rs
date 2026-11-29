@@ -1,10 +1,12 @@
 //! One immutable Root execution's actual per-session/account publication.
 
 use super::{account_sink::ReservedAccountEvent, AccountEventSink};
+use crate::execution::AgentRunner;
 use bamboo_agent_core::AgentEvent;
 use bamboo_domain::{RootActorRuntimeWrite, SessionAuthorityConflict, Storage};
-use std::sync::Arc;
-use tokio::sync::oneshot;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use tokio::sync::{oneshot, RwLock};
 
 #[derive(Clone)]
 pub struct RootActorEventPublication {
@@ -84,6 +86,10 @@ impl RootActorEventPublication {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("the runner registry is busy")]
+struct RunnerRegistryBusy;
+
 impl PreparedRootActorEvent {
     pub async fn publish(self, publish: Box<dyn FnOnce() -> bool + Send>) -> std::io::Result<()> {
         let Self {
@@ -110,24 +116,105 @@ impl PreparedRootActorEvent {
                 }),
             )
             .await?;
-        // The account writer needs the same physical Root guards. Await only
-        // after the per-session publication job has released those guards.
-        if let Some(confirmation) = confirmation {
-            if !tokio::time::timeout(std::time::Duration::from_secs(30), confirmation)
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or(false)
-            {
-                return Err(authority_conflict(storage.as_ref(), &owner)
-                    .await
-                    .unwrap_or_else(|| {
-                        std::io::Error::other("Root account final publication was not confirmed")
-                    }));
-            }
-        }
-        Ok(())
+        confirm_account_publication(storage.as_ref(), &owner, confirmation).await
     }
+
+    /// Perform the registry mutation and broadcast together after the durable
+    /// Root check. If the registry is busy, let the storage guards go before
+    /// waiting so no registry holder can be blocked on our physical writer.
+    pub async fn publish_to_runner(
+        self,
+        runners: Arc<RwLock<HashMap<String, AgentRunner>>>,
+        session_id: &str,
+        run_id: &str,
+        update: impl FnOnce(&mut AgentRunner) -> bool + Send + 'static,
+    ) -> std::io::Result<()> {
+        let Self {
+            storage,
+            owner,
+            account,
+        } = self;
+        let (reservation, confirmation) = account.unzip();
+        let pending = Arc::new(Mutex::new(Some((update, reservation))));
+        loop {
+            let registry = runners.clone();
+            let candidate = pending.clone();
+            let session_id = session_id.to_owned();
+            let run_id = run_id.to_owned();
+            let result = storage
+                .publish_root_actor_runtime_event(
+                    &owner,
+                    Box::new(move |check_current| {
+                        check_current()?;
+                        let mut registry = registry
+                            .try_write()
+                            .map_err(|_| std::io::Error::other(RunnerRegistryBusy))?;
+                        let runner = registry
+                            .get_mut(&session_id)
+                            .filter(|runner| runner.run_id == run_id)
+                            .ok_or_else(|| {
+                                std::io::Error::other(
+                                    "Root per-session event publication was retired",
+                                )
+                            })?;
+                        let (update, reservation) = candidate
+                            .lock()
+                            .unwrap()
+                            .take()
+                            .expect("only the successful registry attempt consumes the event");
+                        let sent = update(runner);
+                        drop(registry);
+                        if !sent {
+                            return Err(std::io::Error::other(
+                                "Root per-session event publication was retired",
+                            ));
+                        }
+                        check_current()?;
+                        if let Some(reservation) = reservation {
+                            reservation.enqueue();
+                        }
+                        Ok(())
+                    }),
+                )
+                .await;
+            if result
+                .as_ref()
+                .err()
+                .and_then(std::io::Error::get_ref)
+                .is_some_and(|error| error.is::<RunnerRegistryBusy>())
+            {
+                // Neither the event nor the ordered account reservation was
+                // consumed. Wait for the live registry and try the same event.
+                drop(runners.write().await);
+                continue;
+            }
+            result?;
+            break;
+        }
+        confirm_account_publication(storage.as_ref(), &owner, confirmation).await
+    }
+}
+
+async fn confirm_account_publication(
+    storage: &dyn Storage,
+    owner: &RootActorRuntimeWrite,
+    confirmation: Option<oneshot::Receiver<bool>>,
+) -> std::io::Result<()> {
+    // The account writer needs the same physical Root guards. Await only
+    // after the per-session publication job has released those guards.
+    if let Some(confirmation) = confirmation {
+        if !tokio::time::timeout(std::time::Duration::from_secs(30), confirmation)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(false)
+        {
+            return Err(authority_conflict(storage, owner).await.unwrap_or_else(|| {
+                std::io::Error::other("Root account final publication was not confirmed")
+            }));
+        }
+    }
+    Ok(())
 }
 
 /// Queue and receipt failures can mask an ownership change. Revalidate

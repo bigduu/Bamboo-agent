@@ -43,7 +43,8 @@ use bamboo_domain::{
     EffectiveCallableSet, HookPayload, HookResult, ProviderFamily, ProviderProtocol,
     ProviderTranscriptAuthor, ProviderTranscriptItem, ProviderTranscriptItemKind,
     ProviderTranscriptOrigin, RootFinalMessageCandidate, RootFinalMessageReference,
-    STICKY_DISCOVERY_RUNTIME_KIND, STICKY_DISCOVERY_RUNTIME_VERSION,
+    SessionCallerReference, TokenUsage, STICKY_DISCOVERY_RUNTIME_KIND,
+    STICKY_DISCOVERY_RUNTIME_VERSION,
 };
 use bamboo_llm::LLMProvider;
 use bamboo_metrics::{
@@ -2168,10 +2169,13 @@ async fn apply_completed_task_evaluation(
             };
 
             if persisted {
-                state.task_context = staged_task_context;
                 let event_version = new_version.parse::<u64>().ok();
                 session.set_task_list_version_meta(new_version);
                 session.set_task_list(task_list.clone());
+                if let Some(context) = staged_task_context.as_mut() {
+                    context.record_task_plan(session);
+                }
+                state.task_context = staged_task_context;
                 let _ = event_tx
                     .send(AgentEvent::TaskListUpdated {
                         task_list,
@@ -2653,6 +2657,7 @@ async fn handle_no_tool_calls_with_native(
     evidence_llm: Arc<dyn LLMProvider>,
     cancel_token: &CancellationToken,
     goal_no_progress_limit: bool,
+    complete_after_task: Option<&mut Option<TokenUsage>>,
 ) -> Result<TurnOutcome, AgentError> {
     // The Gold judge reads the recent transcript, so when the goal loop is active
     // the assistant's final turn must be in the session BEFORE the gate runs
@@ -2981,7 +2986,11 @@ async fn handle_no_tool_calls_with_native(
     // Counted publication belongs to the outer runner, after AfterRound,
     // normal finalization and the terminal LoopState checkpoint all succeed.
     if !super::defers_terminal_complete(config) {
-        let _ = event_tx.send(AgentEvent::Complete { usage }).await;
+        if let Some(pending_usage) = complete_after_task {
+            *pending_usage = Some(usage);
+        } else {
+            let _ = event_tx.send(AgentEvent::Complete { usage }).await;
+        }
     }
     record_no_tool_calls_round_completed(
         metrics_collector,
@@ -3091,6 +3100,7 @@ async fn handle_no_tool_calls(
         llm,
         &CancellationToken::new(),
         false,
+        None,
     )
     .await
 }
@@ -3648,6 +3658,7 @@ pub(super) async fn run_pipeline(
     config: &AgentLoopConfig,
     state: &mut LoopRunState,
 ) -> super::super::Result<bool> {
+    state.terminal_usage_after_task = None;
     let result =
         boxed_pipeline_inner(session, event_tx, llm, tools, cancel_token, config, state).await;
     // Stop/budget checkpoint awaits can race Session cancellation. Until a
@@ -3720,6 +3731,7 @@ async fn run_pipeline_inner(
     let supervisor_inherited_wait = session
         .supervisor_incarnation_id()
         .and_then(|_| state.runtime_state.waiting_for_children.clone());
+    let ordinary_root = SessionCallerReference::from(&*session).is_ordinary_root();
     let mut sent_complete = false;
     let mut turn_counter: u32 = 0;
     let mut worker_text_timeout_retried = false;
@@ -4522,8 +4534,9 @@ async fn run_pipeline_inner(
                             break;
                         }
                     }
-                    if let Some(recovery) = next.filter(|_| {
-                        !reasoning_repeated && reasoning_only
+                    if let Some(recovery) = next.filter(|candidate| {
+                        !reasoning_repeated
+                            && (reasoning_only || candidate.is_truncated_client_tool_retry())
                             && attempt + usize::from(overflow_recovery_attempted) < MAX_LLM_TURN_ATTEMPTS
                     }) {
                         let next_cost = previous_prompt_tokens.saturating_add(recovery.output_limit());
@@ -4531,7 +4544,11 @@ async fn run_pipeline_inner(
                             && check_run_budget_exceeded(&spent, &config.run_budget).is_none()
                         {
                             output_limit_recovery = Some(recovery);
-                            tracing::info!(convergence = recovery.is_convergence(), "Retrying an output-limited reasoning-only response");
+                            tracing::info!(
+                                convergence = recovery.is_convergence(),
+                                truncated_client_tool = recovery.is_truncated_client_tool_retry(),
+                                "Retrying an output-limited response"
+                            );
                             continue;
                         }
                     }
@@ -4811,6 +4828,8 @@ async fn run_pipeline_inner(
                     cancel_token,
                     no_tool_call_continuation_streak
                         >= MAX_NO_TOOL_CALL_CONTINUATIONS - 1,
+                    (ordinary_root && state.task_context.is_some())
+                        .then_some(&mut state.terminal_usage_after_task),
                 )
                 .await
                 {
@@ -5303,11 +5322,12 @@ async fn run_pipeline_inner(
             // finish.
             if !super::defers_terminal_complete(config) {
                 let usage = round_activity.token_usage();
-                let _ = event_tx
-                    .send(AgentEvent::Complete {
-                        usage: to_event_token_usage(usage.prompt_tokens, usage.completion_tokens),
-                    })
-                    .await;
+                let usage = to_event_token_usage(usage.prompt_tokens, usage.completion_tokens);
+                if ordinary_root && state.task_context.is_some() {
+                    state.terminal_usage_after_task = Some(usage);
+                } else {
+                    let _ = event_tx.send(AgentEvent::Complete { usage }).await;
+                }
             }
             sent_complete = true;
             break;
@@ -9388,6 +9408,7 @@ mod tests {
             metrics_collector: None,
             debug_logger: crate::runtime::runner::logging::DebugLogger::new(false),
             task_context: None,
+            terminal_usage_after_task: None,
             overflow_recovery: OverflowRecoveryState::default(),
             task_evaluation: TaskEvaluationState::default(),
             gold_evaluation: GoldEvaluationState {
@@ -10246,6 +10267,91 @@ mod tests {
             chunks.push(Ok(LLMChunk::Done));
             Ok(Box::pin(stream::iter(chunks)))
         }
+    }
+
+    #[tokio::test]
+    async fn ordinary_root_publishes_committed_task_events_before_stream_completion() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            bamboo_storage::SessionStoreV2::new(directory.path().into())
+                .await
+                .unwrap(),
+        );
+        let root = "ordinary-task-terminal";
+        let mut session = Session::new(root, "model");
+        let now = chrono::Utc::now();
+        session.set_task_list(bamboo_domain::TaskList {
+            session_id: root.into(),
+            title: "Verify".into(),
+            items: vec![bamboo_domain::TaskItem {
+                id: "step".into(),
+                description: "Read the result".into(),
+                status: bamboo_domain::TaskItemStatus::Completed,
+                ..Default::default()
+            }],
+            created_at: now,
+            updated_at: now,
+        });
+        session.set_todo_list_version_meta("1");
+        store.save_session(&session).await.unwrap();
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        let config = AgentLoopConfig {
+            persistence: Some(Arc::new(bamboo_storage::LockedSessionStore::new(
+                store.clone(),
+            ))),
+            ..canonical_usage_pipeline_config()
+        };
+        super::super::run_agent_loop_with_config(
+            &mut session,
+            "Verify the result.".into(),
+            tx,
+            Arc::new(CanonicalUsageProvider {
+                prompt_tokens: 11,
+                completion_tokens: 7,
+                content: Some("Verified the result."),
+            }),
+            Arc::new(AlwaysOkExecutor),
+            tokio_util::sync::CancellationToken::new(),
+            config,
+        )
+        .await
+        .unwrap();
+
+        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|event| {
+                matches!(
+                    event,
+                    AgentEvent::TaskListUpdated { .. }
+                        | AgentEvent::TaskListCompleted { .. }
+                        | AgentEvent::Complete { .. }
+                )
+            })
+            .collect();
+        let durable = store.load_session(root).await.unwrap().unwrap();
+        let version = durable
+            .task_list_version_meta()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        assert_eq!(
+            durable.task_list.unwrap().items[0].status,
+            bamboo_domain::TaskItemStatus::Completed,
+        );
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    AgentEvent::TaskListUpdated { version: Some(snapshot), task_list },
+                    AgentEvent::TaskListCompleted { version: Some(summary), .. },
+                    AgentEvent::Complete { usage },
+                ] if *snapshot == version && *summary == version
+                    && task_list.items[0].status == bamboo_domain::TaskItemStatus::Completed
+                    && usage.prompt_tokens > 0 && usage.completion_tokens > 0
+                    && usage.total_tokens == usage.prompt_tokens + usage.completion_tokens
+            ),
+            "unexpected Task and terminal events: {events:?}"
+        );
     }
 
     struct IntentionalFinalizeSuspendHook;
@@ -11682,7 +11788,7 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/responses"))
-            .and(body_partial_json(json!({"reasoning":{"effort":"max"}})))
+            .and(body_partial_json(json!({"reasoning":{"effort":"low"}})))
             .respond_with(mock_completion_sse(&[
                 json!({"type":"response.output_text.delta","item_id":"msg_partial","delta":"Partial answer"}),
                 json!({"type":"response.incomplete",
@@ -11704,7 +11810,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = canonical_usage_pipeline_config();
         config.app_data_dir = Some(dir.path().into());
-        config.reasoning_effort = Some(ReasoningEffort::Max);
+        // At low effort the truncated call has no lower-effort retry.
+        config.reasoning_effort = Some(ReasoningEffort::Low);
         let mut session = Session::new("responses-truncated", "model");
         session.add_message(Message::user("Answer the original request."));
         session
@@ -13190,6 +13297,7 @@ mod tests {
             metrics_collector: None,
             debug_logger: crate::runtime::runner::logging::DebugLogger::new(false),
             task_context: crate::runtime::task_context::TaskLoopContext::from_session(&session),
+            terminal_usage_after_task: None,
             overflow_recovery: super::super::startup::OverflowRecoveryState::default(),
             task_evaluation: super::super::startup::TaskEvaluationState {
                 in_flight: None,

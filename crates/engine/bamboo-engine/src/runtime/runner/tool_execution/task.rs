@@ -50,13 +50,20 @@ pub(super) async fn maybe_apply_ticket_task(
 pub(super) async fn track_task_progress(
     task_context: &mut Option<TaskLoopContext>,
     event_tx: &mpsc::Sender<AgentEvent>,
-    session_id: &str,
+    session: &Session,
     tool_call: &ToolCall,
     result: &ToolResult,
     round: usize,
 ) {
-    progress::track_task_progress(task_context, event_tx, session_id, tool_call, result, round)
-        .await;
+    // The provisional acknowledgement for a status-only update does not
+    // count as work on the active step.
+    if tool_call.function.name == "Task"
+        && serde_json::from_str::<serde_json::Value>(&tool_call.function.arguments)
+            .is_ok_and(|args| args["updates"].is_array())
+    {
+        return;
+    }
+    progress::track_task_progress(task_context, event_tx, session, tool_call, result, round).await;
 }
 
 pub(super) async fn maybe_handle_taskwrite(
@@ -67,7 +74,7 @@ pub(super) async fn maybe_handle_taskwrite(
     event_tx: &mpsc::Sender<AgentEvent>,
     config: &AgentLoopConfig,
     task_context: &mut Option<TaskLoopContext>,
-) {
+) -> Option<ToolResult> {
     taskwrite::maybe_handle_taskwrite(
         tool_call,
         result,
@@ -77,7 +84,7 @@ pub(super) async fn maybe_handle_taskwrite(
         config,
         task_context,
     )
-    .await;
+    .await
 }
 
 #[cfg(test)]

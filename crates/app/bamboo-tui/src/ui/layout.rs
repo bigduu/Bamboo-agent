@@ -319,17 +319,24 @@ pub fn render_status_info(f: &mut Frame, area: Rect, app: &App) {
             ));
         }
 
-        let (children_running, children_completed, children_failed) =
-            app.chat.run_status.subagent_counts();
-        if children_running + children_completed + children_failed > 0 {
+        let children = app.chat.run_status.subagent_counts();
+        if children.total() > 0 {
+            let suspended = if children.suspended > 0 {
+                format!("/{} suspended", children.suspended)
+            } else {
+                String::new()
+            };
             items.push((
                 format!(
-                    "agents {children_running} run/{children_completed} done/{children_failed} fail"
+                    "agents {} run{suspended}/{} done/{} fail",
+                    children.running, children.completed, children.failed
                 ),
-                if children_failed > 0 {
+                if children.failed > 0 {
                     Style::default().fg(colors::error())
-                } else if children_running > 0 {
+                } else if children.running > 0 {
                     Style::default().fg(colors::tool_running())
+                } else if children.suspended > 0 {
+                    Style::default().fg(colors::warning())
                 } else {
                     Style::default().fg(colors::success())
                 },
@@ -771,11 +778,19 @@ pub fn render_notifications(f: &mut Frame, app: &App) {
                     colors::error(),
                 );
             }
-            let (running, completed, failed) = app.chat.run_status.subagent_counts();
-            if running + completed + failed > 0 {
+            let children = app.chat.run_status.subagent_counts();
+            if children.total() > 0 {
+                let suspended = if children.suspended > 0 {
+                    format!(", {} suspended", children.suspended)
+                } else {
+                    String::new()
+                };
                 push_full_value(
                     "sub-agents",
-                    &format!("{running} running, {completed} completed, {failed} failed"),
+                    &format!(
+                        "{} running{suspended}, {} completed, {} failed",
+                        children.running, children.completed, children.failed
+                    ),
                     colors::inactive(),
                 );
             }

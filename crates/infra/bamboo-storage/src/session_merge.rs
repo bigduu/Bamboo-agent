@@ -1771,6 +1771,117 @@ impl LockedSessionStore {
             .await
     }
 
+    pub async fn commit_task_status_updates_and_publish<F>(
+        &self,
+        expected: &Session,
+        task_list: &bamboo_domain::TaskList,
+        minimum_version: u64,
+        mut publish: F,
+    ) -> std::io::Result<Option<u64>>
+    where
+        F: FnMut(&Session, Option<&Session>) + Send,
+    {
+        let Some(previous) = expected.task_list.as_ref() else {
+            return Ok(None);
+        };
+        let child_writer = self.child_actor_writer.as_ref().map(|(owner, _, _)| owner);
+        if child_writer.is_some_and(|owner| {
+            owner.fence.actor_id != expected.id || owner.root_session_id != expected.root_session_id
+        }) {
+            return Ok(None);
+        }
+        let inherited;
+        let expected = if expected.kind == bamboo_domain::SessionKind::Child
+            && expected.task_list_version_meta().is_none()
+        {
+            // Older Children inherited the plan but not its revision. Adopt
+            // only the version of the identical shared snapshot through the
+            // Child's normal writer, then use the usual paired transaction.
+            let Some(root) = self
+                .load_child_runtime_control_plane(&expected.root_session_id)
+                .await?
+            else {
+                return Ok(None);
+            };
+            let Some(root_version) = root
+                .task_list_version_meta()
+                .filter(|value| value.parse::<u64>().is_ok_and(|version| version < u64::MAX))
+            else {
+                return Ok(None);
+            };
+            if !task_list_snapshot_matches(&root, previous)? {
+                return Ok(None);
+            }
+            let Some(durable_child) = self.load_child_runtime_control_plane(&expected.id).await?
+            else {
+                return Ok(None);
+            };
+            let mut candidate = expected.clone();
+            candidate.set_task_list_version_meta(root_version);
+            if durable_child.task_list_version_meta().is_none() {
+                crate::v2::with_task_status_update_base(
+                    expected,
+                    child_writer,
+                    self.save_runtime_only_and_publish_on_success(&mut candidate, |saved| {
+                        publish(saved, None);
+                    }),
+                )
+                .await?;
+            } else {
+                // A previous attempt may have adopted the version before the
+                // paired write failed. Accept that exact durable base on retry.
+                crate::v2::with_task_status_update_base(&candidate, child_writer, async {
+                    crate::v2::validate_task_status_update_base(&expected.id, Some(&durable_child))
+                })
+                .await?;
+            }
+            inherited = candidate;
+            &inherited
+        } else {
+            expected
+        };
+        let previous_version = expected.task_list_version_meta();
+        let Some(version) = previous_version
+            .as_deref()
+            .unwrap_or("0")
+            .parse::<u64>()
+            .ok()
+            .and_then(|version| version.checked_add(1))
+            .map(|version| version.max(minimum_version))
+        else {
+            return Ok(None);
+        };
+        let version_text = version.to_string();
+        crate::v2::with_task_status_update_base(expected, child_writer, async {
+            if expected.kind == bamboo_domain::SessionKind::Child {
+                let Some(previous_version) = previous_version else {
+                    return Ok(None);
+                };
+                let committed = self
+                    .update_task_list_control_planes_if_version_and_publish(
+                        &expected.id,
+                        &expected.root_session_id,
+                        &previous_version,
+                        previous,
+                        task_list,
+                        &version_text,
+                        |local, shared| publish(local, Some(shared)),
+                    )
+                    .await?;
+                return Ok(committed.then_some(version));
+            }
+            let mut candidate = expected.clone();
+            candidate.set_task_list(task_list.clone());
+            candidate.set_task_list_version_meta(version_text);
+            self.save_runtime_only_and_publish_on_success(&mut candidate, |saved| {
+                publish(saved, None);
+            })
+            .await?;
+            Ok(Some(version))
+        })
+        .await
+    }
+
     async fn save_runtime_only_and_publish_inner<F>(
         &self,
         session: &mut Session,
@@ -1789,7 +1900,9 @@ impl LockedSessionStore {
         let original = session;
         let mut candidate = original.clone();
         let session = &mut candidate;
-        if let Some(latest) = self.storage.load_runtime_control_plane(&session.id).await? {
+        let latest = self.storage.load_runtime_control_plane(&session.id).await?;
+        crate::v2::validate_task_status_update_base(&session.id, latest.as_ref())?;
+        if let Some(latest) = latest {
             ensure_session_execution_compatible(&latest)?;
             ensure_conversation_generation_is_current(session, &latest)?;
             apply_authoritative_metadata(session, &latest);
@@ -3280,11 +3393,31 @@ impl RuntimeSessionPersistence for LockedSessionStore {
         self.save_runtime_only(session).await
     }
 
+    async fn commit_task_status_updates(
+        &self,
+        expected: &Session,
+        task_list: &bamboo_domain::TaskList,
+        minimum_version: u64,
+    ) -> std::io::Result<Option<u64>> {
+        self.commit_task_status_updates_and_publish(expected, task_list, minimum_version, |_, _| {})
+            .await
+    }
+
     async fn load_runtime_control_plane(
         &self,
         session_id: &str,
     ) -> std::io::Result<Option<Session>> {
         self.load_child_runtime_control_plane(session_id).await
+    }
+
+    async fn commit_inferred_task_progress(
+        &self,
+        session: &mut Session,
+        task_list: &bamboo_domain::TaskList,
+        minimum_version: u64,
+    ) -> std::io::Result<Option<u64>> {
+        self.commit_task_status_updates(session, task_list, minimum_version)
+            .await
     }
 
     async fn update_task_list_control_plane(

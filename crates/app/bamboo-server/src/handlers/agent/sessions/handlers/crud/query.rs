@@ -34,7 +34,7 @@ pub async fn list_sessions(
     query: web::Query<ListSessionsQuery>,
 ) -> Result<HttpResponse> {
     let running = running_session_ids(&state).await;
-    let entries = state.session_store.list_index_entries().await;
+    let entries = state.session_store.session_list_snapshot().await;
 
     // Compute running child counts per parent session over the FULL set: a
     // parent's running children may land on a different page, so this count must

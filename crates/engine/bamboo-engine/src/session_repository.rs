@@ -72,6 +72,26 @@ pub struct SessionRepository {
 }
 
 impl SessionRepository {
+    fn publish_runtime_control_plane(&self, saved: &Session) {
+        #[cfg(test)]
+        self.run_post_durable_hook("save", &saved.id);
+
+        // A sidecar-only snapshot may have no messages. Merge the runtime
+        // fields without replacing the cache's transcript or Inbox admission.
+        if let Some(cached) = self.cache.get(&saved.id) {
+            cached.update(|cached| merge_runtime_control_plane_cache(cached, saved));
+        }
+    }
+
+    fn publish_task_list(&self, id: &str, task_list: &bamboo_domain::TaskList, version: &str) {
+        if let Some(cached) = self.cache.get(id) {
+            cached.update(|cached| {
+                cached.set_task_list(task_list.clone());
+                cached.set_task_list_version_meta(version.to_string());
+            });
+        }
+    }
+
     fn with_root_inbox_selection(
         &self,
         selection: RootInboxSelection,
@@ -979,20 +999,33 @@ impl bamboo_domain::RuntimeSessionPersistence for SessionRepository {
     async fn save_runtime_control_plane(&self, session: &mut Session) -> std::io::Result<()> {
         self.persistence
             .save_runtime_only_and_publish(session, |saved| {
-                #[cfg(test)]
-                self.run_post_durable_hook("save", &saved.id);
-
-                // A control-plane snapshot may intentionally carry no messages
-                // (for example, child Task synchronization loads the root's
-                // runtime sidecar). Publish its fresh runtime fields without
-                // replacing a cache-resident transcript with that empty
-                // snapshot. SessionInbox admission is coupled to transcript
-                // persistence and is therefore preserved alongside the cached
-                // messages, matching the V2 sidecar overlay contract.
-                if let Some(cached) = self.cache.get(&saved.id) {
-                    cached.update(|cached| merge_runtime_control_plane_cache(cached, saved));
-                }
+                self.publish_runtime_control_plane(saved);
             })
+            .await
+    }
+
+    async fn commit_task_status_updates(
+        &self,
+        expected: &Session,
+        task_list: &bamboo_domain::TaskList,
+        minimum_version: u64,
+    ) -> std::io::Result<Option<u64>> {
+        self.persistence
+            .commit_task_status_updates_and_publish(
+                expected,
+                task_list,
+                minimum_version,
+                |local, shared| {
+                    if let Some(shared) = shared {
+                        if let Some(version) = local.task_list_version_meta() {
+                            self.publish_task_list(&local.id, task_list, &version);
+                            self.publish_task_list(&shared.id, task_list, &version);
+                        }
+                    } else {
+                        self.publish_runtime_control_plane(local);
+                    }
+                },
+            )
             .await
     }
 
@@ -1005,6 +1038,16 @@ impl bamboo_domain::RuntimeSessionPersistence for SessionRepository {
             session_id,
         )
         .await
+    }
+
+    async fn commit_inferred_task_progress(
+        &self,
+        session: &mut Session,
+        task_list: &bamboo_domain::TaskList,
+        minimum_version: u64,
+    ) -> std::io::Result<Option<u64>> {
+        self.commit_task_status_updates(session, task_list, minimum_version)
+            .await
     }
 
     async fn update_task_list_control_plane(
@@ -1060,14 +1103,7 @@ impl bamboo_domain::RuntimeSessionPersistence for SessionRepository {
                 expected_task_list,
                 task_list,
                 version,
-                |_| {
-                    if let Some(cached) = self.cache.get(session_id) {
-                        cached.update(|cached| {
-                            cached.set_task_list(task_list.clone());
-                            cached.set_task_list_version_meta(version.to_string());
-                        });
-                    }
-                },
+                |_| self.publish_task_list(session_id, task_list, version),
             )
             .await
     }
@@ -1090,13 +1126,9 @@ impl bamboo_domain::RuntimeSessionPersistence for SessionRepository {
                 task_list,
                 version,
                 |_, _| {
-                    for id in [session_id, shared_session_id] {
-                        if let Some(cached) = self.cache.get(id) {
-                            cached.update(|cached| {
-                                cached.set_task_list(task_list.clone());
-                                cached.set_task_list_version_meta(version.to_string());
-                            });
-                        }
+                    self.publish_task_list(session_id, task_list, version);
+                    if session_id != shared_session_id {
+                        self.publish_task_list(shared_session_id, task_list, version);
                     }
                 },
             )

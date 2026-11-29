@@ -3188,12 +3188,20 @@ mod tests {
         .await
         .expect("Project event timeout");
 
-        tokio::fs::write(state.app_data_dir.join("sessions.json"), b"{corrupt")
+        state
+            .session_store
+            .edit_session_index_for_test(&session_id, |row| {
+                assert!(row.take().is_some());
+            })
             .await
-            .expect("corrupt rebuildable index");
+            .expect("remove the derived index row");
         let rebuilt = bamboo_storage::SessionStoreV2::new(state.app_data_dir.clone())
             .await
-            .expect("rebuild session store");
+            .expect("open session store");
+        rebuilt
+            .rebuild_index_from_disk()
+            .await
+            .expect("rebuild session list");
         let rebuilt_entry = rebuilt
             .get_index_entry(&session_id)
             .await

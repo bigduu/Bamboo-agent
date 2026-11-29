@@ -225,6 +225,78 @@ async fn account_event(receiver: &mut broadcast::Receiver<Arc<ChangeEvent>>) -> 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn root_started_waits_for_storage_and_registry_without_nesting_the_locks() {
+    use sha2::{Digest, Sha256};
+
+    let fixture = Fixture::new().await;
+    let binding = fixture.bind(fixture.a.clone(), "run-locks").await;
+    let mut live = fixture.sink.subscribe();
+    let lock_name = format!("{}.lock", hex::encode(Sha256::digest(ROOT.as_bytes())));
+    let physical = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(
+            fixture
+                .a
+                .bamboo_home_dir()
+                .join(".session-write-locks")
+                .join(lock_name),
+        )
+        .unwrap();
+    FileExt::lock_exclusive(&physical).unwrap();
+    let mut forwarder = Forwarder::new(&fixture, fixture.a.clone(), &binding, "run-locks");
+    tokio::time::timeout(WAIT, async {
+        while fixture.a.persistence_metrics().waiting_saves == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("Started reaches the physical session writer");
+    let registry = forwarder
+        .runners
+        .try_read()
+        .expect("a pending physical write leaves the shared registry readable");
+    FileExt::unlock(&physical).unwrap();
+
+    tokio::time::timeout(WAIT, async {
+        while forwarder.runners.try_read().is_ok() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("Started queues for the registry after releasing the physical writer");
+    FileExt::try_lock_exclusive(&physical)
+        .expect("the physical writer remained available while the registry was busy");
+    assert!(matches!(
+        forwarder.session.try_recv(),
+        Err(TryRecvError::Empty)
+    ));
+    FileExt::unlock(&physical).unwrap();
+    drop(registry);
+
+    let started = session_event(&mut forwarder.session).await;
+    assert!(
+        matches!(started, AgentEvent::ExecutionStarted { ref run_id, .. } if run_id == "run-locks")
+    );
+    assert_frame(&account_event(&mut live).await.event, &started);
+    drop(forwarder.input);
+    tokio::time::timeout(WAIT, forwarder.task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        journal::read_since(fixture.sink.events_dir(), 0)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(matches!(
+        forwarder.session.try_recv(),
+        Err(TryRecvError::Empty)
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bound_generic_started_critical_and_history_wait_for_actual_account_receipt() {
     let fixture = Fixture::new().await;
     let binding = fixture.bind(fixture.a.clone(), "run-current").await;

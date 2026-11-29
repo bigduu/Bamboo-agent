@@ -360,9 +360,9 @@ fn relative_age(now: DateTime<Utc>, at: DateTime<Utc>) -> String {
 fn status_color(status: SubagentTreeStatus) -> ratatui::style::Color {
     match status {
         SubagentTreeStatus::Running => colors::tool_running(),
-        SubagentTreeStatus::WaitingForInput | SubagentTreeStatus::WaitingForPermission => {
-            colors::warning()
-        }
+        SubagentTreeStatus::Suspended
+        | SubagentTreeStatus::WaitingForInput
+        | SubagentTreeStatus::WaitingForPermission => colors::warning(),
         SubagentTreeStatus::Completed => colors::success(),
         SubagentTreeStatus::Cancelled => colors::inactive(),
         SubagentTreeStatus::Error => colors::error(),

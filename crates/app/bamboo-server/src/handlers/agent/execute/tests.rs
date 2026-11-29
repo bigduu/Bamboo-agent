@@ -4323,15 +4323,15 @@ mod execution_input_http {
         } else {
             "owned-http-empty-child-race"
         };
-        let result = std::panic::AssertUnwindSafe(run_owned_http_child_selection_race_body(
+        // Pin the large debug fixture before composing it with catch_unwind.
+        let race = Box::pin(run_owned_http_child_selection_race_body(
             state.clone(),
             provider,
             id,
             initially_running,
             collide_on_retry,
-        ))
-        .catch_unwind()
-        .await;
+        ));
+        let result = std::panic::AssertUnwindSafe(race).catch_unwind().await;
         let cleanup =
             cleanup_child_http_race(&state, &[id, &format!("{id}-fast"), &format!("{id}-slow")])
                 .await;
@@ -4435,12 +4435,12 @@ mod execution_input_http {
         let mut contender = None;
         let mut prepared_run = None;
         let mut events = state.get_session_event_sender(id).await.subscribe();
-        let http = super::super::handler::handler(
+        let http = Box::pin(super::super::handler::handler(
             state.clone(),
             test::TestRequest::post().to_http_request(),
             web::Path::from(id.to_owned()),
             web::Json(serde_json::from_value(serde_json::json!({"model":"test-model"})).unwrap()),
-        );
+        ));
         let transition = async {
             assert!(!selected_rx.await.unwrap());
             if initially_running {
@@ -4940,6 +4940,56 @@ mod execution_input_http {
             .any(|m| m.role == bamboo_agent_core::Role::User));
         assert!(provider.messages.lock().unwrap().is_empty());
         reservation.abandon().await;
+    }
+
+    #[actix_web::test]
+    async fn owned_root_http_checkpoint_leaves_shared_registry_available() {
+        let (_home, state, _) = state(None).await;
+        state
+            .session_activation_router
+            .set_spawner(Arc::new(ManualHttpOnly))
+            .await;
+        let id = "owned-root-checkpoint-registry";
+        state
+            .storage
+            .save_session(&owned_http_session(&state, id))
+            .await
+            .unwrap();
+        queue_owned_root(&state, id).await;
+        let mut reservation = Some(reserve_owned_root(&state, id).await);
+        let (reached, release) = state
+            .session_store
+            .pause_full_save_before_filesystem_commit_for_test(id);
+
+        let (admission, registry_available) = tokio::join!(
+            state.admit_chat_for_execute_with_http_reservation(id, &mut reservation, false),
+            async {
+                tokio::time::timeout(std::time::Duration::from_secs(8), reached.wait())
+                    .await
+                    .expect("bound admission reaches the canonical Inbox checkpoint");
+                let registry_available = state.agent_runners.try_write().is_ok();
+                release.wait().await;
+                registry_available
+            }
+        );
+
+        let admission = admission.expect("the exact Root still owns the checkpoint");
+        assert!(
+            registry_available,
+            "the paused checkpoint pins no shared runner guard"
+        );
+        assert!(admission.inputs.is_some());
+        let session = state.storage.load_session(id).await.unwrap().unwrap();
+        assert_eq!(
+            session
+                .messages
+                .iter()
+                .filter(|message| message.role == bamboo_agent_core::Role::User)
+                .count(),
+            1
+        );
+        assert_eq!(state.session_inbox.inspect(id).await.unwrap().pending, 0);
+        reservation.unwrap().abandon().await;
     }
 
     #[actix_web::test]

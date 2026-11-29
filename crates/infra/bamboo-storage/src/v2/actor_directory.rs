@@ -2027,13 +2027,12 @@ mod tests {
         // before the global rebuildable index was published.
         let orphan = Session::new_child_of("late-orphan", &root, "model", "Orphan");
         writer.save_session(&orphan).await?;
-        let index_path = home.path().join("sessions.json");
-        let mut index: serde_json::Value = serde_json::from_slice(&fs::read(&index_path).await?)?;
-        index["sessions"]
-            .as_object_mut()
-            .unwrap()
-            .remove(&orphan.id);
-        fs::write(index_path, serde_json::to_vec(&index)?).await?;
+        writer
+            .update_index_entry(&orphan.id, None, |row| {
+                *row = None;
+                Ok(())
+            })
+            .await?;
         assert_eq!(
             stale_reader.ensure_actor(&orphan.id).await?.actor.actor_id,
             orphan.id

@@ -176,7 +176,7 @@ impl SessionStoreV2 {
         let (relative, _) = self
             .actor_authority_location(target_id)
             .await
-            .map_err(|error| other_io_error(error.to_string()))?;
+            .map_err(io::Error::other)?;
         let (_, root_id) = Self::copy_source_identity_from_rel(target_id, &relative)?;
         self.load_root_authority_unchecked(&root_id)
             .await?

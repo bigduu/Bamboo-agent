@@ -41,8 +41,34 @@ corresponding Bamboo views.
 Settled Mermaid flowcharts can preview one connected path in `TD` or `LR`.
 For example, `A[Start] -->|ready| B{Check} --> C(Done)` shows a rectangle, a
 decision node, and a rounded node. A bare ID uses its label when one was
-defined. The transcript shows the source while the reply streams, when the
-syntax is unsupported, or when the diagram is wider than the terminal.
+defined.
+
+Settled Mermaid sequence diagrams show participant lifelines and messages in
+source order. Use `participant ID` or `participant ID as Display name`. An
+undeclared participant appears at its first message. Use `->>` for a solid
+message or `-->>` for a dotted message between distinct participants. The
+preview supports up to six participants and twelve messages within 4 KiB.
+Labels are single-line plain text. Participant IDs begin with a letter or
+underscore and may contain letters, digits, underscores, and single internal
+hyphens, as in `edge-api`, `_worker2`, and `缓存`. Use a first segment outside
+Mermaid's reserved keywords and keep `x` or `X` away from the position after a
+hyphen, where it can denote an arrow. [Mermaid sequence syntax](https://mermaid.js.org/syntax/sequenceDiagram.html)
+
+Settled `stateDiagram-v2` fences can preview one top-down path. Write
+`Waiting --> Working` or `Waiting --> Working: Start` for a transition.
+`[*]` on the left marks the initial state, and `[*]` on the right marks the
+final state. Give each state at most one plain label with `ID: Description`
+or `state "Description" as ID`. Ordinary state IDs use letters, digits, and
+underscores and begin with a letter or underscore. The initial and final
+markers reserve `root_start` and `root_end` respectively. The preview fits
+eight path nodes total, including endpoint markers, in 4 KiB. Branches, cycles,
+composite or concurrent states, and direction or shape directives use the
+source view. [Mermaid state syntax](https://mermaid.js.org/syntax/stateDiagram.html)
+
+The transcript shows the original diagram source while the reply streams, when
+the syntax is unsupported, or when the diagram is wider than the terminal.
+Select the Mermaid fence to copy its source after the reply settles.
+
 Press `Esc` to park an approval in chat and `Ctrl+Q` to reopen it. The current
 draft remains in the composer.
 

@@ -4,7 +4,8 @@ use std::{collections::BTreeMap, io};
 
 use actix_web::{http::StatusCode, web, HttpRequest, HttpResponse};
 use bamboo_domain::{
-    ProjectId, ProjectStatus, SessionKind, SupervisorCurrentUserTarget, SupervisorManagedLink,
+    validate_supervisor_target_id, ProjectId, ProjectStatus, SessionKind,
+    SupervisorCurrentUserPage, SupervisorCurrentUserTarget, SupervisorManagedLink,
     SupervisorManagementMutation, SupervisorManagementRequest, SupervisorReference,
     SupervisorScopeObservation,
 };
@@ -96,9 +97,40 @@ async fn management_snapshot(
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CurrentUserDirectoryQuery {
+    target_id: Option<String>,
     query: Option<String>,
     after: Option<String>,
     limit: Option<usize>,
+}
+
+async fn exact_directory_page(
+    state: &AppState,
+    reference: &SupervisorReference,
+    target_id: &str,
+) -> io::Result<SupervisorCurrentUserPage> {
+    let scope = state
+        .storage
+        .inspect_supervisor_current_user_scope(reference)
+        .await?;
+    let target = if target_id == reference.session_id {
+        // The directory contains managed Sessions. The Supervisor is its caller.
+        None
+    } else {
+        match state
+            .storage
+            .inspect_supervisor_current_user_target(reference, target_id)
+            .await
+        {
+            Ok(target) => Some(target),
+            Err(failure) if failure.kind() == io::ErrorKind::NotFound => None,
+            Err(failure) => return Err(failure),
+        }
+    };
+    Ok(SupervisorCurrentUserPage {
+        scope,
+        targets: target.into_iter().collect(),
+        next_after: None,
+    })
 }
 
 /// The authenticated user's default management directory. Legacy links remain
@@ -124,16 +156,34 @@ pub async fn inspect_managed_sessions(
             ))
         }
     };
-    let page = match state
-        .storage
-        .list_supervisor_current_user_targets(
-            &reference,
-            query.query.as_deref(),
-            query.after.as_deref(),
-            query.limit.unwrap_or(20),
-        )
-        .await
-    {
+    let page = if let Some(target_id) = query.target_id.as_deref() {
+        if query.query.is_some() || query.after.is_some() || query.limit.is_some() {
+            return Ok(error(
+                StatusCode::BAD_REQUEST,
+                "invalid_directory_query",
+                "target_id cannot be combined with query, after, or limit",
+            ));
+        }
+        if let Err(failure) = validate_supervisor_target_id(target_id) {
+            return Ok(error(
+                StatusCode::BAD_REQUEST,
+                "invalid_directory_query",
+                failure,
+            ));
+        }
+        exact_directory_page(&state, &reference, target_id).await
+    } else {
+        state
+            .storage
+            .list_supervisor_current_user_targets(
+                &reference,
+                query.query.as_deref(),
+                query.after.as_deref(),
+                query.limit.unwrap_or(20),
+            )
+            .await
+    };
+    let page = match page {
         Ok(page) => page,
         Err(failure) => return Ok(storage_error(failure)),
     };

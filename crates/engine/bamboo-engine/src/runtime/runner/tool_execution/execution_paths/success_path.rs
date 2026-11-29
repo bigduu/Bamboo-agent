@@ -65,7 +65,7 @@ pub(super) async fn handle_successful_tool_result(mut ctx: SuccessPathContext<'_
         task::track_task_progress(
             ctx.task_context,
             ctx.event_tx,
-            ctx.session_id,
+            ctx.session,
             ctx.tool_call,
             progress_result,
             ctx.round,
@@ -73,7 +73,7 @@ pub(super) async fn handle_successful_tool_result(mut ctx: SuccessPathContext<'_
         .await;
     }
 
-    task::maybe_handle_taskwrite(
+    let task_result = task::maybe_handle_taskwrite(
         ctx.tool_call,
         result,
         ctx.session,
@@ -83,6 +83,7 @@ pub(super) async fn handle_successful_tool_result(mut ctx: SuccessPathContext<'_
         ctx.task_context,
     )
     .await;
+    let result = task_result.as_ref().unwrap_or(result);
 
     workspace::maybe_apply_workspace_update(ctx.session, ctx.tool_call, result, ctx.session_id);
 

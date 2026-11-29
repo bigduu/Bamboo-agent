@@ -31,6 +31,7 @@ fn fixture(session: &mut Session) -> LoopRunState {
         metrics_collector: None,
         debug_logger: crate::runtime::runner::logging::DebugLogger::new(false),
         task_context: Some(task_context),
+        terminal_usage_after_task: None,
         overflow_recovery: OverflowRecoveryState::default(),
         task_evaluation: TaskEvaluationState::default(),
         gold_evaluation: GoldEvaluationState::default(),

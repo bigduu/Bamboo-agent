@@ -6,9 +6,7 @@
 use crate::counter::TokenCounter;
 use crate::segmenter::{MessageSegment, MessageSegmenter};
 use crate::skill_history::{is_skill_tool_name, SkillNameMatch};
-use crate::types::{
-    BudgetError, BudgetStrategy, PreparedContext, TokenBudget, TokenUsageBreakdown,
-};
+use crate::types::{BudgetError, PreparedContext, TokenBudget, TokenUsageBreakdown};
 use bamboo_domain::{Message, Role, Session};
 use std::collections::{HashMap, HashSet};
 
@@ -26,6 +24,31 @@ const PROMPT_CACHE_MAX_EXCERPT_CHARS: usize = 20_000;
 const PROMPT_CACHE_MAX_RECENT_USER_TURNS: usize = 64;
 const PROMPT_CACHE_MAX_RECENT_TOOL_CHAINS: usize = 64;
 const PROMPT_CACHE_MARKER: &str = "[cached_tool_output]";
+const PROTECTED_HISTORY_OMISSION_KIND: &str = "protected_history_omission";
+const PROTECTED_HISTORY_OMISSION_TEXT: &str =
+    "[Host context] Key messages omitted by the model input limit.";
+
+/// Identify the request-only omission notice in a prepared message list.
+pub fn is_protected_history_omission_notice(message: &Message) -> bool {
+    message.role == Role::System
+        && message.content == PROTECTED_HISTORY_OMISSION_TEXT
+        && message
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get("runtime_kind"))
+            .and_then(serde_json::Value::as_str)
+            == Some(PROTECTED_HISTORY_OMISSION_KIND)
+}
+
+fn protected_history_omission_notice() -> Message {
+    // Keep the notice in the fixed budget across refits. The request builder
+    // sends it alongside the other transient context.
+    let mut message = Message::system(PROTECTED_HISTORY_OMISSION_TEXT);
+    message.metadata = Some(serde_json::json!({
+        "runtime_kind": PROTECTED_HISTORY_OMISSION_KIND,
+    }));
+    message
+}
 
 /// Prepare context for LLM call with budget enforcement.
 ///
@@ -77,6 +100,33 @@ pub fn prepare_hybrid_context_with_fixed_tokens(
     counter: &dyn TokenCounter,
     additional_fixed_tokens: u32,
 ) -> Result<PreparedContext, BudgetError> {
+    prepare_hybrid_context_with_tool_policy(session, budget, counter, additional_fixed_tokens, true)
+}
+
+/// Fit the transcript without transiently rewriting tool results. The
+/// caller has selected any durable tool-output previews before this step.
+pub fn prepare_hybrid_context_preserving_tool_outputs(
+    session: &Session,
+    budget: &TokenBudget,
+    counter: &dyn TokenCounter,
+    additional_fixed_tokens: u32,
+) -> Result<PreparedContext, BudgetError> {
+    prepare_hybrid_context_with_tool_policy(
+        session,
+        budget,
+        counter,
+        additional_fixed_tokens,
+        false,
+    )
+}
+
+fn prepare_hybrid_context_with_tool_policy(
+    session: &Session,
+    budget: &TokenBudget,
+    counter: &dyn TokenCounter,
+    additional_fixed_tokens: u32,
+    transient_tool_compaction: bool,
+) -> Result<PreparedContext, BudgetError> {
     let segmenter = MessageSegmenter::new();
     let summary_message = session
         .conversation_summary
@@ -87,13 +137,25 @@ pub fn prepare_hybrid_context_with_fixed_tokens(
         .map(|message| counter.count_messages(std::slice::from_ref(message)))
         .unwrap_or(0);
     let active_messages = crate::compression_tooling::active_messages_for_budget(session);
-    let prompt_cache_result = maybe_compact_old_tool_outputs_for_prompt(
-        session,
-        active_messages,
-        budget,
-        counter,
-        summary_tokens.saturating_add(additional_fixed_tokens),
-    );
+    let fixed_tokens = summary_tokens.saturating_add(additional_fixed_tokens);
+    let prompt_cache_result = if transient_tool_compaction {
+        maybe_compact_old_tool_outputs_for_prompt(
+            session,
+            active_messages,
+            budget,
+            counter,
+            fixed_tokens,
+        )
+    } else {
+        PromptCacheCompactionResult {
+            total_tokens_after: counter
+                .count_messages(&active_messages)
+                .saturating_add(fixed_tokens),
+            messages: active_messages,
+            compacted_tool_outputs: 0,
+            tokens_saved: 0,
+        }
+    };
     let total_tokens_after_cache = prompt_cache_result.total_tokens_after;
     let active_messages = prompt_cache_result.messages;
 
@@ -104,10 +166,10 @@ pub fn prepare_hybrid_context_with_fixed_tokens(
         maybe_compact_old_assistant_analysis(active_messages, budget, total_tokens_after_cache);
 
     // 1. Extract system messages (always included) - takes ownership, no clone needed
-    let (system_messages, mut segments) = segmenter.segment_with_system(active_messages);
+    let (mut system_messages, mut segments) = segmenter.segment_with_system(active_messages);
 
     // 2. Count system tokens
-    let system_tokens = counter
+    let mut system_tokens = counter
         .count_messages(&system_messages)
         .saturating_add(additional_fixed_tokens);
 
@@ -141,7 +203,6 @@ pub fn prepare_hybrid_context_with_fixed_tokens(
         acc.saturating_add(segment.token_estimate)
     });
     let hard_fit_needed = pre_window_tokens > hard_remaining_budget;
-    let remaining_budget = hard_remaining_budget;
     if hard_fit_needed {
         let pre_total_tokens = system_tokens
             .saturating_add(summary_tokens)
@@ -163,8 +224,34 @@ pub fn prepare_hybrid_context_with_fixed_tokens(
         );
     }
 
-    // 6. Select segments from the end until budget is filled
-    let selection = select_segments_within_budget(segments, remaining_budget, &budget.strategy);
+    // 6. Select segments, reserving the notice only if an anchor must be dropped.
+    let notice = (hard_fit_needed
+        && !system_messages
+            .iter()
+            .any(is_protected_history_omission_notice))
+    .then(protected_history_omission_notice);
+    let notice_tokens = notice
+        .as_ref()
+        .map_or(0, |message| counter.count_message(message));
+    let selection = select_segments_within_budget(segments, hard_remaining_budget, notice_tokens);
+    if selection.protected_segments_removed > 0 {
+        tracing::warn!(
+            session_id = %session.id,
+            protected_segments_removed = selection.protected_segments_removed,
+            input_limit = hard_limit,
+            "Hard input limit omitted protected conversation segments"
+        );
+        if let Some(notice) = notice {
+            if notice_tokens > hard_remaining_budget {
+                return Err(BudgetError::SystemPromptTooLarge {
+                    system_tokens: required_prompt_tokens.saturating_add(notice_tokens),
+                    available_tokens: hard_limit,
+                });
+            }
+            system_tokens = system_tokens.saturating_add(notice_tokens);
+            system_messages.push(notice);
+        }
+    }
     let mut selected_segments = selection.selected;
     let removed_count = selection.removed.len();
     let removed_messages_count: usize = selection.removed.iter().map(|s| s.messages.len()).sum();
@@ -250,7 +337,7 @@ pub fn prepare_hybrid_context_with_fixed_tokens(
 fn select_segments_within_budget(
     segments: Vec<MessageSegment>,
     remaining_budget: u32,
-    _strategy: &BudgetStrategy,
+    protected_omission_notice_tokens: u32,
 ) -> SegmentSelectionResult {
     let total_tokens = segments.iter().fold(0u32, |acc, segment| {
         acc.saturating_add(segment.token_estimate)
@@ -259,6 +346,7 @@ fn select_segments_within_budget(
         return SegmentSelectionResult {
             selected: segments,
             removed: Vec::new(),
+            protected_segments_removed: 0,
         };
     }
 
@@ -270,8 +358,22 @@ fn select_segments_within_budget(
     if let Some(first_user_index) = segments.iter().position(segment_contains_user) {
         protected_flags[first_user_index] = true;
     }
-    if let Some(last_user_index) = segments.iter().rposition(segment_contains_user) {
-        protected_flags[last_user_index] = true;
+    let latest_user_index = segments.iter().rposition(segment_contains_user);
+    if let Some(index) = latest_user_index {
+        protected_flags[index] = true;
+    }
+    // The runtime may append a resume message with the User role after the
+    // latest actual user input. Protect that input before optional trimming.
+    let current_user_index = segments
+        .iter()
+        .rposition(|segment| {
+            segment.messages.iter().any(|message| {
+                message.role == Role::User && !bamboo_domain::is_system_resume_message(message)
+            })
+        })
+        .or(latest_user_index);
+    if let Some(index) = current_user_index {
+        protected_flags[index] = true;
     }
     if let Some(last_assistant_text_index) =
         segments.iter().rposition(segment_contains_assistant_text)
@@ -322,16 +424,25 @@ fn select_segments_within_budget(
         current_tokens = current_tokens.saturating_sub(segments[index].token_estimate);
     }
 
-    // Phase 4 (fallback): if anchors still don't fit, remove protected segments from oldest first.
-    for index in 0..segments.len() {
-        if current_tokens <= remaining_budget {
-            break;
+    // Reserve the omission notice in the fallback. Try the other protected
+    // segments first so the current user input can stay whenever it fits.
+    let mut protected_segments_removed = 0;
+    if current_tokens > remaining_budget {
+        let remaining_budget = remaining_budget.saturating_sub(protected_omission_notice_tokens);
+        let indices = (0..segments.len())
+            .filter(|index| Some(*index) != current_user_index)
+            .chain(current_user_index);
+        for index in indices {
+            if current_tokens <= remaining_budget {
+                break;
+            }
+            if !keep_flags[index] || !protected_flags[index] {
+                continue;
+            }
+            keep_flags[index] = false;
+            current_tokens = current_tokens.saturating_sub(segments[index].token_estimate);
+            protected_segments_removed += 1;
         }
-        if !keep_flags[index] || !protected_flags[index] {
-            continue;
-        }
-        keep_flags[index] = false;
-        current_tokens = current_tokens.saturating_sub(segments[index].token_estimate);
     }
 
     let mut selected = Vec::new();
@@ -344,12 +455,17 @@ fn select_segments_within_budget(
         }
     }
 
-    SegmentSelectionResult { selected, removed }
+    SegmentSelectionResult {
+        selected,
+        removed,
+        protected_segments_removed,
+    }
 }
 
 struct SegmentSelectionResult {
     selected: Vec<MessageSegment>,
     removed: Vec<MessageSegment>,
+    protected_segments_removed: usize,
 }
 
 struct PromptCacheCompactionResult {
@@ -944,6 +1060,7 @@ mod tests {
     use crate::compression_summary_message;
     use crate::counter::TiktokenTokenCounter;
     use crate::counter::TokenCounter;
+    use crate::types::BudgetStrategy;
     use bamboo_domain::{ConversationSummary, Message, Role};
     use bamboo_domain::{FunctionCall, ToolCall};
     use std::collections::HashMap;
@@ -1090,9 +1207,92 @@ mod tests {
             prepare_hybrid_context_with_fixed_tokens(&session, &budget, &counter, 40).unwrap();
 
         assert!(prepared.truncation_occurred);
-        assert_eq!(prepared.token_usage.system_tokens, 50);
+        assert_eq!(prepared.token_usage.system_tokens, 70);
         assert!(prepared.token_usage.total_tokens <= budget.max_request_input_tokens());
         assert!(prepared.messages.len() < session.messages.len());
+        assert_eq!(prepared.messages.last().unwrap().content, "u2");
+        assert!(prepared
+            .compressed_message_ids
+            .contains(&session.messages[4].id));
+    }
+
+    #[test]
+    fn protected_history_omission_is_disclosed_and_budgeted_only_when_needed() {
+        let counter = DeterministicCounter::new(15)
+            .with_message_token("system", 10)
+            .with_message_token("first user request", 60)
+            .with_message_token("old answer", 10)
+            .with_message_token("intermediate request", 20)
+            .with_message_token("latest answer", 15)
+            .with_message_token("latest user request", 20);
+        let session = make_session_with_messages(vec![
+            Message::system("system"),
+            Message::user("first user request"),
+            Message::assistant("old answer", None),
+            Message::user("intermediate request"),
+            Message::assistant("latest answer", None),
+            Message::user("latest user request"),
+        ]);
+        let first_user_id = session.messages[1].id.clone();
+        let retained = serde_json::to_vec(&session).unwrap();
+        let budget =
+            |limit| TokenBudget::with_safety_margin(limit, 0, BudgetStrategy::default(), 0);
+        let ordinary = prepare_hybrid_context(&session, &budget(115), &counter).unwrap();
+        assert!(ordinary.truncation_occurred);
+        assert!(!ordinary.compressed_message_ids.contains(&first_user_id));
+        assert_eq!(ordinary.token_usage.system_tokens, 10);
+
+        let hard_fit = prepare_hybrid_context(&session, &budget(65), &counter).unwrap();
+        assert!(hard_fit.compressed_message_ids.contains(&first_user_id));
+        let notices: Vec<_> = hard_fit
+            .messages
+            .iter()
+            .filter(|message| {
+                message
+                    .content
+                    .contains("Key messages omitted by the model input limit")
+            })
+            .collect();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(hard_fit.token_usage.system_tokens, 25);
+        assert_eq!(hard_fit.token_usage.total_tokens, 60);
+        assert_eq!(
+            hard_fit.messages.last().unwrap().content,
+            "latest user request"
+        );
+        assert_eq!(retained, serde_json::to_vec(&session).unwrap());
+
+        assert!(matches!(
+            prepare_hybrid_context(&session, &budget(15), &counter),
+            Err(BudgetError::SystemPromptTooLarge {
+                system_tokens: 25,
+                available_tokens: 15
+            })
+        ));
+    }
+
+    #[test]
+    fn omission_notice_leaves_room_for_the_user_before_a_runtime_resume_message() {
+        let counter = DeterministicCounter::new(10)
+            .with_message_token("original task", 30)
+            .with_message_token("runtime resume", 30);
+        let mut resume = Message::user("runtime resume");
+        resume.metadata = Some(serde_json::json!({"runtime_kind": "child_completion_resume"}));
+        assert!(bamboo_domain::is_system_resume_message(&resume));
+        let session = make_session_with_messages(vec![
+            Message::user("original task"),
+            Message::user("current task"),
+            Message::assistant("earlier answer", None),
+            resume,
+        ]);
+        let budget = TokenBudget::with_safety_margin(25, 0, BudgetStrategy::default(), 0);
+        let prepared = prepare_hybrid_context(&session, &budget, &counter).unwrap();
+        assert!(prepared
+            .messages
+            .iter()
+            .any(is_protected_history_omission_notice));
+        assert_eq!(prepared.messages.last().unwrap().content, "current task");
+        assert_eq!(prepared.token_usage.total_tokens, 20);
     }
 
     #[test]
@@ -1612,11 +1812,7 @@ mod tests {
                 .push(Message::tool_result("generic-call", "generic"));
             generic.token_estimate = 120;
             let generic_bytes = serde_json::to_vec(&generic.messages).unwrap();
-            let selection = select_segments_within_budget(
-                vec![mixed, generic],
-                120,
-                &BudgetStrategy::Window { size: 50 },
-            );
+            let selection = select_segments_within_budget(vec![mixed, generic], 120, 0);
             assert_eq!(selection.selected.len(), 1);
             assert_eq!(selection.removed.len(), 1);
             let (expected_kept, expected_removed) = if exact {
@@ -1656,11 +1852,7 @@ mod tests {
             .push(Message::tool_result("call_other", "other output payload"));
         other_segment.token_estimate = 120;
 
-        let selection = select_segments_within_budget(
-            vec![skill_segment, other_segment],
-            120,
-            &BudgetStrategy::Window { size: 50 },
-        );
+        let selection = select_segments_within_budget(vec![skill_segment, other_segment], 120, 0);
 
         let selected_has_skill = selection.selected.iter().any(|segment| {
             segment

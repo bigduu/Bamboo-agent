@@ -455,6 +455,39 @@ async fn root_terminal_main_cancel_failure_and_suspension_override_diagnostic_on
 }
 
 #[tokio::test]
+async fn root_terminal_main_outcome_survives_multiple_presentation_commits() {
+    let f = Fixture::new(true, 300).await;
+    let mut final_save = f.current().await;
+    final_save.set_last_run_status("completed");
+    final_save.synchronize_terminal_runtime_status();
+    f.store
+        .save_finalized_root_actor_runtime(&f.owner, &mut final_save, None, Arc::new(|_| {}))
+        .await
+        .unwrap();
+    let main = fs::read(f.path("session.json")).await.unwrap();
+
+    for title in ["First renamed title", "Second renamed title"] {
+        let mut next = f.current().await;
+        next.title = title.into();
+        next.title_generated = true;
+        next.title_version += 1;
+        next.metadata_version += 1;
+        next.updated_at = Utc::now();
+        f.store.save_manual_title(&next).await.unwrap();
+    }
+    let finished = f
+        .store
+        .finish_root_activation_observed(&f.owner, Utc::now(), ActorActivationFinish::Failed, None)
+        .await
+        .unwrap();
+    assert_eq!(finished.status, ActorActivationStatus::Succeeded);
+    let session = f.current().await;
+    assert_eq!(session.title, "Second renamed title");
+    assert_typed(&session, "completed", AgentStatusState::Completed);
+    assert_eq!(fs::read(f.path("session.json")).await.unwrap(), main);
+}
+
+#[tokio::test]
 async fn root_terminal_scope_observation_survives_actor_refresh_without_project_aba() {
     for mode in ["one-ui", "two-ui", "project-aba", "manual-title"] {
         let f = Fixture::new(false, 300).await;

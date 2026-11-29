@@ -1,5 +1,6 @@
 //! Root logical terminal repair. No lease or cache observation proves Worker stop.
 use super::*;
+use crate::v2::session_metadata;
 use bamboo_domain::{
     is_root_compaction_lease_owner, root_planned_update_predecessor_sha256, AgentRuntimeState,
     AgentStatusState, LlmRequestDiagnostic, RootActorRuntimeWrite, SessionKind,
@@ -7,7 +8,7 @@ use bamboo_domain::{
 };
 use sha2::{Digest, Sha256};
 
-pub(super) const ROOT_OBSERVATION: &str = "runtime.root_writer_observation_v1";
+pub(super) use crate::v2::ROOT_OBSERVATION;
 const PLANNED_UPDATE_COMPLETED: &str = "runtime.planned_update_completed_v1";
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -198,6 +199,10 @@ fn finish_status(finish: ActorActivationFinish) -> ActorActivationStatus {
     }
 }
 impl SessionStoreV2 {
+    pub(in crate::v2) fn has_root_runtime_observation(session: &Session) -> bool {
+        session.metadata.contains_key(ROOT_OBSERVATION)
+    }
+
     pub(in crate::v2) fn same_root_runtime_observation(left: &Session, right: &Session) -> bool {
         left.metadata.get(ROOT_OBSERVATION) == right.metadata.get(ROOT_OBSERVATION)
     }
@@ -340,7 +345,8 @@ impl SessionStoreV2 {
         if entry.actor.parent_actor_id.is_some() {
             return Err(ActorDirectoryError::StaleFence);
         }
-        let path = self.abs_path_from_rel(rel).join("session.json");
+        let directory = self.abs_path_from_rel(rel);
+        let path = directory.join("session.json");
         if !Self::regular_actor_file(&path).await? {
             return Err(ActorDirectoryError::Corrupt);
         }
@@ -348,7 +354,7 @@ impl SessionStoreV2 {
             .await
             .map_err(storage)?;
         super::super::compact_main::validate_full_main(&bytes).map_err(storage)?;
-        let main: Session =
+        let mut main: Session =
             serde_json::from_slice(&bytes).map_err(|_| ActorDirectoryError::Corrupt)?;
         super::super::reject_incompatible_session_write(&main).map_err(storage)?;
         let mut outcome = main
@@ -386,6 +392,12 @@ impl SessionStoreV2 {
         if outcome.is_none() {
             return Ok(None);
         }
+        // Only Main establishes the terminal result above. The presentation
+        // sidecar supplies the visible metadata revision for comparing it with
+        // the current projection and Actor record.
+        session_metadata::overlay(&directory, &mut main)
+            .await
+            .map_err(storage)?;
         if main.kind != SessionKind::Root
             || !main.authority_identity.is_ordinary()
             || !entry.actor.matches_session(&main)

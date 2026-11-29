@@ -377,6 +377,43 @@ async fn root_child_six_native_kinds_preserve_exact_raw_prefix_and_control_plane
 }
 
 #[tokio::test]
+async fn transcript_checkpoint_after_presentation_commit_preserves_the_visible_title() {
+    for child in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let (store, peer, _, request) = setup(home.path(), child, ProviderFamily::OpenAi).await;
+        let directory = actor_dir(home.path(), child);
+        let original = files(&directory);
+        let mut renamed = store.load_session(ID).await.unwrap().unwrap();
+        renamed.title = "Renamed during the run".into();
+        renamed.title_generated = true;
+        renamed.title_version += 1;
+        renamed.metadata_version += 1;
+        renamed.updated_at = Utc::now();
+        store.save_manual_title(&renamed).await.unwrap();
+
+        let after_title = files(&directory);
+        assert_eq!(
+            after_title[..2],
+            original[..2],
+            "the title is a sidecar commit"
+        );
+        let presentation_path = directory.join(session_metadata::FILE_NAME);
+        let presentation = std::fs::read(&presentation_path).unwrap();
+
+        let committed = peer.append_actor_transcript(request).await.unwrap();
+        assert_eq!(committed.title, renamed.title);
+        assert_eq!(committed.title_version, renamed.title_version);
+        assert_eq!(committed.metadata_version, renamed.metadata_version);
+        assert_eq!(committed.messages.last().unwrap().content, "appended 🪷");
+        assert_eq!(files(&directory)[1..], after_title[1..]);
+        assert_eq!(std::fs::read(&presentation_path).unwrap(), presentation);
+        let reopened = store.load_session(ID).await.unwrap().unwrap();
+        assert_eq!(reopened.title, renamed.title);
+        assert_eq!(reopened.messages.len(), committed.messages.len());
+    }
+}
+
+#[tokio::test]
 async fn complete_prefix_and_closed_payload_subset_reject_without_authority_refresh() {
     let home = tempfile::tempdir().unwrap();
     let (store, _, _, base) = setup(home.path(), false, ProviderFamily::OpenAi).await;

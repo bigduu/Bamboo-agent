@@ -3576,6 +3576,190 @@ mod constructor_parity_tests {
     }
 
     #[tokio::test]
+    async fn sdk_provider_defers_fresh_child_outcomes_at_the_admission_boundary() {
+        struct ManualActivation;
+
+        #[async_trait]
+        impl bamboo_engine::SessionActivationSpawner for ManualActivation {
+            async fn reserve_activation(
+                &self,
+                _target_session_id: &str,
+                _inbox_generation: u64,
+            ) -> Result<bamboo_engine::SessionActivationReserveOutcome, SessionActivationError>
+            {
+                // This caller drives both boundaries through the public SDK.
+                Ok(bamboo_engine::SessionActivationReserveOutcome::NoWork)
+            }
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"provider":"anthropic","providers":{"anthropic":{"api_key":"fixture","model":"claude-test"}}}"#,
+        )
+        .unwrap();
+        let provider = Arc::new(RecordingProvider::default());
+        let router = bamboo_engine::SessionActivationRouter::new();
+        router.set_spawner(Arc::new(ManualActivation)).await;
+        let limit = 8 * 1024;
+        let agent = Agent::builder()
+            .provider(provider.clone())
+            .session_delivery_with_limits(
+                router,
+                SessionInboxLimits {
+                    max_payload_bytes: limit,
+                    ..SessionInboxLimits::default()
+                },
+            )
+            .model("claude-test")
+            .no_tools()
+            .test_memory_store(bamboo_memory::memory_store::MemoryStore::new(
+                home.path().join("jiandu"),
+            ))
+            .with_defaults_for_data_dir(home.path().into())
+            .await
+            .unwrap()
+            .build()
+            .unwrap();
+        let session_id = "sdk-child-outcome-budget";
+        let mut session = agent.new_session(session_id).unwrap();
+        session.add_message(Message::user("Summarize the completed tasks."));
+        agent.storage().save_session(&session).await.unwrap();
+
+        let outcome = |child_id: &str, result: String| SessionMessageEnvelope {
+            id: SessionMessageId::new(),
+            source: SessionMessageSource::Runtime {
+                subsystem: "child_completion_coordinator".into(),
+            },
+            target_session_id: session_id.into(),
+            kind: SessionMessageKind::ChildOutcome,
+            body: SessionMessageBody::ChildOutcome(SessionChildOutcome {
+                child_session_id: child_id.into(),
+                status: "completed".into(),
+                result: Some(result.clone()),
+                error: None,
+                provider_message: Some(SessionProviderMessage {
+                    content: SessionMessageContent {
+                        text: result,
+                        parts: Vec::new(),
+                        skill_request: None,
+                    },
+                    metadata: Default::default(),
+                    never_compress: false,
+                }),
+            }),
+            created_at: session.created_at,
+            thread_id: None,
+            in_reply_to: None,
+            attempt: None,
+            correlation_id: Some(format!("child_completion:{child_id}")),
+        };
+        let replay = outcome("recovered-child", "old result ".repeat(150));
+        let first = outcome("first-child", "first result ".repeat(115));
+        let input =
+            SessionMessageEnvelope::user_input(session_id, "ordinary direction ".repeat(150));
+        let second = outcome("second-child", "second result ".repeat(107));
+        let deferred = outcome("deferred-child", "deferred result ".repeat(94));
+        let tail = outcome("later-child", "small result".into());
+        let size = |envelope: &SessionMessageEnvelope| serde_json::to_vec(envelope).unwrap().len();
+        let first_outcomes = size(&first) + size(&second);
+        assert!(first_outcomes + size(&tail) <= limit);
+        for envelope in [&replay, &input, &deferred] {
+            assert!(first_outcomes + size(envelope) > limit);
+        }
+
+        let queued = [&replay, &first, &input, &second, &deferred, &tail];
+        let messenger = agent.session_messenger().unwrap();
+        let inbox = messenger.inbox();
+        let mut generations = Vec::new();
+        for envelope in queued {
+            let policy = if envelope.kind == SessionMessageKind::ChildOutcome {
+                SessionActivationPolicy::RespectSpecificWait
+            } else {
+                SessionActivationPolicy::InterruptSpecificWait
+            };
+            let admission = messenger
+                .admit_with_activation_intent(envelope.clone(), policy, None)
+                .await
+                .unwrap();
+            generations.push(admission.delivery.generation);
+        }
+        // Recreate the persisted transcript and cursor before the exact ACK.
+        session.add_message(replay.to_provider_message().unwrap());
+        session
+            .session_inbox_admission_mut()
+            .record(replay.id.clone(), generations[0]);
+        agent.storage().save_session(&session).await.unwrap();
+        assert!(!inbox.was_admitted(session_id, &replay.id).await.unwrap());
+
+        let visible_ids = |request: usize| {
+            provider.0.lock().unwrap()[request]
+                .iter()
+                .filter(|message| queued.iter().any(|item| message.id == item.id.as_str()))
+                .map(|message| message.id.clone())
+                .collect::<Vec<_>>()
+        };
+        agent.run_session(&mut session).await.unwrap();
+        assert_eq!(provider.0.lock().unwrap().len(), 1);
+        assert_eq!(
+            visible_ids(0),
+            [&replay, &first, &input, &second].map(|item| item.id.to_string())
+        );
+        let snapshot = agent
+            .storage()
+            .load_session(session_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            snapshot
+                .session_inbox_admission()
+                .unwrap()
+                .last_admitted_sequence,
+            generations[3]
+        );
+        assert!(inbox.was_admitted(session_id, &replay.id).await.unwrap());
+        let backlog = inbox.inspect(session_id).await.unwrap();
+        assert_eq!(backlog.pending + backlog.claimed, 2);
+        assert_eq!(backlog.oldest_generation, Some(generations[4]));
+        assert!(backlog.activation_pending());
+        for item in [&deferred, &tail] {
+            assert!(!inbox.was_admitted(session_id, &item.id).await.unwrap());
+            assert!(snapshot
+                .messages
+                .iter()
+                .all(|message| message.id != item.id.as_str()));
+        }
+
+        agent
+            .run(&mut session, "Continue with the remaining results.")
+            .await
+            .unwrap();
+        assert_eq!(provider.0.lock().unwrap().len(), 2);
+        assert_eq!(visible_ids(1), queued.map(|item| item.id.to_string()));
+        let snapshot = agent
+            .storage()
+            .load_session(session_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let backlog = inbox.inspect(session_id).await.unwrap();
+        assert_eq!(backlog.pending + backlog.claimed, 0);
+        for item in queued {
+            assert!(inbox.was_admitted(session_id, &item.id).await.unwrap());
+            let mut matching = snapshot
+                .messages
+                .iter()
+                .filter(|message| message.id == item.id.as_str());
+            assert!(bamboo_domain::is_matching_session_message(
+                matching.next().unwrap(),
+                item
+            ));
+            assert!(matching.next().is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn explicit_upstream_retry_preserves_direct_execution_ownership() {
         let root = tempfile::tempdir().unwrap();
         let provider = Arc::new(RecordingProvider::default());

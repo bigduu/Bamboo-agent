@@ -8,6 +8,15 @@ impl Drop for ExecReleaseGate {
 
 #[tokio::test]
 async fn background_exec_terminal_result_is_durable_wakes_once_and_remains_pullable() {
+    assert_background_exec_terminal_delivery(false).await;
+}
+
+#[tokio::test]
+async fn missing_background_exec_wait_rearms_live_capture_on_periodic_sweep() {
+    assert_background_exec_terminal_delivery(true).await;
+}
+
+async fn assert_background_exec_terminal_delivery(repair_wait: bool) {
     let (temp, store, inbox, coordinator, reservations, launches) =
         completion_inbox_fixture().await;
     let gate = temp.path().join("exec-release");
@@ -37,17 +46,21 @@ async fn background_exec_terminal_result_is_durable_wakes_once_and_remains_pulla
     let handle = started["session_id"].as_str().unwrap().to_owned();
     let mut runtime = AgentRuntimeState::new("background-inbox-run");
     runtime.status = AgentStatusState::Suspended;
-    runtime.waiting_for_bash = Some(bamboo_domain::WaitingForBashState::for_bash(
-        vec![handle.clone()],
-        Utc::now(),
-    ));
+    let suspended_at = Utc::now();
+    if !repair_wait {
+        runtime.waiting_for_bash = Some(bamboo_domain::WaitingForBashState::for_bash(
+            vec![handle.clone()],
+            suspended_at,
+        ));
+    }
     runtime.suspension = Some(SuspensionState {
         reason: "waiting_for_bash".into(),
-        suspended_at: Utc::now(),
+        suspended_at,
         resumable: true,
         hook_point: None,
     });
     write_runtime_state(&mut session, &runtime);
+    session.set_last_run_status("suspended");
     session
         .metadata
         .insert("runtime.suspend_reason".into(), "waiting_for_bash".into());
@@ -55,10 +68,19 @@ async fn background_exec_terminal_result_is_durable_wakes_once_and_remains_pulla
         .metadata
         .insert("runtime.background_exec_id".into(), handle.clone());
     store.save_session(&session).await.unwrap();
-    let job =
-        bamboo_tools::tools::exec_command::reserve_background_job(&session.id, &handle).unwrap();
     assert!(coordinator.supports_background_exec());
-    coordinator.arrange_bound_exec_self_resume(job, &session);
+    if repair_wait {
+        coordinator.sweep_child_waits(&mut HashMap::new()).await;
+        let rearmed = store.load_session(&session.id).await.unwrap().unwrap();
+        let wait = read_runtime_state(&rearmed).waiting_for_bash.unwrap();
+        assert_eq!(wait.bash_ids, [handle.as_str()]);
+        assert_eq!(wait.registered_at, suspended_at);
+        assert_eq!(launches.load(Ordering::SeqCst), 0);
+    } else {
+        let job =
+            bamboo_tools::tools::exec_command::reserve_background_job(&session.id, &handle).unwrap();
+        coordinator.arrange_bound_exec_self_resume(job, &session);
+    }
     tokio::fs::write(&gate, b"release").await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         while inbox.inspect(&session.id).await.unwrap().pending == 0
@@ -177,6 +199,7 @@ struct BackgroundExecRecoveryLoadGate {
     inner: Arc<bamboo_storage::SessionStoreV2>,
     target: String,
     reads: AtomicUsize,
+    pause_on_read: usize,
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
     fail_locked_read: bool,
@@ -189,6 +212,7 @@ impl BackgroundExecRecoveryLoadGate {
         coordinator: Arc<ChildCompletionCoordinator>,
         store: &Arc<bamboo_storage::SessionStoreV2>,
         target: &str,
+        pause_on_read: usize,
         fail_locked_read: bool,
     ) -> (ChildCompletionCoordinator, Arc<Self>) {
         let mut coordinator = Arc::try_unwrap(coordinator).ok().unwrap();
@@ -196,6 +220,7 @@ impl BackgroundExecRecoveryLoadGate {
             inner: store.clone(),
             target: target.to_owned(),
             reads: AtomicUsize::new(0),
+            pause_on_read,
             entered: tokio::sync::Notify::new(),
             release: tokio::sync::Notify::new(),
             fail_locked_read,
@@ -215,8 +240,8 @@ impl BackgroundExecRecoveryLoadGate {
             }
         })
         .await
-        .expect("backstop reaches its second load");
-        assert_eq!(self.reads.load(Ordering::SeqCst), 2);
+        .expect("recovery reaches its guarded load");
+        assert_eq!(self.reads.load(Ordering::SeqCst), self.pause_on_read);
         assert!(session_resume_lock(&self.target).try_lock().is_err());
     }
 }
@@ -228,7 +253,9 @@ impl Storage for BackgroundExecRecoveryLoadGate {
     }
 
     async fn load_session(&self, id: &str) -> std::io::Result<Option<Session>> {
-        if id == self.target && self.reads.fetch_add(1, Ordering::SeqCst) == 1 {
+        if id == self.target
+            && self.reads.fetch_add(1, Ordering::SeqCst) + 1 == self.pause_on_read
+        {
             self.entered.notify_one();
             self.release.notified().await;
             if self.fail_locked_read {
@@ -271,6 +298,181 @@ fn saved_exec_wait(session_id: &str, handle: &str) -> (Session, AgentRuntimeStat
     (session, waiting)
 }
 
+fn bash_resume_notices(session: &Session) -> impl Iterator<Item = &Message> {
+    session.messages.iter().filter(|message| {
+        message.metadata.as_ref().is_some_and(|metadata| {
+            metadata[RUNTIME_RESUME_MESSAGE_KIND_KEY] == BASH_COMPLETION_RESUME_KIND
+        })
+    })
+}
+
+#[tokio::test]
+async fn missing_background_exec_wait_recovers_after_restart() {
+    assert_missing_background_wait_resumes_owned_root(true).await;
+}
+
+#[tokio::test]
+async fn missing_background_wait_without_handle_resumes_owned_root() {
+    assert_missing_background_wait_resumes_owned_root(false).await;
+}
+
+async fn assert_missing_background_wait_resumes_owned_root(saved_handle: bool) {
+    use bamboo_domain::ActorActivationFinish;
+
+    let (_temp, store, inbox, coordinator, provider) = actor_exec_fixture().await;
+    let handle = "missing-exec-wait-after-restart";
+    let (mut session, mut runtime) = saved_exec_wait("restart-missing-background-wait", handle);
+    runtime.waiting_for_bash = None;
+    if !saved_handle {
+        session.metadata.remove("runtime.background_exec_id");
+        runtime.suspension.as_mut().unwrap().suspended_at -= chrono::Duration::minutes(1);
+    }
+    session.set_host_run_id(&runtime.run_id);
+    session.title_generated = true;
+    session.add_message(Message::user("Continue after the background command."));
+    session.add_message(Message::assistant("The command is being monitored.", None));
+    write_runtime_state(&mut session, &runtime);
+    store.save_session(&session).await.unwrap();
+    let mut prior = coordinator
+        .agent
+        .persistence()
+        .bind_root_actor_execution(&session, &runtime.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    prior
+        .directory
+        .finish_activation(&prior.owner.fence, Utc::now(), ActorActivationFinish::Succeeded)
+        .await
+        .unwrap();
+    prior.disarm_abandonment();
+    let mut events = coordinator.get_or_create_event_sender(&session.id).await.subscribe();
+
+    coordinator.reconcile_orphans_at_boot().await;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if matches!(events.recv().await.unwrap(), AgentEvent::Token { content } if content == "done") {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the original Root continues through its actual owned provider");
+    wait_for_actor_startup_to_settle(&coordinator, &session.id).await;
+    coordinator.sweep_child_waits(&mut HashMap::new()).await;
+    let recovered = store.load_session(&session.id).await.unwrap().unwrap();
+    assert_eq!(recovered.created_at, session.created_at);
+    assert!(read_runtime_state(&recovered).waiting_for_bash.is_none());
+    assert!(!recovered.metadata.contains_key("runtime.suspend_reason"));
+    assert!(!recovered.metadata.contains_key("runtime.background_exec_id"));
+    let mut notices = bash_resume_notices(&recovered);
+    let notice = notices.next().expect("one recovery notice");
+    assert!(notices.next().is_none());
+    assert_eq!(notice.content.contains(handle), saved_handle);
+    assert!(notice.content.contains("Completion is not confirmed"));
+    {
+        let calls = provider.0.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].contains(&notice.id));
+    }
+    assert_eq!(inbox.inspect(&session.id).await.unwrap().pending, 0);
+}
+
+#[tokio::test]
+async fn missing_background_wait_without_handles_releases_after_grace() {
+    let (_temp, store, inbox, coordinator, _, _) = completion_inbox_fixture().await;
+    let (mut session, mut runtime) = saved_exec_wait("wait-without-saved-handle", "unused");
+    runtime.waiting_for_bash = None;
+    runtime.suspension = None;
+    session.metadata.remove("runtime.background_exec_id");
+    write_runtime_state(&mut session, &runtime);
+    store.save_session(&session).await.unwrap();
+
+    coordinator.reconcile_orphans_at_boot().await;
+    let still_parked = store.load_session(&session.id).await.unwrap().unwrap();
+    assert_eq!(
+        still_parked.metadata["runtime.suspend_reason"],
+        "waiting_for_bash"
+    );
+    assert!(still_parked.messages.is_empty());
+
+    session.updated_at -= chrono::Duration::minutes(1);
+    store.save_session(&session).await.unwrap();
+    let mut wait_states = HashMap::new();
+    coordinator.sweep_child_waits(&mut wait_states).await;
+    coordinator.sweep_child_waits(&mut wait_states).await;
+
+    let recovered = store.load_session(&session.id).await.unwrap().unwrap();
+    assert_eq!(recovered.created_at, session.created_at);
+    assert!(read_runtime_state(&recovered).waiting_for_bash.is_none());
+    assert!(!recovered.metadata.contains_key("runtime.suspend_reason"));
+    let mut notices = bash_resume_notices(&recovered);
+    let notice = notices.next().expect("one recovery notice");
+    assert!(notice.content.contains("Completion is not confirmed"));
+    assert!(notices.next().is_none());
+    assert_eq!(inbox.inspect(&session.id).await.unwrap().pending, 0);
+}
+
+#[tokio::test]
+async fn missing_background_exec_wait_respects_durable_stop_intent() {
+    let (_temp, store, inbox, coordinator, _, launches) = completion_inbox_fixture().await;
+    let handle = "stopped-exec-with-missing-wait";
+    let (session, mut runtime) = saved_exec_wait("stop-with-missing-background-wait", handle);
+    store.save_session(&session).await.unwrap();
+    assert_eq!(
+        coordinator.stop_background_exec(&session.id, handle).await.unwrap(),
+        BackgroundExecStopOutcome::Unconfirmed
+    );
+    let mut pending = store.load_session(&session.id).await.unwrap().unwrap();
+    runtime.waiting_for_bash = None;
+    write_runtime_state(&mut pending, &runtime);
+    store.save_session(&pending).await.unwrap();
+
+    coordinator.reconcile_orphans_at_boot().await;
+    coordinator.sweep_child_waits(&mut HashMap::new()).await;
+
+    let latest = store.load_session(&session.id).await.unwrap().unwrap();
+    assert!(has_background_exec_stop(&latest, handle));
+    assert!(read_runtime_state(&latest).waiting_for_bash.is_none());
+    assert!(bash_resume_notices(&latest).next().is_none());
+    assert_eq!(inbox.inspect(&session.id).await.unwrap().pending, 0);
+    assert_eq!(launches.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn missing_background_exec_wait_yields_to_foreground_admitted_during_repair_load() {
+    let (_temp, store, inbox, coordinator, _, launches) = completion_inbox_fixture().await;
+    let (mut session, mut runtime) = saved_exec_wait("foreground-while-repair-loads", "saved-exec");
+    runtime.waiting_for_bash = None;
+    write_runtime_state(&mut session, &runtime);
+    store.save_session(&session).await.unwrap();
+    let (mut coordinator, gate) =
+        BackgroundExecRecoveryLoadGate::install(coordinator, &store, &session.id, 1, false);
+    coordinator.persistence = Arc::new(LockedSessionStore::new(gate.clone()));
+
+    let recovery = coordinator.restore_missing_bash_wait(&session, &runtime);
+    tokio::pin!(recovery);
+    gate.wait_for_locked_load(recovery.as_mut()).await;
+    let sender = coordinator.get_or_create_event_sender(&session.id).await;
+    let SessionExecutionReserveOutcome::Reserved(foreground) =
+        coordinator.reserve_session_execution(&session.id, &sender).await
+    else {
+        panic!("the foreground execution reserves before the old wait's repair writes");
+    };
+    gate.release.notify_one();
+    tokio::time::timeout(EXEC_RECOVERY_TEST_WAIT, &mut recovery)
+        .await
+        .unwrap();
+
+    let saved = store.load_session(&session.id).await.unwrap().unwrap();
+    assert!(read_runtime_state(&saved).waiting_for_bash.is_none());
+    assert!(bash_resume_notices(&saved).next().is_none());
+    assert!(coordinator.sessions.get(&session.id).is_none());
+    assert_eq!(inbox.inspect(&session.id).await.unwrap().pending, 0);
+    assert_eq!(launches.load(Ordering::SeqCst), 0);
+    foreground.abandon().await;
+}
+
 #[tokio::test]
 async fn background_exec_recovery_retains_wake_when_foreground_enters_between_checks() {
     assert_recovery_survives_foreground(false).await;
@@ -287,7 +489,7 @@ async fn assert_recovery_survives_foreground(fail_locked_read: bool) {
     let (mut session, waiting) = saved_exec_wait("recovered-background-exec", handle);
     store.save_session(&session).await.unwrap();
     let (coordinator, gate) =
-        BackgroundExecRecoveryLoadGate::install(coordinator, &store, &session.id, fail_locked_read);
+        BackgroundExecRecoveryLoadGate::install(coordinator, &store, &session.id, 2, fail_locked_read);
 
     // Poll the real backstop inline so a failed assertion also cancels it.
     let recovery = coordinator.bash_self_resume(
@@ -393,7 +595,7 @@ async fn background_exec_recovery_ignores_replaced_wait_or_session_with_same_han
         let original_birth = session.created_at;
         let expected_wait = runtime.waiting_for_bash.clone().unwrap();
         let (coordinator, gate) =
-            BackgroundExecRecoveryLoadGate::install(coordinator, &store, &session.id, false);
+            BackgroundExecRecoveryLoadGate::install(coordinator, &store, &session.id, 2, false);
         let recovery = coordinator.bash_self_resume(
             session.id.clone(),
             expected_wait.bash_ids.clone(),
@@ -1455,6 +1657,237 @@ async fn background_exec_owned_actor_preserves_native_human_receipt_selection() 
         .await
         .unwrap();
     binding.disarm_abandonment();
+}
+
+fn saved_child_suspension_without_wait(id: &str, hook_point: Option<&str>) -> Session {
+    let mut session = Session::new(id, "model");
+    session.title_generated = true;
+    session.add_message(Message::user("Follow up on the delegated work."));
+    session.add_message(Message::assistant("I am waiting for the child session.", None));
+    let suspended_at = Utc::now() - chrono::Duration::minutes(2);
+    let mut state = AgentRuntimeState::new(format!("prior-{id}"));
+    state.status = AgentStatusState::Suspended;
+    state.suspension = hook_point.map(|hook_point| SuspensionState {
+        reason: "waiting_for_children".into(),
+        suspended_at,
+        resumable: true,
+        hook_point: Some(hook_point.into()),
+    });
+    write_runtime_state(&mut session, &state);
+    session.set_last_run_status("suspended");
+    session
+        .metadata
+        .insert("runtime.suspend_reason".into(), "waiting_for_children".into());
+    session.updated_at = suspended_at;
+    session
+}
+
+#[tokio::test]
+async fn watchdog_recovers_missing_child_wait_on_owned_root() {
+    use bamboo_domain::{ActorActivationFinish, ChildWaitExpiry, CommittedChildWaitExpiry};
+
+    let (_temp, store, inbox, coordinator, provider) = actor_exec_fixture().await;
+    let cases = [
+        ("after-tool", Some("AfterToolExecution")),
+        ("after-child", Some("ChildCompletion")),
+        ("legacy-reason", None),
+    ];
+    for (index, (name, hook_point)) in cases.into_iter().enumerate() {
+        let mut root = saved_child_suspension_without_wait(&format!("missing-child-wait-{name}"), hook_point);
+        let state = read_runtime_state(&root);
+        if name == "after-child" {
+            // The ordinary runner can reuse the same runtime ID in a later
+            // suspension. Model the retained disposition of an earlier wait.
+            let old_wait = WaitingForChildrenState::for_children(
+                vec!["prior-child".into()],
+                ChildWaitPolicy::All,
+                Utc::now() - chrono::Duration::hours(7),
+            );
+            let old_expiry = ChildWaitExpiry::observe(&root, &state, "prior-actor".into(), old_wait).unwrap();
+            let old_input = old_expiry.envelope(&root.id).unwrap();
+            let receipt = bamboo_domain::SessionInboxReceipt { id: old_input.id.clone(), generation: 1 };
+            root.metadata.insert(bamboo_domain::CHILD_WAIT_EXPIRY_RECEIPT_KEY.into(),
+                serde_json::to_string(&CommittedChildWaitExpiry::new(old_expiry, &receipt)).unwrap());
+            assert!(CommittedChildWaitExpiry::from_session(&root).is_some());
+            assert!(!CommittedChildWaitExpiry::matches_input(&root, &old_input, receipt.generation));
+        }
+        store.save_session(&root).await.unwrap();
+        if hook_point.is_some() {
+            let mut prior = coordinator
+                .agent
+                .persistence()
+                .bind_root_actor_execution(&root, &state.run_id)
+                .await
+                .unwrap()
+                .unwrap();
+            prior
+                .directory
+                .finish_activation(&prior.owner.fence, Utc::now(), ActorActivationFinish::Succeeded)
+                .await
+                .unwrap();
+            prior.disarm_abandonment();
+        }
+        let child_id = format!("{name}-child");
+        let mut child = Session::new_child(&child_id, &root.id, "model", "Child");
+        child.set_last_run_status("skipped");
+        store.save_session(&child).await.unwrap();
+        let mut events = coordinator.get_or_create_event_sender(&root.id).await.subscribe();
+
+        coordinator.sweep_child_waits(&mut HashMap::new()).await;
+        let saved = store.load_session(&root.id).await.unwrap().unwrap();
+        let mut notices = saved.messages.iter().filter(|message| {
+            message.content.contains("saved child wait is missing")
+        });
+        let notice = notices.next().unwrap_or_else(|| {
+            panic!("the watchdog persists an outcome-unknown continuation for {name}")
+        });
+        assert!(notices.next().is_none());
+        assert_eq!(saved.created_at, root.created_at);
+        assert!(!saved.metadata.contains_key("runtime.suspend_reason"));
+        assert!(CommittedChildWaitExpiry::from_session(&saved).is_none());
+        assert!(read_runtime_state(&saved).waiting_for_children.is_none());
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                if matches!(events.recv().await.unwrap(), AgentEvent::Token { content } if content == "done") {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the original Root continues through its actual owned provider");
+        wait_for_actor_startup_to_settle(&coordinator, &root.id).await;
+
+        coordinator.sweep_child_waits(&mut HashMap::new()).await;
+        {
+            let calls = provider.0.lock().unwrap();
+            assert_eq!(calls.len(), index + 1);
+            assert!(calls[index].contains(&notice.id));
+        }
+        let saved_child = store.load_session(&child_id).await.unwrap().unwrap();
+        assert_eq!(saved_child.last_run_status().as_deref(), Some("skipped"));
+        assert!(saved_child.messages.is_empty());
+        assert_eq!(inbox.inspect(&root.id).await.unwrap().pending, 0);
+    }
+}
+
+#[tokio::test]
+async fn watchdog_leaves_fresh_and_gated_missing_child_waits_suspended() {
+    let (_temp, store, _, coordinator, provider) = actor_exec_fixture().await;
+    for reason in ["fresh", "nonresumable", "different-hook", "awaiting-user"] {
+        let mut root = saved_child_suspension_without_wait(reason, Some("AfterToolExecution"));
+        let mut state = read_runtime_state(&root);
+        let suspension = state.suspension.as_mut().unwrap();
+        match reason {
+            "fresh" => suspension.suspended_at = Utc::now(),
+            "nonresumable" => suspension.resumable = false,
+            "different-hook" => suspension.hook_point = Some("BeforeRound".into()),
+            "awaiting-user" => root.set_pending_question(
+                "question".into(),
+                "AskUserQuestion".into(),
+                "What should happen next?".into(),
+                Vec::new(),
+                true,
+            ),
+            _ => unreachable!(),
+        }
+        write_runtime_state(&mut root, &state);
+        store.save_session(&root).await.unwrap();
+
+        coordinator.sweep_one_suspended_session(&root.id, None).await;
+        let saved = store.load_session(&root.id).await.unwrap().unwrap();
+        assert_eq!(saved.last_run_status().as_deref(), Some("suspended"), "{reason}");
+        assert_eq!(saved.messages.len(), root.messages.len(), "{reason}");
+        assert_eq!(read_runtime_state(&saved).suspension, state.suspension, "{reason}");
+    }
+    assert!(provider.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn watchdog_expires_an_armed_wait_owned_by_the_saved_root_actor() {
+    use bamboo_domain::{ActorActivationFinish, CommittedChildWaitExpiry};
+
+    let (_temp, store, inbox, coordinator, provider) = actor_exec_fixture().await;
+    for superseded in [false, true] {
+        let mut root = Session::new(format!("ordinary-armed-expiry-{superseded}"), "model");
+        root.title_generated = true;
+        root.add_message(Message::user("Follow up on the delegated work."));
+        root.add_message(Message::assistant("I am waiting for the child session.", None));
+        store.save_session(&root).await.unwrap();
+
+        let child_id = format!("persisted-child-{superseded}");
+        let mut child = Session::new_child(&child_id, &root.id, "model", "Child");
+        child.set_last_run_status("running");
+        store.save_session(&child).await.unwrap();
+        let actor_run = uuid::Uuid::new_v4().to_string();
+        let mut prior = coordinator.agent.persistence()
+            .bind_root_actor_execution(&root, &actor_run).await.unwrap().unwrap();
+        let mut runtime = AgentRuntimeState::new(&root.id);
+        let wait = WaitingForChildrenState::for_children(vec![child_id.clone()], ChildWaitPolicy::All,
+            Utc::now() - chrono::Duration::hours(7));
+        runtime.status = AgentStatusState::Suspended;
+        runtime.suspension = Some(SuspensionState {
+            reason: "waiting_for_children".into(),
+            suspended_at: wait.registered_at,
+            resumable: true,
+            hook_point: Some("AfterToolExecution".into()),
+        });
+        runtime.waiting_for_children = Some(wait.clone());
+        write_runtime_state(&mut root, &runtime);
+        root.set_last_run_status("suspended");
+        root.metadata.insert("runtime.suspend_reason".into(), "waiting_for_children".into());
+        prior.persistence.save_runtime_session(&mut root).await.unwrap();
+        prior.directory.finish_root_activation_observed(
+            &prior.owner, Utc::now(), ActorActivationFinish::Succeeded, None,
+        ).await.unwrap();
+        prior.disarm_abandonment();
+        root = store.load_session(&root.id).await.unwrap().unwrap();
+        assert_eq!(prior.owner.fence.run_id, actor_run);
+        assert_ne!(actor_run, runtime.run_id);
+        assert!(bamboo_storage::SessionStoreV2::root_runtime_matches_activation(&root, &prior.owner.fence).unwrap());
+
+        if superseded {
+            // A later Actor with the old logic's matching runtime ID
+            // never persisted this suspension.
+            let mut later = coordinator.agent.persistence()
+                .bind_root_actor_execution(&root, &runtime.run_id).await.unwrap().unwrap();
+            later.directory.finish_activation(&later.owner.fence, Utc::now(), ActorActivationFinish::Succeeded)
+                .await.unwrap();
+            later.disarm_abandonment();
+        }
+
+        let mut events = coordinator.get_or_create_event_sender(&root.id).await.subscribe();
+        coordinator.sweep_one_suspended_session(&root.id, None).await;
+        let saved = store.load_session(&root.id).await.unwrap().unwrap();
+        if superseded {
+            assert_eq!(read_runtime_state(&saved).waiting_for_children, Some(wait));
+            assert!(CommittedChildWaitExpiry::from_session(&saved).is_none());
+            assert_eq!(inbox.inspect(&root.id).await.unwrap().pending, 0);
+            assert_eq!(provider.0.lock().unwrap().len(), 1);
+            continue;
+        }
+        let committed = CommittedChildWaitExpiry::from_session(&saved)
+            .expect("the Actor owning this armed wait authorizes its expiry");
+        assert_eq!(committed.expiry.actor_activation_id, prior.owner.fence.activation_id);
+        assert!(read_runtime_state(&saved).waiting_for_children.is_none());
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                if matches!(events.recv().await.unwrap(), AgentEvent::Token { content } if content == "done") {
+                    break;
+                }
+            }
+        }).await.expect("the ordinary Root continues through the owned provider");
+        wait_for_actor_startup_to_settle(&coordinator, &root.id).await;
+        coordinator.sweep_child_waits(&mut HashMap::new()).await;
+        {
+            let calls = provider.0.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert!(calls[0].iter().any(|id| id == committed.receipt().id.as_str()));
+        }
+        let saved_child = store.load_session(&child_id).await.unwrap().unwrap();
+        assert_eq!(saved_child.last_run_status().as_deref(), Some("running"));
+        assert!(saved_child.messages.is_empty());
+        assert_eq!(inbox.inspect(&root.id).await.unwrap().pending, 0);
+    }
 }
 
 #[tokio::test]

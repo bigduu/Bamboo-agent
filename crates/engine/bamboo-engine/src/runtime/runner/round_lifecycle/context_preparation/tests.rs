@@ -350,6 +350,8 @@ use bamboo_llm::{LLMChunk, LLMError};
 use futures::stream;
 use tokio::sync::mpsc;
 
+mod tool_output_pruning;
+
 fn isolate_prompt_safe_env_cache() -> MutexGuard<'static, ()> {
     let guard = crate::runtime::tests::env_cache_lock_acquire();
     let empty_data_dir = tempfile::tempdir().expect("temp dir for empty config");
@@ -741,6 +743,7 @@ fn retrieval_window_config(persistence: Arc<dyn RuntimeSessionPersistence>) -> A
             strategy: ContextManagementStrategy::RetrievalWindow,
             trigger_usage_ratio: 0.45,
             target_usage_ratio: 0.30,
+            prune_old_tool_outputs: false,
             retrieval_window: RetrievalWindowContextConfig {
                 min_recent_user_turns: 2,
                 trigger_usage_ratio: 0.45,
@@ -2524,6 +2527,131 @@ async fn prepare_round_context_refits_for_provider_visible_tool_schemas() {
 
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
+async fn protected_history_omission_reaches_provider_after_refit_without_history_tool() {
+    use super::super::stream_execution::{
+        execute_llm_stream, project_request_usage, LlmStreamFrame,
+    };
+    use bamboo_compression::preparation::is_protected_history_omission_notice;
+
+    let _env_lock = isolate_prompt_safe_env_cache();
+    let mut session = Session::new("protected-history-refit", "test-model");
+    let system = Message::system("system");
+    let original = Message::user("Original scope and supporting material. ".repeat(1_600));
+    let prior_answer = Message::assistant("A retained earlier conclusion. ".repeat(320), None);
+    let current = Message::user("Continue with the next item.");
+    let counter = TiktokenTokenCounter::default();
+    let input_limit = counter
+        .count_message(&system)
+        .saturating_add(counter.count_message(&prior_answer))
+        .saturating_add(counter.count_message(&current))
+        .saturating_add(64);
+    let budget =
+        TokenBudget::with_safety_margin(input_limit + 128, 128, BudgetStrategy::default(), 0);
+    session.messages = vec![
+        system,
+        original.clone(),
+        prior_answer.clone(),
+        current.clone(),
+    ];
+    let stored_messages = serde_json::to_vec(&session.messages).unwrap();
+    let config = AgentLoopConfig {
+        model_name: Some("test-model".into()),
+        system_prompt: Some("system".into()),
+        ..Default::default()
+    };
+    let (llm, requests) = prompt_capture_llm();
+    let initial = super::fit_context(&session, &config, &budget, &counter, 0).unwrap();
+    assert!(initial.compressed_message_ids.contains(&original.id));
+    assert!(initial
+        .messages
+        .iter()
+        .any(|message| message.id == prior_answer.id));
+    let notice_id = initial
+        .messages
+        .iter()
+        .find(|message| is_protected_history_omission_notice(message))
+        .unwrap()
+        .id
+        .clone();
+    let projected = project_request_usage(&session, &initial, &config, &[], "test-model", &llm)
+        .await
+        .unwrap();
+    assert!(projected.input_tokens > input_limit, "{projected:?}");
+
+    let fixed = projected
+        .input_tokens
+        .saturating_sub(projected.prepared_message_input_tokens);
+    let refitted = super::refit_transformed_context(
+        &session,
+        &config,
+        initial,
+        &budget,
+        &super::ProviderPreparedTokenCounter(&counter),
+        fixed,
+    )
+    .unwrap();
+    assert!(refitted.compressed_message_ids.contains(&original.id));
+    assert!(refitted.compressed_message_ids.contains(&prior_answer.id));
+    let (event_tx, _event_rx) = mpsc::channel(32);
+    execute_llm_stream(
+        &mut session,
+        &config,
+        &llm,
+        &refitted,
+        &[],
+        &LlmStreamFrame {
+            provider_default_output: false,
+            event_tx: &event_tx,
+            cancel_token: &tokio_util::sync::CancellationToken::new(),
+            session_id: "protected-history-refit",
+            model: "test-model",
+            provider_name: None,
+            provider_type: None,
+            reasoning_effort: None,
+            output_limit_recovery: None,
+            budget: &budget,
+            observation_progress_hint: None,
+            prompt_memory_exposure: None,
+        },
+    )
+    .await
+    .expect("the exact refit should allow provider dispatch");
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let messages = &requests[0];
+    let notice_positions: Vec<_> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| {
+            message
+                .content
+                .contains("Key messages omitted by the model input limit")
+        })
+        .collect();
+    assert_eq!(notice_positions.len(), 1);
+    let (notice_index, notice) = notice_positions[0];
+    assert_eq!(notice.id, notice_id);
+    assert_eq!(notice.role, Role::User);
+    let current_index = messages
+        .iter()
+        .position(|message| message.id == current.id)
+        .unwrap();
+    assert!(notice_index < current_index);
+    assert!(messages.iter().all(|message| {
+        message.id != original.id
+            && message.id != prior_answer.id
+            && !message
+                .content
+                .contains("On-demand trimmed history reference")
+    }));
+    assert_eq!(
+        stored_messages,
+        serde_json::to_vec(&session.messages).unwrap()
+    );
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
 async fn prepare_round_context_auto_compresses_when_hard_limit_truncation_pressure_is_high() {
     let _env_lock = isolate_prompt_safe_env_cache();
     let mut session = Session::new("session-cp-2", "test-model");
@@ -4036,6 +4164,7 @@ fn retrieval_window_capped_trigger_stays_above_capped_target() {
             strategy: ContextManagementStrategy::RetrievalWindow,
             trigger_usage_ratio: 0.95,
             target_usage_ratio: 0.90,
+            prune_old_tool_outputs: false,
             retrieval_window: RetrievalWindowContextConfig {
                 target_usage_ratio: 0.90,
                 trigger_usage_ratio: 0.95,
