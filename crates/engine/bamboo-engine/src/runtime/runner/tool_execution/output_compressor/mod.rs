@@ -493,6 +493,11 @@ pub(super) async fn maybe_compress(
         Ok(ref mut result) => result,
         Err(_) => return outcome, // error path — never compress
     };
+    // Preserve the pending request that clarification and replay consume. The
+    // tool has yet to produce the output governed by this token cap.
+    if super::clarification::is_legacy_permission_pause(result) {
+        return outcome;
+    }
 
     let scenario = detect_scenario(tool_name, args_json);
     if !reads_history_slice && scenario != OutputScenario::PassThrough {

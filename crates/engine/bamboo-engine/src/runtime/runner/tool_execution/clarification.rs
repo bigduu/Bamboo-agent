@@ -27,6 +27,15 @@ pub(super) fn requires_suspension(tool_call: &ToolCall, result: &ToolResult) -> 
     should_handle_user_question_tool(tool_call, result)
 }
 
+pub(super) fn is_legacy_permission_pause(result: &ToolResult) -> bool {
+    result.success
+        && result.display_preference.as_deref() == Some("request_permissions")
+        && serde_json::from_str::<serde_json::Value>(&result.result).is_ok_and(|payload| {
+            payload.get("status").and_then(serde_json::Value::as_str)
+                == Some("awaiting_permission_approval")
+        })
+}
+
 fn stable_plan_hash(plan: &str) -> String {
     let mut hasher = DefaultHasher::new();
     plan.hash(&mut hasher);
