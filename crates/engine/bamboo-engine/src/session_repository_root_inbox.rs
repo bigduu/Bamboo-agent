@@ -1,9 +1,9 @@
 //! A bounded provider-boundary consumer for ordinary Root inputs.
 use super::*;
 use bamboo_domain::{
-    ActorActivationStatus, RootActorRuntimeWrite, RootInboxAdmission, SessionActivationPolicy,
-    SessionInboxConsumerId, SessionInboxError, SessionInboxLeaseRequest, SessionInboxOwnedClaim,
-    SessionInboxPort, SessionInboxReceipt, SessionRuntimeStartup,
+    ActorActivation, ActorActivationStatus, RootActorRuntimeWrite, RootInboxAdmission,
+    SessionActivationPolicy, SessionInboxConsumerId, SessionInboxError, SessionInboxLeaseRequest,
+    SessionInboxOwnedClaim, SessionInboxPort, SessionInboxReceipt, SessionRuntimeStartup,
 };
 use bamboo_storage::ChildOutcomeBudget;
 use std::io;
@@ -33,22 +33,33 @@ impl Drop for PendingClaim {
     }
 }
 
-pub(super) async fn lease_request(
+async fn observe_inbox_owner(
     directory: &dyn bamboo_domain::ActorDirectoryPort,
     owner: &RootActorRuntimeWrite,
-    consumer: &SessionInboxConsumerId,
-) -> io::Result<SessionInboxLeaseRequest> {
+) -> io::Result<ActorActivation> {
+    // Preserve the directory's canonical metadata/lineage observation before
+    // admission, even at an empty provider boundary. The physical Inbox
+    // writer independently proves the owner before starting a claim lease.
     let current = directory
         .inspect_actor(&owner.fence.actor_id)
         .await
         .map_err(io::Error::other)?
         .activation
         .ok_or_else(|| io::Error::other("Root has no current activation"))?;
+    if current.fence() != owner.fence || current.status != ActorActivationStatus::Running {
+        return Err(io::Error::other("Root Inbox activation is lost or expired"));
+    }
+    Ok(current)
+}
+
+pub(super) async fn lease_request(
+    directory: &dyn bamboo_domain::ActorDirectoryPort,
+    owner: &RootActorRuntimeWrite,
+    consumer: &SessionInboxConsumerId,
+) -> io::Result<SessionInboxLeaseRequest> {
+    let current = observe_inbox_owner(directory, owner).await?;
     let now = chrono::Utc::now();
-    if current.fence() != owner.fence
-        || current.status != ActorActivationStatus::Running
-        || current.lease_expires_at <= now
-    {
+    if current.lease_expires_at <= now {
         return Err(io::Error::other("Root Inbox activation is lost or expired"));
     }
     Ok(SessionInboxLeaseRequest {
@@ -121,7 +132,6 @@ impl SessionRepository {
                 .admit_one_root_input(
                     session,
                     inbox.clone(),
-                    owner,
                     &consumer,
                     selection,
                     outcome_budget.as_mut(),
@@ -185,7 +195,6 @@ impl SessionRepository {
             .admit_one_root_input(
                 &mut selected,
                 inbox,
-                owner,
                 &SessionInboxConsumerId::new(),
                 RootInputSelection::Runtime(&startup.receipt),
                 None,
@@ -206,11 +215,15 @@ impl SessionRepository {
         &self,
         session: &mut Session,
         inbox: Arc<dyn SessionInboxPort>,
-        owner: &RootActorRuntimeWrite,
         consumer: &SessionInboxConsumerId,
         selection: RootInputSelection<'_>,
         outcome_budget: Option<&mut ChildOutcomeBudget>,
     ) -> io::Result<InputAdmission> {
+        let (directory, owner) = self
+            .root_actor_owner
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Inbox admission requires an owned Root"))?;
+        observe_inbox_owner(directory.as_ref(), owner).await?;
         let run_id = &owner.fence.run_id;
         let receipt = selection.receipt();
         let mut claim = inbox
