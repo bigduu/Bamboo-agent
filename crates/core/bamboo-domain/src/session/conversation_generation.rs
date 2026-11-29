@@ -8,6 +8,9 @@ use sha2::{Digest, Sha256};
 
 use super::{ConversationResetState, Session, SessionKind};
 
+/// Main-owned marker. The legacy clear path changes it with the transcript.
+pub const SIDE_CHAT_CLEAR_EPOCH_KEY: &str = "side_chat_clear_epoch";
+
 /// Host-local data captured from the original caller. This is not serializable,
 /// is not a grant and is never refreshed from a new Actor lease. Identity and
 /// caller authority remain independently checked by their existing boundaries.

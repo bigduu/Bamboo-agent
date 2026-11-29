@@ -1299,7 +1299,12 @@ impl FileSessionInbox {
         {
             return Ok(Read::CaughtUp);
         }
-        let result = fact.result.as_ref().filter(|result| {
+        let result = if notifying_input.is_some() {
+            fact.material_notification_result(root)
+        } else {
+            fact.result.clone()
+        };
+        let result = result.as_ref().filter(|result| {
             **result != bamboo_domain::SupervisedRootOutcomeResult::InterruptedUnknown
         });
         let blocker = after_blocker_cursor.and_then(|cursor| {

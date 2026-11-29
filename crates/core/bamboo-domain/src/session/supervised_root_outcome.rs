@@ -9,10 +9,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{
-    ActorActivationFence, Message, MessagePhase, ResponseOccurrence, Role, Session,
-    SessionActivationPolicy, SessionInboxActivationIntent, SessionInboxReceipt, SessionKind,
-    SessionMessageBody, SessionMessageEnvelope, SessionMessageId, SessionMessageKind,
-    SupervisorReference,
+    ActorActivationFence, BackgroundExecStopReceipt, Message, MessagePhase, ResponseOccurrence,
+    Role, Session, SessionActivationPolicy, SessionInboxActivationIntent, SessionInboxReceipt,
+    SessionKind, SessionMessageBody, SessionMessageEnvelope, SessionMessageId, SessionMessageKind,
+    SupervisorReference, BACKGROUND_EXEC_STOP_RECEIPT_PREFIX,
 };
 use crate::SupervisorCurrentUserTarget;
 
@@ -670,6 +670,25 @@ pub struct SupervisedRootOutcomeFact {
 }
 
 impl SupervisedRootOutcomeFact {
+    /// Project the confirmed Stop of a monitored wait as a cancellation for
+    /// its managed subscription. The runner's original suspension stays recorded.
+    pub fn material_notification_result(
+        &self,
+        session: &Session,
+    ) -> Option<SupervisedRootOutcomeResult> {
+        let result = self.result.as_ref()?;
+        if *result == SupervisedRootOutcomeResult::Suspended
+            && BackgroundExecStopReceipt::confirms_run(
+                session,
+                &self.run_id,
+                self.conversation_reset_sha256.as_deref(),
+            )
+        {
+            return Some(SupervisedRootOutcomeResult::Cancelled);
+        }
+        Some(result.clone())
+    }
+
     pub fn handoff_format(
         &self,
         input: &SupervisedRootOutcomeInput,
@@ -970,6 +989,44 @@ impl SupervisedRootOutcomes {
                 })
                 .map(|input| input.receipt_id.to_string())
         }
+    }
+
+    /// A confirmed Stop adds material evidence to an existing Run. Use a new
+    /// discovery identity even when the original wait's hint was retired.
+    pub fn material_source_hint(&self, session: &Session) -> Option<String> {
+        let base = self
+            .facts
+            .iter()
+            .rev()
+            .find_map(|fact| self.material_hint_for(fact))?;
+        if !session
+            .metadata
+            .keys()
+            .any(|key| key.starts_with(BACKGROUND_EXEC_STOP_RECEIPT_PREFIX))
+        {
+            return Some(base);
+        }
+        let stopped: Vec<_> = self
+            .facts
+            .iter()
+            .filter(|fact| {
+                fact.result == Some(SupervisedRootOutcomeResult::Suspended)
+                    && fact.material_notification_result(session)
+                        == Some(SupervisedRootOutcomeResult::Cancelled)
+                    && self.material_inputs(fact).next().is_some()
+            })
+            .map(|fact| (fact.sequence, fact.run_id.as_str()))
+            .collect();
+        if stopped.is_empty() {
+            return Some(base);
+        }
+        Some(
+            SessionMessageId::stable(
+                "managed-root-background-stop-hint:v1",
+                &serde_json::json!([base, stopped]),
+            )
+            .to_string(),
+        )
     }
 
     pub fn new(

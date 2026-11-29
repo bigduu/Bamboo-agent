@@ -6293,11 +6293,7 @@ impl SessionStoreV2 {
             .as_ref()?
             .supervised_root_outcomes
             .as_ref()?;
-        outcomes
-            .facts
-            .iter()
-            .rev()
-            .find_map(|fact| outcomes.material_hint_for(fact))
+        outcomes.material_source_hint(session)
     }
 
     async fn project_index_entry(

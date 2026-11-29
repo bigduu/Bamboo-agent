@@ -787,8 +787,7 @@ pub(crate) fn adopt_durable_tagged_child_wait(
     Some(registered_at)
 }
 
-/// Per-command stop receipts are owned by the background Stop transaction.
-pub const BACKGROUND_EXEC_STOP_RECEIPT_PREFIX: &str = "runtime.background_exec_stop.";
+pub use bamboo_domain::BACKGROUND_EXEC_STOP_RECEIPT_PREFIX;
 
 /// The handoff notice and wait are committed together. Once that notice exists
 /// in durable history, the monitor owns later clears of that exact wait. A

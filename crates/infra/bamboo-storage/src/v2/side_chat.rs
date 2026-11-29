@@ -1,9 +1,8 @@
 use super::*;
+pub use bamboo_domain::SIDE_CHAT_CLEAR_EPOCH_KEY;
 use serde::de::DeserializeOwned;
 
 pub(super) const SIDE_CHAT_FILE: &str = "side-chat.json";
-/// Main-owned marker. The legacy clear path changes it with the transcript.
-pub const SIDE_CHAT_CLEAR_EPOCH_KEY: &str = "side_chat_clear_epoch";
 pub const SIDE_CHAT_MAX_RECORD_BYTES: usize = 2 * 1024 * 1024;
 
 /// A separate writer lease keeps one side turn running per source even when

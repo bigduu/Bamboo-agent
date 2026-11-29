@@ -148,7 +148,38 @@ pub(in crate::app_state) async fn exercise_exact_background_stop() {
 
     let f = Fixture::new_with_native_source(true).await;
     let _gate = ReleaseGate(f.home.path().join(RELEASE_FILE));
-    let (_, _, handle) = park_background_command(&f).await;
+    let (admitted, run_id, handle) = park_background_command(&f).await;
+    settle_material_notices(&f).await;
+    assert_eq!(
+        f.probe.parent_calls.load(Ordering::SeqCst),
+        0,
+        "a command that is still waiting does not notify the Supervisor"
+    );
+    let hint = f
+        .state
+        .session_store
+        .get_index_entry(ROOT_A)
+        .await
+        .and_then(|entry| entry.material_notification_hint)
+        .expect("a managed wait keeps its existing material hint");
+    let waiting = load(&f.state, ROOT_A).await;
+    assert!(
+        !bamboo_orchestration::managed_session::notification_source_settled(&waiting, &hint),
+        "processing an earlier candidate must not retire the active wait's hint"
+    );
+    // A prior version could already have retired this hint while the command
+    // waited. Simulate that persistent state before issuing the actual Stop.
+    f.state
+        .session_store
+        .clear_material_notification_hint(ROOT_A, waiting.created_at, &hint)
+        .await
+        .unwrap();
+    assert!(f
+        .state
+        .session_store
+        .get_index_entry(ROOT_A)
+        .await
+        .is_some_and(|entry| entry.material_notification_hint.is_none()));
     let pid = std::fs::read_to_string(f.home.path().join(PID_FILE)).unwrap();
     let pid = pid.trim().parse::<u32>().unwrap();
     assert!(pid > 1);
@@ -210,13 +241,68 @@ pub(in crate::app_state) async fn exercise_exact_background_stop() {
         session["session"]["last_run_status"], "cancelled",
         "{session}"
     );
-    settle_material_notices(&f).await;
     let source = load(&f.state, ROOT_A).await;
     assert!(source
         .messages
         .iter()
         .all(|message| callback(message).is_none()));
+    let key = format!(
+        "{}{handle}",
+        bamboo_domain::BACKGROUND_EXEC_STOP_RECEIPT_PREFIX
+    );
+    let stopped: bamboo_domain::BackgroundExecStopReceipt =
+        serde_json::from_str(source.metadata.get(&key).unwrap()).unwrap();
+    assert!(stopped.confirmed);
+    assert_eq!(stopped.native_run_id.as_deref(), Some(run_id.as_str()));
+    // A stale reconciliation pass still carries the pre-Stop hint.
+    f.state
+        .session_store
+        .clear_material_notification_hint(ROOT_A, source.created_at, &hint)
+        .await
+        .unwrap();
+    let stopped_hint = f
+        .state
+        .session_store
+        .get_index_entry(ROOT_A)
+        .await
+        .and_then(|entry| entry.material_notification_hint)
+        .expect("a confirmed stop is discoverable after older hint retirement");
+    assert_ne!(stopped_hint, hint);
+    assert!(
+        bamboo_orchestration::managed_session::notification_source_settled(&source, &stopped_hint)
+    );
+
+    drive_material_notices(&f, 1).await;
+    settle_material_notices(&f).await;
+    let supervisor = load(&f.state, &f.reference.session_id).await;
+    let notices: Vec<_> = supervisor
+        .messages
+        .iter()
+        .filter(|message| {
+            message.metadata.as_ref().is_some_and(|metadata| {
+                let body = &metadata["session_message"]["body"];
+                body["instruction"] == "supervised_root_outcome_v1"
+                    && body["data"]["run_id"] == run_id
+            })
+        })
+        .collect();
+    let [notice] = notices.as_slice() else {
+        panic!("expected one notice for the stopped managed Run");
+    };
+    let data = &notice.metadata.as_ref().unwrap()["session_message"]["body"]["data"];
+    assert_eq!(data["target_session_id"], ROOT_A);
+    assert_eq!(data["status"], "cancelled");
+    assert_eq!(data["inputs"][0]["receipt_id"], admitted["receipt_id"]);
+    let receipt = bamboo_domain::SessionMessageId::parse(notice.id.clone()).unwrap();
+    assert!(f
+        .state
+        .session_inbox
+        .was_admitted(&f.reference.session_id, &receipt)
+        .await
+        .unwrap());
+    assert_eq!(f.probe.parent_calls.load(Ordering::SeqCst), 1);
     assert_eq!(f.probe.source_calls.load(Ordering::SeqCst), 2);
+    f.state.shutdown().await;
 }
 
 async fn worker_before_delivery() {
@@ -392,5 +478,13 @@ pub(in crate::app_state) async fn exercise_background_exec_handoff() {
         .unwrap());
     assert_eq!(f.probe.parent_calls.load(Ordering::SeqCst), 1);
     assert_eq!(f.probe.source_calls.load(Ordering::SeqCst), 0);
+    assert!(
+        f.state
+            .session_store
+            .get_index_entry(ROOT_A)
+            .await
+            .is_some_and(|entry| entry.material_notification_hint.is_none()),
+        "the historical wait must not keep a naturally completed source discoverable"
+    );
     f.state.shutdown().await;
 }
