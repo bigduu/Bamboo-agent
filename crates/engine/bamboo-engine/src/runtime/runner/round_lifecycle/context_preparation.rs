@@ -2525,7 +2525,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
     let summary_model_budget = super::token_budget::resolve_auxiliary_token_budget(
         config,
         summary_model,
-        Some(summary_provider.as_ref()),
+        summary_provider.as_ref(),
     )
     .await;
     let summary_request_budget = SummaryRequestBudget::from_token_budget(

@@ -250,6 +250,7 @@ async fn apply_image_fallback(
             // source. The caller clears the store whenever provider-relevant
             // source state changes, so a changed input still describes afresh.
             Some(config.vision_description_reuse.as_ref()),
+            Some(config),
         )
         .await?;
     }

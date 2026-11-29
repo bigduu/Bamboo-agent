@@ -1,9 +1,9 @@
 use crate::runtime::config::AgentLoopConfig;
-use bamboo_agent_core::Session;
+use bamboo_agent_core::{Message, Session};
 use bamboo_compression::limits::{
     load_model_limits_from_unified_config, ModelLimit, DEFAULT_MAX_CONTEXT_TOKENS,
 };
-use bamboo_compression::{ModelLimitsRegistry, TokenBudget};
+use bamboo_compression::{ModelLimitsRegistry, TiktokenTokenCounter, TokenBudget, TokenCounter};
 use bamboo_domain::bounded_dedup::{BoundedFingerprintSet, DEFAULT_BOUNDED_FINGERPRINT_CAPACITY};
 use bamboo_llm::provider::{LLMProvider, ProviderModelInfo};
 use std::path::{Path, PathBuf};
@@ -75,27 +75,41 @@ pub(crate) async fn resolve_known_token_ceilings(
     (input > 0 && output > 0).then_some((input, output))
 }
 
-/// Resolve an auxiliary model's budget without using the chat model's session
-/// cache. Callers that resolve provider metadata here supply the selected route.
+/// Resolve an auxiliary model's budget for its selected route.
 pub(crate) async fn resolve_auxiliary_token_budget(
     config: &AgentLoopConfig,
     model_name: &str,
-    llm: Option<&dyn LLMProvider>,
+    llm: &dyn LLMProvider,
 ) -> TokenBudget {
     let model_limits_path = model_limits_path(config);
 
     let configured_limit =
         resolve_configured_model_limit(config, model_name, &model_limits_path, "auxiliary").await;
-    let reported = match llm {
-        Some(llm) => reported_model_limits(llm, model_name).await,
-        None => None,
-    };
+    let reported = reported_model_limits(llm, model_name).await;
     resolve_window(
         configured_limit.as_ref(),
         reported.as_ref(),
         WindowMode::Summary,
     )
     .budget
+}
+
+/// Return the wire ceiling and verified joint-window allowance for this input.
+pub(crate) fn auxiliary_output_limits(
+    budget: &TokenBudget,
+    messages: &[Message],
+) -> Option<(Option<u32>, Option<u32>)> {
+    let has_joint_window = budget.joint_context_limit().is_some();
+    let input = if has_joint_window || budget.max_input_tokens.is_some() {
+        TiktokenTokenCounter::default().count_messages(messages)
+    } else {
+        0
+    };
+    let available = budget.output_limit_for_input(input);
+    (available > 0).then_some((
+        budget.output_token_limit().map(|_| available),
+        has_joint_window.then_some(available),
+    ))
 }
 
 /// Resolve the same model window as an ordinary chat round, before any
@@ -586,7 +600,7 @@ mod tests {
                 resolve_token_budget(&mut session, &config, model, &provider).await;
             assert_eq!(after_corruption.max_context_tokens, 72_000);
         }
-        let auxiliary = resolve_auxiliary_token_budget(&config, model, Some(&provider)).await;
+        let auxiliary = resolve_auxiliary_token_budget(&config, model, &provider).await;
         assert_eq!(auxiliary.max_context_tokens, 72_000);
 
         std::fs::remove_file(&path).unwrap();
@@ -1317,8 +1331,7 @@ mod tests {
             }],
         };
 
-        let budget =
-            resolve_auxiliary_token_budget(&config, "summary-model-763", Some(&provider)).await;
+        let budget = resolve_auxiliary_token_budget(&config, "summary-model-763", &provider).await;
         assert_eq!(budget.max_context_tokens, 32_000);
         assert_eq!(budget.max_output_tokens, 6_000);
         assert_eq!(budget.safety_margin, 1_000);
@@ -1340,7 +1353,7 @@ mod tests {
         };
         let provider = MetadataProvider::default();
 
-        let budget = resolve_auxiliary_token_budget(&config, model, Some(&provider)).await;
+        let budget = resolve_auxiliary_token_budget(&config, model, &provider).await;
         assert_eq!(budget.max_context_tokens, 12_345);
         assert_eq!(budget.max_output_tokens, 2_345);
         assert_eq!(budget.safety_margin, 345);
@@ -1369,8 +1382,7 @@ mod tests {
         };
 
         let budget =
-            resolve_auxiliary_token_budget(&config, "summary-family-763-latest", Some(&provider))
-                .await;
+            resolve_auxiliary_token_budget(&config, "summary-family-763-latest", &provider).await;
         assert_eq!(budget.max_context_tokens, 16_000);
         assert_eq!(budget.max_output_tokens, 3_000);
         assert_eq!(budget.safety_margin, 500);
@@ -1385,7 +1397,7 @@ mod tests {
         let budget = resolve_auxiliary_token_budget(
             &config,
             "definitely-unknown-summary-model-763",
-            Some(&provider),
+            &provider,
         )
         .await;
         assert_eq!(budget.max_input_tokens, None);

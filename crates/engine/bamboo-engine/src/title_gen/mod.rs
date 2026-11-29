@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bamboo_agent_core::{Message, Session, TitleSource};
-use bamboo_compression::{TiktokenTokenCounter, TokenCounter};
 use bamboo_llm::provider::{scope_completion_diagnostics, CompletionDiagnostics};
 use serde::Serialize;
 use tokio::{sync::oneshot, time::timeout};
@@ -13,7 +12,9 @@ use tracing::{debug, info, warn};
 
 use crate::app_context::AgentSessionContext;
 use crate::runtime::config::AgentLoopConfig;
-use crate::runtime::runner::round_lifecycle::resolve_auxiliary_token_budget;
+use crate::runtime::runner::round_lifecycle::{
+    auxiliary_output_limits, resolve_auxiliary_token_budget,
+};
 use crate::session_app::metadata::{
     GeneratedTitleCommit, MetadataError, SessionMetadataService, TitleGenerationRevision,
 };
@@ -304,20 +305,10 @@ async fn try_llm_title(
         ..Default::default()
     };
     let fut = async move {
-        // Messages providers can look up a required ceiling when settings omit it.
-        let budget = resolve_auxiliary_token_budget(&limits_config, &model_name, None).await;
-        let window_room = budget.joint_context_limit().map(|window| {
-            let input = TiktokenTokenCounter::default().count_messages(&messages);
-            window
-                .saturating_sub(input)
-                .saturating_sub(budget.safety_margin)
-        });
-        if window_room == Some(0) {
-            return Err(TitleModelError::Request);
-        }
-        let max_output_tokens = budget
-            .output_token_limit()
-            .map(|ceiling| window_room.map_or(ceiling, |room| ceiling.min(room)));
+        let budget =
+            resolve_auxiliary_token_budget(&limits_config, &model_name, provider.as_ref()).await;
+        let (max_output_tokens, window_room) =
+            auxiliary_output_limits(&budget, &messages).ok_or(TitleModelError::Request)?;
         let diagnostics = CompletionDiagnostics::default().with_model_window_limit(window_room);
         let options = bamboo_llm::provider::LLMRequestOptions {
             request_purpose: Some("title_generation".to_string()),
