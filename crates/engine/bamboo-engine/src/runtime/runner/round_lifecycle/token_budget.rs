@@ -75,20 +75,21 @@ pub(crate) async fn resolve_known_token_ceilings(
     (input > 0 && output > 0).then_some((input, output))
 }
 
-/// Resolve the budget for an auxiliary model/provider pair without touching the
-/// chat model's session cache. Compression can route to a completely different
-/// provider and must therefore never inherit the triggering model's limits.
-pub(super) async fn resolve_auxiliary_token_budget(
+/// Resolve an auxiliary model's budget without using the chat model's session
+/// cache. Callers that resolve provider metadata here supply the selected route.
+pub(crate) async fn resolve_auxiliary_token_budget(
     config: &AgentLoopConfig,
     model_name: &str,
-    llm: &dyn LLMProvider,
+    llm: Option<&dyn LLMProvider>,
 ) -> TokenBudget {
     let model_limits_path = model_limits_path(config);
 
     let configured_limit =
-        resolve_configured_model_limit(config, model_name, &model_limits_path, "summarization")
-            .await;
-    let reported = reported_model_limits(llm, model_name).await;
+        resolve_configured_model_limit(config, model_name, &model_limits_path, "auxiliary").await;
+    let reported = match llm {
+        Some(llm) => reported_model_limits(llm, model_name).await,
+        None => None,
+    };
     resolve_window(
         configured_limit.as_ref(),
         reported.as_ref(),
@@ -585,7 +586,7 @@ mod tests {
                 resolve_token_budget(&mut session, &config, model, &provider).await;
             assert_eq!(after_corruption.max_context_tokens, 72_000);
         }
-        let auxiliary = resolve_auxiliary_token_budget(&config, model, &provider).await;
+        let auxiliary = resolve_auxiliary_token_budget(&config, model, Some(&provider)).await;
         assert_eq!(auxiliary.max_context_tokens, 72_000);
 
         std::fs::remove_file(&path).unwrap();
@@ -1316,7 +1317,8 @@ mod tests {
             }],
         };
 
-        let budget = resolve_auxiliary_token_budget(&config, "summary-model-763", &provider).await;
+        let budget =
+            resolve_auxiliary_token_budget(&config, "summary-model-763", Some(&provider)).await;
         assert_eq!(budget.max_context_tokens, 32_000);
         assert_eq!(budget.max_output_tokens, 6_000);
         assert_eq!(budget.safety_margin, 1_000);
@@ -1338,7 +1340,7 @@ mod tests {
         };
         let provider = MetadataProvider::default();
 
-        let budget = resolve_auxiliary_token_budget(&config, model, &provider).await;
+        let budget = resolve_auxiliary_token_budget(&config, model, Some(&provider)).await;
         assert_eq!(budget.max_context_tokens, 12_345);
         assert_eq!(budget.max_output_tokens, 2_345);
         assert_eq!(budget.safety_margin, 345);
@@ -1367,7 +1369,8 @@ mod tests {
         };
 
         let budget =
-            resolve_auxiliary_token_budget(&config, "summary-family-763-latest", &provider).await;
+            resolve_auxiliary_token_budget(&config, "summary-family-763-latest", Some(&provider))
+                .await;
         assert_eq!(budget.max_context_tokens, 16_000);
         assert_eq!(budget.max_output_tokens, 3_000);
         assert_eq!(budget.safety_margin, 500);
@@ -1382,7 +1385,7 @@ mod tests {
         let budget = resolve_auxiliary_token_budget(
             &config,
             "definitely-unknown-summary-model-763",
-            &provider,
+            Some(&provider),
         )
         .await;
         assert_eq!(budget.max_input_tokens, None);

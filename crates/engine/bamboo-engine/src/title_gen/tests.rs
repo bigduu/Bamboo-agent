@@ -3,6 +3,67 @@
 use super::*;
 
 #[tokio::test]
+async fn title_uses_saved_output_ceiling_for_fast_messages_model() {
+    use crate::app_context::model_routing_test_support::RoutingContext;
+    use serde_json::json;
+    use wiremock::matchers::{body_partial_json, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{"id": "cheap-b"}]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .and(body_partial_json(json!({"model": "cheap-b", "max_tokens": 2048})))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            concat!(
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Synthetic routing title\"}}\n\n",
+                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+            ),
+            "text/event-stream",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let mut state = RoutingContext::new(Some(true));
+    let facade = bamboo_config::ConfigFacade::open_or_migrate(state.data_dir.path()).unwrap();
+    Arc::get_mut(&mut state).unwrap().model_limits_section =
+        Some(facade.registry().model_limits.clone());
+    state.registry.insert(
+        "fast-b".to_string(),
+        Arc::new(
+            bamboo_llm::providers::anthropic::AnthropicProvider::new("fixture-key")
+                .with_base_url(format!("{}/v1", server.uri())),
+        ),
+    );
+    let context: Arc<dyn AgentSessionContext> = state;
+    let session = RoutingContext::session();
+    let messages = build_title_messages("Synthetic title request");
+    assert!(matches!(
+        try_llm_title(&context, &session, messages.clone()).await,
+        Err(TitleModelError::Request)
+    ));
+
+    facade
+        .replace_compatibility_model_limits(bamboo_config::ModelLimitsSection(vec![
+            json!({"model_pattern": "main-a", "max_context_tokens": 16384, "max_output_tokens": 128}),
+            json!({"model_pattern": "cheap-b", "max_context_tokens": 16384, "max_output_tokens": 2048}),
+        ]))
+        .unwrap();
+    assert_eq!(
+        try_llm_title(&context, &session, messages).await.unwrap(),
+        "Synthetic routing title"
+    );
+}
+
+#[tokio::test]
 async fn routing_contract_title_uses_saved_global_fast_and_live_replacement_for_every_flag() {
     use crate::app_context::model_routing_test_support::RoutingContext;
     for flag in [None, Some(false), Some(true)] {

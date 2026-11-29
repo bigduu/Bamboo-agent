@@ -4,12 +4,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bamboo_agent_core::{Message, Session, TitleSource};
+use bamboo_compression::{TiktokenTokenCounter, TokenCounter};
+use bamboo_llm::provider::{scope_completion_diagnostics, CompletionDiagnostics};
 use serde::Serialize;
 use tokio::{sync::oneshot, time::timeout};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::app_context::AgentSessionContext;
+use crate::runtime::config::AgentLoopConfig;
+use crate::runtime::runner::round_lifecycle::resolve_auxiliary_token_budget;
 use crate::session_app::metadata::{
     GeneratedTitleCommit, MetadataError, SessionMetadataService, TitleGenerationRevision,
 };
@@ -257,7 +261,7 @@ async fn try_llm_title(
 ) -> Result<String, TitleModelError> {
     // Select the target and its handle while the same config is current.
     // Drop the guard before any provider request or stream await.
-    let (provider_name, resolved, stream_timeout) = {
+    let (provider_name, resolved, stream_timeout, legacy_model_limits) = {
         let config = state.config().read().await;
         let provider_name = title_provider_name(&config, session);
         let resolved = crate::model_config_helper::try_resolve_fast_model(
@@ -275,7 +279,12 @@ async fn try_llm_title(
                 .provider
                 .clone()
         });
-        (actual_provider, resolved, config.stream_timeout)
+        (
+            actual_provider,
+            resolved,
+            config.stream_timeout,
+            config.extra.get("model_limits").cloned(),
+        )
     };
 
     let model_name = resolved.model_name.clone();
@@ -288,14 +297,44 @@ async fn try_llm_title(
     )
     .begin_request();
 
+    let limits_config = AgentLoopConfig {
+        app_data_dir: state.app_data_dir().map(std::path::Path::to_path_buf),
+        model_limits_section: state.model_limits_section().cloned(),
+        legacy_model_limits,
+        ..Default::default()
+    };
     let fut = async move {
+        // Messages providers can look up a required ceiling when settings omit it.
+        let budget = resolve_auxiliary_token_budget(&limits_config, &model_name, None).await;
+        let window_room = budget.joint_context_limit().map(|window| {
+            let input = TiktokenTokenCounter::default().count_messages(&messages);
+            window
+                .saturating_sub(input)
+                .saturating_sub(budget.safety_margin)
+        });
+        if window_room == Some(0) {
+            return Err(TitleModelError::Request);
+        }
+        let max_output_tokens = budget
+            .output_token_limit()
+            .map(|ceiling| window_room.map_or(ceiling, |room| ceiling.min(room)));
+        let diagnostics = CompletionDiagnostics::default().with_model_window_limit(window_room);
         let options = bamboo_llm::provider::LLMRequestOptions {
             request_purpose: Some("title_generation".to_string()),
             ..Default::default()
         };
         let cancel_token = CancellationToken::new();
         let stream = crate::runtime::stream::handler::await_stream_bootstrap(
-            provider.chat_stream_with_options(&messages, &[], None, &model_name, Some(&options)),
+            scope_completion_diagnostics(
+                diagnostics,
+                provider.chat_stream_with_options(
+                    &messages,
+                    &[],
+                    max_output_tokens,
+                    &model_name,
+                    Some(&options),
+                ),
+            ),
             &cancel_token,
             "title-gen",
             &timeout_context,
