@@ -674,9 +674,8 @@ async fn assert_messages_summary_capacity(
 ) {
     const MODEL: &str = "dashscope.deepseek-v4.1-flash-1017";
     const REASONING_TOKENS: u64 = 30_000;
-    let expected_limit = reported_output.unwrap_or(u64::from(
-        bamboo_compression::limits::DEFAULT_MAX_OUTPUT_TOKENS,
-    ));
+    const MESSAGES_ROUTE_OUTPUT_LIMIT: u32 = 64_000;
+    let expected_limit = reported_output.unwrap_or(u64::from(MESSAGES_ROUTE_OUTPUT_LIMIT));
     let summary = " evidence".repeat(1_950).trim_start().to_owned();
     let summary_tokens = TiktokenTokenCounter::default().count_text(&summary);
     assert!((1_900..2_000).contains(&summary_tokens));
@@ -718,6 +717,9 @@ async fn assert_messages_summary_capacity(
     let mut provider = bamboo_llm::AnthropicProvider::new("test-key")
         .with_base_url(server.uri())
         .with_client(reqwest::Client::builder().no_proxy().build().unwrap());
+    if reported_output.is_none() {
+        provider = provider.with_max_tokens(MESSAGES_ROUTE_OUTPUT_LIMIT);
+    }
     let mut target = bamboo_domain::ProviderModelRef::new("messages", MODEL);
     if role_effort {
         target = target.with_reasoning_effort(bamboo_domain::ReasoningEffort::Max);

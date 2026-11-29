@@ -19,6 +19,7 @@ const KEY: &str = "synthetic-api-key";
 const ANSWER: &str = "Fixture answer";
 const REASONING: &str = "fixture private thought";
 const ENCRYPTION_KEY: [u8; 32] = [0xc1; 32];
+const MESSAGES_OUTPUT_LIMIT: u32 = 4096;
 
 fn gateway_environment(command: &mut Command, provider: &str, endpoint: &str) {
     let prefix = format!("BAMBOO_{}", provider.to_ascii_uppercase());
@@ -105,6 +106,17 @@ fn anthropic_stream() -> ResponseTemplate {
             .map(|(name, body)| format!("event: {name}\ndata: {body}\n\n"))
             .collect(),
     )
+}
+
+async fn mount_anthropic_catalog(server: &MockServer, base_path: &str) {
+    Mock::given(method("GET"))
+        .and(path(format!("{base_path}/models")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{"id": MODEL, "max_tokens": MESSAGES_OUTPUT_LIMIT}]
+        })))
+        .expect(1..)
+        .mount(server)
+        .await;
 }
 
 fn ndjson_events(output: &Output) -> Vec<Value> {
@@ -208,6 +220,8 @@ async fn check_headless_result_usage(output_flag: &str) {
     )
     .unwrap();
     let server = MockServer::start().await;
+    mount_anthropic_catalog(&server, "/initial/v1").await;
+    mount_anthropic_catalog(&server, "/resume/v1").await;
     let file = dir.path().join("fixture.txt");
     std::fs::write(&file, "Fixture content").unwrap();
     let tool_input = json!({"file_path": file}).to_string();
@@ -473,7 +487,9 @@ async fn headless_configures_each_supported_protocol_from_environment_alone() {
             base_path: "/gateway/v1",
             request: Mock::given(path("/gateway/v1/messages"))
                 .and(header("x-api-key", KEY))
-                .and(body_partial_json(json!({"model": MODEL})))
+                .and(body_partial_json(json!({
+                    "model": MODEL, "max_tokens": MESSAGES_OUTPUT_LIMIT
+                })))
                 .respond_with(anthropic_stream()),
         },
         Gateway {
@@ -492,6 +508,9 @@ async fn headless_configures_each_supported_protocol_from_environment_alone() {
     for gateway in gateways {
         let dir = tempfile::tempdir().unwrap();
         let server = MockServer::start().await;
+        if gateway.provider == "anthropic" {
+            mount_anthropic_catalog(&server, gateway.base_path).await;
+        }
         gateway.request.expect(1..).mount(&server).await;
         let endpoint = format!("{}{}/", server.uri(), gateway.base_path);
         let prompt = dir.path().join("prompt.txt");

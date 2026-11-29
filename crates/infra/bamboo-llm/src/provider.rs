@@ -275,7 +275,7 @@ enum OutputLimitStep {
 pub(crate) struct OutputLimitRecoveryControls {
     pub(crate) endpoint: &'static str,
     pub(crate) lowerable_effort: Option<ReasoningEffort>,
-    pub(crate) output_limit: u64,
+    pub(crate) output_limit: Option<u64>,
     pub(crate) allows_convergence: bool,
     pub(crate) compatible_messages: bool,
 }
@@ -289,12 +289,15 @@ impl OutputLimitRecovery {
         self.step == OutputLimitStep::RetryTruncatedClientTool
     }
 
-    pub fn output_limit(self) -> u64 {
+    pub fn output_limit(self) -> Option<u64> {
         self.controls.output_limit
     }
 
     pub fn tighten_output_limit(mut self, limit: u32) -> Self {
-        self.controls.output_limit = self.controls.output_limit.min(u64::from(limit));
+        self.controls.output_limit = self
+            .controls
+            .output_limit
+            .map(|cap| cap.min(u64::from(limit)));
         self
     }
 
@@ -340,6 +343,7 @@ struct CompletionDiagnosticState {
     first_answer_part: Option<u64>,
     responses_incomplete_with_client_items_only: bool,
     response_progress_seen: bool,
+    repeated_reasoning_tokens: u64,
     pending_usage: Option<ProviderUsageReplacement>,
     compatible_messages: bool,
     endpoint: Option<&'static str>,
@@ -389,14 +393,29 @@ pub(crate) fn current_completion_diagnostics() -> Option<CompletionDiagnostics> 
     COMPLETION_DIAGNOSTICS.try_with(Clone::clone).ok()
 }
 
-pub(crate) fn optional_protocol_output_limit(limit: Option<u32>) -> Option<u32> {
-    if current_completion_diagnostics()
-        .is_some_and(|diagnostics| diagnostics.allows_provider_default_output())
-    {
-        None
+/// Use a configured or reported Messages output limit, then fit it to the known window.
+pub(crate) async fn required_messages_output_limit(
+    provider: &dyn LLMProvider,
+    model: &str,
+    explicit: Option<u32>,
+) -> Result<u32> {
+    let window = current_completion_diagnostics().and_then(|d| d.model_window_limit());
+    let reported = if explicit.is_none() && !crate::retry::work_request_budget_active() {
+        provider
+            .model_info_for_request(model)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|info| info.max_output_tokens)
     } else {
-        limit
-    }
+        None
+    };
+    let output_limit = explicit.or(reported).ok_or_else(|| {
+        LLMError::RequestFailed(
+            "Messages requires max_tokens. Configure max_output_tokens for the selected model or use a route that reports it.".into(),
+        )
+    })?;
+    Ok(window.map_or(output_limit, |room| output_limit.min(room)))
 }
 
 impl CompletionDiagnostics {
@@ -480,7 +499,7 @@ impl CompletionDiagnostics {
             .compatible_messages
     }
 
-    pub fn try_stop_for_reasoning_repetition(&self) -> bool {
+    pub fn try_stop_for_reasoning_repetition(&self, estimated_tokens: u64) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.finish_reason.is_some()
             || state.messages_stopped
@@ -490,7 +509,15 @@ impl CompletionDiagnostics {
             return false;
         }
         state.finish_reason = Some(REASONING_REPETITION_FINISH_REASON);
+        state.repeated_reasoning_tokens = estimated_tokens;
         true
+    }
+
+    pub fn repeated_reasoning_tokens(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .repeated_reasoning_tokens
     }
 
     pub(crate) fn record_response_progress(&self) {

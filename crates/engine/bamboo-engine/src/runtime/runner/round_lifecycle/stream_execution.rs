@@ -71,7 +71,6 @@ pub(in crate::runtime::runner) struct LlmStreamFrame<'a> {
     pub reasoning_effort: Option<ReasoningEffort>,
     pub output_limit_recovery: Option<RoundRecoveryPolicy<'a>>,
     pub budget: &'a TokenBudget,
-    pub provider_default_output: bool,
     pub observation_progress_hint: Option<&'a str>,
     pub prompt_memory_exposure: Option<PromptMemoryExposureFrame<'a>>,
 }
@@ -1919,7 +1918,6 @@ pub(super) async fn execute_llm_stream(
     let event_tx = frame.event_tx;
     let cancel_token = frame.cancel_token;
     let mut budget = frame.budget.clone();
-    let mut provider_default_output = frame.provider_default_output;
     let model = frame.model;
     let provider_name = frame.provider_name;
     let provider_type = frame.provider_type;
@@ -1963,6 +1961,7 @@ pub(super) async fn execute_llm_stream(
         previous_response_id,
         final_usage,
         window_limit,
+        output_limit,
         required_tool,
         tool_dispatch,
     ) = loop {
@@ -2039,25 +2038,36 @@ pub(super) async fn execute_llm_stream(
             }
         };
         let final_usage = measure_request_usage(session, &prepared_envelope, &tool_footprint);
-        let requested_output = recovery.map_or(u64::from(budget.max_output_tokens), |retry| {
-            retry.output_limit()
-        });
-        let window_limit = budget.output_reserve_tokens.map(|_| {
-            budget
-                .output_limit_for_input(final_usage.input_tokens)
-                .min(u32::try_from(requested_output).unwrap_or(u32::MAX))
-        });
-        let planned_output = window_limit.map_or(requested_output, u64::from);
-        let reserved_space = if window_limit.is_some() {
+        let requested_output = recovery
+            .and_then(|retry| retry.output_limit())
+            .into_iter()
+            .chain(budget.output_token_limit().map(u64::from))
+            .min()
+            .or(config.run_budget.max_total_tokens)
+            .map(|limit| u32::try_from(limit).unwrap_or(u32::MAX));
+        let window_limit = budget.output_reserve_tokens.and_then(|_| {
+            let available = budget.output_limit_for_input(final_usage.input_tokens);
             requested_output
-                .min(u64::from(budget.output_reserve()))
-                .saturating_add(u64::from(budget.safety_margin))
-        } else {
-            requested_output
-        };
-        let mut request_input_limit = u64::from(budget.max_context_tokens)
-            .saturating_sub(reserved_space)
-            .min(u64::from(budget.input_ceiling()));
+                .map(|limit| limit.min(available))
+                .or_else(|| (available != u32::MAX).then_some(available))
+        });
+        let output_limit = requested_output.map(|limit| window_limit.unwrap_or(limit));
+        let mut request_input_limit = u64::from(budget.max_request_input_tokens());
+        if let Some(context) = budget.joint_context_limit() {
+            let reserved_output = if budget.output_reserve_tokens.is_some() {
+                requested_output
+                    .unwrap_or(u32::MAX)
+                    .min(budget.output_reserve())
+                    .saturating_add(budget.safety_margin)
+            } else {
+                requested_output.unwrap_or_default()
+            };
+            request_input_limit = u64::from(
+                context
+                    .saturating_sub(reserved_output)
+                    .min(budget.input_ceiling()),
+            );
+        }
         if bamboo_domain::ChildContextBinding::from_session(session)
             .map_err(|error| AgentError::Budget(error.to_string()))?
             .is_some()
@@ -2072,11 +2082,12 @@ pub(super) async fn execute_llm_stream(
             .is_some_and(|(remaining, previous_input)| {
                 u64::from(final_usage.input_tokens)
                     .max(previous_input)
-                    .saturating_add(planned_output)
+                    .saturating_add(output_limit.map_or(u64::MAX, u64::from))
                     > remaining
             });
-        let cannot_fit =
-            u64::from(final_usage.input_tokens) > request_input_limit || window_limit == Some(0);
+        let cannot_fit = u64::from(final_usage.input_tokens) > request_input_limit
+            || window_limit == Some(0)
+            || output_limit == Some(0);
         if cannot_fit
             || final_usage.ledger_rendered_bytes > MAX_MODEL_CONTEXT_RENDERED_BYTES
             || retry_exceeds_run_budget
@@ -2093,13 +2104,13 @@ pub(super) async fn execute_llm_stream(
                     "output-limit retry would exceed the remaining run token budget".into(),
                 ));
             }
-            if budget.max_output_tokens == 0 && window_limit.is_some() {
+            if budget.output_token_limit() == Some(0) {
                 return Err(AgentError::Budget(
                     "resolved model limits permit no output tokens".into(),
                 ));
             }
             if cannot_fit
-                && window_limit.is_some()
+                && (window_limit.is_some() || budget.context_window_is_estimate)
                 && recovery.is_none()
                 && final_usage.ledger_rendered_bytes <= MAX_MODEL_CONTEXT_RENDERED_BYTES
             {
@@ -2190,7 +2201,6 @@ pub(super) async fn execute_llm_stream(
                     .await?
                 };
                 budget = reprepared.budget;
-                provider_default_output = reprepared.provider_default_output;
                 prepared_context = reprepared.prepared_context;
                 continue;
             }
@@ -2203,6 +2213,7 @@ pub(super) async fn execute_llm_stream(
             previous_response_id,
             final_usage,
             window_limit,
+            output_limit,
             required_tool,
             RoundToolDispatch {
                 mode: loading_mode,
@@ -2400,16 +2411,9 @@ pub(super) async fn execute_llm_stream(
             "Computed output allowance for the projected model request"
         );
     }
-    let provider_default_output = provider_default_output
-        && recovery.is_none()
-        && task_split.is_none()
-        && config.run_budget.max_total_tokens.is_none()
-        && frame
-            .output_limit_recovery
-            .is_none_or(|policy| policy.remaining_run_tokens.is_none());
     let completion = CompletionDiagnostics::for_agent_round(recovery)
         .with_model_window_limit(window_limit)
-        .with_provider_default_output(provider_default_output)
+        .with_provider_default_output(output_limit.is_none())
         .with_tools_disabled(round_cap_summary);
     let bootstrap_result = {
         let bootstrap = observation.scope(bamboo_llm::retry::with_upstream_retry(
@@ -2420,7 +2424,7 @@ pub(super) async fn execute_llm_stream(
                     llm.chat_stream_ir(
                         &prepared_envelope.ir,
                         tool_schemas,
-                        Some(window_limit.unwrap_or(budget.max_output_tokens)),
+                        output_limit,
                         model,
                         Some(&planned.request_options),
                     ),

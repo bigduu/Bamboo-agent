@@ -1,11 +1,9 @@
-use crate::llm_summarizer::COMPATIBILITY_SUMMARY_INPUT_TOKENS;
 use crate::runtime::config::AgentLoopConfig;
-use bamboo_agent_core::Session;
+use bamboo_agent_core::{Message, Session};
 use bamboo_compression::limits::{
-    default_model_limit, load_model_limits_from_unified_config, ModelLimit,
-    DEFAULT_MAX_OUTPUT_TOKENS,
+    load_model_limits_from_unified_config, ModelLimit, DEFAULT_MAX_CONTEXT_TOKENS,
 };
-use bamboo_compression::{ModelLimitsRegistry, TokenBudget};
+use bamboo_compression::{ModelLimitsRegistry, TiktokenTokenCounter, TokenBudget, TokenCounter};
 use bamboo_domain::bounded_dedup::{BoundedFingerprintSet, DEFAULT_BOUNDED_FINGERPRINT_CAPACITY};
 use bamboo_llm::provider::{LLMProvider, ProviderModelInfo};
 use std::path::{Path, PathBuf};
@@ -23,7 +21,6 @@ enum WindowMode {
 
 struct ResolvedModelBudget {
     budget: TokenBudget,
-    provider_default_output: bool,
     uses_context_fallback: bool,
 }
 
@@ -78,10 +75,8 @@ pub(crate) async fn resolve_known_token_ceilings(
     (input > 0 && output > 0).then_some((input, output))
 }
 
-/// Resolve the budget for an auxiliary model/provider pair without touching the
-/// chat model's session cache. Compression can route to a completely different
-/// provider and must therefore never inherit the triggering model's limits.
-pub(super) async fn resolve_auxiliary_token_budget(
+/// Resolve an auxiliary model's budget for its selected route.
+pub(crate) async fn resolve_auxiliary_token_budget(
     config: &AgentLoopConfig,
     model_name: &str,
     llm: &dyn LLMProvider,
@@ -89,16 +84,39 @@ pub(super) async fn resolve_auxiliary_token_budget(
     let model_limits_path = model_limits_path(config);
 
     let configured_limit =
-        resolve_configured_model_limit(config, model_name, &model_limits_path, "summarization")
-            .await;
+        resolve_configured_model_limit(config, model_name, &model_limits_path, "auxiliary").await;
     let reported = reported_model_limits(llm, model_name).await;
     resolve_window(
         configured_limit.as_ref(),
         reported.as_ref(),
         WindowMode::Summary,
     )
-    .expect("summary budget has compatibility defaults")
     .budget
+}
+
+/// Return the wire ceiling and verified joint-window allowance for this input.
+pub fn auxiliary_output_limits(
+    budget: &TokenBudget,
+    messages: &[Message],
+) -> Option<(Option<u32>, Option<u32>)> {
+    let has_joint_window = budget.joint_context_limit().is_some();
+    let input = if has_joint_window || budget.max_input_tokens.is_some() {
+        TiktokenTokenCounter::default().count_messages(messages)
+    } else {
+        0
+    };
+    auxiliary_output_limits_for_input(budget, input)
+}
+
+pub(crate) fn auxiliary_output_limits_for_input(
+    budget: &TokenBudget,
+    input_tokens: u32,
+) -> Option<(Option<u32>, Option<u32>)> {
+    let available = budget.output_limit_for_input(input_tokens);
+    (available > 0).then_some((
+        budget.output_token_limit().map(|_| available),
+        budget.joint_context_limit().map(|_| available),
+    ))
 }
 
 /// Resolve the same model window as an ordinary chat round, before any
@@ -128,17 +146,6 @@ pub(super) async fn resolve_token_budget(
     model_name: &str,
     llm: &dyn LLMProvider,
 ) -> TokenBudget {
-    resolve_round_token_budget(session, config, model_name, llm)
-        .await
-        .0
-}
-
-pub(super) async fn resolve_round_token_budget(
-    session: &mut Session,
-    config: &AgentLoopConfig,
-    model_name: &str,
-    llm: &dyn LLMProvider,
-) -> (TokenBudget, bool) {
     let model_limits_path = model_limits_path(config);
     resolve_token_budget_with_model_limits_path(
         session,
@@ -166,7 +173,6 @@ pub(super) async fn resolve_child_token_budget(
         false,
     )
     .await
-    .0
 }
 
 async fn resolve_token_budget_with_model_limits_path(
@@ -176,7 +182,7 @@ async fn resolve_token_budget_with_model_limits_path(
     llm: &dyn LLMProvider,
     model_limits_path: &Path,
     dynamic: bool,
-) -> (TokenBudget, bool) {
+) -> TokenBudget {
     // Priority: session/child override > config override > freshly-resolved
     // model defaults.
     if let Some(ref budget) = session.token_budget {
@@ -185,7 +191,7 @@ async fn resolve_token_budget_with_model_limits_path(
             .context_management
             .apply_compression_policy(budget.clone());
         session.resolved_token_budget = Some((model_name.to_string(), resolved.clone()));
-        return (resolved, false);
+        return resolved;
     }
 
     if let Some(ref budget) = config.token_budget {
@@ -194,7 +200,7 @@ async fn resolve_token_budget_with_model_limits_path(
             .context_management
             .apply_compression_policy(budget.clone());
         session.resolved_token_budget = Some((model_name.to_string(), resolved.clone()));
-        return (resolved, false);
+        return resolved;
     }
 
     let mode = if dynamic {
@@ -205,11 +211,10 @@ async fn resolve_token_budget_with_model_limits_path(
     let model_budget =
         resolve_model_token_budget(config, model_limits_path, model_name, llm, mode).await;
     if model_budget.uses_context_fallback {
-        tracing::info!(
+        tracing::debug!(
             model = model_name,
             context = model_budget.budget.max_context_tokens,
-            output = model_budget.budget.max_output_tokens,
-            "Using the compatibility context window because the route supplied no context or input limit"
+            "Estimating a planning window because the route supplied no context or input limit"
         );
     }
     let resolved = config
@@ -226,7 +231,7 @@ async fn resolve_token_budget_with_model_limits_path(
     // takes effect in an already-running session.
     session.resolved_token_budget = Some((model_name.to_string(), resolved.clone()));
 
-    (resolved, model_budget.provider_default_output)
+    resolved
 }
 
 async fn resolve_model_token_budget(
@@ -241,19 +246,7 @@ async fn resolve_model_token_budget(
     let configured_limit =
         resolve_configured_model_limit(config, model_name, model_limits_path, "chat").await;
     let provider_limit = resolve_provider_runtime_limit(config, llm, model_name).await;
-    resolve_window(configured_limit.as_ref(), provider_limit.as_ref(), mode).unwrap_or_else(|| {
-        let fallback = default_model_limit();
-        ResolvedModelBudget {
-            budget: TokenBudget::with_safety_margin(
-                fallback.max_context_tokens,
-                fallback.get_max_output_tokens(),
-                bamboo_compression::BudgetStrategy::default(),
-                fallback.get_safety_margin(),
-            ),
-            provider_default_output: false,
-            uses_context_fallback: true,
-        }
-    })
+    resolve_window(configured_limit.as_ref(), provider_limit.as_ref(), mode)
 }
 
 /// Resolve user-configured limits without mixing source precedence into a
@@ -418,7 +411,7 @@ fn resolve_window(
     configured: Option<&ModelLimit>,
     reported: Option<&ProviderModelInfo>,
     mode: WindowMode,
-) -> Option<ResolvedModelBudget> {
+) -> ResolvedModelBudget {
     fn tighter(left: Option<u32>, right: Option<u32>) -> Option<u32> {
         match (left, right) {
             (Some(left), Some(right)) => Some(left.min(right)),
@@ -430,74 +423,44 @@ fn resolve_window(
         configured.map(|limit| limit.max_context_tokens),
         reported.and_then(|info| info.max_context_tokens),
     );
-    let reported_input_limit = reported.and_then(|info| info.max_input_tokens);
-    // With no known summary input limit, keep input chunks small and size the
-    // request with a separate output allowance for reasoning and summary text.
-    let input_limit = reported_input_limit.or_else(|| {
-        (joint_window.is_none() && mode == WindowMode::Summary)
-            .then_some(COMPATIBILITY_SUMMARY_INPUT_TOKENS)
-    });
+    let input_limit = reported.and_then(|info| info.max_input_tokens);
     let output_limit = tighter(
         configured.and_then(|limit| limit.max_output_tokens),
         reported.and_then(|info| info.max_output_tokens),
     );
-    if joint_window.is_none() && input_limit.is_none() && output_limit.is_none() {
-        return None;
-    }
-
-    let fallback = default_model_limit();
-    let dynamic = mode == WindowMode::AgentRound;
-    let provider_default_output =
-        dynamic && output_limit.is_none() && configured.is_some_and(|limit| limit.unlimited_output);
-    let output = output_limit.unwrap_or_else(|| {
-        if mode == WindowMode::Summary {
-            return DEFAULT_MAX_OUTPUT_TOKENS;
-        }
-        let sizing_window = joint_window
-            .or(input_limit)
-            .unwrap_or(fallback.max_context_tokens);
-        let derived = ModelLimit::new("", sizing_window).get_max_output_tokens();
-        if configured.is_none() {
-            derived.min(fallback.get_max_output_tokens())
-        } else {
-            derived
-        }
-    });
     // Separate input/output limits give a planning bound. They do not
     // establish a provider's joint context window.
     let context = joint_window
-        .or_else(|| input_limit.map(|input| input.saturating_add(output)))
-        .unwrap_or(fallback.max_context_tokens);
+        .or_else(|| input_limit.map(|input| input.saturating_add(output_limit.unwrap_or(0))))
+        .unwrap_or(DEFAULT_MAX_CONTEXT_TOKENS);
     let compression_window = context.min(input_limit.unwrap_or(u32::MAX));
     let safety_margin = configured
         .and_then(|limit| limit.safety_margin)
         .unwrap_or_else(|| ModelLimit::new("", compression_window).get_safety_margin());
     let mut budget = TokenBudget::with_safety_margin(
         context,
-        output,
+        output_limit.unwrap_or(u32::MAX),
         bamboo_compression::BudgetStrategy::default(),
         safety_margin,
     );
+    budget.context_window_is_estimate = joint_window.is_none();
     budget.max_input_tokens = input_limit;
-    if dynamic {
-        budget.output_reserve_tokens = Some(output.min(safety_margin.max(1)));
+    if mode == WindowMode::AgentRound || output_limit.is_none() {
+        budget.output_reserve_tokens = Some(budget.max_output_tokens.min(safety_margin.max(1)));
     }
     tracing::debug!(
         configured = configured.is_some(),
         provider_metadata = reported.is_some(),
         ?joint_window,
-        ?reported_input_limit,
         ?input_limit,
         ?output_limit,
-        planned_output_limit = output,
         planning_window = context,
         "Resolved model token limits"
     );
-    Some(ResolvedModelBudget {
+    ResolvedModelBudget {
         budget,
-        provider_default_output,
         uses_context_fallback: joint_window.is_none() && input_limit.is_none(),
-    })
+    }
 }
 
 #[cfg(test)]
@@ -930,7 +893,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compatibility_output_default_preserves_a_saved_32k_override() {
+    async fn unknown_limits_use_provider_defaults_until_an_override_is_saved() {
         let dir = tempfile::tempdir().unwrap();
         let model = "metadata-free-model";
         let mut session = Session::new("default-model-limit", model);
@@ -945,8 +908,9 @@ mod tests {
 
         let fallback = resolve_token_budget(&mut session, &config, model, &provider).await;
         assert_eq!(fallback.max_context_tokens, 475_000);
-        assert_eq!(fallback.max_output_tokens, 4_096);
-        assert_eq!(fallback.max_request_input_tokens(), 466_154);
+        assert_eq!(fallback.joint_context_limit(), None);
+        assert_eq!(fallback.output_token_limit(), None);
+        assert_eq!(fallback.max_request_input_tokens(), 465_500);
 
         let path = model_limits_path(&config);
         let stored = r#"[{"model_pattern":"metadata-free-model","max_context_tokens":1000000,"max_output_tokens":32000}]"#;
@@ -1049,7 +1013,7 @@ mod tests {
         let mut session = bamboo_agent_core::Session::new("live-sidecar", "live-sidecar-model-763");
         let config = AgentLoopConfig::default();
         let provider = MetadataProvider::default();
-        let (first, _) = resolve_token_budget_with_model_limits_path(
+        let first = resolve_token_budget_with_model_limits_path(
             &mut session,
             &config,
             "live-sidecar-model-763",
@@ -1062,7 +1026,7 @@ mod tests {
         assert_eq!(first.max_output_tokens, 8_000);
 
         write_limit(2, 96_000, 12_000).await;
-        let (refreshed, _) = resolve_token_budget_with_model_limits_path(
+        let refreshed = resolve_token_budget_with_model_limits_path(
             &mut session,
             &config,
             "live-sidecar-model-763",
@@ -1163,7 +1127,7 @@ mod tests {
             }],
         };
 
-        let (budget, _) = resolve_token_budget_with_model_limits_path(
+        let budget = resolve_token_budget_with_model_limits_path(
             &mut session,
             &config,
             "configured-family-763-v2",
@@ -1195,7 +1159,7 @@ mod tests {
         let provider = MetadataProvider::default();
         let mut session = bamboo_agent_core::Session::new("legacy-chat-limit", model);
 
-        let (budget, _) = resolve_token_budget_with_model_limits_path(
+        let budget = resolve_token_budget_with_model_limits_path(
             &mut session,
             &config,
             model,
@@ -1279,7 +1243,6 @@ mod tests {
             model_pattern: "same-model".into(),
             max_context_tokens: 128_000,
             max_output_tokens: Some(65_536),
-            unlimited_output: false,
             safety_margin: Some(1_000),
         };
         let provider = ProviderModelInfo {
@@ -1288,9 +1251,7 @@ mod tests {
             max_input_tokens: Some(67_000),
             max_output_tokens: Some(48_000),
         };
-        let resolved =
-            resolve_window(Some(&explicit), Some(&provider), WindowMode::AgentRound).unwrap();
-        assert!(!resolved.provider_default_output);
+        let resolved = resolve_window(Some(&explicit), Some(&provider), WindowMode::AgentRound);
         let budget = resolved.budget;
         assert_eq!(budget.max_context_tokens, 96_000);
         assert_eq!(budget.max_request_input_tokens(), 66_000);
@@ -1300,20 +1261,14 @@ mod tests {
     }
 
     #[test]
-    fn unlimited_output_respects_route_ceilings_and_allows_provider_defaults() {
+    fn omitted_output_respects_route_ceilings_without_a_legacy_toggle() {
         let mut configured = ModelLimit::new("fixture-model", 256_000);
         configured.safety_margin = Some(1_000);
-        let automatic = resolve_window(Some(&configured), None, WindowMode::AgentRound).unwrap();
-        assert!(!automatic.provider_default_output);
-        assert_eq!(automatic.budget.output_limit_for_input(32_000), 64_000);
+        let automatic = resolve_window(Some(&configured), None, WindowMode::AgentRound);
+        assert_eq!(automatic.budget.output_limit_for_input(32_000), 223_000);
 
-        configured.unlimited_output = true;
-        let unlimited = resolve_window(Some(&configured), None, WindowMode::AgentRound).unwrap();
-        assert!(unlimited.provider_default_output);
-        let unlimited = unlimited.budget;
-        assert_eq!(unlimited.max_request_input_tokens(), 254_000);
-        assert_eq!(unlimited.output_limit_for_input(32_000), 64_000);
-        assert_eq!(unlimited.output_limit_for_input(255_000), 0);
+        assert_eq!(automatic.budget.max_request_input_tokens(), 254_000);
+        assert_eq!(automatic.budget.output_limit_for_input(255_000), 0);
 
         let mut reported = ProviderModelInfo {
             id: "fixture-model".into(),
@@ -1322,24 +1277,19 @@ mod tests {
             max_output_tokens: Some(80_000),
         };
         let with_metadata =
-            resolve_window(Some(&configured), Some(&reported), WindowMode::AgentRound).unwrap();
-        assert!(!with_metadata.provider_default_output);
+            resolve_window(Some(&configured), Some(&reported), WindowMode::AgentRound);
         let with_metadata = with_metadata.budget;
         assert_eq!(with_metadata.output_limit_for_input(32_000), 80_000);
         assert_eq!(with_metadata.output_limit_for_input(108_000), 51_000);
         assert_eq!(with_metadata.output_limit_for_input(110_000), 0);
 
         reported.max_output_tokens = None;
-        let joint_only =
-            resolve_window(Some(&configured), Some(&reported), WindowMode::AgentRound).unwrap();
-        assert!(joint_only.provider_default_output);
-        assert_eq!(joint_only.budget.output_limit_for_input(32_000), 40_000);
+        let joint_only = resolve_window(Some(&configured), Some(&reported), WindowMode::AgentRound);
+        assert_eq!(joint_only.budget.output_limit_for_input(32_000), 127_000);
 
-        let fixed = resolve_window(Some(&configured), None, WindowMode::Child).unwrap();
-        assert!(!fixed.provider_default_output);
-        let fixed = fixed.budget;
-        assert_eq!(fixed.max_output_tokens, 64_000);
-        assert_eq!(fixed.output_reserve_tokens, None);
+        let child = resolve_window(Some(&configured), None, WindowMode::Child);
+        assert_eq!(child.budget.output_token_limit(), None);
+        assert_eq!(child.budget.max_request_input_tokens(), 254_000);
     }
 
     #[tokio::test]
@@ -1447,7 +1397,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn auxiliary_budget_defaults_input_and_output_independently() {
+    async fn auxiliary_budget_does_not_invent_an_input_or_output_limit() {
         let config = AgentLoopConfig::default();
         let provider = MetadataProvider::default();
 
@@ -1457,15 +1407,9 @@ mod tests {
             &provider,
         )
         .await;
-        assert_eq!(
-            budget.max_input_tokens,
-            Some(COMPATIBILITY_SUMMARY_INPUT_TOKENS)
-        );
-        assert_eq!(
-            budget.max_context_tokens,
-            COMPATIBILITY_SUMMARY_INPUT_TOKENS + DEFAULT_MAX_OUTPUT_TOKENS
-        );
-        assert_eq!(budget.max_output_tokens, DEFAULT_MAX_OUTPUT_TOKENS);
-        assert_eq!(budget.safety_margin, 1_000);
+        assert_eq!(budget.max_input_tokens, None);
+        assert_eq!(budget.max_context_tokens, DEFAULT_MAX_CONTEXT_TOKENS);
+        assert_eq!(budget.joint_context_limit(), None);
+        assert_eq!(budget.output_token_limit(), None);
     }
 }

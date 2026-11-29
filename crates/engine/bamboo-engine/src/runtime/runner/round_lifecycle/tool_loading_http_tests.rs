@@ -326,6 +326,81 @@ async fn capture(server: &MockServer) -> Vec<Value> {
         .collect()
 }
 
+#[tokio::test]
+async fn responses_round_omits_guessed_output_limits_and_keeps_reported_limits() {
+    use wiremock::matchers::path;
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [
+            {"id": "unknown"},
+            {"id": "window-only"},
+            {"id": "reported", "max_context_tokens": 1_048_576, "max_output_tokens": 393_216}
+        ]})))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            concat!(
+                "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_ok\",\"delta\":\"OK\"}\n\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ok\",\"status\":\"completed\"}}\n\n"
+            ),
+            "text/event-stream",
+        ))
+        .expect(3)
+        .mount(&server)
+        .await;
+    let provider: Arc<dyn LLMProvider> = Arc::new(
+        OpenAIProvider::new("fixture-key")
+            .with_base_url(server.uri())
+            .with_client(reqwest::Client::builder().no_proxy().build().unwrap())
+            .with_responses_only_models(vec![
+                "unknown".into(),
+                "window-only".into(),
+                "reported".into(),
+            ]),
+    );
+    let directory = tempfile::tempdir().unwrap();
+    let (events, _receiver) = tokio::sync::mpsc::channel(128);
+    for model in ["unknown", "window-only", "reported"] {
+        let config = AgentLoopConfig {
+            model_name: Some(model.into()),
+            provider_type: Some("openai".into()),
+            app_data_dir: Some(directory.path().into()),
+            legacy_model_limits: Some(json!([
+                {"model_pattern": "window-only", "max_context_tokens": 65_536}
+            ])),
+            ..Default::default()
+        };
+        let mut session = Session::new(model, model);
+        session.add_message(Message::user("Reply with OK."));
+        let result = super::execute_llm_round(
+            &mut session,
+            &config,
+            &provider,
+            &events,
+            &CancellationToken::new(),
+            model,
+            model,
+            &[],
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.stream_output.content, "OK");
+    }
+
+    let requests = capture(&server).await;
+    assert_eq!(requests.len(), 3);
+    assert!(requests[0].get("max_output_tokens").is_none());
+    assert!(requests[1].get("max_output_tokens").is_none());
+    assert_eq!(requests[2]["max_output_tokens"], 393_216);
+}
+
 fn tool_names(body: &Value) -> Vec<&str> {
     body["tools"]
         .as_array()
@@ -475,6 +550,15 @@ async fn roles_use_on_demand_declarations_on_every_compatibility_wire() {
         .respond_with(ResponseTemplate::new(400).set_body_string("fixture request captured"))
         .mount(&server)
         .await;
+    for path in ["/models", "/proxy/anthropic/v1/models"] {
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::path(path))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [
+                {"id": MODEL, "max_tokens": 8_000}
+            ]})))
+            .mount(&server)
+            .await;
+    }
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let providers: Vec<Arc<dyn LLMProvider>> = vec![
         Arc::new(
@@ -1363,6 +1447,15 @@ async fn named_and_allowlist_choices_reach_the_wire_only_with_eligible_declarati
         .respond_with(ResponseTemplate::new(400).set_body_string("fixture request captured"))
         .mount(&server)
         .await;
+    for path in ["/models"] {
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::path(path))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [
+                {"id": MODEL, "max_tokens": 8_000}
+            ]})))
+            .mount(&server)
+            .await;
+    }
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let catalog = ["Read", "Glob", "GetFileInfo", "load_skill"].map(schema);
     let named = json!({"type":"function","function":{"name":"Glob"}});

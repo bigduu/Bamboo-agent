@@ -320,7 +320,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // and cross-store Stop in the default Storage owner (packages-0).
 // #3309 registers session list migration and corruption recovery with the
 // existing default Storage and Server owners. Additive selections stay intact.
-const FEATURE_SOURCE_SHA256 = "d00601c8e71e638731d5be9e559a99784522c54872a047f22f92795dcf3de9de";
+// #3323 keeps model output limits with the default Engine, LLM and Server
+// owners. The five additive contexts retain all 23 cases.
+const FEATURE_SOURCE_SHA256 = "2a70a0748934d36f2626da41eba87becba51c36c19a2fb7b60a4c37a6a6a8b75";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

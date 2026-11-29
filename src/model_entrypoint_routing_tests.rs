@@ -450,7 +450,7 @@ pub(crate) async fn vision_server(status: u16) -> wiremock::MockServer {
     server
 }
 
-fn chat_completion_requests(
+pub(crate) fn chat_completion_requests(
     requests: &[wiremock::Request],
 ) -> impl Iterator<Item = &wiremock::Request> {
     requests.iter().filter(|request| {
@@ -472,9 +472,11 @@ async fn entrypoint_routing_legacy_image_transform_keeps_configured_vision_accou
             assert!(!calls.is_empty());
             assert!(calls.iter().all(|(_, _, images)| !images), "{calls:?}");
             let requests = server.received_requests().await.unwrap();
-            assert!(!requests.is_empty(), "flag={flag}, model={model}");
-            assert!(requests
-                .iter()
+            assert!(
+                chat_completion_requests(&requests).count() > 0,
+                "flag={flag}, model={model}"
+            );
+            assert!(chat_completion_requests(&requests)
                 .all(|r| r.body_json::<serde_json::Value>().unwrap()["model"] == model));
         }
     }
@@ -613,14 +615,16 @@ async fn entrypoint_routing_legacy_auth_quota_and_server_failure_never_switch_im
             "legacy omission marker must remain explicit: status={status}"
         );
         let requests = server.received_requests().await.unwrap();
-        assert!(!requests.is_empty(), "status={status}");
+        assert!(
+            chat_completion_requests(&requests).count() > 0,
+            "status={status}"
+        );
         let request_paths = requests
             .iter()
             .map(|request| (request.method.to_string(), request.url.path().to_string()))
             .collect::<Vec<_>>();
         eprintln!("synthetic status={status} request paths: {request_paths:?}");
-        assert!(requests
-            .iter()
+        assert!(chat_completion_requests(&requests)
             .all(|r| r.body_json::<serde_json::Value>().unwrap()["model"] == "vision-b"));
     }
 }

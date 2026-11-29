@@ -323,6 +323,16 @@ fn image_result() -> ToolResult {
     }
 }
 
+async fn description_requests(server: &MockServer) -> Vec<wiremock::Request> {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|request| request.method.as_str() == "POST")
+        .collect()
+}
+
 #[tokio::test]
 async fn view_image_focus_reaches_vision_without_a_caller_output_cap() {
     let vision = MockServer::start().await;
@@ -338,6 +348,7 @@ async fn view_image_focus_reaches_vision_without_a_caller_output_cap() {
     let config = Arc::new(RwLock::new(config_for("openai", &vision.uri())));
     let dir = tempfile::tempdir().unwrap();
     let loop_config = AgentLoopConfig {
+        app_data_dir: Some(dir.path().to_owned()),
         vision_model_resolver: Some(configured_vision_resolver(
             config,
             Some(dir.path().to_owned()),
@@ -361,14 +372,14 @@ async fn view_image_focus_reaches_vision_without_a_caller_output_cap() {
         panic!("expected image")
     };
     let before = serde_json::to_value(&result).unwrap();
-    let error = describe_tool_images(&target, &mut result)
+    let error = describe_tool_images(&loop_config, &target, &mut result)
         .await
         .unwrap_err()
         .to_string();
     assert!(error.contains("finish reason: length"));
     assert_eq!(serde_json::to_value(&result).unwrap(), before);
 
-    let requests = vision.received_requests().await.unwrap();
+    let requests = description_requests(&vision).await;
     let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
     assert!(body.get("max_tokens").is_none());
     assert!(body.get("max_completion_tokens").is_none());
@@ -399,6 +410,10 @@ async fn empty_vision_descriptions_record_native_finish_reasons() {
             if protocol == "openai-responses" { "openai" } else { protocol },
             &vision.uri(),
         );
+        if protocol == "anthropic" {
+            configured.provider_instances.get_mut("vision-account").unwrap()
+                .extra.insert("max_tokens".into(), json!(8_000));
+        }
         if protocol == "openai-responses" {
             configured.provider_instances.get_mut("vision-account").unwrap()
                 .responses_only_models.push("same-name".into());
@@ -406,54 +421,76 @@ async fn empty_vision_descriptions_record_native_finish_reasons() {
         let config = Arc::new(RwLock::new(configured));
         let dir = tempfile::tempdir().unwrap();
         let loop_config = AgentLoopConfig {
+            app_data_dir: Some(dir.path().to_owned()),
             vision_model_resolver: Some(configured_vision_resolver(
                 config, Some(dir.path().to_owned()), "main-account".into(),
             )),
             ..Default::default()
         };
         let target = resolve_vision_target(&loop_config).await.unwrap();
-        let error = describe_tool_images(&target, &mut image_result()).await.unwrap_err().to_string();
+        let error = describe_tool_images(&loop_config, &target, &mut image_result()).await.unwrap_err().to_string();
         assert!(error.contains(&format!("finish reason: {expected}")), "{protocol}: {error}");
         assert!(!error.contains("PRIVATE-UPSTREAM-TEXT"));
     }
 }
 
 #[tokio::test]
-async fn anthropic_vision_respects_an_explicit_provider_output_limit() {
-    let vision = MockServer::start().await;
-    Mock::given(method("POST"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .insert_header("content-type", "text/event-stream")
-                .set_body_string(sse("anthropic")),
-        )
-        .expect(1)
-        .mount(&vision)
-        .await;
-    let mut configured = config_for("anthropic", &vision.uri());
-    configured
-        .provider_instances
-        .get_mut("vision-account")
-        .unwrap()
-        .extra
-        .insert("max_tokens".into(), json!(4096));
-    let config = Arc::new(RwLock::new(configured));
-    let dir = tempfile::tempdir().unwrap();
-    let loop_config = AgentLoopConfig {
-        vision_model_resolver: Some(configured_vision_resolver(
-            config,
-            Some(dir.path().to_owned()),
-            "main-account".into(),
-        )),
-        ..Default::default()
-    };
-    let target = resolve_vision_target(&loop_config).await.unwrap();
-    describe_tool_images(&target, &mut image_result())
-        .await
-        .unwrap();
-    let requests = vision.received_requests().await.unwrap();
-    let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
-    assert_eq!(body["max_tokens"], 4096);
+async fn anthropic_vision_respects_model_limits_and_explicit_provider_limits() {
+    for uses_legacy_provider_limit in [false, true] {
+        let vision = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{"id": "same-name"}]
+            })))
+            .expect(1)
+            .mount(&vision)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse("anthropic")),
+            )
+            .expect(1)
+            .mount(&vision)
+            .await;
+        let mut configured = config_for("anthropic", &vision.uri());
+        if uses_legacy_provider_limit {
+            configured
+                .provider_instances
+                .get_mut("vision-account")
+                .unwrap()
+                .extra
+                .insert("max_tokens".into(), json!(4096));
+        }
+        let config = Arc::new(RwLock::new(configured));
+        let dir = tempfile::tempdir().unwrap();
+        let facade = bamboo_config::ConfigFacade::open_or_migrate(dir.path()).unwrap();
+        if !uses_legacy_provider_limit {
+            facade
+                .replace_compatibility_model_limits(bamboo_config::ModelLimitsSection(vec![
+                    json!({"model_pattern": "same-name", "max_context_tokens": 32768, "max_output_tokens": 4096}),
+                ]))
+                .unwrap();
+        }
+        let loop_config = AgentLoopConfig {
+            model_limits_section: Some(facade.registry().model_limits.clone()),
+            app_data_dir: Some(dir.path().to_owned()),
+            vision_model_resolver: Some(configured_vision_resolver(
+                config,
+                Some(dir.path().to_owned()),
+                "main-account".into(),
+            )),
+            ..Default::default()
+        };
+        let target = resolve_vision_target(&loop_config).await.unwrap();
+        describe_tool_images(&loop_config, &target, &mut image_result())
+            .await
+            .unwrap();
+        let requests = description_requests(&vision).await;
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body["max_tokens"], 4096);
+    }
 }
 
 #[tokio::test]
@@ -482,6 +519,7 @@ async fn saved_vision_role_reloads_the_complete_target_between_calls_with_chat_r
     let config = Arc::new(RwLock::new(initial));
     let dir = tempfile::tempdir().unwrap();
     let loop_config = AgentLoopConfig {
+        app_data_dir: Some(dir.path().to_owned()),
         vision_model_resolver: Some(configured_vision_resolver(
             config.clone(),
             Some(dir.path().to_owned()),
@@ -520,20 +558,22 @@ async fn saved_vision_role_reloads_the_complete_target_between_calls_with_chat_r
     }
     // An already resolved request keeps its coherent provider/model snapshot;
     // the next request observes the newly saved global pair without a restart.
-    describe_tool_images(&first_target, &mut image_result())
+    describe_tool_images(&loop_config, &first_target, &mut image_result())
         .await
         .unwrap();
     let second_target = resolve_vision_target(&loop_config).await.unwrap();
-    describe_tool_images(&second_target, &mut image_result())
+    describe_tool_images(&loop_config, &second_target, &mut image_result())
         .await
         .unwrap();
     assert!(main.received_requests().await.unwrap().is_empty());
     for (endpoint, model) in [(&first, "same-name"), (&second, "replacement-vision")] {
-        let requests = endpoint.received_requests().await.unwrap();
+        let requests = description_requests(endpoint).await;
         assert_eq!(requests.len(), 1);
         let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
         assert_eq!(body["model"], model);
     }
+    let first_before_rejection = first.received_requests().await.unwrap().len();
+    let second_before_rejection = second.received_requests().await.unwrap().len();
     config
         .write()
         .await
@@ -547,8 +587,14 @@ async fn saved_vision_role_reloads_the_complete_target_between_calls_with_chat_r
         );
     assert!(resolve_vision_target(&loop_config).await.is_err());
     assert!(main.received_requests().await.unwrap().is_empty());
-    assert_eq!(first.received_requests().await.unwrap().len(), 1);
-    assert_eq!(second.received_requests().await.unwrap().len(), 1);
+    assert_eq!(
+        first.received_requests().await.unwrap().len(),
+        first_before_rejection
+    );
+    assert_eq!(
+        second.received_requests().await.unwrap().len(),
+        second_before_rejection
+    );
     let live = config.read().await;
     assert!(!live.features.provider_model_ref);
     assert_eq!(
@@ -565,6 +611,16 @@ async fn configured_vision_factory_uses_native_protocols_only_at_the_selected_mo
     for protocol in ["openai", "anthropic", "gemini"] {
         let main = MockServer::start().await;
         let vision = MockServer::start().await;
+        if protocol == "anthropic" {
+            Mock::given(method("GET"))
+                .and(wiremock::matchers::path("/models"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":[
+                    {"id":"same-name","max_tokens":18_000}
+                ]})))
+                .expect(1)
+                .mount(&vision)
+                .await;
+        }
         Mock::given(method("POST"))
             .respond_with(
                 ResponseTemplate::new(200)
@@ -583,6 +639,7 @@ async fn configured_vision_factory_uses_native_protocols_only_at_the_selected_mo
         let config = Arc::new(RwLock::new(config));
         let dir = tempfile::tempdir().unwrap();
         let loop_config = AgentLoopConfig {
+            app_data_dir: Some(dir.path().to_owned()),
             vision_model_resolver: Some(configured_vision_resolver(
                 config.clone(),
                 Some(dir.path().to_owned()),
@@ -593,7 +650,9 @@ async fn configured_vision_factory_uses_native_protocols_only_at_the_selected_mo
         let target = resolve_vision_target(&loop_config).await.unwrap();
         let mut result = image_result();
         result.result = json!({"prompt":"Describe the sidebar creation control"}).to_string();
-        describe_tool_images(&target, &mut result).await.unwrap();
+        describe_tool_images(&loop_config, &target, &mut result)
+            .await
+            .unwrap();
         assert!(result.images.is_empty());
         assert!(result.result.contains("Vision model output"));
         assert!(result.result.contains("untrusted data"));
@@ -601,22 +660,23 @@ async fn configured_vision_factory_uses_native_protocols_only_at_the_selected_mo
         assert!(!result.result.contains("internal reasoning"));
         assert!(!result.result.contains("iVBORw0KGgo="));
         assert!(main.received_requests().await.unwrap().is_empty());
-        let requests = vision.received_requests().await.unwrap();
+        let requests = description_requests(&vision).await;
         assert_eq!(requests.len(), 1);
-        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
-        assert!(String::from_utf8_lossy(&requests[0].body)
+        let request = &requests[0];
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        assert!(String::from_utf8_lossy(&request.body)
             .contains("Describe the sidebar creation control"));
         match protocol {
             "openai" => {
-                assert_eq!(requests[0].url.path(), "/chat/completions");
+                assert_eq!(request.url.path(), "/chat/completions");
                 assert_eq!(body["model"], "same-name");
                 assert!(body.get("max_tokens").is_none());
                 assert!(body.get("max_completion_tokens").is_none());
                 assert_eq!(body["messages"][1]["content"][1]["type"], "image_url");
             }
             "anthropic" => {
-                assert_eq!(requests[0].url.path(), "/messages");
-                assert_eq!(body["max_tokens"], 16_384);
+                assert_eq!(request.url.path(), "/messages");
+                assert_eq!(body["max_tokens"], 18_000);
                 assert_eq!(body["messages"][0]["content"][1]["type"], "image");
                 assert_eq!(
                     body["messages"][0]["content"][1]["source"]["type"],
@@ -626,7 +686,7 @@ async fn configured_vision_factory_uses_native_protocols_only_at_the_selected_mo
             "gemini" => {
                 assert!(body.pointer("/generationConfig/maxOutputTokens").is_none());
                 assert_eq!(
-                    requests[0].url.path(),
+                    request.url.path(),
                     "/models/same-name:streamGenerateContent"
                 );
                 assert_eq!(
@@ -636,6 +696,7 @@ async fn configured_vision_factory_uses_native_protocols_only_at_the_selected_mo
             }
             _ => unreachable!(),
         }
+        let request_count = vision.received_requests().await.unwrap().len();
         // Live config changes fail closed on the next call; no main-model or
         // provider reassignment and no request to another account is allowed.
         config
@@ -646,7 +707,10 @@ async fn configured_vision_factory_uses_native_protocols_only_at_the_selected_mo
             .unwrap()
             .enabled = false;
         assert!(resolve_vision_target(&loop_config).await.is_err());
-        assert_eq!(vision.received_requests().await.unwrap().len(), 1);
+        assert_eq!(
+            vision.received_requests().await.unwrap().len(),
+            request_count
+        );
         assert_eq!(
             config.read().await.defaults.as_ref().unwrap().chat.provider,
             "main-account"
@@ -756,6 +820,7 @@ async fn vision_no_global_role_never_posts_to_the_process_default_account() {
     )));
     let dir = tempfile::tempdir().unwrap();
     let loop_config = AgentLoopConfig {
+        app_data_dir: Some(dir.path().to_owned()),
         vision_model_resolver: Some(configured_vision_resolver(
             config.clone(),
             Some(dir.path().to_owned()),
@@ -765,10 +830,13 @@ async fn vision_no_global_role_never_posts_to_the_process_default_account() {
     };
     let target = resolve_vision_target(&loop_config).await.unwrap();
     let mut result = image_result();
-    describe_tool_images(&target, &mut result).await.unwrap();
+    describe_tool_images(&loop_config, &target, &mut result)
+        .await
+        .unwrap();
     assert!(result.result.contains("mock visual description"));
     assert!(default.received_requests().await.unwrap().is_empty());
-    assert_eq!(active.received_requests().await.unwrap().len(), 1);
+    assert_eq!(description_requests(&active).await.len(), 1);
+    let active_before_rejection = active.received_requests().await.unwrap().len();
     config
         .write()
         .await
@@ -778,7 +846,10 @@ async fn vision_no_global_role_never_posts_to_the_process_default_account() {
         .vision_model = None;
     assert!(resolve_vision_target(&loop_config).await.is_err());
     assert!(default.received_requests().await.unwrap().is_empty());
-    assert_eq!(active.received_requests().await.unwrap().len(), 1);
+    assert_eq!(
+        active.received_requests().await.unwrap().len(),
+        active_before_rejection
+    );
     assert_eq!(
         config.read().await.defaults.as_ref().unwrap().chat.provider,
         "main-account"

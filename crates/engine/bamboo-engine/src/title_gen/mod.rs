@@ -4,12 +4,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bamboo_agent_core::{Message, Session, TitleSource};
+use bamboo_llm::provider::{scope_completion_diagnostics, CompletionDiagnostics};
 use serde::Serialize;
 use tokio::{sync::oneshot, time::timeout};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::app_context::AgentSessionContext;
+use crate::runtime::config::AgentLoopConfig;
+use crate::runtime::runner::round_lifecycle::{
+    auxiliary_output_limits, resolve_auxiliary_token_budget,
+};
 use crate::session_app::metadata::{
     GeneratedTitleCommit, MetadataError, SessionMetadataService, TitleGenerationRevision,
 };
@@ -28,8 +33,6 @@ pub use tracker::TitleGenerationTracker;
 use prompt::{ModelTitle, TitleContext};
 
 const TITLE_GEN_TIMEOUT_SECS: u64 = 30;
-// Providers can count hidden reasoning and the visible title in the same limit.
-const TITLE_GEN_MAX_OUTPUT_TOKENS: u32 = 4096;
 
 /// Result of an explicit title request. Only an updated result writes metadata
 /// and publishes `SessionTitleUpdated`.
@@ -259,7 +262,7 @@ async fn try_llm_title(
 ) -> Result<String, TitleModelError> {
     // Select the target and its handle while the same config is current.
     // Drop the guard before any provider request or stream await.
-    let (provider_name, resolved, stream_timeout) = {
+    let (provider_name, resolved, stream_timeout, legacy_model_limits) = {
         let config = state.config().read().await;
         let provider_name = title_provider_name(&config, session);
         let resolved = crate::model_config_helper::try_resolve_fast_model(
@@ -277,7 +280,12 @@ async fn try_llm_title(
                 .provider
                 .clone()
         });
-        (actual_provider, resolved, config.stream_timeout)
+        (
+            actual_provider,
+            resolved,
+            config.stream_timeout,
+            config.extra.get("model_limits").cloned(),
+        )
     };
 
     let model_name = resolved.model_name.clone();
@@ -290,19 +298,33 @@ async fn try_llm_title(
     )
     .begin_request();
 
+    let limits_config = AgentLoopConfig {
+        app_data_dir: state.app_data_dir().map(std::path::Path::to_path_buf),
+        model_limits_section: state.model_limits_section().cloned(),
+        legacy_model_limits,
+        ..Default::default()
+    };
     let fut = async move {
+        let budget =
+            resolve_auxiliary_token_budget(&limits_config, &model_name, provider.as_ref()).await;
+        let (max_output_tokens, window_room) =
+            auxiliary_output_limits(&budget, &messages).ok_or(TitleModelError::Request)?;
+        let diagnostics = CompletionDiagnostics::default().with_model_window_limit(window_room);
         let options = bamboo_llm::provider::LLMRequestOptions {
             request_purpose: Some("title_generation".to_string()),
             ..Default::default()
         };
         let cancel_token = CancellationToken::new();
         let stream = crate::runtime::stream::handler::await_stream_bootstrap(
-            provider.chat_stream_with_options(
-                &messages,
-                &[],
-                Some(TITLE_GEN_MAX_OUTPUT_TOKENS),
-                &model_name,
-                Some(&options),
+            scope_completion_diagnostics(
+                diagnostics,
+                provider.chat_stream_with_options(
+                    &messages,
+                    &[],
+                    max_output_tokens,
+                    &model_name,
+                    Some(&options),
+                ),
             ),
             &cancel_token,
             "title-gen",
