@@ -198,6 +198,10 @@ fn finish_status(finish: ActorActivationFinish) -> ActorActivationStatus {
     }
 }
 impl SessionStoreV2 {
+    pub(in crate::v2) fn has_root_runtime_observation(session: &Session) -> bool {
+        session.metadata.contains_key(ROOT_OBSERVATION)
+    }
+
     pub(in crate::v2) fn same_root_runtime_observation(left: &Session, right: &Session) -> bool {
         left.metadata.get(ROOT_OBSERVATION) == right.metadata.get(ROOT_OBSERVATION)
     }
