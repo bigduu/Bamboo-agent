@@ -4943,6 +4943,56 @@ mod execution_input_http {
     }
 
     #[actix_web::test]
+    async fn owned_root_http_checkpoint_leaves_shared_registry_available() {
+        let (_home, state, _) = state(None).await;
+        state
+            .session_activation_router
+            .set_spawner(Arc::new(ManualHttpOnly))
+            .await;
+        let id = "owned-root-checkpoint-registry";
+        state
+            .storage
+            .save_session(&owned_http_session(&state, id))
+            .await
+            .unwrap();
+        queue_owned_root(&state, id).await;
+        let mut reservation = Some(reserve_owned_root(&state, id).await);
+        let (reached, release) = state
+            .session_store
+            .pause_full_save_before_filesystem_commit_for_test(id);
+
+        let (admission, registry_available) = tokio::join!(
+            state.admit_chat_for_execute_with_http_reservation(id, &mut reservation, false),
+            async {
+                tokio::time::timeout(std::time::Duration::from_secs(8), reached.wait())
+                    .await
+                    .expect("bound admission reaches the canonical Inbox checkpoint");
+                let registry_available = state.agent_runners.try_write().is_ok();
+                release.wait().await;
+                registry_available
+            }
+        );
+
+        let admission = admission.expect("the exact Root still owns the checkpoint");
+        assert!(
+            registry_available,
+            "the paused checkpoint pins no shared runner guard"
+        );
+        assert!(admission.inputs.is_some());
+        let session = state.storage.load_session(id).await.unwrap().unwrap();
+        assert_eq!(
+            session
+                .messages
+                .iter()
+                .filter(|message| message.role == bamboo_agent_core::Role::User)
+                .count(),
+            1
+        );
+        assert_eq!(state.session_inbox.inspect(id).await.unwrap().pending, 0);
+        reservation.unwrap().abandon().await;
+    }
+
+    #[actix_web::test]
     async fn owned_root_http_lost_bound_owner_fails_closed_before_admission() {
         let provider = Arc::new(OwnedRootProvider::default());
         let (_home, state, _) = state_with_provider(None, provider.clone()).await;
