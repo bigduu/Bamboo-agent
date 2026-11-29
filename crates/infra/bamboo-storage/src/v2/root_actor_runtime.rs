@@ -15,6 +15,82 @@ pub(super) fn conflict(reason: impl std::fmt::Display) -> io::Error {
     )
 }
 
+fn validate_background_wait_startup(
+    observed: &Session,
+    current: &Session,
+    proposed: &Session,
+) -> io::Result<()> {
+    use std::borrow::Cow;
+
+    const REASON: &str = "runtime.suspend_reason";
+    const EXEC_ID: &str = "runtime.background_exec_id";
+    let has_background_wait = |session: &Session| {
+        session.persisted_wait_presence().1
+            || session.metadata.get(REASON).map(String::as_str) == Some("waiting_for_bash")
+    };
+    if !has_background_wait(observed) || has_background_wait(proposed) {
+        return Ok(());
+    }
+
+    fn runtime(session: &Session) -> Option<Cow<'_, bamboo_domain::AgentRuntimeState>> {
+        session
+            .agent_runtime_state
+            .as_ref()
+            .map(Cow::Borrowed)
+            .or_else(|| {
+                let state =
+                    serde_json::from_str(session.metadata.get("agent.runtime.state")?).ok()?;
+                Some(Cow::Owned(state))
+            })
+    }
+    let (Some(expected), Some(saved)) = (runtime(observed), runtime(current)) else {
+        return Err(conflict(
+            "background shell wait has no current runtime before startup",
+        ));
+    };
+    let selected_handle = observed
+        .metadata
+        .get(EXEC_ID)
+        .filter(|id| !id.is_empty())
+        .or_else(
+            || match expected.waiting_for_bash.as_ref()?.bash_ids.as_slice() {
+                [handle] => Some(handle),
+                _ => None,
+            },
+        );
+    if expected.run_id != saved.run_id
+        || expected.execution_id != saved.execution_id
+        || expected.status != saved.status
+        || expected.suspension != saved.suspension
+        || expected.waiting_for_bash != saved.waiting_for_bash
+        || expected.waiting_for_children != saved.waiting_for_children
+        || (expected.suspension.is_none()
+            && expected.waiting_for_bash.is_none()
+            && observed.updated_at != current.updated_at)
+        || observed.host_run_id() != current.host_run_id()
+        || observed.last_run_status() != current.last_run_status()
+        || observed.metadata.get(REASON) != current.metadata.get(REASON)
+        || observed.metadata.get(EXEC_ID) != current.metadata.get(EXEC_ID)
+        || observed
+            .metadata
+            .get(bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY)
+            != current
+                .metadata
+                .get(bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY)
+        || selected_handle.is_some_and(|handle| {
+            current.metadata.contains_key(&format!(
+                "{}{handle}",
+                crate::session_merge::BACKGROUND_EXEC_STOP_RECEIPT_PREFIX
+            ))
+        })
+    {
+        return Err(conflict(
+            "background shell wait changed before bound startup",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn sync_response_checkpoint(directory: &Path) -> io::Result<()> {
     for name in ["session.json", RUNTIME_SIDECAR_FILE] {
         let file = std::fs::OpenOptions::new()
@@ -595,6 +671,7 @@ impl SessionStoreV2 {
             {
                 return Err(conflict("bound startup execution profile changed"));
             }
+            validate_background_wait_startup(&observed, &current, &proposed)?;
             proof.validate_candidate(&proposed)
         })
         .await?;

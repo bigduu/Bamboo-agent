@@ -316,7 +316,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // Server Tools (packages-4), Domain (packages-2), and Compression and Storage
 // (packages-0) owners. The original-output regression uses session_history_read.
 // The existing five additive contexts and 23 cases retain their owners.
-const FEATURE_SOURCE_SHA256 = "3cd242808a3c1a76956cd1553014bcc7fe61aca52e4a2669d5707ca457f8f0be";
+// #957 covers missing-wait recovery in the default Engine owner (packages-3)
+// and cross-store Stop in the default Storage owner (packages-0).
+const FEATURE_SOURCE_SHA256 = "36252a357a202fc710e88c24407a2d2846443c3f0934c3856c9e663252c882c4";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
