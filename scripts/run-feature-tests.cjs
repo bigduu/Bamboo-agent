@@ -322,7 +322,10 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // existing default Storage and Server owners. Additive selections stay intact.
 // #3323 keeps model output limits with the default Engine, LLM and Server
 // owners. The five additive contexts retain all 23 cases.
-const FEATURE_SOURCE_SHA256 = "67f3b2b60106a5d3b750dbfbc180e6d697dcb203ab6a13fa2c434f9f947cea51";
+// #3333 places the settled-history wake and post-finalization crash cases in
+// the default server-app-state shard. Recovery candidate storage stays in
+// packages-0. The five additive contexts and 23 cases retain their owners.
+const FEATURE_SOURCE_SHA256 = "29ff0e0a760638cfee064adfec1a5533dd01f85c7ebe21604b07a7b51526c100";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

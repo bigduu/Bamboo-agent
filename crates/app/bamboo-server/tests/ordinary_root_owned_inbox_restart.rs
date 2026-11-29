@@ -281,7 +281,7 @@ fn recovery_diagnostics(home: &Path, host: &mut Host, provider_calls: usize) -> 
         .rev()
         .collect::<String>();
     format!(
-        "synthetic recovery state: {}\nHost B log tail:\n{log_tail}",
+        "synthetic recovery state: {}\nHost log tail:\n{log_tail}",
         Value::Object(state)
     )
 }
@@ -318,11 +318,14 @@ async fn host_fixture_subprocess_entry() {
         actix_web::rt::spawn(async move {
             for _ in 0..6 {
                 tokio::time::timeout(WAIT, reached.wait()).await.unwrap();
-                let claimed = std::fs::read_dir(directory.join("inbox/cur"))
-                    .unwrap()
-                    .map(|entry| entry.unwrap().path())
-                    .collect::<Vec<_>>();
-                if !claimed.is_empty() {
+                // An earlier full save can precede the first owned claim that
+                // creates this queue. The crash cut still requires a claim.
+                let has_claim = match std::fs::read_dir(directory.join("inbox/cur")) {
+                    Ok(mut entries) => entries.next().transpose().unwrap().is_some(),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(error) => panic!("failed to read the Inbox claim queue: {error}"),
+                };
+                if has_claim {
                     std::fs::write(&cut, b"{\"claimed\":true}").unwrap();
                     // Keep the actual named checkpoint held until process loss.
                     std::future::pending::<()>().await;
@@ -459,14 +462,18 @@ async fn assert_owned_input_restart(canonical_workspace: bool) {
             .send()
             .await
     });
-    tokio::time::timeout(WAIT, async {
+    let reached_cut = tokio::time::timeout(WAIT, async {
         while !a.cut.exists() {
             assert!(a.child.as_mut().unwrap().try_wait().unwrap().is_none());
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
+    assert!(
+        reached_cut.is_ok(),
+        "Host A did not reach its owned Inbox cut\n{}",
+        recovery_diagnostics(&home, &mut a, probe.calls.load(Ordering::SeqCst)),
+    );
     let directory = home.join("sessions").join(ROOT);
     let cur: Vec<_> = std::fs::read_dir(directory.join("inbox/cur"))
         .unwrap()

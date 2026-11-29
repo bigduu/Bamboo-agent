@@ -1,0 +1,157 @@
+//! Scheduling hints only. Every selected recovery still locks and verifies the
+//! canonical Session, Actor, and Inbox through their existing entry points.
+
+use super::*;
+use crate::v2::{
+    recent_history::{file_version, FileVersion},
+    root_context::ROOT_TOOL_AUTHORITY_PROOF_FILE,
+    session_metadata, SessionIndexEntry, ACTOR_TREE_REVISION_FILE, RUNTIME_SIDECAR_FILE,
+};
+use bamboo_domain::SessionKind;
+use tokio::io::AsyncReadExt;
+
+const MAX_ACTOR_PROBE_BYTES: u64 = 64 * 1024;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TerminalRecoveryVersion {
+    directory: PathBuf,
+    created_at: DateTime<Utc>,
+    files: [Option<FileVersion>; 7],
+}
+
+pub enum TerminalRecoveryCandidate {
+    Absent,
+    Inspect(Option<Box<TerminalRecoveryVersion>>),
+}
+
+pub struct RecoveryCandidates {
+    pub terminal: TerminalRecoveryCandidate,
+    pub inbox: bool,
+}
+
+impl SessionStoreV2 {
+    /// Probe only the indexed physical path. A missing or inconsistent path
+    /// leaves the authoritative lookup to the existing recovery path.
+    pub async fn recovery_candidates(&self, entry: &SessionIndexEntry) -> RecoveryCandidates {
+        self.observe_recovery_candidates(entry)
+            .await
+            .unwrap_or(RecoveryCandidates {
+                terminal: TerminalRecoveryCandidate::Inspect(None),
+                inbox: true,
+            })
+    }
+
+    async fn observe_recovery_candidates(
+        &self,
+        entry: &SessionIndexEntry,
+    ) -> Option<RecoveryCandidates> {
+        validate_session_id(&entry.id).ok()?;
+        self.indexed_actor_rel_path(&entry.id, &entry.rel_path)
+            .await
+            .ok()??;
+        let (kind, root) = Self::copy_source_identity_from_rel(&entry.id, &entry.rel_path).ok()?;
+        if kind != entry.kind {
+            return None;
+        }
+        let directory = self.abs_path_from_rel(&entry.rel_path);
+        let inbox = !matches!(
+            fs::symlink_metadata(directory.join("inbox")).await,
+            Err(error) if error.kind() == io::ErrorKind::NotFound
+        );
+        let actor = directory.join(ACTOR_AUTHORITY_FILE);
+        let initialized = directory.join(ACTOR_INITIALIZED_FILE);
+        let has_actor = Self::regular_actor_file(&actor).await.ok()?;
+        let has_marker = Self::regular_actor_file(&initialized).await.ok()?;
+        // A Root without either Actor file has no fenced Run to settle or
+        // resume. A Child can have a terminal Host fact without an Actor.
+        let terminal = if kind == SessionKind::Root
+            && !has_actor
+            && !has_marker
+            && Self::regular_actor_file(&directory.join(RUNTIME_SIDECAR_FILE))
+                .await
+                .ok()?
+        {
+            TerminalRecoveryCandidate::Absent
+        } else {
+            TerminalRecoveryCandidate::Inspect(
+                self.quiescent_recovery_version(entry, directory, &root, has_actor, has_marker)
+                    .await
+                    .map(Box::new),
+            )
+        };
+        Some(RecoveryCandidates { terminal, inbox })
+    }
+
+    async fn quiescent_recovery_version(
+        &self,
+        entry: &SessionIndexEntry,
+        directory: PathBuf,
+        root: &str,
+        has_actor: bool,
+        has_marker: bool,
+    ) -> Option<TerminalRecoveryVersion> {
+        if has_actor != has_marker {
+            return None;
+        }
+        let main = file_version(&directory.join("session.json")).await?;
+        let runtime = file_version(&directory.join(RUNTIME_SIDECAR_FILE)).await?;
+        let path = directory.join(ACTOR_AUTHORITY_FILE);
+        let actor_version = recovery_file_version(&path).await?;
+        let initialized = recovery_file_version(&directory.join(ACTOR_INITIALIZED_FILE)).await?;
+        if actor_version.is_some() != initialized.is_some() {
+            return None;
+        }
+        if let Some(version) = actor_version {
+            if version.len > MAX_ACTOR_PROBE_BYTES {
+                return None;
+            }
+            let mut bytes = Vec::new();
+            fs::File::open(&path)
+                .await
+                .ok()?
+                .take(MAX_ACTOR_PROBE_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .await
+                .ok()?;
+            let actor: ActorDirectoryEntry = serde_json::from_slice(&bytes).ok()?;
+            if file_version(&path).await != Some(version)
+                || actor.validate().is_err()
+                || actor
+                    .activation
+                    .is_some_and(|activation| activation.status.is_live())
+            {
+                // An unchanged live lease may become eligible by expiring.
+                return None;
+            }
+        }
+        let presentation =
+            recovery_file_version(&directory.join(session_metadata::FILE_NAME)).await?;
+        let root_proof =
+            recovery_file_version(&directory.join(ROOT_TOOL_AUTHORITY_PROOF_FILE)).await?;
+        // Topology changes also invalidate a previously verified Child.
+        let tree =
+            recovery_file_version(&self.sessions_dir.join(root).join(ACTOR_TREE_REVISION_FILE))
+                .await?;
+        Some(TerminalRecoveryVersion {
+            directory,
+            created_at: entry.created_at,
+            files: [
+                Some(main),
+                Some(runtime),
+                actor_version,
+                initialized,
+                presentation,
+                root_proof,
+                tree,
+            ],
+        })
+    }
+}
+
+async fn recovery_file_version(path: &Path) -> Option<Option<FileVersion>> {
+    match fs::symlink_metadata(path).await {
+        Ok(metadata) if metadata.is_file() => file_version(path).await.map(Some),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Some(None),
+        _ => None,
+    }
+}

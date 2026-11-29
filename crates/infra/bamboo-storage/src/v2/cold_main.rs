@@ -104,6 +104,7 @@ pub(super) fn decode_bounded(bytes: Vec<u8>, limit: usize) -> io::Result<Vec<u8>
 }
 
 pub(super) async fn read(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
+    tracing::trace!("Reading complete Session Main");
     decode_async(tokio::fs::read(path).await?).await
 }
 
