@@ -272,8 +272,7 @@ async fn entrypoint_routing_headless_host_uses_configured_vision_role() {
                 && String::from_utf8_lossy(&request.body)
                     .contains(crate::model_entrypoint_routing_tests::PIXEL)
         });
-        let b_models = requests
-            .iter()
+        let b_models = crate::model_entrypoint_routing_tests::chat_completion_requests(&requests)
             .map(|request| request.body_json::<serde_json::Value>().unwrap()["model"].clone())
             .collect::<Vec<_>>();
         let saved = storage.load_session(&original.id).await.unwrap().unwrap();

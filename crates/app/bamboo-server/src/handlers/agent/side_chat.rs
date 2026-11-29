@@ -2,7 +2,7 @@ use std::{collections::HashMap, io, sync::Mutex, time::Duration};
 
 use actix_web::{error::InternalError, http::StatusCode, web, HttpResponse, Result};
 use bamboo_agent_core::AgentEvent;
-use bamboo_compression::{ModelLimitsRegistry, TiktokenTokenCounter, TokenCounter};
+use bamboo_compression::{TiktokenTokenCounter, TokenCounter};
 use bamboo_domain::{
     is_system_resume_message, Message, ProviderModelRef, ReasoningEffort, Role, Session,
 };
@@ -10,9 +10,13 @@ use bamboo_engine::{
     model_config_helper::{
         get_default_model_for_provider, try_resolve_primary_model, ResolvedPrimaryModel,
     },
+    runtime::agent::auxiliary_output_limits,
     session_app::{execute::is_hidden_from_ui, provider_model::session_effective_model_ref},
 };
-use bamboo_llm::{Config, LLMChunk, LLMRequestOptions};
+use bamboo_llm::{
+    provider::{scope_completion_diagnostics, CompletionDiagnostics},
+    Config, LLMChunk, LLMRequestOptions,
+};
 use bamboo_storage::v2::{SideChatRunLease, SIDE_CHAT_CLEAR_EPOCH_KEY, SIDE_CHAT_MAX_RECORD_BYTES};
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -135,11 +139,18 @@ impl TurnRequest {
 enum Admission {
     Replay(SideChat),
     Start {
-        chat: SideChatView,
+        chat: SideChat,
         model: ResolvedPrimaryModel,
-        messages: Vec<Message>,
-        output_tokens: Option<u32>,
     },
+}
+
+fn record_tip(record: Option<&SideChat>) -> (Option<Uuid>, Option<Uuid>) {
+    (
+        record.map(|chat| chat.id),
+        record
+            .and_then(|chat| chat.turns.last())
+            .map(|turn| turn.id),
+    )
 }
 
 #[derive(Deserialize)]
@@ -442,12 +453,7 @@ async fn start(
         .await
         .map_err(|error| request_error(StatusCode::SERVICE_UNAVAILABLE, &error.to_string()))?;
     let config = state.config.read().await.clone();
-    let mut limits =
-        ModelLimitsRegistry::with_config_path(state.app_data_dir.join("model_limits.json"));
-    if let Err(error) = limits.load_user_config().await {
-        tracing::debug!(%error, "side chat is using compatibility model limits");
-    }
-    let observed_runtime = observe_source_runtime(&state, &source_id).await;
+    let expected_tip = (request.expected_chat_id, request.previous_turn_id);
 
     let planned = state
         .session_store
@@ -464,13 +470,7 @@ async fn start(
                     ));
                 }
             }
-            if existing.as_ref().map(|chat| chat.id) != request.expected_chat_id
-                || existing
-                    .as_ref()
-                    .and_then(|chat| chat.turns.last())
-                    .map(|turn| turn.id)
-                    != request.previous_turn_id
-            {
+            if record_tip(existing.as_ref()) != expected_tip {
                 return Err(conflict());
             }
             let mut chat = match existing {
@@ -527,41 +527,14 @@ async fn start(
             }
             let model = try_resolve_primary_model(&config, &state.provider_registry, &chat.model)
                 .map_err(|_| invalid("The side chat's model is unavailable"))?;
-            let limit = limits.get_or_default(&model.target.model);
-            let output_tokens = limit.max_output_tokens;
-            let input_tokens = limit
-                .max_context_tokens
-                .saturating_sub(limit.get_safety_margin())
-                .saturating_sub(output_tokens.unwrap_or(0));
-            let runtime = source_runtime(source, observed_runtime.as_ref());
-            let messages = model_messages(&chat, source, &runtime, input_tokens)?;
-            let public = SideChatView {
-                id: chat.id,
-                model: chat.model.clone(),
-                turns: chat.turns.clone(),
-                preview: String::new(),
-            };
-            Ok((
-                Some(chat),
-                Admission::Start {
-                    chat: public,
-                    model,
-                    messages,
-                    output_tokens,
-                },
-            ))
+            Ok((None, Admission::Start { chat, model }))
         })
         .await
         .map_err(side_chat_io_error)?
         .ok_or_else(|| request_error(StatusCode::NOT_FOUND, "Main chat not found"))?;
 
-    let (chat, model, messages, output_tokens) = match planned {
-        Admission::Start {
-            chat,
-            model,
-            messages,
-            output_tokens,
-        } => (chat, model, messages, output_tokens),
+    let (chat, model) = match planned {
+        Admission::Start { chat, model } => (chat, model),
         Admission::Replay(record) => {
             drop(lease);
             return Ok(response(
@@ -575,6 +548,49 @@ async fn start(
             ));
         }
     };
+
+    // The run lease stays held while the selected route supplies its limits.
+    // Revalidate the source and turn before committing the prepared request.
+    let (budget, observed_runtime) = tokio::join!(
+        state
+            .agent
+            .effective_auxiliary_model_budget(&config, &state.app_data_dir, &model),
+        observe_source_runtime(&state, &source_id),
+    );
+    let (chat, messages, output_tokens, window_room) = state
+        .session_store
+        .with_side_chat(&source_id, |source, existing: Option<SideChat>| {
+            let existing = existing.as_ref().filter(|record| record.belongs_to(source));
+            if !chat.belongs_to(source) || record_tip(existing) != expected_tip {
+                return Err(conflict());
+            }
+            if existing.is_none() && source_model(source, &config)? != chat.model {
+                return Err(conflict());
+            }
+            if let Some(quote) = chat
+                .turns
+                .last()
+                .filter(|turn| !turn.retry)
+                .and_then(|turn| turn.quote.as_ref())
+            {
+                checked_quote(source, quote.clone())?;
+            }
+            let runtime = source_runtime(source, observed_runtime.as_ref());
+            let messages =
+                model_messages(&chat, source, &runtime, budget.max_request_input_tokens())?;
+            let (output_tokens, window_room) = auxiliary_output_limits(&budget, &messages)
+                .ok_or_else(|| invalid("The question and quote exceed this model's context"))?;
+            let public = SideChatView {
+                id: chat.id,
+                model: chat.model.clone(),
+                turns: chat.turns.clone(),
+                preview: String::new(),
+            };
+            Ok((Some(chat), (public, messages, output_tokens, window_room)))
+        })
+        .await
+        .map_err(side_chat_io_error)?
+        .ok_or_else(|| request_error(StatusCode::NOT_FOUND, "Main chat not found"))?;
 
     let chat_id = chat.id;
     let cancellation = CancellationToken::new();
@@ -600,17 +616,19 @@ async fn start(
                 reasoning_effort: Some(ReasoningEffort::Disabled),
                 ..Default::default()
             };
-            let mut stream = model
-                .provider
-                .chat_stream_with_options(
+            let diagnostics = CompletionDiagnostics::default().with_model_window_limit(window_room);
+            let mut stream = scope_completion_diagnostics(
+                diagnostics,
+                model.provider.chat_stream_with_options(
                     &messages,
                     &[],
                     output_tokens,
                     &model.target.model,
                     Some(&options),
-                )
-                .await
-                .ok()?;
+                ),
+            )
+            .await
+            .ok()?;
             let mut answer = String::new();
             let mut last_update = tokio::time::Instant::now();
             while let Some(chunk) = stream.next().await {
@@ -904,7 +922,9 @@ mod tests {
 
     use actix_web::{http::StatusCode, test, App};
     use bamboo_agent_core::ToolSchema;
-    use bamboo_llm::{LLMError, LLMProvider, LLMStream, ProviderRegistry};
+    use bamboo_llm::{
+        provider::ProviderModelInfo, LLMError, LLMProvider, LLMStream, ProviderRegistry,
+    };
     use serde_json::{json, Value};
     use tokio::sync::mpsc;
 
@@ -943,6 +963,7 @@ mod tests {
         messages: Vec<Message>,
         tools: usize,
         model: String,
+        max_tokens: Option<u32>,
         reply: mpsc::UnboundedSender<LLMChunk>,
     }
 
@@ -950,11 +971,21 @@ mod tests {
 
     #[async_trait::async_trait]
     impl LLMProvider for Provider {
+        async fn model_info_for_request(
+            &self,
+            model: &str,
+        ) -> std::result::Result<Option<ProviderModelInfo>, LLMError> {
+            let mut limits = ProviderModelInfo::from_id(model);
+            limits.max_context_tokens = Some(32_768);
+            limits.max_output_tokens = Some(1_024);
+            Ok(Some(limits))
+        }
+
         async fn chat_stream(
             &self,
             messages: &[Message],
             tools: &[ToolSchema],
-            _max_tokens: Option<u32>,
+            max_tokens: Option<u32>,
             model: &str,
         ) -> std::result::Result<LLMStream, LLMError> {
             let (reply, receiver) = mpsc::unbounded_channel();
@@ -963,6 +994,7 @@ mod tests {
                     messages: messages.to_vec(),
                     tools: tools.len(),
                     model: model.into(),
+                    max_tokens,
                     reply,
                 })
                 .map_err(|_| LLMError::Api("test receiver closed".into()))?;
@@ -1011,6 +1043,16 @@ mod tests {
 
     async fn exercise_side_chat() {
         let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("model_limits.json"),
+            json!([{
+                "model_pattern": "main-chat-model",
+                "max_context_tokens": 65_536,
+                "max_output_tokens": 8_192
+            }])
+            .to_string(),
+        )
+        .unwrap();
         let mut config = Config::from_data_dir(Some(home.path().into()));
         config.provider = "openai".into();
         config.providers_mut().openai = Some(bamboo_config::OpenAIConfig {
@@ -1157,6 +1199,7 @@ mod tests {
         let side = next_call(&mut calls).await;
         assert_eq!(side.model, main.model);
         assert_eq!(side.tools, 0);
+        assert_eq!(side.max_tokens, Some(1_024));
         let prompt = side
             .messages
             .iter()

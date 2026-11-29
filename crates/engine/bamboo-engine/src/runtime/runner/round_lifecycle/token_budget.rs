@@ -95,7 +95,7 @@ pub(crate) async fn resolve_auxiliary_token_budget(
 }
 
 /// Return the wire ceiling and verified joint-window allowance for this input.
-pub(crate) fn auxiliary_output_limits(
+pub fn auxiliary_output_limits(
     budget: &TokenBudget,
     messages: &[Message],
 ) -> Option<(Option<u32>, Option<u32>)> {
