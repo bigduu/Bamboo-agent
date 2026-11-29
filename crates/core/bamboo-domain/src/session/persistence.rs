@@ -973,6 +973,17 @@ impl<T: RuntimeSessionPersistence + ?Sized> RuntimeSessionPersistence for Arc<T>
         (**self).load_runtime_control_plane(session_id).await
     }
 
+    async fn commit_task_status_updates(
+        &self,
+        expected: &Session,
+        task_list: &TaskList,
+        minimum_version: u64,
+    ) -> io::Result<Option<u64>> {
+        (**self)
+            .commit_task_status_updates(expected, task_list, minimum_version)
+            .await
+    }
+
     async fn commit_inferred_task_progress(
         &self,
         session: &mut Session,
