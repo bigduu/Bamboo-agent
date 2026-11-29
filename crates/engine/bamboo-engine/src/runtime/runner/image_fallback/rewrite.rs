@@ -1,9 +1,13 @@
 use std::sync::Arc;
 
-use crate::runtime::config::{ImageFallbackConfig, ImageFallbackMode};
+use crate::runtime::config::{AgentLoopConfig, ImageFallbackConfig, ImageFallbackMode};
+use crate::runtime::runner::round_lifecycle::{
+    auxiliary_output_limits, resolve_auxiliary_token_budget,
+};
 use bamboo_agent_core::storage::AttachmentReader;
 use bamboo_agent_core::MessagePart;
 use bamboo_agent_core::{AgentError, Message};
+use bamboo_compression::TokenBudget;
 use bamboo_llm::models::ContentPart;
 use bamboo_llm::LLMProvider;
 use futures::StreamExt;
@@ -18,21 +22,28 @@ pub(super) enum VisionFailurePolicy {
     Error,
 }
 
+pub(super) struct VisionDescriptionOptions<'a> {
+    pub(super) failure_policy: VisionFailurePolicy,
+    pub(super) focus: Option<&'a str>,
+    pub(super) reuse: Option<&'a super::VisionDescriptionReuse>,
+    pub(super) config: Option<&'a AgentLoopConfig>,
+}
+
 pub(super) async fn apply_image_fallback_to_llm_messages(
     messages: &mut [Message],
     fallback: ImageFallbackConfig,
     attachment_reader: Option<&dyn AttachmentReader>,
     llm: Option<&Arc<dyn LLMProvider>>,
-    failure_policy: VisionFailurePolicy,
-    focus: Option<&str>,
-    reuse: Option<&super::VisionDescriptionReuse>,
+    options: VisionDescriptionOptions<'_>,
 ) -> std::result::Result<(), AgentError> {
     #[cfg(not(windows))]
     let _ = attachment_reader;
 
     // Reject missing targets and explicit opt-outs before dispatch or mutation.
     // The enclosing helper bounds provider resolution and the complete stream.
-    if fallback.mode == ImageFallbackMode::Vision && messages.iter().any(has_image_parts) {
+    let budget = if fallback.mode == ImageFallbackMode::Vision
+        && messages.iter().any(has_image_parts)
+    {
         let llm = llm.ok_or_else(|| AgentError::LLM(super::VISION_CONFIGURATION_ERROR.into()))?;
         let vision_model = fallback
             .vision_model
@@ -45,7 +56,15 @@ pub(super) async fn apply_image_fallback_to_llm_messages(
                 "Vision fallback model '{vision_model}' does not support Vision; image history was preserved and no fallback request was sent. Select a Vision-capable fallback model or enable supports_vision for it in provider settings."
             )));
         }
-    }
+        match options.config {
+            Some(config) => {
+                Some(resolve_auxiliary_token_budget(config, vision_model, llm.as_ref()).await)
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
 
     for message in messages.iter_mut() {
         if !has_image_parts(message) {
@@ -57,9 +76,8 @@ pub(super) async fn apply_image_fallback_to_llm_messages(
             &fallback,
             attachment_reader,
             llm,
-            failure_policy,
-            focus,
-            reuse,
+            &options,
+            budget.as_ref(),
         )
         .await?;
     }
@@ -80,9 +98,8 @@ async fn apply_fallback_to_message(
     fallback: &ImageFallbackConfig,
     attachment_reader: Option<&dyn AttachmentReader>,
     llm: Option<&Arc<dyn LLMProvider>>,
-    failure_policy: VisionFailurePolicy,
-    focus: Option<&str>,
-    reuse: Option<&super::VisionDescriptionReuse>,
+    options: &VisionDescriptionOptions<'_>,
+    budget: Option<&TokenBudget>,
 ) -> std::result::Result<(), AgentError> {
     #[cfg(not(windows))]
     let _ = attachment_reader;
@@ -129,11 +146,9 @@ async fn apply_fallback_to_message(
                 .filter(|model| !model.is_empty())
                 .ok_or_else(|| AgentError::LLM(super::VISION_CONFIGURATION_ERROR.into()))?;
 
-            let rewritten =
-                rewrite_parts_via_vision(llm, vision_model, parts, failure_policy, focus, reuse)
-                    .await?;
+            let rewritten = rewrite_parts_via_vision(llm, vision_model, parts, options, budget).await?;
             if message.role == bamboo_agent_core::Role::Tool
-                && failure_policy == VisionFailurePolicy::OmitImage
+                && options.failure_policy == VisionFailurePolicy::OmitImage
             {
                 // The retained tool output and overflow references live in
                 // content. The Vision descriptions are additional evidence.
@@ -153,12 +168,13 @@ async fn rewrite_parts_via_vision(
     llm: &Arc<dyn LLMProvider>,
     vision_model: &str,
     parts: &[MessagePart],
-    failure_policy: VisionFailurePolicy,
-    focus: Option<&str>,
-    reuse: Option<&super::VisionDescriptionReuse>,
+    options: &VisionDescriptionOptions<'_>,
+    budget: Option<&TokenBudget>,
 ) -> std::result::Result<String, AgentError> {
     let mut out = String::new();
     let mut image_index = 0usize;
+    let focus = options.focus;
+    let reuse = options.reuse;
 
     for part in parts {
         match part {
@@ -200,7 +216,7 @@ async fn rewrite_parts_via_vision(
                     None => {
                         let fresh = match tokio::time::timeout(
                             super::VISION_TIMEOUT,
-                            describe_image_via_llm(llm, vision_model, &vision_messages),
+                            describe_image_via_llm(llm, vision_model, &vision_messages, budget),
                         )
                         .await
                         {
@@ -215,7 +231,7 @@ async fn rewrite_parts_via_vision(
                 };
                 let description = match description {
                     Ok(description) => description,
-                    Err(_) if failure_policy == VisionFailurePolicy::OmitImage => {
+                    Err(_) if options.failure_policy == VisionFailurePolicy::OmitImage => {
                         // Retain the legacy per-image degradation without
                         // echoing provider errors, partial text or source URLs.
                         out.push_str("\n[Image ");
@@ -244,18 +260,24 @@ async fn describe_image_via_llm(
     llm: &Arc<dyn LLMProvider>,
     vision_model: &str,
     messages: &[Message],
+    budget: Option<&TokenBudget>,
 ) -> std::result::Result<String, String> {
     use bamboo_llm::provider::{
         scope_completion_diagnostics, CompletionDiagnostics, LLMRequestOptions,
     };
-    let diagnostics = CompletionDiagnostics::default();
+    let (max_output_tokens, window_room) = match budget {
+        Some(budget) => auxiliary_output_limits(budget, messages)
+            .ok_or("The image description request exceeds the configured Vision model window.")?,
+        None => (None, None),
+    };
+    let diagnostics = CompletionDiagnostics::default().with_model_window_limit(window_room);
     let options = LLMRequestOptions {
         request_purpose: Some("vision_description".into()),
         ..Default::default()
     };
     let stream = scope_completion_diagnostics(
         diagnostics.clone(),
-        llm.chat_stream_with_options(messages, &[], None, vision_model, Some(&options)),
+        llm.chat_stream_with_options(messages, &[], max_output_tokens, vision_model, Some(&options)),
     )
         .await
         .map_err(|_| "Vision model request failed. Check the configured Vision provider; no image or partial description was sent to the main model.".to_string())?;

@@ -284,7 +284,6 @@ async fn required_packet_optional_fit_and_final_safe_cap_guard() {
         &prepared.prepared_context,
         &tools,
         &super::super::stream_execution::LlmStreamFrame {
-            provider_default_output: false,
             event_tx: &event_tx,
             cancel_token: &tokio_util::sync::CancellationToken::new(),
             session_id: "packet-child",
@@ -1224,6 +1223,7 @@ fn bounded_compression_session(id: &str) -> Session {
     let mut session = Session::new(id, "main-model-763");
     session.token_budget = Some(TokenBudget {
         max_context_tokens: 24_000,
+        context_window_is_estimate: false,
         max_output_tokens: 4_000,
         max_input_tokens: None,
         output_reserve_tokens: None,
@@ -1669,6 +1669,7 @@ async fn maybe_apply_host_context_compression_uses_fast_model_for_every_summary_
     let mut session = Session::new("session-cp-fast-model", "main-model");
     session.token_budget = Some(TokenBudget {
         max_context_tokens: 32_000,
+        context_window_is_estimate: false,
         max_output_tokens: 200,
         max_input_tokens: None,
         output_reserve_tokens: None,
@@ -2600,7 +2601,6 @@ async fn protected_history_omission_reaches_provider_after_refit_without_history
         &refitted,
         &[],
         &LlmStreamFrame {
-            provider_default_output: false,
             event_tx: &event_tx,
             cancel_token: &tokio_util::sync::CancellationToken::new(),
             session_id: "protected-history-refit",
@@ -2880,6 +2880,7 @@ async fn prepare_round_context_forces_compression_when_usage_crosses_ninety_eigh
     let mut session = Session::new("session-cp-force", "test-model");
     session.token_budget = Some(TokenBudget {
         max_context_tokens: 2000,
+        context_window_is_estimate: false,
         max_output_tokens: 0,
         max_input_tokens: None,
         output_reserve_tokens: None,
@@ -2963,6 +2964,7 @@ async fn maybe_apply_host_context_compression_supports_mid_turn_phase() {
     let mut session = Session::new("session-cp-mid-turn", "test-model");
     session.token_budget = Some(TokenBudget {
         max_context_tokens: 32_000,
+        context_window_is_estimate: false,
         max_output_tokens: 200,
         max_input_tokens: None,
         output_reserve_tokens: None,
@@ -3189,6 +3191,7 @@ async fn mid_turn_host_context_compression_includes_unified_context_blocks_in_su
     );
     session.token_budget = Some(TokenBudget {
         max_context_tokens: 64_000,
+        context_window_is_estimate: false,
         max_output_tokens: 200,
         max_input_tokens: None,
         output_reserve_tokens: None,
@@ -3310,6 +3313,7 @@ async fn pre_turn_host_context_compression_includes_available_context_blocks_in_
     attach_durable_instruction_workflow(&mut session);
     session.token_budget = Some(TokenBudget {
         max_context_tokens: 64_000,
+        context_window_is_estimate: false,
         max_output_tokens: 200,
         max_input_tokens: None,
         output_reserve_tokens: None,
@@ -5542,6 +5546,7 @@ async fn prepare_round_context_auto_compresses_when_context_window_usage_crosses
     let mut session = Session::new("session-cp-force-context-only", "test-model");
     session.token_budget = Some(TokenBudget {
         max_context_tokens: 32_000,
+        context_window_is_estimate: false,
         max_output_tokens: 200,
         max_input_tokens: None,
         output_reserve_tokens: None,
@@ -5636,6 +5641,7 @@ async fn prepare_round_context_skips_host_auto_compression_below_trigger() {
         // The test exercises the trigger decision, so its synthetic budget
         // must also accommodate fixed, non-droppable host context.
         max_context_tokens: 2000,
+        context_window_is_estimate: false,
         max_output_tokens: 200,
         max_input_tokens: None,
         output_reserve_tokens: None,
@@ -5716,6 +5722,7 @@ async fn force_overflow_context_recovery_can_bypass_regular_trigger_gate() {
     let mut session = Session::new("session-cp-overflow-force", "test-model");
     session.token_budget = Some(TokenBudget {
         max_context_tokens: 10_000,
+        context_window_is_estimate: false,
         max_output_tokens: 200,
         max_input_tokens: None,
         output_reserve_tokens: None,
@@ -5934,6 +5941,7 @@ async fn multi_round_compression_cycle() {
 
     let budget = TokenBudget {
         max_context_tokens: 2000,
+        context_window_is_estimate: false,
         max_output_tokens: 200,
         max_input_tokens: None,
         output_reserve_tokens: None,
@@ -6461,6 +6469,7 @@ async fn pre_summarization_degradation_skips_llm_for_auto_triggered_compression(
     let mut session = Session::new("session-presummarize-skip", "test-model");
     session.token_budget = Some(TokenBudget {
         max_context_tokens: 100_000,
+        context_window_is_estimate: false,
         max_output_tokens: 200,
         max_input_tokens: None,
         output_reserve_tokens: None,
@@ -6555,6 +6564,7 @@ async fn tokens_saved_is_computed_from_compressed_messages() {
     let mut session = Session::new("session-tokens-saved", "test-model");
     session.token_budget = Some(TokenBudget {
         max_context_tokens: 100_000,
+        context_window_is_estimate: false,
         max_output_tokens: 200,
         max_input_tokens: None,
         output_reserve_tokens: None,

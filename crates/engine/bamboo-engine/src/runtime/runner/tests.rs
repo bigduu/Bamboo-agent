@@ -2817,6 +2817,7 @@ async fn anthropic_sse_error_preserves_reported_partial_usage() {
             .await;
         let provider: Arc<dyn LLMProvider> = Arc::new(
             bamboo_llm::providers::anthropic::AnthropicProvider::new("synthetic-key")
+                .with_max_tokens(8_000)
                 .with_base_url(server.uri()),
         );
         let trace = bamboo_infrastructure::telemetry::test_support::LocalTraceTest::isolated();
@@ -3140,6 +3141,7 @@ async fn synthetic_anthropic_and_gemini_streams_reach_usage_hook_and_local_span(
         let provider: Arc<dyn LLMProvider> = match family {
             "anthropic" => Arc::new(
                 bamboo_llm::providers::anthropic::AnthropicProvider::new("synthetic-key")
+                    .with_max_tokens(8_000)
                     .with_base_url(server.uri()),
             ),
             _ => Arc::new(

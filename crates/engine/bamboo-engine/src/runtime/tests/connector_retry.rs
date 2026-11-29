@@ -22,7 +22,11 @@ async fn actual_provider_failure_receipt_reaches_the_session_and_survives_cold_s
         .respond_with(recovery())
         .mount(&server)
         .await;
-    let provider = Arc::new(AnthropicProvider::new("fixture-key").with_base_url(server.uri()));
+    let provider = Arc::new(
+        AnthropicProvider::new("fixture-key")
+            .with_max_tokens(8_000)
+            .with_base_url(server.uri()),
+    );
     let (_temp, agent, storage) = build_direct_execute_agent(provider, None, None).await;
     let mut session = Session::new("persistent-provider-diagnostic", "test-model");
     session.add_message(Message::user("one synthetic request"));
@@ -119,7 +123,9 @@ async fn connector_exhaustion_preserves_context_and_never_replays_successful_too
         .await;
     let provider = Arc::new(ToolThenAnthropic {
         calls: AtomicUsize::new(0),
-        provider: AnthropicProvider::new("fixture-key").with_base_url(server.uri()),
+        provider: AnthropicProvider::new("fixture-key")
+            .with_max_tokens(8_000)
+            .with_base_url(server.uri()),
     });
     let tools = Arc::new(CountingTool(AtomicUsize::new(0)));
     let (_temp, agent, storage) =
@@ -205,7 +211,11 @@ async fn connector_recovery_then_zero_semantic_stream_failure_does_not_reset_htt
         .respond_with(RecoverThenStreamFailure(AtomicUsize::new(0)))
         .mount(&server)
         .await;
-    let provider = Arc::new(AnthropicProvider::new("fixture-key").with_base_url(server.uri()));
+    let provider = Arc::new(
+        AnthropicProvider::new("fixture-key")
+            .with_max_tokens(8_000)
+            .with_base_url(server.uri()),
+    );
     let (_temp, agent, storage) = build_direct_execute_agent(provider, None, None).await;
     let mut session = Session::new("connector-zero-semantic", "test-model");
     session.add_message(Message::user("only once"));
@@ -392,7 +402,11 @@ async fn cancelling_anthropic_backoff_stops_without_another_model_request() {
         .respond_with(recovery().insert_header("Retry-After", "5"))
         .mount(&server)
         .await;
-    let provider = Arc::new(AnthropicProvider::new("fixture-key").with_base_url(server.uri()));
+    let provider = Arc::new(
+        AnthropicProvider::new("fixture-key")
+            .with_max_tokens(8_000)
+            .with_base_url(server.uri()),
+    );
     let (_temp, agent, storage) = build_direct_execute_agent(provider, None, None).await;
     let mut session = Session::new("cancel-connector-backoff", "test-model");
     session.add_message(Message::user("only once"));
@@ -438,7 +452,11 @@ async fn connector_recovery_then_terminal_422_does_not_reset_the_request_budget(
         .respond_with(RecoveryThenRejected(AtomicUsize::new(0)))
         .mount(&server)
         .await;
-    let provider = Arc::new(AnthropicProvider::new("fixture-key").with_base_url(server.uri()));
+    let provider = Arc::new(
+        AnthropicProvider::new("fixture-key")
+            .with_max_tokens(8_000)
+            .with_base_url(server.uri()),
+    );
     let (_temp, agent, storage) = build_direct_execute_agent(provider, None, None).await;
     let mut session = Session::new("connector-terminal-422", "test-model");
     session.add_message(Message::user("once"));
@@ -518,7 +536,9 @@ async fn anthropic_bootstrap_watchdog_does_not_restart_a_managed_budget() {
         .mount(&server)
         .await;
     let provider = Arc::new(ManagedResponseThenHang {
-        provider: AnthropicProvider::new("fixture-key").with_base_url(server.uri()),
+        provider: AnthropicProvider::new("fixture-key")
+            .with_max_tokens(8_000)
+            .with_base_url(server.uri()),
         calls: AtomicUsize::new(0),
     });
     let mut config = bamboo_llm::Config::default();
@@ -620,7 +640,11 @@ async fn anthropic_zero_semantic_stream_timeout_does_not_restart_a_managed_budge
             }
         }
     });
-    let provider = Arc::new(AnthropicProvider::new("fixture-key").with_base_url(url));
+    let provider = Arc::new(
+        AnthropicProvider::new("fixture-key")
+            .with_max_tokens(8_000)
+            .with_base_url(url),
+    );
     let mut config = bamboo_llm::Config::default();
     config.stream_timeout.transport_idle_timeout_secs = 1;
     let (_temp, agent, storage) =
@@ -651,7 +675,11 @@ async fn credential_and_permission_denials_with_overflow_text_remain_terminal() 
     for status in [401, 403] {
         let server = MockServer::start().await;
         Mock::given(method("POST")).respond_with(ResponseTemplate::new(status).set_body_json(serde_json::json!({"error":{"type":"auth_error","message":"invalid API key; input is too long"}}))).mount(&server).await;
-        let provider = Arc::new(AnthropicProvider::new("fixture-key").with_base_url(server.uri()));
+        let provider = Arc::new(
+            AnthropicProvider::new("fixture-key")
+                .with_max_tokens(8_000)
+                .with_base_url(server.uri()),
+        );
         let (_temp, agent, storage) = build_direct_execute_agent(provider, None, None).await;
         let mut session = Session::new(&format!("auth-overflow-{status}"), "test-model");
         session.add_message(Message::user("preserve context"));

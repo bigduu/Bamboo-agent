@@ -6,6 +6,7 @@
 //! thin delegation to an existing field or method.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -46,6 +47,18 @@ impl AgentSessionContext for AppState {
 
     fn config(&self) -> &Arc<RwLock<Config>> {
         &self.config
+    }
+
+    fn app_data_dir(&self) -> Option<&Path> {
+        Some(&self.app_data_dir)
+    }
+
+    fn model_limits_section(
+        &self,
+    ) -> Option<&Arc<bamboo_config::LiveSection<bamboo_config::ModelLimitsSection>>> {
+        self.config_facade
+            .as_ref()
+            .map(|facade| &facade.registry().model_limits)
     }
 
     fn provider_registry(&self) -> &Arc<ProviderRegistry> {

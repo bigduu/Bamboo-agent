@@ -240,7 +240,6 @@ async fn dispatch_and_pull_from_context(
         &prepared.prepared_context,
         schemas,
         &LlmStreamFrame {
-            provider_default_output: false,
             event_tx: &tx,
             cancel_token: &CancellationToken::new(),
             session_id: &owner,
@@ -274,7 +273,6 @@ async fn dispatch_and_pull_from_context(
         &prepared.prepared_context,
         schemas,
         &LlmStreamFrame {
-            provider_default_output: false,
             event_tx: &tx,
             cancel_token: &CancellationToken::new(),
             session_id: &owner,
@@ -350,7 +348,6 @@ async fn dispatch_and_pull_from_context(
         &after.prepared_context,
         schemas,
         &LlmStreamFrame {
-            provider_default_output: false,
             event_tx: &tx,
             cancel_token: &CancellationToken::new(),
             session_id: &owner,
@@ -561,7 +558,6 @@ async fn first_provider_request_after_exec_yields_identifies_waitable_and_intera
             reasoning_effort: None,
             output_limit_recovery: None,
             budget: &budget,
-            provider_default_output: false,
             observation_progress_hint: None,
             prompt_memory_exposure: None,
         },

@@ -211,7 +211,10 @@ async fn run_with_executor<T: ToolExecutor + 'static>(
     config.reasoning_effort = effort;
     config.upstream_retry = bamboo_llm::retry::UpstreamRetry::UntilCancelled;
     config.run_budget = budget;
-    if matches!(protocol, Protocol::Messages { compatible: true }) {
+    if matches!(
+        protocol,
+        Protocol::Messages { compatible: true } | Protocol::BodhiMessages
+    ) {
         config.legacy_model_limits = Some(json!([{
             "model_pattern":"model","max_context_tokens":1_000_000,"max_output_tokens":64_000
         }]));
@@ -582,7 +585,7 @@ async fn unlimited_model_output_uses_gateway_default_without_an_output_ceiling()
     assert_eq!(bodies.len(), 2);
     assert!(bodies[0].get("max_tokens").is_none());
     assert!(bodies[0].get("max_completion_tokens").is_none());
-    assert_eq!(bodies[1]["max_tokens"], 64_000);
+    assert_eq!(bodies[1]["max_tokens"], 100_000);
 }
 
 #[tokio::test]
@@ -731,9 +734,12 @@ async fn pipeline_detects_reasoning_repetition_on_each_normalized_stream() {
             "/generationConfig/maxOutputTokens",
         ]
         .into_iter()
-        .find_map(|path| request.pointer(path).and_then(Value::as_u64))
-        .expect("the dispatched request has a wire cap");
-        assert_eq!(run.usage.total_completion_tokens, cap);
+        .find_map(|path| request.pointer(path).and_then(Value::as_u64));
+        if let Some(cap) = cap {
+            assert_eq!(run.usage.total_completion_tokens, cap);
+        } else {
+            assert!(run.usage.total_completion_tokens > 0);
+        }
         if matches!(
             protocol,
             Protocol::Messages { .. } | Protocol::BodhiMessages
@@ -1403,7 +1409,9 @@ async fn pipeline_output_limit_split_stops_on_blocked_or_truncated_work() {
 }
 
 #[tokio::test]
-async fn pipeline_output_limit_split_reserves_missing_gemini_candidate_count() {
+async fn pipeline_output_limit_recovery_estimates_missing_gemini_candidate_count() {
+    use bamboo_compression::{TiktokenTokenCounter, TokenCounter};
+
     let reasoning = mock_completion_sse(&[json!({
         "type":"chunk","candidates":[{"content":{"parts":[{"text":"Thinking","thought":true}]},"finishReason":"MAX_TOKENS"}],
         "usageMetadata":{"promptTokenCount":31,"candidatesTokenCount":0,"thoughtsTokenCount":7}
@@ -1420,10 +1428,17 @@ async fn pipeline_output_limit_split_reserves_missing_gemini_candidate_count() {
     )
     .await;
     assert!(run.result.unwrap());
-    let wire_cap = run.requests[1]["generationConfig"]["maxOutputTokens"]
-        .as_u64()
-        .unwrap();
-    assert_eq!(run.usage.total_completion_tokens, wire_cap + 7);
+    assert_eq!(run.requests.len(), 2);
+    for request in &run.requests {
+        assert!(request
+            .pointer("/generationConfig/maxOutputTokens")
+            .is_none());
+    }
+    let visible_tokens = TiktokenTokenCounter::default().count_text("Recovered");
+    assert_eq!(
+        run.usage.total_completion_tokens,
+        14 + u64::from(visible_tokens)
+    );
 }
 
 #[tokio::test]
@@ -1725,9 +1740,10 @@ async fn pipeline_output_limit_split_runs_after_convergence_on_other_protocols()
         assert!(run.requests[convergence][prompt]
             .to_string()
             .contains(bamboo_llm::provider::OUTPUT_LIMIT_CONVERGENCE_HINT));
-        let original_cap = run.requests[0].pointer(cap).unwrap();
+        let original_cap = run.requests[0].pointer(cap);
+        assert!(original_cap.is_none());
         for body in &run.requests[convergence..] {
-            assert_eq!(body.pointer(cap), Some(original_cap));
+            assert_eq!(body.pointer(cap), original_cap);
             assert_eq!(body.pointer(effort_path), Some(&json!(wire_effort)));
             assert!(body.get("previous_response_id").is_none());
             let input = body[prompt].to_string();

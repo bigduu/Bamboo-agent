@@ -234,8 +234,7 @@ pub struct AnthropicProvider {
     model_info_cache: model_fetcher::ModelInfoCache,
     api_key: String,
     base_url: String,
-    max_tokens: u32,
-    max_tokens_configured: bool,
+    max_tokens: Option<u32>,
     default_reasoning_effort: Option<ReasoningEffort>,
     request_overrides: Option<RequestOverridesConfig>,
     masking_config: KeywordMaskingConfig,
@@ -268,8 +267,7 @@ impl AnthropicProvider {
             model_info_cache: model_fetcher::ModelInfoCache::default(),
             api_key: api_key.into(),
             base_url: "https://api.anthropic.com/v1".to_string(),
-            max_tokens: 1024,
-            max_tokens_configured: false,
+            max_tokens: None,
             default_reasoning_effort: None,
             request_overrides: None,
             masking_config: KeywordMaskingConfig::default(),
@@ -296,8 +294,7 @@ impl AnthropicProvider {
     }
 
     pub fn with_max_tokens(mut self, max_tokens: u32) -> Self {
-        self.max_tokens = max_tokens;
-        self.max_tokens_configured = true;
+        self.max_tokens = Some(max_tokens);
         self
     }
 
@@ -593,17 +590,23 @@ impl AnthropicProvider {
         capability_loading_mode: CapabilityLoadingMode,
     ) -> Result<LLMStream> {
         crate::image_budget::validate_tool_image_budget(messages).map_err(LLMError::Api)?;
-        // Anthropic's wire protocol requires max_tokens even when the caller
-        // does not set a limit. Use the existing Bodhi proxy default for an
-        // unconfigured Vision request; preserve explicit provider settings.
-        let vision_request =
-            options.and_then(|o| o.request_purpose.as_deref()) == Some("vision_description");
-        let max_tokens =
-            max_output_tokens.unwrap_or(if vision_request && !self.max_tokens_configured {
-                16_384
-            } else {
-                self.max_tokens
+        request_overrides::validate_budgeted_overrides(
+            self.request_overrides.as_ref(),
+            request_overrides::ENDPOINT_MESSAGES,
+            Some(model),
+        )?;
+        let explicit = max_output_tokens
+            .into_iter()
+            .chain(self.max_tokens)
+            .min()
+            .or_else(|| {
+                request_overrides::configured_messages_output_limit(
+                    self.request_overrides.as_ref(),
+                    model,
+                )
             });
+        let max_tokens =
+            crate::provider::required_messages_output_limit(self, model, explicit).await?;
         let parallel_tool_calls = options.and_then(|o| o.parallel_tool_calls);
         let required_tool = required_tool_from_options(options, tools)?;
         let request_reasoning_effort = options.and_then(|o| o.reasoning_effort);
@@ -690,17 +693,29 @@ impl AnthropicProvider {
         } else {
             None
         };
-        request_overrides::validate_budgeted_overrides(
-            self.request_overrides.as_ref(),
-            request_overrides::ENDPOINT_MESSAGES,
-            Some(model),
-        )?;
         request_overrides::apply_overrides_to_body(
             &mut body,
             self.request_overrides.as_ref(),
             request_overrides::ENDPOINT_MESSAGES,
             Some(model),
         );
+        let Some(patched_max_tokens) = body["max_tokens"]
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok())
+        else {
+            return Err(LLMError::RequestFailed(
+                "Messages max_tokens must be a non-negative integer".into(),
+            ));
+        };
+        // Agent rounds check the patched request below. Auxiliary requests can
+        // also carry a window allowance, for example during summarization.
+        if let Some(room) = completion_diagnostics
+            .as_ref()
+            .filter(|diagnostics| !diagnostics.is_agent_round())
+            .and_then(|diagnostics| diagnostics.model_window_limit())
+        {
+            body["max_tokens"] = Value::from(patched_max_tokens.min(room));
+        }
         #[cfg(feature = "litellm-wire-types")]
         let retained_budget = litellm::retained_thinking_budget(&body, model, prepared_budget);
         #[cfg(not(feature = "litellm-wire-types"))]
@@ -7669,6 +7684,93 @@ mod anthropic_provider_tests {
     const ANTHROPIC_SSE_OK: &str = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
 
     #[tokio::test]
+    async fn messages_fit_configured_and_reported_output_limits_to_the_window() {
+        use crate::provider::{scope_completion_diagnostics, CompletionDiagnostics};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [
+                {"id":"known-model", "max_tokens":9_000},
+                {"id":"unknown-model"}
+            ]})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/messages"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(ANTHROPIC_SSE_OK, "text/event-stream"),
+            )
+            .expect(4)
+            .mount(&server)
+            .await;
+
+        let provider = AnthropicProvider::new("test-key").with_base_url(server.uri());
+        let messages = [Message::user("Reply with OK.")];
+        for window in [None, Some(80_000)] {
+            let Err(error) = scope_completion_diagnostics(
+                CompletionDiagnostics::default().with_model_window_limit(window),
+                provider.chat_stream(&messages, &[], None, "unknown-model"),
+            )
+            .await
+            else {
+                panic!("Messages must require a known output cap");
+            };
+            assert!(error.to_string().contains("Configure max_output_tokens"));
+        }
+
+        drop(
+            provider
+                .chat_stream(&messages, &[], None, "known-model")
+                .await
+                .unwrap(),
+        );
+        drop(
+            scope_completion_diagnostics(
+                CompletionDiagnostics::default().with_model_window_limit(Some(8_000)),
+                provider.chat_stream(&messages, &[], None, "known-model"),
+            )
+            .await
+            .unwrap(),
+        );
+        drop(
+            provider
+                .with_max_tokens(5_000)
+                .chat_stream(&messages, &[], Some(7_000), "unknown-model")
+                .await
+                .unwrap(),
+        );
+
+        let overrides = serde_json::from_value(json!({"common":{"body_patch":[
+            {"op":"set","path":"/max_tokens","value":11_000}
+        ]}}))
+        .unwrap();
+        let provider = AnthropicProvider::new("test-key")
+            .with_base_url(server.uri())
+            .with_request_overrides(Some(overrides));
+        drop(
+            scope_completion_diagnostics(
+                CompletionDiagnostics::default().with_model_window_limit(Some(6_000)),
+                provider.chat_stream(&messages, &[], None, "unknown-model"),
+            )
+            .await
+            .unwrap(),
+        );
+
+        let requests = server.received_requests().await.unwrap();
+        let output_limits = requests
+            .iter()
+            .filter(|request| request.method.as_str() == "POST")
+            .map(|request| {
+                let body: Value = request.body_json().unwrap();
+                body["max_tokens"].as_u64().unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(output_limits, [9_000, 8_000, 5_000, 6_000]);
+    }
+
+    #[tokio::test]
     async fn messages_preserve_configured_header_values_with_extended_cache_ttl() {
         let server = MockServer::start().await;
         for endpoint in ["/messages", "/proxy/anthropic/v1/messages"] {
@@ -8401,7 +8503,7 @@ mod anthropic_provider_tests {
         let provider = AnthropicProvider::new("test_api_key");
         assert_eq!(provider.api_key, "test_api_key");
         assert_eq!(provider.base_url, "https://api.anthropic.com/v1");
-        assert_eq!(provider.max_tokens, 1024);
+        assert_eq!(provider.max_tokens, None);
     }
 
     #[test]
@@ -8414,7 +8516,7 @@ mod anthropic_provider_tests {
     #[test]
     fn test_with_max_tokens() {
         let provider = AnthropicProvider::new("test_key").with_max_tokens(2048);
-        assert_eq!(provider.max_tokens, 2048);
+        assert_eq!(provider.max_tokens, Some(2048));
     }
 
     #[test]
@@ -8425,7 +8527,7 @@ mod anthropic_provider_tests {
 
         assert_eq!(provider.api_key, "test_key");
         assert_eq!(provider.base_url, "https://custom.api.com");
-        assert_eq!(provider.max_tokens, 4096);
+        assert_eq!(provider.max_tokens, Some(4096));
     }
 
     #[test]
@@ -8471,7 +8573,7 @@ mod anthropic_provider_tests {
         let provider = AnthropicProvider::new("key");
 
         assert_eq!(provider.base_url, "https://api.anthropic.com/v1");
-        assert_eq!(provider.max_tokens, 1024);
+        assert_eq!(provider.max_tokens, None);
     }
 
     #[test]
@@ -8514,7 +8616,7 @@ mod anthropic_provider_tests {
         // Verify we can access known fields
         assert_eq!(provider.api_key, "test_key");
         assert_eq!(provider.base_url, "https://api.anthropic.com/v1");
-        assert_eq!(provider.max_tokens, 1024);
+        assert_eq!(provider.max_tokens, None);
         // There is NO provider.model field to access
     }
 
@@ -8532,7 +8634,7 @@ mod anthropic_provider_tests {
         // Model is passed to chat_stream() as a parameter
 
         assert_eq!(provider.base_url, "https://custom.api.com");
-        assert_eq!(provider.max_tokens, 2048);
+        assert_eq!(provider.max_tokens, Some(2048));
     }
 }
 

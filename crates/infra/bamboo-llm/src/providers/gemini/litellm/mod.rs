@@ -5,7 +5,7 @@ use super::super::common::tool_schema::canonicalize_json_value;
 use super::{reasoning_control_for_model, GeminiReasoningControl};
 use crate::protocol::gemini::{normalize_function_response, parse_data_url_base64};
 use crate::protocol::ProtocolError;
-use crate::provider::{optional_protocol_output_limit, LLMError, Result};
+use crate::provider::{LLMError, Result};
 use bamboo_domain::{Message, MessagePart, ReasoningEffort, Role, ToolSchema};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{Map, Value};
@@ -118,7 +118,7 @@ pub(super) fn build_request(
         Err(_) if options.reasoning_overridden => None,
         result => result?,
     };
-    let max_output_tokens = optional_protocol_output_limit(max_output_tokens).map(i64::from);
+    let max_output_tokens = max_output_tokens.map(i64::from);
     let mut body = serde_json::to_value(RequestBody {
         contents,
         system_instruction: (!system_texts.is_empty()).then(|| SystemInstructions {

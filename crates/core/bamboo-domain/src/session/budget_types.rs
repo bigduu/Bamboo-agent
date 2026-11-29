@@ -2,12 +2,18 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Planning window when neither the model nor the user supplies one.
+pub const DEFAULT_MAX_CONTEXT_TOKENS: u32 = 475_000;
+
 /// Token budget configuration for a conversation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenBudget {
     /// Joint input/output window used for planning.
     pub max_context_tokens: u32,
-    /// Maximum tokens available for model output.
+    /// The window is a planning estimate. Enforce any independent limits only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub context_window_is_estimate: bool,
+    /// Maximum tokens available for model output. Use `u32::MAX` when unknown.
     pub max_output_tokens: u32,
     /// An independently reported input ceiling, when available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -118,6 +124,7 @@ impl TokenBudget {
         let safety_margin = calculate_safety_margin(max_context_tokens);
         Self {
             max_context_tokens,
+            context_window_is_estimate: false,
             max_output_tokens,
             max_input_tokens: None,
             output_reserve_tokens: None,
@@ -144,6 +151,7 @@ impl TokenBudget {
     ) -> Self {
         Self {
             max_context_tokens,
+            context_window_is_estimate: false,
             max_output_tokens,
             max_input_tokens: None,
             output_reserve_tokens: None,
@@ -167,16 +175,29 @@ impl TokenBudget {
     /// Prompt preparation reserves working space and the counting margin, then
     /// intersects the result with any independent input ceiling.
     pub fn max_request_input_tokens(&self) -> u32 {
-        let joint_limit = self
-            .max_context_tokens
+        if self.context_window_is_estimate && self.max_input_tokens.is_some() {
+            return self.input_ceiling();
+        }
+        self.max_context_tokens
             .saturating_sub(self.output_reserve())
-            .saturating_sub(self.safety_margin);
-        joint_limit.min(self.input_ceiling())
+            .saturating_sub(self.safety_margin)
+            .min(self.input_ceiling())
+    }
+
+    pub fn joint_context_limit(&self) -> Option<u32> {
+        (!self.context_window_is_estimate).then_some(self.max_context_tokens)
+    }
+
+    pub fn output_token_limit(&self) -> Option<u32> {
+        (self.max_output_tokens != u32::MAX).then_some(self.max_output_tokens)
     }
 
     pub fn output_reserve(&self) -> u32 {
         self.output_reserve_tokens
-            .unwrap_or(self.max_output_tokens)
+            .unwrap_or_else(|| {
+                self.output_token_limit()
+                    .unwrap_or(self.safety_margin.max(1))
+            })
             .min(self.max_output_tokens)
     }
 
@@ -196,10 +217,12 @@ impl TokenBudget {
         if input_tokens > self.input_ceiling() {
             return 0;
         }
-        self.max_context_tokens
-            .saturating_sub(input_tokens)
-            .saturating_sub(self.safety_margin)
-            .min(self.max_output_tokens)
+        let joint_limit = self.joint_context_limit().map_or(u32::MAX, |context| {
+            context
+                .saturating_sub(input_tokens)
+                .saturating_sub(self.safety_margin)
+        });
+        joint_limit.min(self.max_output_tokens)
     }
 
     /// Resolve one range shared by summarization, archival and prompt fitting.
@@ -265,12 +288,9 @@ impl TokenBudget {
     }
 
     pub fn for_model(max_context_tokens: u32) -> Self {
-        let max_output_tokens = calculate_max_output_tokens(max_context_tokens);
-        Self::new(
-            max_context_tokens,
-            max_output_tokens,
-            BudgetStrategy::default(),
-        )
+        let mut budget = Self::new(max_context_tokens, u32::MAX, BudgetStrategy::default());
+        budget.output_reserve_tokens = Some(budget.safety_margin.max(1));
+        budget
     }
 }
 
@@ -296,15 +316,12 @@ fn normalize_target_percent(value: u8) -> u32 {
     raw.clamp(1, 99)
 }
 
-fn calculate_max_output_tokens(max_context_tokens: u32) -> u32 {
-    const MAX_OUTPUT_CAP: u32 = 16_384;
-    let output_tokens = (max_context_tokens as f64 * 0.25) as u32;
-    output_tokens.min(MAX_OUTPUT_CAP)
-}
-
 impl Default for TokenBudget {
     fn default() -> Self {
-        Self::for_model(128_000)
+        Self {
+            context_window_is_estimate: true,
+            ..Self::for_model(DEFAULT_MAX_CONTEXT_TOKENS)
+        }
     }
 }
 
@@ -489,8 +506,7 @@ mod tests {
         let mut budget = TokenBudget::for_model(99_000);
         budget.working_reserve_tokens = 50_000;
         budget.fallback_trigger_percent = 75;
-        // Real output headroom is tighter than either legacy percentage.
-        assert_eq!(budget.compression_trigger_context_tokens(), 65_301);
+        assert_eq!(budget.compression_trigger_context_tokens(), 74_250);
     }
 
     #[test]
@@ -517,8 +533,7 @@ mod tests {
         let mut budget = TokenBudget::for_model(200_000);
         budget.working_reserve_tokens = 0;
         budget.compression_trigger_percent = 85;
-        // Output and safety headroom cap the configured 85% trigger.
-        assert_eq!(budget.compression_trigger_context_tokens(), 165_232);
+        assert_eq!(budget.compression_trigger_context_tokens(), 170_000);
     }
 
     #[test]
@@ -659,8 +674,11 @@ mod tests {
     }
 
     #[test]
-    fn budget_default_uses_128k() {
+    fn default_budget_fits_input_within_estimated_context_without_a_wire_limit() {
         let budget = TokenBudget::default();
-        assert_eq!(budget.max_context_tokens, 128_000);
+        assert_eq!(budget.max_context_tokens, DEFAULT_MAX_CONTEXT_TOKENS);
+        assert!(budget.max_request_input_tokens() < DEFAULT_MAX_CONTEXT_TOKENS);
+        assert_eq!(budget.joint_context_limit(), None);
+        assert_eq!(budget.output_token_limit(), None);
     }
 }

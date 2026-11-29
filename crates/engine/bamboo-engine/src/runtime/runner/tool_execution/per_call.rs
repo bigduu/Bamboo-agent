@@ -948,6 +948,7 @@ async fn execute_tool_call_only_with_execution_name_inner(
         if let Ok(tool_result) = result.as_mut() {
             if tool_result.success && !tool_result.images.is_empty() {
                 if let Err(error) = crate::runtime::runner::image_fallback::describe_tool_images(
+                    ctx.config,
                     &target,
                     tool_result,
                 )

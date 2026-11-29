@@ -16,34 +16,32 @@ struct ModelLimitDefault {
     vendor: String,
     model_pattern: String,
     max_context_tokens: u32,
-    max_output_tokens: u32,
+    max_output_tokens: Option<u32>,
     safety_margin: u32,
     note: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct ModelLimitDefaultsResponse {
-    supports_unlimited_output: bool,
-    /// The single global default applied to any model without provider runtime
+    /// The single planning estimate for models without provider runtime
     /// metadata or a user override. There is no per-model built-in table; this
     /// list always contains exactly one entry (`model_limits[0]`).
     model_limits: Vec<ModelLimitDefault>,
 }
 
-/// Returns the same global fallback values used by the runtime.
+/// Returns the planning estimate used by the runtime.
 pub async fn get_model_limit_defaults() -> Result<HttpResponse, AppError> {
     let limit = default_model_limit();
     let default = ModelLimitDefault {
         vendor: String::new(),
         model_pattern: limit.model_pattern.clone(),
         max_context_tokens: limit.max_context_tokens,
-        max_output_tokens: limit.get_max_output_tokens(),
+        max_output_tokens: limit.max_output_tokens,
         safety_margin: limit.get_safety_margin(),
         note: String::new(),
     };
 
     Ok(HttpResponse::Ok().json(ModelLimitDefaultsResponse {
-        supports_unlimited_output: true,
         model_limits: vec![default],
     }))
 }
@@ -159,13 +157,12 @@ mod tests {
         assert!(response.status().is_success());
 
         let payload: ModelLimitDefaultsResponse = test::read_body_json(response).await;
-        assert!(payload.supports_unlimited_output);
         assert_eq!(payload.model_limits.len(), 1);
 
         let default = &payload.model_limits[0];
         assert_eq!(default.model_pattern, "default");
         assert_eq!(default.max_context_tokens, 475_000);
-        assert_eq!(default.max_output_tokens, 4_096);
+        assert_eq!(default.max_output_tokens, None);
         assert_eq!(default.safety_margin, 4_750);
     }
 

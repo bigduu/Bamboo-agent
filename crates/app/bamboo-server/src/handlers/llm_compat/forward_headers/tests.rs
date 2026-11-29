@@ -85,6 +85,7 @@ async fn registered_compat_routes_forward_custom_headers_both_ways() {
         .insert("flash".into(), "fixture-model".into());
     let provider = AnthropicProvider::new("fixture-key")
         .with_base_url(format!("{}/v1", upstream.uri()))
+        .with_max_tokens(128)
         .with_request_overrides(Some(
             serde_json::from_value(json!({
                 "common": {"headers": {"anthropic-beta": "provider-beta,common-beta"}}

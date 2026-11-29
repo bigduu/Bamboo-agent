@@ -1765,6 +1765,7 @@ mod tests {
     fn make_budget() -> TokenBudget {
         TokenBudget {
             max_context_tokens: 1000,
+            context_window_is_estimate: false,
             max_output_tokens: 100,
             max_input_tokens: None,
             output_reserve_tokens: None,
@@ -1894,6 +1895,7 @@ mod tests {
     fn forced_plan_keeps_last_three_user_messages_active() {
         let budget = TokenBudget {
             max_context_tokens: 1200,
+            context_window_is_estimate: false,
             max_output_tokens: 100,
             max_input_tokens: None,
             output_reserve_tokens: None,
@@ -1971,6 +1973,7 @@ mod tests {
         let mut session = Session::new("persisted-usage", "gpt-4o-mini");
         session.token_budget = Some(TokenBudget {
             max_context_tokens: 100_000,
+            context_window_is_estimate: false,
             max_output_tokens: 1_000,
             max_input_tokens: None,
             output_reserve_tokens: None,
@@ -2029,6 +2032,7 @@ mod tests {
     fn never_compress_messages_are_excluded_from_summarize_set() {
         let budget = TokenBudget {
             max_context_tokens: 1200,
+            context_window_is_estimate: false,
             max_output_tokens: 100,
             max_input_tokens: None,
             output_reserve_tokens: None,
@@ -2188,6 +2192,7 @@ mod tests {
     fn skill_tool_chain_messages_are_protected_from_compression() {
         let budget = TokenBudget {
             max_context_tokens: 1200,
+            context_window_is_estimate: false,
             max_output_tokens: 100,
             max_input_tokens: None,
             output_reserve_tokens: None,
@@ -2282,6 +2287,7 @@ mod tests {
         // active set and the provider 400s, poisoning the session. #340.
         let budget = TokenBudget {
             max_context_tokens: 1200,
+            context_window_is_estimate: false,
             max_output_tokens: 100,
             max_input_tokens: None,
             output_reserve_tokens: None,
@@ -2547,6 +2553,7 @@ mod tests {
     fn apply_compression_plan_injects_recovery_message() {
         let budget = TokenBudget {
             max_context_tokens: 1200,
+            context_window_is_estimate: false,
             max_output_tokens: 100,
             max_input_tokens: None,
             output_reserve_tokens: None,
@@ -2741,6 +2748,7 @@ mod tests {
     fn candidate_budget(max_context_tokens: u32, target_percent: u8) -> TokenBudget {
         TokenBudget {
             max_context_tokens,
+            context_window_is_estimate: false,
             max_output_tokens: max_context_tokens / 4,
             max_input_tokens: None,
             output_reserve_tokens: None,

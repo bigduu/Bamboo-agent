@@ -143,6 +143,7 @@ async fn run_live_retry_vertical(case: LiveVerticalCase) {
     let provider = Arc::new(VerticalToolThenAnthropic {
         calls: std::sync::atomic::AtomicUsize::new(0),
         anthropic: bamboo_llm::providers::anthropic::AnthropicProvider::new("fixture-key")
+            .with_max_tokens(8_000)
             .with_client(reqwest::Client::builder().no_proxy().build().unwrap())
             .with_base_url(server.uri()),
     });
@@ -155,6 +156,7 @@ async fn run_live_retry_vertical(case: LiveVerticalCase) {
         api_key: "fixture-key".into(),
         model: Some("test-model".into()),
         base_url: Some(server.uri()),
+        max_tokens: Some(8_000),
         ..Default::default()
     });
     config

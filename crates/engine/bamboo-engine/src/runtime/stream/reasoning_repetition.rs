@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 
+use bamboo_compression::{TiktokenTokenCounter, TokenCounter};
 use bamboo_llm::provider::CompletionDiagnostics;
 use bamboo_llm::{LLMChunk, LLMStream};
 use futures::StreamExt;
@@ -78,7 +79,9 @@ pub(crate) fn stop_repeated_reasoning(
             if let Some(repetition) = detector.as_mut() {
                 match &item {
                     Ok(LLMChunk::ReasoningToken(text)) if repetition.observe(text.as_bytes()) => {
-                        if completion.try_stop_for_reasoning_repetition() {
+                        let estimated_tokens =
+                            u64::from(TiktokenTokenCounter::default().count_text(text));
+                        if completion.try_stop_for_reasoning_repetition(estimated_tokens) {
                             tracing::info!("Stopping a stream after repeated reasoning");
                             drop(stream);
                             return completion
