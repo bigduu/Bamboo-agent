@@ -140,25 +140,22 @@ pub fn notification_candidates(
     outcomes.validate()?;
     let mut candidates = Vec::new();
     for fact in &outcomes.facts {
+        let result = fact.material_notification_result(session);
         let blocker = metadata
             .managed_task_blocker
             .as_ref()
             .filter(|blocker| blocker.run_id == fact.run_id);
-        if fact.result.is_none() && blocker.is_none() {
+        if result.is_none() && blocker.is_none() {
             continue;
         }
-        if fact.result == Some(bamboo_domain::SupervisedRootOutcomeResult::Suspended)
-            && blocker.is_none()
-            && has_owned_background_wait(session, fact)
-        {
+        let suspended = result == Some(bamboo_domain::SupervisedRootOutcomeResult::Suspended);
+        if suspended && blocker.is_none() && has_owned_background_wait(session, fact) {
             continue;
         }
         for input in outcomes.material_inputs(fact) {
             // An inherited subscription already received its approval pause.
             // Report the eventual result or a new durable task blocker.
-            if fact.result == Some(bamboo_domain::SupervisedRootOutcomeResult::Suspended)
-                && !fact.inputs.contains(input)
-            {
+            if suspended && !fact.inputs.contains(input) {
                 continue;
             }
             let Some(origin) = input.supervisor_origin.as_ref() else {
@@ -175,7 +172,7 @@ pub fn notification_candidates(
                 run_id: fact.run_id.clone(),
                 after_sequence: fact.sequence - 1,
                 input_receipt_id: input.receipt_id.clone(),
-                blocker_cursor: blocker.filter(|_| fact.result.is_none()).map(|b| b.cursor),
+                blocker_cursor: blocker.filter(|_| result.is_none()).map(|b| b.cursor),
             });
         }
     }
@@ -185,6 +182,8 @@ pub fn notification_candidates(
 /// The exact hint must be present in Main before its derived index hint can
 /// retire. Pending input checkpoints and uncertain outcomes keep discovery live.
 pub fn notification_source_settled(session: &Session, hint: &str) -> bool {
+    use bamboo_domain::SupervisedRootOutcomeResult::{Cancelled, Completed, Failed, Suspended};
+
     let Some(outcomes) = session
         .runtime_metadata
         .as_ref()
@@ -192,7 +191,16 @@ pub fn notification_source_settled(session: &Session, hint: &str) -> bool {
     else {
         return false;
     };
-    let mut found_hint = false;
+    let background_wait_run = session
+        .metadata
+        .get("runtime.background_exec_id")
+        .filter(|_| session.persisted_wait_presence().1)
+        .and_then(|handle| {
+            session
+                .background_exec_wait_run_id(handle)
+                .or_else(|| session.host_run_id())
+        });
+    let mut found_hint = outcomes.material_source_hint(session).as_deref() == Some(hint);
     for fact in &outcomes.facts {
         let inputs: Vec<_> = outcomes.material_inputs(fact).collect();
         if inputs.is_empty() {
@@ -207,16 +215,12 @@ pub fn notification_source_settled(session: &Session, hint: &str) -> bool {
         }
         found_hint |= outcomes.material_hint_for(fact).as_deref() == Some(hint)
             || inputs.iter().any(|input| input.receipt_id.as_str() == hint);
-        if !matches!(
-            fact.result,
-            Some(
-                bamboo_domain::SupervisedRootOutcomeResult::Completed
-                    | bamboo_domain::SupervisedRootOutcomeResult::Failed
-                    | bamboo_domain::SupervisedRootOutcomeResult::Cancelled
-                    | bamboo_domain::SupervisedRootOutcomeResult::Suspended
-            )
-        ) {
-            return false;
+        match fact.material_notification_result(session) {
+            // A current monitored wait can confirm a Stop on the same hint.
+            // An earlier candidate must leave that source available to retry.
+            Some(Suspended) if background_wait_run != Some(fact.run_id.as_str()) => {}
+            Some(Completed | Failed | Cancelled) => {}
+            _ => return false,
         }
     }
     found_hint

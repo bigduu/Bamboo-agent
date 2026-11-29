@@ -12,9 +12,10 @@ use bamboo_domain::poison::PoisonRecover;
 use bamboo_domain::session::inbox::{PACED_LOOP_INSTRUCTION, PACED_LOOP_SUBSYSTEM};
 use bamboo_domain::session::PACED_LOOP_OUTCOME_METADATA_KEY;
 use bamboo_domain::{
-    AgentHookPoint, HookPayload, HookToolOutcome, SessionActivationPolicy, SessionChildOutcome,
-    SessionMessageBody, SessionMessageContent, SessionMessageEnvelope, SessionMessageId,
-    SessionMessageKind, SessionMessageSource, SessionProviderMessage,
+    AgentHookPoint, BackgroundExecConversation, HookPayload, HookToolOutcome,
+    SessionActivationPolicy, SessionChildOutcome, SessionMessageBody, SessionMessageContent,
+    SessionMessageEnvelope, SessionMessageId, SessionMessageKind, SessionMessageSource,
+    SessionProviderMessage,
 };
 
 use crate::app_context::AgentSessionContext;
@@ -76,8 +77,8 @@ const CHILD_COMPLETION_OVERSIZE_TAIL_BYTES: usize = 8 * 1024;
 
 #[path = "background_exec_stop.rs"]
 mod background_exec_stop;
+use background_exec_stop::has_background_exec_stop;
 pub use background_exec_stop::BackgroundExecStopOutcome;
-use background_exec_stop::{has_background_exec_stop, BackgroundExecConversation};
 
 enum ResumeOrigin {
     Legacy,
