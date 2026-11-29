@@ -407,7 +407,7 @@ impl SessionStoreV2 {
         }
         compact_main::validate_full_main(pair.main.as_bytes())?;
         let main: Session = serde_json::from_str(&pair.main).map_err(invalid)?;
-        let side: Session = serde_json::from_str(&pair.runtime).map_err(invalid)?;
+        let mut side: Session = serde_json::from_str(&pair.runtime).map_err(invalid)?;
         if main.id != id
             || side.id != id
             || main.created_at != side.created_at
@@ -428,6 +428,7 @@ impl SessionStoreV2 {
         main.check_conversation_generation(&side).map_err(invalid)?;
         self.validate_root_tool_authority_overlay(id, &main, Some(&side))
             .await?;
+        session_metadata::overlay(&self.abs_path_from_rel(relative), &mut side).await?;
         Ok(overlay_runtime_sidecar(main, Some(side)))
     }
 

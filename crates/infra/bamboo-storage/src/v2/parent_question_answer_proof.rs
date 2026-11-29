@@ -13,10 +13,11 @@ fn conflict(reason: impl std::fmt::Display) -> io::Error {
     )
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct CanonicalPair {
     main: Vec<u8>,
     runtime: Vec<u8>,
+    presentation: Option<Vec<u8>>,
 }
 impl CanonicalPair {
     fn read(directory: &Path) -> io::Result<Self> {
@@ -25,6 +26,7 @@ impl CanonicalPair {
                 .map_err(conflict)?,
             runtime: actor_transcript::regular_bytes(&directory.join(RUNTIME_SIDECAR_FILE))
                 .map_err(conflict)?,
+            presentation: session_metadata::read_bytes(directory).map_err(conflict)?,
         })
     }
 
@@ -51,6 +53,11 @@ impl CanonicalPair {
             || main.project_id_meta() != runtime.project_id_meta()
         {
             return Err(conflict("canonical Session pair identity changed"));
+        }
+        if let Some(bytes) = &self.presentation {
+            let presentation: session_metadata::Presentation =
+                actor_transcript::decode(bytes).map_err(conflict)?;
+            presentation.apply(&mut runtime).map_err(conflict)?;
         }
         Ok(overlay_runtime_sidecar(main, Some(runtime)))
     }
@@ -81,6 +88,7 @@ mod generation_tests {
         let pair = CanonicalPair {
             main: compact_main::serialize_main(&main).unwrap(),
             runtime: serde_json::to_vec(&runtime).unwrap(),
+            presentation: None,
         };
         assert!(pair.session().is_err());
     }
@@ -216,12 +224,13 @@ impl ParentQuestionAnswerProof {
             parent: ActorWitness::capture(parent_directory, &parent)?,
             child: ActorWitness::capture(child_directory, &durable)?,
             parent_pair,
-            before,
             after: CanonicalPair {
                 main: compact_main::serialize_main(candidate)?,
                 runtime: serde_json::to_vec_pretty(&runtime_sidecar_snapshot(candidate))
                     .map_err(conflict)?,
+                presentation: before.presentation.clone(),
             },
+            before,
             candidate: candidate_value,
             question: question.clone(),
             resolution,
@@ -241,9 +250,7 @@ impl ParentQuestionAnswerProof {
         self.parent.validate()?;
         self.child.validate()?;
         let parent_pair = CanonicalPair::read(&self.parent.directory)?;
-        if parent_pair.main != self.parent_pair.main
-            || parent_pair.runtime != self.parent_pair.runtime
-        {
+        if parent_pair != self.parent_pair {
             return Err(conflict("parent canonical request snapshot changed"));
         }
         let parent = parent_pair.session()?;
@@ -259,6 +266,7 @@ impl ParentQuestionAnswerProof {
         if (!main_after && child.main != self.before.main)
             || (!runtime_after && child.runtime != self.before.runtime)
             || (main_after && !runtime_after)
+            || child.presentation != self.before.presentation
         {
             return Err(conflict("Child canonical pair changed outside this answer"));
         }

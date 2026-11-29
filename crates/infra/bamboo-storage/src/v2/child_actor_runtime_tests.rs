@@ -1096,6 +1096,36 @@ async fn native_child_question_default_writers_never_issue_parent_requests() {
 }
 
 #[tokio::test]
+async fn parent_answer_preserves_a_committed_child_title() {
+    let f = Fixture::new().await;
+    let mut candidate = native_question(&f);
+    f.save(&mut candidate, false).await.unwrap();
+    let mut parent = f.a.load_session(ROOT).await.unwrap().unwrap();
+    let request = bamboo_domain::ParentQuestion::for_pending(&parent, &candidate).unwrap();
+    parent.add_message(request.envelope().to_provider_message().unwrap());
+    f.b.save_session(&parent).await.unwrap();
+
+    f.b.inspect_actor(CHILD).await.unwrap();
+    let mut renamed = f.b.load_session(CHILD).await.unwrap().unwrap();
+    renamed.title = "Renamed while waiting for the parent".into();
+    renamed.title_version += 1;
+    renamed.metadata_version += 1;
+    renamed.updated_at = Utc::now();
+    f.b.save_manual_title(&renamed).await.unwrap();
+    let (answered, newly_answered) =
+        f.b.answer_parent_question(&request, "A", |_| {})
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(newly_answered);
+    assert_eq!(answered.title, renamed.title);
+    assert_eq!(answered.messages.last().unwrap().content, "A");
+    let committed = f.a.load_session(CHILD).await.unwrap().unwrap();
+    assert_eq!(committed.title, renamed.title);
+    assert_eq!(committed.messages.last().unwrap().content, "A");
+}
+
+#[tokio::test]
 async fn native_child_question_fast_parent_answer_wins_over_stale_final_checkpoint() {
     use bamboo_domain::{ParentQuestion, ParentQuestionResolution, PARENT_QUESTION_RESOLUTION_KEY};
     let f = Fixture::new().await;

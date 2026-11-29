@@ -946,6 +946,7 @@ mod tests {
         let mut root = Session::new("external-metadata-edit", "model");
         writer.save_session(&root).await?;
         let reader = SessionStoreV2::new(home.path().to_owned()).await?;
+        let prepared_mtime = SystemTime::now() - Duration::from_secs(5);
         let initial_generation = generation(&writer).await?;
         root.title = "Updated in another store".into();
         root.title_version += 1;
@@ -953,6 +954,17 @@ mod tests {
         root.title_generated = true;
         root.updated_at = Utc::now();
         writer.save_manual_title(&root).await?;
+        // A durable replacement can carry the mtime of a temporary file
+        // created before the reader's previous projection.
+        let path = home
+            .path()
+            .join("sessions")
+            .join(&root.id)
+            .join(super::super::session_metadata::FILE_NAME);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)?
+            .set_times(std::fs::FileTimes::new().set_modified(prepared_mtime))?;
         assert_eq!(generation(&writer).await?, initial_generation);
         tokio::time::timeout(Duration::from_secs(8), async {
             loop {

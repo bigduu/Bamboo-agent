@@ -120,8 +120,8 @@ changes use `metadata.json` alongside `session.json` and `runtime.json`. A store
 can reconstruct the list fields from those files and refresh entries changed by
 another process. The store imports `sessions.json` on first open and uses a
 resumable rebuild marker for old or corrupt imports. A fixed cross-process
-claim serializes `sessions.json` compatibility exports after the directory has
-been idle and at server shutdown.
+claim serializes `sessions.json` compatibility exports after catalog changes
+settle and at server shutdown.
 
 Account-journal sequence allocation and append are also serialized across
 processes. The writer resumes the newest underfilled journal, truncates a torn

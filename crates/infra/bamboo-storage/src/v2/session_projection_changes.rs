@@ -35,6 +35,25 @@ impl DirectoryWatcher {
         })
     }
 
+    fn request_rescan(by_directory: &HashMap<PathBuf, Vec<Weak<Pending>>>) {
+        for pending in by_directory.values().flatten().filter_map(Weak::upgrade) {
+            pending.lock().expect("Session projection changes").rescan = true;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn rescan_after_stream_restart(&self) {
+        // FSEvents restarts a native stream from the current event ID when a
+        // registered path changes. A replacement for an existing directory
+        // may have happened in the gap.
+        Self::request_rescan(
+            &self
+                .subscriptions
+                .lock()
+                .expect("Session projection subscriptions"),
+        );
+    }
+
     fn observe(subscriptions: &Subscriptions, event: notify::Result<notify::Event>) {
         let by_directory = subscriptions
             .lock()
@@ -47,9 +66,7 @@ impl DirectoryWatcher {
             }
         };
         if rescan {
-            for pending in by_directory.values().flatten().filter_map(Weak::upgrade) {
-                pending.lock().expect("Session projection changes").rescan = true;
-            }
+            Self::request_rescan(&by_directory);
         }
         if let Ok(event) = event {
             if event.kind.is_access() {
@@ -99,7 +116,10 @@ impl DirectoryWatcher {
         // Native watch/unwatch can wait for the same thread that delivers
         // callbacks. Do not hold the subscription lock while calling either.
         if first {
-            if let Err(error) = self.watcher.watch(directory, RecursiveMode::Recursive) {
+            let watched = self.watcher.watch(directory, RecursiveMode::Recursive);
+            #[cfg(target_os = "macos")]
+            self.rescan_after_stream_restart();
+            if let Err(error) = watched {
                 self.subscriptions
                     .lock()
                     .expect("Session projection subscriptions")
@@ -128,7 +148,10 @@ impl DirectoryWatcher {
             }
         };
         if last {
-            if let Err(error) = self.watcher.unwatch(directory) {
+            let unwatched = self.watcher.unwatch(directory);
+            #[cfg(target_os = "macos")]
+            self.rescan_after_stream_restart();
+            if let Err(error) = unwatched {
                 tracing::debug!(%error, "could not remove Session projection watch");
             }
         }
@@ -136,9 +159,17 @@ impl DirectoryWatcher {
 }
 
 #[derive(Debug)]
+enum Subscription {
+    Native(PathBuf),
+    Poll(Mutex<Instant>),
+}
+
+const FALLBACK_REFRESH: Duration = Duration::from_secs(5);
+
+#[derive(Debug)]
 pub(super) struct ProjectionChanges {
     pending: Arc<Pending>,
-    directory: Option<PathBuf>,
+    subscription: Subscription,
 }
 
 impl ProjectionChanges {
@@ -163,17 +194,33 @@ impl ProjectionChanges {
             })
             .inspect_err(|error| tracing::warn!(%error, "could not watch Session projection files"))
             .ok();
-        Self { pending, directory }
+        let subscription = directory
+            .map(Subscription::Native)
+            .unwrap_or_else(|| Subscription::Poll(Mutex::new(Instant::now())));
+        Self {
+            pending,
+            subscription,
+        }
     }
 
     pub fn take(&self) -> ChangedProjections {
-        std::mem::take(&mut *self.pending.lock().expect("Session projection changes"))
+        let mut changes =
+            std::mem::take(&mut *self.pending.lock().expect("Session projection changes"));
+        if let Subscription::Poll(next_refresh) = &self.subscription {
+            let mut next_refresh = next_refresh.lock().expect("Session projection poll");
+            let now = Instant::now();
+            if now >= *next_refresh {
+                changes.rescan = true;
+                *next_refresh = now + FALLBACK_REFRESH;
+            }
+        }
+        changes
     }
 }
 
 impl Drop for ProjectionChanges {
     fn drop(&mut self) {
-        if let Some(directory) = &self.directory {
+        if let Subscription::Native(directory) = &self.subscription {
             DIRECTORY_WATCHER
                 .get()
                 .expect("subscribed watcher")
@@ -195,7 +242,10 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let first = ProjectionChanges::new(temp.path());
         let peer = ProjectionChanges::new(temp.path());
-        let directory = first.directory.clone().expect("watch registered");
+        let Subscription::Native(directory) = &first.subscription else {
+            panic!("watch registered");
+        };
+        let directory = directory.clone();
         let subscriber_count = || {
             DIRECTORY_WATCHER
                 .get()
@@ -215,5 +265,18 @@ mod tests {
         assert_eq!(subscriber_count(), 1);
         drop(peer);
         assert_eq!(subscriber_count(), 0);
+    }
+
+    #[test]
+    fn an_unavailable_watch_uses_periodic_full_refreshes() {
+        let temp = tempfile::tempdir().unwrap();
+        let observer = ProjectionChanges::new(&temp.path().join("missing"));
+        let Subscription::Poll(next_refresh) = &observer.subscription else {
+            panic!("watch should be unavailable");
+        };
+        assert!(observer.take().rescan);
+        assert!(!observer.take().rescan);
+        *next_refresh.lock().unwrap() = Instant::now();
+        assert!(observer.take().rescan);
     }
 }

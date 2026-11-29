@@ -1,6 +1,8 @@
 //! Explicit migration uses only synthetic TempDir sessions and private faults.
 use super::*;
-use bamboo_domain::{AgentRuntimeState, AgentStatusState, CURRENT_SESSION_VERSION};
+use bamboo_domain::{
+    ActorDirectoryPort, AgentRuntimeState, AgentStatusState, CURRENT_SESSION_VERSION,
+};
 
 fn recovery_hooks() -> &'static std::sync::Mutex<HashMap<PathBuf, Arc<Notify>>> {
     static HOOKS: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, Arc<Notify>>>> =
@@ -144,6 +146,49 @@ async fn version_migration_preserves_ordinary_and_supervisor_state_after_reopen(
             .contains("session_version_change_requires_new_session"));
         reopened.flush_search_index().await;
     }
+}
+
+#[tokio::test]
+async fn version_migration_keeps_the_visible_presentation_revision() {
+    let (home, store, original) = fixture(false).await;
+    store.ensure_actor(&original.id).await.unwrap();
+    let mut renamed = store.load_session(&original.id).await.unwrap().unwrap();
+    renamed.title = "Presentation before migration".into();
+    renamed.title_version += 1;
+    renamed.metadata_version += 1;
+    renamed.updated_at = Utc::now();
+    store.save_manual_title(&renamed).await.unwrap();
+    let sidecar = home
+        .path()
+        .join("sessions")
+        .join(&renamed.id)
+        .join(session_metadata::FILE_NAME);
+    let before = fs::read(&sidecar).await.unwrap();
+
+    let view = store
+        .inspect_session_version_migration(&renamed.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(view.eligible, "{view:?}");
+    assert_eq!(view.metadata_version, renamed.metadata_version);
+    assert!(matches!(
+        store
+            .migrate_session_version(&renamed.id, &request(&view))
+            .await
+            .unwrap(),
+        SessionVersionMigrationDecision::Committed(_)
+    ));
+    assert_eq!(fs::read(sidecar).await.unwrap(), before);
+    assert_eq!(
+        store
+            .load_session(&renamed.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .title,
+        renamed.title
+    );
 }
 
 #[tokio::test]

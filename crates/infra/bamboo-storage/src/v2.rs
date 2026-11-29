@@ -1279,13 +1279,6 @@ impl ProjectionStamp {
             Self::Full(at) | Self::Partial(at) => at,
         }
     }
-
-    fn hydrated_at(self) -> Option<SystemTime> {
-        match self {
-            Self::Full(at) => Some(at),
-            Self::Partial(_) => None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3620,35 +3613,27 @@ impl SessionStoreV2 {
             .map(|entry| (entry.id.clone(), entry))
             .collect();
         let changed = self.projection_changes.take();
-        if changed.rescan {
+        if changed.rescan || !changed.paths.is_empty() {
             let index = self.index.read().await;
-            locations.extend(index.sessions.clone());
-        } else {
-            for relative in changed.paths {
-                let Some(directory) = relative.parent() else {
-                    continue;
-                };
-                let Some(id) = directory.file_name().and_then(|id| id.to_str()) else {
-                    continue;
-                };
-                let (entry, projected_at) = {
-                    let index = self.index.read().await;
-                    (
-                        index.sessions.get(id).cloned(),
-                        index
-                            .projected_at
-                            .get(id)
-                            .and_then(|stamp| stamp.hydrated_at()),
-                    )
-                };
-                if let Some(entry) = entry.filter(|entry| {
-                    Path::new(&entry.rel_path).strip_prefix("sessions").ok() == Some(directory)
-                }) {
-                    let updated = fs::metadata(self.sessions_dir.join(&relative))
-                        .await
-                        .and_then(|metadata| metadata.modified());
-                    if !matches!((updated, projected_at), (Ok(file), Some(at)) if file <= at) {
-                        locations.insert(entry.id.clone(), entry);
+            if changed.rescan {
+                locations.extend(index.sessions.clone());
+            } else {
+                for relative in changed.paths {
+                    let Some(directory) = relative.parent() else {
+                        continue;
+                    };
+                    let Some(id) = directory.file_name().and_then(|id| id.to_str()) else {
+                        continue;
+                    };
+                    if let Some(entry) = index.sessions.get(id).filter(|entry| {
+                        Path::new(&entry.rel_path).strip_prefix("sessions").ok() == Some(directory)
+                    }) {
+                        // A temporary file can have an old mtime when its
+                        // rename commits. Coalesce by Session, and reload the
+                        // affected directory for every observed replacement.
+                        locations
+                            .entry(entry.id.clone())
+                            .or_insert_with(|| entry.clone());
                     }
                 }
             }
