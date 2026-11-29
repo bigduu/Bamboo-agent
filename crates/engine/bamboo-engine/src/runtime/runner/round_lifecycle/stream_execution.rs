@@ -31,6 +31,7 @@ use bamboo_agent_core::{
     AgentError, AgentEvent, ContextBlock, ContextBlockPriority, ContextBlockStability,
     ContextBlockType, Message, MessagePhase, Role, Session,
 };
+use bamboo_compression::preparation::is_protected_history_omission_notice;
 use bamboo_compression::{PreparedContext, TiktokenTokenCounter, TokenBudget, TokenCounter};
 use bamboo_config::ContextManagementStrategy;
 use bamboo_domain::{
@@ -1198,8 +1199,13 @@ fn build_request_envelope_reconciled_for_loading_mode<'a>(
 
     let mut system_remainder_messages = Vec::new();
     let mut conversation_messages = Vec::new();
+    let mut protected_history_notice = None;
     for message in &prepared_context.messages {
-        if matches!(message.role, Role::System) {
+        if is_protected_history_omission_notice(message) {
+            let mut notice = message.clone();
+            notice.role = Role::User;
+            protected_history_notice = Some(notice);
+        } else if matches!(message.role, Role::System) {
             if let Some(remainder_message) =
                 derive_system_remainder_message(message, &stable_instructions)
             {
@@ -1452,9 +1458,10 @@ fn build_request_envelope_reconciled_for_loading_mode<'a>(
             }));
         }
     }
-    // The agenda and tool guidance are current context, outside the
-    // generated ledger. Present them before the user who owns this turn.
-    let external_memory_message_id = if current_context.is_empty() {
+    // The agenda, tool guidance and omission notice are current context,
+    // outside the generated ledger. Present them before the current user.
+    let has_current_context = !current_context.is_empty() || protected_history_notice.is_some();
+    let external_memory_message_id = if !has_current_context {
         None
     } else {
         // Tool continuations then end with the same call/results as before.
@@ -1481,7 +1488,8 @@ fn build_request_envelope_reconciled_for_loading_mode<'a>(
             index..index,
             current_context
                 .into_iter()
-                .map(|block| block.render_runtime_context_message()),
+                .map(|block| block.render_runtime_context_message())
+                .chain(protected_history_notice),
         );
         // Anthropic moves this ID to the live tail. The tool guidance
         // stay with the context that precedes the current user request.

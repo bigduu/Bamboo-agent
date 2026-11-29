@@ -318,7 +318,7 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // The existing five additive contexts and 23 cases retain their owners.
 // #957 covers missing-wait recovery in the default Engine owner (packages-3)
 // and cross-store Stop in the default Storage owner (packages-0).
-const FEATURE_SOURCE_SHA256 = "e3f165fe221ac065753d8b96fe0a88aa0dd3a56dbbdabae978335c78bdca8e4e";
+const FEATURE_SOURCE_SHA256 = "cf6b5e98f629adfd77209f9ca3d14683337e4b28d467fe8606c8d7f4e90606cc";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
