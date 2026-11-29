@@ -45,6 +45,7 @@ impl SessionStoreV2 {
         &self,
         entry: &SessionIndexEntry,
     ) -> Option<RecoveryCandidates> {
+        validate_session_id(&entry.id).ok()?;
         self.indexed_actor_rel_path(&entry.id, &entry.rel_path)
             .await
             .ok()??;
@@ -53,10 +54,10 @@ impl SessionStoreV2 {
             return None;
         }
         let directory = self.abs_path_from_rel(&entry.rel_path);
-        let inbox = match fs::symlink_metadata(directory.join("inbox")).await {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-            _ => true,
-        };
+        let inbox = !matches!(
+            fs::symlink_metadata(directory.join("inbox")).await,
+            Err(error) if error.kind() == io::ErrorKind::NotFound
+        );
         let actor = directory.join(ACTOR_AUTHORITY_FILE);
         let initialized = directory.join(ACTOR_INITIALIZED_FILE);
         let has_actor = Self::regular_actor_file(&actor).await.ok()?;
