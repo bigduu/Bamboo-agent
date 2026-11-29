@@ -34,7 +34,7 @@ struct TerminalRecovery {
     cutoff: DateTime<Utc>,
     cache: Option<bamboo_engine::SessionCache>,
     goal_resume: Option<Arc<ChildCompletionCoordinator>>,
-    settled: HashMap<String, TerminalRecoveryVersion>,
+    settled: HashMap<String, Box<TerminalRecoveryVersion>>,
 }
 
 impl TerminalRecovery {

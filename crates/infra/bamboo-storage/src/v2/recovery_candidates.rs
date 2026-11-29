@@ -21,7 +21,7 @@ pub struct TerminalRecoveryVersion {
 
 pub enum TerminalRecoveryCandidate {
     Absent,
-    Inspect(Option<TerminalRecoveryVersion>),
+    Inspect(Option<Box<TerminalRecoveryVersion>>),
 }
 
 pub struct RecoveryCandidates {
@@ -74,7 +74,8 @@ impl SessionStoreV2 {
         } else {
             TerminalRecoveryCandidate::Inspect(
                 self.quiescent_recovery_version(entry, directory, &root, has_actor, has_marker)
-                    .await,
+                    .await
+                    .map(Box::new),
             )
         };
         Some(RecoveryCandidates { terminal, inbox })
