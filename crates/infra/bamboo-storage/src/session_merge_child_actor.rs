@@ -1,5 +1,6 @@
 //! Execution-private Child persistence, sharing the Host's existing write coordinator.
 use super::*;
+use crate::ChildOutcomeBudget;
 use bamboo_domain::{
     ActorActivationStatus, ActorDirectoryPort, ChildActorRuntimeSave, ChildActorRuntimeWrite,
     RootActorRuntimePublisher, RootInboxAdmission, SessionInboxConsumerId,
@@ -232,15 +233,16 @@ impl LockedSessionStore {
         let inbox = self.storage.bind_child_actor_inbox(owner, inbox)?;
         let consumer = SessionInboxConsumerId::new();
         let mut admission = RootInboxAdmission::default();
+        let mut outcome_budget = ChildOutcomeBudget::from_inbox(inbox.as_ref());
         for _ in 0..128 {
             match self
                 .admit_one_child_input(
                     session,
                     inbox.clone(),
-                    active_run_id,
                     directory.as_ref(),
                     owner,
                     &consumer,
+                    &mut outcome_budget,
                 )
                 .await
             {
@@ -263,14 +265,14 @@ impl LockedSessionStore {
         &self,
         session: &mut Session,
         inbox: Arc<dyn SessionInboxPort>,
-        active_run_id: Option<&str>,
         directory: &dyn ActorDirectoryPort,
         owner: &ChildActorRuntimeWrite,
         consumer: &SessionInboxConsumerId,
+        outcome_budget: &mut ChildOutcomeBudget,
     ) -> std::io::Result<Option<Option<bamboo_domain::Message>>> {
         let request = Self::child_input_lease(directory, owner, consumer).await?;
         let Some(claim) = inbox
-            .claim_owned(&session.id, 1, active_run_id, &request)
+            .claim_owned(&session.id, 1, Some(&owner.fence.run_id), &request)
             .await
             .map_err(std::io::Error::other)?
             .into_iter()
@@ -311,6 +313,14 @@ impl LockedSessionStore {
                 "Child Inbox id/cursor has no matching typed message",
             ));
         }
+        let Some(outcome_bytes) = outcome_budget.admission_bytes(envelope, matching)? else {
+            inbox
+                .release_owned(&session.id, &claim)
+                .await
+                .map_err(std::io::Error::other)?;
+            pending.claim = None;
+            return Ok(None);
+        };
         let before = session.clone();
         if !matching {
             session.add_message(
@@ -328,6 +338,7 @@ impl LockedSessionStore {
             return Err(error);
         }
         pending.claim = None;
+        outcome_budget.record_committed(outcome_bytes);
         let message = if matching {
             None
         } else {
