@@ -130,3 +130,121 @@ test('the npm workflow keeps package verification outside the registry credentia
   assert.match(publish, /npm publish "\$NPM_TARBALL" --access public --tag latest --provenance/)
   assert.doesNotMatch(publish, /NODE_AUTH_TOKEN|secrets\./)
 })
+
+function runNpmPublish(t, responses, publishStatus = 0) {
+  const workflow = fs.readFileSync(path.join(root, '.github/workflows/publish-npm.yml'), 'utf8')
+  const script = workflow.match(/- name: Publish and verify the exact npm version\n[\s\S]*?\n        run: \|\n((?: {10}.*\n|\n)*)/u)?.[1]
+  assert.ok(script, 'expected the workflow publication command')
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bamboo-npm-publish-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const preload = path.join(dir, 'fixture.bash')
+  const queue = path.join(dir, 'responses')
+  const calls = path.join(dir, 'calls')
+  fs.writeFileSync(queue, responses.join('\n') + '\n')
+  fs.writeFileSync(calls, '')
+  fs.writeFileSync(preload, String.raw`
+curl() {
+  local output next integrity version
+  while (( $# > 1 )); do
+    if [[ "$1" == --output ]]; then output="$2"; fi
+    shift
+  done
+  [[ "$1" == "https://registry.npmjs.org/@bigduu%2fbamboo-agent/$VERSION" && -n "$output" ]] || return 99
+  printf 'lookup\n' >> "$FIXTURE_CALLS"
+  if IFS= read -r next < "$FIXTURE_RESPONSES"; then
+    sed '1d' "$FIXTURE_RESPONSES" > "$FIXTURE_RESPONSES.next"
+    mv "$FIXTURE_RESPONSES.next" "$FIXTURE_RESPONSES"
+  fi
+  case "$next" in
+    match|mismatch|wrong-version)
+      integrity="$INTEGRITY"
+      version="$VERSION"
+      if [[ "$next" == mismatch ]]; then integrity='sha512-different'; fi
+      if [[ "$next" == wrong-version ]]; then version='9999.1.1'; fi
+      printf '{"name":"@bigduu/bamboo-agent","version":"%s","dist":{"integrity":"%s"}}\n' "$version" "$integrity" > "$output"
+      printf '200'
+      ;;
+    timeout) return 28 ;;
+    '') printf '404' ;;
+    *) printf '%s' "$next" ;;
+  esac
+}
+npm() {
+  [[ "$1" == publish && "$2" == "$NPM_TARBALL" ]] || return 99
+  printf 'publish\n' >> "$FIXTURE_CALLS"
+  return "$FIXTURE_PUBLISH_STATUS"
+}
+sleep() {
+  printf 'sleep %s\n' "$1" >> "$FIXTURE_CALLS"
+  SECONDS=$((SECONDS + $1))
+}
+`)
+  const result = spawnSync('bash', ['-c', script], {
+    cwd: root,
+    encoding: 'utf8',
+    timeout: 10_000,
+    env: {
+      ...process.env,
+      BASH_ENV: preload,
+      FIXTURE_RESPONSES: queue,
+      FIXTURE_CALLS: calls,
+      FIXTURE_PUBLISH_STATUS: String(publishStatus),
+      VERSION: '9999.1.2',
+      INTEGRITY: 'sha512-' + createHash('sha512').update('npm publication fixture').digest('base64'),
+      NPM_TARBALL: path.join(dir, 'mock.tgz'),
+    },
+  })
+  assert.ifError(result.error)
+  return { status: result.status, log: result.stdout + result.stderr, calls: fs.readFileSync(calls, 'utf8').trim().split('\n') }
+}
+
+test('npm publication waits through delayed visibility and transient registry errors', (t) => {
+  const result = runNpmPublish(t, ['404', '404', '503', 'timeout', 'match'])
+  assert.equal(result.status, 0, result.log)
+  assert.deepEqual(result.calls, [
+    'lookup', 'publish', 'lookup', 'sleep 15', 'lookup', 'sleep 15', 'lookup', 'sleep 15', 'lookup',
+  ])
+  assert.match(result.log, /Verified @bigduu\/bamboo-agent@9999\.1\.2 on npm/)
+})
+
+test('npm publication verifies an existing matching version without another upload', (t) => {
+  const result = runNpmPublish(t, ['match'])
+  assert.equal(result.status, 0, result.log)
+  assert.deepEqual(result.calls, ['lookup'])
+})
+
+test('npm publication refuses a conflicting existing version before upload', (t) => {
+  const result = runNpmPublish(t, ['mismatch'])
+  assert.equal(result.status, 1, result.log)
+  assert.deepEqual(result.calls, ['lookup'])
+  assert.match(result.log, /does not match the prepared package and integrity/)
+})
+
+test('npm publication rejects a registry response for a different version', (t) => {
+  const result = runNpmPublish(t, ['404', 'wrong-version'])
+  assert.equal(result.status, 1, result.log)
+  assert.deepEqual(result.calls, ['lookup', 'publish', 'lookup'])
+  assert.match(result.log, /does not match the prepared package and integrity/)
+})
+
+test('npm publication stops when the registry preflight cannot establish absence', (t) => {
+  const result = runNpmPublish(t, ['503'])
+  assert.equal(result.status, 1, result.log)
+  assert.deepEqual(result.calls, ['lookup'])
+  assert.match(result.log, /Could not check whether .* is already published.*503/)
+})
+
+test('npm publication verifies an upload whose result was uncertain without resending it', (t) => {
+  const result = runNpmPublish(t, ['404', '404', 'match'], 1)
+  assert.equal(result.status, 0, result.log)
+  assert.deepEqual(result.calls, ['lookup', 'publish', 'lookup', 'sleep 15', 'lookup'])
+  assert.match(result.log, /Checking the exact registry version after the publish error/)
+})
+
+test('npm publication fails at the verification deadline if the version stays absent', (t) => {
+  const result = runNpmPublish(t, ['404'])
+  assert.equal(result.status, 1, result.log)
+  assert.equal(result.calls.filter(call => call === 'publish').length, 1)
+  assert.ok(result.calls.filter(call => call.startsWith('sleep ')).length > 100)
+  assert.match(result.log, /npm did not confirm .* within 30 minutes.*404/)
+})

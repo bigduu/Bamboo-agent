@@ -219,6 +219,8 @@ finalizes after authenticated recovery readback. See the
 
 The Bamboo npm workflow is a consumer of the completed v3 Release. Use its
 exact source, manifest and publisher attempt. The preparation job owns npm
-packing and the publishing job uses that verified tarball. See the
+packing and the publishing job uses that verified tarball. Direct publication
+requires the exact registry version and matching archive integrity. An
+existing matching version completes without another upload. See the
 [npm section of the publication guide](docs/releases/ci-publication-flow.md#npm-cli-package)
 for first-version staging and npm Trusted Publishing.
