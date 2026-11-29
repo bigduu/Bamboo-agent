@@ -22,6 +22,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::section_facade::SectionLayoutMembers;
 use crate::{
     credential_ref, AtomicFileStore, ConfigStoreError, ConfigStoreResult, CredentialRef,
     CredentialStore, ProviderConfigs,
@@ -10436,8 +10437,14 @@ fn recover_committed_with_cluster_tracker(
             share_transaction::validate_completed(data_dir, &manifest)?;
         }
         if is_section_layout_scope(manifest.migration_scope) {
-            verify_section_split_completion(data_dir, &manifest)?;
+            let members = verify_section_split_completion(data_dir, &manifest, true)?;
             persist_section_layout_completion_ledger(data_dir, &manifest)?;
+            // A completed layout can receive the supported manual Model Limits
+            // edit. Normalize it after checking the original completion evidence.
+            if let SectionLayoutMembers::RawModelLimits { primary, revision } = members {
+                crate::section_facade::validate_legacy_root_reconciliation_state(data_dir)?;
+                crate::section_facade::normalize_raw_model_limits(data_dir, &primary, revision)?;
+            }
         }
         remove_matching_cluster_abort_record(data_dir, &manifest)?;
         cleanup_transaction_dirs(data_dir, &manifest)?;
@@ -12228,10 +12235,8 @@ fn finalize_section_split_completion(
 fn verify_section_split_completion(
     data_dir: &Path,
     manifest: &MigrationManifest,
-) -> ConfigStoreResult<()> {
-    if !is_section_layout_scope(manifest.migration_scope) {
-        return Ok(());
-    }
+    allow_raw_model_limits: bool,
+) -> ConfigStoreResult<SectionLayoutMembers> {
     let marker = manifest
         .files
         .iter()
@@ -12249,13 +12254,22 @@ fn verify_section_split_completion(
         crate::section_facade::validate_completed_section_layout_marker(&marker_bytes)?;
     if completion.transaction_id != manifest.transaction_id
         || completion.members != section_split_completion_members(manifest)?
-        || !crate::section_facade::current_members_satisfy_completion(data_dir, &completion)?
     {
         return Err(ConfigStoreError::Validation(
             "section layout completion attestation does not match its transaction".to_string(),
         ));
     }
-    Ok(())
+    let members = crate::section_facade::check_section_layout_members(
+        data_dir,
+        &completion,
+        allow_raw_model_limits,
+    )?;
+    match members {
+        SectionLayoutMembers::Invalid => Err(ConfigStoreError::Validation(
+            "section layout completion attestation does not match its transaction".to_string(),
+        )),
+        members => Ok(members),
+    }
 }
 
 fn install_pending(
@@ -14072,7 +14086,7 @@ fn finish_transaction(data_dir: &Path, mut manifest: MigrationManifest) -> Confi
     }
     let section_split = is_section_layout_scope(manifest.migration_scope);
     if section_split {
-        verify_section_split_completion(data_dir, &manifest)?;
+        verify_section_split_completion(data_dir, &manifest, false)?;
     }
     let contains_broker = manifest.files.iter().any(|file| file.name == BROKER_FILE);
     let contains_non_broker_config = manifest
