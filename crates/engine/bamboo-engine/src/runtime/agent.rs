@@ -3,12 +3,15 @@
 //! [`Agent`] wraps an [`AgentRuntime`] with method-based access and serves as
 //! the primary entry point for SDK consumers.
 
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 use bamboo_agent_core::Session;
 
 use crate::runtime::{AgentRuntime, AgentRuntimeBuilder, ExecuteRequest};
 use bamboo_domain::RuntimeSessionPersistence;
+
+#[doc(hidden)]
+pub use crate::runtime::runner::round_lifecycle::auxiliary_output_limits;
 
 // An inherited policy may decline the supplied delegate, but an opaque new
 // wrapper/provider cannot prove it still represents the managed selected route.
@@ -412,6 +415,35 @@ impl SdkInputSubmission {
 }
 
 impl Agent {
+    fn model_budget_config(
+        &self,
+        config: &bamboo_config::Config,
+        app_data_dir: &Path,
+    ) -> crate::runtime::config::AgentLoopConfig {
+        crate::runtime::config::AgentLoopConfig {
+            legacy_model_limits: config.extra.get("model_limits").cloned(),
+            model_limits_section: self.runtime.model_limits_section.clone(),
+            app_data_dir: Some(app_data_dir.to_path_buf()),
+            ..Default::default()
+        }
+    }
+
+    /// Resolve the selected auxiliary route against the Host's model limits.
+    #[doc(hidden)]
+    pub async fn effective_auxiliary_model_budget(
+        &self,
+        config: &bamboo_config::Config,
+        app_data_dir: &Path,
+        selected: &crate::model_config_helper::ResolvedPrimaryModel,
+    ) -> bamboo_compression::TokenBudget {
+        crate::runtime::runner::round_lifecycle::resolve_auxiliary_token_budget(
+            &self.model_budget_config(config, app_data_dir),
+            &selected.target.model,
+            selected.provider.as_ref(),
+        )
+        .await
+    }
+
     /// Return the effective context size and whether it came from the fallback.
     /// The selected route and legacy limits come from the same Host config.
     #[doc(hidden)]
@@ -422,11 +454,8 @@ impl Agent {
         selected: &crate::model_config_helper::ResolvedPrimaryModel,
     ) -> (u32, bool) {
         let loop_config = crate::runtime::config::AgentLoopConfig {
-            legacy_model_limits: config.extra.get("model_limits").cloned(),
-            model_limits_section: self.runtime.model_limits_section.clone(),
-            app_data_dir: Some(app_data_dir.to_path_buf()),
             provider_name: Some(selected.target.provider.clone()),
-            ..Default::default()
+            ..self.model_budget_config(config, app_data_dir)
         };
         crate::runtime::runner::round_lifecycle::resolve_chat_context_window(
             &loop_config,

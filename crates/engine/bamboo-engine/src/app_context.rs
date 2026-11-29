@@ -16,6 +16,7 @@
 //! lookups discard the error type, which is actix-coupled).
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -59,6 +60,18 @@ pub trait AgentSessionContext: Send + Sync {
 
     /// Hot-reloadable application configuration.
     fn config(&self) -> &Arc<RwLock<Config>>;
+
+    /// Instance-local data directory used by standalone model-limit loading.
+    fn app_data_dir(&self) -> Option<&Path> {
+        None
+    }
+
+    /// Host-owned, validated configuration for model limits.
+    fn model_limits_section(
+        &self,
+    ) -> Option<&Arc<bamboo_config::LiveSection<bamboo_config::ModelLimitsSection>>> {
+        None
+    }
 
     /// Multi-provider registry.
     fn provider_registry(&self) -> &Arc<ProviderRegistry>;

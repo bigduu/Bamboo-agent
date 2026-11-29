@@ -900,9 +900,9 @@ is unknown.
 
 For ordinary Agent turns with model limits, Bamboo reserves working space
 during context preparation and recomputes the output allowance after projecting
-the final input and tools. A joint window bounds output by the space left after
-the measured input and `safety_margin`. When an independent input ceiling is
-smaller, the compression trigger, target and default counting margin use that
+the final input and tools. A joint window bounds numeric output by the space
+left after the measured input and `safety_margin`. When an independent input
+ceiling is smaller, the compression trigger, target and default counting margin use that
 smaller window. Numeric body overrides can lower the wire cap. Set the routed
 model through provider settings so Bamboo resolves its limits before sizing the
 request. Dynamic sizing rejects a body patch that changes that model. Body
@@ -920,18 +920,14 @@ engine-level `TokenBudget` remains an intentional higher-priority override. Mana
 section through Bamboo's settings API instead of hand-editing it while the
 server is running.
 
-The file stores explicit overrides. With no matching user or provider limit,
-ordinary Agent turns and the defaults API use 475,000 total context tokens and
-4,096 output tokens. If only the provider's input or combined window is known,
-Bamboo uses at most 4,096 output tokens. For a user-configured window with no
-output ceiling, the fallback is one quarter of the window, up to 64,000. Set
-`unlimited_output` to `true` and omit `max_output_tokens` to let ordinary Agent
-turns use the selected route's output ceiling and the available joint window.
-When the route does not report an output ceiling, Bamboo leaves the optional
-output field unset so the provider uses its own default. Protocols that require
-an output field, such as Messages, use the compatibility allowance, limited by
-the remaining context. Explicit run budgets and bounded retries still send a
-numeric allowance.
+The file stores explicit overrides. When context and input limits are unknown,
+Bamboo uses a 475,000-token window for prompt fitting, compression, and usage
+display. If output limits are also unknown, model requests omit optional
+output fields. Existing `unlimited_output` entries are ignored.
+The Messages protocol requires `max_tokens`. Bamboo uses a configured
+or reported output ceiling, bounded by any known remaining model window.
+If the output ceiling is unknown, set `max_output_tokens` for the model.
+Explicit run budgets and retries can still supply a numeric allowance.
 
 Provider limits come from the selected route's catalog and are cached briefly.
 If the configured catalog and generation headers differ for a model, Bamboo

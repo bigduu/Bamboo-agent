@@ -30,8 +30,10 @@ mod context_preparation;
 mod prefix_drift;
 mod stream_execution;
 mod token_budget;
+pub use token_budget::auxiliary_output_limits;
 pub(crate) use token_budget::{
-    configured_model_ceilings, resolve_chat_context_window, resolve_known_token_ceilings,
+    auxiliary_output_limits_for_input, configured_model_ceilings, resolve_auxiliary_token_budget,
+    resolve_chat_context_window, resolve_known_token_ceilings,
 };
 mod token_estimation;
 #[cfg(test)]
@@ -559,7 +561,6 @@ pub(crate) async fn execute_llm_round(
         },
         output_limit_recovery,
         budget: &prepared.budget,
-        provider_default_output: prepared.provider_default_output,
         observation_progress_hint,
         prompt_memory_exposure,
     };
@@ -669,7 +670,8 @@ pub(crate) async fn execute_llm_round(
     // Missing usage on these paths can hide reasoning spend. Keep reported
     // usage authoritative and reserve the entire wire cap as the fallback.
     let estimated_output = if response_rejected || is_recovery {
-        let reasoning_estimate = estimate_completion_tokens(&stream_output.reasoning_content, &[]);
+        let reasoning_estimate = estimate_completion_tokens(&stream_output.reasoning_content, &[])
+            .saturating_add(completion.repeated_reasoning_tokens());
         completion_tokens
             .saturating_add(reasoning_estimate.max(stream_output.thinking_tokens))
             .max(completion.output_limit().unwrap_or_default())

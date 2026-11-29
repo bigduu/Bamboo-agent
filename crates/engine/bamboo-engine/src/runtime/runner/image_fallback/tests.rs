@@ -1,5 +1,5 @@
 use super::{apply_image_fallback_to_llm_messages, persistable_image_urls};
-use crate::runtime::config::{ImageFallbackConfig, ImageFallbackMode};
+use crate::runtime::config::{AgentLoopConfig, ImageFallbackConfig, ImageFallbackMode};
 use async_trait::async_trait;
 use bamboo_agent_core::tools::ToolSchema;
 use bamboo_agent_core::{AgentError, Message, Session, ToolResultImage};
@@ -359,7 +359,7 @@ async fn vision_failures_are_explicit_sanitized_and_never_publish_partial_result
         );
         let mut result = tool_image();
         let before = serde_json::to_value(&result).unwrap();
-        let error = super::describe_tool_images(&target, &mut result)
+        let error = super::describe_tool_images(&AgentLoopConfig::default(), &target, &mut result)
             .await
             .unwrap_err()
             .to_string();
@@ -445,11 +445,13 @@ async fn vision_request_and_stream_timeouts_drop_pending_work() {
         );
         let mut result = tool_image();
         let before = serde_json::to_value(&result).unwrap();
-        assert!(super::describe_tool_images(&target, &mut result)
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("timed out"));
+        assert!(
+            super::describe_tool_images(&AgentLoopConfig::default(), &target, &mut result)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("timed out")
+        );
         assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
         assert_eq!(serde_json::to_value(&result).unwrap(), before);
     }
@@ -461,11 +463,13 @@ async fn vision_tool_image_budget_rejects_before_cloning_or_dispatch() {
     let target = bamboo_llm::ResolvedModel::new(recording.clone(), "configured-vision");
     let mut result = tool_image();
     result.images[0].data = "A".repeat(32 * 1024 * 1024);
-    assert!(super::describe_tool_images(&target, &mut result)
-        .await
-        .unwrap_err()
-        .to_string()
-        .contains("32 MiB"));
+    assert!(
+        super::describe_tool_images(&AgentLoopConfig::default(), &target, &mut result)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("32 MiB")
+    );
     assert!(recording.models.lock().unwrap().is_empty());
     assert_eq!(result.images.len(), 1);
 }
@@ -497,7 +501,7 @@ async fn vision_done_completes_description_without_waiting_for_transport_eof() {
     );
     let mut result = tool_image();
     let started = tokio::time::Instant::now();
-    super::describe_tool_images(&target, &mut result)
+    super::describe_tool_images(&AgentLoopConfig::default(), &target, &mut result)
         .await
         .expect("a completed description must not wait for a still-open stream");
     assert!(started.elapsed() < super::VISION_TIMEOUT);
@@ -592,7 +596,7 @@ async fn legacy_vision_hook_omits_only_failed_images_while_viewimage_stays_stric
         let mut result = tool_image();
         result.images = vec![result.images[0].clone(); 3];
         let before = serde_json::to_value(&result).unwrap();
-        let error = super::describe_tool_images(&target, &mut result)
+        let error = super::describe_tool_images(&AgentLoopConfig::default(), &target, &mut result)
             .await
             .unwrap_err()
             .to_string();
