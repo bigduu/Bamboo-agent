@@ -1,6 +1,6 @@
-//! Named parent-outcome writer boundaries over real V2 and repository bindings.
-//! These exercise the existing CAS port, not the server's ParentRequest decision
-//! semantics or production provider claim, which have separate Host fixtures.
+//! Parent-outcome writes and ordinary Root input admission over a real V2
+//! store and bound repository. Server ParentRequest decisions have separate
+//! Host fixtures.
 
 use std::{io, sync::Arc, time::Duration};
 
@@ -8,8 +8,9 @@ use bamboo_agent_core::tools::context::{root_actor_tool_writer, with_root_actor_
 use bamboo_domain::{
     ActorActivation, ActorActivationFinish, ActorActivationStatus, ActorDirectoryPort, Message,
     Role, RootActorExecutionBinding, RuntimeSessionPersistence, Session, SessionActivationPolicy,
-    SessionInboxConsumerId, SessionInboxLeaseRequest, SessionInboxLimits, SessionInboxPort,
-    SessionMessageEnvelope, Storage,
+    SessionChildOutcome, SessionInboxConsumerId, SessionInboxLeaseRequest, SessionInboxLimits,
+    SessionInboxPort, SessionMessageBody, SessionMessageEnvelope, SessionMessageId,
+    SessionMessageKind, SessionMessageSource, Storage,
 };
 use bamboo_engine::{read_cached_session, SessionRepository, SessionSnapshot};
 use bamboo_storage::{LockedSessionStore, SessionStoreV2};
@@ -438,6 +439,189 @@ async fn root_input_ack_recovery_preserves_a_later_owned_prompt_checkpoint() {
                 .count(),
             1
         );
+    }
+    finish(binding).await;
+}
+
+fn child_outcome(child_id: &str, result: String) -> SessionMessageEnvelope {
+    SessionMessageEnvelope {
+        id: SessionMessageId::new(),
+        source: SessionMessageSource::Runtime {
+            subsystem: "child_completion_coordinator".into(),
+        },
+        target_session_id: ROOT.into(),
+        kind: SessionMessageKind::ChildOutcome,
+        body: SessionMessageBody::ChildOutcome(SessionChildOutcome {
+            child_session_id: child_id.into(),
+            status: "completed".into(),
+            result: Some(result),
+            error: None,
+            provider_message: None,
+        }),
+        created_at: Utc::now(),
+        thread_id: None,
+        in_reply_to: None,
+        attempt: None,
+        correlation_id: Some(format!("child_completion:{child_id}")),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordinary_root_defers_over_budget_child_outcomes_at_the_provider_boundary() {
+    let f = Fixture::new().await;
+    let binding = f.bind(&f.host_a, "child-outcome-budget").await;
+    let limit = 8 * 1024;
+    let raw = Arc::new(bamboo_storage::FileSessionInbox::new(
+        f.a.clone(),
+        SessionInboxLimits {
+            max_payload_bytes: limit,
+            ..SessionInboxLimits::default()
+        },
+    ));
+    let first = child_outcome("first-child", "a".repeat(3 * 1024));
+    let input = SessionMessageEnvelope::user_input(ROOT, "ordinary direction ".repeat(150));
+    let second = child_outcome("second-child", "b".repeat(3 * 1024));
+    let deferred = child_outcome("deferred-child", "c".repeat(3 * 1024));
+    let tail = child_outcome("small-later-child", "small result".into());
+    let size = |envelope: &SessionMessageEnvelope| serde_json::to_vec(envelope).unwrap().len();
+    let initial_outcomes = size(&first) + size(&second);
+    assert!(initial_outcomes + size(&tail) <= limit);
+    assert!(initial_outcomes + size(&input) > limit);
+    assert!(initial_outcomes + size(&deferred) > limit);
+    let delivered = [&first, &input, &second, &deferred, &tail];
+    let mut receipts = Vec::with_capacity(delivered.len());
+    for envelope in delivered {
+        let receipt = raw.deliver(envelope).await.unwrap();
+        let policy = if envelope.kind == SessionMessageKind::ChildOutcome {
+            SessionActivationPolicy::RespectSpecificWait
+        } else {
+            SessionActivationPolicy::InterruptSpecificWait
+        };
+        raw.mark_activation_eligible(ROOT, receipt.generation, policy)
+            .await
+            .unwrap();
+        receipts.push(receipt);
+    }
+
+    let mut live = f.a.load_session(ROOT).await.unwrap().unwrap();
+    let initial = binding
+        .persistence
+        .admit_root_inbox(&mut live, raw.clone(), Some("child-outcome-budget"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(initial.admission_error.is_none(), "{initial:?}");
+    let ids = |admission: &bamboo_domain::RootInboxAdmission| {
+        admission
+            .committed_messages
+            .iter()
+            .map(|message| message.id.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(initial.merged, 3);
+    assert_eq!(
+        ids(&initial),
+        [&first, &input, &second].map(|envelope| envelope.id.to_string())
+    );
+    let first_snapshot = f.b.load_session(ROOT).await.unwrap().unwrap();
+    for envelope in [&deferred, &tail] {
+        assert!(!raw.was_admitted(ROOT, &envelope.id).await.unwrap());
+        assert!(first_snapshot
+            .messages
+            .iter()
+            .all(|message| message.id != envelope.id.as_str()));
+    }
+    let leases = raw.inspect_owned_leases(ROOT, 8, Utc::now()).await.unwrap();
+    assert_eq!(leases.len(), 1);
+    let lease = &leases[0];
+    assert_eq!(lease.generation, receipts[3].generation);
+    assert!(
+        lease.expired,
+        "the deferred lease is immediately reclaimable"
+    );
+    assert_eq!(lease.failure_count, 0);
+    assert!(lease.retry_after.is_none());
+
+    let subsequent = binding
+        .persistence
+        .admit_root_inbox(&mut live, raw.clone(), Some("child-outcome-budget"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(subsequent.admission_error.is_none(), "{subsequent:?}");
+    assert_eq!(subsequent.merged, 2);
+    assert_eq!(
+        ids(&subsequent),
+        [&deferred, &tail].map(|envelope| envelope.id.to_string())
+    );
+    let final_snapshot = f.b.load_session(ROOT).await.unwrap().unwrap();
+    for envelope in delivered {
+        assert!(raw.was_admitted(ROOT, &envelope.id).await.unwrap());
+        let mut matching = final_snapshot
+            .messages
+            .iter()
+            .filter(|message| message.id == envelope.id.as_str());
+        assert!(bamboo_domain::is_matching_session_message(
+            matching.next().unwrap(),
+            envelope
+        ));
+        assert!(matching.next().is_none());
+    }
+    finish(binding).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordinary_root_admits_an_older_outcome_that_exceeds_the_current_batch_on_its_own() {
+    let f = Fixture::new().await;
+    let binding = f.bind(&f.host_a, "older-child-outcome").await;
+    let limit = 8 * 1024;
+    let older_inbox = bamboo_storage::FileSessionInbox::new(
+        f.a.clone(),
+        SessionInboxLimits {
+            max_payload_bytes: 2 * limit,
+            ..SessionInboxLimits::default()
+        },
+    );
+    let older = child_outcome("older-large-child", "large result ".repeat(800));
+    let following = child_outcome("following-small-child", "small result".into());
+    assert!(serde_json::to_vec(&older).unwrap().len() > limit);
+    for envelope in [&older, &following] {
+        let receipt = older_inbox.deliver(envelope).await.unwrap();
+        older_inbox
+            .mark_activation_eligible(
+                ROOT,
+                receipt.generation,
+                SessionActivationPolicy::RespectSpecificWait,
+            )
+            .await
+            .unwrap();
+    }
+
+    let raw = Arc::new(bamboo_storage::FileSessionInbox::new(
+        f.a.clone(),
+        SessionInboxLimits {
+            max_payload_bytes: limit,
+            ..SessionInboxLimits::default()
+        },
+    ));
+    let mut live = f.a.load_session(ROOT).await.unwrap().unwrap();
+    for (expected, pending) in [(&older, Some(&following)), (&following, None)] {
+        let result = binding
+            .persistence
+            .admit_root_inbox(&mut live, raw.clone(), Some("older-child-outcome"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(result.admission_error.is_none(), "{result:?}");
+        assert_eq!(result.merged, 1);
+        assert!(bamboo_domain::is_matching_session_message(
+            &result.committed_messages[0],
+            expected
+        ));
+        assert!(raw.was_admitted(ROOT, &expected.id).await.unwrap());
+        if let Some(pending) = pending {
+            assert!(!raw.was_admitted(ROOT, &pending.id).await.unwrap());
+        }
     }
     finish(binding).await;
 }

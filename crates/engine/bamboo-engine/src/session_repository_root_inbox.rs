@@ -2,9 +2,11 @@
 use super::*;
 use bamboo_domain::{
     ActorActivationStatus, RootActorRuntimeWrite, RootInboxAdmission, SessionActivationPolicy,
-    SessionInboxConsumerId, SessionInboxError, SessionInboxLeaseRequest, SessionInboxOwnedClaim,
-    SessionInboxPort, SessionInboxReceipt, SessionRuntimeStartup,
+    SessionInboxConsumerId, SessionInboxError, SessionInboxLeaseRequest, SessionInboxLimits,
+    SessionInboxOwnedClaim, SessionInboxPort, SessionInboxReceipt, SessionMessageKind,
+    SessionRuntimeStartup,
 };
+use bamboo_storage::FileSessionInbox;
 use std::io;
 
 struct PendingClaim {
@@ -58,9 +60,15 @@ pub(super) async fn lease_request(
 }
 
 enum InputAdmission {
+    /// No further input can be admitted at this boundary.
     Empty,
     Recovered,
     New(Box<bamboo_domain::Message>),
+}
+
+struct ChildOutcomeBudget {
+    limit_bytes: usize,
+    admitted_bytes: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -109,11 +117,18 @@ impl SessionRepository {
             (None, Some(id)) => RootInputSelection::Work(id),
             (None, None) => RootInputSelection::Any,
         };
-        let limit = if matches!(selection, RootInputSelection::Any) {
-            128
-        } else {
-            1
-        };
+        let admits_batch = matches!(selection, RootInputSelection::Any);
+        let mut outcome_budget = admits_batch.then(|| {
+            let limits = inbox
+                .as_any()
+                .and_then(|port| port.downcast_ref::<FileSessionInbox>())
+                .map_or_else(SessionInboxLimits::default, FileSessionInbox::limits);
+            ChildOutcomeBudget {
+                limit_bytes: limits.max_payload_bytes,
+                admitted_bytes: 0,
+            }
+        });
+        let limit = if admits_batch { 128 } else { 1 };
         for _ in 0..limit {
             match self
                 .admit_one_root_input(
@@ -124,6 +139,7 @@ impl SessionRepository {
                     owner,
                     &consumer,
                     selection,
+                    outcome_budget.as_mut(),
                 )
                 .await
             {
@@ -189,6 +205,7 @@ impl SessionRepository {
                 owner,
                 &SessionInboxConsumerId::new(),
                 RootInputSelection::Runtime(&startup.receipt),
+                None,
             )
             .await?
         {
@@ -211,6 +228,7 @@ impl SessionRepository {
         owner: &RootActorRuntimeWrite,
         consumer: &SessionInboxConsumerId,
         selection: RootInputSelection<'_>,
+        outcome_budget: Option<&mut ChildOutcomeBudget>,
     ) -> io::Result<InputAdmission> {
         let claim_once = async |request: &SessionInboxLeaseRequest| match selection.receipt() {
             Some(receipt) => {
@@ -308,6 +326,33 @@ impl SessionRepository {
                 "Root Inbox cursor has no matching typed transcript",
             ));
         }
+        let outcome_bytes = match outcome_budget.as_ref() {
+            Some(budget) if !matching && envelope.kind == SessionMessageKind::ChildOutcome => {
+                // Count the same representation that the Inbox limits on write.
+                let bytes = serde_json::to_vec(envelope)?.len();
+                // An older outcome saved under a larger limit can advance on
+                // its own. Later outcomes remain ordered behind this batch.
+                if budget.admitted_bytes > 0
+                    && budget.admitted_bytes.saturating_add(bytes) > budget.limit_bytes
+                {
+                    inbox
+                        .release_owned(&session.id, &claim)
+                        .await
+                        .map_err(io::Error::other)?;
+                    pending.claim = None;
+                    tracing::debug!(
+                        session_id = %session.id,
+                        admitted_bytes = budget.admitted_bytes,
+                        next_outcome_bytes = bytes,
+                        limit_bytes = budget.limit_bytes,
+                        "Deferred a child outcome to the next Root input boundary"
+                    );
+                    return Ok(InputAdmission::Empty);
+                }
+                bytes
+            }
+            _ => 0,
+        };
         let before = session.clone();
         if !matching {
             let message = envelope.to_provider_message().map_err(io::Error::other)?;
@@ -342,6 +387,9 @@ impl SessionRepository {
             return Err(error);
         }
         pending.claim = None; // Main and exact ACK both confirmed.
+        if let Some(budget) = outcome_budget {
+            budget.admitted_bytes = budget.admitted_bytes.saturating_add(outcome_bytes);
+        }
         if !matching {
             let message = session
                 .messages
