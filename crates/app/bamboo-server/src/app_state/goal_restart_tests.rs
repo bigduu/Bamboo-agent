@@ -143,11 +143,12 @@ async fn goal_restart_uses_one_expired_owned_checkpoint_and_skips_newer_input() 
         HashMap::from([(PROVIDER.into(), probe.clone() as Arc<dyn LLMProvider>)]),
         PROVIDER.into(),
     ));
-    let recovery = TerminalRecovery {
+    let mut recovery = TerminalRecovery {
         store: state.session_store.clone(),
         cutoff,
         cache: Some(state.sessions.clone()),
         goal_resume: Some(state.child_completion_coordinator.clone()),
+        settled: HashMap::new(),
     };
     let before = recovery
         .store

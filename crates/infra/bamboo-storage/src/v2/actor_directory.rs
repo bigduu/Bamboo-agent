@@ -191,10 +191,15 @@ impl<T> Mutation<T> {
     }
 }
 
+#[path = "recovery_candidates.rs"]
+mod recovery_candidates;
 #[path = "root_terminal_runtime.rs"]
 mod root_terminal_runtime;
 #[path = "terminal_runtime.rs"]
 mod terminal_runtime;
+pub use recovery_candidates::{
+    RecoveryCandidates, TerminalRecoveryCandidate, TerminalRecoveryVersion,
+};
 
 impl SessionStoreV2 {
     async fn regular_actor_directory(path: &Path) -> Result<bool, ActorDirectoryError> {
@@ -244,6 +249,7 @@ impl SessionStoreV2 {
     }
 
     async fn scan_actor_rel_path(&self, actor_id: &str) -> Result<String, ActorDirectoryError> {
+        tracing::trace!(actor_id, "Scanning on-disk Actor locations");
         if !Self::regular_actor_directory(&self.sessions_dir).await? {
             return Err(ActorDirectoryError::NotFound(actor_id.to_string()));
         }
