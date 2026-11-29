@@ -21,6 +21,7 @@ HOST = 'browser-runtime/host.cjs'
 PACKAGE = 'browser-runtime/package.json'
 PACKAGE_LOCK = 'browser-runtime/package-lock.json'
 MAX_ARCHIVE = 768 * 1024 ** 2
+MAX_RECEIPT = 64 * 1024
 
 
 def plan():
@@ -34,12 +35,14 @@ def plan():
             return None
         raise
     assert lock['schemaVersion'] == 1 and sorted(lock['targets']) == TARGETS
+    detached_receipts = lock.get('publishDetachedReceipts', False)
+    assert type(detached_receipts) is bool
     verified = proof.verify_release_assets(event, version, source)
     assert verified['contract'] == 3
     manifest_sha = hashlib.sha256(verified['manifest']).hexdigest()
     manifest = json.loads(verified['manifest'])
     host = {entry['path']: entry['sha256'] for entry in manifest['browserHost']['files']}
-    return {'version': version, 'source': source, 'manifest_sha': manifest_sha,
+    return {'version': version, 'source': source, 'manifest_sha': manifest_sha, 'detached_receipts': detached_receipts,
             'host_sha': host[HOST], 'package_sha': host[PACKAGE], 'package_lock_sha': host[PACKAGE_LOCK]}
 
 
@@ -95,6 +98,10 @@ def archive_name(target):
     return f'bamboo-browser-runtime-v1-{target}.tar.gz'
 
 
+def receipt_name(target):
+    return archive_name(target).removesuffix('.tar.gz') + '.receipt.json'
+
+
 def validate_record(record, target):
     assert set(record) == {'assetName', 'archive', 'receiptSha256'}
     assert record['assetName'] == archive_name(target)
@@ -117,7 +124,7 @@ def runtime_receipt(file, record, target, selection):
         receipt = None
         for member in archive:
             if member.name == 'browser-runtime/receipt.json':
-                assert receipt is None and member.isfile() and 0 < member.size <= 64 * 1024
+                assert receipt is None and member.isfile() and 0 < member.size <= MAX_RECEIPT
                 raw = archive.extractfile(member).read()
                 assert hashlib.sha256(raw).hexdigest() == record['receiptSha256']
                 receipt = json.loads(raw)
@@ -129,6 +136,9 @@ def runtime_receipt(file, record, target, selection):
         assert receipt and receipt['schemaVersion'] == 1
         assert receipt['target'] == target and receipt['sourceRevision'] == selection['source']
         assert receipt['hostSha256'] == selection['host_sha'] and receipt['packageLockSha256'] == selection['package_lock_sha']
+        if selection['detached_receipts']:
+            assert re.fullmatch(proof.DIGEST, receipt['filesSha256'])
+        return raw
 
 
 def verify_published_manifest(manifest, selection, release):
@@ -137,11 +147,17 @@ def verify_published_manifest(manifest, selection, release):
     assert manifest['version'] == selection['version'] and manifest['sourceRevision'] == selection['source']
     assert manifest['bambooManifestSha256'] == selection['manifest_sha']
     assert [item['target'] for item in manifest['artifacts']] == TARGETS
+    receipt_names = {receipt_name(target) for target in TARGETS}
+    has_receipts = any(asset['name'] in receipt_names for asset in release['assets'])
     for item in manifest['artifacts']:
         target = item['target']
         record = {key: value for key, value in item.items() if key != 'target'}
         validate_record(record, target)
         proof.original(release['assets'], {'assetName': record['assetName'], **record['archive']}, record['assetName'])
+        if has_receipts:
+            receipt = proof.asset(release['assets'], receipt_name(target))
+            assert 0 < receipt['size'] <= MAX_RECEIPT
+            assert receipt['digest'] == 'sha256:' + record['receiptSha256']
 
 
 def publish(directory, bindings):
@@ -151,13 +167,19 @@ def publish(directory, bindings):
     transported = sorted(file.name for file in directory.iterdir())
     assert transported == sorted(archive_name(target) for target in TARGETS), 'Unexpected native transport inventory'
     records = []
+    expected = {}
     for target in TARGETS:
         native = json.loads(bindings[target.replace('-', '_')])
         assert set(native) == {'target', 'sourceRevision', 'artifact'}
         assert native['target'] == target and native['sourceRevision'] == selection['source']
         record = native['artifact']
         validate_record(record, target)
-        runtime_receipt(directory / record['assetName'], record, target, selection)
+        receipt = runtime_receipt(directory / record['assetName'], record, target, selection)
+        expected[record['assetName']] = record['archive']
+        if selection['detached_receipts']:
+            name = receipt_name(target)
+            (directory / name).write_bytes(receipt)
+            expected[name] = {'sha256': record['receiptSha256'], 'sizeBytes': len(receipt)}
         records.append({'target': target, **record})
 
     manifest = {'kind': 'bamboo-desktop-browser-runtimes/v1', 'version': selection['version'], 'sourceRevision': selection['source'],
@@ -167,7 +189,6 @@ def publish(directory, bindings):
     with manifest_file.open('xb') as stream:
         stream.write(raw)
     release = read_release(selection)
-    expected = {record['assetName']: record['archive'] for record in records}
     expected[MANIFEST] = {'sha256': hashlib.sha256(raw).hexdigest(), 'sizeBytes': len(raw)}
     for name, identity in expected.items():
         if any(asset['name'] == name for asset in release['assets']):
