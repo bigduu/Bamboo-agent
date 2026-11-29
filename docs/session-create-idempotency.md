@@ -97,10 +97,10 @@ core. The normal completion order remains:
 6. mark the create operation succeeded and return.
 
 Recovery does not trust the rebuildable global index alone. It strictly reads
-the reserved root session's authoritative `session.json`; missing, corrupt and
-unreadable are distinct outcomes. Index repair rebases under one fixed
-cross-process file claim and preserves a newer live summary while correcting
-canonical identity/path. SessionRepository then performs its no-regression
+the reserved root session's authoritative `session.json`. Missing, corrupt and
+unreadable are distinct outcomes. Index repair reads and updates the SQLite row
+in one transaction and preserves a newer live summary while correcting
+canonical identity and path. SessionRepository then performs its no-regression
 cache merge. A corrupt/read failure returns `500` and leaves the durable
 receipt unchanged for later repair.
 
@@ -113,12 +113,12 @@ GET/POST replay performs only strict authoritative/index/cache reconciliation;
 it never republishes workspace or `SessionCreated` projections and never
 replaces a newer live cache Arc.
 
-`sessions.json` initialization, mutation and reset use the fixed index claim.
-Every mutation re-reads disk, applies its change, atomically persists, and only
-then updates that process's memory snapshot. Old/corrupt rebuilds publish a
-crash-resumable marker under the same claim, then scan with short claimed
-updates; lifecycle locks and no-regression merging prevent stale rebuild reads
-from overwriting newer summaries or resurrecting a concurrent deletion.
+`sessions-index.sqlite3` stores the session list using WAL. Each transaction
+commits before the process updates its in-memory list. The store imports
+`sessions.json` on first open and records a resumable rebuild marker for old
+or corrupt imports. The rebuild scans the canonical session files under
+lifecycle locks. A fixed cross-process file claim serializes compatibility
+exports of `sessions.json` after the index has been idle and at server shutdown.
 
 Account-journal sequence allocation and append are also serialized across
 processes. The writer resumes the newest underfilled journal, truncates a torn

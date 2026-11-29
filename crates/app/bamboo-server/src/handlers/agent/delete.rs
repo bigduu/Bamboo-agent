@@ -351,18 +351,14 @@ mod tests {
         store.save_session(&root).await.unwrap();
         store.save_session(&child).await.unwrap();
         store.flush_search_index().await;
+        // Keep the canonical child and remove only its derived row.
+        store
+            .edit_session_index_for_test(&child.id, |row| {
+                assert!(row.take().is_some());
+            })
+            .await
+            .unwrap();
         drop(store);
-        // Fault only the rebuildable index in this isolated fixture, then open
-        // the normal AppState against the unchanged canonical Session tree.
-        let index_path = home.path().join("sessions.json");
-        let mut index: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&index_path).unwrap()).unwrap();
-        assert!(index["sessions"]
-            .as_object_mut()
-            .unwrap()
-            .remove(&child.id)
-            .is_some());
-        std::fs::write(index_path, serde_json::to_vec(&index).unwrap()).unwrap();
         let state = web::Data::new(AppState::new(home.path().into()).await.unwrap());
         assert!(state
             .session_store

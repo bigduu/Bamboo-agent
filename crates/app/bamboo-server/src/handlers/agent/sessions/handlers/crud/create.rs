@@ -1919,15 +1919,11 @@ mod tests {
                 .await
                 .unwrap();
 
-            let index_path = data_dir.join("sessions.json");
-            let mut index: Value =
-                serde_json::from_slice(&tokio::fs::read(&index_path).await.expect("read index"))
-                    .unwrap();
-            index["sessions"]
-                .as_object_mut()
-                .unwrap()
-                .remove(&reserved_id);
-            tokio::fs::write(&index_path, serde_json::to_vec_pretty(&index).unwrap())
+            state
+                .session_store
+                .edit_session_index_for_test(&reserved_id, |row| {
+                    assert!(row.take().is_some());
+                })
                 .await
                 .unwrap();
         }
@@ -1995,12 +1991,12 @@ mod tests {
                 .await
                 .unwrap();
 
-            let index_path = data_dir.join("sessions.json");
-            let mut index: Value =
-                serde_json::from_slice(&tokio::fs::read(&index_path).await.unwrap()).unwrap();
-            index["sessions"][&reserved_id]["rel_path"] =
-                Value::String("sessions/not-the-reserved-session".to_string());
-            tokio::fs::write(&index_path, serde_json::to_vec_pretty(&index).unwrap())
+            state
+                .session_store
+                .edit_session_index_for_test(&reserved_id, |row| {
+                    row.as_mut().expect("indexed session").rel_path =
+                        "sessions/not-the-reserved-session".to_string();
+                })
                 .await
                 .unwrap();
         }
@@ -2069,14 +2065,11 @@ mod tests {
                 .await
                 .unwrap();
 
-            let index_path = data_dir.join("sessions.json");
-            let mut index: Value =
-                serde_json::from_slice(&tokio::fs::read(&index_path).await.unwrap()).unwrap();
-            index["sessions"]
-                .as_object_mut()
-                .unwrap()
-                .remove(&reserved_id);
-            tokio::fs::write(&index_path, serde_json::to_vec_pretty(&index).unwrap())
+            state
+                .session_store
+                .edit_session_index_for_test(&reserved_id, |row| {
+                    assert!(row.take().is_some());
+                })
                 .await
                 .unwrap();
         }

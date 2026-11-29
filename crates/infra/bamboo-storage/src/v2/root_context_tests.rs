@@ -897,8 +897,8 @@ async fn runtime_save_with_a_stale_index_preserves_canonical_history_and_task_ge
         publisher.save_session(&published).await.unwrap();
         if global_entry_missing {
             publisher
-                .update_index(|index| {
-                    index.sessions.remove(&published.id);
+                .update_index_entry(&published.id, None, |row| {
+                    *row = None;
                     Ok(())
                 })
                 .await
@@ -931,6 +931,7 @@ async fn runtime_save_with_a_stale_index_preserves_canonical_history_and_task_ge
         let local_entry = stale_store.get_index_entry(&published.id).await.unwrap();
         assert_eq!(local_entry.message_count, published.messages.len());
         assert_eq!(local_entry.project_id.as_deref(), Some("project-b"));
+        stale_store.export_session_index().await.unwrap();
         let global: SessionsIndex =
             serde_json::from_slice(&fs::read(stale_store.index_path()).await.unwrap()).unwrap();
         assert_eq!(
@@ -1758,6 +1759,7 @@ async fn legacy_main_only_root_without_index_reports_recovery_not_absence() {
     fs::remove_file(directory(&writer, &initial.id).join(RUNTIME_SIDECAR_FILE))
         .await
         .unwrap();
+    writer.fixture_legacy_index().await.unwrap();
     fs::remove_file(writer.index_path()).await.unwrap();
     writer.flush_search_index().await;
     drop(writer);
@@ -1805,6 +1807,7 @@ async fn retained_revoked_root_miss_uses_bounded_identity_evidence() {
             .unwrap();
         assert!(writer.revoke_root_lifetime(&initial.id).await.unwrap());
     }
+    writer.fixture_legacy_index().await.unwrap();
     fs::remove_file(writer.index_path()).await.unwrap();
     drop(writer);
 
@@ -1941,8 +1944,8 @@ async fn legacy_root_proof_migration_precedes_committed_copy_recovery() {
     atomic_rename(&prepared, &committed).await.unwrap();
     sync_parent_directory_entry(&committed).await.unwrap();
     writer
-        .update_index(|index| {
-            index.sessions.remove(&copied.id);
+        .update_index_entry(&copied.id, None, |row| {
+            *row = None;
             Ok(())
         })
         .await
@@ -1985,6 +1988,7 @@ async fn invalid_proof_during_index_rebuild_retains_recovery_lookup_without_side
     writer.save_session(&selected).await.unwrap();
     let proof = directory(&writer, &selected.id).join(root_context::ROOT_TOOL_AUTHORITY_PROOF_FILE);
     fs::write(&proof, b"{invalid").await.unwrap();
+    writer.fixture_legacy_index().await.unwrap();
     fs::write(writer.index_path(), b"{invalid").await.unwrap();
     writer.flush_search_index().await;
     drop(writer);
@@ -2047,6 +2051,7 @@ async fn full_root_reads_reject_child_kind_and_foreign_identity_even_after_index
             .load_runtime_control_plane(&selected.id)
             .await
             .is_err());
+        writer.fixture_legacy_index().await.unwrap();
         fs::write(writer.index_path(), b"{invalid").await.unwrap();
         writer.flush_search_index().await;
         drop(writer);

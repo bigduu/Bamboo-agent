@@ -501,7 +501,7 @@ async fn real_receipt_file(path: &Path) -> io::Result<bool> {
 impl SessionStoreV2 {
     /// Find every Child with a durable broker Outcome awaiting ACK, including
     /// one whose successor Run was never started. The physical tree, not this
-    /// process's potentially stale `sessions.json` snapshot, is the source of
+    /// process's potentially stale list-index projection, is the source of
     /// candidates. Malformed ledgers are isolated to their Child; a canonical
     /// Session identity ambiguity still stops startup recovery rather than
     /// allowing an ACK against the wrong Child.
@@ -658,12 +658,14 @@ impl SessionStoreV2 {
                 ));
             }
         }
+        let guards = Arc::new((_lifecycle, _runtime_task));
         for (session, rel_path, has_attachments) in &candidates {
             self.upsert_index_from_session_inner(
                 session,
                 rel_path.clone(),
                 true,
                 Some(*has_attachments),
+                Some(guards.clone()),
             )
             .await?;
         }
@@ -2298,10 +2300,12 @@ mod tests {
     async fn startup_scan_repairs_stale_index_from_canonical_child() -> io::Result<()> {
         let (home, store, child) = fixture().await?;
         let completed = completed_receipt(&store, &child).await?;
-        let mut index: SessionsIndex =
-            serde_json::from_slice(&fs::read(store.index_path()).await?).unwrap();
-        index.sessions.remove(&completed.id);
-        fs::write(store.index_path(), serde_json::to_vec(&index).unwrap()).await?;
+        store
+            .update_index_entry(&completed.id, None, |row| {
+                *row = None;
+                Ok(())
+            })
+            .await?;
         drop(store);
 
         let reopened = SessionStoreV2::new(home.path().to_path_buf()).await?;

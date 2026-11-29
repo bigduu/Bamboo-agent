@@ -222,6 +222,7 @@ async fn committed_revocation_hides_partial_deletion_from_read_rebuild_copy_and_
         assert!(first.migrate_runtime_sidecars().await.is_err());
         assert!(!runtime.exists());
         if corrupt_index {
+            first.fixture_legacy_index().await.unwrap();
             fs::write(first.index_path(), b"{invalid").await.unwrap();
         }
         let restarted = store(home.path()).await;
@@ -321,17 +322,14 @@ async fn recreation_index_failure_preserves_complete_pair_for_restart_retry() {
     first.save_session(&old).await.unwrap();
     first.delete_session(&old.id).await.unwrap();
     first.flush_search_index().await;
-    let index = fs::read(first.index_path()).await.unwrap();
-    fs::remove_file(first.index_path()).await.unwrap();
-    fs::create_dir(first.index_path()).await.unwrap();
+    first.fail_index_publication(true).await.unwrap();
     assert!(first
         .recreate_root_session(&old.id, "new-model")
         .await
         .is_err());
     let published = first.load_root_authority(&old.id).await.unwrap().unwrap();
     assert!(published.created_at > old.created_at);
-    fs::remove_dir(first.index_path()).await.unwrap();
-    fs::write(first.index_path(), index).await.unwrap();
+    first.fail_index_publication(false).await.unwrap();
     let restarted = store(home.path()).await;
     let retry = restarted
         .recreate_root_session(&old.id, "ignored-model")
@@ -732,6 +730,7 @@ async fn startup_isolates_a_corrupt_recreated_root_until_canonical_pair_is_resto
             };
             fs::write(&damaged_path, b"{invalid").await.unwrap();
             if rebuild {
+                first.fixture_legacy_index().await.unwrap();
                 fs::write(first.index_path(), b"{invalid").await.unwrap();
             }
 

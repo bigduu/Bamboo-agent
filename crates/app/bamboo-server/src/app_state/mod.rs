@@ -255,7 +255,7 @@ pub struct AppState {
 
     /// Persistent storage backend for sessions (V2).
     ///
-    /// Implemented as folder-per-session with a global `sessions.json` index.
+    /// Implemented as folder-per-session with a SQLite session-list index.
     pub storage: Arc<dyn Storage>,
 
     /// Concrete session store implementation (for index/list/cleanup APIs).

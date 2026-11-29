@@ -117,15 +117,13 @@ async fn child_adapter_preserves_unindexed_canonical_child_profile_and_cache() {
     store.save_session(&parent).await.unwrap();
     store.save_session(&child).await.unwrap();
     store.flush_search_index().await;
+    store
+        .edit_session_index_for_test(&child.id, |row| {
+            assert!(row.take().is_some());
+        })
+        .await
+        .unwrap();
     drop(store);
-    let index_path = home.path().join("sessions.json");
-    let mut index: Value = serde_json::from_slice(&std::fs::read(&index_path).unwrap()).unwrap();
-    assert!(index["sessions"]
-        .as_object_mut()
-        .unwrap()
-        .remove(&child.id)
-        .is_some());
-    std::fs::write(index_path, serde_json::to_vec(&index).unwrap()).unwrap();
     let state = AppState::new(home.path().into()).await.unwrap();
     assert!(state
         .session_store
