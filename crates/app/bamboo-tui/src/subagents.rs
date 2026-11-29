@@ -12,6 +12,7 @@ pub(crate) enum SubagentTreeStatus {
     #[default]
     Idle,
     Running,
+    Suspended,
     WaitingForInput,
     WaitingForPermission,
     Completed,
@@ -24,6 +25,7 @@ impl SubagentTreeStatus {
         match self {
             Self::Idle => "idle",
             Self::Running => "running",
+            Self::Suspended => "suspended",
             Self::WaitingForInput => "waiting for input",
             Self::WaitingForPermission => "waiting for permission",
             Self::Completed => "completed",
@@ -36,6 +38,7 @@ impl SubagentTreeStatus {
         match self {
             Self::Idle => "·",
             Self::Running => "▶",
+            Self::Suspended => "‖",
             Self::WaitingForInput => "?",
             Self::WaitingForPermission => "!",
             Self::Completed => "✓",
@@ -52,9 +55,11 @@ impl SubagentTreeStatus {
         matches!(self, Self::WaitingForInput | Self::WaitingForPermission)
     }
 
-    fn from_terminal_label(label: &str) -> Self {
+    fn from_run_status(label: &str) -> Self {
         let normalized = label.to_ascii_lowercase();
-        if normalized.contains("error") || normalized.contains("fail") {
+        if normalized == "suspended" {
+            Self::Suspended
+        } else if normalized.contains("error") || normalized.contains("fail") {
             Self::Error
         } else if normalized.contains("cancel")
             || normalized.contains("stop")
@@ -99,11 +104,13 @@ impl SubagentTreeNode {
         if self.pending_permission || self.queued_permission {
             return SubagentTreeStatus::WaitingForPermission;
         }
+        if self.summary.has_pending_question
+            && matches!(self.live_status, None | Some(SubagentTreeStatus::Suspended))
+        {
+            return SubagentTreeStatus::WaitingForInput;
+        }
         if let Some(status) = self.live_status {
             return status;
-        }
-        if self.summary.has_pending_question {
-            return SubagentTreeStatus::WaitingForInput;
         }
         if self.summary.is_running {
             return SubagentTreeStatus::Running;
@@ -111,7 +118,7 @@ impl SubagentTreeNode {
         self.summary
             .last_run_status
             .as_deref()
-            .map(SubagentTreeStatus::from_terminal_label)
+            .map(SubagentTreeStatus::from_run_status)
             .unwrap_or_default()
     }
 
@@ -158,7 +165,9 @@ impl SubagentTreeNode {
 
     fn note_running(&mut self, activity: impl Into<String>, authoritative_successor: bool) {
         let current = self.status();
-        if current.is_terminal() && !authoritative_successor {
+        if (current.is_terminal() || current == SubagentTreeStatus::Suspended)
+            && !authoritative_successor
+        {
             return;
         }
         if current.is_pending() && !authoritative_successor {
@@ -322,9 +331,16 @@ impl SubagentTreeState {
         error: Option<String>,
     ) {
         let child = self.ensure_node(child_session_id);
-        child.pending_permission = false;
-        child.queued_permission = false;
-        let next = SubagentTreeStatus::from_terminal_label(status);
+        let mut next = SubagentTreeStatus::from_run_status(status);
+        if next == SubagentTreeStatus::Suspended {
+            // A generic suspension can coexist with an open human request.
+            if child.live_status == Some(SubagentTreeStatus::WaitingForInput) {
+                next = SubagentTreeStatus::WaitingForInput;
+            }
+        } else {
+            child.pending_permission = false;
+            child.queued_permission = false;
+        }
         child.set_live_status(next, status);
         child.live_error = error;
         self.rebuild();
@@ -950,12 +966,39 @@ mod tests {
 
         let mut stale_page = summary("child-b", Some("root"), "root", 1);
         stale_page.is_running = true;
+        stale_page.has_pending_question = true;
         stale_page.last_run_status = None;
         tree.install_page(vec![stale_page], 5, 5, 0, None);
 
         let child = &tree.nodes["child-b"];
         assert_eq!(child.status(), SubagentTreeStatus::Completed);
         assert_eq!(child.activity.as_deref(), Some("completed"));
+    }
+
+    #[test]
+    fn restored_suspension_waits_for_exact_runner_progress() {
+        let mut tree = populated_tree();
+        let mut suspended = summary("child-b", Some("root"), "root", 1);
+        suspended.last_run_status = Some("suspended".into());
+        tree.install_page(vec![suspended], 5, 5, 0, None);
+
+        tree.apply_heartbeat("child-b");
+        tree.apply_started("root", "child-b", None, false);
+        let status = tree.nodes["child-b"].status();
+        assert_eq!(status, SubagentTreeStatus::Suspended);
+        assert!(!status.is_terminal());
+        assert!(!status.is_pending());
+
+        tree.apply_forwarded_event(
+            "child-b",
+            &AgentEvent::RunnerProgress {
+                session_id: "child-b".into(),
+                round_count: 4,
+            },
+        );
+        let child = &tree.nodes["child-b"];
+        assert_eq!(child.status(), SubagentTreeStatus::Running);
+        assert_eq!(child.round_count, Some(4));
     }
 
     #[test]
@@ -976,10 +1019,16 @@ mod tests {
     fn exact_progress_and_authoritative_approval_resolution_clear_pending_state() {
         let mut tree = populated_tree();
         tree.mark_waiting_input("child-a");
+        tree.apply_completed("child-a", "suspended", None);
+        assert_eq!(
+            tree.nodes["child-a"].status(),
+            SubagentTreeStatus::WaitingForInput
+        );
         tree.apply_runner_progress("child-a", 4);
         assert_eq!(tree.nodes["child-a"].status(), SubagentTreeStatus::Running);
 
         tree.apply_child_approval_changed("root", "child-a", "pending", true);
+        tree.apply_completed("child-a", "suspended", None);
         assert_eq!(
             tree.nodes["child-a"].status(),
             SubagentTreeStatus::WaitingForPermission
@@ -991,6 +1040,11 @@ mod tests {
             "a compatibility terminal frame cannot clear a concrete request"
         );
         tree.apply_child_approval_changed("root", "child-a", "approved", true);
+        assert_eq!(
+            tree.nodes["child-a"].status(),
+            SubagentTreeStatus::Suspended
+        );
+        tree.apply_runner_progress("child-a", 5);
         assert_eq!(tree.nodes["child-a"].status(), SubagentTreeStatus::Running);
     }
 
