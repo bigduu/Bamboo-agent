@@ -275,8 +275,7 @@ pub(super) fn shell_accounting_outcome(
         return ShellAccountingOutcome::Ordinary;
     };
     // The permission gate uses a Completed acknowledgement while the command
-    // remains unexecuted. Its pause marker survives output compression, unlike
-    // the JSON body; use the same success/marker contract as clarification.
+    // remains unexecuted. Use the same success/marker contract as clarification.
     if result.success && result.display_preference.as_deref() == Some("request_permissions") {
         return ShellAccountingOutcome::Pending;
     }
@@ -1218,12 +1217,15 @@ fn append_post_tool_feedback(
         return;
     }
 
-    if matches!(execution_name, Some("exec_command" | "write_stdin")) {
+    let permission_pause = result
+        .as_ref()
+        .is_ok_and(super::clarification::is_legacy_permission_pause);
+    if permission_pause || matches!(execution_name, Some("exec_command" | "write_stdin")) {
         if let Ok(result) = result {
             if let Ok(mut envelope) = serde_json::from_str::<serde_json::Value>(&result.result) {
                 if let Some(object) = envelope.as_object_mut() {
                     // Native hooks have no aggregate context cap. Bound only
-                    // this optional shell-result metadata before preserving it.
+                    // the optional feedback before adding it to the envelope.
                     let mut remaining = bamboo_hooks::portable::PORTABLE_CONTEXT_BYTES;
                     let total = feedback.iter().map(String::len).sum::<usize>();
                     let mut bounded = Vec::new();
@@ -1249,23 +1251,29 @@ fn append_post_tool_feedback(
                             serde_json::json!(total - kept),
                         );
                     }
-                    result.result = serde_json::to_string(&envelope)
-                        .expect("shell feedback envelope is serializable");
+                    let mut updated = serde_json::to_string(&envelope)
+                        .expect("tool feedback envelope is serializable");
                     if max_tool_output_tokens > 0 {
                         use bamboo_compression::TokenCounter;
                         let counter = bamboo_compression::TiktokenTokenCounter::default();
-                        if counter.count_text(&result.result) > max_tool_output_tokens {
+                        if counter.count_text(&updated) > max_tool_output_tokens {
+                            // Keep the pending request intact when optional
+                            // feedback cannot fit within the cap.
+                            if permission_pause {
+                                return;
+                            }
                             if let Some(truncated) =
                                 super::output_compressor::truncate_exec_session_output(
-                                    &result.result,
+                                    &updated,
                                     max_tool_output_tokens,
                                     &counter,
                                 )
                             {
-                                result.result = truncated;
+                                updated = truncated;
                             }
                         }
                     }
+                    result.result = updated;
                     return;
                 }
             }
@@ -2033,8 +2041,9 @@ mod task_progress_tests {
                 result.display_preference.as_deref(),
                 Some("request_permissions")
             );
+            let control_payload = result.result.clone();
             assert_eq!(
-                serde_json::from_str::<serde_json::Value>(&result.result).unwrap()["status"],
+                serde_json::from_str::<serde_json::Value>(&control_payload).unwrap()["status"],
                 "awaiting_permission_approval"
             );
             assert!(!sentinel.exists());
@@ -2064,14 +2073,7 @@ mod task_progress_tests {
                     .as_deref(),
                 Some("request_permissions")
             );
-            if cap == 1 {
-                assert!(outcome
-                    .result
-                    .as_ref()
-                    .unwrap()
-                    .result
-                    .contains("tool output truncated"));
-            }
+            assert_eq!(outcome.result.as_ref().unwrap().result, control_payload);
             assert!(matches!(shell_accounting_outcome(&outcome, Some(execution_name)), ShellAccountingOutcome::Pending),
                 "{requested}, cap={cap}: an unexecuted permission acknowledgment is not command failure");
 
@@ -2125,14 +2127,12 @@ mod task_progress_tests {
             )
             .await
             .unwrap();
-            if cap == 0 {
-                let question = session
-                    .pending_question
-                    .as_ref()
-                    .expect("real gate must pause for approval");
-                assert_eq!(question.tool_call_id, call.id);
-                assert_eq!(question.tool_name, requested);
-            }
+            let question = session
+                .pending_question
+                .as_ref()
+                .expect("real gate must pause for approval at every output budget");
+            assert_eq!(question.tool_call_id, call.id);
+            assert_eq!(question.tool_name, requested);
             let task = task.unwrap();
             assert_eq!(task.items[0].status, TaskItemStatus::InProgress);
             assert_eq!(task.items[0].tool_calls.len(), 2);
@@ -2152,8 +2152,10 @@ mod task_progress_tests {
     }
 
     #[tokio::test]
-    async fn compressed_real_shell_permission_ack_remains_neutral_without_json() {
-        real_shell_permission_ack_is_neutral(1).await;
+    async fn capped_real_shell_permission_ack_pauses_without_recording_command_outcome() {
+        for cap in [1, 512] {
+            real_shell_permission_ack_is_neutral(cap).await;
+        }
     }
 
     #[tokio::test]
@@ -2614,10 +2616,10 @@ mod hook_tests {
         }
     }
 
-    struct ShellFeedbackHook(String);
+    struct ToolFeedbackHook(String);
 
     #[async_trait]
-    impl AgentHook for ShellFeedbackHook {
+    impl AgentHook for ToolFeedbackHook {
         fn point(&self) -> AgentHookPoint {
             AgentHookPoint::AfterToolExecution
         }
@@ -2635,7 +2637,7 @@ mod hook_tests {
 
         let feedback = "review 界🦀\\\"\n".repeat(1_000);
         let mut runner = crate::runtime::hooks::HookRunner::new();
-        runner.register(Arc::new(ShellFeedbackHook(feedback.clone())));
+        runner.register(Arc::new(ToolFeedbackHook(feedback.clone())));
         let config = AgentLoopConfig {
             hook_runner: Arc::new(runner),
             ..Default::default()
@@ -2728,6 +2730,133 @@ mod hook_tests {
             assert!(content.contains("<post_tool_use_feedback>"));
             assert!(serde_json::from_str::<serde_json::Value>(&content).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn capped_write_permission_keeps_pending_question_and_replay_target_after_reload() {
+        use crate::session_app::approval_replay::{
+            find_permission_replay_target, resolve_permission_replay_owner,
+            restore_permission_replay_caller,
+        };
+        use bamboo_agent_core::storage::Storage;
+        use bamboo_storage::{LockedSessionStore, SessionStoreV2};
+
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("approval-gated.txt");
+        let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+        let permission = Arc::new(bamboo_tools::permission::PermissionConfig::new());
+        permission.set_ask_rules(["Write".into()]);
+        let checker = Arc::new(bamboo_tools::permission::ConfigPermissionChecker::new(
+            permission.clone(),
+        ));
+        let tools: Arc<dyn ToolExecutor> = Arc::new(
+            bamboo_tools::BuiltinToolExecutorBuilder::new()
+                .with_filesystem_tool("Write")
+                .unwrap()
+                .with_permission_checker(checker)
+                .build(),
+        );
+        let mut hook_runner = crate::runtime::hooks::HookRunner::new();
+        hook_runner.register(Arc::new(ToolFeedbackHook("Optional review context".into())));
+        let config = AgentLoopConfig {
+            hook_runner: Arc::new(hook_runner),
+            storage: Some(store.clone()),
+            persistence: Some(Arc::new(LockedSessionStore::new(store.clone()))),
+            ..Default::default()
+        };
+        let available_schemas = tools.list_tools();
+        let callable = super::super::legacy_effective_callable_set(&available_schemas);
+        let mut session = Session::new("capped-write", "model");
+        let session_id = session.id.clone();
+        session.set_workspace_path_meta(home.path().to_string_lossy().into_owned());
+        permission.register_session_workspace(&session_id, home.path().to_string_lossy());
+        let mut runtime = AgentRuntimeState::new(&session_id);
+        crate::runtime::runner::state_bridge::write_runtime_state(&mut session, &runtime);
+        session.token_budget = Some(bamboo_domain::TokenBudget {
+            max_tool_output_tokens: 1,
+            ..Default::default()
+        });
+        let mut call = probe_call("Write");
+        call.function.arguments =
+            serde_json::json!({"file_path": path, "content": "saved only after approval"})
+                .to_string();
+        session.add_message(bamboo_agent_core::Message::assistant(
+            "",
+            Some(vec![call.clone()]),
+        ));
+        store.save_session(&session).await.unwrap();
+        let (event_tx, mut events) = mpsc::channel(32);
+        let mut state = RoundExecutionState::default();
+        let control = bamboo_tools::with_approval_proxy(
+            None,
+            super::super::execute_and_apply_single_tool_call(
+                true,
+                &call,
+                &event_tx,
+                None,
+                &session_id,
+                "round-1",
+                0,
+                &mut session,
+                &tools,
+                &config,
+                &callable,
+                &available_schemas,
+                &mut runtime,
+                &mut None,
+                &mut state,
+                &mut policy::ToolPolicyGuard::default(),
+                0,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(control.should_break && state.awaiting_clarification);
+        assert!(!path.exists());
+        let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert!(events.iter().any(|event| matches!(
+            event, AgentEvent::ToolApprovalRequested { tool_call_id, .. } if tool_call_id == &call.id
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event, AgentEvent::NeedClarification { tool_call_id: Some(id), .. } if id == &call.id
+        )));
+
+        let reopened = SessionStoreV2::new(home.path().into()).await.unwrap();
+        let saved = reopened.load_session(&session_id).await.unwrap().unwrap();
+        let pending = saved.pending_question.as_ref().unwrap();
+        assert_eq!(pending.tool_call_id, call.id);
+        assert_eq!(pending.tool_name, "Write");
+        assert_eq!(pending.options, ["Approve", "Deny"]);
+        assert!(!pending.allow_custom);
+        let request = permission.pending_request(&session_id, &call.id).unwrap();
+        let target =
+            find_permission_replay_target(&saved, &call.id, Some(&request.request_generation))
+                .expect("stored approval must identify the original tool invocation");
+        assert_eq!(
+            target.tool_call().function.arguments,
+            call.function.arguments
+        );
+        assert_eq!(
+            resolve_permission_replay_owner(&saved, &target, tools.as_ref())
+                .unwrap()
+                .as_deref(),
+            Some("Write")
+        );
+        assert_eq!(
+            restore_permission_replay_caller(&saved, &target).unwrap(),
+            Some(bamboo_domain::SessionCallerReference::from(&session))
+        );
+        let waiting = saved
+            .messages
+            .iter()
+            .find(|message| message.tool_call_id.as_deref() == Some(call.id.as_str()))
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&waiting.content).unwrap();
+        assert_eq!(
+            payload["permission_request"],
+            serde_json::to_value(&request).unwrap()
+        );
+        assert!(payload.get("hook_feedback").is_none());
     }
 
     fn tool_schema(name: &str) -> ToolSchema {
