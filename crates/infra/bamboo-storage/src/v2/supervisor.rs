@@ -445,6 +445,7 @@ impl SessionStoreV2 {
         self.recover_all_runtime_task_transactions_locked(&_task)
             .await?;
         self.recover_all_session_copy_transactions_locked().await?;
+        let index_guards = Arc::new((_lifecycle, _task));
         let _session = self
             .acquire_session_maintenance_lock(DEFAULT_SUPERVISOR_SESSION_ID)
             .await?;
@@ -496,6 +497,7 @@ impl SessionStoreV2 {
             self.repair_index_from_authoritative_session(
                 &full,
                 Self::root_rel_path(DEFAULT_SUPERVISOR_SESSION_ID),
+                index_guards.clone(),
             )
             .await?;
             return Ok(SupervisorBootstrapReceipt {
@@ -561,6 +563,7 @@ impl SessionStoreV2 {
             self.repair_index_from_authoritative_session(
                 &session,
                 Self::root_rel_path(DEFAULT_SUPERVISOR_SESSION_ID),
+                index_guards.clone(),
             )
             .await?;
             Ok(SupervisorBootstrapReceipt {

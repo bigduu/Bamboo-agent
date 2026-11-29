@@ -38,8 +38,8 @@ async fn unindexed_child_fixture() -> (tempfile::TempDir, SessionStoreV2, Sessio
     store.save_session(&root).await.unwrap();
     store.save_session(&child).await.unwrap();
     store
-        .update_index(|index| {
-            index.sessions.remove(&child.id);
+        .update_index_entry(&child.id, None, |row| {
+            *row = None;
             Ok(())
         })
         .await
@@ -117,8 +117,8 @@ async fn root_deletion_reports_late_children_without_relying_on_a_root_index_row
     // Exact interleaving: caller preflight precedes this admitted Child. The
     // Root remains canonical even if its rebuildable index row is missing.
     store
-        .update_index(|index| {
-            index.sessions.remove(&root.id);
+        .update_index_entry(&root.id, None, |row| {
+            *row = None;
             Ok(())
         })
         .await
