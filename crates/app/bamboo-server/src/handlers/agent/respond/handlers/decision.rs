@@ -1885,6 +1885,113 @@ mod tests {
     }
 
     #[actix_web::test]
+    async fn remembered_owner_continuation_is_readable_after_host_restart() {
+        use actix_web::{http::StatusCode, test, App};
+        use bamboo_engine::session_app::supervisor::SupervisorSessionService;
+        use std::time::Duration;
+
+        let home = tempfile::tempdir().unwrap();
+        let state = decision_test_host(home.path()).await;
+        SupervisorSessionService::new(state.storage.clone())
+            .get_or_create_default("test-model")
+            .await
+            .unwrap();
+        let session_id = "remembered-approval-history";
+        let request_id = "remembered-request";
+        let request = test_permission_request(
+            session_id,
+            request_id,
+            0,
+            PermissionRequest::ordinary_decisions(true),
+        );
+        let generation = request.request_generation.clone();
+        let mut session = parked_permission_session(&request);
+        session
+            .metadata
+            .insert("session.origin.v1".into(), "supervisor_created".into());
+        state.save_and_cache_session(&mut session).await;
+        state
+            .permission_checker
+            .permission_config()
+            .unwrap()
+            .register_pending_request(request);
+
+        let app = test::init_service(
+            App::new()
+                .app_data(state.clone())
+                .configure(crate::routes::configure_routes),
+        )
+        .await;
+        let response = test::call_service(
+            &app,
+            test::TestRequest::post()
+                .uri(&format!(
+                    "/api/v1/sessions/{session_id}/permission-decisions"
+                ))
+                .peer_addr("127.0.0.1:8000".parse().unwrap())
+                .set_json(PermissionDecision {
+                    request_id: request_id.into(),
+                    request_generation: generation.clone(),
+                    decision: PermissionDecisionKind::DenySession,
+                    matcher_id: Some("exact_resource".into()),
+                    expected_policy_revision: Some(0),
+                    confirm_global: false,
+                })
+                .to_request(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let response: serde_json::Value = test::read_body_json(response).await;
+        assert_eq!(response["auto_resume_status"], "started");
+        drop(app);
+
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let durable = state
+                    .storage
+                    .load_session(session_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let occurrence =
+                    bamboo_domain::latest_response_occurrence(&durable, request_id).unwrap();
+                if occurrence.has_continuation_claim(&durable) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the remembered decision's actual owned continuation must checkpoint");
+        state.shutdown().await;
+
+        let restarted = decision_test_host(home.path()).await;
+        let app = test::init_service(
+            App::new()
+                .app_data(restarted.clone())
+                .configure(crate::routes::configure_routes),
+        )
+        .await;
+        let reply = test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri(&format!(
+                    "/api/v1/supervisor/default/approvals/receipt?session_id={session_id}&request_id={request_id}&request_generation={generation}"
+                ))
+                .peer_addr("127.0.0.1:8000".parse().unwrap())
+                .to_request(),
+        )
+        .await;
+        assert_eq!(reply.status(), StatusCode::OK);
+        let reply: serde_json::Value = test::read_body_json(reply).await;
+        assert_eq!(reply["decision"], "deny_session");
+        assert_eq!(reply["request_generation"], generation);
+        assert_eq!(reply["continuation_confirmed"], true);
+        drop(app);
+        restarted.shutdown().await;
+    }
+
+    #[actix_web::test]
     async fn missing_resume_provider_leaves_committed_decision_available_for_retry() {
         let home = tempfile::tempdir().unwrap();
         let state = decision_test_host(home.path()).await;

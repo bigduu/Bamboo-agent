@@ -44,6 +44,9 @@ pub async fn open_default(
     }
 }
 
+mod approval_receipt;
+pub use approval_receipt::read_approval_receipt;
+
 mod managed_sessions;
 pub use managed_sessions::{
     configure_managed_session, inspect_managed_history, inspect_managed_sessions,
