@@ -1,21 +1,15 @@
 //! Session storage V2 (folder-per-session + global index).
 //!
 //! Storage layout under `bamboo_home_dir`:
-//! - `sessions.json` (global index, O(1) session_id -> rel_path)
+//! - `sessions-index.sqlite3` (derived session-list index, SQLite WAL)
+//! - `sessions.json` (legacy-format snapshot exported once the index is idle)
 //! - `sessions/<root_id>/session.json`
 //! - `sessions/<root_id>/children/<child_id>/session.json`
 //! - `.../attachments/` (files; session.json stores references, never base64)
 //!
-//! Notes:
-//! - This is a greenfield format (no migration). Old on-disk layouts are ignored.
-//! - The global index is a rebuildable cache, not the source of truth. Each
-//!   `session.json` (plain or archived) is authoritative; the index speeds up lookups. A
-//!   *missing* `sessions.json` starts an empty index; a *corrupt/unparseable*
-//!   one is backed up to `sessions.json.bak` and the index is rebuilt by
-//!   scanning `sessions/<root>/[children/<child>/]session.json` (see
-//!   [`SessionStoreV2::rebuild_index_from_disk`]) so a bad index is never
-//!   boot-fatal and never orphans intact sessions. Directory scanning is used
-//!   only for this recovery path, never in hot paths.
+//! The session files remain authoritative. The index imports an existing
+//! `sessions.json` at first open. A corrupt legacy file is backed up and invokes
+//! [`SessionStoreV2::rebuild_index_from_disk`] to recover rows from session files.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
@@ -167,6 +161,8 @@ mod root_context;
 #[cfg(test)]
 mod root_context_tests;
 mod root_lifetime;
+mod session_list_index;
+use session_list_index::{SessionListIndex, Write as IndexWrite};
 #[cfg(test)]
 mod root_lifetime_tests;
 #[cfg(test)]
@@ -571,11 +567,6 @@ async fn lock_index_file_exclusive_at(bamboo_home_dir: &Path) -> io::Result<Sess
     Ok(SessionIndexFileGuard { file })
 }
 
-async fn persist_index_path_locked(index_path: &Path, index: &SessionsIndex) -> io::Result<()> {
-    let bytes = serde_json::to_vec_pretty(index).map_err(|e| other_io_error(e.to_string()))?;
-    durable_atomic_write(index_path, &bytes).await
-}
-
 pub(crate) struct SessionLifecycleReadGuard {
     _process: OwnedRwLockReadGuard<()>,
     file: std::fs::File,
@@ -629,8 +620,7 @@ struct SessionDeletionGuards {
 /// Keeps the just-published copy isolated from cross-process storage writers
 /// while the HTTP layer mirrors it into process-local projections.
 pub struct SessionCopyProjectionGuard {
-    _lifecycle: SessionLifecycleWriteGuard,
-    _runtime_task: RuntimeTaskTransactionWriteGuard,
+    _claim: Arc<(SessionLifecycleWriteGuard, RuntimeTaskTransactionWriteGuard)>,
 }
 
 fn reject_incompatible_session_write(session: &Session) -> io::Result<()> {
@@ -1853,9 +1843,8 @@ pub struct SessionStoreV2 {
     index_path: PathBuf,
     search_index: SessionSearchIndex,
     search_index_queue: SearchIndexQueue,
-    index: RwLock<SessionsIndex>,
-    /// Serializes on-disk index writes (and any multi-step operations that must be atomic-ish).
-    write_lock: Mutex<()>,
+    session_list_index: SessionListIndex,
+    index: Arc<RwLock<SessionsIndex>>,
     /// Serializes full and runtime-only writes for the same session while
     /// allowing unrelated session ids to make progress independently.
     session_write_locks: Arc<DashMap<String, Arc<Mutex<()>>>>,
@@ -2167,91 +2156,8 @@ impl SessionStoreV2 {
         fs::create_dir_all(&sessions_dir).await?;
         search_index.init().await?;
 
-        // Index inspection and every decision that can publish, rename, or
-        // replace sessions.json share the same cross-process claim. In
-        // particular, a constructor that waited behind another process must
-        // re-read the now-current file instead of publishing a stale empty or
-        // corrupt-rebuild decision.
-        let index_file_claim = lock_index_file_exclusive_at(&bamboo_home_dir).await?;
-
-        // A corrupt index must not be boot-fatal: back it up and rebuild from
-        // the on-disk session tree after construction. Only a *corrupt* file
-        // triggers this; a *missing* one keeps the fresh-empty-index path.
-        let mut needs_rebuild = false;
-        let index = match fs::read_to_string(&index_path).await {
-            Ok(raw) => match serde_json::from_str::<SessionsIndex>(&raw) {
-                Ok(index) if index.version >= SESSIONS_INDEX_VERSION => index,
-                Ok(index) => {
-                    tracing::info!(
-                        "migrating sessions index from version {} to version {} by rebuilding from session.json",
-                        index.version,
-                        SESSIONS_INDEX_VERSION,
-                    );
-                    needs_rebuild = true;
-                    if index.rebuild_in_progress {
-                        // Join/resume an existing rebuild without clearing
-                        // entries already recovered or added by live writers.
-                        index
-                    } else {
-                        let mut rebuilding = SessionsIndex::empty();
-                        // Publish the old-version marker while the inspection
-                        // claim is still held. Incremental rebuild writes keep
-                        // this marker so a crash forces the next boot to resume.
-                        rebuilding.version = index.version.min(SESSIONS_INDEX_VERSION - 1);
-                        rebuilding.rebuild_in_progress = true;
-                        persist_index_path_locked(&index_path, &rebuilding).await?;
-                        rebuilding
-                    }
-                }
-                Err(error) => {
-                    // Best-effort backup so the corrupt bytes are preserved for
-                    // forensics but no longer block the (about to be rebuilt)
-                    // index. If the backup rename fails we still rebuild — the
-                    // rebuild's fresh persist would overwrite the corrupt file
-                    // anyway, and the session.json files remain untouched.
-                    // NOTE: `fs::rename` clobbers any pre-existing
-                    // `sessions.json.bak` (only the latest corruption is kept) —
-                    // an accepted tradeoff for the recovery path.
-                    let backup_path = bamboo_home_dir.join("sessions.json.bak");
-                    match fs::rename(&index_path, &backup_path).await {
-                        Ok(()) => tracing::error!(
-                            "sessions.json is corrupt ({error}); backed up to {} and rebuilding \
-                             the index by scanning the session tree",
-                            backup_path.display()
-                        ),
-                        Err(rename_error) => tracing::error!(
-                            "sessions.json is corrupt ({error}); failed to back it up to {} \
-                             ({rename_error}); rebuilding the index from disk anyway",
-                            backup_path.display()
-                        ),
-                    }
-                    needs_rebuild = true;
-                    let mut rebuilding = SessionsIndex::empty();
-                    rebuilding.version = 0;
-                    rebuilding.rebuild_in_progress = true;
-                    // The corrupt-read decision, backup, and replacement marker
-                    // are one claimed boundary. A waiting constructor re-reads
-                    // this marker instead of acting on stale corrupt bytes.
-                    persist_index_path_locked(&index_path, &rebuilding).await?;
-                    rebuilding
-                }
-            },
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let index = SessionsIndex::empty();
-                // Persist immediately so "index is mandatory" holds from boot.
-                // The missing-file decision and publish are indivisible with
-                // respect to every other constructor/index writer.
-                persist_index_path_locked(&index_path, &index).await?;
-                index
-            }
-            Err(error) => return Err(error),
-        };
-
-        // Rebuild scanning and FTS work can be large. Release the global claim
-        // after the atomic marker decision; each incremental index mutation
-        // below takes only the ordinary short update_index claim and rebases
-        // from disk, preserving concurrent live writes.
-        drop(index_file_claim);
+        let (session_list_index, index, needs_rebuild) =
+            SessionListIndex::open(&bamboo_home_dir).await?;
 
         let persistence_metrics = Arc::new(SessionPersistenceMetrics::default());
         let search_index_queue =
@@ -2264,8 +2170,8 @@ impl SessionStoreV2 {
             index_path,
             search_index,
             search_index_queue,
-            index: RwLock::new(index),
-            write_lock: Mutex::new(()),
+            session_list_index,
+            index,
             session_write_locks: Arc::new(DashMap::new()),
             persistence_metrics,
             #[cfg(test)]
@@ -2362,6 +2268,10 @@ impl SessionStoreV2 {
                 .recover_all_session_copy_transactions_locked()
                 .await?;
             storage.reconcile_root_revocations().await?;
+        }
+
+        if needs_rebuild || !fs::try_exists(&storage.index_path).await? {
+            storage.export_session_index().await?;
         }
 
         Ok(storage)
@@ -2505,12 +2415,8 @@ impl SessionStoreV2 {
         {
             let _runtime_task = self.lock_runtime_task_sidecar_shared().await?;
 
-            // Re-materialize sessions.json even when nothing was recovered (we
-            // may have renamed the only copy to sessions.json.bak), so the
-            // "index file always exists after boot" invariant holds.
+            // Publishing the current version is the commit point for a complete rebuild.
             self.update_index(|index| {
-                // Publishing the current version is the commit point for a complete rebuild.
-                // `persist_index_locked` writes a temp file and atomically renames it.
                 index.version = SESSIONS_INDEX_VERSION;
                 index.rebuild_in_progress = false;
                 Ok(())
@@ -2540,8 +2446,12 @@ impl SessionStoreV2 {
         let Some(session) = self.load_session_from_dir(abs_dir, session_id).await else {
             return Ok(false);
         };
-        self.repair_index_from_authoritative_session(&session, rel_path)
-            .await?;
+        self.repair_index_from_authoritative_session(
+            &session,
+            rel_path,
+            Arc::new((_lifecycle, _runtime_task)),
+        )
+        .await?;
         Ok(true)
     }
 
@@ -3262,10 +3172,6 @@ impl SessionStoreV2 {
         }
     }
 
-    async fn lock_index_file_exclusive(&self) -> io::Result<SessionIndexFileGuard> {
-        lock_index_file_exclusive_at(&self.bamboo_home_dir).await
-    }
-
     pub(crate) async fn lock_session_lifecycle_shared(
         &self,
     ) -> io::Result<SessionLifecycleReadGuard> {
@@ -3558,64 +3464,86 @@ impl SessionStoreV2 {
         self.bamboo_home_dir.join(rel)
     }
 
-    async fn persist_index_locked(&self, index: &SessionsIndex) -> io::Result<()> {
-        persist_index_path_locked(&self.index_path, index).await
+    /// Flush the compatibility snapshot at a controlled boundary.
+    pub async fn export_session_index(&self) -> io::Result<()> {
+        self.session_list_index.export_now().await
     }
 
-    async fn update_index<F, T>(&self, f: F) -> io::Result<T>
-    where
-        F: FnOnce(&mut SessionsIndex) -> io::Result<T>,
-    {
-        let wait_started = Instant::now();
-        let _process = self.write_lock.lock().await;
-        let _file = self.lock_index_file_exclusive().await?;
-        let waited = wait_started.elapsed();
-        self.persistence_metrics.record_index_lock_wait(waited);
-        let hold_started = Instant::now();
-        let result = self.update_index_under_claim(f).await;
-        let held = hold_started.elapsed();
-        self.persistence_metrics.record_index_lock_hold(held);
+    #[cfg(test)]
+    async fn fixture_legacy_index(&self) -> io::Result<()> {
+        self.export_session_index().await?;
+        self.session_list_index
+            .test_sql(
+                "BEGIN IMMEDIATE; DELETE FROM index_entries; DELETE FROM index_metadata; COMMIT;",
+            )
+            .await
+    }
+
+    /// Inject a transaction failure at the final session list publication boundary.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub async fn fail_index_publication(&self, enabled: bool) -> io::Result<()> {
+        self.session_list_index
+            .test_sql(if enabled {
+                "CREATE TRIGGER fail_index_publication BEFORE UPDATE OF generation ON index_metadata
+             BEGIN SELECT RAISE(ABORT, 'injected index publication failure'); END;"
+            } else {
+                "DROP TRIGGER fail_index_publication;"
+            })
+            .await
+    }
+
+    async fn update_index<T: Send + 'static>(
+        &self,
+        edit: impl FnOnce(&mut SessionsIndex) -> io::Result<T> + Send + 'static,
+    ) -> io::Result<T> {
+        let write = self.session_list_index.edit(edit).await?;
+        Ok(self.record_index_write(write))
+    }
+
+    async fn update_index_entry<T: Send + 'static>(
+        &self,
+        id: &str,
+        guards: Option<Arc<dyn Send + Sync>>,
+        edit: impl FnOnce(&mut Option<SessionIndexEntry>) -> io::Result<T> + Send + 'static,
+    ) -> io::Result<T> {
+        let write = self
+            .session_list_index
+            .edit_entry(id.to_owned(), guards, edit)
+            .await?;
+        Ok(self.record_index_write(write))
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub async fn edit_session_index_for_test(
+        &self,
+        id: &str,
+        edit: impl FnOnce(&mut Option<SessionIndexEntry>) + Send + 'static,
+    ) -> io::Result<()> {
+        self.update_index_entry(id, None, move |row| {
+            edit(row);
+            Ok(())
+        })
+        .await
+    }
+
+    fn record_index_write<T>(&self, write: IndexWrite<T>) -> T {
+        self.persistence_metrics.record_index_lock_wait(write.wait);
+        self.persistence_metrics.record_index_lock_hold(write.hold);
         tracing::debug!(
             target: "bamboo.session_persistence",
             phase = "index_published",
-            index_lock_wait_ms = waited.as_millis() as u64,
-            index_lock_hold_ms = held.as_millis() as u64,
-            outcome = if result.is_ok() { "ok" } else { "error" },
+            index_lock_wait_ms = write.wait.as_millis() as u64,
+            index_lock_hold_ms = write.hold.as_millis() as u64,
+            outcome = "ok",
             "session index mutation completed"
         );
-        result
-    }
-
-    async fn update_index_under_claim<F, T>(&self, f: F) -> io::Result<T>
-    where
-        F: FnOnce(&mut SessionsIndex) -> io::Result<T>,
-    {
-        let mut memory = self.index.write().await;
-        // Independent stores/processes have distinct in-memory snapshots. The
-        // fixed file claim makes disk the rebase point for every mutation so a
-        // stale writer cannot erase another process's just-published entries.
-        // Missing disk falls back to this process's old-version rebuild marker.
-        let mut index = match fs::read_to_string(&self.index_path).await {
-            Ok(raw) => match serde_json::from_str::<SessionsIndex>(&raw) {
-                Ok(index) => index,
-                Err(_) if memory.version < SESSIONS_INDEX_VERSION => memory.clone(),
-                Err(error) => {
-                    return Err(other_io_error(format!(
-                        "invalid sessions.json during locked update: {error}"
-                    )))
-                }
-            },
-            Err(error) if error.kind() == io::ErrorKind::NotFound => memory.clone(),
-            Err(error) => return Err(error),
-        };
-        let out = f(&mut index)?;
-        index.updated_at = Utc::now();
-        self.persist_index_locked(&index).await?;
-        *memory = index;
-        Ok(out)
+        write.result
     }
 
     pub async fn list_index_entries(&self) -> Vec<SessionIndexEntry> {
+        if let Err(error) = self.session_list_index.refresh().await {
+            tracing::warn!(%error, "could not refresh the session list index");
+        }
         let index = self.index.read().await;
         let mut items: Vec<_> = index.sessions.values().cloned().collect();
         items.sort_by_key(|b| std::cmp::Reverse(b.updated_at));
@@ -3704,12 +3632,10 @@ impl SessionStoreV2 {
         receipt_id: &str,
     ) -> io::Result<()> {
         validate_session_id(session_id)?;
-        let session_id = session_id.to_owned();
         let receipt_id = receipt_id.to_owned();
-        self.update_index(move |index| {
-            let entry = index
-                .sessions
-                .get_mut(&session_id)
+        self.update_index_entry(session_id, None, move |row| {
+            let entry = row
+                .as_mut()
                 .filter(|entry| entry.created_at == created_at)
                 .ok_or_else(|| {
                     io::Error::other("material notification source index is unavailable")
@@ -3728,10 +3654,9 @@ impl SessionStoreV2 {
         expected_hint: &str,
     ) -> io::Result<()> {
         validate_session_id(session_id)?;
-        let session_id = session_id.to_owned();
         let expected_hint = expected_hint.to_owned();
-        self.update_index(move |index| {
-            if let Some(entry) = index.sessions.get_mut(&session_id).filter(|entry| {
+        self.update_index_entry(session_id, None, move |row| {
+            if let Some(entry) = row.as_mut().filter(|entry| {
                 entry.created_at == created_at
                     && entry.material_notification_hint.as_deref() == Some(expected_hint.as_str())
             }) {
@@ -3789,7 +3714,7 @@ impl SessionStoreV2 {
     /// without trusting the rebuildable global index.
     ///
     /// Session-create idempotency uses this after an ambiguous commit: a crash
-    /// can happen after `session.json` is durable but before `sessions.json` is
+    /// can happen after `session.json` is durable but before its index row is
     /// published. When the authoritative file exists, this method loads it
     /// directly (including the runtime sidecar overlay) and repairs the global
     /// index before returning. FTS remains best-effort and is deliberately not
@@ -3804,8 +3729,12 @@ impl SessionStoreV2 {
         let Some(session) = self.load_authoritative_root_session(session_id).await? else {
             return Ok(None);
         };
-        self.repair_index_from_authoritative_session(&session, Self::root_rel_path(session_id))
-            .await?;
+        self.repair_index_from_authoritative_session(
+            &session,
+            Self::root_rel_path(session_id),
+            Arc::new((_lifecycle, _runtime_task)),
+        )
+        .await?;
         Ok(Some(session))
     }
 
@@ -5059,12 +4988,12 @@ impl SessionStoreV2 {
         if !staging_exists {
             // Failure to durably hide a verified target stops before rename or
             // deletion. An in-memory-only removal is not a recovery boundary.
-            self.update_index(|index| {
-                if let Some(entry) = index.sessions.get(&journal.target_id) {
+            let target_id = journal.target_id.clone();
+            self.update_index_entry(&journal.target_id, None, move |row| {
+                if let Some(entry) = row.as_ref() {
                     let canonical = entry.kind == SessionKind::Root
-                        && entry.rel_path == Self::root_rel_path(&journal.target_id)
-                        && (entry.root_session_id.is_empty()
-                            || entry.root_session_id == journal.target_id);
+                        && entry.rel_path == Self::root_rel_path(&target_id)
+                        && (entry.root_session_id.is_empty() || entry.root_session_id == target_id);
                     if target_exists
                         && (!canonical
                             || target_created_at.is_some_and(|birth| birth != entry.created_at))
@@ -5074,7 +5003,7 @@ impl SessionStoreV2 {
                         ));
                     }
                     if canonical {
-                        index.sessions.remove(&journal.target_id);
+                        *row = None;
                     }
                 }
                 Ok(())
@@ -5090,14 +5019,15 @@ impl SessionStoreV2 {
             // Prepared staging also covers a prepublication failure or a crash
             // between target rename and phase publication. Only an absent
             // canonical Root permits removal of its stale canonical index row.
-            self.update_index(|index| {
-                let stale = index.sessions.get(&journal.target_id).is_some_and(|entry| {
+            let target_id = journal.target_id.clone();
+            self.update_index_entry(&journal.target_id, None, move |row| {
+                let stale = row.as_ref().is_some_and(|entry| {
                     entry.kind == SessionKind::Root
-                        && entry.rel_path == Self::root_rel_path(&journal.target_id)
-                        && entry.root_session_id == journal.target_id
+                        && entry.rel_path == Self::root_rel_path(&target_id)
+                        && entry.root_session_id == target_id
                 });
                 if stale {
-                    index.sessions.remove(&journal.target_id);
+                    *row = None;
                 }
                 Ok(())
             })
@@ -5176,6 +5106,7 @@ impl SessionStoreV2 {
                 Self::root_rel_path(&target.id),
                 false,
                 Some(has_attachments),
+                None,
             )
             .await?;
             let (revision_path, revision) = self.publish_search_revision(&target_dir).await?;
@@ -6088,21 +6019,13 @@ impl SessionStoreV2 {
         rd.next_entry().await.ok().flatten().is_some()
     }
 
-    async fn upsert_index_from_session(
-        &self,
-        session: &Session,
-        rel_path: String,
-    ) -> io::Result<()> {
-        self.upsert_index_from_session_inner(session, rel_path, false, None)
-            .await
-    }
-
     async fn repair_index_from_authoritative_session(
         &self,
         session: &Session,
         rel_path: String,
+        guards: Arc<dyn Send + Sync>,
     ) -> io::Result<()> {
-        self.upsert_index_from_session_inner(session, rel_path, true, None)
+        self.upsert_index_from_session_inner(session, rel_path, true, None, Some(guards))
             .await
     }
 
@@ -6112,6 +6035,7 @@ impl SessionStoreV2 {
         rel_path: String,
         preserve_newer: bool,
         known_has_attachments: Option<bool>,
+        guards: Option<Arc<dyn Send + Sync>>,
     ) -> io::Result<()> {
         let has_attachments = match known_has_attachments {
             Some(value) => value,
@@ -6251,16 +6175,15 @@ impl SessionStoreV2 {
             resident_name,
             placement,
         };
-        self.update_index(move |index: &mut SessionsIndex| {
+        self.update_index_entry(&session_id, guards, move |row| {
             if entry.material_notification_hint.is_none() {
-                entry.material_notification_hint = index
-                    .sessions
-                    .get(&session_id)
+                entry.material_notification_hint = row
+                    .as_ref()
                     .filter(|previous| previous.created_at == entry.created_at)
                     .and_then(|previous| previous.material_notification_hint.clone());
             }
             if preserve_newer {
-                if let Some(existing) = index.sessions.get_mut(&session_id) {
+                if let Some(existing) = row.as_mut() {
                     if existing.updated_at > entry.updated_at {
                         // A live process may already have published fresher
                         // summary/control-plane fields than the authoritative
@@ -6276,7 +6199,7 @@ impl SessionStoreV2 {
                     }
                 }
             }
-            index.sessions.insert(session_id, entry);
+            *row = Some(entry);
             Ok(())
         })
         .await
@@ -6587,11 +6510,18 @@ impl SessionStoreV2 {
                 .await
                 .into());
         }
+        let index_guards = Arc::new((_lifecycle, _runtime_task));
         // Only a durable committed marker may precede public index visibility.
         // A crash from here is completed by startup recovery; while this call
         // remains alive, any publication error is synchronously rolled back.
         if let Err(error) = self
-            .upsert_index_from_session_inner(&copied, target_rel, false, Some(has_attachments))
+            .upsert_index_from_session_inner(
+                &copied,
+                target_rel,
+                false,
+                Some(has_attachments),
+                Some(index_guards.clone()),
+            )
             .await
         {
             return Err(self
@@ -6611,8 +6541,7 @@ impl SessionStoreV2 {
         Ok(Some((
             copied,
             SessionCopyProjectionGuard {
-                _lifecycle,
-                _runtime_task,
+                _claim: index_guards,
             },
         )))
     }
@@ -6875,7 +6804,7 @@ impl SessionStoreV2 {
         let (revision_path, revision) = self
             .clear_default_session_files(&abs_dir, &session, &guards)
             .await?;
-        self.upsert_index_from_session_inner(&session, rel_path, false, Some(false))
+        self.upsert_index_from_session_inner(&session, rel_path, false, Some(false), Some(guards))
             .await?;
         self.search_index_queue
             .enqueue_upsert(&session, revision_path, revision);
@@ -7053,7 +6982,7 @@ impl SessionStoreV2 {
     ///
     /// This is the supported "greenfield" history/index mechanism. It deletes:
     /// - `bamboo_home_dir/sessions/`
-    /// - `bamboo_home_dir/sessions.json` (rewritten to empty index)
+    /// - The session list index (cleared before the next compatibility export)
     ///
     /// Root revocations remain canonical so surviving processes cannot restore
     /// their deleted snapshots after this reset.
@@ -7120,11 +7049,12 @@ impl SessionStoreV2 {
 
             // Reset through the same cross-process rebase/publish boundary as every
             // other index mutation; dev reset must not race a stale direct writer.
-            self.update_index(|index| {
-                *index = SessionsIndex::empty();
-                Ok(())
-            })
-            .await?;
+            let _guards = self
+                .update_index(move |index| {
+                    *index = SessionsIndex::empty();
+                    Ok((_lifecycle, _runtime_task))
+                })
+                .await?;
             for (session_id, revision_path) in deleted_search_sources {
                 self.search_index_queue
                     .enqueue_delete(&session_id, revision_path);
@@ -7312,20 +7242,20 @@ impl SessionStoreV2 {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
-            let removed = self
-                .update_index(|index| {
+            let target_id = session_id.to_owned();
+            let index_guards = guards.clone();
+            let (removed, _guards) = self
+                .update_index(move |index| {
                     let removed = index
                         .sessions
                         .values()
-                        .filter(|entry| {
-                            entry.id == session_id || entry.root_session_id == session_id
-                        })
+                        .filter(|entry| entry.id == target_id || entry.root_session_id == target_id)
                         .map(|entry| (entry.id.clone(), entry.rel_path.clone()))
                         .collect::<Vec<_>>();
                     for (id, _) in &removed {
                         index.sessions.remove(id);
                     }
-                    Ok(removed)
+                    Ok((removed, index_guards))
                 })
                 .await?;
             for (id, rel) in removed {
@@ -7368,10 +7298,14 @@ impl SessionStoreV2 {
                 .await?;
                 let abs_dir = self.abs_path_from_rel(&entry.rel_path);
                 let _ = self.remove_child_directory(&abs_dir, guards, &tree).await;
-                self.update_index(|index| {
-                    index.sessions.remove(session_id);
-                    Ok(())
-                })
+                self.update_index_entry(
+                    session_id,
+                    Some(Arc::new((guards.clone(), tree))),
+                    |row| {
+                        *row = None;
+                        Ok(())
+                    },
+                )
                 .await?;
                 self.search_index_queue
                     .enqueue_delete(session_id, abs_dir.join(SEARCH_INDEX_REVISION_FILE));
@@ -7943,14 +7877,15 @@ impl SessionStoreV2 {
             }
         }
         if session.kind == SessionKind::Root && self.get_index_entry(&session.id).await.is_none() {
-            let index_bytes = fs::read(&self.index_path).await?;
-            let global_index: SessionsIndex = serde_json::from_slice(&index_bytes)
-                .map_err(|error| other_io_error(format!("invalid sessions index: {error}")))?;
-            let globally_indexed = global_index.sessions.get(&session.id).is_some_and(|entry| {
-                entry.kind == SessionKind::Root
-                    && entry.root_session_id == session.id
-                    && entry.rel_path == Self::root_rel_path(&session.id)
-            });
+            let globally_indexed = self
+                .session_list_index
+                .entry(&session.id)
+                .await?
+                .is_some_and(|entry| {
+                    entry.kind == SessionKind::Root
+                        && entry.root_session_id == session.id
+                        && entry.rel_path == Self::root_rel_path(&session.id)
+                });
             if !globally_indexed {
                 // A cold, indexless Root may be damaged. Check its complete pair
                 // before publishing even a runtime checkpoint. The established
@@ -8036,8 +7971,8 @@ impl SessionStoreV2 {
         if runtime_index_changed {
             let index_started = Instant::now();
             let index_updated = self
-                .update_index(|index| {
-                    if let Some(entry) = index.sessions.get_mut(&session.id) {
+                .update_index_entry(&session.id, Some(guards.clone()), move |row| {
+                    if let Some(entry) = row.as_mut() {
                         entry.workspace_path = workspace_path;
                         entry.project_id = project_id;
                         (entry.waiting_for_children, entry.waiting_for_bash) = waits;
@@ -8065,8 +8000,12 @@ impl SessionStoreV2 {
                     .ok_or_else(|| {
                         other_io_error("runtime Root disappeared during index repair")
                     })?;
-                self.repair_index_from_authoritative_session(&authoritative, rel.to_string())
-                    .await?;
+                self.repair_index_from_authoritative_session(
+                    &authoritative,
+                    rel.to_string(),
+                    guards.clone(),
+                )
+                .await?;
             }
             stages.index_publication = index_started.elapsed();
         }
@@ -8602,7 +8541,8 @@ impl SessionStoreV2 {
         stages.filesystem_commit = filesystem_started.elapsed();
 
         let index_started = Instant::now();
-        self.upsert_index_from_session(session, rel_path).await?;
+        self.upsert_index_from_session_inner(session, rel_path, false, None, Some(guards.clone()))
+            .await?;
         stages.index_publication = index_started.elapsed();
 
         let enqueue_started = Instant::now();
@@ -10542,6 +10482,7 @@ mod tests {
         // publishes an empty rebuild marker before orphan Task recovery. Undo
         // must therefore locate these intact authoritative session directories
         // without consulting that temporarily empty index.
+        storage.fixture_legacy_index().await?;
         fs::write(storage.index_path(), b"{ corrupt sessions index").await?;
         drop(storage);
 
@@ -10664,12 +10605,24 @@ mod tests {
             rebuild_error.to_string().contains("recovery is required"),
             "{rebuild_error}"
         );
-        let retryable: SessionsIndex =
-            serde_json::from_slice(&fs::read(&home.join("sessions.json")).await?)
+        {
+            // The compatibility snapshot can still show the previous version.
+            // Check the durable rebuild marker using an independent connection.
+            let sqlite = rusqlite::Connection::open_with_flags(
+                home.join("sessions-index.sqlite3"),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .map_err(io::Error::other)?;
+            let (version, rebuilding, rows): (u32, bool, i64) = sqlite
+                .query_row(
+                    "SELECT version, rebuilding, (SELECT COUNT(*) FROM index_entries)
+                     FROM index_metadata WHERE id = 1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
                 .map_err(io::Error::other)?;
-        assert_eq!(retryable.version, 0);
-        assert!(retryable.rebuild_in_progress);
-        assert!(retryable.sessions.is_empty());
+            assert_eq!((version, rebuilding, rows), (0, true, 0));
+        }
         assert_eq!(commit_store.runtime_task_journal_paths().await?.len(), 1);
 
         drop(commit_store);
@@ -10744,6 +10697,7 @@ mod tests {
         symlink(&outside_dir, &child_dir).map_err(io::Error::other)?;
         let outside_runtime = outside_dir.join(RUNTIME_SIDECAR_FILE);
         let outside_before = fs::read(&outside_runtime).await?;
+        storage.fixture_legacy_index().await?;
         fs::write(storage.index_path(), b"{ corrupt sessions index").await?;
         drop(storage);
 
@@ -10818,6 +10772,7 @@ mod tests {
         symlink(&outside_dir, &sessions_dir).map_err(io::Error::other)?;
         let outside_runtime = outside_dir.join("tx-root/children/tx-child/runtime.json");
         let outside_before = fs::read(&outside_runtime).await?;
+        storage.fixture_legacy_index().await?;
         fs::write(storage.index_path(), b"{ corrupt sessions index").await?;
         drop(storage);
 
@@ -11047,6 +11002,37 @@ mod tests {
         assert!(index_path.exists());
 
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn sqlite_index_survives_stale_snapshot_and_exports_after_idle() -> io::Result<()> {
+        let (storage, home) = create_temp_storage().await?;
+        let first = Session::new("index-archived", "model");
+        let second = Session::new("index-active", "model");
+        storage.save_session(&first).await?;
+        storage.export_session_index().await?;
+        let cold = fs::read(storage.index_path()).await?;
+
+        storage.save_session(&second).await?;
+        assert!(storage.delete_session(&first.id).await?);
+        assert_eq!(fs::read(storage.index_path()).await?, cold);
+        let reopened = SessionStoreV2::new(home.path().to_owned()).await?;
+        assert!(reopened.get_index_entry(&first.id).await.is_none());
+        assert!(reopened.get_index_entry(&second.id).await.is_some());
+
+        tokio::time::timeout(Duration::from_secs(12), async {
+            loop {
+                let snapshot: SessionsIndex =
+                    serde_json::from_slice(&fs::read(storage.index_path()).await?)?;
+                if snapshot.sessions.contains_key(&second.id) {
+                    assert!(!snapshot.sessions.contains_key(&first.id));
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .map_err(io::Error::other)?
     }
 
     #[tokio::test]
@@ -11796,6 +11782,7 @@ mod tests {
             storage.save_session(&root).await?;
             let child = Session::new_child_of("child-1", &root, "m", "c");
             storage.save_session(&child).await?;
+            storage.fixture_legacy_index().await?;
         }
 
         // Corrupt the global index (truncated / invalid JSON).
@@ -11868,6 +11855,7 @@ mod tests {
             let broken_dir = bamboo_home.join("sessions/broken");
             tokio::fs::create_dir_all(&broken_dir).await?;
             tokio::fs::write(broken_dir.join("session.json"), b"{ invalid json").await?;
+            storage.fixture_legacy_index().await?;
         }
 
         let index_path = bamboo_home.join("sessions.json");
@@ -11960,6 +11948,7 @@ mod tests {
             ));
             parent.agent_runtime_state = Some(parent_runtime);
             storage.save_session(&parent).await?;
+            storage.fixture_legacy_index().await?;
         }
 
         let index_path = path.join("sessions.json");
@@ -12003,6 +11992,7 @@ mod tests {
 
             let unassigned = Session::new("project-unassigned", "m");
             storage.save_session(&unassigned).await?;
+            storage.fixture_legacy_index().await?;
         }
 
         let index_path = bamboo_home.join("sessions.json");
@@ -12162,6 +12152,7 @@ mod tests {
                 raw.contains("running"),
                 "session.json must still carry the pre-sidecar status"
             );
+            storage.fixture_legacy_index().await?;
         }
 
         // Corrupt the index, then reopen → triggers rebuild-from-disk.
@@ -12208,6 +12199,7 @@ mod tests {
         let seed_store = SessionStoreV2::new(seed_dir.path().to_path_buf()).await?;
         let seeded = Session::new("init-race-survivor", "test-model");
         seed_store.save_session(&seeded).await?;
+        seed_store.export_session_index().await?;
         let seeded_index = fs::read(seed_dir.path().join("sessions.json")).await?;
 
         let target_dir = TempDir::new().map_err(io::Error::other)?;
@@ -12457,8 +12449,8 @@ mod tests {
         storage.save_session(&session).await?;
 
         storage
-            .update_index(|index| {
-                index.sessions.remove(&session.id);
+            .update_index_entry(&session.id, None, |row| {
+                *row = None;
                 Ok(())
             })
             .await?;
@@ -12486,8 +12478,8 @@ mod tests {
         storage.save_session(&session).await?;
         let newer_at = session.updated_at + chrono::Duration::hours(1);
         storage
-            .update_index(|index| {
-                let entry = index.sessions.get_mut(&session.id).unwrap();
+            .update_index_entry(&session.id, None, move |row| {
+                let entry = row.as_mut().unwrap();
                 entry.title = "newer-live-title".to_string();
                 entry.updated_at = newer_at;
                 entry.rel_path = "sessions/wrong-root".to_string();
@@ -12536,8 +12528,8 @@ mod tests {
 
         fs::remove_dir_all(storage.sessions_dir.join(&session.id)).await?;
         storage
-            .update_index(|index| {
-                index.sessions.remove(&session.id);
+            .update_index_entry(&session.id, None, |row| {
+                *row = None;
                 Ok(())
             })
             .await?;
@@ -12545,6 +12537,7 @@ mod tests {
 
         assert!(!late_rebuild.await.map_err(io::Error::other)??);
         assert!(storage.get_index_entry(&session.id).await.is_none());
+        storage.export_session_index().await?;
         let persisted: SessionsIndex =
             serde_json::from_slice(&fs::read(storage.index_path()).await?)
                 .map_err(io::Error::other)?;
@@ -12585,8 +12578,12 @@ mod tests {
         let first_session = Session::new("cross-process-index-first", "test-model");
         let second_session = Session::new("cross-process-index-second", "test-model");
 
-        first.save_session(&first_session).await?;
-        second.save_session(&second_session).await?;
+        tokio::try_join!(
+            first.save_session(&first_session),
+            second.save_session(&second_session)
+        )?;
+        assert_eq!(first.list_index_entries().await.len(), 2);
+        second.export_session_index().await?;
 
         let persisted: SessionsIndex =
             serde_json::from_slice(&fs::read(bamboo_home.join("sessions.json")).await?)
@@ -13192,17 +13189,18 @@ mod tests {
         let (storage, temp_dir) = create_temp_storage().await?;
         let source = Session::new("copy-source", "model");
         storage.save_session(&source).await?;
-        let before_index = fs::read(storage.index_path()).await?;
 
         // Publication and durable index hiding both fail. Rollback must retain
         // the complete target and its marker, rather than deleting behind an
         // index whose durable update was not acknowledged.
-        fs::write(storage.index_path(), b"{not valid json").await?;
+        storage.fail_index_publication(true).await?;
         let error = storage
             .copy_session(&source.id, "copy-root")
             .await
             .expect_err("corrupt index must fail publication");
-        assert!(error.to_string().contains("invalid sessions.json"));
+        assert!(error
+            .to_string()
+            .contains("injected index publication failure"));
         assert!(error.to_string().contains("recovery required"));
         assert!(storage.get_index_entry("copy-root").await.is_none());
         let target = storage.sessions_root_dir().join("copy-root");
@@ -13212,7 +13210,7 @@ mod tests {
 
         // Repair only this fixture's deliberately damaged index. A real store
         // reopen must then drive the retained rollback through Deleting.
-        fs::write(storage.index_path(), before_index).await?;
+        storage.fail_index_publication(false).await?;
         storage.flush_search_index().await;
         drop(storage);
         let reopened = SessionStoreV2::new(temp_dir.path().to_path_buf()).await?;
@@ -13270,12 +13268,8 @@ mod tests {
         storage.save_session(&source).await?;
 
         storage
-            .update_index(|index| {
-                index
-                    .sessions
-                    .get_mut(&source.id)
-                    .expect("source index")
-                    .rel_path = "sessions/another-root".to_string();
+            .update_index_entry(&source.id, None, |row| {
+                row.as_mut().expect("source index").rel_path = "sessions/another-root".to_string();
                 Ok(())
             })
             .await?;
@@ -13370,8 +13364,8 @@ mod tests {
         atomic_rename(&prepared, &committed).await?;
         sync_parent_directory_entry(&committed).await?;
         storage
-            .update_index(|index| {
-                index.sessions.remove(&copied.id);
+            .update_index_entry(&copied.id, None, |row| {
+                *row = None;
                 Ok(())
             })
             .await?;
