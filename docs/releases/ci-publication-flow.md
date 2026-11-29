@@ -322,10 +322,17 @@ downloads and verifies the executable selected for the client's platform.
 The `verify` operation exercises the live Release proof and package file
 selection. The `stage` and `publish` operations retain one npm tarball from
 the preparation job. Both upload jobs verify its SHA-256 before sending it to
-npm. The publish job checks that the exact public version reports the
-prepared archive's integrity. If a registry request fails with an uncertain
-outcome, inspect the public version or the npm staging area before retrying
-only the failed job with the retained archive.
+npm. Before uploading, the publish job checks the exact registry version and
+accepts an existing version only when its integrity matches the prepared
+archive. For an absent version it attempts one upload and checks the registry
+every 15 seconds for up to 30 minutes, including when npm reports an uncertain
+upload result. Success requires the exact package, version, and archive
+integrity. A conflicting version fails the job.
+
+If the wait expires, inspect the exact public version before retrying. A
+matching public version completes verification and needs no further upload.
+For any necessary retry, use only the failed job with the retained archive.
+For stage errors, inspect the npm staging area before retrying.
 
 ### Authorize the first npm version
 
