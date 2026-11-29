@@ -5150,6 +5150,36 @@ impl Config {
     /// an auto-persisted recovery. Call [`Config::confirm_recovery`] (or
     /// [`Config::confirm_recovery_and_save_to_dir`]) first.
     pub fn save_to_dir(&self, data_dir: PathBuf) -> Result<()> {
+        self.save_to_dir_inner(
+            data_dir,
+            false,
+            #[cfg(test)]
+            || {},
+        )
+    }
+
+    /// Save against the legacy layout that produced the candidate. A newly
+    /// activated modular layout requires a fresh section snapshot.
+    pub fn save_to_legacy_dir(&self, data_dir: PathBuf) -> Result<()> {
+        self.save_to_dir_inner(
+            data_dir,
+            true,
+            #[cfg(test)]
+            || {},
+        )
+    }
+
+    fn save_to_dir_inner(
+        &self,
+        data_dir: PathBuf,
+        legacy_only: bool,
+        #[cfg(test)] after_memory_save: impl FnOnce(),
+    ) -> Result<()> {
+        if legacy_only {
+            crate::config_module::ensure_legacy_module_layout(&data_dir).context(
+                "configuration layout changed or could not be confirmed; reload and retry",
+            )?;
+        }
         let mut to_save = self.clone();
         crate::provider_instance::restore_provider_metadata(&mut to_save);
         crate::validate_runtime_model_admission(&to_save).map_err(anyhow::Error::msg)?;
@@ -5203,22 +5233,24 @@ impl Config {
             );
         }
 
-        if crate::modular_authority_boundary_present(&data_dir)
-            .context("Failed to inspect modular configuration authority boundary")?
-        {
-            crate::ConfigFacade::open_or_migrate(&data_dir)
-                .context("Failed to recover modular configuration before persistence")?;
-            crate::persist_facade_effective_config(&data_dir, &to_save)
-                .context("Failed to persist modular configuration sections")?;
-            return Ok(());
-        }
+        if !legacy_only {
+            if crate::modular_authority_boundary_present(&data_dir)
+                .context("Failed to inspect modular configuration authority boundary")?
+            {
+                crate::ConfigFacade::open_or_migrate(&data_dir)
+                    .context("Failed to recover modular configuration before persistence")?;
+                crate::persist_facade_effective_config(&data_dir, &to_save)
+                    .context("Failed to persist modular configuration sections")?;
+                return Ok(());
+            }
 
-        if crate::section_layout_is_active(&data_dir)
-            .context("Failed to inspect modular configuration layout")?
-        {
-            crate::persist_facade_effective_config(&data_dir, &to_save)
-                .context("Failed to persist modular configuration sections")?;
-            return Ok(());
+            if crate::section_layout_is_active(&data_dir)
+                .context("Failed to inspect modular configuration layout")?
+            {
+                crate::persist_facade_effective_config(&data_dir, &to_save)
+                    .context("Failed to persist modular configuration sections")?;
+                return Ok(());
+            }
         }
 
         let path = data_dir.join("config.json");
@@ -5260,57 +5292,58 @@ impl Config {
         }
         let content = serde_json::to_string_pretty(&config_value)
             .context("Failed to serialize config to JSON")?;
+        let providers = to_save.providers.prepare_save()?;
 
-        // Persist extracted modules before stripping their legacy inline
-        // representation from config.json. If the process crashes or the root
-        // rewrite fails during the first migration, the next load can still use
-        // either the new sidecars or the untouched inline values. Do this before
-        // rotating root backups so a sidecar error cannot consume backup history
-        // for a root document that was never rewritten.
-        to_save.memory.save_sync(&data_dir)?;
-        to_save.subagents.save_sync(&data_dir)?;
-        to_save.providers.save_sync(&data_dir)?;
+        crate::config_module::with_legacy_module_write(&data_dir, || {
+            // Activate the modular layout only before or after the legacy
+            // save. Persist sidecars before removing their inline root values.
+            // On a sidecar error the original root and its backups are retained.
+            to_save.memory.save_sync_locked(&data_dir)?;
+            #[cfg(test)]
+            after_memory_save();
+            to_save.subagents.save_sync_locked(&data_dir)?;
+            providers.save_locked(&data_dir)?;
 
-        // Back up the current on-disk config (last-known-good) before overwriting,
-        // so corruption (a bad/partial write, external edit, disk issue) stays
-        // recoverable via config.json.bak on the next load. Best-effort. Only
-        // refresh the backup from a PARSEABLE config.json — otherwise a save right
-        // after an in-memory recovery (where the on-disk config.json is still the
-        // corrupt original) would clobber the good .bak with garbage. #37.
-        if path.exists()
-            && std::fs::read_to_string(&path)
-                .ok()
-                .is_some_and(|c| Self::parse_and_hydrate(&c).is_ok())
-        {
-            // Rotate the older generations down (.bak -> .bak.1 -> .bak.2 …) so a
-            // few last-known-good snapshots survive, then snapshot the current
-            // (parseable) config.json as the freshest .bak. #135.
-            rotate_backups(&path, BAK_GENERATIONS);
-            let backup = backup_path_for(&path, 0);
-            let backup_result = std::fs::read(&path).and_then(|bytes| {
-                let mut value: Value = serde_json::from_slice(&bytes)
-                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-                if sanitize_ref_backed_mcp_json(&mut value) {
-                    let sanitized = serde_json::to_vec_pretty(&value).map_err(|error| {
+            // Back up the current on-disk config (last-known-good) before overwriting,
+            // so corruption (a bad/partial write, external edit, disk issue) stays
+            // recoverable via config.json.bak on the next load. Best-effort. Only
+            // refresh the backup from a PARSEABLE config.json — otherwise a save right
+            // after an in-memory recovery (where the on-disk config.json is still the
+            // corrupt original) would clobber the good .bak with garbage. #37.
+            if path.exists()
+                && std::fs::read_to_string(&path)
+                    .ok()
+                    .is_some_and(|c| Self::parse_and_hydrate(&c).is_ok())
+            {
+                // Rotate the older generations down (.bak -> .bak.1 -> .bak.2 …) so a
+                // few last-known-good snapshots survive, then snapshot the current
+                // (parseable) config.json as the freshest .bak. #135.
+                rotate_backups(&path, BAK_GENERATIONS);
+                let backup = backup_path_for(&path, 0);
+                let backup_result = std::fs::read(&path).and_then(|bytes| {
+                    let mut value: Value = serde_json::from_slice(&bytes).map_err(|error| {
                         std::io::Error::new(std::io::ErrorKind::InvalidData, error)
                     })?;
-                    write_atomic(&backup, &sanitized)
-                } else {
-                    std::fs::copy(&path, &backup).map(|_| ())
+                    if sanitize_ref_backed_mcp_json(&mut value) {
+                        let sanitized = serde_json::to_vec_pretty(&value).map_err(|error| {
+                            std::io::Error::new(std::io::ErrorKind::InvalidData, error)
+                        })?;
+                        write_atomic(&backup, &sanitized)
+                    } else {
+                        std::fs::copy(&path, &backup).map(|_| ())
+                    }
+                });
+                if let Err(e) = backup_result {
+                    tracing::warn!("Failed to back up config.json before save: {}", e);
                 }
-            });
-            if let Err(e) = backup_result {
-                tracing::warn!("Failed to back up config.json before save: {}", e);
+                scrub_ref_backed_mcp_from_config_backups(&path);
             }
-            scrub_ref_backed_mcp_from_config_backups(&path);
-        }
 
-        write_atomic(&path, content.as_bytes())
-            .with_context(|| format!("Failed to write config file: {:?}", path))?;
+            write_atomic(&path, content.as_bytes())
+                .with_context(|| format!("Failed to write config file: {:?}", path))?;
 
-        save_connect_config(&to_save.connect, &data_dir)?;
-
-        Ok(())
+            save_connect_config(&to_save.connect, &data_dir)
+        })
     }
 }
 
@@ -5780,6 +5813,29 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Mutex;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn legacy_save_keeps_the_layout_lock_between_sidecars_and_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path();
+        let mut candidate = Config::default();
+        candidate.server.port = 24571;
+
+        candidate
+            .save_to_dir_inner(data_dir.into(), true, || {
+                assert!(data_dir.join("memory.json").is_file());
+                assert!(!data_dir.join("config.json").exists());
+                assert!(
+                    crate::credential_migration::migration_lock_file_is_held(data_dir),
+                    "layout activation must wait between physical legacy writes"
+                );
+            })
+            .unwrap();
+
+        let saved: Value =
+            serde_json::from_slice(&std::fs::read(data_dir.join("config.json")).unwrap()).unwrap();
+        assert_eq!(saved["server"]["port"], 24571);
+    }
 
     #[test]
     fn tools_config_preserves_unknown_keys_across_roundtrip() {

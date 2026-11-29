@@ -107,15 +107,6 @@ pub(crate) fn load_sidecar<T: DeserializeOwned>(path: &Path) -> Result<Option<T>
     }
 }
 
-pub(crate) fn save_sidecar<T: Serialize + DeserializeOwned>(path: &Path, value: &T) -> Result<()> {
-    with_legacy_module_write(path.parent().unwrap_or_else(|| Path::new(".")), || {
-        crate::config_store::AtomicFileStore::new(path)
-            .backup_generations(1)
-            .write_json(value)?;
-        Ok(())
-    })
-}
-
 /// Serialize the authority check and the physical legacy write with layout
 /// activation. Checking only before acquiring the lock would let a waiting
 /// writer replace a newly activated revisioned section with a raw sidecar.
@@ -145,13 +136,9 @@ pub(crate) fn ensure_legacy_module_layout(data_dir: &Path) -> crate::ConfigStore
     Ok(())
 }
 
-/// Save a sidecar whose deserializer intentionally drops in-memory-only
-/// fields (for example provider plaintext API keys). The previous generation
-/// is parsed and reserialized before becoming the backup so a hand-written
-/// plaintext secret is never copied verbatim into `*.json.bak`.
-/// The provider caller holds `with_legacy_module_write` across its complete
-/// read/merge/write operation; this helper must not reacquire that lock.
-pub(crate) fn save_sidecar_with_sanitized_backup<T: Serialize + DeserializeOwned>(
+/// Save a sidecar with a parsed and reserialized backup of the previous
+/// generation. The caller holds the legacy layout guard.
+pub(crate) fn save_sidecar_locked<T: Serialize + DeserializeOwned>(
     path: &Path,
     value: &T,
 ) -> Result<()> {

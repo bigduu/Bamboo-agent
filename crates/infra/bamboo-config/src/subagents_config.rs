@@ -1,7 +1,7 @@
 //! Independently persisted sub-agent configuration (`subagents.json`).
 
 use crate::{
-    config_module::{load_sidecar, save_sidecar},
+    config_module::{load_sidecar, save_sidecar_locked, with_legacy_module_write},
     ConfigModule, SubagentsConfig,
 };
 use anyhow::Result;
@@ -35,7 +35,10 @@ impl SubagentsConfigModule {
         Ok(false)
     }
     pub(crate) fn save_sync(&self, data_dir: &Path) -> Result<()> {
-        save_sidecar(&data_dir.join(FILE_NAME), &self.0)
+        with_legacy_module_write(data_dir, || self.save_sync_locked(data_dir))
+    }
+    pub(crate) fn save_sync_locked(&self, data_dir: &Path) -> Result<()> {
+        save_sidecar_locked(&data_dir.join(FILE_NAME), &self.0)
     }
 }
 

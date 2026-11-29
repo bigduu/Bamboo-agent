@@ -1372,6 +1372,14 @@ pub(crate) fn with_migration_lock<T>(
     with_provider_mcp_migration_lock(data_dir, operation)
 }
 
+/// Migrate the legacy provider and MCP documents while the caller holds the
+/// migration lock and has checked that the legacy layout is still active.
+pub(crate) fn migrate_legacy_provider_mcp_credentials_locked(
+    data_dir: &Path,
+) -> ConfigStoreResult<CredentialMigrationOutcome> {
+    migrate_inner_with_root_builtins_locked(data_dir, None, false, true)
+}
+
 /// Repair only the typed provider and MCP authorities of an already-completed
 /// modular layout. A reappeared `config.json` belongs exclusively to section
 /// reconciliation and is never credential-migration input here.
@@ -2164,6 +2172,15 @@ pub(crate) fn with_provider_mcp_migration_lock<T>(
     lock.lock()?;
     let _lock = MigrationLock(lock);
     operation()
+}
+
+#[cfg(test)]
+pub(crate) fn migration_lock_file_is_held(data_dir: &Path) -> bool {
+    let competitor = open_migration_lock(&data_dir.join(LOCK_FILE)).unwrap();
+    matches!(
+        competitor.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    )
 }
 
 /// Persist a legacy provider-key update as one manifest-gated transaction.
