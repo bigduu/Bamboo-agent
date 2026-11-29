@@ -1535,6 +1535,7 @@ dependencies = [
  "dashmap",
  "fs2",
  "libc",
+ "notify",
  "rusqlite",
  "serde",
  "serde_json",

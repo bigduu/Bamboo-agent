@@ -20,6 +20,7 @@ uuid = { workspace = true }
 base64 = "0.23"
 dashmap = "6"
 fs2 = "0.4"
+notify = "8"
 sha2 = { workspace = true }
 rusqlite = { version = "0.41", features = ["bundled", "chrono", "functions"] }
 tracing = "0.1"

@@ -235,10 +235,10 @@ impl SessionStoreV2 {
         &self,
         incoming: &mut Session,
         mutation: SessionPresentationMutation,
-    ) -> io::Result<Vec<(PathBuf, Vec<u8>)>> {
+    ) -> io::Result<Option<Vec<(PathBuf, Vec<u8>)>>> {
         let previous = self.title_canonical_session(incoming).await?;
         if !self.ordinary_title_tree(&previous).await? {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         validate_presentation_change(&previous, incoming, mutation)?;
         let mut writes = Vec::new();
@@ -273,7 +273,7 @@ impl SessionStoreV2 {
                 writes.push((path, bytes));
             }
         }
-        Ok(writes)
+        Ok(Some(writes))
     }
 
     pub(super) async fn validate_unchanged_title(&self, expected: &Session) -> io::Result<()> {

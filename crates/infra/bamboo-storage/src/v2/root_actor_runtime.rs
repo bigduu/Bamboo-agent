@@ -173,6 +173,9 @@ impl RootActorWriteProof {
         let mut main: Session = actor_transcript::decode(&main_bytes).map_err(conflict)?;
         let mut side: Session = actor_transcript::decode(&side_bytes).map_err(conflict)?;
         supervisor::validate_overlay(&main, Some(&side)).map_err(conflict)?;
+        if let Some(metadata) = session_metadata::read(&self.directory).map_err(conflict)? {
+            metadata.apply(&mut side).map_err(conflict)?;
+        }
         main.check_conversation_generation(&side)
             .map_err(conflict)?;
         self.owner

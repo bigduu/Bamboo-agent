@@ -441,16 +441,12 @@ impl SessionStoreV2 {
                                 hook.before_readback(path)?;
                             }
                             let actual = regular_bytes(path)?;
-                            if actual != output.as_ref().unwrap_or(&source.raw).as_bytes()
-                                || regular_bytes(&directory.join(RUNTIME_SIDECAR_FILE))?
-                                    != source.side_bytes
-                            {
+                            if actual != output.as_ref().unwrap_or(&source.raw).as_bytes() {
                                 return Err(ActorInputCheckpointError::Unsupported);
                             }
-                            Ok(overlay_runtime_sidecar(
-                                decode(&actual)?,
-                                Some(decode(&source.side_bytes)?),
-                            ))
+                            source
+                                .readback(&directory, decode(&actual)?)
+                                .map_err(Into::into)
                         })();
                         let session = readback.map_err(|_| {
                             ActorInputCheckpointError::OutcomeUnconfirmed(io::Error::other(
@@ -752,17 +748,16 @@ impl SessionStoreV2 {
                     hook.before_readback(&path)?;
                 }
                 let actual = regular_bytes(&path)?;
-                if actual != output.as_ref().unwrap_or(&source.raw).as_bytes()
-                    || regular_bytes(&directory.join(RUNTIME_SIDECAR_FILE))? != source.side_bytes
-                {
+                if actual != output.as_ref().unwrap_or(&source.raw).as_bytes() {
                     return Err(ActorInputCheckpointError::OutcomeUnconfirmed(
                         io::Error::other("Actor claim seed readback unavailable"),
                     ));
                 }
-                Ok(overlay_runtime_sidecar(
-                    decode(&actual)?,
-                    Some(decode(&source.side_bytes)?),
-                ))
+                source.readback(&directory, decode(&actual)?).map_err(|_| {
+                    ActorInputCheckpointError::OutcomeUnconfirmed(io::Error::other(
+                        "Actor claim seed readback unavailable",
+                    ))
+                })
             })();
             Ok(operation)
         })

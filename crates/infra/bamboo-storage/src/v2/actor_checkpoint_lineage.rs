@@ -33,6 +33,7 @@ pub(super) fn capture(home: &Path, actor: &ActorSession) -> Result<Witness> {
         for name in [
             "session.json",
             RUNTIME_SIDECAR_FILE,
+            session_metadata::FILE_NAME,
             root_context::ROOT_TOOL_AUTHORITY_PROOF_FILE,
             supervisor_proof::SUPERVISOR_PROOF_FILE,
         ] {
