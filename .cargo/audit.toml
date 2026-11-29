@@ -75,4 +75,13 @@ ignore = [
     # advisory revision, and remove them with the affected dependencies.
     # https://rustsec.org/advisories/RUSTSEC-2026-0192.html
     "RUSTSEC-2026-0192",
+
+    # RUSTSEC-2026-0620 — #3330 accepts a temporary exception for the
+    # curve25519-dalek 4.1.3 dependency of NSH 0.7.2. The affected AVX-512
+    # backend in 4.1.3 requires a nightly x86_64 build. Dalek 5 is locked
+    # to 5.1.0, the fixed version. This exception applies to the advisory
+    # ID across the dependency graph. Recheck on NSH or Dalek lock changes
+    # and remove both audit entries once the affected selection is gone.
+    # https://github.com/RustSec/advisory-db/blob/main/crates/curve25519-dalek/RUSTSEC-2026-0620.md
+    "RUSTSEC-2026-0620",
 ]
