@@ -8,7 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{Message, Session};
+use super::{Message, Role, Session};
 
 /// Legacy id-only ledger retained for reading sessions written by older
 /// binaries. New writes also carry [`CONSUMED_RESPONSE_OCCURRENCES_KEY`].
@@ -24,6 +24,14 @@ pub const PERMISSION_REPARKED_AT_KEY: &str = "permission_reparked_at";
 /// A committed one-shot answer whose exact resume has not entered execution.
 pub const ONCE_RESPONSE_HANDOFF_KEY: &str = "permission.once_response_handoff.v1";
 
+/// The generation whose exact continuation claim committed to this result.
+pub const PERMISSION_CONTINUATION_CLAIM_KEY: &str = "permission.continuation_claim.v1";
+/// The exact typed response selected by the current clarification handoff.
+pub const PENDING_PERMISSION_CONTINUATION_KEY: &str = "permission.pending_continuation.v1";
+pub const CLARIFICATION_RESUME_PENDING_KEY: &str = "clarification_resume_pending";
+pub const CONCLUSION_WITH_OPTIONS_RESUME_PENDING_KEY: &str =
+    "conclusion_with_options_resume_pending";
+
 /// Identity of one concrete pending-response occurrence.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResponseOccurrence {
@@ -31,6 +39,63 @@ pub struct ResponseOccurrence {
     pub tool_result_message_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_generation: Option<String>,
+}
+
+impl ResponseOccurrence {
+    fn matches_permission_result(&self, message: &Message, generation: &str) -> bool {
+        message.role == Role::Tool
+            && message.id == self.tool_result_message_id
+            && message.tool_call_id.as_deref() == Some(self.tool_call_id.as_str())
+            && permission_request_generation(message).as_deref() == Some(generation)
+    }
+
+    /// Record evidence alongside the decision in the guarded Main claim.
+    pub fn record_continuation_claim(&self, session: &mut Session) -> bool {
+        let Some(generation) = self.permission_generation.as_deref() else {
+            return false;
+        };
+        let session_id = session.id.as_str();
+        let Some(metadata) = session
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|message| self.matches_permission_result(message, generation))
+            .and_then(|message| message.metadata.as_mut())
+            .and_then(serde_json::Value::as_object_mut)
+        else {
+            return false;
+        };
+        let Some(receipt) = metadata.get("permission_decision_receipt") else {
+            return false;
+        };
+        if receipt["session_id"].as_str() != Some(session_id)
+            || receipt["decision"]["request_id"].as_str() != Some(self.tool_call_id.as_str())
+            || receipt["decision"]["request_generation"].as_str() != Some(generation)
+        {
+            return false;
+        }
+        metadata.insert(
+            PERMISSION_CONTINUATION_CLAIM_KEY.into(),
+            serde_json::Value::String(generation.to_owned()),
+        );
+        true
+    }
+
+    pub fn has_continuation_claim(&self, session: &Session) -> bool {
+        self.permission_generation
+            .as_deref()
+            .is_some_and(|generation| {
+                session.messages.iter().rev().any(|message| {
+                    self.matches_permission_result(message, generation)
+                        && message
+                            .metadata
+                            .as_ref()
+                            .and_then(|metadata| metadata.get(PERMISSION_CONTINUATION_CLAIM_KEY))
+                            .and_then(serde_json::Value::as_str)
+                            == Some(generation)
+                })
+            })
+    }
 }
 
 /// Read the typed permission generation preserved on a tool-result message.
@@ -84,6 +149,30 @@ pub fn pending_permission_occurrence(session: &Session) -> Option<ResponseOccurr
         .permission_generation
         .is_some()
         .then_some(occurrence)
+}
+
+/// The newest consumed typed response owns the current pending resume.
+pub fn pending_permission_continuation(session: &Session) -> Option<ResponseOccurrence> {
+    let pending = session
+        .metadata
+        .get(CLARIFICATION_RESUME_PENDING_KEY)
+        .or_else(|| {
+            session
+                .metadata
+                .get(CONCLUSION_WITH_OPTIONS_RESUME_PENDING_KEY)
+        });
+    if session.pending_question.is_some() || pending.map(String::as_str) != Some("true") {
+        return None;
+    }
+    let occurrence: ResponseOccurrence =
+        serde_json::from_str(session.metadata.get(PENDING_PERMISSION_CONTINUATION_KEY)?).ok()?;
+    let consumed: Vec<ResponseOccurrence> =
+        serde_json::from_str(session.metadata.get(CONSUMED_RESPONSE_OCCURRENCES_KEY)?).ok()?;
+    (occurrence.permission_generation.is_some()
+        && consumed.last() == Some(&occurrence)
+        && latest_response_occurrence(session, &occurrence.tool_call_id).as_ref()
+            == Some(&occurrence))
+    .then_some(occurrence)
 }
 
 /// Compare the response mutation against the pending occurrence in durable Main.

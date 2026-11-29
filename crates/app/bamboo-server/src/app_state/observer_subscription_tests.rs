@@ -2487,6 +2487,46 @@ pub(in crate::app_state) async fn exercise_subscribed_create_handoff(
     f.state.shutdown().await;
 }
 
+async fn read_supervisor_approval_receipt(
+    state: &web::Data<AppState>,
+    session_id: &str,
+    request_id: &str,
+    request_generation: &str,
+) -> (actix_web::http::StatusCode, Value) {
+    use actix_web::{http, test, App};
+
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("session_id", session_id)
+        .append_pair("request_id", request_id)
+        .append_pair("request_generation", request_generation)
+        .finish();
+    let service = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .configure(crate::routes::configure_routes),
+    )
+    .await;
+    let response = test::call_service(
+        &service,
+        test::TestRequest::get()
+            .uri(&format!(
+                "/api/v1/supervisor/default/approvals/receipt?{query}"
+            ))
+            .peer_addr("127.0.0.1:8000".parse().unwrap())
+            .to_request(),
+    )
+    .await;
+    let status = response.status();
+    if status == http::StatusCode::OK {
+        assert_eq!(
+            response.headers().get(http::header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        return (status, test::read_body_json(response).await);
+    }
+    (status, Value::Null)
+}
+
 pub(in crate::app_state) async fn exercise_ordinary_approval_handoff(
     final_decision: PermissionDecisionKind,
     restart_after_commit: bool,
@@ -2848,6 +2888,59 @@ pub(in crate::app_state) async fn exercise_ordinary_approval_handoff(
             .contains_key(bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY));
         state.shutdown().await;
         let restarted = host(f.home.path(), f.probe.clone()).await;
+        let generation = current_request.request_generation.as_str();
+        let (status, mut recorded) =
+            read_supervisor_approval_receipt(&restarted, ROOT_A, call, generation).await;
+        assert_eq!(status, actix_web::http::StatusCode::OK);
+        assert_eq!(recorded["session_id"], ROOT_A);
+        assert_eq!(recorded["request_id"], call);
+        assert_eq!(recorded["request_generation"], generation);
+        assert_eq!(recorded["decision"], json!(final_decision));
+        assert_eq!(recorded["continuation_confirmed"], false);
+        assert_eq!(
+            read_supervisor_approval_receipt(&restarted, ROOT_A, call, generation).await,
+            (status, recorded.clone())
+        );
+        // ROOT_B owns an equally well-formed receipt but was never managed for it.
+        let mut foreign = load(&restarted, ROOT_B).await;
+        assert_ne!(
+            foreign
+                .metadata
+                .get("session.origin.v1")
+                .map(String::as_str),
+            Some("supervisor_created")
+        );
+        let mut foreign_result =
+            Message::tool_result(call, "recorded outside this approval surface");
+        foreign_result.metadata = Some(json!({
+            "permission_request": {"request_generation": generation},
+            "permission_decision_receipt": {
+                "session_id": ROOT_B,
+                "decided_at": recorded["decided_at"],
+                "decision": {
+                    "request_id": call,
+                    "request_generation": generation,
+                    "decision": final_decision,
+                }
+            }
+        }));
+        foreign.add_message(foreign_result);
+        restarted.storage.save_session(&foreign).await.unwrap();
+
+        for (session, generation) in [(ROOT_A, "stale-generation"), (ROOT_B, generation)] {
+            assert_eq!(
+                read_supervisor_approval_receipt(&restarted, session, call, generation)
+                    .await
+                    .0,
+                actix_web::http::StatusCode::NOT_FOUND
+            );
+        }
+        assert!(load(&restarted, ROOT_A)
+            .await
+            .metadata
+            .contains_key(bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY));
+        assert_eq!(f.probe.source_calls.load(Ordering::SeqCst), 0);
+        assert!(!std::path::Path::new(&file).exists());
         let queued =
             bamboo_domain::SessionMessageEnvelope::user_input(ROOT_A, "queued after approval");
         let queued_receipt = restarted.session_inbox.deliver(&queued).await.unwrap();
@@ -2929,6 +3022,10 @@ pub(in crate::app_state) async fn exercise_ordinary_approval_handoff(
                 .map(String::as_str),
             Some(call),
         );
+        assert_eq!(
+            read_supervisor_approval_receipt(&restarted, ROOT_A, call, generation).await,
+            (status, recorded.clone())
+        );
         let response = retry(caller.clone(), final_decision).await.unwrap();
         assert_eq!(response["replayed"], true);
         assert_eq!(response["auto_resume_status"], "started");
@@ -2944,6 +3041,14 @@ pub(in crate::app_state) async fn exercise_ordinary_approval_handoff(
         assert_eq!(f.probe.source_calls.load(Ordering::SeqCst), 1);
         assert!(retry(caller, final_decision).await.is_err());
         restarted.shutdown().await;
+        let reloaded = host(f.home.path(), f.probe.clone()).await;
+        recorded["continuation_confirmed"] = json!(true);
+        assert_eq!(
+            read_supervisor_approval_receipt(&reloaded, ROOT_A, call, generation).await,
+            (status, recorded)
+        );
+        assert_eq!(f.probe.source_calls.load(Ordering::SeqCst), 1);
+        reloaded.shutdown().await;
         return;
     } else {
         invoke_managed_control(

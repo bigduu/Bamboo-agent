@@ -775,6 +775,9 @@ pub(crate) fn runtime_sidecar_snapshot(session: &Session) -> Session {
     snapshot
         .metadata
         .remove(bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY);
+    snapshot
+        .metadata
+        .remove(bamboo_domain::PENDING_PERMISSION_CONTINUATION_KEY);
     // A paced outcome must commit with its final transcript in Main.
     snapshot
         .metadata
@@ -8114,7 +8117,7 @@ impl SessionStoreV2 {
         {
             reject_incompatible_session_write(&durable)?;
             reject_conversation_generation_change(session, &durable)?;
-            crate::session_merge::reject_stale_permission_response(&durable, session, true)?;
+            crate::session_merge::reject_stale_permission_response(&durable, session, true, None)?;
             let marker_key = bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY;
             let marker = durable.metadata.get(marker_key);
             if (marker.is_some() || session.metadata.contains_key(marker_key))
@@ -8463,7 +8466,17 @@ impl SessionStoreV2 {
             let prior = previous.metadata.get(marker_key);
             let proposed = session.metadata.get(marker_key);
             if prior.is_none() && proposed.is_none() {
-                crate::session_merge::reject_stale_permission_response(previous, session, false)?;
+                let confirming = if guards.root_actor.is_some() && guards.input.is_none() {
+                    bamboo_domain::pending_permission_continuation(previous)
+                } else {
+                    None
+                };
+                crate::session_merge::reject_stale_permission_response(
+                    previous,
+                    session,
+                    false,
+                    confirming.as_ref(),
+                )?;
             }
             if prior.is_some() && guards.once_response_handoff.is_none() {
                 if proposed != prior
