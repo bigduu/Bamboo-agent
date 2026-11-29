@@ -75,4 +75,12 @@ ignore = [
     # advisory revision, and remove them with the affected dependencies.
     # https://rustsec.org/advisories/RUSTSEC-2026-0192.html
     "RUSTSEC-2026-0192",
+
+    # Temporary exception tracked in #3330 for the locked
+    # curve25519-dalek 4.1.3 and 5.0.0. Published NSH 0.7.2 still
+    # pulls in the 4.1.3 line through its updater.
+    # This ID applies across the dependency graph. Recheck on lockfile
+    # changes and NSH releases. Remove both entries when the locked graph
+    # contains no affected version.
+    "RUSTSEC-2026-0620",
 ]
