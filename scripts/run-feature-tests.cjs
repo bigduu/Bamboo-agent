@@ -328,7 +328,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #1871 uses the default Config (packages-4) and server-app-state owners.
 // Feature declarations and additive selections stay unchanged.
 // #1870 stays in the default agent-core (CLI) and packages-4 (Config) owners.
-const FEATURE_SOURCE_SHA256 = "18050a2c5b04c066febe2910592cf8956ce93d6670b2240f5b569ae71ea3e2d7";
+// #3349 keeps cross-store child counts in default Storage packages-0 and
+// Session detail HTTP coverage in server-handlers. Additive cases stay unchanged.
+const FEATURE_SOURCE_SHA256 = "861cb2de973d5011d560fa8fd63cc022611b59c3b37c455221a22f6749f0479d";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

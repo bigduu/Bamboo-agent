@@ -3601,10 +3601,38 @@ impl SessionStoreV2 {
     }
 
     pub async fn list_index_entries(&self) -> Vec<SessionIndexEntry> {
+        self.refresh_index_for_read().await;
+        self.snapshot_index_entries(false).await
+    }
+
+    /// Count direct running children and all descendants rooted at this ID.
+    /// Both counts use the same refreshed index snapshot.
+    pub async fn session_child_counts(
+        &self,
+        session_id: &str,
+        running_session_ids: &HashSet<String>,
+    ) -> (u32, u32) {
+        self.refresh_index_for_read().await;
+        let index = self.index.read().await;
+        let mut running_children = 0_usize;
+        let mut descendants = 0_usize;
+        for entry in index.sessions.values() {
+            if entry.parent_session_id.as_deref() == Some(session_id)
+                && running_session_ids.contains(&entry.id)
+            {
+                running_children += 1;
+            }
+            if entry.kind == SessionKind::Child && entry.root_session_id == session_id {
+                descendants += 1;
+            }
+        }
+        (running_children as u32, descendants as u32)
+    }
+
+    async fn refresh_index_for_read(&self) {
         if let Err(error) = self.refresh_session_list_snapshot().await {
             tracing::warn!(%error, "could not refresh the session list index");
         }
-        self.snapshot_index_entries(false).await
     }
 
     /// The published Session list, without waiting for the catalog database or
@@ -12965,6 +12993,57 @@ mod tests {
         let entries = storage.list_index_entries().await;
         assert_eq!(entries.len(), 2);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_child_counts_refreshes_membership_from_another_store() -> io::Result<()> {
+        let (writer, home) = create_temp_storage().await?;
+        let root = Session::new("count-root", "test-model");
+        writer.save_session(&root).await?;
+
+        let reader = SessionStoreV2::new(home.path().to_path_buf()).await?;
+        let direct = Session::new_child_of("count-direct", &root, "test-model", "direct");
+        let idle = Session::new_child_of("count-idle", &root, "test-model", "idle");
+        let grandchild = Session::new_child_of("count-grandchild", &direct, "test-model", "nested");
+        let other_root = Session::new("other-count-root", "test-model");
+        let other = Session::new_child_of("other-count-child", &other_root, "test-model", "other");
+        let running = HashSet::from([
+            direct.id.clone(),
+            grandchild.id.clone(),
+            other.id.clone(),
+            "missing-count-child".to_owned(),
+        ]);
+
+        assert_eq!(
+            reader.session_child_counts(&root.id, &running).await,
+            (0, 0)
+        );
+        for session in [&direct, &idle, &grandchild, &other_root, &other] {
+            writer.save_session(session).await?;
+        }
+        assert_eq!(
+            reader.session_child_counts(&root.id, &running).await,
+            (1, 3)
+        );
+        assert_eq!(
+            reader.session_child_counts(&direct.id, &running).await,
+            (1, 0)
+        );
+        assert_eq!(
+            reader.session_child_counts(&other_root.id, &running).await,
+            (1, 1)
+        );
+
+        assert!(writer.delete_session(&grandchild.id).await?);
+        assert_eq!(
+            reader.session_child_counts(&root.id, &running).await,
+            (1, 2)
+        );
+        assert_eq!(
+            reader.session_child_counts(&direct.id, &running).await,
+            (0, 0)
+        );
         Ok(())
     }
 
