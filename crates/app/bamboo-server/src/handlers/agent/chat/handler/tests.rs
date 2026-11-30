@@ -809,7 +809,7 @@ async fn typed_workflow_capacity_failure_is_sanitized_and_retryable() {
 }
 
 /// Regression: `/goal off` and `/goal clear` must clear the stale runtime
-/// `goal.state` (status / continuation budget / double-check eval history).
+/// `goal.state` (status / continuation count / double-check eval history).
 /// Previously the cleanup was gated behind `should_resume`, so only
 /// `/goal <prompt>` (set-prompt) reached it and off/clear left it behind —
 /// surfacing a stale "complete" badge over the history API.

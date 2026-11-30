@@ -24,11 +24,14 @@ Counters persist across reloads and are scoped to the goal. A resumed goal respe
 
 ## Completion and restart
 
-A terminal Gold review can confirm achievement even after the continuation
-allowance is spent. An unconfirmed goal keeps its review history and stops
-with a reason such as `continuation_budget`, `no_progress`, or
-`verification_unavailable`. A model's `update_goal` declaration is evidence
-for review and does not determine the final status.
+A terminal Gold review confirms achievement before the Goal becomes complete.
+Gold can continue an unfinished Goal across successive work rounds within the
+Run's resource limits. The saved continuation count records how many automatic
+work rounds have started. If the no-progress guard stops the Run or verification
+becomes unavailable, the objective and review history remain available for
+resume. The old `max_auto_continuations` config field is accepted for
+compatibility with stored settings. The previous `continuation_budget` stop
+reason remains readable in saved history.
 
 A session can explicitly set `gold_config.resume_after_restart` to `true`
 to allow one startup continuation of that Goal. This applies to an ordinary

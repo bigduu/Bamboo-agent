@@ -1528,7 +1528,7 @@ async fn handle_goal_command(
         // this list can't drift out of sync with what the evaluator writes. The
         // config lives under `gold_config` (no dot), so it is left untouched.
         session.metadata.retain(|key, _| !key.starts_with("gold."));
-        // Durable goal state (status, continuation budget, declared status, and
+        // Durable goal state (status, continuation count, declared status, and
         // the double-check eval history). Keyed by
         // `goal_state::GOAL_STATE_METADATA_KEY`.
         session.metadata.remove("goal.state");
