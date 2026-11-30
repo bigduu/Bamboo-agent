@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+mode="$1"
+archive="$2"
+receipt_sha256="$3"
+[[ "$mode" == stage || "$mode" == publish || "$mode" == publish-staged ]]
+[[ "$receipt_sha256" =~ ^[0-9a-f]{64}$ ]]
+targets="$(dirname "${BASH_SOURCE[0]}")/../npm/targets.json"
+launcher='@bigduu/bamboo-agent'
+expected="$(jq -c --arg launcher "$launcher" '[(keys[] | $launcher + "-" + .), $launcher]' "$targets")"
+
+cd "$archive"
+printf '%s  receipt.json\n' "$receipt_sha256" | sha256sum -c -
+jq -e --argjson expected "$expected" '
+  .version as $version |
+  ($version | test("^[1-9][0-9]*\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$")) and
+  (.sourceRevision | test("^[0-9a-f]{40}$")) and (.manifestSha256 | test("^[0-9a-f]{64}$")) and
+  ([.packages[].name] == $expected) and
+  all(.packages[];
+    .filename == ((.name | ltrimstr("@") | sub("/"; "-")) + "-" + $version + ".tgz") and
+    (.sha256 | test("^[0-9a-f]{64}$")) and (.integrity | test("^sha512-[A-Za-z0-9+/]{86}==$")))
+' receipt.json > /dev/null
+jq -r '.packages[] | "\(.sha256)  \(.filename)"' receipt.json | sha256sum -c -
+version="$(jq -er .version receipt.json)"
+response="$(mktemp)"
+trap 'rm -f "$response"' EXIT
+
+registry_status() {
+  curl -q --silent --show-error --max-time 10 --header 'Cache-Control: no-cache' \
+    --output "$response" --write-out '%{http_code}' "$registry_url"
+}
+
+verify_response() {
+  if ! jq -e --arg package "$package" --arg version "$version" --arg integrity "$integrity" \
+    '.name == $package and .version == $version and .dist.integrity == $integrity' "$response" > /dev/null; then
+    echo "::error::Registry metadata for $package_version does not match the prepared package and integrity"
+    return 1
+  fi
+  echo "Verified $package_version on npm"
+}
+
+check_registry() {
+  package_version="$package@$version"
+  registry_url="https://registry.npmjs.org/@bigduu%2f${package#@bigduu/}/$version"
+  status="$(registry_status)" || status=unavailable
+  case "$status" in
+    200) verify_response ;;
+    404) ;;
+    *)
+      echo "::error::Could not check whether $package_version is already published (registry status: $status)"
+      return 1
+      ;;
+  esac
+}
+
+wait_for_registry() {
+  local deadline=$((SECONDS + 30 * 60)) status remaining
+  echo "Waiting up to 30 minutes for $package_version on npm"
+  while :; do
+    status="$(registry_status)" || status=unavailable
+    if [[ "$status" == 200 ]]; then
+      verify_response
+      return
+    fi
+    remaining=$((deadline - SECONDS))
+    if (( remaining <= 0 )); then
+      echo "::error::npm did not confirm $package_version within 30 minutes (last registry status: $status)"
+      return 1
+    fi
+    sleep "$((remaining < 15 ? remaining : 15))"
+  done
+}
+
+# Detect an immutable launcher conflict before creating any native versions.
+IFS=$'\t' read -r package integrity < <(jq -r '.packages[-1] | [.name, .integrity] | @tsv' receipt.json)
+check_registry
+
+while IFS=$'\t' read -r package tarball integrity; do
+  if [[ "$mode" == stage && "$package" == "$launcher" ]]; then
+    continue
+  fi
+  check_registry
+  if [[ "$status" == 200 ]]; then
+    echo "Skipping upload for existing $package_version"
+    continue
+  fi
+
+  if [[ "$mode" == stage ]]; then
+    npm stage publish "./$tarball" --access public --tag latest --ignore-scripts --fetch-retries=0 --json
+    continue
+  fi
+  if [[ "$mode" == publish || "$package" == "$launcher" ]]; then
+    if ! npm publish "./$tarball" --access public --tag latest --provenance --ignore-scripts --fetch-retries=0; then
+      echo "Checking the exact registry version after the publish error"
+    fi
+  else
+    echo "Approve the staged $package_version on npm to continue"
+  fi
+  wait_for_registry
+done < <(jq -r '.packages[] | [.name, .filename, .integrity] | @tsv' receipt.json)
