@@ -322,10 +322,18 @@ optional dependencies for all five targets. npm selects the installed target
 using the package's `os`, `cpu`, and Linux `libc` fields. The launcher verifies
 and starts that local executable for CLI commands and `bamboo serve`.
 
-The `verify` operation packs and verifies the six archives without publishing.
-The `stage` and `publish` operations retain the same six archives and a receipt
+The preparation job also requires the completed Release's desktop browser
+manifest. It verifies the original browser archive and its receipt for each
+target and packs them in `@bigduu/bamboo-browser-runtime-<platform>-<arch>`.
+The launcher includes `bamboo-npm-assets-v1.json` with the npm archive sizes,
+SHA-256 values and exact browser receipts. Its version, source and executable
+manifest digest identify the verified Bamboo Release. Desktop consumers verify
+the unpacked original assets against their approved release identities.
+
+The `verify` operation packs and verifies all eleven archives without publishing.
+The `stage` and `publish` operations retain the same archives and a receipt
 with their SHA-256 and npm integrity. The upload jobs recheck those archive
-hashes. The publish job first confirms the five exact native versions and
+hashes. The publish job first confirms all ten exact platform versions and
 integrities, then publishes the launcher. For an absent version it attempts
 one upload and checks the registry every 15 seconds for up to 30 minutes,
 including when the upload result is uncertain. An existing version must match
@@ -336,7 +344,7 @@ matching public version completes verification and needs no further upload.
 For any necessary retry, use only the failed job with the retained archive.
 For stage errors, inspect the npm staging area before retrying.
 
-### Authorize the first native package versions
+### Authorize the first platform package versions
 
 1. In [npm Access Tokens](https://www.npmjs.com/settings/~/tokens), sign in as
    an account with publish access to `@bigduu`. Generate a granular access
@@ -345,7 +353,7 @@ For stage errors, inspect the npm staging area before retrying.
 2. Add the token as the `BAMBOO_NPM_STAGE_TOKEN` secret in Bamboo-agent's
    [`bamboo-release` environment](https://github.com/bigduu/Bamboo-agent/settings/environments).
 3. Run the workflow with `operation=stage` for a completed v3 release with an
-   unused npm launcher version. Review and approve the five native packages at
+   unused npm launcher version. Review and approve the ten platform packages at
    that exact version in npm's **Staged Packages** tab. The publisher waits for
    each approved archive before publishing the launcher from the same retained
    set. If approval takes longer, retry the failed publication job in that run.
@@ -360,7 +368,7 @@ gh workflow run publish-npm.yml -R bigduu/Bamboo-agent --ref dev \
 ### Authorize subsequent npm versions
 
 On npmjs.com, open **Settings** → **Trusted Publishing** for the launcher and
-each native package and choose **GitHub Actions**. Enter owner `bigduu`,
+each platform package and choose **GitHub Actions**. Enter owner `bigduu`,
 repository `Bamboo-agent`, workflow filename `publish-npm.yml`, and environment
 `bamboo-release`. Enable **Allow npm publish**. Dispatch `operation=publish`
 against each subsequent completed v3 release. npm supplies the workflow with

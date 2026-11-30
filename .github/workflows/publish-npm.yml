@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       operation:
-        description: Verify the packages, stage the first native versions, or publish through npm OIDC
+        description: Verify the packages, stage the first platform versions, or publish through npm OIDC
         type: choice
         options:
           - verify
@@ -95,7 +95,7 @@ jobs:
           compression-level: 0
 
   stage:
-    name: Stage the first native npm versions
+    name: Stage the first platform npm versions
     if: inputs.operation == 'stage'
     needs: prepare
     runs-on: ubuntu-latest
@@ -110,7 +110,7 @@ jobs:
         with:
           name: ${{ needs.prepare.outputs.artifact }}
           path: ${{ runner.temp }}/bamboo-npm-archives
-      - name: Stage the verified native packages on npm
+      - name: Stage the verified platform packages on npm
         env:
           NODE_AUTH_TOKEN: ${{ secrets.BAMBOO_NPM_STAGE_TOKEN }}
           RECEIPT_SHA256: ${{ needs.prepare.outputs.receipt_sha256 }}
@@ -128,7 +128,7 @@ jobs:
     if: ${{ !cancelled() && needs.prepare.result == 'success' && (inputs.operation == 'publish' || needs.stage.result == 'success') }}
     needs: [prepare, stage]
     runs-on: ubuntu-latest
-    timeout-minutes: 200
+    timeout-minutes: 350
     environment: bamboo-release
     permissions:
       contents: read
@@ -138,7 +138,7 @@ jobs:
       - *npm-toolchain
       - *npm-cli
       - *download-archive
-      - name: Publish the launcher after all exact native packages are verified
+      - name: Publish the launcher after all exact platform packages are verified
         env:
           OPERATION: ${{ inputs.operation }}
           RECEIPT_SHA256: ${{ needs.prepare.outputs.receipt_sha256 }}
