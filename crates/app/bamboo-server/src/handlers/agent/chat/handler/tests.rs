@@ -3122,6 +3122,7 @@ mod optional_model_e2e {
         assert_eq!(rejected.status(), StatusCode::OK);
         let rejected: Value = test::read_body_json(rejected).await;
         assert_eq!(rejected["status"], "rejected");
+        assert_eq!(rejected["error"]["type"], "api_error");
         assert_eq!(rejected["error"]["code"], "first_chat_invalid_input_id");
         assert_eq!(rejected["error"]["http_status"], 400);
         let conflict =

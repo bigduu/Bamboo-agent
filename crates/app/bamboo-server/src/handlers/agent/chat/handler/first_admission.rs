@@ -347,9 +347,15 @@ fn failed_response(action: Action, error: &StoredOperationError) -> HttpResponse
         Action::Recover if error.code == NOT_ADMITTED => {
             HttpResponse::Ok().json(serde_json::json!({"status": "not_admitted"}))
         }
-        Action::Recover => {
-            HttpResponse::Ok().json(serde_json::json!({"status": "rejected", "error": error}))
-        }
+        Action::Recover => HttpResponse::Ok().json(serde_json::json!({
+            "status": "rejected",
+            "error": {
+                "type": "api_error",
+                "code": error.code,
+                "message": error.message,
+                "http_status": error.http_status,
+            },
+        })),
     }
 }
 
