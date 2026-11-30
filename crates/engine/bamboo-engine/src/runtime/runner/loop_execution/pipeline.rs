@@ -6299,7 +6299,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_browser_discovery_loads_only_this_chats_browser() {
+    async fn legacy_browser_discovery_loads_browser_for_the_requesting_ultra_chat() {
         let mut browser = loading_test_schema_with_description(
             "browser",
             "Operate the browser page shared with this chat",
@@ -6320,11 +6320,13 @@ mod tests {
             loading_test_schema_with_description("Read", "Read files"),
             loading_test_schema_with_description("Glob", "Find paths"),
             browser.clone(),
+            loading_test_schema_with_description("browser_eval", "Run JavaScript in the browser"),
         ];
         let provider: Arc<dyn LLMProvider> = Arc::new(CodexSearchLoopProvider {
             calls: AtomicUsize::new(0),
         });
         let mut first_chat = Session::new("browser-chat-a", "chat-model");
+        first_chat.set_root_orchestration_only(true).unwrap();
         let mut second_chat = Session::new("browser-chat-b", "chat-model");
 
         let initial = crate::runtime::runner::round_lifecycle::request_tool_schemas_for_session(
@@ -6351,7 +6353,7 @@ mod tests {
             stream_output_with_tool_call(activation_call(
                 "browser-search-a",
                 bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME,
-                r#"{"query":"browser","kinds":["tool"],"limit":1}"#,
+                r#"{"query":"browser web page navigate screenshot","kinds":["tool"],"limit":3}"#,
             )),
             &mut first_chat,
             &AgentLoopConfig::default(),
