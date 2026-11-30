@@ -545,23 +545,53 @@ fn project_path_validation_error(
 }
 
 fn with_etag(project: ProjectManifest, status: StatusCode) -> HttpResponse {
-    HttpResponse::build(status)
-        .insert_header((
-            actix_web::http::header::ETAG,
-            format!("\"{}\"", project.revision),
-        ))
-        .json(project.into_public_view())
+    ProjectReadView::new(project, false).with_etag(status)
+}
+
+#[derive(Serialize)]
+struct ProjectReadView {
+    #[serde(flatten)]
+    project: ProjectManifest,
+    // Owner reads distinguish an unprovisioned manager from an unavailable projection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_manager_session_id: Option<Option<uuid::Uuid>>,
+}
+
+impl ProjectReadView {
+    fn new(project: ProjectManifest, owner_read: bool) -> Self {
+        Self {
+            project_manager_session_id: owner_read.then(|| {
+                project
+                    .project_manager
+                    .as_ref()
+                    .map(|manager| manager.session_id)
+            }),
+            project: project.into_public_view(),
+        }
+    }
+
+    fn with_etag(self, status: StatusCode) -> HttpResponse {
+        HttpResponse::build(status)
+            .insert_header((
+                actix_web::http::header::ETAG,
+                format!("\"{}\"", self.project.revision),
+            ))
+            .json(self)
+    }
 }
 
 #[derive(Serialize)]
 struct ProjectListEntry {
     #[serde(flatten)]
-    project: ProjectManifest,
+    project: ProjectReadView,
     session_count: usize,
     last_activity_at: Option<DateTime<Utc>>,
 }
 
-pub async fn list_projects(state: web::Data<AppState>) -> Result<HttpResponse> {
+pub async fn list_projects(
+    state: web::Data<AppState>,
+    request: HttpRequest,
+) -> Result<HttpResponse> {
     let projects = match state.project_store.list() {
         Ok(projects) => projects,
         Err(error) => return Ok(project_error(error)),
@@ -570,6 +600,7 @@ pub async fn list_projects(state: web::Data<AppState>) -> Result<HttpResponse> {
         .session_store
         .project_session_summaries(projects.iter().map(|project| &project.id))
         .await;
+    let owner_read = super::tickets::user(&state, &request).await.is_ok();
     let projects: Vec<_> = projects
         .into_iter()
         .map(|project| {
@@ -578,7 +609,7 @@ pub async fn list_projects(state: web::Data<AppState>) -> Result<HttpResponse> {
                 .copied()
                 .unwrap_or_default();
             ProjectListEntry {
-                project: project.into_public_view(),
+                project: ProjectReadView::new(project, owner_read),
                 session_count: summary.session_count,
                 last_activity_at: summary.last_activity_at,
             }
@@ -622,13 +653,17 @@ pub async fn create_project(
 pub async fn get_project(
     state: web::Data<AppState>,
     path: web::Path<String>,
+    request: HttpRequest,
 ) -> Result<HttpResponse> {
     let id = match parse_id(&path) {
         Ok(id) => id,
         Err(response) => return Ok(*response),
     };
     match state.project_store.get(&id) {
-        Ok(project) => Ok(with_etag(project, StatusCode::OK)),
+        Ok(project) => {
+            let owner_read = super::tickets::user(&state, &request).await.is_ok();
+            Ok(ProjectReadView::new(project, owner_read).with_etag(StatusCode::OK))
+        }
         Err(error) => Ok(project_error(error)),
     }
 }

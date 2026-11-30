@@ -1,4 +1,5 @@
 use actix_web::{http::StatusCode, test, web, App};
+use bamboo_agent_core::AgentEvent;
 use bamboo_domain::Session;
 use chrono::{Duration, Utc};
 use serde_json::{json, Value};
@@ -89,8 +90,92 @@ async fn projects_list_reports_indexed_session_counts_and_latest_activity() {
             .find(|summary| summary["id"] == project.id.as_str())
             .unwrap();
         let mut expected = json!(project.into_public_view());
+        expected["project_manager_session_id"] = Value::Null;
         expected["session_count"] = json!(count);
         expected["last_activity_at"] = json!(activity);
         assert_eq!(summary, &expected);
+    }
+}
+
+#[actix_web::test]
+async fn project_reads_project_manager_id_only_for_the_owner() {
+    let data = tempfile::tempdir().unwrap();
+    let state = web::Data::new(
+        Box::pin(AppState::new(data.path().to_path_buf()))
+            .await
+            .unwrap(),
+    );
+    let project = state.project_store.create("Research", None).unwrap();
+    let detail = format!("/api/v1/projects/{}", project.id);
+    let manager = format!("{detail}/manager");
+    let owner = "127.0.0.1:5700".parse().unwrap();
+    let remote = "198.51.100.42:5700".parse().unwrap();
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .configure(crate::routes::agent_routes),
+    )
+    .await;
+
+    let before: Value = test::call_and_read_body_json(
+        &app,
+        test::TestRequest::get()
+            .peer_addr(owner)
+            .uri(&detail)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(before.get("project_manager_session_id"), Some(&Value::Null));
+    assert!(state
+        .project_store
+        .get(&project.id)
+        .unwrap()
+        .project_manager
+        .is_none());
+
+    let mut feed = state.account_sink.subscribe();
+    let response = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .peer_addr(owner)
+            .uri(&manager)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let opened: Value = test::read_body_json(response).await;
+    let session_id = opened["session_id"].as_str().expect("manager session ID");
+    let updated = tokio::time::timeout(std::time::Duration::from_secs(2), feed.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        &updated.event,
+        AgentEvent::ProjectUpdated { project_id, revision }
+            if project_id == project.id.as_str() && *revision == project.revision + 1
+    ));
+
+    for uri in [detail.as_str(), "/api/v1/projects"] {
+        for peer in [owner, remote] {
+            let result: Value = test::call_and_read_body_json(
+                &app,
+                test::TestRequest::get()
+                    .peer_addr(peer)
+                    .uri(uri)
+                    .to_request(),
+            )
+            .await;
+            let view = if uri == "/api/v1/projects" {
+                &result["projects"][0]
+            } else {
+                &result
+            };
+            assert!(view.get("project_manager").is_none());
+            if peer == owner {
+                assert_eq!(view["project_manager_session_id"], session_id);
+            } else {
+                assert!(view.get("project_manager_session_id").is_none());
+            }
+        }
     }
 }
