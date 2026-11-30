@@ -2618,19 +2618,12 @@ async fn cancelled_legacy_model_limits_write_finishes_before_queued_clear() {
 
     let rows = json!([{"model_pattern":"new","max_context_tokens":66000}]);
     let mut write = Box::pin(super::common::write_model_limits(&state, &rows));
-    assert!(futures::poll!(write.as_mut()).is_pending());
-    drop(write);
-    assert!(
-        state.config_io_lock.try_lock().is_err(),
-        "the physical write still owns the config lock after request cancellation"
-    );
-
     let layout_lock = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open(dir.path().join(".config-credential-migration.lock"))
         .unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    let wait_for_physical_write = async {
         loop {
             match layout_lock.try_lock() {
                 Ok(()) => layout_lock.unlock().unwrap(),
@@ -2639,9 +2632,23 @@ async fn cancelled_legacy_model_limits_write_finishes_before_queued_clear() {
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-    })
-    .await
-    .expect("layout activation must wait while a selected legacy write can still replace bytes");
+    };
+    tokio::select! {
+        result = &mut write => panic!("legacy write returned while its file lock was held: {result:?}"),
+        started = tokio::time::timeout(std::time::Duration::from_secs(10), wait_for_physical_write) => {
+            started.expect("layout activation must wait while a selected legacy write can still replace bytes");
+        }
+    }
+
+    drop(write);
+    assert!(
+        state.config_io_lock.try_lock().is_err(),
+        "the physical write still owns the config lock after request cancellation"
+    );
+    assert!(matches!(
+        layout_lock.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
 
     let empty = json!([]);
     let mut clear = Box::pin(super::common::write_model_limits(&state, &empty));
