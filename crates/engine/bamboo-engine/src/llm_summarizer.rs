@@ -1055,6 +1055,11 @@ impl LlmSummarizer {
             )
             .await
             .map_err(|error| {
+                if error.is_missing_messages_output_limit() {
+                    return bamboo_compression::types::BudgetError::SummaryOutputLimitMissing {
+                        model: self.model.clone(),
+                    };
+                }
                 bamboo_compression::types::BudgetError::SummaryGenerationError(format!(
                     "{stage} stage {stage_index}/{stage_count} failed: {error}"
                 ))

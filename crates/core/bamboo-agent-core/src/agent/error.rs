@@ -283,6 +283,10 @@ pub enum AgentError {
     #[error("Context compression could not finish. Your conversation history was preserved.")]
     EmptyContextSummary,
 
+    /// The selected summary route requires a capacity that is unavailable.
+    #[error("Context compression needs a known Messages output limit for summary model '{model}'. Set its max_output_tokens or use a summary route that reports the limit. Your conversation history was preserved.")]
+    ContextSummaryOutputLimitMissing { model: String },
+
     /// Agent execution was cancelled by user
     #[error("Cancelled")]
     Cancelled,
