@@ -11989,7 +11989,6 @@ for line in sys.stdin:
         let _key = bamboo_config::encryption::set_test_encryption_key([0x71; 32]);
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
-            .max_blocking_threads(1)
             .enable_all()
             .build()
             .unwrap();
@@ -11998,69 +11997,52 @@ for line in sys.stdin:
             let state = Arc::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
             wait_for_mcp_health(&state, SectionStatus::Healthy, 0).await;
 
-            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-            let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
-            let blocker = tokio::task::spawn_blocking(move || {
-                let _ = started_tx.send(());
-                release_rx.recv().unwrap();
-            });
-            started_rx.await.unwrap();
+            let providers_path = dir.path().join("providers.json");
+            let held_provider = state.provider.write().await;
+            let providers_before = std::fs::read(&providers_path).unwrap();
+            let (owned_tx, owned_rx) = tokio::sync::oneshot::channel();
 
             let operation_state = state.clone();
             let operation = tokio::spawn(async move {
                 operation_state
-                    .put_provider_settings(0, |_current, candidate| {
+                    .put_provider_settings(0, move |_current, candidate| {
                         candidate.provider = "openai".to_string();
                         candidate.providers_mut().openai = Some(bamboo_config::OpenAIConfig {
                             api_key: "provider-settings-cancel-secret".to_string(),
                             model: Some("provider-settings-cancel-model".to_string()),
                             ..Default::default()
                         });
+                        owned_tx.send(()).unwrap();
                         Ok((BTreeSet::from(["openai".to_string()]), BTreeSet::new()))
                     })
                     .await
             });
 
-            tokio::time::timeout(Duration::from_secs(1), async {
-                loop {
-                    if state.config_io_lock.try_lock().is_err() {
-                        break;
-                    }
-                    assert!(!operation.is_finished());
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("provider settings mutation acquires the config IO lock");
+            // This callback runs inside the request's owned transaction. The
+            // held provider guard keeps that transaction before its disk commit.
+            tokio::time::timeout(Duration::from_secs(1), owned_rx)
+                .await
+                .expect("owned provider settings transaction reaches its update")
+                .expect("owned provider settings transaction sends its signal");
             operation.abort();
-            let _ = operation.await;
-            release_tx.send(()).unwrap();
-            blocker.await.unwrap();
+            assert!(operation.await.unwrap_err().is_cancelled());
+            assert!(
+                std::fs::read(&providers_path).unwrap() == providers_before,
+                "the provider write guard must hold the transaction before commit"
+            );
+            drop(held_provider);
 
-            tokio::time::timeout(Duration::from_secs(5), async {
-                loop {
-                    let committed = std::fs::read(dir.path().join("providers.json"))
-                        .ok()
-                        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                        .is_some_and(|value| {
-                            value["revision"] == 1
-                                && value["data"]["openai"]["model"]
-                                    == "provider-settings-cancel-model"
-                        });
-                    if committed {
-                        break;
-                    }
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("owned provider settings transaction completes after cancellation");
-
-            let converged =
+            let _converged =
                 tokio::time::timeout(Duration::from_secs(5), state.config_io_lock.lock())
                     .await
-                    .expect("owned provider runtime publication completes after cancellation");
-            drop(converged);
+                    .expect("owned provider commit and publication complete after cancellation");
+            let providers = std::fs::read_to_string(providers_path).unwrap();
+            let durable: Value = serde_json::from_str(&providers).unwrap();
+            assert_eq!(durable["revision"], 1);
+            assert_eq!(
+                durable["data"]["openai"]["model"],
+                "provider-settings-cancel-model"
+            );
             let live = state.config.read().await;
             let openai = live.providers().openai.as_ref().unwrap();
             assert_eq!(
@@ -12069,7 +12051,6 @@ for line in sys.stdin:
             );
             assert_eq!(openai.api_key, "provider-settings-cancel-secret");
             drop(live);
-            let providers = std::fs::read_to_string(dir.path().join("providers.json")).unwrap();
             let credentials = std::fs::read_to_string(dir.path().join("credentials.json")).unwrap();
             assert!(!providers.contains("provider-settings-cancel-secret"));
             assert!(!credentials.contains("provider-settings-cancel-secret"));
