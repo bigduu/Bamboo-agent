@@ -66,6 +66,25 @@ async fn control_observation_of_deleted_peer_reports_not_found() {
 }
 
 #[tokio::test]
+async fn project_peer_lookup_distinguishes_deleted_and_incomplete_roots() {
+    let (home, store, caller, target) = fixture().await;
+    let caller = SessionCallerReference::from(&caller);
+    assert!(store.delete_session(&target.id).await.unwrap());
+    let deleted = store
+        .load_same_project_root_peer(&caller, &target.id)
+        .await
+        .unwrap_err();
+    assert_eq!(deleted.kind(), io::ErrorKind::NotFound);
+
+    std::fs::create_dir(home.path().join("sessions").join(&target.id)).unwrap();
+    let incomplete = store
+        .load_same_project_root_peer(&caller, &target.id)
+        .await
+        .unwrap_err();
+    assert_eq!(incomplete.kind(), io::ErrorKind::Other);
+}
+
+#[tokio::test]
 async fn explicit_scope_reads_work_for_root_child_and_supervisor_without_role_impersonation() {
     let (_home, store, caller, target) = fixture().await;
     let mut child = Session::new_child_of("child", &caller, "model", "short work");

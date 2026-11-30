@@ -3393,18 +3393,20 @@ impl SessionStoreV2 {
         } else {
             Self::child_rel_path(root_id, id)
         };
-        let session = self
-            .load_session_from_dir_strict_view(
-                &self.abs_path_from_rel(&rel),
-                id,
-                kind,
-                root_id,
-                control_only,
-            )
+        let directory = self.abs_path_from_rel(&rel);
+        let Some(session) = self
+            .load_session_from_dir_strict_view(&directory, id, kind, root_id, control_only)
             .await?
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, "peer Session no longer exists")
-            })?;
+        else {
+            let message = "peer Session no longer exists";
+            if fs::symlink_metadata(&directory)
+                .await
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+            {
+                return Err(io::Error::new(io::ErrorKind::NotFound, message));
+            }
+            return Err(other_io_error(message));
+        };
         if session
             .runtime_metadata
             .as_ref()
@@ -9040,10 +9042,23 @@ impl Storage for SessionStoreV2 {
         caller: &bamboo_domain::SessionCallerReference,
         target_id: &str,
     ) -> io::Result<Session> {
-        Ok(self
-            .lock_same_project_root_peer(caller, target_id)
-            .await?
-            .target)
+        let error = match self.lock_same_project_root_peer(caller, target_id).await {
+            Ok(guard) => return Ok(guard.target),
+            Err(error) => error,
+        };
+        let locator_error = error
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<bamboo_domain::ActorDirectoryError>());
+        // A Project index row may outlive a deleted Root. An incomplete Root
+        // directory still signals an authority error, as in Supervisor listing.
+        if matches!(locator_error, Some(bamboo_domain::ActorDirectoryError::NotFound(id)) if id == target_id)
+            && fs::symlink_metadata(self.abs_path_from_rel(&Self::root_rel_path(target_id)))
+                .await
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        {
+            return Err(io::Error::new(io::ErrorKind::NotFound, error));
+        }
+        Err(error)
     }
 
     async fn load_same_project_root_history(

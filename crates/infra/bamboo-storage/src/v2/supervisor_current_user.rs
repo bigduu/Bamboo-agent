@@ -2,8 +2,8 @@
 
 use super::*;
 use bamboo_domain::{
-    ActorDirectoryError, HostScopeSessionObservation, SupervisorCurrentUserPage,
-    SupervisorCurrentUserScope, SupervisorCurrentUserTarget, MAX_SUPERVISOR_DIRECTORY_PAGE,
+    HostScopeSessionObservation, SupervisorCurrentUserPage, SupervisorCurrentUserScope,
+    SupervisorCurrentUserTarget, MAX_SUPERVISOR_DIRECTORY_PAGE,
 };
 
 pub(crate) struct CurrentUserTargetGuard {
@@ -173,11 +173,10 @@ impl SessionStoreV2 {
             SessionLockWait::Wait => self.acquire_session_maintenance_lock(target_id).await?,
             SessionLockWait::Try => self.try_acquire_session_maintenance_lock(target_id).await?,
         };
-        let (relative, _) = match self.actor_authority_location(target_id).await {
-            Ok(location) => location,
-            Err(ActorDirectoryError::NotFound(_)) => return Ok(None),
-            Err(error) => return Err(io::Error::other(error)),
-        };
+        let (relative, _) = self
+            .actor_authority_location(target_id)
+            .await
+            .map_err(io::Error::other)?;
         let (_, root_id) = Self::copy_source_identity_from_rel(target_id, &relative)?;
         self.load_root_authority_unchecked(&root_id)
             .await?
