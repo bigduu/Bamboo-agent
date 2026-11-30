@@ -336,7 +336,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #3371 exercises background exec wait ownership and checkpoint recovery in
 // default Engine (packages-3).
 // The affected Domain and Storage code retain their default owners and feature cases.
-const FEATURE_SOURCE_SHA256 = "d9220aebd3f8d4cc9a32d9617cb5c14cef02a6b040e2e7245c6336fbca926fca";
+// #1797 uses the default Engine (packages-3) and server-app-state owners.
+// The terminal-source test helper is available through the Server dev dependency.
+const FEATURE_SOURCE_SHA256 = "7afe6fc2341d6e073ac2a6763b9cf127b3e8af4041539394d1591e56dbcdce76";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
