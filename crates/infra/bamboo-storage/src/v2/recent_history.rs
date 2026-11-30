@@ -23,19 +23,19 @@ const MAX_CACHED_SESSIONS: usize = 64;
 static RECENT_HISTORY: LazyLock<RecentHistoryCache> = LazyLock::new(RecentHistoryCache::default);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct MainVersion {
+pub(super) struct FileVersion {
     volume: u64,
     file_id: [u8; 16],
-    len: u64,
+    pub(super) len: u64,
     modified: (i64, i64),
     changed: (i64, i64),
 }
 
 #[cfg(unix)]
-async fn main_version(path: &Path) -> Option<MainVersion> {
+pub(super) async fn file_version(path: &Path) -> Option<FileVersion> {
     use std::os::unix::fs::MetadataExt;
     let metadata = tokio::fs::symlink_metadata(path).await.ok()?;
-    metadata.is_file().then(|| MainVersion {
+    metadata.is_file().then(|| FileVersion {
         volume: metadata.dev(),
         file_id: u128::from(metadata.ino()).to_le_bytes(),
         len: metadata.len(),
@@ -45,7 +45,7 @@ async fn main_version(path: &Path) -> Option<MainVersion> {
 }
 
 #[cfg(windows)]
-async fn main_version(path: &Path) -> Option<MainVersion> {
+pub(super) async fn file_version(path: &Path) -> Option<FileVersion> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -89,7 +89,7 @@ async fn main_version(path: &Path) -> Option<MainVersion> {
         {
             return None;
         }
-        Some(MainVersion {
+        Some(FileVersion {
             volume: identity.VolumeSerialNumber,
             file_id: identity.FileId.Identifier,
             len: metadata.len(),
@@ -103,7 +103,7 @@ async fn main_version(path: &Path) -> Option<MainVersion> {
 }
 
 #[cfg(not(any(unix, windows)))]
-async fn main_version(_path: &Path) -> Option<MainVersion> {
+pub(super) async fn file_version(_path: &Path) -> Option<FileVersion> {
     None
 }
 
@@ -130,7 +130,7 @@ impl Write for BoundedBytes {
 /// tool results without holding a much larger deserialized Session.
 #[derive(Debug)]
 struct CachedHistory {
-    version: MainVersion,
+    version: FileVersion,
     authority: Box<[u8]>,
     messages: Box<[u8]>,
     total_message_count: usize,
@@ -138,7 +138,7 @@ struct CachedHistory {
 
 impl CachedHistory {
     fn new(
-        version: MainVersion,
+        version: FileVersion,
         authority: &CompactMainAuthority,
         messages: &[impl serde::Serialize],
         total_message_count: usize,
@@ -199,7 +199,7 @@ impl RecentHistoryCache {
             .any(|(key, _)| key == path)
     }
 
-    fn get(&self, path: &Path, version: MainVersion) -> Option<Arc<CachedHistory>> {
+    fn get(&self, path: &Path, version: FileVersion) -> Option<Arc<CachedHistory>> {
         let mut state = self.state.lock().unwrap();
         let index = state.sessions.iter().position(|(key, _)| key == path)?;
         let (key, cached) = state.sessions.remove(index)?;
@@ -241,7 +241,7 @@ impl SessionStoreV2 {
             return;
         }
         let cached = match (
-            main_version(path).await,
+            file_version(path).await,
             CompactMainAuthority::from_session(session),
         ) {
             (Some(version), Ok(authority)) => {
@@ -277,7 +277,7 @@ impl SessionStoreV2 {
             self.ensure_no_unindexed_root(id).await?;
             return Ok(None);
         };
-        let version = main_version(&path).await;
+        let version = file_version(&path).await;
         if let Some(cached) = version.and_then(|version| RECENT_HISTORY.get(&path, version)) {
             let main = cached.authority_session()?;
             if !self.session_lifetime_is_live(&main).await? {
@@ -287,7 +287,7 @@ impl SessionStoreV2 {
             if let Some(runtime) = self.read_checked_runtime_sidecar(id, &main).await? {
                 // A filesystem replacement outside this Store's normal write path
                 // retires the projection even when the index row did not change.
-                if main_version(&path).await == version {
+                if file_version(&path).await == version {
                     return cached.window(runtime).map(Some);
                 }
             }
@@ -312,7 +312,7 @@ impl SessionStoreV2 {
         };
         let window = SessionHistoryWindow::from_session(session, RECENT_HISTORY_MESSAGE_LIMIT);
         let cached = if let Some(version) = version {
-            if main_version(&path).await == Some(version) {
+            if file_version(&path).await == Some(version) {
                 authority.and_then(|authority| {
                     CachedHistory::new(
                         version,
@@ -438,7 +438,7 @@ mod tests {
 
     #[test]
     fn recent_history_bounds_bytes_and_evicts_oldest_entries() {
-        let version = MainVersion {
+        let version = FileVersion {
             volume: 0,
             file_id: [0; 16],
             len: 0,

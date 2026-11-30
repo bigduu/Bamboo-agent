@@ -5,7 +5,7 @@
 //! install can configure a provider + API key and self-diagnose **without** the
 //! web UI or hand-editing JSON. Provider keys go through the isolated
 //! credential store; modular metadata writes retain their read-time section
-//! snapshot, while legacy layouts use `Config::save_to_dir`.
+//! snapshot. Legacy writes stay bound to the layout they read.
 
 use std::collections::BTreeSet;
 use std::io::{IsTerminal, Write};
@@ -560,7 +560,7 @@ fn run_config_set_before_persist(
     };
 
     if let Some(outcome) = outcome.as_ref() {
-        if bamboo_config::section_layout_is_active(&data_dir)? {
+        if source_facade.is_some() {
             let changed = bamboo_config::changed_facade_sections(&config, &outcome.config)?;
             if changed.iter().any(|section| {
                 matches!(
@@ -651,7 +651,7 @@ fn run_config_set_before_persist(
             .context("failed to write configuration section")?;
     } else {
         to_save
-            .save_to_dir(data_dir.clone())
+            .save_to_legacy_dir(data_dir)
             .context("failed to write config.json")?;
     }
     println!("✓ set {key} = {shown}");
@@ -1078,6 +1078,92 @@ mod tests {
             reloaded.effective_config().skills.disabled,
             ["external-skill"]
         );
+    }
+
+    #[test]
+    fn config_set_from_legacy_layout_preserves_the_modular_winner() {
+        let _key = bamboo_config::encryption::set_test_encryption_key([0x6a; 32]);
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_path_buf();
+        std::fs::write(
+            data_dir.join("config.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "provider": "openai",
+                "provider_instances": {
+                    "fixture": {"provider_type": "openai", "model": "fixture-model"}
+                },
+                "default_provider_instance": "fixture"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        run_config_set(
+            "provider_instances.fixture.api_key",
+            "synthetic-fixture-key",
+            Some(data_dir.clone()),
+            false,
+        )
+        .unwrap();
+        assert!(!bamboo_config::modular_authority_boundary_present(&data_dir).unwrap());
+
+        let files = [
+            "tools-skills.json",
+            "providers.json",
+            "model-policy.json",
+            "credentials.json",
+        ];
+        let legacy_root = data_dir.join("config.json");
+        let read_legacy_root = || {
+            legacy_root
+                .try_exists()
+                .unwrap()
+                .then(|| std::fs::read(&legacy_root).unwrap())
+        };
+        let mut winner_root = None;
+        let mut winner = Vec::new();
+        let result = run_config_set_before_persist(
+            "tools.disabled",
+            r#"["bash"]"#,
+            Some(data_dir.clone()),
+            false,
+            || {
+                bamboo_config::ConfigFacade::open_or_migrate(&data_dir).unwrap();
+                run_config_set(
+                    "skills.disabled",
+                    r#"["winner-skill"]"#,
+                    Some(data_dir.clone()),
+                    false,
+                )
+                .unwrap();
+                winner = files
+                    .iter()
+                    .map(|name| std::fs::read(data_dir.join(name)).unwrap())
+                    .collect();
+                winner_root = read_legacy_root();
+            },
+        );
+        assert!(
+            read_legacy_root() == winner_root,
+            "the legacy root must match the migration winner"
+        );
+
+        let reloaded = bamboo_config::ConfigFacade::open(&data_dir)
+            .unwrap()
+            .effective_config();
+        assert_eq!(
+            reloaded.skills.disabled,
+            ["winner-skill"],
+            "CLI result after layout activation was {result:?}",
+        );
+        assert!(reloaded.tools.disabled.is_empty());
+        for (name, expected) in files.into_iter().zip(winner) {
+            assert!(
+                std::fs::read(data_dir.join(name)).unwrap() == expected,
+                "{name}"
+            );
+        }
+        let error = result.expect_err("a save prepared from the legacy layout must stop");
+        assert!(format!("{error:#}").contains("configuration layout changed"));
     }
 
     #[test]

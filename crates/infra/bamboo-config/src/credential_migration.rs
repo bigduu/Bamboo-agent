@@ -22,6 +22,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::section_facade::SectionLayoutMembers;
 use crate::{
     credential_ref, AtomicFileStore, ConfigStoreError, ConfigStoreResult, CredentialRef,
     CredentialStore, ProviderConfigs,
@@ -1371,6 +1372,14 @@ pub(crate) fn with_migration_lock<T>(
     with_provider_mcp_migration_lock(data_dir, operation)
 }
 
+/// Migrate the legacy provider and MCP documents while the caller holds the
+/// migration lock and has checked that the legacy layout is still active.
+pub(crate) fn migrate_legacy_provider_mcp_credentials_locked(
+    data_dir: &Path,
+) -> ConfigStoreResult<CredentialMigrationOutcome> {
+    migrate_inner_with_root_builtins_locked(data_dir, None, false, true)
+}
+
 /// Repair only the typed provider and MCP authorities of an already-completed
 /// modular layout. A reappeared `config.json` belongs exclusively to section
 /// reconciliation and is never credential-migration input here.
@@ -2163,6 +2172,15 @@ pub(crate) fn with_provider_mcp_migration_lock<T>(
     lock.lock()?;
     let _lock = MigrationLock(lock);
     operation()
+}
+
+#[cfg(test)]
+pub(crate) fn migration_lock_file_is_held(data_dir: &Path) -> bool {
+    let competitor = open_migration_lock(&data_dir.join(LOCK_FILE)).unwrap();
+    matches!(
+        competitor.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    )
 }
 
 /// Persist a legacy provider-key update as one manifest-gated transaction.
@@ -10436,8 +10454,14 @@ fn recover_committed_with_cluster_tracker(
             share_transaction::validate_completed(data_dir, &manifest)?;
         }
         if is_section_layout_scope(manifest.migration_scope) {
-            verify_section_split_completion(data_dir, &manifest)?;
+            let members = verify_section_split_completion(data_dir, &manifest, true)?;
             persist_section_layout_completion_ledger(data_dir, &manifest)?;
+            // A completed layout can receive the supported manual Model Limits
+            // edit. Normalize it after checking the original completion evidence.
+            if let SectionLayoutMembers::RawModelLimits { primary, revision } = members {
+                crate::section_facade::validate_legacy_root_reconciliation_state(data_dir)?;
+                crate::section_facade::normalize_raw_model_limits(data_dir, &primary, revision)?;
+            }
         }
         remove_matching_cluster_abort_record(data_dir, &manifest)?;
         cleanup_transaction_dirs(data_dir, &manifest)?;
@@ -12228,10 +12252,8 @@ fn finalize_section_split_completion(
 fn verify_section_split_completion(
     data_dir: &Path,
     manifest: &MigrationManifest,
-) -> ConfigStoreResult<()> {
-    if !is_section_layout_scope(manifest.migration_scope) {
-        return Ok(());
-    }
+    allow_raw_model_limits: bool,
+) -> ConfigStoreResult<SectionLayoutMembers> {
     let marker = manifest
         .files
         .iter()
@@ -12249,13 +12271,22 @@ fn verify_section_split_completion(
         crate::section_facade::validate_completed_section_layout_marker(&marker_bytes)?;
     if completion.transaction_id != manifest.transaction_id
         || completion.members != section_split_completion_members(manifest)?
-        || !crate::section_facade::current_members_satisfy_completion(data_dir, &completion)?
     {
         return Err(ConfigStoreError::Validation(
             "section layout completion attestation does not match its transaction".to_string(),
         ));
     }
-    Ok(())
+    let members = crate::section_facade::check_section_layout_members(
+        data_dir,
+        &completion,
+        allow_raw_model_limits,
+    )?;
+    match members {
+        SectionLayoutMembers::Invalid => Err(ConfigStoreError::Validation(
+            "section layout completion attestation does not match its transaction".to_string(),
+        )),
+        members => Ok(members),
+    }
 }
 
 fn install_pending(
@@ -14072,7 +14103,7 @@ fn finish_transaction(data_dir: &Path, mut manifest: MigrationManifest) -> Confi
     }
     let section_split = is_section_layout_scope(manifest.migration_scope);
     if section_split {
-        verify_section_split_completion(data_dir, &manifest)?;
+        verify_section_split_completion(data_dir, &manifest, false)?;
     }
     let contains_broker = manifest.files.iter().any(|file| file.name == BROKER_FILE);
     let contains_non_broker_config = manifest

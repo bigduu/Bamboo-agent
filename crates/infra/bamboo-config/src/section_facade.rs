@@ -4353,16 +4353,24 @@ pub(crate) fn validate_completed_section_layout_marker(
     })
 }
 
-pub(crate) fn current_members_satisfy_completion(
+pub(crate) enum SectionLayoutMembers {
+    Valid,
+    RawModelLimits { primary: Vec<u8>, revision: u64 },
+    Invalid,
+}
+
+pub(crate) fn check_section_layout_members(
     data_dir: &Path,
     completion: &SectionLayoutCompletion,
-) -> ConfigStoreResult<bool> {
+    allow_raw_model_limits: bool,
+) -> ConfigStoreResult<SectionLayoutMembers> {
+    let mut members = SectionLayoutMembers::Valid;
     for descriptor in SECTION_DESCRIPTORS {
         let Some(bytes) = crate::credential_migration::read_section_attestation_target(
             &data_dir.join(descriptor.file_name),
         )?
         else {
-            return Ok(false);
+            return Ok(SectionLayoutMembers::Invalid);
         };
         let attested = completion
             .members
@@ -4375,11 +4383,25 @@ pub(crate) fn current_members_satisfy_completion(
         let current_revision = if descriptor.id == SectionId::Credentials {
             match CredentialStore::validate_section_document_revision(&bytes) {
                 Ok(revision) => revision,
-                Err(_) => return Ok(false),
+                Err(_) => return Ok(SectionLayoutMembers::Invalid),
             }
         } else {
             match validate_section_envelope(descriptor.file_name, &bytes, 0) {
                 Ok(revision) => revision,
+                Err(_)
+                    if allow_raw_model_limits
+                        && descriptor.id == SectionId::ModelLimits
+                        && serde_json::from_slice::<Value>(&bytes).is_ok_and(|data| {
+                            data.is_array()
+                                && validate_section_data(descriptor.file_name, &data).is_ok()
+                        }) =>
+                {
+                    members = SectionLayoutMembers::RawModelLimits {
+                        primary: bytes,
+                        revision: attested.revision,
+                    };
+                    continue;
+                }
                 Err(_) if descriptor.id == SectionId::AccessControl => {
                     // Access is the sole section whose damaged bytes can be
                     // projected into an encrypted, fail-closed repair record.
@@ -4411,19 +4433,33 @@ pub(crate) fn current_members_satisfy_completion(
                     }
                     revision
                 }
-                Err(_) => return Ok(false),
+                Err(_) => return Ok(SectionLayoutMembers::Invalid),
             }
         };
         if current_revision < attested.revision {
-            return Ok(false);
+            return Ok(SectionLayoutMembers::Invalid);
         }
         if current_revision == attested.revision
             && hex::encode(Sha256::digest(&bytes)) != attested.sha256
         {
-            return Ok(false);
+            return Ok(SectionLayoutMembers::Invalid);
         }
     }
-    Ok(true)
+    Ok(members)
+}
+
+pub(crate) fn normalize_raw_model_limits(
+    data_dir: &Path,
+    primary: &[u8],
+    revision: u64,
+) -> ConfigStoreResult<()> {
+    AtomicJsonStore::<ModelLimitsSection>::new(
+        data_dir.join(SectionId::ModelLimits.descriptor().file_name),
+        SECTION_SCHEMA_VERSION,
+    )
+    .preserve_normalized_backup_revision()
+    .with_raw_validator(validate_ordinary_section_raw)
+    .normalize_unversioned_primary(primary, revision, validate_model_limits)
 }
 
 pub fn section_layout_is_active(data_dir: impl AsRef<Path>) -> ConfigStoreResult<bool> {
@@ -5177,7 +5213,8 @@ impl SectionRegistry {
                     AtomicJsonStore::<ModelLimitsSection>::new(
                         data_dir.join(descriptor.file_name),
                         SECTION_SCHEMA_VERSION,
-                    ),
+                    )
+                    .preserve_normalized_backup_revision(),
                     ModelLimitsSection::default(),
                     validate_model_limits,
                     validate_ordinary_section_raw,
@@ -6728,6 +6765,206 @@ mod tests {
                 "{row}"
             );
         }
+    }
+
+    #[test]
+    fn raw_model_limits_reopen_after_a_completed_initial_split() {
+        let _key = crate::encryption::set_test_encryption_key([0x63; 32]);
+        for initial_revision in [None, Some(17)] {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("model_limits.json");
+            if let Some(revision) = initial_revision {
+                write_json(
+                    &path,
+                    &json!({"schema_version": SECTION_SCHEMA_VERSION, "revision": revision, "data": []}),
+                );
+            }
+            let installed = ConfigFacade::open_or_migrate(dir.path()).unwrap();
+            let baseline = installed.registry().model_limits.snapshot().revision;
+            assert_eq!(baseline, initial_revision.unwrap_or(0));
+            drop(installed);
+            let layout_path = dir.path().join(SECTION_LAYOUT_FILE);
+            let evidence_path = dir
+                .path()
+                .join(crate::credential_migration::SECTION_LAYOUT_COMPLETION_FILE);
+            let layout_before = std::fs::read(&layout_path).unwrap();
+            let evidence_before = std::fs::read(&evidence_path).unwrap();
+
+            let manual_limits = json!([{
+                "model_pattern": "manually-configured-model",
+                "max_context_tokens": 48_000,
+                "max_output_tokens": 4_000,
+                "future_option": {"kept": true}
+            }]);
+            write_json(&path, &manual_limits);
+
+            let facade = ConfigFacade::open_or_migrate(dir.path()).expect(
+                "a valid raw Model Limits sidecar should survive a fresh install's restart",
+            );
+            let model_limits = facade.registry().model_limits.snapshot();
+            assert_eq!(model_limits.status, SectionStatus::Healthy);
+            assert!(model_limits.revision > baseline);
+            assert_eq!(
+                serde_json::to_value(model_limits.data.as_ref()).unwrap(),
+                manual_limits
+            );
+            assert_eq!(std::fs::read(&layout_path).unwrap(), layout_before);
+            assert_eq!(std::fs::read(&evidence_path).unwrap(), evidence_before);
+            let normalized = std::fs::read(&path).unwrap();
+            let envelope: Value = serde_json::from_slice(&normalized).unwrap();
+            assert_eq!(envelope["revision"], model_limits.revision);
+            assert_eq!(envelope["data"], manual_limits);
+
+            drop(facade);
+            let reopened = ConfigFacade::open_or_migrate(dir.path()).unwrap();
+            assert_eq!(
+                reopened.registry().model_limits.snapshot().revision,
+                model_limits.revision
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), normalized);
+        }
+    }
+
+    #[test]
+    fn completed_split_keeps_raw_model_limits_untouched_when_validation_fails() {
+        let _key = crate::encryption::set_test_encryption_key([0x63; 32]);
+        for invalid in [
+            "model_limits.json",
+            SectionId::ModelPolicy.descriptor().file_name,
+            SECTION_LAYOUT_FILE,
+            crate::credential_migration::SECTION_LAYOUT_COMPLETION_FILE,
+        ] {
+            let dir = TempDir::new().unwrap();
+            drop(ConfigFacade::open_or_migrate(dir.path()).unwrap());
+            let path = dir.path().join("model_limits.json");
+            let limits = if invalid == "model_limits.json" {
+                json!([{"model_pattern": "missing-context-limit"}])
+            } else {
+                json!([{"model_pattern": "valid-limit", "max_context_tokens": 48_000}])
+            };
+            write_json(&path, &limits);
+            if invalid != "model_limits.json" {
+                std::fs::write(dir.path().join(invalid), b"invalid section evidence").unwrap();
+            }
+            let manual_bytes = std::fs::read(&path).unwrap();
+            assert!(
+                ConfigFacade::open_or_migrate(dir.path()).is_err(),
+                "{invalid}"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), manual_bytes, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn repeated_raw_model_limits_never_reuse_a_published_revision() {
+        let _key = crate::encryption::set_test_encryption_key([0x63; 32]);
+        for prior_update in ["fresh", "managed save", "live reload"] {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("model_limits.json");
+            let facade = ConfigFacade::open_or_migrate(dir.path()).unwrap();
+            let section = &facade.registry().model_limits;
+            if prior_update == "managed save" {
+                section
+                    .commit(
+                        section.snapshot().revision,
+                        ModelLimitsSection(vec![json!({
+                            "model_pattern": "managed-model",
+                            "max_context_tokens": 32_000
+                        })]),
+                    )
+                    .unwrap();
+            }
+            if prior_update == "live reload" {
+                for max_context_tokens in [24_000, 32_000, 40_000] {
+                    write_json(
+                        &path,
+                        &json!([{
+                            "model_pattern": "live-model",
+                            "max_context_tokens": max_context_tokens
+                        }]),
+                    );
+                    section.reload();
+                }
+            }
+            let mut last_revision = section.snapshot().revision;
+            drop(facade);
+
+            for max_context_tokens in [48_000, 64_000] {
+                let manual_limits = json!([{
+                    "model_pattern": "manually-configured-model",
+                    "max_context_tokens": max_context_tokens
+                }]);
+                write_json(&path, &manual_limits);
+                let facade = ConfigFacade::open_or_migrate(dir.path()).unwrap();
+                let section = &facade.registry().model_limits;
+                let snapshot = section.snapshot();
+                assert!(snapshot.revision > last_revision, "{prior_update}");
+                assert_eq!(
+                    serde_json::to_value(snapshot.data.as_ref()).unwrap(),
+                    manual_limits
+                );
+                assert!(matches!(
+                    section.commit(last_revision, ModelLimitsSection::default()),
+                    Err(crate::ConfigStoreError::Conflict { expected, actual })
+                        if expected == last_revision && actual == snapshot.revision
+                ));
+                last_revision = snapshot.revision;
+            }
+        }
+    }
+
+    #[test]
+    fn unchanged_versioned_model_limits_save_keeps_predecessor_in_backup() {
+        let _key = crate::encryption::set_test_encryption_key([0x63; 32]);
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("model_limits.json");
+        let facade = ConfigFacade::open_or_migrate(dir.path()).unwrap();
+        let section = &facade.registry().model_limits;
+        let snapshot = section.snapshot();
+        let previous: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+
+        section
+            .commit(snapshot.revision, snapshot.data.as_ref().clone())
+            .unwrap();
+
+        let backup: Value = serde_json::from_slice(
+            &std::fs::read(dir.path().join("model_limits.json.bak")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(backup, previous);
+        assert!(section.snapshot().revision > snapshot.revision);
+    }
+
+    #[test]
+    fn invalid_reconciliation_record_blocks_raw_model_limits_normalization() {
+        let _key = crate::encryption::set_test_encryption_key([0x63; 32]);
+        let dir = TempDir::new().unwrap();
+        drop(ConfigFacade::open_or_migrate(dir.path()).unwrap());
+        write_json(
+            &dir.path().join("config.json"),
+            &json!({"server": {"port": 24571}}),
+        );
+        reconcile_reappeared_legacy_root(dir.path())
+            .unwrap()
+            .unwrap();
+
+        let evidence_path = dir
+            .path()
+            .join(crate::credential_migration::SECTION_LAYOUT_COMPLETION_FILE);
+        let mut ledger: Value =
+            serde_json::from_slice(&std::fs::read(&evidence_path).unwrap()).unwrap();
+        assert!(ledger["legacy_root_reconciliation"].is_object());
+        ledger["legacy_root_reconciliation"]["version"] = json!(u32::MAX);
+        write_json(&evidence_path, &ledger);
+        let path = dir.path().join("model_limits.json");
+        write_json(
+            &path,
+            &json!([{"model_pattern": "valid-limit", "max_context_tokens": 48_000}]),
+        );
+        let raw_bytes = std::fs::read(&path).unwrap();
+
+        assert!(ConfigFacade::open_or_migrate(dir.path()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), raw_bytes);
     }
 
     #[test]
@@ -14481,7 +14718,10 @@ pub fn completed_layout_allows_legacy_root_reconciliation(
         Ok(completion) => completion,
         Err(_) => return Ok(false),
     };
-    if !current_members_satisfy_completion(data_dir, &completion)? {
+    if !matches!(
+        check_section_layout_members(data_dir, &completion, false)?,
+        SectionLayoutMembers::Valid
+    ) {
         return Ok(false);
     }
     crate::credential_migration::section_layout_allows_legacy_root_reconciliation(

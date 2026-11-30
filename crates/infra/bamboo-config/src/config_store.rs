@@ -508,6 +508,7 @@ pub struct AtomicJsonStore<T> {
     file: AtomicFileStore,
     schema_version: u32,
     raw_validator: Option<RawDataValidator>,
+    preserve_normalized_backup_revision: bool,
     _marker: std::marker::PhantomData<T>,
 }
 
@@ -545,6 +546,7 @@ where
             file: AtomicFileStore::new(path),
             schema_version,
             raw_validator: None,
+            preserve_normalized_backup_revision: false,
             _marker: std::marker::PhantomData,
         }
     }
@@ -561,6 +563,11 @@ where
         F: Fn(&serde_json::Value) -> Result<(), String> + Send + Sync + 'static,
     {
         self.raw_validator = Some(RawDataValidator(Arc::new(validate)));
+        self
+    }
+
+    pub(crate) fn preserve_normalized_backup_revision(mut self) -> Self {
+        self.preserve_normalized_backup_revision = true;
         self
     }
 
@@ -592,6 +599,41 @@ where
     {
         let _lock = self.file.lock()?;
         self.load_validated_compatible_locked(&validate)
+    }
+
+    /// Normalize an already-validated raw primary against the exact bytes
+    /// observed during completed layout recovery.
+    pub(crate) fn normalize_unversioned_primary<F>(
+        &self,
+        expected_primary: &[u8],
+        minimum_revision: u64,
+        validate: F,
+    ) -> ConfigStoreResult<()>
+    where
+        F: Fn(&T) -> Result<(), String>,
+    {
+        let _lock = self.file.lock()?;
+        if crate::credential_migration::read_section_attestation_target(self.path())?.as_deref()
+            != Some(expected_primary)
+        {
+            return Err(ConfigStoreError::Validation(
+                "section changed while normalizing an unversioned primary".to_string(),
+            ));
+        }
+        let document = self.read_compatible_document_bytes(expected_primary)?;
+        validate(&document.data).map_err(ConfigStoreError::Validation)?;
+        // A raw primary can have replaced the managed save immediately after
+        // the newest recorded backup. Reserve that otherwise unobservable
+        // generation before assigning a revision to the imported contents.
+        let observed_floor = self
+            .observed_section_revision_locked()?
+            .map_or(minimum_revision, |backup| {
+                minimum_revision.max(backup.saturating_add(1))
+            });
+        let revision = observed_floor.checked_add(1).ok_or_else(|| {
+            ConfigStoreError::Validation("revision counter exhausted".to_string())
+        })?;
+        self.commit_document_locked(revision, document.data, true)
     }
 
     fn load_validated_compatible_locked<F>(
@@ -1075,7 +1117,11 @@ where
     /// JSON are ignored so arbitrary garbage cannot manufacture a revision
     /// floor during backup recovery.
     fn observed_revision_floor_locked(&self) -> ConfigStoreResult<u64> {
-        let mut floor = 0;
+        Ok(self.observed_section_revision_locked()?.unwrap_or(0))
+    }
+
+    fn observed_section_revision_locked(&self) -> ConfigStoreResult<Option<u64>> {
+        let mut floor = None;
         for path in std::iter::once(self.path().to_path_buf()).chain(
             (0..self.file.backup_generations).map(|generation| self.file.backup_path(generation)),
         ) {
@@ -1084,9 +1130,7 @@ where
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error.into()),
             };
-            if let Some(revision) = structurally_observed_revision(&bytes) {
-                floor = floor.max(revision);
-            }
+            floor = floor.max(structurally_observed_revision(&bytes));
         }
         Ok(floor)
     }
@@ -1121,6 +1165,16 @@ where
             } else {
                 self.read_document_bytes(previous)?
             };
+            if allow_unversioned_backup
+                && self.preserve_normalized_backup_revision
+                && structurally_observed_revision(previous).is_none()
+                && serde_json::to_value(&parsed.data)? == document.data
+            {
+                // The normalized document contains precisely the previous
+                // data. Retain its issued revision in the ordinary backup
+                // instead of recording the raw representation as revision zero.
+                return Ok(bytes.clone());
+            }
             Ok(serde_json::to_vec_pretty(&parsed)?)
         })?;
         Ok(())

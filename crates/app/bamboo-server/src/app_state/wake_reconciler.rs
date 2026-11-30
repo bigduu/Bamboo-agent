@@ -4,14 +4,17 @@
 use bamboo_engine::session_app::child_completion_coordinator::ChildCompletionCoordinator;
 use std::{
     cmp::Reverse,
-    collections::{BinaryHeap, HashMap},
+    collections::{BinaryHeap, HashMap, HashSet},
     sync::Arc,
     time::Duration,
 };
 
 use bamboo_domain::{SessionKind, Storage};
 use bamboo_engine::{session_activation::SessionWakeReconcileResult, SessionActivationRouter};
-use bamboo_storage::SessionStoreV2;
+use bamboo_storage::{
+    v2::{TerminalRecoveryCandidate, TerminalRecoveryVersion},
+    SessionStoreV2,
+};
 use chrono::{DateTime, Utc};
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
@@ -24,26 +27,45 @@ const MAX_INSPECTIONS_PER_TICK: usize = 32;
 const RESERVED_INDEX_INSPECTIONS: usize = MAX_INSPECTIONS_PER_TICK / 2;
 const STARTUP_INLINE_BUDGET: usize = MAX_INSPECTIONS_PER_TICK;
 
-/// One immutable cutoff covers the initial and later paced passes. Revisit old
-/// terminal records regardless of age/index label. Live recovery uses this
-/// fixed pre-startup cutoff; a trusted terminal fact needs no death inference.
-/// Neither lane depends on Session version migration.
+/// The cutoff stays fixed across paced passes. Quiescent evidence leaves the
+/// strict recovery path until the corresponding physical files change.
 struct TerminalRecovery {
     store: Arc<SessionStoreV2>,
     cutoff: DateTime<Utc>,
     cache: Option<bamboo_engine::SessionCache>,
     goal_resume: Option<Arc<ChildCompletionCoordinator>>,
+    settled: HashMap<String, Box<TerminalRecoveryVersion>>,
 }
 
 impl TerminalRecovery {
-    async fn inspect(&self, target: &str) {
-        if self.store.get_index_entry(target).await.is_none() {
-            return;
+    /// Returns whether to run the existing locked Inbox readiness check.
+    async fn inspect(&mut self, target: &str) -> bool {
+        let Some(entry) = self.store.get_index_entry(target).await else {
+            self.settled.remove(target);
+            return true;
+        };
+        let candidates = self.store.recovery_candidates(&entry).await;
+        let TerminalRecoveryCandidate::Inspect(version) = candidates.terminal else {
+            self.settled.remove(target);
+            return candidates.inbox;
+        };
+        if version
+            .as_ref()
+            .is_some_and(|version| self.settled.get(target) == Some(version))
+        {
+            return candidates.inbox;
         }
+        self.settled.remove(target);
+        tracing::trace!(
+            session_id = target,
+            "Loading Session for strict terminal recovery"
+        );
         let result = async {
             let Some(expected) = self.store.load_session(target).await? else {
-                return Ok(());
+                return Ok(false);
             };
+            let same_lifetime =
+                expected.created_at == entry.created_at && expected.kind == entry.kind;
             let cache = self.cache.clone();
             let selected = expected.clone();
             let reconciled = self
@@ -71,15 +93,29 @@ impl TerminalRecovery {
             if reconciled.is_none() {
                 self.try_resume_goal(&expected).await?;
             }
-            Ok::<_, std::io::Error>(())
+            Ok::<_, std::io::Error>(same_lifetime)
         }
         .await;
-        if let Err(error) = result {
-            // The bounded index sweep retries with the same cutoff. Neither a
-            // failed/uncertain write nor an absent local runner publishes a
-            // completion, changes Inbox eligibility or grants a Worker proof.
-            tracing::warn!(session_id = %target, %error, "Session terminal reconciliation unconfirmed; retained for paced retry");
+        match result {
+            Ok(true) => {
+                if let Some(version) = version {
+                    if let Some(current) = self.store.get_index_entry(target).await {
+                        // Never park work based on a mix of pre- and post-write
+                        // versions, or when a different process published a successor.
+                        if matches!(self.store.recovery_candidates(&current).await.terminal,
+                            TerminalRecoveryCandidate::Inspect(Some(after)) if after == version)
+                        {
+                            self.settled.insert(target.into(), version);
+                        }
+                    }
+                }
+            }
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(session_id = %target, %error, "Session terminal reconciliation unconfirmed; retained for paced retry");
+            }
         }
+        true
     }
 
     async fn try_resume_goal(&self, session: &bamboo_domain::Session) -> std::io::Result<()> {
@@ -152,6 +188,20 @@ async fn wake_once(
                 WakeError::Blocked(error.to_string())
             }
         })
+}
+
+async fn reconcile_candidate(
+    terminal: &mut TerminalRecovery,
+    activation: &SessionActivationRouter,
+    target: &str,
+) -> Result<SessionWakeReconcileResult, WakeError> {
+    if !terminal.inspect(target).await {
+        return Ok(SessionWakeReconcileResult {
+            disposition: None,
+            next_due_at: None,
+        });
+    }
+    wake_once(target, activation, Utc::now()).await
 }
 
 #[derive(Default)]
@@ -250,7 +300,7 @@ fn spawn_periodic(
     mut schedule: WakeSchedule,
     initial_ids: Vec<String>,
     services: Option<HostWakeServices>,
-    terminal: TerminalRecovery,
+    mut terminal: TerminalRecovery,
 ) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(SCAN_TICK);
@@ -276,6 +326,10 @@ fn spawn_periodic(
                     .into_iter()
                     .map(|entry| entry.id)
                     .collect();
+                let indexed: HashSet<_> = ids.iter().map(String::as_str).collect();
+                terminal
+                    .settled
+                    .retain(|id, _| indexed.contains(id.as_str()));
                 cursor = 0;
                 next_refresh = tokio::time::Instant::now() + INDEX_REFRESH_INTERVAL;
             }
@@ -285,8 +339,8 @@ fn spawn_periodic(
                     break;
                 };
                 budget -= 1;
-                terminal.inspect(&target).await;
-                let outcome = wake_once(&target, activation.as_ref(), now).await;
+                let outcome =
+                    reconcile_candidate(&mut terminal, activation.as_ref(), &target).await;
                 schedule.observe(target, outcome, now);
             }
             let mut examined = 0;
@@ -298,8 +352,7 @@ fn spawn_periodic(
                     continue;
                 }
                 budget -= 1;
-                terminal.inspect(target).await;
-                let outcome = wake_once(target, activation.as_ref(), now).await;
+                let outcome = reconcile_candidate(&mut terminal, activation.as_ref(), target).await;
                 schedule.observe(target.clone(), outcome, now);
             }
             if initial_sweep_pending && cursor >= ids.len() {
@@ -355,13 +408,14 @@ async fn reconcile_startup_inner(
     services: Option<HostWakeServices>,
     cache: Option<bamboo_engine::SessionCache>,
 ) -> WakeReport {
-    let terminal = TerminalRecovery {
+    let mut terminal = TerminalRecovery {
         store: store.clone(),
         cutoff: Utc::now(),
         cache,
         goal_resume: services
             .as_ref()
             .map(|services| services.goal_resume.clone()),
+        settled: HashMap::new(),
     };
     let mut report = WakeReport::default();
     let mut schedule = WakeSchedule::default();
@@ -373,9 +427,8 @@ async fn reconcile_startup_inner(
             continue;
         }
         report.checked += 1;
-        terminal.inspect(&entry.id).await;
+        let outcome = reconcile_candidate(&mut terminal, activation.as_ref(), &entry.id).await;
         let now = Utc::now();
-        let outcome = wake_once(&entry.id, activation.as_ref(), now).await;
         match &outcome {
             Ok(result) if result.disposition.is_some() => report.attempted += 1,
             Ok(_) => {}
@@ -483,6 +536,264 @@ mod tests {
         });
         router.set_spawner(spawner.clone()).await;
         (router, spawner)
+    }
+
+    #[tokio::test]
+    async fn settled_history_is_skipped_and_a_later_inbox_still_wakes() {
+        use bamboo_domain::{ActorActivationClaim, ActorActivationFinish, ActorDirectoryPort};
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(SessionStoreV2::new(directory.path().into()).await.unwrap());
+        let archive = bamboo_domain::Session::new("archived-root", "model");
+        store.save_session(&archive).await.unwrap();
+        let inbox = Arc::new(FileSessionInbox::new(
+            store.clone(),
+            SessionInboxLimits::default(),
+        ));
+        let (router, spawner) = router(inbox.clone(), false).await;
+        let mut recovery = TerminalRecovery {
+            store: store.clone(),
+            cutoff: Utc::now(),
+            cache: None,
+            goal_resume: None,
+            settled: HashMap::new(),
+        };
+        assert!(!recovery.inspect(&archive.id).await);
+        let root = directory.path().join("sessions").join(&archive.id);
+        assert!(!root.join("inbox").exists());
+        let now = Utc::now();
+        let activation = store
+            .claim_activation(&ActorActivationClaim {
+                actor_id: archive.id.clone(),
+                run_id: "historical-run".into(),
+                lease_owner: "historical-owner".into(),
+                lease_expires_at: now + chrono::Duration::minutes(1),
+                inbox_generation: 0,
+                placement_ref: None,
+                now,
+            })
+            .await
+            .unwrap();
+        store
+            .start_activation(&activation.fence(), now)
+            .await
+            .unwrap();
+        store
+            .finish_activation(&activation.fence(), now, ActorActivationFinish::Succeeded)
+            .await
+            .unwrap();
+
+        assert!(
+            recovery.inspect(&archive.id).await,
+            "validate the historical Actor once"
+        );
+        assert!(recovery.settled.contains_key(&archive.id));
+        assert!(!recovery.inspect(&archive.id).await);
+        assert!(!root.join("inbox").exists());
+
+        inbox
+            .deliver_with_activation_intent(
+                &SessionMessageEnvelope::user_input(&archive.id, "later input"),
+                SessionActivationPolicy::RespectSpecificWait,
+                None,
+            )
+            .await
+            .unwrap();
+        let Ok(result) = reconcile_candidate(&mut recovery, &router, &archive.id).await else {
+            panic!("the newly eligible Inbox should wake");
+        };
+        assert!(result.disposition.is_some());
+        assert_eq!(spawner.launches.load(Ordering::SeqCst), 1);
+        assert!(recovery.settled.contains_key(&archive.id));
+    }
+
+    const CRASH_FIXTURE_DIR: &str = "BAMBOO_TERMINAL_CANDIDATE_CRASH_DIR";
+    const CRASH_ROOT_ID: &str = "interrupted-root-finalization";
+
+    async fn pause_after_durable_root_finalization(directory: &std::path::Path) {
+        use bamboo_domain::{
+            ActorActivationClaim, ActorActivationStatus, ActorDirectoryPort, AgentRuntimeState,
+            RootActorRuntimeWrite, Session, SessionCallerReference, SessionMessageKind,
+            SessionMessageSource, SupervisorReference,
+        };
+        let store = Arc::new(SessionStoreV2::new(directory.into()).await.unwrap());
+        let mut root = Session::new(CRASH_ROOT_ID, "model");
+        root.agent_runtime_state = Some(AgentRuntimeState::new(&root.id));
+        root.set_last_run_status("running");
+        store.save_session(&root).await.unwrap();
+        let supervisor: SupervisorReference = (&store
+            .get_or_create_default_supervisor("model")
+            .await
+            .unwrap())
+            .into();
+        let source = store
+            .load_session(&supervisor.session_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let target = store
+            .inspect_supervisor_current_user_target(&supervisor, &root.id)
+            .await
+            .unwrap();
+        let operation = "terminal-candidate-crash";
+        let mut envelope = SessionMessageEnvelope::user_input(&root.id, "finish once");
+        envelope.id =
+            bamboo_domain::supervisor_current_user_message_id(&supervisor, &target, operation);
+        envelope.kind = SessionMessageKind::PeerMessage;
+        envelope.source = SessionMessageSource::Session {
+            session_id: supervisor.session_id.clone(),
+        };
+        envelope.correlation_id = Some(operation.into());
+        let inbox = Arc::new(FileSessionInbox::new(
+            store.clone(),
+            SessionInboxLimits::default(),
+        ));
+        let receipt = inbox
+            .deliver_supervisor_current_user_followup(
+                &SessionCallerReference::from(&source),
+                &supervisor,
+                &target,
+                &envelope,
+            )
+            .await
+            .unwrap();
+        let now = Utc::now();
+        let live = store
+            .claim_root_activation_observed(
+                &ActorActivationClaim {
+                    actor_id: root.id.clone(),
+                    run_id: "root-run-before-crash".into(),
+                    lease_owner: "crash-fixture-owner".into(),
+                    lease_expires_at: now + chrono::Duration::seconds(12),
+                    inbox_generation: 0,
+                    placement_ref: None,
+                    now,
+                },
+                &root,
+            )
+            .await
+            .unwrap();
+        store.start_activation(&live.fence(), now).await.unwrap();
+        let owner = RootActorRuntimeWrite {
+            fence: live.fence(),
+            created_at: root.created_at,
+            conversation_generation: root.conversation_generation_observation(),
+        };
+        let owned = store.bind_root_actor_inbox(&owner, inbox).unwrap();
+        let claim = owned
+            .claim_owned_receipt(
+                &root.id,
+                &receipt,
+                Some(&owner.fence.run_id),
+                &SessionInboxLeaseRequest {
+                    consumer: SessionInboxConsumerId::new(),
+                    now: Utc::now(),
+                    duration: chrono::Duration::seconds(8),
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        root.add_message(envelope.to_provider_message().unwrap());
+        root.session_inbox_admission_mut()
+            .record(receipt.id, receipt.generation);
+        store
+            .save_root_actor_input(&owner, &root, owned, &claim, Arc::new(|_| {}))
+            .await
+            .unwrap();
+        let mut final_main = store.load_session(&root.id).await.unwrap().unwrap();
+        final_main.set_last_run_status("completed");
+        final_main.synchronize_terminal_runtime_status();
+        store
+            .save_finalized_root_actor_runtime(&owner, &mut final_main, None, Arc::new(|_| {}))
+            .await
+            .unwrap();
+        let before = store.inspect_actor(&root.id).await.unwrap();
+        assert_eq!(
+            before.activation.as_ref().unwrap().status,
+            ActorActivationStatus::Running
+        );
+        let temp_marker = directory.join("crash-marker.tmp");
+        tokio::fs::write(&temp_marker, serde_json::to_vec(&before).unwrap())
+            .await
+            .unwrap();
+        tokio::fs::rename(&temp_marker, directory.join("crash-marker.json"))
+            .await
+            .unwrap();
+        std::future::pending::<()>().await;
+    }
+
+    #[tokio::test]
+    async fn restart_settles_root_after_main_commit_process_crash_without_launching() {
+        use bamboo_domain::{ActorActivationStatus, ActorDirectoryEntry, ActorDirectoryPort};
+        if let Some(path) = std::env::var_os(CRASH_FIXTURE_DIR) {
+            pause_after_durable_root_finalization(std::path::Path::new(&path)).await;
+            return;
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "app_state::wake_reconciler::tests::restart_settles_root_after_main_commit_process_crash_without_launching",
+                "--nocapture",
+            ])
+            .env(CRASH_FIXTURE_DIR, directory.path())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let marker = directory.path().join("crash-marker.json");
+        let before: ActorDirectoryEntry = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "fixture exited before Main commit"
+                );
+                match tokio::fs::read(&marker).await {
+                    Ok(bytes) => break serde_json::from_slice(&bytes).unwrap(),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    Err(error) => panic!("{error}"),
+                }
+            }
+        })
+        .await
+        .expect("fixture reached the durable Main boundary");
+        child.start_kill().unwrap();
+        assert!(!child.wait().await.unwrap().success());
+        let activation = before.activation.unwrap();
+        let main_path = directory
+            .path()
+            .join("sessions")
+            .join(CRASH_ROOT_ID)
+            .join("session.json");
+        let main_before = tokio::fs::read(&main_path).await.unwrap();
+        while Utc::now() <= activation.lease_expires_at {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        for _ in 0..2 {
+            let store = Arc::new(SessionStoreV2::new(directory.path().into()).await.unwrap());
+            let inbox = Arc::new(FileSessionInbox::new(
+                store.clone(),
+                SessionInboxLimits::default(),
+            ));
+            let (router, spawner) = router(inbox, false).await;
+            let cancellation = CancellationToken::new();
+            let report = reconcile_startup(store.clone(), router, cancellation.clone()).await;
+            cancellation.cancel();
+            assert_eq!(report.attempted, 0);
+            assert_eq!(spawner.reservations.load(Ordering::SeqCst), 0);
+            assert_eq!(spawner.launches.load(Ordering::SeqCst), 0);
+            let actor = store.inspect_actor(CRASH_ROOT_ID).await.unwrap();
+            assert_eq!(actor.revision, before.revision + 1);
+            let repaired = actor.activation.unwrap();
+            assert_eq!(repaired.status, ActorActivationStatus::Succeeded);
+            assert_eq!(repaired.fence(), activation.fence());
+            let root = store.load_session(CRASH_ROOT_ID).await.unwrap().unwrap();
+            assert_eq!(root.last_run_status().as_deref(), Some("completed"));
+            assert_eq!(tokio::fs::read(&main_path).await.unwrap(), main_before);
+        }
     }
 
     #[tokio::test]
@@ -609,11 +920,12 @@ mod tests {
         assert_eq!(report.attempted, 0);
         assert_eq!(spawner.launches.load(Ordering::SeqCst), 0);
         shutdown.cancel();
-        let replay = TerminalRecovery {
+        let mut replay = TerminalRecovery {
             store: reopened.clone(),
             cutoff: Utc::now() - chrono::Duration::hours(1),
             cache: Some(cache.clone()),
             goal_resume: None,
+            settled: HashMap::new(),
         };
         for (id, typed, main, directory) in evidence {
             let repaired = reopened.load_session(&id).await.unwrap().unwrap();
