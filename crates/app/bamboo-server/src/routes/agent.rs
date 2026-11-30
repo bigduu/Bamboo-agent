@@ -236,6 +236,10 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
             web::get().to(agent::browser::screenshot),
         )
         .route("/chat", web::post().to(agent::chat::handler))
+        .route(
+            "/chat/recover",
+            web::post().to(agent::chat::recover_first_chat),
+        )
         .service(agent::draft_completion::resource())
         .service(agent::side_chat::routes())
         .route(

@@ -31,8 +31,8 @@ const MAX_CACHED_RESPONSE_BYTES: usize = 256 * 1_024;
 
 #[derive(Clone)]
 pub(crate) struct PreparedMutationIdempotency {
-    key_digest: String,
-    payload_fingerprint: String,
+    pub(crate) key_digest: String,
+    pub(crate) payload_fingerprint: String,
 }
 
 #[derive(Serialize)]
@@ -94,7 +94,7 @@ fn invalid_key_response(message: &str) -> HttpResponse {
     }))
 }
 
-fn conflict_response() -> HttpResponse {
+pub(crate) fn conflict_response() -> HttpResponse {
     HttpResponse::Conflict().json(serde_json::json!({
         "error": {
             "type": "api_error",
@@ -227,11 +227,34 @@ impl MutationIdempotencyStore {
         }
     }
 
-    /// Run an idempotent mutation or replay the first completed response.
-    ///
-    /// The per-key mutex remains held through the operation and cache commit.
-    /// Cancellation drops the guard without writing a receipt, allowing the
-    /// next retry to become the owner instead of waiting forever.
+    /// Share the in-process key with ordinary chat, while the durable
+    /// operation owns replay and can reconcile a transient failure on retry.
+    pub(crate) async fn execute_durable<F, Fut>(
+        self: &Arc<Self>,
+        prepared: &PreparedMutationIdempotency,
+        operation: F,
+    ) -> HttpResponse
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = HttpResponse>,
+    {
+        let _guard = self.lock_key(&prepared.key_digest).await;
+        {
+            let mut cache = self.entries.lock().await;
+            cache.prune_expired(Instant::now());
+            if cache
+                .entries
+                .get(&prepared.key_digest)
+                .is_some_and(|entry| entry.payload_fingerprint != prepared.payload_fingerprint)
+            {
+                return conflict_response();
+            }
+        }
+        operation().await
+    }
+
+    /// Hold the per-key mutex through execution and response caching.
+    /// Cancellation before the cache commit allows the next retry to take ownership.
     pub(crate) async fn execute<F, Fut>(
         self: &Arc<Self>,
         prepared: PreparedMutationIdempotency,

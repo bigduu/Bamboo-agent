@@ -220,6 +220,94 @@ impl Drop for Host {
     }
 }
 
+#[actix_web::test]
+async fn first_chat_exact_receipt_survives_host_process_loss() {
+    let home = tempfile::tempdir().unwrap();
+    let client = reqwest::Client::builder().timeout(WAIT).build().unwrap();
+    let payloads = [
+        (
+            "first-chat-native",
+            json!({"message":"plain first input","model":"chat-model"}),
+        ),
+        (
+            "first-chat-references",
+            json!({"message":"first input with references","model":"chat-model","thread_id":"first-chat-thread"}),
+        ),
+        (
+            "first-chat-explicit",
+            json!({"message":"first input with caller ID","model":"chat-model","message_id":"first-chat-caller-input"}),
+        ),
+    ];
+    let post = |base: &str, key: &str, payload: &Value| {
+        client
+            .post(format!("{base}/chat"))
+            .header("Idempotency-Key", key)
+            .json(payload)
+            .send()
+    };
+    let mut first = Host::start(home.path(), false).await;
+    let initial_index_size = SessionStoreV2::new(home.path().into())
+        .await
+        .unwrap()
+        .list_index_entries()
+        .await
+        .len();
+    let mut receipts = Vec::new();
+    for (key, payload) in &payloads {
+        let response = post(&first.base, key, payload).await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::CREATED, "{key}");
+        let receipt = response.json::<Value>().await.unwrap();
+        assert!(receipt["message_id"].as_str().is_some());
+        assert_eq!(receipt["ingress_seq"], 1);
+        receipts.push(receipt);
+    }
+    assert_eq!(receipts[2]["message_id"], "first-chat-caller-input");
+    let delayed_key = "first-chat-late-original";
+    let delayed = json!({"message":"recovery wins before this request","model":"chat-model"});
+    let negative = client
+        .post(format!("{}/chat/recover", first.base))
+        .header("Idempotency-Key", delayed_key)
+        .json(&delayed)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(negative.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        negative.json::<Value>().await.unwrap()["status"],
+        "not_admitted"
+    );
+    first.stop().await;
+
+    let mut restarted = Host::start(home.path(), false).await;
+    let storage = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let inbox = FileSessionInbox::new(storage.clone(), Default::default());
+    let index_size = storage.list_index_entries().await.len();
+    assert_eq!(index_size, initial_index_size + payloads.len());
+    let late = post(&restarted.base, delayed_key, &delayed).await.unwrap();
+    assert_eq!(late.status(), reqwest::StatusCode::CONFLICT);
+    assert_eq!(
+        late.json::<Value>().await.unwrap()["error"]["code"],
+        "first_chat_not_admitted"
+    );
+    for ((key, payload), receipt) in payloads.iter().zip(receipts) {
+        let (a, b) = tokio::try_join!(
+            post(&restarted.base, key, payload),
+            post(&restarted.base, key, payload),
+        )
+        .unwrap();
+        let id = receipt["session_id"].as_str().unwrap();
+        for replay in [a, b] {
+            assert_eq!(replay.status(), reqwest::StatusCode::CREATED, "{key}");
+            assert_eq!(replay.json::<Value>().await.unwrap(), receipt);
+        }
+        assert!(storage.load_session(id).await.unwrap().is_some());
+        assert_eq!(inbox.inspect(id).await.unwrap().pending, 1);
+    }
+    restarted.stop().await;
+    let reopened = SessionStoreV2::new(home.path().into()).await.unwrap();
+    assert_eq!(reopened.list_index_entries().await.len(), index_size);
+}
+
 fn recovery_diagnostics(home: &Path, host: &mut Host, provider_calls: usize) -> String {
     let directory = home.join("sessions").join(ROOT);
     let mut state = serde_json::Map::new();
