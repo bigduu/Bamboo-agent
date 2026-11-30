@@ -330,7 +330,10 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #1870 stays in the default agent-core (CLI) and packages-4 (Config) owners.
 // #3349 keeps cross-store child counts in default Storage packages-0 and
 // Session detail HTTP coverage in server-handlers. Additive cases stay unchanged.
-const FEATURE_SOURCE_SHA256 = "861cb2de973d5011d560fa8fd63cc022611b59c3b37c455221a22f6749f0479d";
+// #1332 keeps first-chat admission in server-chat and real Host process
+// coverage in ordinary_root_owned_inbox_restart (server-tests-1). The Inbox
+// receipt observer and all new cases are available in the default configuration.
+const FEATURE_SOURCE_SHA256 = "1d504e65bce5ce024b76f4186b37193a987088f615d6c391fb256d0e71cbea20";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

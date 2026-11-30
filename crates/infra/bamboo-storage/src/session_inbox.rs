@@ -114,11 +114,10 @@ struct StoredInboxReceipt {
     lease: Option<StoredLease>,
 }
 
-/// Strictly parsed physical ACK proof for a supervised Root input. Unknown or
-/// repeated fields fail closed rather than being folded into a JSON Value.
+/// Strictly parsed physical ACK proof. Unknown or repeated fields fail closed.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RootOutcomeInputReceipt<'a> {
+struct AdmittedInputReceipt<'a> {
     id: SessionMessageId,
     generation: u64,
     semantic_digest: String,
@@ -867,6 +866,96 @@ impl FileSessionInbox {
             .get_or_init(|| (handoff, presentation));
     }
 
+    /// Recover the identity of a previously submitted User input without
+    /// claiming it or requesting activation. The caller durably bound the
+    /// requested input ID to the post-hook payload before queue admission.
+    pub fn user_input_digest(
+        envelope: &SessionMessageEnvelope,
+    ) -> Result<String, SessionInboxError> {
+        if envelope.kind != bamboo_domain::SessionMessageKind::UserInput
+            || envelope.source != SessionMessageSource::User
+        {
+            return Err(SessionInboxError::InvalidClaim(
+                "expected a User input".into(),
+            ));
+        }
+        Self::semantic_digest(envelope)
+    }
+
+    /// Read the exact receipt for a prepared User input from the canonical Inbox.
+    pub async fn observe_user_input_receipt(
+        &self,
+        target_session_id: &str,
+        input_id: &SessionMessageId,
+        input_digest: &str,
+    ) -> Result<Option<SessionInboxReceipt>, SessionInboxError> {
+        let (dir, filesystem) = self.owned_filesystem(target_session_id).await?;
+        let mode = ReceiptLookupMode::ObserverProof {
+            max_bytes: self.max_transport_bytes(),
+            anchor: &dir,
+        };
+        let storage_error = |error: std::io::Error| SessionInboxError::Storage(error.to_string());
+        let admitted = Self::admitted_path(&dir, input_id);
+        match Self::read_receipt_bytes_retaining(&admitted, mode, Some(&filesystem)).await {
+            Ok(bytes) => {
+                let receipt: AdmittedInputReceipt<'_> = serde_json::from_slice(&bytes)
+                    .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+                if receipt.id == *input_id
+                    && receipt.generation > 0
+                    && receipt.semantic_digest == input_digest
+                {
+                    return Ok(Some(SessionInboxReceipt {
+                        id: input_id.clone(),
+                        generation: receipt.generation,
+                    }));
+                }
+                return Err(SessionInboxError::InvalidClaim(
+                    "the admitted input receipt has a different identity".into(),
+                ));
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(storage_error(error)),
+        }
+        for queue in ["new", "cur", "cancelled", "dead"] {
+            for (generation, _, path) in
+                Self::queue_entries(&dir, queue, Some(&filesystem), false).await?
+            {
+                let bytes = Self::read_receipt_bytes_retaining(&path, mode, Some(&filesystem))
+                    .await
+                    .map_err(storage_error)?;
+                let (wrapper, lease) = Self::decode_owned_wrapper(&bytes)?;
+                if wrapper.kind != InboxKind::SessionEnvelope {
+                    continue;
+                }
+                let envelope: SessionMessageEnvelope = serde_json::from_value(wrapper.body)
+                    .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+                if envelope.id == *input_id {
+                    if lease.is_some() && !Self::owned_enabled(&dir).await? {
+                        return Err(SessionInboxError::InvalidClaim(
+                            "owned lease requires v3 watermarks".into(),
+                        ));
+                    }
+                    if envelope.target_session_id != target_session_id
+                        || generation == 0
+                        || Self::user_input_digest(&envelope)? != input_digest
+                    {
+                        return Err(SessionInboxError::InvalidClaim(
+                            "the queued input receipt has a different identity".into(),
+                        ));
+                    }
+                    envelope
+                        .validate()
+                        .map_err(|error| SessionInboxError::InvalidClaim(error.to_string()))?;
+                    return Ok(Some(SessionInboxReceipt {
+                        id: input_id.clone(),
+                        generation,
+                    }));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Verify an exact permanent RuntimeInstruction ACK. Queued or claimed
     /// envelopes cannot prove that the recipient admitted the instruction.
     pub async fn verify_admitted_runtime_instruction(
@@ -953,7 +1042,7 @@ impl FileSessionInbox {
         )
         .await
         .map_err(|_| invalid("Root outcome input ACK is unreadable"))?;
-        let receipt: RootOutcomeInputReceipt<'_> = serde_json::from_slice(&bytes)
+        let receipt: AdmittedInputReceipt<'_> = serde_json::from_slice(&bytes)
             .map_err(|_| invalid("Root outcome input ACK is invalid"))?;
         let _admitted_at = receipt.admitted_at;
         let lease = receipt
@@ -3114,7 +3203,7 @@ impl FileSessionInbox {
         match read {
             Ok(bytes) => {
                 if matches!(mode, ReceiptLookupMode::ObserverProof { .. }) {
-                    let receipt: RootOutcomeInputReceipt<'_> = serde_json::from_slice(&bytes)
+                    let receipt: AdmittedInputReceipt<'_> = serde_json::from_slice(&bytes)
                         .map_err(|_| {
                             SessionInboxError::InvalidClaim("invalid admitted proof".into())
                         })?;
@@ -5869,7 +5958,7 @@ mod tests {
             let receipt = format!(
                 r#"{{"id":"input","generation":1,"semantic_digest":"digest","admitted_at":"2026-10-29T00:00:00Z","session_inbox_lease":{lease}}}"#
             );
-            let receipt: RootOutcomeInputReceipt<'_> = serde_json::from_str(&receipt).unwrap();
+            let receipt: AdmittedInputReceipt<'_> = serde_json::from_str(&receipt).unwrap();
             StoredLease::from_raw(receipt.session_inbox_lease.unwrap()).is_ok()
         };
         assert!(parse(lease));
