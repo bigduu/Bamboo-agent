@@ -1,5 +1,6 @@
 //! SQLite authority for the derived V2 session list. The JSON file is an idle
 //! snapshot for readers that consume the legacy index format.
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -582,6 +583,59 @@ impl SessionListIndex {
             .await
     }
 
+    /// Read a small lexical range from the existing catalog key.
+    pub(super) async fn ordered_ids_after(
+        &self,
+        after: &str,
+        limit: usize,
+    ) -> io::Result<Vec<String>> {
+        let after = after.to_owned();
+        let limit = i64::try_from(limit).map_err(io::Error::other)?;
+        self.database
+            .run(move |state| {
+                let mut query = state
+                    .connection
+                    .prepare_cached(
+                        "SELECT id FROM index_entries WHERE id > ?1 ORDER BY id LIMIT ?2",
+                    )
+                    .map_err(sql)?;
+                let rows = query
+                    .query_map(params![after, limit], |row| row.get::<_, String>(0))
+                    .map_err(sql)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>().map_err(sql)
+            })
+            .await
+    }
+
+    pub(super) async fn ordered_id_bounds(&self) -> io::Result<(i64, Option<String>)> {
+        self.database
+            .run(|state| {
+                state
+                    .connection
+                    .query_row(
+                        "SELECT generation, (SELECT MAX(id) FROM index_entries)
+                         FROM index_metadata WHERE id = 1",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .map_err(sql)
+            })
+            .await
+    }
+
+    pub(super) async fn location_ids(&self) -> io::Result<HashSet<String>> {
+        self.database
+            .run(|state| {
+                let mut query = state
+                    .connection
+                    .prepare_cached("SELECT id FROM index_entries")
+                    .map_err(sql)?;
+                let rows = query.query_map([], |row| row.get(0)).map_err(sql)?;
+                rows.collect::<rusqlite::Result<HashSet<_>>>().map_err(sql)
+            })
+            .await
+    }
+
     /// Publish display and activity fields with an existing, unchanged
     /// placement. Only membership and placement changes need a WAL commit.
     pub async fn publish_existing(
@@ -1107,6 +1161,53 @@ mod tests {
         assert_eq!(std::fs::read(backup.path().join(DATABASE_FILE))?, damaged);
         assert!(!path.join(RECOVERY_DIRECTORY).exists());
         recovered.flush_search_index().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn directory_catalog_ranges_cover_large_retained_child_sets() -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let (index, cache, _) = SessionListIndex::open(home.path()).await?;
+        index
+            .test_sql(
+                "BEGIN;
+                 WITH RECURSIVE child(number) AS (
+                     VALUES(0)
+                     UNION ALL SELECT number + 1 FROM child WHERE number < 49999
+                 ), location(id) AS (
+                     SELECT printf('retained-child-%05d', number) FROM child
+                 )
+                 INSERT INTO index_entries (id, payload)
+                 SELECT id, json_object(
+                     'id', id, 'kind', 'child',
+                     'rel_path', 'sessions/retained-root/children/' || id,
+                     'root_session_id', 'retained-root',
+                     'parent_session_id', 'retained-root',
+                     'spawn_depth', 1, 'created_at', '2026-01-01T00:00:00Z'
+                 ) FROM location;
+                 UPDATE index_metadata SET generation = generation + 1 WHERE id = 1;
+                 COMMIT;",
+            )
+            .await?;
+
+        let first = index.ordered_ids_after("", 64).await?;
+        assert_eq!(
+            first,
+            (0..64)
+                .map(|number| format!("retained-child-{number:05}"))
+                .collect::<Vec<_>>()
+        );
+        let last = index.ordered_ids_after("retained-child-49997", 64).await?;
+        assert_eq!(last, ["retained-child-49998", "retained-child-49999"]);
+        assert_eq!(
+            index.ordered_id_bounds().await?.1.as_deref(),
+            Some("retained-child-49999")
+        );
+        assert!(index
+            .ordered_ids_after("retained-child-49999", 64)
+            .await?
+            .is_empty());
+        assert!(cache.read().await.sessions.is_empty());
         Ok(())
     }
 
