@@ -20,6 +20,7 @@ const DEADLINE: Duration = Duration::from_secs(10);
 struct Latch {
     entered: bool,
     released: bool,
+    fail_readback: bool,
 }
 #[derive(Debug)]
 pub(super) struct TranscriptWriteHook {
@@ -66,10 +67,16 @@ impl TranscriptWriteHook {
         }
     }
     pub(super) fn before_readback(&self, path: &Path) -> io::Result<()> {
+        if std::mem::take(&mut self.latch.lock().unwrap().fail_readback) {
+            return Err(io::Error::other("injected transcript readback failure"));
+        }
         if self.corrupt_readback {
             std::fs::write(path, b"invalid readback")?;
         }
         Ok(())
+    }
+    pub(super) fn fail_next_readback(&self) {
+        self.latch.lock().unwrap().fail_readback = true;
     }
     pub(super) fn entered(&self) {
         let latch = self.latch.lock().unwrap();

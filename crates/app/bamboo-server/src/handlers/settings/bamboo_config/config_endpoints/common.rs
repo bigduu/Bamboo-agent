@@ -46,64 +46,35 @@ pub(super) async fn read_model_limits_file(app_data_dir: &Path) -> Result<Option
     }
 }
 
-pub(super) async fn write_model_limits_file(
-    app_data_dir: &Path,
-    value: Option<&Value>,
-) -> Result<(), AppError> {
-    let path = model_limits_file_path(app_data_dir);
-    if bamboo_config::modular_authority_boundary_present(app_data_dir)
+pub(super) fn write_model_limits_file(app_data_dir: &Path, value: Value) -> Result<(), AppError> {
+    let limits: Vec<ModelLimit> = serde_json::from_value(value)?;
+    let raw_limits = if limits.is_empty() {
+        None
+    } else {
+        // Matching today's default is still an explicit override.
+        Some(serde_json::to_vec_pretty(&limits)?)
+    };
+    if bamboo_config::replace_legacy_model_limits_if_current(app_data_dir, raw_limits.as_deref())
         .map_err(map_config_store_error)?
     {
-        let rows = match value {
-            Some(value) => {
-                let limits: Vec<ModelLimit> = serde_json::from_value(value.clone())?;
-                serde_json::to_value(limits)?
-                    .as_array()
-                    .cloned()
-                    .expect("model limits serialize as an array")
-            }
-            None => Vec::new(),
-        };
-        let data_dir = app_data_dir.to_path_buf();
-        tokio::task::spawn_blocking(move || {
-            let facade = bamboo_config::ConfigFacade::open_or_migrate(&data_dir)?;
-            let snapshot = facade.registry().model_limits.snapshot();
-            if snapshot.data.0 != rows {
-                facade
-                    .registry()
-                    .model_limits
-                    .commit(snapshot.revision, bamboo_config::ModelLimitsSection(rows))?;
-            }
-            Ok::<_, bamboo_config::ConfigStoreError>(())
-        })
-        .await
-        .map_err(|error| {
-            AppError::InternalError(anyhow::anyhow!(
-                "model limits persistence task failed: {error}"
-            ))
-        })?
-        .map_err(map_config_store_error)?;
         return Ok(());
     }
-    match value {
-        None => remove_file_if_exists(&path).await,
-        Some(value) => {
-            // Persist ALL user-provided overrides, including rows that happen to
-            // match the current global default. The previous diff-only design
-            // silently dropped rows matching the compile-time default, which made
-            // it impossible to explicitly pin a model whose real limit equals the
-            // default — and when the default later changed, those implicit
-            // settings were lost.
-            let limits: Vec<ModelLimit> = serde_json::from_value(value.clone())?;
 
-            if limits.is_empty() {
-                return remove_file_if_exists(&path).await;
-            }
-
-            let content = serde_json::to_string_pretty(&limits)?;
-            atomic_write(&path, content.as_bytes()).await
-        }
+    let rows = serde_json::to_value(limits)?
+        .as_array()
+        .cloned()
+        .expect("model limits serialize as an array");
+    let facade = bamboo_config::ConfigFacade::open_or_migrate(app_data_dir)
+        .map_err(map_config_store_error)?;
+    let snapshot = facade.registry().model_limits.snapshot();
+    if snapshot.data.0 != rows {
+        facade
+            .registry()
+            .model_limits
+            .commit(snapshot.revision, bamboo_config::ModelLimitsSection(rows))
+            .map_err(map_config_store_error)?;
     }
+    Ok(())
 }
 
 /// Compatibility writes must publish through the same section that the hosted
@@ -113,8 +84,21 @@ pub(super) async fn write_model_limits(
     value: &Value,
 ) -> Result<(), AppError> {
     if app_state.config_facade.is_none() {
-        let _io = app_state.config_io_lock.lock().await;
-        return write_model_limits_file(&app_state.app_data_dir, Some(value)).await;
+        let io = app_state.config_io_lock.clone().lock_owned().await;
+        let data_dir = app_state.app_data_dir.clone();
+        let value = value.clone();
+        // Retain write ownership until the physical operation ends, even when
+        // the request is cancelled while the blocking task is running.
+        return tokio::task::spawn_blocking(move || {
+            let _io = io;
+            write_model_limits_file(&data_dir, value)
+        })
+        .await
+        .map_err(|error| {
+            AppError::InternalError(anyhow::anyhow!(
+                "model limits persistence task failed: {error}"
+            ))
+        })?;
     }
     let limits: Vec<ModelLimit> = serde_json::from_value(value.clone())?;
     let rows = serde_json::to_value(limits)?
@@ -149,45 +133,6 @@ fn map_config_store_error(error: bamboo_config::ConfigStoreError) -> AppError {
             AppError::InternalError(anyhow::anyhow!("configuration watch failed: {error}"))
         }
     }
-}
-
-/// Write `bytes` to `path` atomically: write to a unique temp file in the same
-/// directory, fsync it, then rename over the target (rename is atomic on POSIX),
-/// and fsync the parent dir to persist the rename. A crash mid-write leaves the
-/// old file intact and a stray `.tmp.*` rather than a half-written, corrupt
-/// `model_limits.json` — parity with config.json's atomic write (#42).
-async fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
-    let tmp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4()));
-    {
-        let mut file = tokio::fs::File::create(&tmp)
-            .await
-            .map_err(AppError::StorageError)?;
-        tokio::io::AsyncWriteExt::write_all(&mut file, bytes)
-            .await
-            .map_err(AppError::StorageError)?;
-        file.sync_all().await.map_err(AppError::StorageError)?;
-    }
-    tokio::fs::rename(&tmp, path)
-        .await
-        .map_err(AppError::StorageError)?;
-    if let Some(parent) = path.parent() {
-        if let Ok(dir) = tokio::fs::File::open(parent).await {
-            let _ = dir.sync_all().await;
-        }
-    }
-    Ok(())
-}
-
-async fn remove_file_if_exists(path: &Path) -> Result<(), AppError> {
-    if tokio::fs::try_exists(path)
-        .await
-        .map_err(AppError::StorageError)?
-    {
-        tokio::fs::remove_file(path)
-            .await
-            .map_err(AppError::StorageError)?;
-    }
-    Ok(())
 }
 
 pub(super) fn take_model_limits_patch(patch_obj: &mut Map<String, Value>) -> Option<Value> {
@@ -248,19 +193,8 @@ mod tests {
         serde_json::to_value(v).unwrap()
     }
 
-    /// Concurrent writers replace model_limits.json while a reader hammers it.
-    /// Asserts the invariants the atomic temp+rename gives us: every read that
-    /// finds the file parses as complete/valid model_limits, the final file is
-    /// exactly one writer's internally-consistent payload, and no temp files
-    /// leak.
-    ///
-    /// NOTE: this is a concurrency + invariant smoke test, NOT a deterministic
-    /// torn-read reproducer. The `O_TRUNC`→write window a non-atomic
-    /// `tokio::fs::write` exposes is microsecond-scale and was empirically not
-    /// reliably hittable in-process here (even with ~1MB payloads + a tight
-    /// reader), so the reader assertion is best-effort. The atomicity itself is
-    /// guaranteed structurally by `atomic_write` (temp + fsync + rename), not by
-    /// this test racing the window.
+    /// A reader active during concurrent replacements sees complete payloads.
+    /// The final file belongs to one writer and no staging files remain.
     #[tokio::test]
     async fn concurrent_model_limits_writes_are_atomic_for_readers() {
         let dir = tempfile::tempdir().unwrap();
@@ -270,9 +204,7 @@ mod tests {
         const ROWS: u32 = 256; // ~25KB payload.
 
         // Seed a valid file so the reader always has something to read.
-        write_model_limits_file(&app_dir, Some(&limits(1, ROWS)))
-            .await
-            .unwrap();
+        write_model_limits_file(&app_dir, limits(1, ROWS)).unwrap();
 
         let stop = Arc::new(AtomicBool::new(false));
         let reader = {
@@ -296,11 +228,9 @@ mod tests {
         let mut handles = Vec::with_capacity(N as usize);
         for i in 2..2 + N {
             let app_dir = app_dir.clone();
-            handles.push(tokio::spawn(async move {
+            handles.push(tokio::task::spawn_blocking(move || {
                 for _ in 0..8 {
-                    write_model_limits_file(&app_dir, Some(&limits(i, ROWS)))
-                        .await
-                        .unwrap();
+                    write_model_limits_file(&app_dir, limits(i, ROWS)).unwrap();
                 }
             }));
         }

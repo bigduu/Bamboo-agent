@@ -334,6 +334,159 @@ async fn unowned_actor_claim_seed_then_confirmation_preserves_cursor_and_ack_ord
         .await
         .is_err());
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unowned_actor_claim_errors_follow_the_write_phase() {
+    let home = tempfile::tempdir().unwrap();
+    let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let parent = Session::new("readback-parent", "model");
+    let mut child = Session::new_child_of("readback-child", &parent, "model", "task");
+    child.add_message(Message::user("original task"));
+    store.save_session(&parent).await.unwrap();
+    store.save_session(&child).await.unwrap();
+    store.ensure_actor(&child.id).await.unwrap();
+    let inbox = crate::FileSessionInbox::new(store.clone(), SessionInboxLimits::default());
+    let envelope = SessionMessageEnvelope::user_input(&child.id, "new task input");
+    inbox
+        .deliver_with_activation_intent(
+            &envelope,
+            bamboo_domain::SessionActivationPolicy::RespectSpecificWait,
+            None,
+        )
+        .await
+        .unwrap();
+    let claim = inbox
+        .claim_for_turn(&child.id, 1, Some("readback-run"))
+        .await
+        .unwrap()
+        .remove(0);
+    let now = Utc::now();
+    let activation = store
+        .claim_activation(&ActorActivationClaim {
+            actor_id: child.id.clone(),
+            run_id: "readback-run".into(),
+            lease_owner: "local-worker".into(),
+            lease_expires_at: now + LeaseDuration::seconds(80),
+            inbox_generation: 0,
+            placement_ref: None,
+            now,
+        })
+        .await
+        .unwrap();
+    let fence = activation.fence();
+    store.start_activation(&fence, now).await.unwrap();
+    let request = |session: &Session| ActorClaimContextSeed {
+        fence: fence.clone(),
+        expected_created_at: session.created_at,
+        expected_conversation_generation: session.conversation_generation_observation(),
+        expected_messages: session.messages.clone(),
+        expected_provider_transcript: session.provider_transcript.clone(),
+        expected_admission: session.session_inbox_admission().cloned(),
+        claims: vec![claim.clone()],
+    };
+    let path = home
+        .path()
+        .join("sessions/readback-parent/children/readback-child/session.json");
+    let original = std::fs::read(&path).unwrap();
+    let before =
+        TranscriptWriteHook::install(&store, DurableWritePhase::BeforeReplace, true, false);
+    before.release();
+    let refused = store
+        .seed_actor_claim_context(inbox.clone(), request(&child))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        refused,
+        ActorInputCheckpointError::BeforePublication(_)
+    ));
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+
+    let hook = TranscriptWriteHook::install(&store, DurableWritePhase::AfterReplace, false, false);
+    let _release = Release(hook.clone());
+    let worker = {
+        let store = store.clone();
+        let inbox = inbox.clone();
+        let request = request(&child);
+        tokio::spawn(async move { store.seed_actor_claim_context(inbox, request).await })
+    };
+    hook.entered();
+    let replaced = std::fs::read(&path).unwrap();
+    assert_ne!(replaced, original);
+    let held = path.with_extension("test-readback-held");
+    std::fs::rename(&path, &held).unwrap();
+    hook.release();
+    let error = tokio::time::timeout(DEADLINE, worker)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    std::fs::rename(&held, &path).unwrap();
+    assert!(
+        matches!(&error, ActorInputCheckpointError::OutcomeUnconfirmed(cause)
+            if cause.kind() == io::ErrorKind::NotFound),
+        "{error:?}"
+    );
+
+    let reopened = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let durable = reopened.load_session(&child.id).await.unwrap().unwrap();
+    let inbox = crate::FileSessionInbox::new(reopened.clone(), SessionInboxLimits::default());
+    let replay = reopened
+        .seed_actor_claim_context(inbox.clone(), request(&durable))
+        .await
+        .unwrap();
+    assert_eq!(
+        replay
+            .messages
+            .iter()
+            .filter(|message| { bamboo_domain::is_matching_session_message(message, &envelope) })
+            .count(),
+        1
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), replaced);
+    assert!(!inbox.was_admitted(&child.id, &envelope.id).await.unwrap());
+    assert_eq!(inbox.inspect(&child.id).await.unwrap().claimed, 1);
+
+    let confirmation =
+        TranscriptWriteHook::install(&reopened, DurableWritePhase::AfterReplace, false, false);
+    confirmation.release();
+    confirmation.fail_next_readback();
+    let error = reopened
+        .confirm_actor_claim_context(inbox.clone(), request(&replay))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        ActorInputCheckpointError::OutcomeUnconfirmed(cause)
+            if cause.to_string() == "injected transcript readback failure"
+    ));
+    let confirmed = reopened.load_session(&child.id).await.unwrap().unwrap();
+    assert!(confirmed
+        .session_inbox_admission()
+        .is_some_and(|cursor| cursor.contains(&envelope.id)));
+    let confirmed_bytes = std::fs::read(&path).unwrap();
+    assert_ne!(confirmed_bytes, replaced);
+
+    // A repeated confirmation has no replacement because the cursor is saved.
+    confirmation.fail_next_readback();
+    let error = reopened
+        .confirm_actor_claim_context(inbox.clone(), request(&confirmed))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        ActorInputCheckpointError::BeforePublication(cause)
+            if cause.to_string() == "injected transcript readback failure"
+    ));
+    assert_eq!(std::fs::read(&path).unwrap(), confirmed_bytes);
+    assert!(!inbox.was_admitted(&child.id, &envelope.id).await.unwrap());
+    reopened
+        .confirm_actor_claim_context(inbox.clone(), request(&confirmed))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), confirmed_bytes);
+    inbox.ack(&child.id, &claim).await.unwrap();
+    assert!(inbox.was_admitted(&child.id, &envelope.id).await.unwrap());
+}
+
 #[tokio::test]
 async fn unowned_actor_claim_context_keeps_expected_run_at_seed_and_confirmation() {
     let home = tempfile::tempdir().unwrap();

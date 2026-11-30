@@ -314,27 +314,29 @@ release-selection and Docker packaging contracts.
 [Publish Bamboo CLI to npm](../../.github/workflows/publish-npm.yml) runs by manual
 dispatch on protected Dev. Supply a completed v3 release version and frozen
 source, plus the original successful Publish Crate run and attempt.
-The preparation job checks the publisher's authenticated manifest and the
-asset digests for all five executables. It packages the launcher, the exact
-manifest, and the verified Browser Host. On first invocation the launcher
-downloads and verifies the executable selected for the client's platform.
+The preparation job downloads the five original executables and verifies their
+size and SHA-256 against the publisher's authenticated manifest. It packs one
+archive per `@bigduu/bamboo-agent-<platform>-<arch>` package. The launcher
+contains the manifest and the verified Browser Host and declares exact-version
+optional dependencies for all five targets. npm selects the installed target
+using the package's `os`, `cpu`, and Linux `libc` fields. The launcher verifies
+and starts that local executable for CLI commands and `bamboo serve`.
 
-The `verify` operation exercises the live Release proof and package file
-selection. The `stage` and `publish` operations retain one npm tarball from
-the preparation job. Both upload jobs verify its SHA-256 before sending it to
-npm. Before uploading, the publish job checks the exact registry version and
-accepts an existing version only when its integrity matches the prepared
-archive. For an absent version it attempts one upload and checks the registry
-every 15 seconds for up to 30 minutes, including when npm reports an uncertain
-upload result. Success requires the exact package, version, and archive
-integrity. A conflicting version fails the job.
+The `verify` operation packs and verifies the six archives without publishing.
+The `stage` and `publish` operations retain the same six archives and a receipt
+with their SHA-256 and npm integrity. The upload jobs recheck those archive
+hashes. The publish job first confirms the five exact native versions and
+integrities, then publishes the launcher. For an absent version it attempts
+one upload and checks the registry every 15 seconds for up to 30 minutes,
+including when the upload result is uncertain. An existing version must match
+the prepared integrity. A conflict stops publication.
 
 If the wait expires, inspect the exact public version before retrying. A
 matching public version completes verification and needs no further upload.
 For any necessary retry, use only the failed job with the retained archive.
 For stage errors, inspect the npm staging area before retrying.
 
-### Authorize the first npm version
+### Authorize the first native package versions
 
 1. In [npm Access Tokens](https://www.npmjs.com/settings/~/tokens), sign in as
    an account with publish access to `@bigduu`. Generate a granular access
@@ -342,29 +344,27 @@ For stage errors, inspect the npm staging area before retrying.
    [npm token instructions](https://docs.npmjs.com/creating-and-viewing-access-tokens/)
 2. Add the token as the `BAMBOO_NPM_STAGE_TOKEN` secret in Bamboo-agent's
    [`bamboo-release` environment](https://github.com/bigduu/Bamboo-agent/settings/environments).
-3. Run the workflow with `operation=stage`. npm creates a public
-   `0.0.0-stage` placeholder for a new package while the real version is staged.
-   In the npm website's **Staged Packages** tab, review
-   `@bigduu/bamboo-agent` at the exact version and approve it with 2FA.
+3. Run the workflow with `operation=stage` for a completed v3 release with an
+   unused npm launcher version. Review and approve the five native packages at
+   that exact version in npm's **Staged Packages** tab. The publisher waits for
+   each approved archive before publishing the launcher from the same retained
+   set. If approval takes longer, retry the failed publication job in that run.
    [npm staged publishing](https://docs.npmjs.com/staged-publishing/)
-
-Run the following command to stage Bamboo v2026.11.22.
 
 ~~~bash
 gh workflow run publish-npm.yml -R bigduu/Bamboo-agent --ref dev \
-  -f operation=stage -f version=2026.11.22 \
-  -f source=13336567999504a8c7deb89fba94f7907b04c3ee \
-  -f publisher_run_id=43712198357 -f publisher_attempt=2
+  -f operation=stage -f "version=$RELEASE_VERSION" -f "source=$CUT_SHA" \
+  -f "publisher_run_id=$PUBLISHER_RUN_ID" -f "publisher_attempt=$PUBLISHER_ATTEMPT"
 ~~~
 
 ### Authorize subsequent npm versions
 
-On npmjs.com, open `@bigduu/bamboo-agent` → **Settings** → **Trusted Publishing**
-and choose **GitHub Actions**. Enter owner `bigduu`, repository `Bamboo-agent`,
-workflow filename `publish-npm.yml`, and environment `bamboo-release`. Enable
-**Allow npm publish**. Dispatch `operation=publish` against each subsequent
-completed v3 release. npm supplies the workflow with short-lived OIDC
-credentials and a provenance attestation.
+On npmjs.com, open **Settings** → **Trusted Publishing** for the launcher and
+each native package and choose **GitHub Actions**. Enter owner `bigduu`,
+repository `Bamboo-agent`, workflow filename `publish-npm.yml`, and environment
+`bamboo-release`. Enable **Allow npm publish**. Dispatch `operation=publish`
+against each subsequent completed v3 release. npm supplies the workflow with
+short-lived OIDC credentials and a provenance attestation.
 [npm Trusted Publishing](https://docs.npmjs.com/trusted-publishers/)
 
 ## Rollout and historical releases

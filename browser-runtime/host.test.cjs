@@ -12,7 +12,7 @@ const { installScriptBlobCapture, installDownloadLinkInspector, boundedUnicodeTe
 const { createHash } = require('node:crypto');
 
 // `close` follows stdout draining; `exit` alone can precede a valid final reply.
-function createHostRpc(host, timeoutMs = 30_000) {
+function createHostRpc(host, timeoutMs = 30_000, onEvent) {
   const pending = new Map();
   let nextId = 1;
   let inputError;
@@ -20,7 +20,10 @@ function createHostRpc(host, timeoutMs = 30_000) {
   const lines = readline.createInterface({ input: host.stdout });
   lines.on('line', line => {
     const message = JSON.parse(line);
-    if (message.event) return;
+    if (message.event) {
+      onEvent?.(message);
+      return;
+    }
     const waiter = pending.get(message.id);
     if (waiter) {
       pending.delete(message.id);
@@ -2233,6 +2236,164 @@ test('hover and straight drag change the shared page and reject stale coordinate
     host.kill();
     fixture.close();
     await once(fixture, 'close');
+  }
+});
+
+test('hover and drag settle a reused named tab without following background navigation', async () => {
+  const arrivals = new Map(['/slow-hover-named', '/slow-drag-named', '/slow-background'].map(url => [
+    url, { started: Promise.withResolvers(), finish: Promise.withResolvers() },
+  ]));
+  const background = Promise.withResolvers();
+  const backgroundCommitted = Promise.withResolvers();
+  const fixture = http.createServer((request, response) => {
+    const pending = arrivals.get(request.url);
+    response.setHeader('content-type', 'text/html; charset=utf-8');
+    if (pending) {
+      pending.started.resolve();
+      void pending.finish.promise.then(() => {
+        if (request.url === '/slow-background') {
+          response.writeHead(302, { location: url + '/background-committed' }).end();
+        } else {
+          response.end(`<main>${request.url}</main>`);
+        }
+      });
+      return;
+    }
+    if (request.url === '/background-committed') {
+      response.end(`<main>Background committed</main><script>fetch('/show-hover')</script>`);
+      return;
+    }
+    if (request.url === '/show-hover') {
+      backgroundCommitted.resolve();
+      response.end('ready');
+      return;
+    }
+    if (request.url === '/allow-hover') {
+      void backgroundCommitted.promise.then(() => response.end('ready'));
+      return;
+    }
+    if (request.url === '/arm-background') {
+      void background.promise.then(() => response.end('go'));
+      return;
+    }
+    if (request.url === '/named') {
+      response.end(`<main>Named tab</main><script>fetch('/arm-background')
+        .then(r => r.text()).then(() => window.open('/slow-background', '_self'))</script>`);
+      return;
+    }
+    response.end(`<!doctype html><style>
+      #hover { position: absolute; left: 20px; top: 50px; width: 100px; height: 30px; }
+      #quiet { position: absolute; left: 200px; top: 50px; width: 100px; height: 30px; }
+      #source, #drop { position: absolute; top: 120px; width: 80px; height: 80px; background: blue; }
+      #source { left: 20px; } #drop { left: 220px; }
+    </style><button id="open" onclick="window.open('${namedUrl}', 'bambooNamed')">Open tab</button>
+    <button id="hover" hidden onpointerenter="window.open('${hoverUrl}', 'bambooNamed')">Hover</button>
+    <script>fetch('/allow-hover').then(r => r.text()).then(() => document.querySelector('#hover').hidden = false)</script>
+    <button id="quiet">Keep this tab</button>
+    <div id="source" draggable="true" ondragstart="event.dataTransfer.setData('text/plain','source')">Drag</div>
+    <div id="drop" ondragover="event.preventDefault()"
+      ondrop="event.preventDefault();window.open('/slow-drag-named', 'bambooNamed')">Drop</div>`);
+  });
+  fixture.listen(0, '127.0.0.1');
+  await once(fixture, 'listening');
+  const url = `http://127.0.0.1:${fixture.address().port}`;
+  const namedOrigin = `http://localhost:${fixture.address().port}`;
+  const namedUrl = namedOrigin + '/named';
+  const hoverUrl = namedOrigin + '/slow-hover-named#overview';
+  const host = spawn(process.env.BAMBOO_BROWSER_NODE || process.execPath, [path.join(__dirname, 'host.cjs')], {
+    env: { ...process.env, NODE_ENV: 'test', BAMBOO_BROWSER_TEST_OBSERVER_DELAY_MS: '900' },
+    stdio: ['pipe', 'pipe', 'inherit'],
+  });
+  const hostClosed = once(host, 'close');
+  let observerArmed = Promise.withResolvers();
+  const call = createHostRpc(host, 30_000, message => {
+    if (message.event === 'test_observer_setup_waiting') observerArmed.resolve();
+  });
+  async function waitForObserver(action) {
+    const reply = await Promise.race([observerArmed.promise, action]);
+    assert.equal(reply, undefined, `Pointer action replied before starting its observer: ${JSON.stringify(reply)}`);
+  }
+  async function arrivedBeforeReply(arrival, action) {
+    const reply = await Promise.race([arrival.started.promise, action]);
+    assert.equal(reply, undefined, `Pointer action replied before navigation started: ${JSON.stringify(reply)}`);
+  }
+  async function activate(tabId) {
+    const { result: prior } = await call('state');
+    const result = await call('tab_activate', { tab_id: tabId, expected_epoch: prior.page_epoch });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    return result.result;
+  }
+  try {
+    const { result: first } = await call('state');
+    const { result: opener } = await call('navigate', { url, expected_epoch: first.page_epoch });
+    assert.equal((await call('click_selector', { selector: '#open', expected_epoch: opener.page_epoch })).ok, true);
+    let namedId;
+    for (let attempt = 0; attempt < 100 && !namedId; attempt++) {
+      const { result } = await call('state');
+      namedId = result.tabs.find(tab => tab.url === namedUrl)?.tab_id;
+      if (!namedId) await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    assert.ok(namedId, 'the initial named popup exists');
+
+    const foreground = await activate(opener.active_tab_id);
+    const unrelated = arrivals.get('/slow-background');
+    const ordinary = call('hover_selector', { selector: '#quiet', expected_epoch: foreground.page_epoch });
+    await waitForObserver(ordinary);
+    background.resolve();
+    await arrivedBeforeReply(unrelated, ordinary);
+    const stayed = await ordinary;
+    assert.equal(stayed.ok, true, JSON.stringify(stayed));
+    assert.equal(stayed.result.active_tab_id, opener.active_tab_id);
+    assert.equal(stayed.result.page_epoch, foreground.page_epoch);
+
+    for (const [destination, action, args] of [
+      [hoverUrl, 'hover_selector', { selector: '#hover' }],
+      [url + '/slow-drag-named', 'drag_selector', { source_selector: '#source', target_selector: '#drop' }],
+    ]) {
+      const start = await activate(opener.active_tab_id);
+      const requestPath = new URL(destination).pathname;
+      const pending = arrivals.get(requestPath);
+      observerArmed = Promise.withResolvers();
+      const gesture = call(action, { ...args, expected_epoch: start.page_epoch });
+      await waitForObserver(gesture);
+      // Let the background tab change sites after the hover observer is armed.
+      // That tab's new document unlocks the hover target in the opener.
+      if (action === 'hover_selector') unrelated.finish.resolve();
+      await arrivedBeforeReply(pending, gesture);
+      const early = await Promise.race([gesture, new Promise(resolve => setTimeout(resolve, 250))]);
+      assert.equal(early, undefined, `The destination was still held: ${JSON.stringify(early)}`);
+      pending.finish.resolve();
+      const settled = await gesture;
+      assert.equal(settled.ok, true, JSON.stringify(settled));
+      assert.equal(settled.result.tabs.length, 2, 'the existing tab was reused');
+      assert.equal(settled.result.active_tab_id, namedId);
+      assert.equal(settled.result.url, destination);
+      assert.notEqual(settled.result.page_epoch, start.page_epoch);
+      const dom = await call('dom');
+      assert.equal(dom.result.active_tab_id, namedId);
+      assert.equal(dom.result.page_epoch, settled.result.page_epoch);
+      assert.ok(dom.result.html.includes(`<main>${requestPath}</main>`));
+      const screenshot = await call('screenshot');
+      assert.equal(screenshot.result.active_tab_id, namedId);
+      assert.equal(screenshot.result.page_epoch, settled.result.page_epoch);
+      assert.equal((await call('hover_at', { x: 50, y: 60, expected_epoch: start.page_epoch })).code, 'stale_epoch');
+    }
+    const closeTimer = setTimeout(() => host.kill('SIGKILL'), 5_000);
+    try {
+      assert.equal((await call('close')).result.closed, true);
+      assert.equal((await hostClosed)[0], 0);
+    } finally {
+      clearTimeout(closeTimer);
+    }
+  } finally {
+    background.resolve();
+    backgroundCommitted.resolve();
+    for (const pending of arrivals.values()) pending.finish.resolve();
+    host.stdin.end();
+    if (host.exitCode === null && host.signalCode === null) host.kill('SIGKILL');
+    await hostClosed;
+    fixture.closeAllConnections();
+    await new Promise(resolve => fixture.close(resolve));
   }
 });
 
