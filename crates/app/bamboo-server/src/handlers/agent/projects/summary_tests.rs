@@ -1,4 +1,7 @@
-use actix_web::{http::StatusCode, test, web, App};
+use actix_web::{
+    http::{header, StatusCode},
+    test, web, App,
+};
 use bamboo_agent_core::AgentEvent;
 use bamboo_domain::Session;
 use chrono::{Duration, Utc};
@@ -157,7 +160,7 @@ async fn project_reads_project_manager_id_only_for_the_owner() {
 
     for uri in [detail.as_str(), "/api/v1/projects"] {
         for peer in [owner, remote] {
-            let result: Value = test::call_and_read_body_json(
+            let response = test::call_service(
                 &app,
                 test::TestRequest::get()
                     .peer_addr(peer)
@@ -165,6 +168,16 @@ async fn project_reads_project_manager_id_only_for_the_owner() {
                     .to_request(),
             )
             .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.headers().get(header::CACHE_CONTROL).unwrap(),
+                "no-store"
+            );
+            assert_eq!(
+                response.headers().get(header::VARY).unwrap(),
+                "Origin, Cookie, Authorization"
+            );
+            let result: Value = test::read_body_json(response).await;
             let view = if uri == "/api/v1/projects" {
                 &result["projects"][0]
             } else {

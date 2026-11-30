@@ -11,7 +11,10 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Write};
 use std::path::Path;
 
-use actix_web::{http::StatusCode, web, HttpRequest, HttpResponse, Result};
+use actix_web::{
+    http::{header, StatusCode},
+    web, HttpRequest, HttpResponse, HttpResponseBuilder, Result,
+};
 use bamboo_agent_core::AgentEvent;
 use bamboo_domain::{
     LegacySessionProjectInput, ProjectId, ProjectManifest, ProjectSidebar, ProjectSidebarSection,
@@ -545,7 +548,17 @@ fn project_path_validation_error(
 }
 
 fn with_etag(project: ProjectManifest, status: StatusCode) -> HttpResponse {
-    ProjectReadView::new(project, false).with_etag(status)
+    HttpResponse::build(status)
+        .insert_header((header::ETAG, format!("\"{}\"", project.revision)))
+        .json(project.into_public_view())
+}
+
+fn project_read_response() -> HttpResponseBuilder {
+    let mut response = HttpResponse::Ok();
+    response
+        .insert_header((header::CACHE_CONTROL, "no-store"))
+        .insert_header((header::VARY, "Origin, Cookie, Authorization"));
+    response
 }
 
 #[derive(Serialize)]
@@ -568,15 +581,6 @@ impl ProjectReadView {
             }),
             project: project.into_public_view(),
         }
-    }
-
-    fn with_etag(self, status: StatusCode) -> HttpResponse {
-        HttpResponse::build(status)
-            .insert_header((
-                actix_web::http::header::ETAG,
-                format!("\"{}\"", self.project.revision),
-            ))
-            .json(self)
     }
 }
 
@@ -615,7 +619,7 @@ pub async fn list_projects(
             }
         })
         .collect();
-    Ok(HttpResponse::Ok().json(serde_json::json!({ "projects": projects })))
+    Ok(project_read_response().json(serde_json::json!({ "projects": projects })))
 }
 
 pub async fn create_project(
@@ -662,7 +666,9 @@ pub async fn get_project(
     match state.project_store.get(&id) {
         Ok(project) => {
             let owner_read = super::tickets::user(&state, &request).await.is_ok();
-            Ok(ProjectReadView::new(project, owner_read).with_etag(StatusCode::OK))
+            Ok(project_read_response()
+                .insert_header((header::ETAG, format!("\"{}\"", project.revision)))
+                .json(ProjectReadView::new(project, owner_read)))
         }
         Err(error) => Ok(project_error(error)),
     }
