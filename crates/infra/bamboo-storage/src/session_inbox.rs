@@ -4096,7 +4096,7 @@ impl FileSessionInbox {
                                     let target = self
                                         .sessions
                                         .background_exec_completion_target_under_lifecycle(
-                                            &envelope, handle,
+                                            &envelope, handle, generation,
                                         )
                                         .await
                                         .map_err(|error| {

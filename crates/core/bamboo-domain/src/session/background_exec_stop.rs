@@ -75,7 +75,23 @@ impl BackgroundExecWaitOwner {
             })
     }
 
+    /// Once the exact input has been checkpointed, its successor has replaced
+    /// the writer fence. This scope must be used with canonical receipt proof.
+    pub fn permits_checkpoint_recovery(&self, session: &Session, handle: &str) -> bool {
+        self.scoped_runtime(session, handle)
+            .is_some_and(|runtime| runtime.waiting_for_bash.is_none())
+    }
+
     fn current_runtime<'a>(
+        &self,
+        session: &'a Session,
+        handle: &str,
+    ) -> Option<Cow<'a, AgentRuntimeState>> {
+        self.scoped_runtime(session, handle)
+            .filter(|_| self.root_writer_fence == root_writer_fence(session))
+    }
+
+    fn scoped_runtime<'a>(
         &self,
         session: &'a Session,
         handle: &str,
@@ -83,7 +99,6 @@ impl BackgroundExecWaitOwner {
         let runtime = background_exec_runtime(session)?;
         (matches!(self.wait.bash_ids.as_slice(), [id] if id == handle)
             && self.matches_conversation(session)
-            && self.root_writer_fence == root_writer_fence(session)
             && self.host_run_id.as_deref() == session.host_run_id()
             && self.run_id == runtime.run_id
             && self.human_input == runtime.last_human_input

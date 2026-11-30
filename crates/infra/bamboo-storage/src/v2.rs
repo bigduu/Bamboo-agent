@@ -4293,6 +4293,7 @@ impl SessionStoreV2 {
         &self,
         envelope: &bamboo_domain::SessionMessageEnvelope,
         handle: &str,
+        generation: u64,
     ) -> io::Result<Option<(DateTime<Utc>, bool)>> {
         let Some(mut session) = self
             .load_runtime_control_plane_unchecked(&envelope.target_session_id)
@@ -4301,25 +4302,54 @@ impl SessionStoreV2 {
             return Ok(None);
         };
         let allowed = match envelope.background_exec_wait_owner() {
-            Ok(Some(owner)) => owner.permits_completion(&session, handle),
+            Ok(Some(owner)) if owner.permits_completion(&session, handle) => true,
             Err(_) => false,
-            Ok(None) => {
-                // A staged receipt from the previous schema has no Run
-                // fence. Recover it only using its canonical handoff notice.
+            Ok(owner) => {
+                if owner
+                    .as_ref()
+                    .is_some_and(|owner| !owner.permits_checkpoint_recovery(&session, handle))
+                {
+                    return Ok(None);
+                }
                 let Some(path) = self.session_json_path(&session.id).await? else {
                     return Ok(None);
                 };
-                let raw = cold_main::read_text(path).await?;
-                compact_main::validate_full_main(raw.as_bytes())?;
-                let main: Session = serde_json::from_str(&raw)?;
+                let (mut main, _) = Self::load_session_main_at(&path).await?;
                 session
                     .check_conversation_generation(&main)
                     .map_err(io::Error::other)?;
                 if session.created_at != main.created_at || session.id != main.id {
                     return Ok(None);
                 }
-                session.messages = main.messages;
-                session.has_legacy_background_exec_completion_wait(handle, envelope.created_at)
+                // The Root input write advances its writer fence before ACK.
+                // Recover only the exact final Main input under that same
+                // startup checkpoint, with no later admission or runtime wait.
+                let checkpointed = !session.has_runtime_wait()
+                    && Self::has_root_runtime_observation(&main)
+                    && Self::same_root_runtime_observation(&session, &main)
+                    && main.agent_runtime_state.as_ref().is_some_and(|runtime| {
+                        runtime.status == bamboo_domain::AgentStatusState::Idle
+                    })
+                    && main.session_inbox_admission().is_some_and(|cursor| {
+                        cursor.last_admitted_sequence == generation
+                            && cursor
+                                .receipt_for(envelope.id.as_str())
+                                .is_some_and(|receipt| receipt.generation == generation)
+                    })
+                    && main.messages.last().is_some_and(|message| {
+                        bamboo_domain::is_matching_session_message(message, envelope)
+                    });
+                if owner.is_some() {
+                    checkpointed
+                } else {
+                    // Legacy transport has no Run fence. Its handoff must
+                    // still end Main, immediately before any matching input.
+                    if checkpointed {
+                        main.messages.pop();
+                    }
+                    session.messages = main.messages;
+                    session.has_legacy_background_exec_completion_wait(handle, envelope.created_at)
+                }
             }
         };
         if !allowed {

@@ -1518,7 +1518,7 @@ impl FileSessionInbox {
             }
             if let Some(handle) = envelope.background_exec_completion_handle() {
                 let Some((_, actor_required)) = self
-                    .background_exec_target(&dir, &filesystem, &path, &envelope, handle)
+                    .background_exec_target(&dir, &filesystem, &path, &envelope, handle, generation)
                     .await?
                 else {
                     continue;
@@ -2252,10 +2252,11 @@ impl FileSessionInbox {
         path: &Path,
         envelope: &SessionMessageEnvelope,
         handle: &str,
+        generation: u64,
     ) -> Result<Option<(DateTime<Utc>, bool)>, SessionInboxError> {
         let target = self
             .sessions
-            .background_exec_completion_target_under_lifecycle(envelope, handle)
+            .background_exec_completion_target_under_lifecycle(envelope, handle, generation)
             .await
             .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
         if target.is_none() {
@@ -2329,7 +2330,7 @@ impl FileSessionInbox {
                 return Ok(None);
             }
             let target = self
-                .background_exec_target(&dir, &filesystem, &path, &envelope, handle)
+                .background_exec_target(&dir, &filesystem, &path, &envelope, handle, generation)
                 .await?;
             return Ok(target.and_then(|(target_created_at, actor)| {
                 (actor
@@ -2419,7 +2420,7 @@ impl FileSessionInbox {
             }
             let exec_target = if let Some(handle) = envelope.background_exec_completion_handle() {
                 let Some(target) = self
-                    .background_exec_target(&dir, &filesystem, &path, &envelope, handle)
+                    .background_exec_target(&dir, &filesystem, &path, &envelope, handle, generation)
                     .await?
                 else {
                     continue;

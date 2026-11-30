@@ -57,6 +57,10 @@ within the existing output retention window. A staged result whose waiter was
 superseded is retained in the Inbox cancellation record. It has no activation
 or model-input authority.
 
+If a Root saves the typed completion and its admission cursor before the Inbox
+ACK, the exact checkpoint can finish startup while it remains the current input.
+Recovery acknowledges that receipt and uses the saved message once.
+
 Runtime checkpoints reconcile a previously committed wait against durable
 state before saving a runner's older snapshot. Exact retries use the same
 completion identity. Normal exec completion runs its original tool hooks once.
