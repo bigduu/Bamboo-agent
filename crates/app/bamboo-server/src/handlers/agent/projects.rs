@@ -11,7 +11,10 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Write};
 use std::path::Path;
 
-use actix_web::{http::StatusCode, web, HttpRequest, HttpResponse, Result};
+use actix_web::{
+    http::{header, StatusCode},
+    web, HttpRequest, HttpResponse, HttpResponseBuilder, Result,
+};
 use bamboo_agent_core::AgentEvent;
 use bamboo_domain::{
     LegacySessionProjectInput, ProjectId, ProjectManifest, ProjectSidebar, ProjectSidebarSection,
@@ -546,22 +549,51 @@ fn project_path_validation_error(
 
 fn with_etag(project: ProjectManifest, status: StatusCode) -> HttpResponse {
     HttpResponse::build(status)
-        .insert_header((
-            actix_web::http::header::ETAG,
-            format!("\"{}\"", project.revision),
-        ))
+        .insert_header((header::ETAG, format!("\"{}\"", project.revision)))
         .json(project.into_public_view())
+}
+
+fn project_read_response() -> HttpResponseBuilder {
+    let mut response = HttpResponse::Ok();
+    response
+        .insert_header((header::CACHE_CONTROL, "no-store"))
+        .insert_header((header::VARY, "Origin, Cookie, Authorization"));
+    response
+}
+
+#[derive(Serialize)]
+struct ProjectReadView {
+    #[serde(flatten)]
+    project: ProjectManifest,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_manager_session_id: Option<uuid::Uuid>,
+}
+
+impl ProjectReadView {
+    fn new(project: ProjectManifest, owner_read: bool) -> Self {
+        Self {
+            project_manager_session_id: project
+                .project_manager
+                .as_ref()
+                .filter(|_| owner_read)
+                .map(|manager| manager.session_id),
+            project: project.into_public_view(),
+        }
+    }
 }
 
 #[derive(Serialize)]
 struct ProjectListEntry {
     #[serde(flatten)]
-    project: ProjectManifest,
+    project: ProjectReadView,
     session_count: usize,
     last_activity_at: Option<DateTime<Utc>>,
 }
 
-pub async fn list_projects(state: web::Data<AppState>) -> Result<HttpResponse> {
+pub async fn list_projects(
+    state: web::Data<AppState>,
+    request: HttpRequest,
+) -> Result<HttpResponse> {
     let projects = match state.project_store.list() {
         Ok(projects) => projects,
         Err(error) => return Ok(project_error(error)),
@@ -570,6 +602,7 @@ pub async fn list_projects(state: web::Data<AppState>) -> Result<HttpResponse> {
         .session_store
         .project_session_summaries(projects.iter().map(|project| &project.id))
         .await;
+    let owner_read = super::tickets::user(&state, &request).await.is_ok();
     let projects: Vec<_> = projects
         .into_iter()
         .map(|project| {
@@ -578,13 +611,13 @@ pub async fn list_projects(state: web::Data<AppState>) -> Result<HttpResponse> {
                 .copied()
                 .unwrap_or_default();
             ProjectListEntry {
-                project: project.into_public_view(),
+                project: ProjectReadView::new(project, owner_read),
                 session_count: summary.session_count,
                 last_activity_at: summary.last_activity_at,
             }
         })
         .collect();
-    Ok(HttpResponse::Ok().json(serde_json::json!({ "projects": projects })))
+    Ok(project_read_response().json(serde_json::json!({ "projects": projects })))
 }
 
 pub async fn create_project(
@@ -622,13 +655,19 @@ pub async fn create_project(
 pub async fn get_project(
     state: web::Data<AppState>,
     path: web::Path<String>,
+    request: HttpRequest,
 ) -> Result<HttpResponse> {
     let id = match parse_id(&path) {
         Ok(id) => id,
         Err(response) => return Ok(*response),
     };
     match state.project_store.get(&id) {
-        Ok(project) => Ok(with_etag(project, StatusCode::OK)),
+        Ok(project) => {
+            let owner_read = super::tickets::user(&state, &request).await.is_ok();
+            Ok(project_read_response()
+                .insert_header((header::ETAG, format!("\"{}\"", project.revision)))
+                .json(ProjectReadView::new(project, owner_read)))
+        }
         Err(error) => Ok(project_error(error)),
     }
 }

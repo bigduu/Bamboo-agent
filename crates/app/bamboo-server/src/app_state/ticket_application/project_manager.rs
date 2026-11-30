@@ -24,6 +24,7 @@ pub async fn open(
         &state.project_store,
         &state.persistence,
         &state.config,
+        &state.account_sink,
         &project_id,
     )
     .await?;
@@ -36,6 +37,7 @@ pub(super) async fn ensure_manager(
     projects: &bamboo_projects::ProjectStore,
     persistence: &bamboo_storage::LockedSessionStore,
     config: &RwLock<Config>,
+    account: &bamboo_engine::events::AccountEventSink,
     project_id: &ProjectId,
 ) -> Result<Session> {
     let storage = persistence.storage();
@@ -68,14 +70,14 @@ pub(super) async fn ensure_manager(
         // Concurrent openers must wait for publication before observing this
         // binding's Session as missing and trying another reservation.
         let _guard = persistence.acquire_lock(&id).await;
-        match projects.update(project_id, project.revision, |manifest| {
+        let revision = match projects.update(project_id, project.revision, |manifest| {
             manifest.project_manager = Some(binding.clone());
             Ok(())
         }) {
-            Ok(_) => {}
+            Ok(updated) => updated.revision,
             Err(bamboo_projects::ProjectStoreError::Conflict { .. }) => continue,
             Err(error) => return Err(Error::AuthorityUnavailable(error.to_string())),
-        }
+        };
 
         let config = config.read().await;
         let mut session = build_new_session(
@@ -111,6 +113,13 @@ pub(super) async fn ensure_manager(
         session.updated_at = binding.created_at;
         drop(config);
         storage.save_session(&session).await?;
+        account.record(
+            None,
+            &bamboo_agent_core::AgentEvent::ProjectUpdated {
+                project_id: project_id.to_string(),
+                revision,
+            },
+        );
         return Ok(session);
     }
     Err(Error::RevisionConflict)
@@ -298,6 +307,7 @@ impl TicketApplication {
                     &host.creator.projects,
                     &host.persistence,
                     &self.config,
+                    &host.creator.account,
                     &project_id,
                 )
                 .await?;
