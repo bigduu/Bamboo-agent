@@ -609,6 +609,29 @@ fn migration_failure_rolls_back_tables_fts_objects_and_version() {
 }
 
 #[test]
+fn current_schema_reopen_recreates_a_missing_message_lookup_index() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("search.db");
+    init_db(&path).unwrap();
+    let conn = open_db(&path).unwrap();
+    conn.execute_batch("DROP INDEX idx_session_messages_search_session_id")
+        .unwrap();
+
+    init_db(&path).unwrap();
+
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT name FROM pragma_index_info('idx_session_messages_search_session_id') ORDER BY seqno"
+        ),
+        vec![
+            vec![Value::Text("session_id".into())],
+            vec![Value::Text("message_index".into())]
+        ]
+    );
+}
+
+#[test]
 fn unsupported_version_and_shape_fail_without_republishing_schema() {
     let temp = TempDir::new().unwrap();
     let path = temp.path().join("search.db");

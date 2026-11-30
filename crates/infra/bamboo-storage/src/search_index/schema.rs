@@ -31,6 +31,9 @@ const FTS_SCHEMA: &str = "
         session_id UNINDEXED, message_id UNINDEXED, message_index UNINDEXED,
         role UNINDEXED, content, content_cjk_bigrams, content_literal_trigrams
     );";
+const PUBLISH_VERSION: &str =
+    "INSERT INTO session_search_meta (key, value) VALUES ('schema_version', ?1)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value WHERE value != excluded.value";
 
 fn sql_error(error: rusqlite::Error) -> std::io::Error {
     to_io_error(format!("sqlite search schema failed: {error}"))
@@ -391,28 +394,57 @@ fn validate_v5(conn: &Connection) -> std::io::Result<()> {
     validate_fts(conn)
 }
 
-pub(super) fn initialize(conn: &mut Connection) -> std::io::Result<()> {
-    let tx = conn
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(sql_error)?;
-    let has_meta: bool = tx
+fn read_schema_version(conn: &Connection) -> std::io::Result<Option<String>> {
+    let has_meta: bool = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'session_search_meta')",
             [],
             |row| row.get(0),
         )
         .map_err(sql_error)?;
-    let version: Option<String> = if has_meta {
-        tx.query_row(
+    if has_meta {
+        conn.query_row(
             "SELECT value FROM session_search_meta WHERE key = 'schema_version'",
             [],
             |row| row.get(0),
         )
         .optional()
-        .map_err(sql_error)?
+        .map_err(sql_error)
     } else {
-        None
-    };
+        Ok(None)
+    }
+}
+
+pub(super) fn initialize(conn: &mut Connection) -> std::io::Result<()> {
+    // Validate an already initialized index from one read snapshot. An
+    // ordinary index writer can keep running while another Store opens.
+    let read = conn.transaction().map_err(sql_error)?;
+    if read_schema_version(&read)?.as_deref() == Some(VERSION)
+        && read
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'index'
+                        AND name = 'idx_session_messages_search_session_id'
+                        AND tbl_name = 'session_messages_search')
+                    AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'trigger'
+                        AND tbl_name = 'session_search_meta')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(sql_error)?
+    {
+        validate_v5(&read)?;
+        // Preparation still checks that the version key supports the upsert.
+        drop(read.prepare(PUBLISH_VERSION).map_err(sql_error)?);
+        return read.commit().map_err(sql_error);
+    }
+    read.rollback().map_err(sql_error)?;
+
+    // Initialization, migration, or index repair takes the write lock and
+    // reads the version again because another opener may already have acted.
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(sql_error)?;
+    let version = read_schema_version(&tx)?;
     match version.as_deref() {
         Some("3" | "4") if has_v5_column(&tx)? => {
             // A stale version row must not send an already migrated index
@@ -463,11 +495,6 @@ pub(super) fn initialize(conn: &mut Connection) -> std::io::Result<()> {
     .map_err(sql_error)?;
     tx.execute_batch(FTS_SCHEMA).map_err(sql_error)?;
     validate_fts(&tx)?;
-    tx.execute(
-        "INSERT INTO session_search_meta (key, value) VALUES ('schema_version', ?1)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value WHERE value != excluded.value",
-        [VERSION],
-    )
-    .map_err(sql_error)?;
+    tx.execute(PUBLISH_VERSION, [VERSION]).map_err(sql_error)?;
     tx.commit().map_err(sql_error)
 }
