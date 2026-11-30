@@ -46,6 +46,26 @@ fn binding(
 }
 
 #[tokio::test]
+async fn control_observation_of_deleted_peer_reports_not_found() {
+    let (_home, store, caller, target) = fixture().await;
+    let caller_observation = HostScopeSessionObservation::capture(&caller, vec![]).unwrap();
+    let target_observation = HostScopeSessionObservation::capture(&target, vec![]).unwrap();
+    assert!(store.delete_session(&target.id).await.unwrap());
+
+    let result = store
+        .lock_host_scope_control_observations(
+            &[caller_observation, target_observation],
+            crate::v2::SessionLockWait::Wait,
+        )
+        .await;
+
+    match result {
+        Err(error) => assert_eq!(error.kind(), io::ErrorKind::NotFound),
+        Ok(_) => panic!("a deleted peer unexpectedly passed control observation validation"),
+    }
+}
+
+#[tokio::test]
 async fn explicit_scope_reads_work_for_root_child_and_supervisor_without_role_impersonation() {
     let (_home, store, caller, target) = fixture().await;
     let mut child = Session::new_child_of("child", &caller, "model", "short work");

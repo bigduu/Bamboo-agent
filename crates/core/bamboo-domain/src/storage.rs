@@ -795,6 +795,19 @@ pub trait Storage: Send + Sync {
         ))
     }
 
+    /// Read one Project peer's transcript while retaining the same pairwise
+    /// Project authority and Session lifetime guards as the control view.
+    async fn load_same_project_root_history(
+        &self,
+        _caller: &crate::SessionCallerReference,
+        _target_id: &str,
+    ) -> std::io::Result<Session> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "native Project peer history is unsupported",
+        ))
+    }
+
     /// Strict metadata/runtime-only Root source for a bounded immutable view.
     /// Requires the independent installed ReadContextView right, never raw
     /// history or the older InspectBoundedProgress projection authority.

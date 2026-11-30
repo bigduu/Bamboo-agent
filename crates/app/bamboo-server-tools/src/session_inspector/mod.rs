@@ -20,6 +20,7 @@ use discovery::{
     AuthorizedSessionInspectRequest, AuthorizedSessionListRequest, SessionDiscoveryPort,
     SupervisorSessionDiscovery,
 };
+pub use handlers::visible_dialogue_page;
 use handlers::MessageReadView;
 
 const SESSION_HISTORY_TOOL_NAME: &str = "session_history";

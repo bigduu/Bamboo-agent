@@ -336,7 +336,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #3371 exercises background exec wait ownership and checkpoint recovery in
 // default Engine (packages-3).
 // The affected Domain and Storage code retain their default owners and feature cases.
-const FEATURE_SOURCE_SHA256 = "d9220aebd3f8d4cc9a32d9617cb5c14cef02a6b040e2e7245c6336fbca926fca";
+// #3373 keeps its Project Manager Host regression in native_work_acceptance
+// and the scoped transcript reader in the existing default Storage owner.
+const FEATURE_SOURCE_SHA256 = "3d911224fd1ffdaa7f3db71b5b7061d59a151f489533f3f07ed0b800fd2ed33e";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

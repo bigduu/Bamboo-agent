@@ -3402,7 +3402,9 @@ impl SessionStoreV2 {
                 control_only,
             )
             .await?
-            .ok_or_else(|| other_io_error("peer Session no longer exists"))?;
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "peer Session no longer exists")
+            })?;
         if session
             .runtime_metadata
             .as_ref()
@@ -9042,6 +9044,16 @@ impl Storage for SessionStoreV2 {
             .lock_same_project_root_peer(caller, target_id)
             .await?
             .target)
+    }
+
+    async fn load_same_project_root_history(
+        &self,
+        caller: &bamboo_domain::SessionCallerReference,
+        target_id: &str,
+    ) -> io::Result<Session> {
+        let guard = self.lock_same_project_root_peer(caller, target_id).await?;
+        self.peer_delivery_session(target_id, &guard.target.root_session_id)
+            .await
     }
 
     async fn load_host_scoped_context_target(
