@@ -52,14 +52,14 @@ use bamboo_llm::{
 use bamboo_tools::exposure::activated_discoverable_tools;
 use sha2::{Digest, Sha256};
 
-use super::context_preparation::ProviderPreparedTokenCounter;
+use super::context_preparation::{ProviderPreparedTokenCounter, RoundSummaryDeadline};
 use super::{
     request_tool_policy, request_tool_schemas_for_loading_mode, select_request_tool_schemas,
     PromptMemoryExposureFrame, RoundRecoveryPolicy, RoundToolDispatch,
 };
 
 /// LLM-stream frame bundling per-request identification, observability, and
-/// model configuration parameters.  Passed into [`execute_llm_stream`] to
+/// model configuration parameters. Passed into the stream executor to
 /// keep its parameter count below the clippy threshold.
 pub(in crate::runtime::runner) struct LlmStreamFrame<'a> {
     pub event_tx: &'a mpsc::Sender<AgentEvent>,
@@ -1897,14 +1897,7 @@ fn discovery_correction_schemas(schemas: &[ToolSchema]) -> Result<&[ToolSchema],
         })
 }
 
-pub(super) async fn execute_llm_stream(
-    session: &mut Session,
-    config: &AgentLoopConfig,
-    llm: &Arc<dyn LLMProvider>,
-    prepared_context: &PreparedContext,
-    tool_schemas: &[ToolSchema],
-    frame: &LlmStreamFrame<'_>,
-) -> Result<
+type StreamExecutionResult = Result<
     (
         crate::runtime::stream::handler::StreamHandlingOutput,
         u128,
@@ -1913,7 +1906,38 @@ pub(super) async fn execute_llm_stream(
         RoundToolDispatch,
     ),
     AgentError,
-> {
+>;
+
+#[cfg(test)]
+pub(super) async fn execute_llm_stream(
+    session: &mut Session,
+    config: &AgentLoopConfig,
+    llm: &Arc<dyn LLMProvider>,
+    prepared_context: &PreparedContext,
+    tool_schemas: &[ToolSchema],
+    frame: &LlmStreamFrame<'_>,
+) -> StreamExecutionResult {
+    execute_llm_stream_with_summary_deadline(
+        session,
+        config,
+        llm,
+        prepared_context,
+        tool_schemas,
+        frame,
+        &RoundSummaryDeadline::new(),
+    )
+    .await
+}
+
+pub(super) async fn execute_llm_stream_with_summary_deadline(
+    session: &mut Session,
+    config: &AgentLoopConfig,
+    llm: &Arc<dyn LLMProvider>,
+    prepared_context: &PreparedContext,
+    tool_schemas: &[ToolSchema],
+    frame: &LlmStreamFrame<'_>,
+    round_deadline: &RoundSummaryDeadline,
+) -> StreamExecutionResult {
     // Bind frame fields as locals so the rest of the function body stays unchanged.
     let event_tx = frame.event_tx;
     let cancel_token = frame.cancel_token;
@@ -2189,15 +2213,18 @@ pub(super) async fn execute_llm_stream(
                     )
                     .await?
                 } else {
-                    Box::pin(super::context_preparation::prepare_round_context(
-                        session,
-                        config,
-                        model,
-                        session_id,
-                        effective_schemas.as_ref(),
-                        llm,
-                        Some((event_tx, cancel_token)),
-                    ))
+                    Box::pin(
+                        super::context_preparation::prepare_round_context_with_summary_deadline(
+                            session,
+                            config,
+                            model,
+                            session_id,
+                            effective_schemas.as_ref(),
+                            llm,
+                            Some((event_tx, cancel_token)),
+                            round_deadline,
+                        ),
+                    )
                     .await?
                 };
                 budget = reprepared.budget;

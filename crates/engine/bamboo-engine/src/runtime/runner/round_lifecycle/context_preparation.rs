@@ -1,7 +1,8 @@
 use crate::llm_summarizer::{LlmSummarizer, SummaryRequestBudget};
 use crate::runtime::config::AgentLoopConfig;
 use crate::runtime::context_compaction::{
-    AutomaticMessageSummaryAttempt, CompactionPhase, ContextCompaction,
+    AutomaticMessageSummaryAttempt, AutomaticMessageSummaryNoProgress, CompactionPhase,
+    ContextCompaction,
 };
 use crate::runtime::runner::session_setup::prompt_envelope::{
     build_active_workflow_context_block, build_external_memory_context_block,
@@ -43,8 +44,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::pin::Pin;
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -58,6 +59,7 @@ pub(super) mod tool_output_pruning;
 mod transforms;
 
 const FORCE_CONTEXT_COMPRESSION_PERCENT: f64 = 98.0;
+const AUTOMATIC_MESSAGE_SUMMARY_DEADLINE: Duration = Duration::from_secs(300);
 const MODEL_CONTEXT_RETENTION_PERCENT: u32 = 25;
 const MAX_PROJECTED_REQUEST_REFIT_PASSES: usize = 3;
 const MAX_RETRIEVAL_WINDOW_CHECKPOINT_REBASE_RETRIES: usize = 2;
@@ -383,6 +385,10 @@ pub(super) struct PreparedRoundContext {
     pub budget: TokenBudget,
 }
 
+/// The first automatic summary starts the budget for it and all repreparations
+/// of the same provider round.
+pub(super) type RoundSummaryDeadline = OnceLock<tokio::time::Instant>;
+
 #[derive(Debug, Clone, Copy, Default)]
 struct ModelContextLedgerUsage {
     tokens: u32,
@@ -568,43 +574,117 @@ async fn emit_context_compression_status(
         .await;
 }
 
-async fn start_cancellable_summary<'a>(
-    event_tx: Option<&'a mpsc::Sender<AgentEvent>>,
-    phase_label: &str,
-    cancel: &CancellationToken,
-) -> Result<Option<mpsc::Permit<'a, AgentEvent>>, AgentError> {
-    let Some(tx) = event_tx else {
-        return Ok(None);
-    };
+enum SummaryInterruption {
+    Cancelled,
+    Deadline,
+}
+
+async fn await_summary_step<T>(
+    step: impl Future<Output = T>,
+    cancel: Option<&CancellationToken>,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<T, SummaryInterruption> {
     tokio::select! {
         biased;
-        _ = cancel.cancelled() => Err(AgentError::Cancelled),
-        terminal = async {
-            if tx.max_capacity() < 2 {
-                emit_context_compression_status(Some(tx), phase_label, "started").await;
-                return None;
+        _ = async {
+            match cancel {
+                Some(cancel) => cancel.cancelled().await,
+                None => std::future::pending().await,
             }
-            // Admit the start and its cancellation receipt together. Ordinary
-            // progress uses the other slots and cannot fill the reserved one.
-            let mut slots = tx.reserve_many(2).await.ok()?;
-            slots.next()?.send(context_compression_status(phase_label, "started"));
-            slots.next()
-        } => Ok(terminal),
+        } => Err(SummaryInterruption::Cancelled),
+        _ = async {
+            match deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending().await,
+            }
+        } => Err(SummaryInterruption::Deadline),
+        result = step => Ok(result),
     }
 }
 
-fn cancelled_context_summary(
+async fn start_summary_events<'a>(
+    event_tx: Option<&'a mpsc::Sender<AgentEvent>>,
+    phase_label: &str,
+    reserve_terminal: bool,
+) -> Option<mpsc::Permit<'a, AgentEvent>> {
+    let tx = event_tx?;
+    if !reserve_terminal || tx.max_capacity() < 2 {
+        emit_context_compression_status(Some(tx), phase_label, "started").await;
+        return None;
+    }
+    // Admit the start and its interruption receipt together. Ordinary
+    // progress uses the other slots and cannot fill the reserved one.
+    let mut slots = tx.reserve_many(2).await.ok()?;
+    slots
+        .next()?
+        .send(context_compression_status(phase_label, "started"));
+    slots.next()
+}
+
+fn finish_interrupted_summary(
     event_tx: Option<&mpsc::Sender<AgentEvent>>,
     phase_label: &str,
     terminal: Option<mpsc::Permit<'_, AgentEvent>>,
-) -> AgentError {
-    let event = context_compression_status(phase_label, "cancelled");
+    interruption: SummaryInterruption,
+) -> Result<bool, AgentError> {
+    let (status, result) = match interruption {
+        SummaryInterruption::Cancelled => ("cancelled", Err(AgentError::Cancelled)),
+        SummaryInterruption::Deadline => ("failed_summary_deadline", Ok(false)),
+    };
+    send_summary_terminal_status(event_tx, phase_label, terminal, status);
+    result
+}
+
+fn send_summary_terminal_status(
+    event_tx: Option<&mpsc::Sender<AgentEvent>>,
+    phase_label: &str,
+    terminal: Option<mpsc::Permit<'_, AgentEvent>>,
+    status: &str,
+) {
+    let event = context_compression_status(phase_label, status);
     if let Some(terminal) = terminal {
         terminal.send(event);
     } else if let Some(tx) = event_tx {
         let _ = tx.try_send(event);
     }
-    AgentError::Cancelled
+}
+
+async fn emit_summary_terminal_status(
+    event_tx: Option<&mpsc::Sender<AgentEvent>>,
+    phase_label: &str,
+    terminal: Option<mpsc::Permit<'_, AgentEvent>>,
+    status: &str,
+    nonblocking: bool,
+) {
+    if nonblocking {
+        send_summary_terminal_status(event_tx, phase_label, terminal, status);
+    } else {
+        drop(terminal);
+        emit_context_compression_status(event_tx, phase_label, status).await;
+    }
+}
+
+fn start_round_summary_deadline(
+    automatic: bool,
+    round_deadline: &RoundSummaryDeadline,
+) -> Option<tokio::time::Instant> {
+    automatic.then(|| {
+        *round_deadline
+            .get_or_init(|| tokio::time::Instant::now() + AUTOMATIC_MESSAGE_SUMMARY_DEADLINE)
+    })
+}
+
+fn summary_interruption(
+    cancel: Option<&CancellationToken>,
+    deadline: Option<tokio::time::Instant>,
+) -> Option<SummaryInterruption> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        Some(SummaryInterruption::Cancelled)
+    } else if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+        Some(SummaryInterruption::Deadline)
+    } else {
+        None
+    }
 }
 
 pub(super) fn effective_context_pressure_strategy(
@@ -1906,6 +1986,7 @@ pub(crate) async fn stage_user_context_compaction(
             Some(CompressionTriggerType::Manual),
             Some(&mut prepared),
             None,
+            &RoundSummaryDeadline::new(),
         ))
         .await?;
         if let Some(prepared) = prepared {
@@ -1940,6 +2021,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
     forced_trigger_type: Option<CompressionTriggerType>,
     prepared_output: Option<&mut Option<PreparedContext>>,
     cancel_token: Option<&CancellationToken>,
+    round_deadline: &RoundSummaryDeadline,
 ) -> Result<bool, AgentError> {
     if cancel_token.is_some_and(CancellationToken::is_cancelled) {
         return Err(AgentError::Cancelled);
@@ -1952,6 +2034,21 @@ async fn maybe_apply_summary_context_compression_with_budget(
     let range = budget.compression_thresholds();
     let message_summary =
         config.context_management.strategy == ContextManagementStrategy::MessageSummary;
+    let manual_requested = session.force_manual_compression.is_some()
+        || matches!(forced_trigger_type, Some(CompressionTriggerType::Manual));
+    let automatic_message_summary = message_summary
+        && !manual_requested
+        && matches!(
+            forced_trigger_type,
+            None | Some(CompressionTriggerType::Auto)
+        );
+    if automatic_message_summary
+        && round_deadline
+            .get()
+            .is_some_and(|deadline| tokio::time::Instant::now() >= *deadline)
+    {
+        return Ok(false);
+    }
     let counter = TiktokenTokenCounter::default();
     let ledger_usage = enforce_model_context_ledger_retention(session, budget, &counter);
     let exposure = estimate_context_compression_exposure_with_fixed_tokens(
@@ -2005,11 +2102,6 @@ async fn maybe_apply_summary_context_compression_with_budget(
         || matches!(
             forced_trigger_type.as_ref(),
             Some(CompressionTriggerType::CriticalOverflow)
-        );
-    let manual_requested = session.force_manual_compression.is_some()
-        || matches!(
-            forced_trigger_type.as_ref(),
-            Some(CompressionTriggerType::Manual)
         );
     if !host_auto_requested && !critical_fallback_requested && !manual_requested {
         return Ok(false);
@@ -2358,6 +2450,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
         }
     };
     let messages = candidate.messages_to_summarize.clone();
+    let automatic_cancel = cancel_token.filter(|_| automatic_message_summary);
 
     // A completed tool-only exchange needs no model call. Keep only a previous
     // summary proven to have the same prose-only source policy.
@@ -2377,6 +2470,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
         if let Some(activity) = &activity {
             activity.set_phase(CompactionPhase::Validating);
         }
+        let deadline = start_round_summary_deadline(automatic_message_summary, round_deadline);
         let projected_tokens = projected_summary_request_tokens(
             session,
             &plan,
@@ -2387,30 +2481,41 @@ async fn maybe_apply_summary_context_compression_with_budget(
             llm,
             budget,
             &counter,
-        )
-        .await;
+        );
+        let projected_tokens =
+            match await_summary_step(projected_tokens, automatic_cancel, deadline).await {
+                Ok(projected) => projected,
+                Err(interruption) => {
+                    return finish_interrupted_summary(event_tx, phase_label, None, interruption);
+                }
+            };
         let (projected_tokens, prepared_context) = match projected_tokens {
             Ok(prepared) => prepared,
             Err(error) => {
-                emit_context_compression_status(
+                emit_summary_terminal_status(
                     event_tx,
                     phase_label,
+                    None,
                     &format!("failed_postcondition:{error}"),
+                    automatic_message_summary,
                 )
                 .await;
                 return Err(error);
             }
         };
         if projected_tokens > range.target_tokens {
-            emit_context_compression_status(event_tx, phase_label,
-                &format!("failed_postcondition:provider request exceeds target (projected={projected_tokens}, target={})", range.target_tokens)).await;
+            emit_summary_terminal_status(
+                event_tx, phase_label, None,
+                &format!("failed_postcondition:provider request exceeds target (projected={projected_tokens}, target={})", range.target_tokens),
+                automatic_message_summary,
+            ).await;
             return command_target_outcome(user_command, projected_tokens, range.target_tokens);
         }
         plan.active_usage_after_percent =
             bamboo_compression::context_window_usage_percent(projected_tokens, compression_window);
         plan.active_usage_before_percent = usage_percent;
-        if cancel_token.is_some_and(CancellationToken::is_cancelled) {
-            return Err(cancelled_context_summary(event_tx, phase_label, None));
+        if let Some(interruption) = summary_interruption(cancel_token, deadline) {
+            return finish_interrupted_summary(event_tx, phase_label, None, interruption);
         }
         if !user_command {
             if let Some(activity) = &activity {
@@ -2469,10 +2574,12 @@ async fn maybe_apply_summary_context_compression_with_budget(
     // together for this whole compression pass instead of reading startup fields.
     let auxiliary_models = config.resolve_auxiliary_models();
     if let Some(error) = auxiliary_models.summarization_model_error.as_deref() {
-        emit_context_compression_status(
+        emit_summary_terminal_status(
             event_tx,
             phase_label,
+            None,
             &format!("failed_model_resolution:{error}"),
+            automatic_message_summary,
         )
         .await;
         return Err(AgentError::Budget(format!(
@@ -2495,7 +2602,14 @@ async fn maybe_apply_summary_context_compression_with_budget(
         .map(str::trim)
         .filter(|value| !value.is_empty())
     else {
-        emit_context_compression_status(event_tx, phase_label, "skipped_no_background_model").await;
+        emit_summary_terminal_status(
+            event_tx,
+            phase_label,
+            None,
+            "skipped_no_background_model",
+            automatic_message_summary,
+        )
+        .await;
         if user_command {
             return Err(AgentError::Budget(
                 "No task-summary model is available".into(),
@@ -2542,7 +2656,9 @@ async fn maybe_apply_summary_context_compression_with_budget(
         session.agent_runtime_state = Some(hook_runtime_state);
     }
 
+    // BeforeCompression observers retain their own execution and timeout policy.
     let start = Instant::now();
+    let deadline = start_round_summary_deadline(automatic_message_summary, round_deadline);
 
     let existing_summary = session
         .conversation_summary
@@ -2582,17 +2698,22 @@ async fn maybe_apply_summary_context_compression_with_budget(
         config,
         summary_model,
         summary_provider.as_ref(),
-    )
-    .await;
+    );
+    let summary_model_budget =
+        match await_summary_step(summary_model_budget, automatic_cancel, deadline).await {
+            Ok(budget) => budget,
+            Err(SummaryInterruption::Cancelled) => return Err(AgentError::Cancelled),
+            Err(interruption) => {
+                return finish_interrupted_summary(event_tx, phase_label, None, interruption);
+            }
+        };
     let summary_request_budget = SummaryRequestBudget::from_token_budget(
         &summary_model_budget,
         config.summary_safe_window_percent,
         candidate.target_summary_tokens,
         candidate.summary_target_ratio,
     );
-    let attempt = if !manual_requested
-        && (!forced_requested || matches!(trigger_type, CompressionTriggerType::Auto))
-    {
+    let attempt = if automatic_message_summary {
         candidate
             .message_summary_fingerprint()
             .and_then(|candidate| {
@@ -2636,18 +2757,28 @@ async fn maybe_apply_summary_context_compression_with_budget(
     } else {
         None
     };
-    let repeated = attempt.as_ref().is_some_and(|attempt| {
-        config
-            .rejected_automatic_message_summary
-            .lock()
-            .as_ref()
-            .is_some_and(|previous| previous.matches(attempt))
+    let repeated = attempt.as_ref().and_then(|attempt| {
+        let previous = config.automatic_message_summary_no_progress.lock();
+        match previous.as_ref() {
+            Some(AutomaticMessageSummaryNoProgress::AboveTarget(previous))
+                if previous.matches(attempt) =>
+            {
+                Some(true)
+            }
+            Some(AutomaticMessageSummaryNoProgress::TimedOut(previous))
+                if previous.matches(attempt) =>
+            {
+                Some(false)
+            }
+            _ => None,
+        }
     });
-    if repeated {
+    if let Some(emit_deferred_status) = repeated {
         if cancel_token.is_some_and(CancellationToken::is_cancelled) {
             return Err(AgentError::Cancelled);
         }
-        if let Some(tx) = event_tx {
+        // A timed-out attempt has a terminal receipt already.
+        if let Some(tx) = event_tx.filter(|_| emit_deferred_status) {
             let _ = tx.try_send(context_compression_status(
                 phase_label,
                 "deferred_no_progress",
@@ -2722,28 +2853,36 @@ async fn maybe_apply_summary_context_compression_with_budget(
             },
         ));
     }
-    let terminal = if let Some(cancel_token) = cancel_token {
-        start_cancellable_summary(event_tx, phase_label, cancel_token).await?
-    } else {
-        emit_context_compression_status(event_tx, phase_label, "started").await;
-        None
+    let start_events = start_summary_events(
+        event_tx,
+        phase_label,
+        cancel_token.is_some() || deadline.is_some(),
+    );
+    let terminal = match await_summary_step(start_events, cancel_token, deadline).await {
+        Ok(terminal) => terminal,
+        Err(SummaryInterruption::Cancelled) => return Err(AgentError::Cancelled),
+        Err(interruption) => {
+            return finish_interrupted_summary(event_tx, phase_label, None, interruption);
+        }
     };
     let summarize = summarizer.summarize_with_report(&messages);
-    let summary = if let Some(cancel_token) = cancel_token {
-        tokio::select! {
-            biased;
-            _ = cancel_token.cancelled() => {
-                return Err(cancelled_context_summary(event_tx, phase_label, terminal));
+    let summary = match await_summary_step(summarize, cancel_token, deadline).await {
+        Ok(summary) => summary,
+        Err(interruption) => {
+            // Preserve the timeout across the tool-to-next-round boundary
+            // when the actual summary request remains the same.
+            if let Some(attempt) =
+                attempt.filter(|_| matches!(&interruption, SummaryInterruption::Deadline))
+            {
+                *config.automatic_message_summary_no_progress.lock() =
+                    Some(AutomaticMessageSummaryNoProgress::TimedOut(attempt));
             }
-            result = summarize => result,
+            return finish_interrupted_summary(event_tx, phase_label, terminal, interruption);
         }
-    } else {
-        summarize.await
     };
     let summary_report = match summary {
         Ok(report) => report,
         Err(error) => {
-            drop(terminal);
             tracing::warn!(
                 logical_pass_id = %logical_pass_id,
                 phase = phase_label,
@@ -2765,7 +2904,14 @@ async fn maybe_apply_summary_context_compression_with_budget(
                     (format!("failed:{detail}"), AgentError::Budget(detail))
                 }
             };
-            emit_context_compression_status(event_tx, phase_label, &status).await;
+            emit_summary_terminal_status(
+                event_tx,
+                phase_label,
+                terminal,
+                &status,
+                automatic_message_summary,
+            )
+            .await;
             return Err(error);
         }
     };
@@ -2777,11 +2923,11 @@ async fn maybe_apply_summary_context_compression_with_budget(
         match finalize_compression_candidate_plan(session, candidate, summary_report.content) {
             Ok(plan) => plan,
             Err(reason) => {
-                drop(terminal);
                 if let Some(attempt) = attempt.filter(|_| {
                     matches!(&reason, CompressionPlanError::SummaryExceedsTarget { .. })
                 }) {
-                    *config.rejected_automatic_message_summary.lock() = Some(attempt);
+                    *config.automatic_message_summary_no_progress.lock() =
+                        Some(AutomaticMessageSummaryNoProgress::AboveTarget(attempt));
                 }
                 tracing::warn!(
                 "[{}] {} context compression attempted (usage={:.1}%) but plan build failed: {}",
@@ -2791,7 +2937,14 @@ async fn maybe_apply_summary_context_compression_with_budget(
                 reason
             );
                 let status = format!("failed_postcondition:{reason}");
-                emit_context_compression_status(event_tx, phase_label, &status).await;
+                emit_summary_terminal_status(
+                    event_tx,
+                    phase_label,
+                    terminal,
+                    &status,
+                    automatic_message_summary,
+                )
+                .await;
                 return Ok(false);
             }
         };
@@ -2805,23 +2958,29 @@ async fn maybe_apply_summary_context_compression_with_budget(
         llm,
         budget,
         &counter,
-    )
-    .await;
+    );
+    let projected_tokens =
+        match await_summary_step(projected_tokens, automatic_cancel, deadline).await {
+            Ok(projected) => projected,
+            Err(interruption) => {
+                return finish_interrupted_summary(event_tx, phase_label, terminal, interruption);
+            }
+        };
     let (projected_tokens, prepared_context) = match projected_tokens {
         Ok(prepared) => prepared,
         Err(error) => {
-            drop(terminal);
-            emit_context_compression_status(
+            emit_summary_terminal_status(
                 event_tx,
                 phase_label,
+                terminal,
                 &format!("failed_postcondition:{error}"),
+                automatic_message_summary,
             )
             .await;
             return Err(error);
         }
     };
     if projected_tokens > range.target_tokens {
-        drop(terminal);
         tracing::warn!(
             session_id,
             phase_label,
@@ -2829,8 +2988,11 @@ async fn maybe_apply_summary_context_compression_with_budget(
             target_tokens = range.target_tokens,
             "Summary leaves the complete provider request above its compression target"
         );
-        emit_context_compression_status(event_tx, phase_label,
-            &format!("failed_postcondition:provider request exceeds target (projected={projected_tokens}, target={})", range.target_tokens)).await;
+        emit_summary_terminal_status(
+            event_tx, phase_label, terminal,
+            &format!("failed_postcondition:provider request exceeds target (projected={projected_tokens}, target={})", range.target_tokens),
+            automatic_message_summary,
+        ).await;
         return command_target_outcome(user_command, projected_tokens, range.target_tokens);
     }
     plan.active_usage_after_percent =
@@ -2857,8 +3019,8 @@ async fn maybe_apply_summary_context_compression_with_budget(
     plan.latency_ms = latency_ms;
 
     // Once the existing checkpoint starts, let it finish its fenced write.
-    if cancel_token.is_some_and(CancellationToken::is_cancelled) {
-        return Err(cancelled_context_summary(event_tx, phase_label, terminal));
+    if let Some(interruption) = summary_interruption(cancel_token, deadline) {
+        return finish_interrupted_summary(event_tx, phase_label, terminal, interruption);
     }
     drop(terminal);
     if !user_command {
@@ -3163,6 +3325,7 @@ pub(super) async fn maybe_apply_host_context_compression(
             None,
             None,
             None,
+            &RoundSummaryDeadline::new(),
         )
         .await?;
         if !applied {
@@ -3189,6 +3352,7 @@ pub(super) async fn maybe_apply_host_context_compression(
         None,
         None,
         None,
+        &RoundSummaryDeadline::new(),
     )
     .await
 }
@@ -3330,6 +3494,7 @@ pub(crate) async fn force_overflow_context_recovery(
         Some(CompressionTriggerType::CriticalOverflow),
         None,
         None,
+        &RoundSummaryDeadline::new(),
     )
     .await
 }
@@ -3386,6 +3551,29 @@ pub(super) async fn prepare_round_context(
     tool_schemas: &[ToolSchema],
     llm: &Arc<dyn LLMProvider>,
     active_run: Option<(&mpsc::Sender<AgentEvent>, &CancellationToken)>,
+) -> Result<PreparedRoundContext, AgentError> {
+    prepare_round_context_with_summary_deadline(
+        session,
+        config,
+        model_name,
+        session_id,
+        tool_schemas,
+        llm,
+        active_run,
+        &RoundSummaryDeadline::new(),
+    )
+    .await
+}
+
+pub(super) async fn prepare_round_context_with_summary_deadline(
+    session: &mut Session,
+    config: &AgentLoopConfig,
+    model_name: &str,
+    session_id: &str,
+    tool_schemas: &[ToolSchema],
+    llm: &Arc<dyn LLMProvider>,
+    active_run: Option<(&mpsc::Sender<AgentEvent>, &CancellationToken)>,
+    round_deadline: &RoundSummaryDeadline,
 ) -> Result<PreparedRoundContext, AgentError> {
     let (event_tx, cancel_token) =
         active_run.map_or((None, None), |(events, stop)| (Some(events), Some(stop)));
@@ -3541,6 +3729,7 @@ pub(super) async fn prepare_round_context(
                 None,
                 Some(&mut boundary_prepared),
                 cancel_token,
+                round_deadline,
             )
             .await?;
             if !fallback_applied {
@@ -3633,6 +3822,7 @@ pub(super) async fn prepare_round_context(
                         Some(CompressionTriggerType::Auto),
                         Some(&mut boundary_prepared),
                         cancel_token,
+                        round_deadline,
                     )
                     .await?;
                     if !fallback_applied {
@@ -3663,6 +3853,7 @@ pub(super) async fn prepare_round_context(
             None,
             Some(&mut boundary_prepared),
             cancel_token,
+            round_deadline,
         )
         .await
         {

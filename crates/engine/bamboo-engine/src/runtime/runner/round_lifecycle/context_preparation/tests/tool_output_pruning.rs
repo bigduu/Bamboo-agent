@@ -207,6 +207,7 @@ async fn pruning_uses_fresh_provider_pressure_and_invalidates_usage_only_after_r
             None,
             None,
             None,
+            &Default::default(),
         )
         .await
         .unwrap();
