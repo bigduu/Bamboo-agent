@@ -171,6 +171,15 @@ impl ChildCompletionSource {
         source.matches_snapshot(session).then_some(source)
     }
 
+    #[cfg(feature = "test-utils")]
+    pub fn prepare_terminal_source_for_test(
+        session: &mut Session,
+        activation_run_id: &str,
+    ) -> Option<Self> {
+        Self::prepare(session, activation_run_id, &HashSet::new());
+        Self::from_committed_session(session)
+    }
+
     /// Withhold a prepared terminal seal during the transcript/proof gap.
     /// Non-terminal handoffs have no source and need no deferred publication.
     pub(crate) fn defer_for_durable_delivery(
@@ -341,12 +350,17 @@ impl ChildCompletionSource {
         {
             return None;
         }
+        self.committed_result_text(child).map(str::to_owned)
+    }
+
+    /// Read the result text after validating this source against the Child snapshot.
+    pub(crate) fn committed_result_text<'a>(&self, child: &'a Session) -> Option<&'a str> {
         let id = self.result_message_id.as_ref()?;
         child
             .messages
             .iter()
             .find(|m| &m.id == id)
-            .map(|m| m.content.clone())
+            .map(|m| m.content.as_str())
     }
 }
 

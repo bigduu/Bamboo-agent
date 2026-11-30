@@ -1,0 +1,384 @@
+use std::{collections::HashMap, io};
+
+use bamboo_domain::{
+    ChildWaitPolicy, CommittedChildWaitExpiry, Message, Role, Session, SessionInboxError,
+    SessionKind, SessionMessageBody, SessionMessageEnvelope, SessionMessageKind,
+    SessionMessageSource, WaitingForChildrenState,
+};
+use chrono::{DateTime, Utc};
+use serde::Deserialize;
+
+use super::{
+    child_completion_id, is_error_like, is_terminal_child_status, read_runtime_state,
+    ChildCompletion, ChildCompletionCoordinator, ChildCompletionSource,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReleasedChildReplay {
+    Retry,
+    Settled,
+    PreparedNewOutcome,
+}
+
+#[derive(Deserialize)]
+struct SubAgentWaitCall {
+    action: String,
+    child_session_ids: Option<Vec<String>>,
+    wait_for: Option<ChildWaitPolicy>,
+}
+
+#[derive(Deserialize)]
+struct SubAgentWaitResult {
+    status: String,
+    runtime_control: String,
+    parent_session_id: String,
+    child_session_ids: Vec<String>,
+    wait_for: ChildWaitPolicy,
+}
+
+enum HistoricalWait<'a> {
+    Absent,
+    AwaitingToolResult,
+    Accepted {
+        call_id: &'a str,
+        called_at: DateTime<Utc>,
+        result: SubAgentWaitResult,
+    },
+}
+
+pub(super) enum ReleasedWaitEvidence {
+    Absent,
+    Pending,
+    Confirmed,
+}
+
+pub(super) fn ordinary_child_replay_candidate(child: &Session) -> bool {
+    child.kind == SessionKind::Child
+        && !child.has_runtime_wait()
+        && !matches!(
+            child.subagent_type().as_deref(),
+            Some("guardian" | "planner")
+        )
+        && !child
+            .metadata
+            .contains_key(crate::ticket_runtime::TICKET_DISPATCH_KEY)
+        && !child
+            .metadata
+            .get(bamboo_subagent::proto::WORKFLOW_USAGE_REQUESTED_KEY)
+            .is_some_and(|value| value == "true")
+}
+
+pub(super) fn can_replay_after_child_wait(parent: &Session) -> bool {
+    let runtime = read_runtime_state(parent);
+    runtime.waiting_for_children.is_none()
+        && runtime.waiting_for_bash.is_none()
+        && !parent.has_pending_question()
+}
+
+fn inbox_envelope(message: &Message) -> Option<SessionMessageEnvelope> {
+    let marker = message.metadata.as_ref()?.get("session_message")?;
+    serde_json::from_value(marker.clone()).ok()
+}
+
+fn has_new_child_input_after(
+    child: &Session,
+    parent: &Session,
+    released_at: DateTime<Utc>,
+) -> bool {
+    child.messages.iter().any(|message| {
+        if message.role != Role::User || message.created_at <= released_at {
+            return false;
+        }
+        let Some(envelope) = inbox_envelope(message) else {
+            return !message
+                .metadata
+                .as_ref()
+                .is_some_and(|metadata| metadata["hidden_from_ui"] == true);
+        };
+        envelope.target_session_id == child.id
+            && (envelope.source == SessionMessageSource::User
+                || (envelope.kind == SessionMessageKind::PeerMessage
+                    && matches!(&envelope.source, SessionMessageSource::Session { session_id }
+                        if session_id == &parent.id)))
+            && bamboo_domain::is_matching_session_message(message, &envelope)
+    })
+}
+
+/// The successful tool result retains the exact accepted wait membership.
+/// Use the originating call time since the first result can race the tool
+/// reply's transcript commit.
+fn short_circuit_wait<'a>(
+    parent: &'a Session,
+    late: &ChildCompletion,
+    child_birth: DateTime<Utc>,
+) -> HistoricalWait<'a> {
+    let mut calls = HashMap::new();
+    let mut selected: Option<(&str, DateTime<Utc>, SubAgentWaitResult)> = None;
+    for message in &parent.messages {
+        if message.role == Role::Assistant
+            && message.created_at >= child_birth
+            && message.created_at <= late.completed_at
+        {
+            for call in message.tool_calls.iter().flatten() {
+                if call.function.name != "SubAgent" {
+                    continue;
+                }
+                let Ok(args) = serde_json::from_str::<SubAgentWaitCall>(&call.function.arguments)
+                else {
+                    continue;
+                };
+                if args.action == "wait"
+                    && args
+                        .child_session_ids
+                        .as_ref()
+                        .is_none_or(|ids| ids.is_empty() || ids.contains(&late.child_session_id))
+                {
+                    calls.insert(
+                        call.id.as_str(),
+                        (message.created_at, args.wait_for.unwrap_or_default()),
+                    );
+                }
+            }
+        } else if message.role == Role::Tool {
+            let Some(call_id) = message.tool_call_id.as_deref() else {
+                continue;
+            };
+            let Some((called_at, policy)) = calls.remove(call_id) else {
+                continue;
+            };
+            if message.tool_success != Some(true) {
+                continue;
+            }
+            let Ok(result) = serde_json::from_str::<SubAgentWaitResult>(&message.content) else {
+                continue;
+            };
+            if result.status == "waiting"
+                && result.runtime_control == "waiting_for_children"
+                && result.parent_session_id == parent.id
+                && result.wait_for == policy
+                && result.child_session_ids.contains(&late.child_session_id)
+                && selected
+                    .as_ref()
+                    .is_none_or(|(_, previous, _)| called_at >= *previous)
+            {
+                selected = Some((call_id, called_at, result));
+            }
+        }
+    }
+    // The runner checkpoints an Assistant tool call before dispatching it.
+    // Its reply can still be in flight after an Any/FirstError wait clears.
+    if calls.values().any(|(called_at, policy)| {
+        *policy != ChildWaitPolicy::All
+            && selected
+                .as_ref()
+                .is_none_or(|(_, selected_at, _)| called_at >= selected_at)
+    }) {
+        return HistoricalWait::AwaitingToolResult;
+    }
+    match selected {
+        Some((call_id, called_at, result)) if result.wait_for != ChildWaitPolicy::All => {
+            HistoricalWait::Accepted {
+                call_id,
+                called_at,
+                result,
+            }
+        }
+        _ => HistoricalWait::Absent,
+    }
+}
+
+impl ChildCompletionCoordinator {
+    /// Reconcile an ordinary Child whose publication was interrupted after
+    /// a short-circuit wait release. False retains the current terminal
+    /// generation for another pass by the Host's existing recovery loop.
+    pub async fn replay_terminal_child_outcome(&self, child: &Session) -> io::Result<bool> {
+        if !ordinary_child_replay_candidate(child) {
+            return Ok(true);
+        }
+        let Some(source) = ChildCompletionSource::from_committed_session(child)
+            .filter(|source| is_terminal_child_status(&source.status))
+        else {
+            return Ok(true);
+        };
+        let completion = ChildCompletion {
+            parent_session_id: source.parent_session_id.clone(),
+            child_session_id: child.id.clone(),
+            status: source.status.clone(),
+            error: child.last_run_error(),
+            completed_at: child.updated_at,
+            source: Some(source.clone()),
+        };
+        let id = child_completion_id(
+            &completion,
+            child.updated_at,
+            source.committed_result_text(child),
+            false,
+        );
+        let inbox = self
+            .agent
+            .session_inbox()
+            .ok_or_else(|| io::Error::other("Child outcome recovery requires the Session Inbox"))?;
+        match inbox.was_admitted(&completion.parent_session_id, &id).await {
+            Ok(true) | Err(SessionInboxError::TargetNotFound(_)) => return Ok(true),
+            Ok(false) => {}
+            Err(error) => return Err(io::Error::other(error)),
+        }
+        if self
+            .agent_runners
+            .read()
+            .await
+            .get(&child.id)
+            .is_some_and(|runner| runner.child_completion_publication_is_live(&source))
+        {
+            return Ok(false);
+        }
+
+        let mut disposition = ReleasedChildReplay::Retry;
+        Box::pin(self.handle_child_completion(completion.clone(), None, Some(&mut disposition)))
+            .await;
+        if disposition == ReleasedChildReplay::PreparedNewOutcome {
+            self.publish_completion(completion, |_| async {}).await;
+        }
+        Ok(disposition != ReleasedChildReplay::Retry)
+    }
+
+    pub(super) async fn released_wait_evidence(
+        &self,
+        parent: &Session,
+        child: &Session,
+        late: &ChildCompletion,
+    ) -> io::Result<ReleasedWaitEvidence> {
+        let (call_id, called_at, wait) = match short_circuit_wait(parent, late, child.created_at) {
+            HistoricalWait::Accepted {
+                call_id,
+                called_at,
+                result,
+            } => (call_id, called_at, result),
+            HistoricalWait::AwaitingToolResult => return Ok(ReleasedWaitEvidence::Pending),
+            HistoricalWait::Absent => return Ok(ReleasedWaitEvidence::Absent),
+        };
+        let Some(inbox) = self.agent.session_inbox() else {
+            return Ok(ReleasedWaitEvidence::Pending);
+        };
+        let expired_wait = |expired: &WaitingForChildrenState| {
+            expired.registered_by_tool_call_id.as_deref() == Some(call_id)
+        };
+        if CommittedChildWaitExpiry::from_session(parent)
+            .is_some_and(|proof| expired_wait(&proof.expiry.wait))
+        {
+            return Ok(ReleasedWaitEvidence::Absent);
+        }
+        let from_wait_interval = |envelope: &SessionMessageEnvelope| {
+            envelope.target_session_id == parent.id
+                && envelope.created_at >= called_at
+                && envelope.created_at <= late.completed_at
+                && matches!(&envelope.source, SessionMessageSource::Runtime { subsystem }
+                    if subsystem == "child_completion_coordinator")
+        };
+        let predecessor = |envelope: &SessionMessageEnvelope| {
+            from_wait_interval(envelope)
+                && matches!(&envelope.body, SessionMessageBody::ChildOutcome(outcome)
+                if outcome.child_session_id != child.id
+                    && wait.child_session_ids.contains(&outcome.child_session_id)
+                    && (match wait.wait_for {
+                        ChildWaitPolicy::Any => is_terminal_child_status(&outcome.status),
+                        ChildWaitPolicy::FirstError => is_error_like(&outcome.status),
+                        ChildWaitPolicy::All => false,
+                    }))
+        };
+        let mut evidence = ReleasedWaitEvidence::Absent;
+        for message in &parent.messages {
+            let Some(envelope) = inbox_envelope(message) else {
+                continue;
+            };
+            if envelope
+                .child_wait_expiry()
+                .is_some_and(|expiry| expired_wait(&expiry.wait))
+                && bamboo_domain::is_matching_session_message(message, &envelope)
+                && inbox
+                    .was_admitted(&parent.id, &envelope.id)
+                    .await
+                    .map_err(io::Error::other)?
+            {
+                return Ok(ReleasedWaitEvidence::Absent);
+            }
+            if !from_wait_interval(&envelope)
+                || !bamboo_domain::is_matching_session_message(message, &envelope)
+            {
+                continue;
+            }
+            let SessionMessageBody::ChildOutcome(outcome) = &envelope.body else {
+                continue;
+            };
+            if outcome.child_session_id == child.id
+                && inbox
+                    .was_admitted(&parent.id, &envelope.id)
+                    .await
+                    .map_err(io::Error::other)?
+            {
+                // The Child has already reported since this wait was armed.
+                // A subsequent run of the same Session needs its own wait.
+                return Ok(ReleasedWaitEvidence::Absent);
+            }
+            if !predecessor(&envelope) {
+                continue;
+            }
+            let Some(sibling) = self
+                .storage
+                .load_child_wait_session(parent, &outcome.child_session_id, false)
+                .await?
+            else {
+                continue;
+            };
+            if sibling.created_at > called_at
+                || sibling
+                    .parent_created_at
+                    .is_some_and(|birth| birth != parent.created_at)
+            {
+                continue;
+            }
+            if inbox
+                .was_admitted(&parent.id, &envelope.id)
+                .await
+                .map_err(io::Error::other)?
+            {
+                // The committed Child seal covers its inputs. A resident may
+                // have accepted a new assignment even if its original result
+                // never reached the parent's Inbox.
+                if has_new_child_input_after(child, parent, envelope.created_at) {
+                    return Ok(ReleasedWaitEvidence::Absent);
+                }
+                evidence = ReleasedWaitEvidence::Confirmed;
+            } else if matches!(evidence, ReleasedWaitEvidence::Absent) {
+                evidence = ReleasedWaitEvidence::Pending;
+            }
+        }
+        if !matches!(evidence, ReleasedWaitEvidence::Absent) {
+            return Ok(evidence);
+        }
+        // The release can have committed while its first outcome is still
+        // queued. The Inbox owns that earlier outcome and its activation.
+        for sibling_id in wait.child_session_ids.iter().filter(|id| *id != &child.id) {
+            if inbox
+                .pending_child_outcomes(&parent.id, sibling_id)
+                .await
+                .map_err(io::Error::other)?
+                .iter()
+                .any(predecessor)
+            {
+                return Ok(ReleasedWaitEvidence::Pending);
+            }
+        }
+        // The preceding outcome may have committed and ACKed since this
+        // Parent snapshot was loaded. Retry only if that snapshot changed.
+        if self
+            .storage
+            .load_runtime_control_plane(&parent.id)
+            .await?
+            .is_some_and(|current| current.updated_at != parent.updated_at)
+        {
+            return Ok(ReleasedWaitEvidence::Pending);
+        }
+        Ok(ReleasedWaitEvidence::Absent)
+    }
+}
