@@ -342,7 +342,8 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // and the scoped transcript reader in the existing default Storage owner.
 // #3377 keeps catalog range and current-user scope cases in Storage (packages-0).
 // The managed-sessions Host case stays in server-handlers.
-const FEATURE_SOURCE_SHA256 = "84edcc8021bebfc02cc75f88ae67f32648ed62b9a4336dd29701af061116bf69";
+// #3379 uses the existing default Engine round lifecycle owner (packages-3).
+const FEATURE_SOURCE_SHA256 = "cc539485d51a2b3ddb9b928fc16c98fbba88dd34618c022af2559e895155192f";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

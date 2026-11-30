@@ -2196,7 +2196,7 @@ pub(super) async fn execute_llm_stream(
                         session_id,
                         effective_schemas.as_ref(),
                         llm,
-                        Some(event_tx),
+                        Some((event_tx, cancel_token)),
                     ))
                     .await?
                 };
