@@ -490,6 +490,7 @@ impl TicketApplication {
                 &host.creator.projects,
                 &host.persistence,
                 &self.config,
+                &host.creator.account,
                 project_id,
             )
             .await?;
@@ -614,6 +615,7 @@ impl TicketApplication {
                     &host.creator.projects,
                     &host.persistence,
                     &self.config,
+                    &host.creator.account,
                     &project_id,
                 )
                 .await?,

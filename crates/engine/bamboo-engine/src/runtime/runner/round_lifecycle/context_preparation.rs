@@ -2539,7 +2539,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
     // substituting a heuristic summary, otherwise the caller could archive a
     // candidate set after only part of the source was successfully processed.
     // The mid-turn caller treats this as best-effort (#238). Pre-turn may
-    // continue after an empty automatic summary if the whole prompt still fits.
+    // continue after a recoverable automatic failure if the whole prompt fits.
     let summarizer = LlmSummarizer::new(
         Arc::clone(summary_provider),
         summary_model.to_string(),
@@ -2616,6 +2616,10 @@ async fn maybe_apply_summary_context_compression_with_budget(
                 | BudgetError::IncompleteSummaryResponse { .. } => (
                     "failed_empty_summary".to_string(),
                     AgentError::EmptyContextSummary,
+                ),
+                BudgetError::SummaryOutputLimitMissing { model } => (
+                    "failed_missing_output_limit".to_string(),
+                    AgentError::ContextSummaryOutputLimitMissing { model },
                 ),
                 error => {
                     let detail = error.to_string();
@@ -3352,7 +3356,7 @@ pub(super) async fn prepare_round_context(
 
     let counter = TiktokenTokenCounter::default();
     let mut boundary_prepared = None;
-    let mut automatic_summary_was_empty = false;
+    let mut automatic_summary_failure = None;
 
     if retrieval_window_enabled {
         if session.force_manual_compression.is_some() {
@@ -3504,8 +3508,11 @@ pub(super) async fn prepare_round_context(
                 session_id
             ),
             Ok(false) => {}
-            Err(AgentError::EmptyContextSummary) if automatic => {
-                automatic_summary_was_empty = true;
+            Err(
+                error @ (AgentError::EmptyContextSummary
+                | AgentError::ContextSummaryOutputLimitMissing { .. }),
+            ) if automatic => {
+                automatic_summary_failure = Some(error);
             }
             Err(error) => return Err(error),
         }
@@ -3545,8 +3552,10 @@ pub(super) async fn prepare_round_context(
     loop {
         // Failed compaction never authorizes dropping messages from this
         // request. Check both the initial fit and every exact provider refit.
-        if automatic_summary_was_empty && prepared_context.truncation_occurred {
-            return Err(AgentError::EmptyContextSummary);
+        if let Some(error) =
+            automatic_summary_failure.take_if(|_| prepared_context.truncation_occurred)
+        {
+            return Err(error);
         }
         if prepared_context.truncation_occurred
             && latest_user_id.is_some_and(|id| {
@@ -3643,6 +3652,13 @@ pub(super) async fn prepare_round_context(
         })?;
     }
 
+    if matches!(
+        automatic_summary_failure,
+        Some(AgentError::ContextSummaryOutputLimitMissing { .. })
+    ) {
+        emit_context_compression_status(event_tx, "pre-turn", "deferred_missing_output_limit")
+            .await;
+    }
     logging::log_context_truncation(session_id, &prepared_context);
 
     // Dedup state for pressure notifications lives in session.metadata so it

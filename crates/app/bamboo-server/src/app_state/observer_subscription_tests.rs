@@ -505,7 +505,12 @@ impl Fixture {
         Self::new_with_native_source(false).await
     }
     async fn new_with_native_source(native_source: bool) -> Self {
-        let home = tempfile::tempdir().unwrap();
+        // The named Agent catalog checks every path component, including the
+        // macOS /var alias in the default temporary directory.
+        let temporary_root = tempfile::env::temp_dir()
+            .canonicalize()
+            .expect("resolve Observer fixture temporary directory");
+        let home = tempfile::tempdir_in(temporary_root).expect("create Observer fixture home");
         let probe = Arc::new(Probe::default());
         let state = host(home.path(), probe.clone()).await;
         let service = SupervisorSessionService::new(state.session_store.clone());

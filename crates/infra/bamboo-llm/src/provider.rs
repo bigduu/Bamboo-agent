@@ -393,6 +393,16 @@ pub(crate) fn current_completion_diagnostics() -> Option<CompletionDiagnostics> 
     COMPLETION_DIAGNOSTICS.try_with(Clone::clone).ok()
 }
 
+const MISSING_MESSAGES_OUTPUT_LIMIT: &str = "Messages requires max_tokens. Configure max_output_tokens for the selected model or use a route that reports it.";
+
+impl LLMError {
+    /// Identify the local Messages limit check while preserving the terminal
+    /// request failure contract for callers of the provider.
+    pub fn is_missing_messages_output_limit(&self) -> bool {
+        matches!(self, Self::RequestFailed(reason) if reason == MISSING_MESSAGES_OUTPUT_LIMIT)
+    }
+}
+
 /// Use a configured or reported Messages output limit, then fit it to the known window.
 pub(crate) async fn required_messages_output_limit(
     provider: &dyn LLMProvider,
@@ -410,11 +420,9 @@ pub(crate) async fn required_messages_output_limit(
     } else {
         None
     };
-    let output_limit = explicit.or(reported).ok_or_else(|| {
-        LLMError::RequestFailed(
-            "Messages requires max_tokens. Configure max_output_tokens for the selected model or use a route that reports it.".into(),
-        )
-    })?;
+    let output_limit = explicit
+        .or(reported)
+        .ok_or_else(|| LLMError::RequestFailed(MISSING_MESSAGES_OUTPUT_LIMIT.into()))?;
     Ok(window.map_or(output_limit, |room| output_limit.min(room)))
 }
 
