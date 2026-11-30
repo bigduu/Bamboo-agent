@@ -3994,19 +3994,40 @@ wait
             let bin = write_stub(
                 bin_dir.path(),
                 r#"
-DIR=$(cd "$(dirname "$0")" && pwd)
+DIR=${0%/*}
 read -r prompt
 echo '{"type":"thread.started","thread_id":"cancel-thread"}'
 (trap '' TERM; sleep 30) &
-echo $! > "$DIR/grandchild.pid"
+printf '%s\n' "$!" > "$DIR/grandchild.pid"
 wait
 "#,
             );
             let pid_path = bin_dir.path().join("grandchild.pid");
+            std::fs::write(&pid_path, b"").unwrap();
+            let wait_for_pid = async {
+                loop {
+                    if let Ok(record) = std::fs::read_to_string(&pid_path) {
+                        if let Some(pid) = record
+                            .strip_suffix('\n')
+                            .and_then(|pid| pid.parse::<libc::pid_t>().ok())
+                            .filter(|&pid| pid > 0)
+                        {
+                            break pid;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::pin!(wait_for_pid);
+            assert!(
+                futures::poll!(wait_for_pid.as_mut()).is_pending(),
+                "the empty PID file must leave the test waiting"
+            );
+
             let (sink, _rx) = EventSink::channel();
             let cancel = CancellationToken::new();
             let cancel_for_run = cancel.clone();
-            let run = tokio::spawn(async move {
+            let mut run = AbortOnDropHandle::new(tokio::spawn(async move {
                 executor(bin, workspace.path())
                     .run(
                         run_spec("wait"),
@@ -4015,20 +4036,17 @@ wait
                         cancel_for_run,
                     )
                     .await
-            });
+            }));
 
-            for _ in 0..500 {
-                if pid_path.exists() {
-                    break;
+            let grandchild_pid = tokio::select! {
+                pid = tokio::time::timeout(Duration::from_secs(5), wait_for_pid) => {
+                    pid.expect("the stub must record a complete positive grandchild PID")
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            assert!(pid_path.exists(), "grandchild pid was recorded");
-            let grandchild_pid: libc::pid_t = std::fs::read_to_string(&pid_path)
-                .unwrap()
-                .trim()
-                .parse()
-                .unwrap();
+                outcome = &mut run => {
+                    let status = outcome.expect("the stub task must stay alive until cancellation").status;
+                    panic!("the stub finished before recording its grandchild PID: {status:?}");
+                }
+            };
             cancel.cancel();
             let outcome = tokio::time::timeout(Duration::from_secs(10), run)
                 .await
