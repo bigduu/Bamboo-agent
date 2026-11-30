@@ -292,6 +292,32 @@ impl AppState {
             .await
     }
 
+    #[cfg(test)]
+    pub(super) async fn new_with_test_provider_at_startup(
+        bamboo_home_dir: PathBuf,
+        config: Config,
+        provider: Arc<dyn LLMProvider>,
+    ) -> Result<Self, AppError> {
+        let provider_name = config.provider.clone();
+        let registry = Arc::new(bamboo_llm::ProviderRegistry::new(
+            std::collections::HashMap::from([(provider_name.clone(), provider.clone())]),
+            provider_name,
+        ));
+        let memory_store = default_app_state_memory_store(&bamboo_home_dir)?;
+        Self::new_with_provider_and_facade(
+            bamboo_home_dir,
+            config,
+            provider,
+            false,
+            Some(registry),
+            None,
+            Arc::new(NoopToolEventPublisher),
+            memory_store,
+            HostStartup::Normal,
+        )
+        .await
+    }
+
     /// Preserve the genuine legacy Inbox consumer while injecting a local
     /// provider. Only the existing recovery switch differs from normal setup.
     #[cfg(test)]
