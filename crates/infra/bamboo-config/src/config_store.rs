@@ -3454,6 +3454,36 @@ mod tests {
     }
 
     #[test]
+    fn raw_replacement_faults_preserve_existing_bytes_and_clean_staging() {
+        for fault in [
+            AtomicWriteFault::DiskFullDuringWrite,
+            AtomicWriteFault::FileSync,
+            AtomicWriteFault::Rename,
+            AtomicWriteFault::DirectorySync,
+        ] {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("raw.json");
+            let existing = br#"["existing"]"#;
+            std::fs::write(&path, existing).unwrap();
+            let mut store = AtomicFileStore::new(&path);
+            store.test_fault = Some(fault);
+
+            let error = store
+                .write_bytes_without_backup(br#"["candidate"]"#)
+                .unwrap_err();
+
+            assert!(matches!(error, ConfigStoreError::Io(_)), "{fault:?}");
+            assert_eq!(std::fs::read(&path).unwrap(), existing, "{fault:?}");
+            let mut names: Vec<_> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            names.sort();
+            assert_eq!(names, ["raw.json", "raw.json.lock"], "{fault:?}");
+        }
+    }
+
+    #[test]
     fn io_failure_never_publishes_candidate() {
         let dir = TempDir::new().unwrap();
         let blocked_parent = dir.path().join("blocked");

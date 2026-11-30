@@ -531,16 +531,15 @@ async fn redacted_config_json_injects_model_limits_from_file() {
     let dir = tempdir().expect("temp dir should be created");
     write_model_limits_file(
         dir.path(),
-        Some(&serde_json::json!([
+        serde_json::json!([
             {
                 "model_pattern": "gpt-5",
                 "max_context_tokens": 400000,
                 "max_output_tokens": 128000,
                 "safety_margin": 1000
             }
-        ])),
+        ]),
     )
-    .await
     .expect("model limits file should be written");
 
     let value = redacted_config_json(&Config::default(), dir.path())
@@ -559,12 +558,11 @@ async fn write_model_limits_file_persists_all_rows_round_trip() {
 
     write_model_limits_file(
         dir.path(),
-        Some(&serde_json::json!([
+        serde_json::json!([
             { "model_pattern": "gpt-4o", "max_context_tokens": 128000, "max_output_tokens": 16384 },
             { "model_pattern": "some-default-model", "max_context_tokens": 1000000, "max_output_tokens": 64000 }
-        ])),
+        ]),
     )
-    .await
     .expect("model limits file should be written");
 
     let persisted = read_model_limits_file(dir.path())
@@ -594,9 +592,7 @@ async fn write_model_limits_file_removes_file_when_empty() {
     .expect("seed file");
 
     // User clears all overrides → empty array.
-    write_model_limits_file(dir.path(), Some(&serde_json::json!([])))
-        .await
-        .expect("write should succeed");
+    write_model_limits_file(dir.path(), serde_json::json!([])).expect("write should succeed");
 
     assert!(
         !path.exists(),
@@ -615,11 +611,10 @@ async fn write_model_limits_file_keeps_custom_safety_margin() {
 
     write_model_limits_file(
         dir.path(),
-        Some(&serde_json::json!([
+        serde_json::json!([
             { "model_pattern": "gpt-4o", "max_context_tokens": 200000, "max_output_tokens": 64000, "safety_margin": 500 }
-        ])),
+        ]),
     )
-    .await
     .expect("write should succeed");
 
     let persisted = read_model_limits_file(dir.path())
@@ -769,8 +764,7 @@ async fn defaults_patch_repairs_unknown_refs_without_persisting_live_core_drift(
         "max_output_tokens": 16384,
         "safety_margin": 1024
     }]);
-    write_model_limits_file(&data_dir, Some(&model_limits))
-        .await
+    write_model_limits_file(&data_dir, model_limits.clone())
         .expect("model limits should be seeded");
     let model_limits_path = model_limits_file_path(&data_dir);
     let model_limits_before =
@@ -2470,6 +2464,234 @@ async fn confirm_config_recovery_endpoint_accept_clears_pending_state() {
         on_disk.contains("http://salvaged"),
         "the recovered state was actually persisted to config.json"
     );
+}
+
+#[actix_web::test]
+async fn confirmed_legacy_host_updates_raw_model_limits() {
+    use crate::app_state::AppState;
+    use actix_web::{http::StatusCode, test, web, App};
+    use serde_json::json;
+
+    let dir = tempdir().unwrap();
+    std::fs::write(config_file_path(dir.path()), b"invalid legacy config").unwrap();
+    let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+    assert!(state.config_facade.is_none());
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .route("/bamboo/config", web::post().to(super::set_bamboo_config))
+            .route("/bamboo/config", web::get().to(super::get_bamboo_config))
+            .route(
+                "/bamboo/config/recovery/confirm",
+                web::post().to(super::confirm_config_recovery),
+            ),
+    )
+    .await;
+    let rows = json!([
+        {"model_pattern":"fixture-alpha","max_context_tokens":44000,"max_output_tokens":4000,"safety_margin":701},
+        {"model_pattern":"fixture-beta","max_context_tokens":66000,"max_output_tokens":5000,"safety_margin":702}
+    ]);
+    let update = |value| {
+        test::TestRequest::post()
+            .uri("/bamboo/config")
+            .set_json(value)
+            .to_request()
+    };
+    let path = model_limits_file_path(dir.path());
+    let refused = test::call_service(&app, update(json!({"model_limits":rows.clone()}))).await;
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    assert!(!path.exists());
+    let confirm = test::TestRequest::post()
+        .uri("/bamboo/config/recovery/confirm")
+        .set_json(json!({"accept":true}))
+        .to_request();
+    assert!(test::call_service(&app, confirm)
+        .await
+        .status()
+        .is_success());
+    assert!(state.config_facade.is_none());
+    assert!(!bamboo_config::modular_authority_boundary_present(dir.path()).unwrap());
+
+    let saved = test::call_service(&app, update(json!({"model_limits":rows.clone()}))).await;
+    assert!(saved.status().is_success(), "{:?}", saved.status());
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+        rows
+    );
+    let get = test::TestRequest::get().uri("/bamboo/config").to_request();
+    let view: serde_json::Value = test::call_and_read_body_json(&app, get).await;
+    assert_eq!(view["model_limits"], rows);
+    assert!(!bamboo_config::modular_authority_boundary_present(dir.path()).unwrap());
+
+    assert!(test::call_service(&app, update(json!({})))
+        .await
+        .status()
+        .is_success());
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+    let mut replacement = rows.clone();
+    replacement[0]["max_context_tokens"] = json!(55000);
+    let lock_path = dir.path().join("model_limits.json.lock");
+    std::fs::remove_file(&lock_path).unwrap();
+    std::fs::create_dir(&lock_path).unwrap();
+    let failed =
+        test::call_service(&app, update(json!({"model_limits":replacement.clone()}))).await;
+    assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    std::fs::remove_dir(&lock_path).unwrap();
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        let held_target = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&path)
+            .unwrap();
+        let failed =
+            test::call_service(&app, update(json!({"model_limits":replacement.clone()}))).await;
+        assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        drop(held_target);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+    }
+
+    let saved = test::call_service(&app, update(json!({"model_limits":replacement.clone()}))).await;
+    assert!(saved.status().is_success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap(),
+        replacement
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o400
+        );
+    }
+    assert!(std::fs::read_dir(dir.path()).unwrap().all(|entry| {
+        let name = entry.unwrap().file_name();
+        let name = name.to_string_lossy();
+        !name.contains("model_limits.json.bak")
+            && !name.starts_with(".model_limits.json.tmp.")
+            && !name.starts_with(".model_limits.json.replace-old.")
+    }));
+
+    let cleared = test::call_service(&app, update(json!({"model_limits":[]}))).await;
+    assert!(cleared.status().is_success());
+    assert!(!path.exists());
+    state.shutdown().await;
+}
+
+#[actix_web::test]
+async fn cancelled_legacy_model_limits_write_finishes_before_queued_clear() {
+    use crate::app_state::AppState;
+    use serde_json::json;
+
+    let dir = tempdir().unwrap();
+    std::fs::write(config_file_path(dir.path()), b"invalid legacy config").unwrap();
+    let state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+    assert!(state.config_facade.is_none());
+    state.confirm_config_recovery(true).await.unwrap();
+
+    let path = model_limits_file_path(dir.path());
+    let existing = br#"[{"model_pattern":"old","max_context_tokens":44000}]"#;
+    std::fs::write(&path, existing).unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.path().join("model_limits.json.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+
+    let rows = json!([{"model_pattern":"new","max_context_tokens":66000}]);
+    let mut write = Box::pin(super::common::write_model_limits(&state, &rows));
+    let layout_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.path().join(".config-credential-migration.lock"))
+        .unwrap();
+    let wait_for_physical_write = async {
+        loop {
+            match layout_lock.try_lock() {
+                Ok(()) => layout_lock.unlock().unwrap(),
+                Err(std::fs::TryLockError::WouldBlock) => break,
+                Err(error) => panic!("could not observe layout lock: {error}"),
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        result = &mut write => panic!("legacy write returned while its file lock was held: {result:?}"),
+        started = tokio::time::timeout(std::time::Duration::from_secs(10), wait_for_physical_write) => {
+            started.expect("layout activation must wait while a selected legacy write can still replace bytes");
+        }
+    }
+
+    drop(write);
+    assert!(
+        state.config_io_lock.try_lock().is_err(),
+        "the physical write still owns the config lock after request cancellation"
+    );
+    assert!(matches!(
+        layout_lock.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+
+    let empty = json!([]);
+    let mut clear = Box::pin(super::common::write_model_limits(&state, &empty));
+    assert!(futures::poll!(clear.as_mut()).is_pending());
+    assert_eq!(std::fs::read(&path).unwrap(), existing);
+
+    drop(lock);
+    clear.await.unwrap();
+    assert!(
+        !path.exists(),
+        "the queued clear ran after the cancelled write"
+    );
+    state.shutdown().await;
+}
+
+#[actix_web::test]
+async fn legacy_model_limits_clear_uses_revisioned_section_after_layout_activation() {
+    use crate::app_state::AppState;
+    use serde_json::json;
+
+    let dir = tempdir().unwrap();
+    std::fs::write(config_file_path(dir.path()), b"invalid legacy config").unwrap();
+    let state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+    state.confirm_config_recovery(true).await.unwrap();
+    assert!(state.config_facade.is_none());
+
+    let rows = json!([{"model_pattern":"fixture","max_context_tokens":44000}]);
+    super::common::write_model_limits(&state, &rows)
+        .await
+        .unwrap();
+    let model_limits = bamboo_config::SectionId::ModelLimits;
+    let facade = bamboo_config::ConfigFacade::open_or_migrate(dir.path()).unwrap();
+    let before = facade.registry().envelope_value(model_limits).unwrap();
+    assert_eq!(before.data[0]["model_pattern"], "fixture");
+
+    super::common::write_model_limits(&state, &json!([]))
+        .await
+        .unwrap();
+    let fresh = bamboo_config::ConfigFacade::open(dir.path()).unwrap();
+    let after = fresh.registry().envelope_value(model_limits).unwrap();
+    assert_eq!(after.revision, before.revision + 1);
+    assert_eq!(after.data, json!([]));
+    state.shutdown().await;
 }
 
 /// POST with `{"accept": false}` leaves config.json untouched and `pending`
