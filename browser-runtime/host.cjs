@@ -601,6 +601,7 @@ function boundedUnicodeText(value, maximum) {
 const MAX_TABS = 8;
 // Rust retires this host after 30 seconds. Leave time for state() and stdio.
 const POINTER_ACTION_BUDGET_MS = 22_000;
+const EXISTING_TAB_OBSERVER_SETUP_BUDGET_MS = 1_000;
 // Bound returned bytes, not OS disk usage: Chromium may buffer a chunk before
 // its next progress event lets us cancel an oversized transfer.
 const MAX_DOWNLOAD_BYTES = 256 * 1024;
@@ -2967,6 +2968,128 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
     return null;
   }
 
+  async function observeExistingTabNavigations(page, deadlineAt, onNavigation) {
+    const candidates = tabs.filter(tab => tab.page !== page);
+    if (!candidates.length) return null;
+
+    const sessions = [];
+    const scripts = new Map();
+    const observed = new Map();
+    const isSourceScript = ({ scriptId, url }) => scripts.has(scriptId) && scripts.get(scriptId) === url;
+    let observing = true;
+    const dispose = () => {
+      if (!observing) return;
+      observing = false;
+      for (const client of sessions) void client.detach().catch(() => {});
+    };
+    async function attach(target) {
+      const client = await context.newCDPSession(target);
+      if (!observing) {
+        void client.detach().catch(() => {});
+        return null;
+      }
+      sessions.push(client);
+      return client;
+    }
+    async function setup() {
+      const sourceClient = await attach(page);
+      if (!sourceClient) return;
+      const { id: sourceIsolate } = await sourceClient.send('Runtime.getIsolateId');
+      const tabsByFrame = new Map();
+      const isWindowNavigation = event => event.reason === 'other' && event.disposition === 'currentTab';
+      sourceClient.on('Page.frameRequestedNavigation', event => {
+        // For a destination in another renderer, Chromium reports the exact
+        // target frame to the initiating page.
+        const tab = tabsByFrame.get(event.frameId);
+        if (observing && tab && isWindowNavigation(event)) onNavigation(tab, false);
+      });
+      function followIfMatched(tab, navigation) {
+        const { initiator, committed, isolate } = navigation;
+        if (observing && isolate?.id === sourceIsolate && isSourceScript(initiator)) {
+          observed.delete(tab);
+          onNavigation(tab, committed);
+        }
+      }
+      sourceClient.on('Debugger.scriptParsed', ({ scriptId, url, executionContextAuxData }) => {
+        if (!executionContextAuxData?.isDefault) return;
+        scripts.set(scriptId, url);
+        // A lazily compiled inline handler and its navigation arrive through
+        // different CDP sessions. Either notification can be delivered first.
+        for (const [tab, navigation] of observed) {
+          if (navigation.initiator.scriptId === scriptId) followIfMatched(tab, navigation);
+        }
+      });
+      await sourceClient.send('Debugger.setSkipAllPauses', { skip: true });
+      await Promise.all([sourceClient.send('Debugger.enable'), sourceClient.send('Page.enable')]);
+
+      await Promise.allSettled(candidates.map(async tab => {
+        const client = await attach(tab.page);
+        if (!client) return;
+        const { frameTree: { frame: { id: frameId } } } = await client.send('Page.getFrameTree');
+        tabsByFrame.set(frameId, tab);
+        let currentIsolate;
+        async function refreshIsolate() {
+          const probe = { id: undefined };
+          currentIsolate = probe;
+          const { id } = await client.send('Runtime.getIsolateId');
+          if (currentIsolate !== probe) return;
+          probe.id = id;
+          const navigation = observed.get(tab);
+          if (navigation?.isolate === probe) followIfMatched(tab, navigation);
+        }
+        let requested;
+        client.on('Page.frameRequestedNavigation', event => {
+          if (event.frameId !== frameId) return;
+          requested = isWindowNavigation(event) ? { url: event.url, isolate: currentIsolate } : undefined;
+        });
+        client.on('Network.requestWillBeSent', event => {
+          if (!observing || event.frameId !== frameId || event.type !== 'Document') return;
+          if (event.redirectResponse && observed.get(tab)?.loaderId === event.loaderId) return;
+          const request = requested;
+          requested = undefined;
+          observed.delete(tab);
+          const initiator = event.initiator?.stack?.callFrames[0];
+          const url = event.request.url + (event.request.urlFragment ?? '');
+          if (request?.url !== url || !initiator) return;
+          const navigation = { initiator, loaderId: event.loaderId, committed: false, isolate: request.isolate };
+          observed.set(tab, navigation);
+          followIfMatched(tab, navigation);
+        });
+        client.on('Page.frameNavigated', ({ frame }) => {
+          if (frame.id !== frameId) return;
+          const pending = observed.get(tab);
+          if (pending && pending.loaderId === frame.loaderId) pending.committed = true;
+          // A renderer can change between two requests. Probe after the
+          // commit, since a new in-flight navigation can suspend CDP replies.
+          void refreshIsolate().catch(() => {});
+        });
+        await Promise.all([client.send('Page.enable'), client.send('Network.enable'), refreshIsolate()]);
+      }));
+    }
+
+    let setupTimer;
+    const wait = Math.min(pointerTimeout(deadlineAt), EXISTING_TAB_OBSERVER_SETUP_BUDGET_MS);
+    try {
+      // Keep the gesture responsive when an unrelated tab closes or its CDP
+      // setup stalls. Already armed observers remain usable until disposal.
+      await Promise.race([setup(), new Promise(resolve => { setupTimer = setTimeout(resolve, wait); })]);
+    } catch {
+      dispose();
+    } finally {
+      clearTimeout(setupTimer);
+    }
+    return {
+      dispose,
+      hasUnconfirmedNavigation() {
+        // Matching script data cannot prove a handoff while the destination's
+        // renderer is still being verified. Keep the opener from claiming a
+        // settled reply in that window.
+        return observing && [...observed].some(([tab, { isolate, initiator }]) =>
+          !tab.page.isClosed() && isolate?.id === undefined && isSourceScript(initiator));
+      },
+    };
+  }
+
   async function observeActionNavigation(page, deadlineAt) {
     let started = false;
     let committed = false;
@@ -2974,10 +3097,12 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
     const pendingRequests = new Map();
     let revision = 0;
     let observedPage = page;
+    let existingTab;
     let blankPopupExpected = false;
     let pendingPopupOpens = 0;
     const listeners = [];
     let cdp;
+    let existingTabObserver;
     const onWindowOpen = event => {
       // Playwright's popup/page events can be delayed until a slow destination
       // response starts. CDP reports window.open at the triggering gesture.
@@ -2989,14 +3114,12 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
       pendingPopupOpens++;
       revision++;
     };
-    const watch = (target, popup = false) => {
+    const watch = (target, navigationCommitted = null) => {
       if (listeners.some(item => item.page === target)) return;
-      if (popup) {
-        // adoptPage activates popups before their navigation commits. An initial
-        // about:blank page is not the destination of window.open(url).
+      if (navigationCommitted !== null) {
         observedPage = target;
         started = true;
-        committed = target.url() !== 'about:blank' || blankPopupExpected;
+        committed = navigationCommitted;
         failed = false;
         pendingRequests.clear();
         revision++;
@@ -3069,9 +3192,11 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
     };
     const onPopup = target => {
       if (pendingPopupOpens) pendingPopupOpens--;
-      watch(target, true);
+      // An initial about:blank page is only settled for a blank popup request.
+      watch(target, target.url() !== 'about:blank' || blankPopupExpected);
     };
     const dispose = () => {
+      existingTabObserver?.dispose();
       cdp?.off('Page.windowOpen', onWindowOpen);
       page.off('popup', onPopup);
       for (const { page: target, onRequest, onFailed, onFinished, onFrame, onClose } of listeners) {
@@ -3092,6 +3217,11 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
       if (!cdp) throw targetError('browser_error', 'browser page navigation observer unavailable');
       cdp.on('Page.windowOpen', onWindowOpen);
       await cdp.send('Page.enable');
+      existingTabObserver = await observeExistingTabNavigations(page, deadlineAt, (tab, committed) => {
+        if (observedPage !== page || pendingPopupOpens || tab.page.isClosed()) return;
+        existingTab = tab;
+        watch(tab.page, committed);
+      });
       if (TEST_OBSERVER_SETUP_DELAY_MS) {
         emit({ event: 'test_observer_setup_waiting' });
         await new Promise(resolve => setTimeout(resolve, TEST_OBSERVER_SETUP_DELAY_MS));
@@ -3101,7 +3231,7 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
       throw error;
     }
     return {
-      get started() { return started; },
+      get started() { return started || Boolean(existingTabObserver?.hasUnconfirmedNavigation()); },
       async finish() {
         // A newly committed document can immediately request another navigation.
         // Each request invalidates the prior commit; return only after the latest
@@ -3118,7 +3248,13 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
             continue;
           }
           if (failed) break;
-          if (!pendingPopupOpens && (!started || committed)) return;
+          if (!pendingPopupOpens && (!started || committed)) {
+            if (observedPage === page && existingTabObserver?.hasUnconfirmedNavigation()) {
+              throw targetError('navigation_pending', 'a navigation to another browser tab is still being confirmed');
+            }
+            if (observedPage === existingTab?.page) activateTab(existingTab);
+            return;
+          }
         }
         if (deadlineAt !== undefined && Date.now() >= deadlineAt) pointerTimeout(deadlineAt);
         if (!failed && (pendingPopupOpens || (started && !committed))) {
