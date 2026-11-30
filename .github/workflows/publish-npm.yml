@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       operation:
-        description: Verify package, stage the first version, or publish through npm OIDC
+        description: Verify the packages, stage the first native versions, or publish through npm OIDC
         type: choice
         options:
           - verify
@@ -39,7 +39,7 @@ concurrency:
 
 jobs:
   prepare:
-    name: Verify release and prepare npm package
+    name: Verify release and prepare npm packages
     if: github.repository == 'bigduu/Bamboo-agent' && github.ref == 'refs/heads/dev' && github.ref_protected
     runs-on: ubuntu-latest
     permissions:
@@ -48,11 +48,10 @@ jobs:
       checks: read
     outputs:
       artifact: ${{ steps.pack.outputs.artifact }}
-      version: ${{ steps.pack.outputs.version }}
-      sha256: ${{ steps.pack.outputs.sha256 }}
-      integrity: ${{ steps.pack.outputs.integrity }}
+      receipt_sha256: ${{ steps.pack.outputs.receipt_sha256 }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - &source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
@@ -65,7 +64,7 @@ jobs:
       - &npm-cli
         name: Select npm CLI
         run: npm install --global npm@11.20.0 --ignore-scripts --no-audit --no-fund
-      - name: Read the completed release and assemble its npm package
+      - name: Read the completed release and assemble its npm packages
         env:
           GH_TOKEN: ${{ github.token }}
           INPUT_VERSION: ${{ inputs.version }}
@@ -73,80 +72,48 @@ jobs:
           INPUT_PUBLISHER_RUN_ID: ${{ inputs.publisher_run_id }}
           INPUT_PUBLISHER_ATTEMPT: ${{ inputs.publisher_attempt }}
           PYTHONDONTWRITEBYTECODE: '1'
-        run: python3 scripts/npm-release.py "$RUNNER_TEMP/bamboo-npm-package"
-      - name: Verify package contents and retain the npm archive for upload
+        run: python3 scripts/npm-release.py assemble "$RUNNER_TEMP/bamboo-npm-packages"
+      - name: Pack and verify the npm distribution
         id: pack
-        env:
-          OPERATION: ${{ inputs.operation }}
-          VERSION: ${{ inputs.version }}
         shell: bash
         run: |
           set -euo pipefail
-          package="$RUNNER_TEMP/bamboo-npm-package"
-          archive="$RUNNER_TEMP/bamboo-npm-archive"
-          metadata="$RUNNER_TEMP/bamboo-npm-pack.json"
-          if [[ "$OPERATION" == verify ]]; then
-            npm pack "$package" --dry-run --json --ignore-scripts > "$metadata"
-          else
-            mkdir "$archive"
-            npm pack "$package" --pack-destination "$archive" --json --ignore-scripts > "$metadata"
-          fi
-          filename="bigduu-bamboo-agent-$VERSION.tgz"
-          jq -e --arg version "$VERSION" --arg filename "$filename" '
-            length == 1 and .[0].name == "@bigduu/bamboo-agent" and .[0].version == $version and
-            .[0].filename == $filename and
-            ([.[0].files[].path] | sort) == [
-              "LICENSE", "README.md", "bamboo-sidecars-v3.json", "bin/bamboo.cjs",
-              "browser-runtime/host.cjs", "browser-runtime/package-lock.json", "browser-runtime/package.json",
-              "package.json"
-            ]
-          ' "$metadata" > /dev/null
-          if [[ "$OPERATION" != verify ]]; then
-            sha="$(sha256sum "$archive/$filename" | cut -d' ' -f1)"
-            integrity="$(jq -er '.[0].integrity | select(test("^sha512-[A-Za-z0-9+/]{86}==$"))' "$metadata")"
-            {
-              printf 'artifact=bamboo-npm-%s-attempt-%s\n' "$VERSION" "$GITHUB_RUN_ATTEMPT"
-              printf 'version=%s\nsha256=%s\nintegrity=%s\n' "$VERSION" "$sha" "$integrity"
-            } >> "$GITHUB_OUTPUT"
-          fi
-      - name: Retain the original npm archive
+          archive="$RUNNER_TEMP/bamboo-npm-archives"
+          python3 -B scripts/npm-release.py pack "$RUNNER_TEMP/bamboo-npm-packages" "$archive"
+          sha="$(sha256sum "$archive/receipt.json" | cut -d' ' -f1)"
+          {
+            printf 'artifact=bamboo-npm-packages-%s-%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+            printf 'receipt_sha256=%s\n' "$sha"
+          } >> "$GITHUB_OUTPUT"
+      - name: Retain the original npm archives and receipt
         if: inputs.operation != 'verify'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ steps.pack.outputs.artifact }}
-          path: ${{ runner.temp }}/bamboo-npm-archive/*.tgz
+          path: ${{ runner.temp }}/bamboo-npm-archives/
           if-no-files-found: error
+          compression-level: 0
 
   stage:
-    name: Stage the first npm version
+    name: Stage the first native npm versions
     if: inputs.operation == 'stage'
     needs: prepare
     runs-on: ubuntu-latest
     environment: bamboo-release
     steps:
+      - *source
       - *npm-toolchain
       - *npm-cli
       - &download-archive
-        name: Restore the prepared npm archive
+        name: Restore the prepared npm archives
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: ${{ needs.prepare.outputs.artifact }}
-          path: ${{ runner.temp }}/bamboo-npm-archive
-      - &verify-archive
-        name: Check the prepared archive SHA-256
-        env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-          EXPECTED_SHA256: ${{ needs.prepare.outputs.sha256 }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]]
-          tarball="$RUNNER_TEMP/bamboo-npm-archive/bigduu-bamboo-agent-$VERSION.tgz"
-          printf '%s  %s\n' "$EXPECTED_SHA256" "$tarball" | sha256sum --check --strict
-          printf 'NPM_TARBALL=%s\n' "$tarball" >> "$GITHUB_ENV"
-      - name: Stage on npm for maintainer approval
+          path: ${{ runner.temp }}/bamboo-npm-archives
+      - name: Stage the verified native packages on npm
         env:
           NODE_AUTH_TOKEN: ${{ secrets.BAMBOO_NPM_STAGE_TOKEN }}
+          RECEIPT_SHA256: ${{ needs.prepare.outputs.receipt_sha256 }}
         shell: bash
         run: |
           set -euo pipefail
@@ -154,82 +121,32 @@ jobs:
             echo "::error::Configure BAMBOO_NPM_STAGE_TOKEN in the bamboo-release environment"
             exit 1
           fi
-          npm stage publish "$NPM_TARBALL" --access public --tag latest --ignore-scripts --json
+          bash scripts/npm-publish.sh stage "$RUNNER_TEMP/bamboo-npm-archives" "$RECEIPT_SHA256"
 
   publish:
     name: Publish with npm Trusted Publishing
-    if: inputs.operation == 'publish'
-    needs: prepare
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && (inputs.operation == 'publish' || needs.stage.result == 'success') }}
+    needs: [prepare, stage]
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 200
     environment: bamboo-release
     permissions:
       contents: read
       id-token: write
     steps:
+      - *source
       - *npm-toolchain
       - *npm-cli
       - *download-archive
-      - *verify-archive
-      - name: Publish and verify the exact npm version
+      - name: Publish the launcher after all exact native packages are verified
         env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-          INTEGRITY: ${{ needs.prepare.outputs.integrity }}
+          OPERATION: ${{ inputs.operation }}
+          RECEIPT_SHA256: ${{ needs.prepare.outputs.receipt_sha256 }}
         shell: bash
         run: |
           set -euo pipefail
-          package="@bigduu/bamboo-agent"
-          package_version="$package@$VERSION"
-          registry_url="https://registry.npmjs.org/@bigduu%2fbamboo-agent/$VERSION"
-          response="$(mktemp)"
-          trap 'rm -f "$response"' EXIT
-
-          registry_status() {
-            curl -q --silent --show-error --max-time 10 --header 'Cache-Control: no-cache' \
-              --output "$response" --write-out '%{http_code}' "$registry_url"
-          }
-
-          verify_response() {
-            if ! jq -e --arg package "$package" --arg version "$VERSION" --arg integrity "$INTEGRITY" \
-              '.name == $package and .version == $version and .dist.integrity == $integrity' "$response" > /dev/null; then
-              echo "::error::Registry metadata for $package_version does not match the prepared package and integrity"
-              return 1
-            fi
-            echo "Verified $package_version on npm"
-          }
-
-          status="$(registry_status)" || status=unavailable
-          case "$status" in
-            200)
-              verify_response
-              echo "Skipping upload for existing $package_version"
-              exit 0
-              ;;
-            404) ;;
-            *)
-              echo "::error::Could not check whether $package_version is already published (registry status: $status)"
-              exit 1
-              ;;
-          esac
-
-          if ! npm publish "$NPM_TARBALL" --access public --tag latest --provenance --ignore-scripts --fetch-retries=0; then
-            echo "Checking the exact registry version after the publish error"
+          mode=publish
+          if [[ "$OPERATION" == stage ]]; then
+            mode=publish-staged
           fi
-
-          wait_minutes=30
-          poll_seconds=15
-          deadline=$((SECONDS + wait_minutes * 60))
-          echo "Waiting up to $wait_minutes minutes for $package_version on npm"
-          while :; do
-            status="$(registry_status)" || status=unavailable
-            if [[ "$status" == 200 ]]; then
-              verify_response
-              exit 0
-            fi
-            remaining=$((deadline - SECONDS))
-            if (( remaining <= 0 )); then
-              echo "::error::npm did not confirm $package_version within $wait_minutes minutes (last registry status: $status)"
-              exit 1
-            fi
-            sleep "$((remaining < poll_seconds ? remaining : poll_seconds))"
-          done
+          bash scripts/npm-publish.sh "$mode" "$RUNNER_TEMP/bamboo-npm-archives" "$RECEIPT_SHA256"
