@@ -272,6 +272,30 @@ no pending compilation, `receipt.completed=false`, and
 `publisherRunId=45729058776`. Retry the original failed jobs to complete the
 same version using its retained native outputs.
 
+### Fixed v2026.11.58 crate recovery
+
+Issue #3362 binds draft 462989645 and source
+`f37c1bd97dfed7d7aa7d56bdd28ea617a6da9e18` to the original
+[publisher 46366205752 attempt 1](https://github.com/bigduu/Bamboo-agent/actions/runs/46366205752/attempts/1).
+The registry returned HTTP 500 while uploading the retained
+`bamboo-litellm-llms-types` archive. The recovery authenticates the eight
+published crate checksums, the retained archive, the sealed Lotus Next
+2026.11.41 frontend and all five original native transports. The 22 unstarted
+crates from `bamboo-llm` through `bamboo-agent` use the existing signed
+first-compilation checkpoint.
+
+Dispatch after the reviewed controller merges into protected Dev.
+
+```bash
+gh workflow run recover-crate-2026-11-58.yml -R bigduu/Bamboo-agent --ref dev \
+  -f "expected_controller_sha=$REVIEWED_CONTROLLER_SHA"
+```
+
+Require authenticated readback with `recovery20261158.completed=true`, no
+pending compilation, `receipt.completed=false`, and
+`publisherRunId=46366205752`. Retry only the original publisher's failed jobs
+to finalize the same release with its retained native outputs.
+
 ## Main and consumers
 
 ### Desktop browser runtime
