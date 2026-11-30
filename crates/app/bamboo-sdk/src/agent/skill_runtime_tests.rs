@@ -1005,10 +1005,11 @@ async fn sdk_defaults_ultra_keeps_exact_registered_authority_intersection_and_de
         .map(|name| (*name).to_owned())
         .collect::<BTreeSet<_>>();
     let coordination = bamboo_domain::SESSION_COORDINATION_TOOL_NAME;
-    assert_eq!(canonical.len(), 16);
+    assert_eq!(canonical.len(), 17);
     assert!(canonical.contains(coordination));
     assert!(canonical.contains("Write") && canonical.contains("Edit"));
     assert!(canonical.contains("exec_command") && canonical.contains("write_stdin"));
+    assert!(canonical.contains("browser"));
     assert!(!canonical.contains("work_dispatch"));
     assert!(!canonical.contains("Plan"));
     assert!(canonical.contains("session_history"));

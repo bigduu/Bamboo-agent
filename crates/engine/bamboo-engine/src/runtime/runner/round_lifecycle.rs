@@ -1024,11 +1024,24 @@ mod tests {
     fn named_selection_declares_only_exact_eligible_tools() {
         let mut ultra = Session::new("forced-ultra", "model");
         ultra.set_root_orchestration_only(true).unwrap();
-        let tools = ["Read", "Glob", "browser", "load_skill", "Workspace"].map(schema);
+        let tools = [
+            "Read",
+            "Glob",
+            "browser",
+            "browser_eval",
+            "load_skill",
+            "Workspace",
+        ]
+        .map(schema);
         for (session, names, expected) in [
             (&ultra, vec!["Glob"], Some(vec!["Glob"])),
             (&ultra, vec!["Read", "Glob"], Some(vec!["Read", "Glob"])),
-            (&ultra, vec!["Read", "browser"], None),
+            (
+                &ultra,
+                vec!["Read", "browser"],
+                Some(vec!["Read", "browser"]),
+            ),
+            (&ultra, vec!["Read", "browser_eval"], None),
             (&ultra, vec!["load_skill"], None),
             (&ultra, vec!["Workspace"], None),
             (&ultra, vec!["read_file"], None),
