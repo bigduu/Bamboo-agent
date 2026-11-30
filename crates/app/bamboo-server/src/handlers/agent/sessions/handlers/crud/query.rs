@@ -122,19 +122,10 @@ pub async fn get_session(
         Some(entry) => {
             let is_running = is_session_running(&state, &session_id).await;
             let running = running_session_ids(&state).await;
-            let all_entries = state.session_store.list_index_entries().await;
-            let running_child_count = all_entries
-                .iter()
-                .filter(|e| {
-                    e.parent_session_id.as_ref() == Some(&session_id) && running.contains(&e.id)
-                })
-                .count() as u32;
-            let subagent_count = all_entries
-                .iter()
-                .filter(|entry| {
-                    entry.kind == SessionKind::Child && entry.root_session_id == session_id
-                })
-                .count() as u32;
+            let (running_child_count, subagent_count) = state
+                .session_store
+                .session_child_counts(&session_id, &running)
+                .await;
             let mut summary = SessionSummary::from_entry(entry, is_running);
             summary.running_child_count = running_child_count;
             // The authoritative session is loaded just below, so the detail read
@@ -516,14 +507,27 @@ mod pagination_http_tests {
                 || second_child_page["next_offset"].is_null()
         );
 
-        let root_detail: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get()
-                .uri("/api/v1/sessions/root-a")
-                .to_request(),
-        )
-        .await;
-        assert_eq!(root_detail["session"]["subagent_count"], 2);
+        {
+            let mut runners = state.agent_runners.write().await;
+            for id in ["grandchild-a", "child-b", "missing-child"] {
+                let mut runner = bamboo_engine::AgentRunner::new();
+                runner.status = crate::app_state::AgentStatus::Running;
+                runners.insert(id.into(), runner);
+            }
+        }
+        for (id, running_children, descendants) in
+            [("root-a", 0, 2), ("child-a", 1, 0), ("root-b", 1, 1)]
+        {
+            let detail: Value = test::call_and_read_body_json(
+                &app,
+                test::TestRequest::get()
+                    .uri(&format!("/api/v1/sessions/{id}"))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(detail["session"]["running_child_count"], running_children);
+            assert_eq!(detail["session"]["subagent_count"], descendants);
+        }
     }
 
     /// `GET /api/v1/sessions/{id}` on an unknown id must use the canonical
