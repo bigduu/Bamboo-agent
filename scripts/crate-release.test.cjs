@@ -2239,6 +2239,35 @@ test('3115 requires the published prefix and reconciles only the retained config
   assert.throws(() => verifyRegistryMetadata(receipt, TAIL[0], TARGET.version, uploaded), /no reserved package checksum/)
 })
 
+test('3362 binds the v2026.11.58 upload failure, eight-crate prefix and five native originals', () => {
+  const recovery = require('./crate-release-2026-11-58-recovery.cjs')
+  const { TARGET, TAIL, ATTEMPTS, ARTIFACTS } = recovery
+  const now = Date.parse('2026-11-30T06:40:00Z')
+  const { read, routes } = frozenRecoveryEvidence(TARGET, ATTEMPTS, ARTIFACTS, '2026-12-03T06:40:00Z')
+  assert.equal(recovery.originalEvidence(read, now).id, 46366205752)
+  assert.equal(ARTIFACTS.filter(([, name]) => name.startsWith('bamboo-executable-')).length, 5)
+  assert.equal(TAIL.length, 22)
+  assert.equal(new Set(TAIL).size, 22)
+  assert.equal(TAIL[0], 'bamboo-llm')
+  assert.equal(TAIL.at(-1), 'bamboo-agent')
+  const artifacts = routes['actions/runs/' + TARGET.runId + '/artifacts?per_page=100'].artifacts
+  artifacts[1].digest = 'sha256:' + '0'.repeat(64)
+  assert.throws(() => recovery.originalEvidence(read, now), { code: 'ERR_ASSERTION' })
+
+  const prefix = ['bamboo-a2a', 'bamboo-domain', 'bamboo-agent-core', 'bamboo-subagent',
+    'bamboo-broker', 'bamboo-config', 'bamboo-compression', 'bamboo-infrastructure']
+  const interrupted = 'bamboo-litellm-llms-types'
+  const checksum = 'a'.repeat(64)
+  const receipt = { crates: [...prefix, interrupted, ...TAIL], packageChecksums: { [interrupted]: checksum } }
+  for (const name of prefix) {
+    assert.throws(() => recovery.verifyRegistryMetadata(receipt, name, TARGET.version, null), /published prefix disappeared/)
+  }
+  assert.equal(recovery.verifyRegistryMetadata(receipt, interrupted, TARGET.version, null), null)
+  const uploaded = { yanked: false, checksum }
+  assert.equal(recovery.verifyRegistryMetadata(receipt, interrupted, TARGET.version, uploaded), uploaded)
+  assert.throws(() => recovery.verifyRegistryMetadata(receipt, TAIL[0], TARGET.version, uploaded), /no reserved package checksum/)
+})
+
 const recovery2762 = require('./crate-release-2026-11-22-recovery.cjs')
 test('2762 binds the failed attempt and all five original native transports', () => {
   const { TARGET, ATTEMPTS, ARTIFACTS } = recovery2762
