@@ -68,11 +68,11 @@ pub(crate) async fn recover_first_chat(
     response
 }
 
-pub(super) async fn check_key(state: &AppState, key_digest: &str) -> Result<(), HttpResponse> {
+pub(super) async fn check_key(state: &AppState, key_digest: &str) -> ResponseResult<()> {
     match state.session_create_operations.load(key_digest).await {
         Ok(None) => Ok(()),
-        Ok(Some(_)) => Err(conflict_response()),
-        Err(error) => Err(unconfirmed(error)),
+        Ok(Some(_)) => Err(conflict_response().into()),
+        Err(error) => Err(unconfirmed(error).into()),
     }
 }
 
@@ -284,14 +284,14 @@ async fn reconcile_committed(
 ) -> HttpResponse {
     match complete(state, operation).await {
         Ok(receipt) => committed_response(action, &operation.session_id, &receipt),
-        Err(response) => response,
+        Err(response) => *response,
     }
 }
 
 async fn complete(
     state: &AppState,
     operation: &mut SessionCreateOperationRecord,
-) -> Result<SessionInboxReceipt, HttpResponse> {
+) -> ResponseResult<SessionInboxReceipt> {
     let admission = operation
         .first_chat
         .as_mut()

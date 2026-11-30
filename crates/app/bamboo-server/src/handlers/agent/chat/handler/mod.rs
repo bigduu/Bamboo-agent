@@ -287,7 +287,7 @@ pub async fn handler(
     store
         .execute(prepared, || async {
             if let Err(response) = first_admission::check_key(&state, &key_digest).await {
-                return response;
+                return *response;
             }
             handle_chat(state, req, &http_request, session_id, None).await
         })
