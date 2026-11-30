@@ -218,9 +218,9 @@ finalizes after authenticated recovery readback. See the
 [fixed recovery procedure](docs/releases/ci-publication-flow.md#fixed-v20261148-crate-recovery).
 
 The Bamboo npm workflow is a consumer of the completed v3 Release. Use its
-exact source, manifest and publisher attempt. The preparation job owns npm
-packing and the publishing job uses that verified tarball. Direct publication
-requires the exact registry version and matching archive integrity. An
-existing matching version completes without another upload. See the
-[npm section of the publication guide](docs/releases/ci-publication-flow.md#npm-cli-package)
+exact source, manifest and publisher attempt. The preparation job verifies
+and packs the original executables and the CLI launcher, then retains all six
+archives. Publish the launcher only after verifying every same-version native
+package on npm. An existing matching archive completes without another upload.
+See the [npm section of the publication guide](docs/releases/ci-publication-flow.md#npm-cli-package)
 for first-version staging and npm Trusted Publishing.
