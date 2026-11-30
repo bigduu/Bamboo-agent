@@ -55,7 +55,7 @@ impl RootThinkingMode {
 /// Exact execution identities admitted for an ordinary Ultra Root.
 /// Unknown tools, external providers, and legacy aliases do not enter this
 /// list; callers first resolve a registered execution identity.
-pub const ROOT_ORCHESTRATION_TOOLS: [&str; 16] = [
+pub const ROOT_ORCHESTRATION_TOOLS: [&str; 17] = [
     "SubAgent",
     "spawn_session",
     "Task",
@@ -72,6 +72,7 @@ pub const ROOT_ORCHESTRATION_TOOLS: [&str; 16] = [
     "Write",
     "exec_command",
     "write_stdin",
+    "browser",
 ];
 
 pub fn orchestration_only_allows_execution_name(execution_name: &str) -> bool {
@@ -558,6 +559,8 @@ mod tests {
             "Bash",
             "vendor::exec_command",
             "vendor::write_stdin",
+            "browser_eval",
+            "vendor::browser",
             "WebFetch",
             "work_overview",
             "work_dispatch",
