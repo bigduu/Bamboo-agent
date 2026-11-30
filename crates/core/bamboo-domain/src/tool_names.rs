@@ -91,7 +91,7 @@ pub const SERVER_TOOL_NAMES: [&str; 12] = [
 ///
 /// This superset is used by catalogs and discovery without broadening the
 /// legacy `normalize_tool_ref`/`is_builtin_tool` acceptance surface above.
-pub const SERVER_CAPABILITY_NAMES: [&str; 31] = [
+pub const SERVER_CAPABILITY_NAMES: [&str; 32] = [
     "SubAgent",
     "Project",
     "archive_context",
@@ -123,6 +123,7 @@ pub const SERVER_CAPABILITY_NAMES: [&str; 31] = [
     "work_update",
     "work_dispatch",
     "work_review",
+    "project_manager_work",
 ];
 
 pub const SESSION_LOOP_TOOL_NAME: &str = "session_loop";

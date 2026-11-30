@@ -338,7 +338,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // The affected Domain and Storage code retain their default owners and feature cases.
 // #1797 uses the default Engine (packages-3) and server-app-state owners.
 // The terminal-source test helper is available through the Server dev dependency.
-const FEATURE_SOURCE_SHA256 = "7afe6fc2341d6e073ac2a6763b9cf127b3e8af4041539394d1591e56dbcdce76";
+// #3373 keeps its Project Manager Host regression in native_work_acceptance
+// and the scoped transcript reader in the existing default Storage owner.
+const FEATURE_SOURCE_SHA256 = "9dfd2dddd29aed90e7ccfe2bcc54947c1c1ca97c4bc0ebe857d80c5d3ba7c800";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

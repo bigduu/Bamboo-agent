@@ -334,6 +334,7 @@ async fn root_catalog_keeps_only_current_history_in_the_core_functions() {
             "session_history_current".to_string(),
             "session_loop".to_string(),
             "schedule_loop_wakeup".to_string(),
+            "project_manager_work".to_string(),
             "work_overview".to_string(),
             "work_search".to_string(),
             "work_inspect".to_string(),

@@ -8,10 +8,12 @@ use bamboo_domain::{
 use bamboo_engine::session_app::session_create::{
     build_new_session, CreateSessionConfig, CreateSessionInput,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-const MANAGER_PROMPT: &str = "You are this Project's Project Manager. Use project_manager_work to list Work and its Sections or inspect the exact Work ID. If the tool is deferred, discover it by name. For a separately tracked follow-up, use SubAgent with role=ticket-creator and wait for the Work receipt. When instructed to start Work, select the requested Section or an existing Section that fits its content. Report the committed dispatch and let the Work Session execute. A submission awaits user acceptance.";
+mod sessions;
+
+const MANAGER_PROMPT: &str = "You are this Project's Project Manager. Use project_manager_work to list Work and its Sections or inspect the exact Work ID. Use list_sessions to find existing Project chats and read_session to load their saved dialogue when relevant, even when the Work board is empty. For a separately tracked follow-up, use SubAgent with role=ticket-creator and wait for the Work receipt. When instructed to start Work, select the requested Section or an existing Section that fits its content. Report the committed dispatch and let the Work Session execute. A submission awaits user acceptance.";
 
 pub async fn open(
     state: web::Data<super::super::AppState>,
@@ -158,12 +160,29 @@ pub(crate) enum ManagerRequest {
     Inspect {
         work_id: String,
     },
+    ListSessions {
+        query: Option<String>,
+        session_cursor: Option<ManagerSessionCursor>,
+        limit: Option<usize>,
+    },
+    ReadSession {
+        session_id: String,
+        offset: Option<usize>,
+        limit: Option<usize>,
+    },
     Start {
         work_id: String,
         section_id: Option<String>,
         worktree: Option<String>,
         operation_id: uuid::Uuid,
     },
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ManagerSessionCursor {
+    updated_at: chrono::DateTime<chrono::Utc>,
+    session_id: String,
 }
 
 #[derive(Deserialize)]
@@ -374,12 +393,12 @@ impl TicketApplication {
         request: ManagerRequest,
     ) -> Result<Value> {
         let project = self.verify_project_manager(caller).await?;
-        let (service, authority) = self.authority(coordinator()).await?;
         match request {
             ManagerRequest::List {
                 cursor,
                 fixed_commit,
             } => {
+                let (service, authority) = self.authority(coordinator()).await?;
                 let board = service.project_board(
                     &authority,
                     &project_board_request(project.id.clone(), cursor, fixed_commit),
@@ -391,6 +410,7 @@ impl TicketApplication {
                 }))
             }
             ManagerRequest::Inspect { work_id } => {
+                let (service, _) = self.authority(coordinator()).await?;
                 let snapshot = service.published()?.1;
                 if snapshot.project.links.get(&work_id) != Some(&project.id) {
                     return Err(Error::ScopeDenied("Work is outside this Project".into()));
@@ -401,12 +421,35 @@ impl TicketApplication {
                     "workspace_roots": project.workspace_roots().collect::<Vec<_>>(),
                 }))
             }
+            ManagerRequest::ListSessions {
+                query,
+                session_cursor,
+                limit,
+            } => {
+                self.list_project_manager_sessions(
+                    caller,
+                    &project.id,
+                    query,
+                    session_cursor,
+                    limit,
+                )
+                .await
+            }
+            ManagerRequest::ReadSession {
+                session_id,
+                offset,
+                limit,
+            } => {
+                self.read_project_manager_session(caller, &session_id, offset, limit)
+                    .await
+            }
             ManagerRequest::Start {
                 work_id,
                 section_id,
                 worktree,
                 operation_id,
             } => {
+                self.authority(coordinator()).await?;
                 self.start_project_work(
                     caller,
                     project,

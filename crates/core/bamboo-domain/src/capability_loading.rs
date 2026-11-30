@@ -46,7 +46,7 @@ pub enum CapabilityLoadingMode {
 /// Core guarantees exact current-Session recall after older activation traces
 /// leave the active context without making the broad Root `session_history`
 /// viewer Core.
-pub const CORE_TOOL_NAMES: [&str; 17] = [
+pub const CORE_TOOL_NAMES: [&str; 18] = [
     "exec_command",
     "write_stdin",
     "Read",
@@ -67,6 +67,8 @@ pub const CORE_TOOL_NAMES: [&str; 17] = [
     "work_update",
     "work_dispatch",
     "work_review",
+    // The model policy exposes this only to a Project Manager.
+    "project_manager_work",
 ];
 
 /// Host protocol helpers that must not enter model catalogs or discovery.
@@ -523,6 +525,7 @@ mod tests {
                 "work_update",
                 "work_dispatch",
                 "work_review",
+                "project_manager_work",
             ]
         );
         for name in CORE_TOOL_NAMES {
