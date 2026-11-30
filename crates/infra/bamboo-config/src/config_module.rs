@@ -136,6 +136,27 @@ pub(crate) fn ensure_legacy_module_layout(data_dir: &Path) -> crate::ConfigStore
     Ok(())
 }
 
+/// Replace or clear the raw Model Limits file while the legacy layout owns it.
+/// Returns false when the caller should use the revisioned section.
+pub fn replace_legacy_model_limits_if_current(
+    data_dir: &Path,
+    raw_limits: Option<&[u8]>,
+) -> crate::ConfigStoreResult<bool> {
+    crate::credential_migration::with_migration_lock(data_dir, || {
+        if crate::modular_authority_boundary_present(data_dir)? {
+            return Ok(false);
+        }
+        crate::ensure_provider_mcp_migration_ready(data_dir)?;
+        let path = data_dir.join(crate::SectionId::ModelLimits.descriptor().file_name);
+        if let Some(bytes) = raw_limits {
+            crate::AtomicFileStore::new(path).write_bytes_without_backup(bytes)?;
+        } else if path.try_exists()? {
+            std::fs::remove_file(path)?;
+        }
+        Ok(true)
+    })
+}
+
 /// Save a sidecar with a parsed and reserialized backup of the previous
 /// generation. The caller holds the legacy layout guard.
 pub(crate) fn save_sidecar_locked<T: Serialize + DeserializeOwned>(
