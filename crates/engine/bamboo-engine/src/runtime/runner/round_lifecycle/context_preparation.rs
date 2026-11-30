@@ -1,6 +1,8 @@
 use crate::llm_summarizer::{LlmSummarizer, SummaryRequestBudget};
 use crate::runtime::config::AgentLoopConfig;
-use crate::runtime::context_compaction::{CompactionPhase, ContextCompaction};
+use crate::runtime::context_compaction::{
+    AutomaticMessageSummaryAttempt, CompactionPhase, ContextCompaction,
+};
 use crate::runtime::runner::session_setup::prompt_envelope::{
     build_active_workflow_context_block, build_external_memory_context_block,
     build_history_boundary_reservation_context_block, build_plan_mode_context_block,
@@ -33,11 +35,13 @@ use bamboo_domain::{
     ResponseOccurrence, RetrievalWindowCheckpointOutcome, TokenUsageBreakdown,
     MAX_MODEL_CONTEXT_EVENTS, MAX_MODEL_CONTEXT_RENDERED_BYTES,
 };
+use bamboo_llm::provider::{queued_identity_for, QueuedRouteIdentity};
 use bamboo_llm::LLMProvider;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
@@ -2586,6 +2590,71 @@ async fn maybe_apply_summary_context_compression_with_budget(
         candidate.target_summary_tokens,
         candidate.summary_target_ratio,
     );
+    let attempt = if !manual_requested
+        && (!forced_requested || matches!(trigger_type, CompressionTriggerType::Auto))
+    {
+        candidate
+            .message_summary_fingerprint()
+            .and_then(|candidate| {
+                let QueuedRouteIdentity::Stable(provider) = queued_identity_for(summary_provider)
+                else {
+                    return None;
+                };
+                // Compression dispatches through the live handle. Suppression
+                // needs a route whose identity stays valid through that dispatch.
+                if !matches!(summary_provider.queued_provider_snapshot(), Ok(None)) {
+                    return None;
+                }
+                let mut hasher = DefaultHasher::new();
+                (
+                    candidate,
+                    &session.id,
+                    session.created_at,
+                    session.conversation_revision(),
+                    model_name,
+                    summary_model,
+                    summary_provider.default_compression_reasoning_effort(summary_model),
+                    &compression_instructions,
+                )
+                    .hash(&mut hasher);
+                (
+                    summary_request_budget.context_window_tokens,
+                    summary_request_budget.context_window_is_estimate,
+                    summary_request_budget.max_input_tokens,
+                    summary_request_budget.max_output_tokens,
+                    summary_request_budget.safety_margin_tokens,
+                    summary_request_budget.safe_window_percent,
+                    summary_request_budget.target_summary_tokens,
+                    summary_request_budget.target_ratio.to_bits(),
+                )
+                    .hash(&mut hasher);
+                Some(AutomaticMessageSummaryAttempt::new(
+                    hasher.finish(),
+                    &provider,
+                ))
+            })
+    } else {
+        None
+    };
+    let repeated = attempt.as_ref().is_some_and(|attempt| {
+        config
+            .rejected_automatic_message_summary
+            .lock()
+            .as_ref()
+            .is_some_and(|previous| previous.matches(attempt))
+    });
+    if repeated {
+        if cancel_token.is_some_and(CancellationToken::is_cancelled) {
+            return Err(AgentError::Cancelled);
+        }
+        if let Some(tx) = event_tx {
+            let _ = tx.try_send(context_compression_status(
+                phase_label,
+                "deferred_no_progress",
+            ));
+        }
+        return Ok(false);
+    }
     // A bounded pass is a single archive transaction even when it uses several
     // provider requests. Any failed map/reduce stage must surface without
     // substituting a heuristic summary, otherwise the caller could archive a
@@ -2709,6 +2778,11 @@ async fn maybe_apply_summary_context_compression_with_budget(
             Ok(plan) => plan,
             Err(reason) => {
                 drop(terminal);
+                if let Some(attempt) = attempt.filter(|_| {
+                    matches!(&reason, CompressionPlanError::SummaryExceedsTarget { .. })
+                }) {
+                    *config.rejected_automatic_message_summary.lock() = Some(attempt);
+                }
                 tracing::warn!(
                 "[{}] {} context compression attempted (usage={:.1}%) but plan build failed: {}",
                 session_id,

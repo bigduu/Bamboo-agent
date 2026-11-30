@@ -4,8 +4,27 @@ use std::time::Instant;
 
 use bamboo_config::ContextManagementStrategy;
 use bamboo_domain::Session;
+use bamboo_llm::LLMProvider;
 use parking_lot::Mutex;
 use serde::Serialize;
+
+pub(crate) struct AutomaticMessageSummaryAttempt {
+    fingerprint: u64,
+    provider: Weak<dyn LLMProvider>,
+}
+
+impl AutomaticMessageSummaryAttempt {
+    pub(crate) fn new(fingerprint: u64, provider: &Arc<dyn LLMProvider>) -> Self {
+        Self {
+            fingerprint,
+            provider: Arc::downgrade(provider),
+        }
+    }
+
+    pub(crate) fn matches(&self, other: &Self) -> bool {
+        self.fingerprint == other.fingerprint && Weak::ptr_eq(&self.provider, &other.provider)
+    }
+}
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(tag = "phase", rename_all = "snake_case")]
