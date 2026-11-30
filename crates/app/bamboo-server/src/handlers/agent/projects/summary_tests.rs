@@ -93,7 +93,6 @@ async fn projects_list_reports_indexed_session_counts_and_latest_activity() {
             .find(|summary| summary["id"] == project.id.as_str())
             .unwrap();
         let mut expected = json!(project.into_public_view());
-        expected["project_manager_session_id"] = Value::Null;
         expected["session_count"] = json!(count);
         expected["last_activity_at"] = json!(activity);
         assert_eq!(summary, &expected);
@@ -128,7 +127,7 @@ async fn project_reads_project_manager_id_only_for_the_owner() {
             .to_request(),
     )
     .await;
-    assert_eq!(before.get("project_manager_session_id"), Some(&Value::Null));
+    assert_eq!(before, json!(project.clone().into_public_view()));
     assert!(state
         .project_store
         .get(&project.id)
