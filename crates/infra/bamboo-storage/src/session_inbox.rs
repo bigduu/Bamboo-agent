@@ -4092,6 +4092,23 @@ impl FileSessionInbox {
                             if let Ok(envelope) =
                                 serde_json::from_value::<SessionMessageEnvelope>(wrapper.body)
                             {
+                                if let Some(handle) = envelope.background_exec_completion_handle() {
+                                    let target = self
+                                        .sessions
+                                        .background_exec_completion_target_under_lifecycle(
+                                            &envelope, handle, generation,
+                                        )
+                                        .await
+                                        .map_err(|error| {
+                                            SessionInboxError::Storage(error.to_string())
+                                        })?;
+                                    if !matches!(target, Some((_, false)))
+                                        || intent.as_ref().and_then(|intent| intent.policy().ok())
+                                            != Some(SessionActivationPolicy::RespectSpecificWait)
+                                    {
+                                        continue;
+                                    }
+                                }
                                 if envelope.is_child_wait_expiry_notice()
                                     || bamboo_domain::is_scoped_loop_control(&envelope)
                                         != scoped_only

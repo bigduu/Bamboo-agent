@@ -318,7 +318,7 @@ fn reject_regressing_direct_parent_terminals(
 /// Filename of the runtime control-plane sidecar, stored alongside
 /// `session.json` in each session directory.
 const RUNTIME_SIDECAR_FILE: &str = "runtime.json";
-const ROOT_OBSERVATION: &str = "runtime.root_writer_observation_v1";
+const ROOT_OBSERVATION: &str = bamboo_domain::ROOT_RUNTIME_OBSERVATION_KEY;
 /// Private undo journals for recoverable two-session Task sidecar commits.
 /// Filenames are random UUIDs; untrusted session ids are never used as paths.
 const RUNTIME_TASK_TRANSACTION_DIR: &str = ".runtime-task-transactions";
@@ -4289,20 +4289,76 @@ impl SessionStoreV2 {
 
     /// Scheduling hint read by the Inbox under its retained lifecycle scope.
     /// It must not acquire Task or Session guards in reverse Inbox order.
-    pub(crate) async fn actor_inbox_target_birth_under_lifecycle(
+    pub(crate) async fn background_exec_completion_target_under_lifecycle(
         &self,
-        session_id: &str,
-    ) -> io::Result<Option<DateTime<Utc>>> {
-        let Some(session) = self
-            .load_runtime_control_plane_unchecked(session_id)
+        envelope: &bamboo_domain::SessionMessageEnvelope,
+        handle: &str,
+        generation: u64,
+    ) -> io::Result<Option<(DateTime<Utc>, bool)>> {
+        let Some(mut session) = self
+            .load_runtime_control_plane_unchecked(&envelope.target_session_id)
             .await?
         else {
             return Ok(None);
         };
-        Ok(self
-            .root_actor_input_required(&session)
-            .await?
-            .then_some(session.created_at))
+        let allowed = match envelope.background_exec_wait_owner() {
+            Ok(Some(owner)) if owner.permits_completion(&session, handle) => true,
+            Err(_) => false,
+            Ok(owner) => {
+                if owner
+                    .as_ref()
+                    .is_some_and(|owner| !owner.permits_checkpoint_recovery(&session, handle))
+                {
+                    return Ok(None);
+                }
+                let Some(path) = self.session_json_path(&session.id).await? else {
+                    return Ok(None);
+                };
+                let (mut main, _) = Self::load_session_main_at(&path).await?;
+                session
+                    .check_conversation_generation(&main)
+                    .map_err(io::Error::other)?;
+                if session.created_at != main.created_at || session.id != main.id {
+                    return Ok(None);
+                }
+                // The Root input write advances its writer fence before ACK.
+                // Recover only the exact final Main input under that same
+                // startup checkpoint, with no later admission or runtime wait.
+                let checkpointed = !session.has_runtime_wait()
+                    && Self::has_root_runtime_observation(&main)
+                    && Self::same_root_runtime_observation(&session, &main)
+                    && main.agent_runtime_state.as_ref().is_some_and(|runtime| {
+                        runtime.status == bamboo_domain::AgentStatusState::Idle
+                    })
+                    && main.session_inbox_admission().is_some_and(|cursor| {
+                        cursor.last_admitted_sequence == generation
+                            && cursor
+                                .receipt_for(envelope.id.as_str())
+                                .is_some_and(|receipt| receipt.generation == generation)
+                    })
+                    && main.messages.last().is_some_and(|message| {
+                        bamboo_domain::is_matching_session_message(message, envelope)
+                    });
+                if owner.is_some() {
+                    checkpointed
+                } else {
+                    // Legacy transport has no Run fence. Its handoff must
+                    // still end Main, immediately before any matching input.
+                    if checkpointed {
+                        main.messages.pop();
+                    }
+                    session.messages = main.messages;
+                    session.has_legacy_background_exec_completion_wait(handle, envelope.created_at)
+                }
+            }
+        };
+        if !allowed {
+            return Ok(None);
+        }
+        Ok(Some((
+            session.created_at,
+            self.root_actor_input_required(&session).await?,
+        )))
     }
 
     pub(crate) async fn child_wait_expiry_birth_under_lifecycle(

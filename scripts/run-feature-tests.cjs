@@ -333,7 +333,10 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #1332 keeps first-chat admission in server-chat and real Host process
 // coverage in ordinary_root_owned_inbox_restart (server-tests-1). The Inbox
 // receipt observer and all new cases are available in the default configuration.
-const FEATURE_SOURCE_SHA256 = "1d504e65bce5ce024b76f4186b37193a987088f615d6c391fb256d0e71cbea20";
+// #3371 exercises background exec wait ownership and checkpoint recovery in
+// default Engine (packages-3).
+// The affected Domain and Storage code retain their default owners and feature cases.
+const FEATURE_SOURCE_SHA256 = "d9220aebd3f8d4cc9a32d9617cb5c14cef02a6b040e2e7245c6336fbca926fca";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

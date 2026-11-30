@@ -12,10 +12,10 @@ use bamboo_domain::poison::PoisonRecover;
 use bamboo_domain::session::inbox::{PACED_LOOP_INSTRUCTION, PACED_LOOP_SUBSYSTEM};
 use bamboo_domain::session::PACED_LOOP_OUTCOME_METADATA_KEY;
 use bamboo_domain::{
-    AgentHookPoint, BackgroundExecConversation, HookPayload, HookToolOutcome,
-    SessionActivationPolicy, SessionChildOutcome, SessionMessageBody, SessionMessageContent,
-    SessionMessageEnvelope, SessionMessageId, SessionMessageKind, SessionMessageSource,
-    SessionProviderMessage,
+    AgentHookPoint, BackgroundExecConversation, BackgroundExecWaitOwner, HookPayload,
+    HookToolOutcome, SessionActivationPolicy, SessionChildOutcome, SessionMessageBody,
+    SessionMessageContent, SessionMessageEnvelope, SessionMessageId, SessionMessageKind,
+    SessionMessageSource, SessionProviderMessage,
 };
 
 use crate::app_context::AgentSessionContext;
@@ -3018,6 +3018,17 @@ impl ChildCompletionCoordinator {
                 "agent runtime has no SessionInbox".to_string(),
             ));
         };
+        if let Some(startup) = runtime_startup.as_ref() {
+            let current = inbox
+                .inspect_runtime_startup(target_session_id, startup.receipt.generation)
+                .await
+                .map_err(|error| {
+                    bamboo_domain::SessionActivationError::Internal(error.to_string())
+                })?;
+            if current.as_ref() != Some(startup) {
+                return Ok(SessionActivationReserveOutcome::NoWork);
+            }
+        }
         let backlog = inbox
             .inspect(target_session_id)
             .await
@@ -3687,6 +3698,7 @@ impl ChildCompletionCoordinator {
             conversation.matches(latest)
                 && latest.host_run_id() == observed.host_run_id()
                 && latest_runtime.run_id == runtime.run_id
+                && latest_runtime.last_human_input == runtime.last_human_input
                 && missing_bash_wait_started_at(latest, latest_runtime) == Some(started_at)
                 && latest.metadata.get("runtime.background_exec_id") == exec_id
                 && !exec_id.is_some_and(|handle| has_background_exec_stop(latest, handle))
@@ -3896,8 +3908,8 @@ impl ChildCompletionCoordinator {
                                 && shell.status() != "running"
                         })
                     });
-                let notice = if !bash_ids.is_empty()
-                    && session.metadata.contains_key("runtime.background_exec_id")
+                let notice = if matches!(bash_ids.as_slice(), [handle]
+                    if session.metadata.get("runtime.background_exec_id") == Some(handle))
                 {
                     exec_wait_resume_message(&bash_ids, timed_out)
                 } else if bash_ids.is_empty() || (!timed_out && !completed_shells_observed) {
@@ -3981,9 +3993,18 @@ impl ChildCompletionCoordinator {
             {
                 return BashResumeResult::Finished;
             }
+            let exec_wait = match expected_wait.bash_ids.as_slice() {
+                [handle] if session.metadata.get("runtime.background_exec_id") == Some(handle) => {
+                    let Some(owner) = BackgroundExecWaitOwner::capture(&session, handle) else {
+                        return BashResumeResult::Finished;
+                    };
+                    Some((handle.as_str(), owner))
+                }
+                _ => None,
+            };
 
-            // A Human may already be talking in the same session. Let that
-            // owner receive the durable result at its normal inbox boundary.
+            // A foreground Run owns admission until it settles. The backstop
+            // may retry only while the same saved wait still owns the resume.
             if self.runner_is_running(session_id).await {
                 return BashResumeResult::DeferredForForeground { attempts: attempt };
             }
@@ -4002,6 +4023,9 @@ impl ChildCompletionCoordinator {
                             && state.waiting_for_bash.as_ref() == Some(expected_wait)
                             && latest.metadata.get("runtime.background_exec_id")
                                 == session.metadata.get("runtime.background_exec_id")
+                            && exec_wait
+                                .as_ref()
+                                .is_none_or(|(handle, owner)| owner.matches_wait(latest, handle))
                             && !matches!(expected_wait.bash_ids.as_slice(), [handle] if has_background_exec_stop(latest, handle))
                     })
                     .await
@@ -4119,14 +4143,14 @@ impl BashResumeHook for ChildCompletionCoordinator {
         job: bamboo_tools::tools::exec_command::BackgroundExecJob,
         session: &Session,
     ) {
-        let Ok(conversation) = BackgroundExecConversation::capture(session) else {
-            tracing::warn!(session_id = %session.id, "background exec has no valid conversation generation");
+        let Some(owner) = BackgroundExecWaitOwner::capture(session, job.id()) else {
+            tracing::warn!(session_id = %session.id, "background exec has no current wait owner");
             return;
         };
         self.start_exec_completion_monitor(
             job,
             session.created_at,
-            Some(conversation),
+            Some(owner),
             read_runtime_state(session).waiting_for_bash,
         );
     }
@@ -4152,7 +4176,7 @@ impl ChildCompletionCoordinator {
         &self,
         job: bamboo_tools::tools::exec_command::BackgroundExecJob,
         session_created_at: chrono::DateTime<Utc>,
-        expected_conversation: Option<BackgroundExecConversation>,
+        expected_wait_owner: Option<BackgroundExecWaitOwner>,
         expected_wait: Option<WaitingForBashState>,
     ) {
         let session_id = job.session_id().to_owned();
@@ -4167,7 +4191,7 @@ impl ChildCompletionCoordinator {
                     info,
                     ShellCompletionKind::Exec,
                     Some(session_created_at),
-                    expected_conversation,
+                    expected_wait_owner,
                     stop_confirmed,
                 )
                 .await;
@@ -4186,22 +4210,21 @@ async fn clear_completed_exec_wait<P>(
     persistence: &LockedSessionStore,
     session: &Session,
     handle: &str,
+    owner: &BackgroundExecWaitOwner,
     publish: P,
 ) -> std::io::Result<Option<Session>>
 where
-    P: FnOnce(&Session),
+    P: FnOnce(&Session) + Send,
 {
-    let expected_wait = read_runtime_state(session).waiting_for_bash;
-    let birth = session.created_at;
-    let handle = handle.to_owned();
     persistence
-        .update_runtime_config_and_publish(
+        .mutate_runtime_session_and_publish(
             &session.id,
-            move |latest| {
-                let mut state = read_runtime_state(latest);
-                if latest.created_at != birth || state.waiting_for_bash != expected_wait {
-                    return;
+            || None,
+            |latest| {
+                if !owner.matches_wait(latest, handle) {
+                    return Err(());
                 }
+                let mut state = read_runtime_state(latest);
                 state.waiting_for_bash = None;
                 if state.status == AgentStatusState::Suspended
                     && state
@@ -4213,7 +4236,11 @@ where
                     state.suspension = None;
                 }
                 write_runtime_state(latest, &state);
-                if latest.metadata.get("runtime.background_exec_id") == Some(&handle) {
+                if latest
+                    .metadata
+                    .get("runtime.background_exec_id")
+                    .is_some_and(|id| id == handle)
+                {
                     latest.metadata.remove("runtime.background_exec_id");
                 }
                 if latest
@@ -4224,10 +4251,12 @@ where
                 {
                     latest.metadata.remove("runtime.suspend_reason");
                 }
+                Ok(())
             },
             publish,
         )
         .await
+        .map(|result| result.ok().flatten())
 }
 
 pub(crate) fn exec_wait_resume_message(ids: &[String], timed_out: bool) -> Message {
@@ -4274,18 +4303,19 @@ fn bash_completion_injection_body(info: &BashCompletionInfo) -> String {
 }
 
 fn bash_completion_envelope(info: &BashCompletionInfo) -> bamboo_domain::SessionMessageEnvelope {
-    shell_completion_envelope(info, ShellCompletionKind::Bash)
+    shell_completion_envelope(info, ShellCompletionKind::Bash, None)
 }
 
 fn shell_completion_envelope(
     info: &BashCompletionInfo,
     kind: ShellCompletionKind,
+    wait_owner: Option<&BackgroundExecWaitOwner>,
 ) -> bamboo_domain::SessionMessageEnvelope {
     let provider_message = match kind {
         ShellCompletionKind::Exec => exec_completion_message(info),
         ShellCompletionKind::Bash => bash_resume_message_from_info(info),
     };
-    let (identity_kind, instruction, content, data) = if kind == ShellCompletionKind::Exec {
+    let (identity_kind, instruction, content, mut data) = if kind == ShellCompletionKind::Exec {
         (
             "background_exec",
             "background_exec_completed",
@@ -4313,6 +4343,9 @@ fn shell_completion_envelope(
             }),
         )
     };
+    if let Some(owner) = wait_owner {
+        data["wait_owner"] = serde_json::json!(owner);
+    }
     // The id covers the immutable completion snapshot. An exact delivery retry
     // (whose transport timestamp may differ) is idempotent; a changed status,
     // output tail, command, or exit code is a distinct correction rather than
@@ -4421,7 +4454,7 @@ impl ChildCompletionCoordinator {
         mut info: BashCompletionInfo,
         kind: ShellCompletionKind,
         expected_birth: Option<chrono::DateTime<Utc>>,
-        expected_conversation: Option<BackgroundExecConversation>,
+        expected_wait_owner: Option<BackgroundExecWaitOwner>,
         stop_confirmed: bool,
     ) {
         // A background shell completes outside the originating tool call, so
@@ -4461,7 +4494,10 @@ impl ChildCompletionCoordinator {
             // a new Session lifetime.
             return;
         }
-        if expected_conversation.is_some_and(|expected| !expected.matches(&session)) {
+        if expected_wait_owner
+            .as_ref()
+            .is_some_and(|owner| !owner.matches_conversation(&session))
+        {
             return;
         }
         if kind == ShellCompletionKind::Exec && has_background_exec_stop(&session, &info.bash_id) {
@@ -4475,6 +4511,24 @@ impl ChildCompletionCoordinator {
             }
             return;
         }
+        let wait_owner = if kind == ShellCompletionKind::Exec {
+            let owner = expected_wait_owner
+                .or_else(|| BackgroundExecWaitOwner::capture(&session, &info.bash_id));
+            let Some(owner) = owner.filter(|owner| owner.matches_wait(&session, &info.bash_id))
+            else {
+                // The tool capture retains the terminal result for write_stdin.
+                // A superseded wait cannot inject into or wake a newer task.
+                tracing::info!(
+                    session_id = %info.session_id,
+                    bash_id = %info.bash_id,
+                    "background exec completed without a current wait owner"
+                );
+                return;
+            };
+            Some(owner)
+        } else {
+            None
+        };
         let runtime = read_runtime_state(&session);
         let waiting = runtime.waiting_for_bash.as_ref().is_some_and(|wait| {
             kind == ShellCompletionKind::Bash || wait.bash_ids.contains(&info.bash_id)
@@ -4505,7 +4559,7 @@ impl ChildCompletionCoordinator {
             Some(messenger) => match if kind == ShellCompletionKind::Exec {
                 messenger
                     .admit_runtime_for_target(
-                        shell_completion_envelope(&info, kind),
+                        shell_completion_envelope(&info, kind, wait_owner.as_ref()),
                         expected_birth.unwrap_or(session.created_at),
                     )
                     .await
@@ -4523,6 +4577,7 @@ impl ChildCompletionCoordinator {
                     return;
                 }
             },
+            None if wait_owner.is_some() => return,
             None => {
                 tracing::warn!(
                     session_id = %info.session_id,
@@ -4588,7 +4643,7 @@ impl ChildCompletionCoordinator {
                 status = %info.status,
                 "background bash completion: push-resuming suspended loop (event-driven)"
             );
-            if kind == ShellCompletionKind::Exec {
+            if let Some(owner) = wait_owner.as_ref() {
                 // The Human may have started a new foreground turn since the
                 // handoff. Clear only this exact wait under the persistence
                 // lock; never save the earlier message/status snapshot over
@@ -4597,6 +4652,7 @@ impl ChildCompletionCoordinator {
                     &self.persistence,
                     &session,
                     &info.bash_id,
+                    owner,
                     |saved| {
                         self.sessions.insert(
                             saved.id.clone(),
