@@ -43,10 +43,17 @@ async fn ql_http_existing_queue_fit_or_overflow_keeps_prefix_events_and_pending_
                 "workflow_selection":{"id":"exact-request","source":"user","revision":7,
                     "args":{"payload":"x".repeat(if overflow { 7000 } else { 9 })}}
             })).unwrap();
-            super::ingress::queue(&state, &session, &request, "actual queued text", &http)
-                .await
-                .unwrap()
-                .unwrap();
+            super::ingress::queue(
+                &state,
+                &session,
+                &request,
+                "actual queued text",
+                &http,
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
         }
         let mut latest = state.storage.load_session(id).await.unwrap().unwrap();
         latest.metadata.insert(
@@ -1117,6 +1124,10 @@ mod optional_model_e2e {
     use tempfile::tempdir;
     use tokio::sync::Semaphore;
 
+    use crate::app_state::mutation_idempotency;
+    use crate::app_state::session_create_operations::{
+        FirstChatAdmission, SessionCreateOperationRecord, StoredOperationStatus,
+    };
     use crate::routes::configure_routes;
     use crate::AppState;
 
@@ -2788,6 +2799,394 @@ mod optional_model_e2e {
         assert_eq!(conflict.status(), StatusCode::CONFLICT);
         let conflict: Value = test::read_body_json(conflict).await;
         assert_eq!(conflict["error"]["code"], "idempotency_key_conflict");
+    }
+
+    fn first_chat_request(key: &str, payload: &Value) -> test::TestRequest {
+        test::TestRequest::post()
+            .uri("/api/v1/chat")
+            .insert_header(("Idempotency-Key", key))
+            .set_json(payload)
+    }
+
+    fn first_chat_recovery(key: &str, payload: &Value) -> test::TestRequest {
+        first_chat_request(key, payload).uri("/api/v1/chat/recover")
+    }
+
+    fn first_chat_identity(
+        key: &str,
+        payload: &Value,
+    ) -> mutation_idempotency::PreparedMutationIdempotency {
+        let request: super::super::ChatRequest = serde_json::from_value(payload.clone()).unwrap();
+        super::super::first_admission::prepare(
+            &first_chat_request(key, payload).to_http_request(),
+            &request,
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    async fn reserve_first_chat(
+        state: &AppState,
+        key: &str,
+        payload: &Value,
+    ) -> SessionCreateOperationRecord {
+        let identity = first_chat_identity(key, payload);
+        let mut operation = SessionCreateOperationRecord::pending(
+            identity.key_digest,
+            identity.payload_fingerprint,
+            uuid::Uuid::new_v4().to_string(),
+        );
+        operation.first_chat = Some(FirstChatAdmission {
+            input_id: bamboo_domain::SessionMessageId::new(),
+            input_digest: None,
+            generation: None,
+        });
+        let store = &state.session_create_operations;
+        let _claim = store.lock(&operation.key_digest).await.unwrap();
+        store.save(&operation).await.unwrap();
+        operation
+    }
+
+    #[actix_web::test]
+    async fn first_chat_disconnect_and_concurrent_retries_preserve_one_admission() {
+        let home = tempdir().unwrap();
+        let state = web::Data::new(AppState::new(home.path().into()).await.unwrap());
+        let key = "first-chat-disconnect";
+        let payload = serde_json::json!({"message":"only one initial input","model":"chat-model"});
+        let operation = reserve_first_chat(&state, key, &payload).await;
+        let id = &operation.session_id;
+        let count = state.session_store.list_index_entries().await.len();
+        let before_save = state.persistence.acquire_lock(id).await;
+        let after_save = super::super::ingress::install_native_post_save(id);
+        let app = test::init_service(
+            App::new()
+                .app_data(state.clone())
+                .configure(configure_routes),
+        )
+        .await;
+
+        {
+            let response = test::call_service(&app, first_chat_request(key, &payload).to_request());
+            tokio::pin!(response);
+            let claimed = async {
+                loop {
+                    if state
+                        .session_create_operations
+                        .try_lock(&operation.key_digest)
+                        .await
+                        .unwrap()
+                        .is_none()
+                    {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::time::timeout(CONCURRENCY_ASSERT_TIMEOUT, async {
+                tokio::select! {
+                    _ = claimed => (),
+                    unexpected = &mut response => panic!("chat returned before the save gate: {}", unexpected.status()),
+                }
+            }).await.unwrap();
+            assert!(state
+                .session_store
+                .probe_root_session_from_disk(id)
+                .await
+                .unwrap()
+                .is_none());
+            // The request owner disconnects while the real operation holds its key.
+        }
+        drop(before_save);
+
+        let retry = test::call_service(&app, first_chat_request(key, &payload).to_request());
+        let concurrent = test::call_service(&app, first_chat_request(key, &payload).to_request());
+        tokio::pin!(retry, concurrent);
+        tokio::time::timeout(CONCURRENCY_ASSERT_TIMEOUT, async {
+            tokio::select! {
+                reached = after_save.reached.acquire() => reached.unwrap().forget(),
+                unexpected = &mut retry => panic!("retry returned before the owned commit: {}", unexpected.status()),
+                unexpected = &mut concurrent => panic!("concurrent retry returned before the owned commit: {}", unexpected.status()),
+            }
+        }).await.unwrap();
+        let pending = state
+            .session_create_operations
+            .load(&operation.key_digest)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending.status, StoredOperationStatus::Pending);
+        assert!(pending.first_chat.unwrap().input_digest.is_some());
+        assert_eq!(state.session_inbox.inspect(id).await.unwrap().pending, 1);
+        after_save.resume.add_permits(1);
+
+        let (first, second) = tokio::time::timeout(CONCURRENCY_ASSERT_TIMEOUT, async {
+            tokio::join!(&mut retry, &mut concurrent)
+        })
+        .await
+        .unwrap();
+        assert_eq!(first.status(), StatusCode::CREATED);
+        assert_eq!(second.status(), StatusCode::CREATED);
+        let first: Value = test::read_body_json(first).await;
+        assert_eq!(first["session_id"], id.as_str());
+        assert_eq!(
+            first["message_id"],
+            operation.first_chat.unwrap().input_id.as_str()
+        );
+        assert_eq!(test::read_body_json::<Value, _>(second).await, first);
+        let late = test::call_service(&app, first_chat_request(key, &payload).to_request()).await;
+        assert_eq!(late.status(), StatusCode::CREATED);
+        assert_eq!(test::read_body_json::<Value, _>(late).await, first);
+        assert_eq!(
+            state.session_store.list_index_entries().await.len(),
+            count + 1
+        );
+        assert_eq!(state.session_inbox.inspect(id).await.unwrap().pending, 1);
+        assert!(state.agent_runners.read().await.is_empty());
+        state.shutdown().await;
+    }
+
+    #[actix_web::test]
+    async fn first_chat_pending_recovers_exact_acked_input_after_app_state_reopen() {
+        let home = tempdir().unwrap();
+        let key = "first-chat-reopen";
+        let payload =
+            serde_json::json!({"message":"persist one input across reopen","model":"chat-model"});
+        let identity = first_chat_identity(key, &payload);
+        let expected = {
+            let state = web::Data::new(AppState::new(home.path().into()).await.unwrap());
+            let app = test::init_service(
+                App::new()
+                    .app_data(state.clone())
+                    .configure(configure_routes),
+            )
+            .await;
+            let response =
+                test::call_service(&app, first_chat_request(key, &payload).to_request()).await;
+            assert_eq!(response.status(), StatusCode::CREATED);
+            let body: Value = test::read_body_json(response).await;
+            let id = body["session_id"].as_str().unwrap();
+            super::consume_native_bootstrap(&state, id).await;
+            let store = &state.session_create_operations;
+            let _claim = store.lock(&identity.key_digest).await.unwrap();
+            let mut operation = store
+                .load_claimed(&identity.key_digest)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(operation.status, StoredOperationStatus::Succeeded);
+            assert!(operation.expires_at.is_none());
+            // Retain the real Session and permanent ACK. Simulate loss just
+            // before the outer operation's completion receipt is written.
+            operation.status = StoredOperationStatus::Pending;
+            operation.first_chat.as_mut().unwrap().generation = None;
+            store.save(&operation).await.unwrap();
+            state.shutdown().await;
+            body
+        };
+
+        let state = web::Data::new(AppState::new(home.path().into()).await.unwrap());
+        let app = test::init_service(
+            App::new()
+                .app_data(state.clone())
+                .configure(configure_routes),
+        )
+        .await;
+        let count = state.session_store.list_index_entries().await.len();
+        let recovered =
+            test::call_service(&app, first_chat_recovery(key, &payload).to_request()).await;
+        assert_eq!(recovered.status(), StatusCode::OK);
+        let recovered: Value = test::read_body_json(recovered).await;
+        assert_eq!(recovered["status"], "committed");
+        for field in ["session_id", "message_id", "ingress_seq", "stream_url"] {
+            assert_eq!(recovered[field], expected[field]);
+        }
+        let response =
+            test::call_service(&app, first_chat_request(key, &payload).to_request()).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let replay: Value = test::read_body_json(response).await;
+        assert_eq!(replay, expected);
+        let id = replay["session_id"].as_str().unwrap();
+        let input = replay["message_id"].as_str().unwrap();
+        let session = state.storage.load_session(id).await.unwrap().unwrap();
+        assert_eq!(
+            session
+                .messages
+                .iter()
+                .filter(|message| message.id == input)
+                .count(),
+            1
+        );
+        assert_eq!(state.session_inbox.inspect(id).await.unwrap().pending, 0);
+
+        let payloads = [
+            serde_json::json!({"message":"different payload","model":"chat-model"}),
+            serde_json::json!({"message":"persist one input across reopen","model":"chat-model","session_id":id}),
+        ];
+        for changed in payloads {
+            let conflict =
+                test::call_service(&app, first_chat_request(key, &changed).to_request()).await;
+            assert_eq!(conflict.status(), StatusCode::CONFLICT);
+            let error: Value = test::read_body_json(conflict).await;
+            assert_eq!(error["error"]["code"], "idempotency_key_conflict");
+        }
+        assert_eq!(state.session_store.list_index_entries().await.len(), count);
+        assert!(state.agent_runners.read().await.is_empty());
+        state.shutdown().await;
+    }
+
+    #[actix_web::test]
+    async fn first_chat_recovery_distinguishes_partial_input_and_terminal_rejection() {
+        let home = tempdir().unwrap();
+        let state = web::Data::new(AppState::new(home.path().into()).await.unwrap());
+        let app = test::init_service(
+            App::new()
+                .app_data(state.clone())
+                .configure(configure_routes),
+        )
+        .await;
+        let key = "first-chat-partial";
+        let payload = serde_json::json!({"message":"cannot prove this input","model":"chat-model"});
+        let mut operation = reserve_first_chat(&state, key, &payload).await;
+        state
+            .storage
+            .save_session(&Session::new(&operation.session_id, "chat-model"))
+            .await
+            .unwrap();
+        let count = state.session_store.list_index_entries().await.len();
+        let input_id = operation.first_chat.as_ref().unwrap().input_id.clone();
+        let mut envelope = bamboo_domain::SessionMessageEnvelope::user_input(
+            &operation.session_id,
+            "cannot prove this input",
+        );
+        envelope.id = input_id.clone();
+        {
+            let _claim = state
+                .session_create_operations
+                .lock(&operation.key_digest)
+                .await
+                .unwrap();
+            super::super::first_admission::bind_input(&state, Some(&mut operation), &envelope)
+                .await
+                .unwrap();
+        }
+        for request in [
+            first_chat_request(key, &payload),
+            first_chat_recovery(key, &payload),
+        ] {
+            let response = test::call_service(&app, request.to_request()).await;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let error: Value = test::read_body_json(response).await;
+            assert_eq!(error["error"]["code"], "first_chat_indeterminate");
+        }
+        assert_eq!(
+            state
+                .session_inbox
+                .inspect(&operation.session_id)
+                .await
+                .unwrap()
+                .pending,
+            0
+        );
+        let mut other = bamboo_domain::SessionMessageEnvelope::user_input(
+            &operation.session_id,
+            "different prepared input",
+        );
+        other.id = input_id;
+        state.session_inbox.deliver(&other).await.unwrap();
+        let response =
+            test::call_service(&app, first_chat_recovery(key, &payload).to_request()).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let error: Value = test::read_body_json(response).await;
+        assert_eq!(error["error"]["code"], "first_chat_indeterminate");
+        assert_eq!(
+            state
+                .session_inbox
+                .inspect(&operation.session_id)
+                .await
+                .unwrap()
+                .pending,
+            1
+        );
+
+        let key = "first-chat-rejected";
+        let invalid = serde_json::json!({"message":"bad delivery identifier","message_id":"","model":"chat-model"});
+        for _ in 0..2 {
+            let response =
+                test::call_service(&app, first_chat_request(key, &invalid).to_request()).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let error: Value = test::read_body_json(response).await;
+            assert_eq!(error["error"]["code"], "first_chat_invalid_input_id");
+        }
+        let rejected =
+            test::call_service(&app, first_chat_recovery(key, &invalid).to_request()).await;
+        assert_eq!(rejected.status(), StatusCode::OK);
+        let rejected: Value = test::read_body_json(rejected).await;
+        assert_eq!(rejected["status"], "rejected");
+        assert_eq!(rejected["error"]["type"], "api_error");
+        assert_eq!(rejected["error"]["code"], "first_chat_invalid_input_id");
+        assert_eq!(rejected["error"]["http_status"], 400);
+        let conflict =
+            test::call_service(&app, first_chat_request(key, &payload).to_request()).await;
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+        assert_eq!(state.session_store.list_index_entries().await.len(), count);
+        state.shutdown().await;
+    }
+
+    #[actix_web::test]
+    async fn first_chat_recovery_fences_a_saved_session_before_input_preparation() {
+        let home = tempdir().unwrap();
+        let key = "first-chat-fence-prepared-session";
+        let payload = serde_json::json!({"message":"a delayed first input","model":"chat-model"});
+        let delayed = first_chat_request(key, &payload).to_request();
+        let (session_id, count) = {
+            let state = web::Data::new(AppState::new(home.path().into()).await.unwrap());
+            let operation = reserve_first_chat(&state, key, &payload).await;
+            state
+                .storage
+                .save_session(&Session::new(&operation.session_id, "chat-model"))
+                .await
+                .unwrap();
+            let app = test::init_service(
+                App::new()
+                    .app_data(state.clone())
+                    .configure(configure_routes),
+            )
+            .await;
+            let before = state.session_store.list_index_entries().await.len();
+            let response =
+                test::call_service(&app, first_chat_recovery(key, &payload).to_request()).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
+            assert_eq!(
+                test::read_body_json::<Value, _>(response).await["status"],
+                "not_admitted"
+            );
+            state.shutdown().await;
+            (operation.session_id, before)
+        };
+
+        let state = web::Data::new(AppState::new(home.path().into()).await.unwrap());
+        let app = test::init_service(
+            App::new()
+                .app_data(state.clone())
+                .configure(configure_routes),
+        )
+        .await;
+        let rejected = test::call_service(&app, delayed).await;
+        assert_eq!(rejected.status(), StatusCode::CONFLICT);
+        let rejected: Value = test::read_body_json(rejected).await;
+        assert_eq!(rejected["error"]["code"], "first_chat_not_admitted");
+        assert_eq!(state.session_store.list_index_entries().await.len(), count);
+        assert_eq!(
+            state
+                .session_inbox
+                .inspect(&session_id)
+                .await
+                .unwrap()
+                .pending,
+            0
+        );
+        state.shutdown().await;
     }
 
     /// No request model AND no server default configured → 400, not a silent
@@ -4920,10 +5319,17 @@ async fn constructor_parity_queue_preserves_envelope_and_deduplicated_retry() {
         .peer_addr("127.0.0.1:5700".parse().unwrap())
         .to_http_request();
     let before = std::time::SystemTime::now();
-    let first = super::ingress::queue(&state, &session, &request, "effective 原样\ntext", &http)
-        .await
-        .unwrap()
-        .unwrap();
+    let first = super::ingress::queue(
+        &state,
+        &session,
+        &request,
+        "effective 原样\ntext",
+        &http,
+        None,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert!(
         session.messages.is_empty(),
         "queue has no HTTP-owned User append"
@@ -4963,13 +5369,20 @@ async fn constructor_parity_queue_preserves_envelope_and_deduplicated_retry() {
     let restored: bamboo_domain::SessionMessageEnvelope =
         serde_json::from_value(original.clone()).unwrap();
     assert_eq!(serde_json::to_value(restored).unwrap(), original);
-    let replay = super::ingress::queue(&state, &session, &request, "effective 原样\ntext", &http)
-        .await
-        .unwrap()
-        .unwrap();
+    let replay = super::ingress::queue(
+        &state,
+        &session,
+        &request,
+        "effective 原样\ntext",
+        &http,
+        None,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(replay.id, first.id);
     assert_eq!(replay.generation, first.generation);
-    let conflict = super::ingress::queue(&state, &session, &request, "changed body", &http)
+    let conflict = super::ingress::queue(&state, &session, &request, "changed body", &http, None)
         .await
         .unwrap_err();
     assert_eq!(
@@ -5006,7 +5419,7 @@ async fn constructor_parity_queue_preserves_envelope_and_deduplicated_retry() {
         .await
         .unwrap()
         .is_none());
-    let receipt = super::ingress::queue(&state, &fresh, &request, "plain raw", &http)
+    let receipt = super::ingress::queue(&state, &fresh, &request, "plain raw", &http, None)
         .await
         .unwrap()
         .unwrap();
@@ -5064,9 +5477,10 @@ async fn constructor_parity_queue_rejects_before_canonical_creation_or_delivery(
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
         let request = serde_json::from_value::<super::ChatRequest>(body).unwrap();
-        let error = super::ingress::queue(&state, &session, &request, "must not admit", &http)
-            .await
-            .unwrap_err();
+        let error =
+            super::ingress::queue(&state, &session, &request, "must not admit", &http, None)
+                .await
+                .unwrap_err();
         assert_eq!(error.status(), actix_web::http::StatusCode::BAD_REQUEST);
         assert!(state
             .storage
@@ -5098,7 +5512,7 @@ async fn skill_request_existing_queue_retains_original_data_and_images() {
         .peer_addr("127.0.0.1:5700".parse().unwrap())
         .to_http_request();
     let before = chrono::Utc::now();
-    let receipt = super::ingress::queue(&state, &session, &request, "effective text", &http)
+    let receipt = super::ingress::queue(&state, &session, &request, "effective text", &http, None)
         .await
         .unwrap()
         .unwrap();

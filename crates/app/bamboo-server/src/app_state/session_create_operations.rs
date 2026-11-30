@@ -1,4 +1,4 @@
-//! Durable idempotency records for `POST /api/v1/sessions`.
+//! Durable idempotency records for Session creation and first chat admission.
 //!
 //! Only SHA-256 digests of the caller key and canonical request payload are
 //! persisted. In particular, filenames, records, and tracing correlation IDs
@@ -52,6 +52,15 @@ pub(crate) struct SupervisedRootDelivery {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FirstChatAdmission {
+    pub input_id: bamboo_domain::SessionMessageId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SessionCreateOperationRecord {
     version: u8,
     /// Full digest, repeated inside the record so misplaced/corrupt files fail
@@ -66,6 +75,8 @@ pub(crate) struct SessionCreateOperationRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supervised_delivery: Option<SupervisedRootDelivery>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_chat: Option<FirstChatAdmission>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<StoredOperationError>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -73,7 +84,8 @@ pub(crate) struct SessionCreateOperationRecord {
     /// logical action allocate a second UUID after a long outage. Terminal
     /// HTTP/Supervisor receipts receive a bounded expiry when terminal. Finite
     /// Host Root operations explicitly retain their original reservation truth
-    /// across grant/conversation changes and leave this field absent.
+    /// across grant/conversation changes and leave this field absent. First
+    /// chat receipts likewise retain the input identity for late retries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<DateTime<Utc>>,
 }
@@ -93,6 +105,7 @@ impl SessionCreateOperationRecord {
             status: StoredOperationStatus::Pending,
             supervisor_execution_permission_mode: None,
             supervised_delivery: None,
+            first_chat: None,
             error: None,
             created_at: now,
             updated_at: now,
@@ -103,15 +116,21 @@ impl SessionCreateOperationRecord {
     pub(crate) fn mark_succeeded(&mut self) {
         self.status = StoredOperationStatus::Succeeded;
         self.error = None;
-        self.updated_at = Utc::now();
-        self.expires_at = Some(self.updated_at + Duration::hours(RETENTION_HOURS));
+        self.update_terminal_retention();
     }
 
     pub(crate) fn mark_failed(&mut self, error: StoredOperationError) {
         self.status = StoredOperationStatus::Failed;
         self.error = Some(error);
+        self.update_terminal_retention();
+    }
+
+    fn update_terminal_retention(&mut self) {
         self.updated_at = Utc::now();
-        self.expires_at = Some(self.updated_at + Duration::hours(RETENTION_HOURS));
+        self.expires_at = self
+            .first_chat
+            .is_none()
+            .then(|| self.updated_at + Duration::hours(RETENTION_HOURS));
     }
 
     pub(crate) fn is_expired(&self, now: DateTime<Utc>) -> bool {
@@ -220,7 +239,6 @@ impl SessionCreateOperationStore {
             % self.locks.len()
     }
 
-    #[cfg(test)]
     pub(crate) async fn load(
         &self,
         key_digest: &str,

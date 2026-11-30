@@ -2,6 +2,7 @@ use crate::error::ResponseResult;
 use actix_web::{web, HttpRequest, HttpResponse, ResponseError};
 
 use super::{ChatRequest, ChatResponse};
+use crate::app_state::session_create_operations::SessionCreateOperationRecord;
 use crate::app_state::AppState;
 use bamboo_engine::config::GoldConfig;
 use bamboo_engine::model_config_helper::{
@@ -10,6 +11,8 @@ use bamboo_engine::model_config_helper::{
 use bamboo_engine::session_app::chat::{parse_goal_command, GoalCommand};
 use bamboo_engine::session_app::metadata::SessionMetadataService;
 
+mod first_admission;
+pub(crate) use first_admission::recover_first_chat;
 mod goal_resume;
 pub(crate) use goal_resume::resume_goal;
 mod images;
@@ -250,31 +253,44 @@ pub async fn handler(
     http_request: HttpRequest,
     req: web::Json<ChatRequest>,
 ) -> HttpResponse {
-    let session_id = request::resolve_session_id(req.session_id.as_deref());
-    if let Err(error) = crate::handlers::agent::tickets::require_supervisor_owner(
-        &state,
-        &http_request,
-        &session_id,
-    )
-    .await
-    {
-        return crate::handlers::agent::tickets::TicketHttpError::from(error).error_response();
+    if let Some(session_id) = req.session_id.as_deref() {
+        if let Err(error) = crate::handlers::agent::tickets::require_supervisor_owner(
+            &state,
+            &http_request,
+            session_id,
+        )
+        .await
+        {
+            return crate::handlers::agent::tickets::TicketHttpError::from(error).error_response();
+        }
     }
-    let prepared = match crate::app_state::mutation_idempotency::prepare(
-        &http_request,
-        "chat",
-        "POST /api/v1/chat",
-        &*req,
-    ) {
+    let prepared = match first_admission::prepare(&http_request, &req) {
+        Ok(Some(prepared)) if first_admission::is_first_chat(&req) => {
+            return first_admission::execute(
+                state,
+                req,
+                http_request,
+                prepared,
+                first_admission::Action::Admit,
+            )
+            .await;
+        }
         Ok(prepared) => prepared,
         Err(response) => return *response,
     };
+    let session_id = request::resolve_session_id(req.session_id.as_deref());
     let Some(prepared) = prepared else {
-        return handle_chat(state, req, &http_request).await;
+        return handle_chat(state, req, &http_request, session_id, None).await;
     };
     let store = state.mutation_idempotency.clone();
+    let key_digest = prepared.key_digest.clone();
     store
-        .execute(prepared, || handle_chat(state, req, &http_request))
+        .execute(prepared, || async {
+            if let Err(response) = first_admission::check_key(&state, &key_digest).await {
+                return *response;
+            }
+            handle_chat(state, req, &http_request, session_id, None).await
+        })
         .await
 }
 
@@ -282,6 +298,8 @@ async fn handle_chat(
     state: web::Data<AppState>,
     req: web::Json<ChatRequest>,
     http_request: &HttpRequest,
+    session_id: String,
+    mut first_chat: Option<&mut SessionCreateOperationRecord>,
 ) -> HttpResponse {
     use crate::handlers::agent::paced_loop::{self, LoopChatInput};
 
@@ -314,7 +332,6 @@ async fn handle_chat(
             }));
         }
     };
-    let session_id = request::resolve_session_id(req.session_id.as_deref());
     let (
         existing_session_found,
         existing_project_id,
@@ -1077,16 +1094,24 @@ async fn handle_chat(
     let runtime_metadata_before_input = session.runtime_metadata.clone();
     // Image handling stays in the handler layer (depends on AppState attachment reader).
     let mut native_input = None;
-    let mut ingress_receipt =
-        match ingress::queue(&state, &session, &req, &effective_message, http_request).await {
-            Ok(receipt) => receipt,
-            Err(response) => {
-                if let Some(staging) = staged_workflow_activation.as_mut() {
-                    staging.release().await;
-                }
-                return *response;
+    let mut ingress_receipt = match ingress::queue(
+        &state,
+        &session,
+        &req,
+        &effective_message,
+        http_request,
+        first_chat.as_deref_mut(),
+    )
+    .await
+    {
+        Ok(receipt) => receipt,
+        Err(response) => {
+            if let Some(staging) = staged_workflow_activation.as_mut() {
+                staging.release().await;
             }
-        };
+            return *response;
+        }
+    };
     let queued = ingress_receipt.is_some();
     if queued {
         let receipt = ingress_receipt.as_ref().expect("queued receipt");
@@ -1111,7 +1136,12 @@ async fn handle_chat(
         }
     } else if !queue_root_input {
         match images::construct_native_envelope(&state, &session, &req, &effective_message).await {
-            Ok(envelope) => native_input = Some(envelope),
+            Ok(mut envelope) => {
+                if let Some(admission) = first_chat.as_ref().and_then(|op| op.first_chat.as_ref()) {
+                    envelope.id = admission.input_id.clone();
+                }
+                native_input = Some(envelope);
+            }
             Err(response) => {
                 if let Some(staging) = staged_workflow_activation.as_mut() {
                     staging.release().await;
@@ -1252,6 +1282,12 @@ async fn handle_chat(
     }
 
     if let Some(envelope) = native_input {
+        if let Err(response) = first_admission::bind_input(&state, first_chat, &envelope).await {
+            if let Some(staging) = staged_workflow_activation.as_mut() {
+                staging.release().await;
+            }
+            return *response;
+        }
         let workflow_changed = staged_workflow_activation.is_some() || retire_workflow;
         ingress_receipt = match ingress::commit_native_input(
             state.clone(),
@@ -1344,11 +1380,18 @@ async fn handle_chat(
         drop(persistence_guard);
     }
 
+    created_chat_response(session_id, ingress_receipt.as_ref())
+}
+
+fn created_chat_response(
+    session_id: String,
+    receipt: Option<&bamboo_domain::SessionInboxReceipt>,
+) -> HttpResponse {
     HttpResponse::Created().json(ChatResponse {
-        message_id: ingress_receipt.as_ref().map(|r| r.id.to_string()),
-        ingress_seq: ingress_receipt.as_ref().map(|r| r.generation),
-        session_id: session_id.clone(),
+        message_id: receipt.map(|r| r.id.to_string()),
+        ingress_seq: receipt.map(|r| r.generation),
         stream_url: format!("/api/v1/events/{}", session_id),
+        session_id,
         status: "streaming".to_string(),
         goal_command: None,
     })
