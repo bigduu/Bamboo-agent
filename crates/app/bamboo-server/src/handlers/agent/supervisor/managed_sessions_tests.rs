@@ -4,7 +4,7 @@ use actix_web::{
     test, web, App, HttpMessage,
 };
 use bamboo_domain::{
-    Message, ProjectId, Session, SupervisorManagementRequest, SupervisorReference,
+    Message, ProjectId, Session, Storage, SupervisorManagementRequest, SupervisorReference,
 };
 use bamboo_engine::session_app::supervisor::SupervisorSessionService;
 use serde_json::{json, Value};
@@ -167,7 +167,7 @@ async fn call_uri(
 }
 
 #[actix_web::test]
-async fn managed_directory_exact_child_opens_history_past_paged_child_census() {
+async fn managed_directory_pages_and_opens_child_history_past_the_old_child_census_limit() {
     let f = Fixture::new(false).await;
     let parent = f
         .state
@@ -180,16 +180,62 @@ async fn managed_directory_exact_child_opens_history_past_paged_child_census() {
     child.set_project_id_meta(f.project.to_string());
     child.add_message(Message::user("known child history"));
     f.state.storage.save_session(&child).await.unwrap();
+    let mut later = Session::new_child_of(
+        "known-child-later",
+        &parent,
+        "test-model",
+        "Known later Child",
+    );
+    later.set_project_id_meta(f.project.to_string());
+    f.state.storage.save_session(&later).await.unwrap();
+    for index in 0..70 {
+        let mut retained = Session::new_child_of(
+            format!("retained-indexed-child-{index:03}"),
+            &parent,
+            "test-model",
+            "Retained Child",
+        );
+        retained.set_project_id_meta(f.project.to_string());
+        f.state.storage.save_session(&retained).await.unwrap();
+    }
 
-    // Only the selected Child needs a complete Session. Other directory names
-    // are counted by the paged census without requiring their history files.
+    // Retained locations without a current Session are enough to exhaust the
+    // previous eager directory census.
     let children = f.home.path().join("sessions/target-a/children");
     for index in 0..16_384 {
         std::fs::create_dir(children.join(format!("unrelated-child-{index}"))).unwrap();
     }
-    let (status, paged) = f.directory("query=known-child&limit=1").await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{paged}");
-    assert!(paged.to_string().contains("directory scan budget exceeded"));
+    let (status, first) = f.directory("limit=1").await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(first["sessions"][0]["session_id"], "known-child");
+    assert_eq!(first["next_after"], "known-child");
+    let (status, second) = f.directory("limit=1&after=known-child").await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["sessions"][0]["session_id"], "known-child-later");
+
+    let (status, filtered) = f.directory("query=knowN-CHILd&limit=1").await;
+    assert_eq!(status, StatusCode::OK, "{filtered}");
+    assert_eq!(filtered["sessions"][0]["session_id"], "known-child");
+    assert_eq!(filtered["next_after"], "known-child");
+    let (status, filtered_last) = f
+        .directory("query=known-child&limit=1&after=known-child")
+        .await;
+    assert_eq!(status, StatusCode::OK, "{filtered_last}");
+    assert_eq!(
+        filtered_last["sessions"][0]["session_id"],
+        "known-child-later"
+    );
+    assert_eq!(filtered_last["next_after"], Value::Null);
+    let (status, project) = f.directory(&format!("query={}&limit=1", f.project)).await;
+    assert_eq!(status, StatusCode::OK, "{project}");
+    assert_eq!(project["sessions"][0]["session_id"], "known-child");
+    let (status, later_batch) = f
+        .directory("query=target-b&limit=1&after=known-child-later")
+        .await;
+    assert_eq!(status, StatusCode::OK, "{later_batch}");
+    assert_eq!(later_batch["sessions"][0]["session_id"], "target-b");
+    assert_eq!(later_batch["next_after"], Value::Null);
 
     let (status, exact) = f.directory("target_id=known-child").await;
     assert_eq!(status, StatusCode::OK, "{exact}");
@@ -210,6 +256,73 @@ async fn managed_directory_exact_child_opens_history_past_paged_child_census() {
     assert_eq!(status, StatusCode::OK, "{history}");
     assert_eq!(&history["current_user_target"], target);
     assert_eq!(history["messages"][0]["content"], "known child history");
+    f.state.shutdown().await;
+}
+
+#[actix_web::test]
+async fn managed_directory_keeps_a_child_committed_before_catalog_publication() {
+    let f = Fixture::new(false).await;
+    let parent = f
+        .state
+        .storage
+        .load_session("target-a")
+        .await
+        .unwrap()
+        .unwrap();
+    let mut child = Session::new_child_of("interrupted-child", &parent, "test-model", "Child");
+    child.set_project_id_meta(f.project.to_string());
+    child.add_message(Message::user("durable Child history"));
+    let writer = bamboo_storage::SessionStoreV2::new(f.home.path().into())
+        .await
+        .unwrap();
+    writer.interrupt_full_save_at_main_for_test(&child.id, false);
+    assert!(writer
+        .save_session(&child)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("injected full save interruption"));
+    let (status, empty) = f.directory("query=interrupted-child").await;
+    assert_eq!(status, StatusCode::OK, "{empty}");
+    assert_eq!(empty["sessions"], json!([]));
+
+    // Retry in the same directory and interrupt after Main, before the
+    // independent writer can publish a catalog row.
+    writer.interrupt_full_save_at_main_for_test(&child.id, true);
+    assert!(writer
+        .save_session(&child)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("injected full save interruption"));
+    assert!(f
+        .state
+        .storage
+        .load_session(&child.id)
+        .await
+        .unwrap()
+        .is_none());
+    let (status, page) = f.directory("query=interrupted-child&limit=1").await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["sessions"][0]["session_id"], child.id);
+    assert_eq!(page["next_after"], Value::Null);
+    let target = &page["sessions"][0]["current_user_target"];
+    let (status, history) = f
+        .call(
+            Method::POST,
+            Some("interrupted-child/history"),
+            Some(json!({"supervisor": page["scope"]["supervisor"], "target": target})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    assert_eq!(history["messages"][0]["content"], "durable Child history");
+    assert!(f
+        .state
+        .storage
+        .load_session(&child.id)
+        .await
+        .unwrap()
+        .is_none());
     f.state.shutdown().await;
 }
 
@@ -721,6 +834,15 @@ async fn managed_history_binds_snapshot_to_observed_target_and_keeps_legacy_hist
     // Actual supported replacement in the isolated temporary store: the old
     // selector cannot retrieve the new birth's transcript.
     assert!(f.state.storage.delete_session("target-a").await.unwrap());
+    let (status, missing) = f
+        .call(
+            Method::POST,
+            Some("target-a/history"),
+            Some(binding.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{missing}");
+    assert_eq!(missing["code"], "bound_history_unavailable");
     let mut replacement = f
         .state
         .storage
