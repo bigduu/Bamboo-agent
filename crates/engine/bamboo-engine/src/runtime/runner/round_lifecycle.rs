@@ -529,7 +529,7 @@ pub(crate) async fn execute_llm_round(
             session_id,
             tool_schemas,
             llm,
-            Some(event_tx),
+            Some((event_tx, cancel_token)),
         )
         .await?
     };

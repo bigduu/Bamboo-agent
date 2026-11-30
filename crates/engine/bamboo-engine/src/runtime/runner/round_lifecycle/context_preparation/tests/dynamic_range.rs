@@ -812,7 +812,7 @@ async fn shared_range_prepared_reuse_detects_adopted_context_before_main_dispatc
                 &id,
                 &[],
                 &llm,
-                Some(&tx),
+                Some((&tx, &CancellationToken::new())),
             )
             .await
             .unwrap();

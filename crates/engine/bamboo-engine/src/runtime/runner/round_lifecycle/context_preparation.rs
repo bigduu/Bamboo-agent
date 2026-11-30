@@ -42,6 +42,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use super::super::prompt_context::{
     strip_existing_env_context, strip_existing_skill_context, strip_existing_tool_guide_context,
@@ -543,6 +544,13 @@ fn observe_compaction(
     Some(attempt)
 }
 
+fn context_compression_status(phase_label: &str, status: &str) -> AgentEvent {
+    AgentEvent::ContextCompressionStatus {
+        phase: phase_label.to_owned(),
+        status: status.to_owned(),
+    }
+}
+
 async fn emit_context_compression_status(
     event_tx: Option<&mpsc::Sender<AgentEvent>>,
     phase_label: &str,
@@ -552,11 +560,47 @@ async fn emit_context_compression_status(
         return;
     };
     let _ = tx
-        .send(AgentEvent::ContextCompressionStatus {
-            phase: phase_label.to_string(),
-            status: status.to_string(),
-        })
+        .send(context_compression_status(phase_label, status))
         .await;
+}
+
+async fn start_cancellable_summary<'a>(
+    event_tx: Option<&'a mpsc::Sender<AgentEvent>>,
+    phase_label: &str,
+    cancel: &CancellationToken,
+) -> Result<Option<mpsc::Permit<'a, AgentEvent>>, AgentError> {
+    let Some(tx) = event_tx else {
+        return Ok(None);
+    };
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(AgentError::Cancelled),
+        terminal = async {
+            if tx.max_capacity() < 2 {
+                emit_context_compression_status(Some(tx), phase_label, "started").await;
+                return None;
+            }
+            // Admit the start and its cancellation receipt together. Ordinary
+            // progress uses the other slots and cannot fill the reserved one.
+            let mut slots = tx.reserve_many(2).await.ok()?;
+            slots.next()?.send(context_compression_status(phase_label, "started"));
+            slots.next()
+        } => Ok(terminal),
+    }
+}
+
+fn cancelled_context_summary(
+    event_tx: Option<&mpsc::Sender<AgentEvent>>,
+    phase_label: &str,
+    terminal: Option<mpsc::Permit<'_, AgentEvent>>,
+) -> AgentError {
+    let event = context_compression_status(phase_label, "cancelled");
+    if let Some(terminal) = terminal {
+        terminal.send(event);
+    } else if let Some(tx) = event_tx {
+        let _ = tx.try_send(event);
+    }
+    AgentError::Cancelled
 }
 
 pub(super) fn effective_context_pressure_strategy(
@@ -1857,6 +1901,7 @@ pub(crate) async fn stage_user_context_compaction(
             "user-command",
             Some(CompressionTriggerType::Manual),
             Some(&mut prepared),
+            None,
         ))
         .await?;
         if let Some(prepared) = prepared {
@@ -1890,7 +1935,11 @@ async fn maybe_apply_summary_context_compression_with_budget(
     phase_label: &str,
     forced_trigger_type: Option<CompressionTriggerType>,
     prepared_output: Option<&mut Option<PreparedContext>>,
+    cancel_token: Option<&CancellationToken>,
 ) -> Result<bool, AgentError> {
+    if cancel_token.is_some_and(CancellationToken::is_cancelled) {
+        return Err(AgentError::Cancelled);
+    }
     let budget = config
         .context_management
         .apply_compression_policy(budget.clone());
@@ -2356,6 +2405,9 @@ async fn maybe_apply_summary_context_compression_with_budget(
         plan.active_usage_after_percent =
             bamboo_compression::context_window_usage_percent(projected_tokens, compression_window);
         plan.active_usage_before_percent = usage_percent;
+        if cancel_token.is_some_and(CancellationToken::is_cancelled) {
+            return Err(cancelled_context_summary(event_tx, phase_label, None));
+        }
         if !user_command {
             if let Some(activity) = &activity {
                 activity.saving();
@@ -2601,10 +2653,28 @@ async fn maybe_apply_summary_context_compression_with_budget(
             },
         ));
     }
-    emit_context_compression_status(event_tx, phase_label, "started").await;
-    let summary_report = match summarizer.summarize_with_report(&messages).await {
+    let terminal = if let Some(cancel_token) = cancel_token {
+        start_cancellable_summary(event_tx, phase_label, cancel_token).await?
+    } else {
+        emit_context_compression_status(event_tx, phase_label, "started").await;
+        None
+    };
+    let summarize = summarizer.summarize_with_report(&messages);
+    let summary = if let Some(cancel_token) = cancel_token {
+        tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => {
+                return Err(cancelled_context_summary(event_tx, phase_label, terminal));
+            }
+            result = summarize => result,
+        }
+    } else {
+        summarize.await
+    };
+    let summary_report = match summary {
         Ok(report) => report,
         Err(error) => {
+            drop(terminal);
             tracing::warn!(
                 logical_pass_id = %logical_pass_id,
                 phase = phase_label,
@@ -2638,6 +2708,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
         match finalize_compression_candidate_plan(session, candidate, summary_report.content) {
             Ok(plan) => plan,
             Err(reason) => {
+                drop(terminal);
                 tracing::warn!(
                 "[{}] {} context compression attempted (usage={:.1}%) but plan build failed: {}",
                 session_id,
@@ -2665,6 +2736,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
     let (projected_tokens, prepared_context) = match projected_tokens {
         Ok(prepared) => prepared,
         Err(error) => {
+            drop(terminal);
             emit_context_compression_status(
                 event_tx,
                 phase_label,
@@ -2675,6 +2747,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
         }
     };
     if projected_tokens > range.target_tokens {
+        drop(terminal);
         tracing::warn!(
             session_id,
             phase_label,
@@ -2709,6 +2782,11 @@ async fn maybe_apply_summary_context_compression_with_budget(
     plan.model_used = Some(summary_model.to_string());
     plan.latency_ms = latency_ms;
 
+    // Once the existing checkpoint starts, let it finish its fenced write.
+    if cancel_token.is_some_and(CancellationToken::is_cancelled) {
+        return Err(cancelled_context_summary(event_tx, phase_label, terminal));
+    }
+    drop(terminal);
     if !user_command {
         if let Some(activity) = &activity {
             activity.saving();
@@ -3010,6 +3088,7 @@ pub(super) async fn maybe_apply_host_context_compression(
             phase_label,
             None,
             None,
+            None,
         )
         .await?;
         if !applied {
@@ -3033,6 +3112,7 @@ pub(super) async fn maybe_apply_host_context_compression(
         &budget,
         event_tx,
         phase_label,
+        None,
         None,
         None,
     )
@@ -3175,6 +3255,7 @@ pub(crate) async fn force_overflow_context_recovery(
         "overflow-recovery",
         Some(CompressionTriggerType::CriticalOverflow),
         None,
+        None,
     )
     .await
 }
@@ -3230,8 +3311,13 @@ pub(super) async fn prepare_round_context(
     session_id: &str,
     tool_schemas: &[ToolSchema],
     llm: &Arc<dyn LLMProvider>,
-    event_tx: Option<&mpsc::Sender<AgentEvent>>,
+    active_run: Option<(&mpsc::Sender<AgentEvent>, &CancellationToken)>,
 ) -> Result<PreparedRoundContext, AgentError> {
+    let (event_tx, cancel_token) =
+        active_run.map_or((None, None), |(events, stop)| (Some(events), Some(stop)));
+    if cancel_token.is_some_and(CancellationToken::is_cancelled) {
+        return Err(AgentError::Cancelled);
+    }
     if let Some(binding) = bamboo_domain::ChildContextBinding::from_session(session)
         .map_err(|error| AgentError::Budget(error.to_string()))?
     {
@@ -3380,6 +3466,7 @@ pub(super) async fn prepare_round_context(
                 "pre-turn",
                 None,
                 Some(&mut boundary_prepared),
+                cancel_token,
             )
             .await?;
             if !fallback_applied {
@@ -3471,6 +3558,7 @@ pub(super) async fn prepare_round_context(
                         "pre-turn-retrieval-fallback",
                         Some(CompressionTriggerType::Auto),
                         Some(&mut boundary_prepared),
+                        cancel_token,
                     )
                     .await?;
                     if !fallback_applied {
@@ -3500,6 +3588,7 @@ pub(super) async fn prepare_round_context(
             "pre-turn",
             None,
             Some(&mut boundary_prepared),
+            cancel_token,
         )
         .await
         {

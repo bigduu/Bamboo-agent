@@ -57,6 +57,127 @@ fn message_summary_config(provider: Arc<dyn LLMProvider>) -> AgentLoopConfig {
     config
 }
 
+struct PendingSummaryProvider {
+    started: Arc<tokio::sync::Notify>,
+    dropped: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait::async_trait]
+impl LLMProvider for PendingSummaryProvider {
+    async fn chat_stream(
+        &self,
+        _messages: &[Message],
+        _tools: &[ToolSchema],
+        _max_output_tokens: Option<u32>,
+        _model: &str,
+    ) -> bamboo_llm::provider::Result<LLMStream> {
+        struct DropNotice(Arc<tokio::sync::Notify>);
+        impl Drop for DropNotice {
+            fn drop(&mut self) {
+                self.0.notify_one();
+            }
+        }
+        let _drop = DropNotice(self.dropped.clone());
+        self.started.notify_one();
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn stopping_a_round_cancels_pending_automatic_message_summary() {
+    use crate::runtime::context_compaction::ContextCompactions;
+    use crate::runtime::runner::round_lifecycle::execute_llm_round;
+    use std::time::Duration;
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let dropped = Arc::new(tokio::sync::Notify::new());
+    let provider = Arc::new(PendingSummaryProvider {
+        started: started.clone(),
+        dropped: dropped.clone(),
+    });
+    let mut config = message_summary_config(provider);
+    let compactions = ContextCompactions::default();
+    config.context_compactions = Some(compactions.clone());
+    let (persistence, checkpoints) = RetrievalCheckpointPersistence::succeeding();
+    config.persistence = Some(persistence);
+    let mut session = message_summary_session();
+    session.force_manual_compression = None;
+    session
+        .messages
+        .iter_mut()
+        .find(|message| message.role == Role::Tool)
+        .unwrap()
+        .content = "tool output ".repeat(14_000);
+    let before = archive_state(&session);
+    let cancel = CancellationToken::new();
+    let (events, mut received) = mpsc::channel(32);
+    let (llm, main_requests) = prompt_capture_llm();
+    {
+        let round = execute_llm_round(
+            &mut session,
+            &config,
+            &llm,
+            &events,
+            &cancel,
+            "message-summary-1827",
+            "test-model",
+            &[],
+            None,
+            None,
+            None,
+        );
+        tokio::pin!(round);
+        tokio::select! {
+            result = &mut round => panic!("round finished before the summary started: {:?}", result.err()),
+            result = tokio::time::timeout(Duration::from_secs(5), started.notified()) => {
+                result.expect("automatic summary provider should start");
+            }
+        }
+        assert!(compactions.current("message-summary-1827").is_some());
+        for _ in 0..events.capacity() {
+            events
+                .try_send(AgentEvent::ContextCompressionStatus {
+                    phase: "pre-turn".into(),
+                    status: "test-progress".into(),
+                })
+                .expect("ordinary progress fills the available event slots");
+        }
+        assert_eq!(events.capacity(), 0);
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(2), &mut round)
+            .await
+            .expect("the cancelled round still awaited its automatic summary");
+        assert!(matches!(result, Err(AgentError::Cancelled)));
+        tokio::time::timeout(Duration::from_secs(1), dropped.notified())
+            .await
+            .expect("provider request was dropped at the stop boundary");
+    }
+    assert_eq!(archive_state(&session), before);
+    assert!(session.compression_events.is_empty());
+    assert!(checkpoints.lock().unwrap().is_empty());
+    assert!(main_requests.lock().unwrap().is_empty());
+    assert!(compactions.current("message-summary-1827").is_none());
+    let mut finished = false;
+    while let Ok(event) = received.try_recv() {
+        match event {
+            AgentEvent::ContextCompressionStatus { phase, status }
+                if phase == "pre-turn" && status == "cancelled" =>
+            {
+                assert!(!finished, "one terminal compression status");
+                finished = true;
+            }
+            AgentEvent::ContextSummarized { .. } => {
+                panic!("cancelled summary published a success receipt");
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        finished,
+        "cancelled summary must settle its progress status"
+    );
+}
+
 async fn run_message_summary(
     session: &mut Session,
     config: &AgentLoopConfig,
@@ -80,6 +201,7 @@ async fn run_message_summary_with_events(
         &budget,
         events,
         "pre-turn",
+        None,
         None,
         None,
     )
@@ -912,7 +1034,7 @@ async fn missing_messages_summary_limit_defers_only_automatic_compression_that_s
             "message-summary-1827",
             &[],
             &noop_llm(),
-            Some(&events),
+            Some((&events, &CancellationToken::new())),
         )
         .await;
         if forced || over_limit {
