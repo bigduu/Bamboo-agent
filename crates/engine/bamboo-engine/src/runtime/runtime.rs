@@ -1288,6 +1288,7 @@ impl AgentRuntime {
                 .unwrap_or(0.20),
             context_management: config.context_management.clone(),
             context_compactions: Some(self.context_compactions.clone()),
+            rejected_automatic_message_summary: Default::default(),
             summary_safe_window_percent: config
                 .memory()
                 .as_ref()

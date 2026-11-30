@@ -75,6 +75,10 @@ impl RoleReasoningProvider {
 
 #[async_trait]
 impl LLMProvider for RoleReasoningProvider {
+    fn default_compression_reasoning_effort(&self, _model: &str) -> Option<ReasoningEffort> {
+        Some(self.reasoning_effort)
+    }
+
     fn fixed_gold_policy_delegate(&self) -> Option<Arc<dyn LLMProvider>> {
         Some(self.inner.clone())
     }

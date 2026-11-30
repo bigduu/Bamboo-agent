@@ -3,6 +3,10 @@ use super::super::{
     AgentError,
 };
 use super::*;
+use crate::runtime::config::AuxiliaryModelConfig;
+use bamboo_domain::{ProviderModelRef, ReasoningEffort};
+use bamboo_llm::provider::LLMRequestOptions;
+use bamboo_llm::ResolvedModel;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -55,6 +59,202 @@ fn message_summary_config(provider: Arc<dyn LLMProvider>) -> AgentLoopConfig {
     let mut config = bounded_compression_config(provider);
     config.context_management.strategy = ContextManagementStrategy::MessageSummary;
     config
+}
+
+struct OversizedCompletedSummary {
+    requests: Arc<AtomicUsize>,
+    oversized: std::sync::atomic::AtomicBool,
+    last_effort: Mutex<Option<ReasoningEffort>>,
+}
+
+#[async_trait::async_trait]
+impl LLMProvider for OversizedCompletedSummary {
+    async fn chat_stream(
+        &self,
+        _messages: &[Message],
+        _tools: &[ToolSchema],
+        _max_output_tokens: Option<u32>,
+        _model: &str,
+    ) -> bamboo_llm::provider::Result<LLMStream> {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        let summary = if self.oversized.load(Ordering::Relaxed) {
+            " evidence".repeat(12_000)
+        } else {
+            "A compact statement of the retained decisions.".to_owned()
+        };
+        Ok(Box::pin(stream::iter([
+            Ok(LLMChunk::Token(summary)),
+            Ok(LLMChunk::Done),
+        ])))
+    }
+
+    async fn chat_stream_with_options(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSchema],
+        max_output_tokens: Option<u32>,
+        model: &str,
+        options: Option<&LLMRequestOptions>,
+    ) -> bamboo_llm::provider::Result<LLMStream> {
+        *self.last_effort.lock().unwrap() = options.and_then(|options| options.reasoning_effort);
+        self.chat_stream(messages, tools, max_output_tokens, model)
+            .await
+    }
+}
+
+#[tokio::test]
+async fn completed_automatic_summary_that_archives_nothing_is_not_immediately_repeated() {
+    use super::super::super::maybe_apply_mid_turn_context_compression;
+
+    let requests = Arc::new(AtomicUsize::new(0));
+    let provider = Arc::new(OversizedCompletedSummary {
+        requests: requests.clone(),
+        oversized: std::sync::atomic::AtomicBool::new(true),
+        last_effort: Mutex::new(None),
+    });
+    let reasoning_effort = Arc::new(Mutex::new(ReasoningEffort::Low));
+    let configure = || {
+        let mut config = message_summary_config(provider.clone());
+        let provider = provider.clone();
+        let reasoning_effort = reasoning_effort.clone();
+        config.auxiliary_model_resolver = Some(Arc::new(move || {
+            let model_ref = ProviderModelRef::new("test-provider", "summary-model-763")
+                .with_reasoning_effort(*reasoning_effort.lock().unwrap());
+            let resolved = ResolvedModel::from_ref(provider.clone(), &model_ref);
+            AuxiliaryModelConfig {
+                summarization_model_name: Some(resolved.model_name),
+                summarization_model_provider: Some(resolved.provider),
+                ..Default::default()
+            }
+        }));
+        config
+    };
+    let config = configure();
+    let mut session = message_summary_session();
+    session.force_manual_compression = None;
+    session
+        .messages
+        .iter_mut()
+        .find(|message| message.role == Role::Tool)
+        .unwrap()
+        .content = "tool output ".repeat(14_000);
+    let before = archive_state(&session);
+    let llm = noop_llm();
+    let (events, mut received) = mpsc::channel(32);
+    assert!(!maybe_apply_mid_turn_context_compression(
+        &mut session,
+        &config,
+        &llm,
+        &events,
+        "message-summary-1827",
+        "test-model",
+        &[],
+    )
+    .await
+    .unwrap());
+    assert!(
+        std::iter::from_fn(|| received.try_recv().ok()).any(|event| matches!(
+            event,
+            AgentEvent::ContextCompressionStatus { phase, status }
+                if phase == "mid-turn"
+                    && status.starts_with("failed_postcondition:actual summary misses compression target")
+        ))
+    );
+    let first_requests = requests.load(Ordering::Relaxed);
+    assert!(first_requests > 0);
+    assert_eq!(
+        *provider.last_effort.lock().unwrap(),
+        Some(ReasoningEffort::Low)
+    );
+    let cancel = CancellationToken::new();
+    prepare_round_context(
+        &mut session,
+        &config,
+        "test-model",
+        "message-summary-1827",
+        &[],
+        &llm,
+        Some((&events, &cancel)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(archive_state(&session), before);
+    assert!(session.compression_events.is_empty());
+    assert_eq!(
+        requests.load(Ordering::Relaxed),
+        first_requests,
+        "the next preparation repeated a completed summary without a changed candidate",
+    );
+    assert!(
+        std::iter::from_fn(|| received.try_recv().ok()).any(|event| matches!(
+            event,
+            AgentEvent::ContextCompressionStatus { phase, status }
+                if phase == "pre-turn" && status == "deferred_no_progress"
+        ))
+    );
+
+    // A live Task Summary effort change can alter the result for the same input.
+    *reasoning_effort.lock().unwrap() = ReasoningEffort::High;
+    prepare_round_context(
+        &mut session,
+        &config,
+        "test-model",
+        "message-summary-1827",
+        &[],
+        &llm,
+        Some((&events, &cancel)),
+    )
+    .await
+    .unwrap();
+    let changed_effort_requests = requests.load(Ordering::Relaxed);
+    assert!(
+        changed_effort_requests > first_requests,
+        "changing Task Summary reasoning effort should permit another attempt",
+    );
+    assert_eq!(
+        *provider.last_effort.lock().unwrap(),
+        Some(ReasoningEffort::High)
+    );
+    assert_eq!(archive_state(&session), before);
+
+    // A new Run with the same provider and history starts with an empty guard.
+    let next_run = configure();
+    let next_run_cancel = CancellationToken::new();
+    prepare_round_context(
+        &mut session,
+        &next_run,
+        "test-model",
+        "message-summary-1827",
+        &[],
+        &llm,
+        Some((&events, &next_run_cancel)),
+    )
+    .await
+    .unwrap();
+    let fresh_run_requests = requests.load(Ordering::Relaxed);
+    assert!(fresh_run_requests > changed_effort_requests);
+    assert_eq!(archive_state(&session), before);
+
+    // Editing the source in place supplies new candidate content even though
+    // it retains the same message IDs. It can now complete in the first Run.
+    session.messages[1]
+        .content
+        .push_str(" A revised constraint.");
+    provider.oversized.store(false, Ordering::Relaxed);
+    prepare_round_context(
+        &mut session,
+        &config,
+        "test-model",
+        "message-summary-1827",
+        &[],
+        &llm,
+        Some((&events, &cancel)),
+    )
+    .await
+    .unwrap();
+    assert!(requests.load(Ordering::Relaxed) > fresh_run_requests);
+    assert_eq!(session.compression_events.len(), 1);
+    assert!(session.messages.iter().any(|message| message.compressed));
 }
 
 struct PendingSummaryProvider {
