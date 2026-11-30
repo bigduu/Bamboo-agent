@@ -1988,6 +1988,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn current_search_schema_allows_store_reopen_while_writer_is_active() {
+        let temp = TempDir::new().unwrap();
+        let first = crate::SessionStoreV2::new(temp.path().to_path_buf())
+            .await
+            .unwrap();
+        let session = sample_session();
+        first.search_index().upsert_session(&session).await.unwrap();
+        let mut writer = open_db(&temp.path().join("session_search.db")).unwrap();
+        let active_write = writer
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+
+        let reopened = crate::SessionStoreV2::new(temp.path().to_path_buf())
+            .await
+            .expect("reopen with an active search writer");
+        let matches = reopened.search_index().search("SQLite", 10).await.unwrap();
+        assert!(matches.iter().any(|entry| entry.session_id == session.id));
+        active_write.rollback().unwrap();
+    }
+
+    #[tokio::test]
     async fn populated_search_index_retains_data_and_connection_policy_across_init() {
         let temp = TempDir::new().unwrap();
         let path = temp.path().join("search.db");
