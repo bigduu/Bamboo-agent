@@ -51,6 +51,9 @@ pub enum BudgetError {
     #[error("Context summarization failed: {0}")]
     SummaryGenerationError(String),
 
+    #[error("The Messages route for summary model '{model}' requires a known output limit")]
+    SummaryOutputLimitMissing { model: String },
+
     #[error(
         "The model returned an empty summary during {stage} stage {stage_index}/{stage_count}"
     )]

@@ -870,6 +870,90 @@ async fn round_continues_after_empty_automatic_summary_only_when_context_still_f
 }
 
 #[tokio::test]
+async fn missing_messages_summary_limit_defers_only_automatic_compression_that_still_fits() {
+    const SUMMARY_MODEL: &str = "messages-summary-without-output-limit";
+    let _env = isolate_prompt_safe_env_cache();
+    let directory = tempfile::tempdir().unwrap();
+    for (forced, over_limit) in [(false, false), (false, true), (true, false)] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"id": SUMMARY_MODEL}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/messages"))
+            .respond_with(ResponseTemplate::new(400))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let provider = bamboo_llm::AnthropicProvider::new("test-key")
+            .with_base_url(server.uri())
+            .with_client(reqwest::Client::builder().no_proxy().build().unwrap());
+        let mut config = message_summary_config(Arc::new(provider));
+        config.app_data_dir = Some(directory.path().to_path_buf());
+        config.summarization_model_name = Some(SUMMARY_MODEL.into());
+
+        let mut session = message_summary_session();
+        session.force_manual_compression = forced.then(String::new);
+        session.token_usage = Some(pressure_usage(30_000, 32_000));
+        if over_limit {
+            session.messages[1].content = "detail ".repeat(32_000);
+        }
+        let before = archive_state(&session);
+        let (events, mut observed) = tokio::sync::mpsc::channel(32);
+        let result = prepare_round_context(
+            &mut session,
+            &config,
+            "test-model",
+            "message-summary-1827",
+            &[],
+            &noop_llm(),
+            Some(&events),
+        )
+        .await;
+        if forced || over_limit {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(&error, AgentError::ContextSummaryOutputLimitMissing { model } if model == SUMMARY_MODEL),
+                "{error}"
+            );
+            assert!(error.to_string().contains("max_output_tokens"), "{error}");
+        } else {
+            let prepared = result.unwrap().prepared_context;
+            assert!(!prepared.truncation_occurred);
+            assert_eq!(
+                prepared
+                    .messages
+                    .iter()
+                    .map(|message| &message.id)
+                    .collect::<Vec<_>>(),
+                session
+                    .messages
+                    .iter()
+                    .map(|message| &message.id)
+                    .collect::<Vec<_>>(),
+            );
+        }
+        let mut deferred = false;
+        while let Ok(event) = observed.try_recv() {
+            if matches!(event, AgentEvent::ContextCompressionStatus { status, .. }
+                if status == "deferred_missing_output_limit")
+            {
+                deferred = true;
+            }
+        }
+        assert_eq!(deferred, !forced && !over_limit);
+        assert_eq!(archive_state(&session), before);
+        assert!(session.conversation_summary.is_none());
+        assert!(session.compression_events.is_empty());
+    }
+}
+
+#[tokio::test]
 async fn chat_message_summary_empty_reduce_reports_failure_and_preserves_persisted_history() {
     for effort in [None, Some(bamboo_domain::ReasoningEffort::Low)] {
         assert_chat_failed_reduce_preserves_history(effort, false).await;
