@@ -1516,6 +1516,25 @@ impl FileSessionInbox {
                     .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
                 continue;
             }
+            if let Some(handle) = envelope.background_exec_completion_handle() {
+                let Some((_, actor_required)) = self
+                    .background_exec_target(&dir, &filesystem, &path, &envelope, handle)
+                    .await?
+                else {
+                    continue;
+                };
+                // A Root can consume its background result only as the exact
+                // selected continuation. A newer active Run's batch may not
+                // claim it as ordinary input.
+                if actor_required && receipt.is_none() {
+                    continue;
+                }
+                if activation.as_ref().and_then(|intent| intent.policy().ok())
+                    != Some(SessionActivationPolicy::RespectSpecificWait)
+                {
+                    continue;
+                }
+            }
             if let Some(lease) = stored.as_ref() {
                 if lease.dead_lettered_at.is_some() && lease.retry_requested_at.is_none() {
                     return Err(invalid("dead-letter marker outside claimed queue"));
@@ -2226,6 +2245,34 @@ impl FileSessionInbox {
         Ok(envelope)
     }
 
+    async fn background_exec_target(
+        &self,
+        dir: &Path,
+        filesystem: &OwnedFilesystem,
+        path: &Path,
+        envelope: &SessionMessageEnvelope,
+        handle: &str,
+    ) -> Result<Option<(DateTime<Utc>, bool)>, SessionInboxError> {
+        let target = self
+            .sessions
+            .background_exec_completion_target_under_lifecycle(envelope, handle)
+            .await
+            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+        if target.is_none() {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| invalid("invalid background exec receipt filename"))?;
+            // Retain the result bytes as an existing Inbox tombstone while
+            // retiring this receipt from scheduling and model admission.
+            filesystem
+                .cancel_if_absent(dir, path, name)
+                .await
+                .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+        }
+        Ok(target)
+    }
+
     /// The caller retains Inbox and lifecycle authority. This is only a
     /// nomination: admission still checks the exact receipt against the Actor.
     async fn runtime_startup_target_birth(
@@ -2243,10 +2290,6 @@ impl FileSessionInbox {
         let birth = if envelope.is_child_wait_expiry_notice() {
             self.sessions
                 .child_wait_expiry_birth_under_lifecycle(envelope, generation)
-                .await
-        } else if envelope.background_exec_completion_handle().is_some() {
-            self.sessions
-                .actor_inbox_target_birth_under_lifecycle(&envelope.target_session_id)
                 .await
         } else {
             return Ok(None);
@@ -2281,6 +2324,26 @@ impl FileSessionInbox {
             Self::activation_intent_field(&wrapper.body, COORDINATOR_INTENT_KEY)?
                 .map(|intent| intent.policy())
                 .transpose()?;
+        if let Some(handle) = envelope.background_exec_completion_handle() {
+            if Self::admitted_receipt(&dir, &envelope).await?.is_some() {
+                return Ok(None);
+            }
+            let target = self
+                .background_exec_target(&dir, &filesystem, &path, &envelope, handle)
+                .await?;
+            return Ok(target.and_then(|(target_created_at, actor)| {
+                (actor
+                    && original_intent.is_none()
+                    && coordinator_policy == Some(SessionActivationPolicy::RespectSpecificWait))
+                .then_some(bamboo_domain::SessionRuntimeStartup {
+                    receipt: SessionInboxReceipt {
+                        id: envelope.id,
+                        generation,
+                    },
+                    target_created_at,
+                })
+            }));
+        }
         // Identity is independent of which candidate is ready, lease expiry,
         // and whether a permanent ACK still needs to remove its transport.
         let target_created_at = self
@@ -2354,6 +2417,17 @@ impl FileSessionInbox {
                 }
                 continue;
             }
+            let exec_target = if let Some(handle) = envelope.background_exec_completion_handle() {
+                let Some(target) = self
+                    .background_exec_target(&dir, &filesystem, &path, &envelope, handle)
+                    .await?
+                else {
+                    continue;
+                };
+                Some(target)
+            } else {
+                None
+            };
             let (policy, lease_epoch, ready_after) = match stored.as_ref() {
                 Some(lease) => {
                     if lease.dead_lettered_at.is_some() && lease.retry_requested_at.is_none() {
@@ -2385,18 +2459,25 @@ impl FileSessionInbox {
                 Self::activation_intent_field(&wrapper.body, COORDINATOR_INTENT_KEY)?
                     .map(|intent| intent.policy())
                     .transpose()?;
-            let runtime_startup_target_birth =
-                if policy == SessionActivationPolicy::RespectSpecificWait {
-                    self.runtime_startup_target_birth(
-                        &envelope,
-                        generation,
-                        intent.as_ref(),
-                        coordinator_message_policy,
-                    )
-                    .await?
-                } else {
-                    None
-                };
+            let runtime_startup_target_birth = if let Some((birth, actor)) = exec_target {
+                if intent.is_some()
+                    || coordinator_message_policy
+                        != Some(SessionActivationPolicy::RespectSpecificWait)
+                {
+                    continue;
+                }
+                actor.then_some(birth)
+            } else if policy == SessionActivationPolicy::RespectSpecificWait {
+                self.runtime_startup_target_birth(
+                    &envelope,
+                    generation,
+                    intent.as_ref(),
+                    coordinator_message_policy,
+                )
+                .await?
+            } else {
+                None
+            };
             if runtime_startup_target_birth.is_none() && envelope.is_child_wait_expiry_notice() {
                 continue;
             }

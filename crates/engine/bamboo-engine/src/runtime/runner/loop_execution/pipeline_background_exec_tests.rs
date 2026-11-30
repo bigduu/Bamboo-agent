@@ -392,12 +392,15 @@ impl AgentHook for DeliverExecAfterPolling {
         let result = tokio::time::timeout(Duration::from_secs(5), job.completion())
             .await
             .unwrap();
+        let owner = bamboo_domain::BackgroundExecWaitOwner::capture(session, &result.bash_id)
+            .expect("the same Run is still waiting for this result");
         let data = json!({
             "session_id": result.session_id,
             "exec_session_id": result.bash_id,
             "status": result.status,
             "exit_code": result.exit_code,
             "result": result.output_tail,
+            "wait_owner": owner,
         });
         assert_eq!(data["exit_code"], 7);
         let completion = SessionMessageEnvelope {
@@ -425,9 +428,9 @@ impl AgentHook for DeliverExecAfterPolling {
             .await
             .unwrap();
         self.inbox
-            .mark_activation_eligible(
+            .mark_message_activation_eligible(
                 &session.id,
-                receipt.generation,
+                &receipt,
                 SessionActivationPolicy::RespectSpecificWait,
             )
             .await

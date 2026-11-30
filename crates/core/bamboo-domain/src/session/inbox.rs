@@ -574,6 +574,20 @@ impl SessionMessageEnvelope {
         .then_some(handle)
     }
 
+    pub fn background_exec_wait_owner(
+        &self,
+    ) -> Result<Option<super::BackgroundExecWaitOwner>, serde_json::Error> {
+        let SessionMessageBody::RuntimeInstruction(instruction) = &self.body else {
+            return Ok(None);
+        };
+        instruction
+            .data
+            .as_ref()
+            .and_then(|data| data.get("wait_owner"))
+            .map(|owner| serde_json::from_value(owner.clone()))
+            .transpose()
+    }
+
     /// A wait-bound child completion may belong to its active parent's
     /// successor. The coordinator keeps wait/Guardian control transitions on
     /// that owner behind this durable fence. Background-only results remain

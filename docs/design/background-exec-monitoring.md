@@ -48,13 +48,18 @@ quiet observations for that handle so the model can act on the result.
 
 The monitor waits for the same drained terminal capture as `write_stdin` without
 provider requests. It takes a bounded snapshot without advancing the pull cursor.
-Completion is admitted to SessionInbox as `background_exec_completed` before the
-corresponding wait is cleared. SessionMessenger delivers it at the next safe
-boundary or reserves a successor execution. Clearing a completed exec wait uses
-the latest locked Session so an active Human conversation keeps its messages and
-runtime status. Runtime checkpoints reconcile a previously committed wait
-against that durable state before saving a runner's older snapshot. Exact retries use the same completion identity. Normal exec
-completion never invokes legacy Bash PostToolUse hooks a second time.
+Completion enters SessionInbox as `background_exec_completed` while the exact
+Session lifetime, originating Run, command handle, and wait still match. The
+Host rechecks ownership when it clears the wait and again when the Inbox
+selects the completion. An owned Root resumes through the exact completion
+receipt. A newer task can still inspect the earlier command with `write_stdin`
+within the existing output retention window. A staged result whose waiter was
+superseded is retained in the Inbox cancellation record. It has no activation
+or model-input authority.
+
+Runtime checkpoints reconcile a previously committed wait against durable
+state before saving a runner's older snapshot. Exact retries use the same
+completion identity. Normal exec completion runs its original tool hooks once.
 
 The existing shell-wait backstop covers completion during suspension finalization
 and re-arms after Host restart. If the session still records a background shell

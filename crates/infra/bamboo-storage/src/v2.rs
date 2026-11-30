@@ -318,7 +318,7 @@ fn reject_regressing_direct_parent_terminals(
 /// Filename of the runtime control-plane sidecar, stored alongside
 /// `session.json` in each session directory.
 const RUNTIME_SIDECAR_FILE: &str = "runtime.json";
-const ROOT_OBSERVATION: &str = "runtime.root_writer_observation_v1";
+const ROOT_OBSERVATION: &str = bamboo_domain::ROOT_RUNTIME_OBSERVATION_KEY;
 /// Private undo journals for recoverable two-session Task sidecar commits.
 /// Filenames are random UUIDs; untrusted session ids are never used as paths.
 const RUNTIME_TASK_TRANSACTION_DIR: &str = ".runtime-task-transactions";
@@ -4289,20 +4289,46 @@ impl SessionStoreV2 {
 
     /// Scheduling hint read by the Inbox under its retained lifecycle scope.
     /// It must not acquire Task or Session guards in reverse Inbox order.
-    pub(crate) async fn actor_inbox_target_birth_under_lifecycle(
+    pub(crate) async fn background_exec_completion_target_under_lifecycle(
         &self,
-        session_id: &str,
-    ) -> io::Result<Option<DateTime<Utc>>> {
-        let Some(session) = self
-            .load_runtime_control_plane_unchecked(session_id)
+        envelope: &bamboo_domain::SessionMessageEnvelope,
+        handle: &str,
+    ) -> io::Result<Option<(DateTime<Utc>, bool)>> {
+        let Some(mut session) = self
+            .load_runtime_control_plane_unchecked(&envelope.target_session_id)
             .await?
         else {
             return Ok(None);
         };
-        Ok(self
-            .root_actor_input_required(&session)
-            .await?
-            .then_some(session.created_at))
+        let allowed = match envelope.background_exec_wait_owner() {
+            Ok(Some(owner)) => owner.permits_completion(&session, handle),
+            Err(_) => false,
+            Ok(None) => {
+                // A staged receipt from the previous schema has no Run
+                // fence. Recover it only using its canonical handoff notice.
+                let Some(path) = self.session_json_path(&session.id).await? else {
+                    return Ok(None);
+                };
+                let raw = cold_main::read_text(path).await?;
+                compact_main::validate_full_main(raw.as_bytes())?;
+                let main: Session = serde_json::from_str(&raw)?;
+                session
+                    .check_conversation_generation(&main)
+                    .map_err(io::Error::other)?;
+                if session.created_at != main.created_at || session.id != main.id {
+                    return Ok(None);
+                }
+                session.messages = main.messages;
+                session.has_legacy_background_exec_completion_wait(handle, envelope.created_at)
+            }
+        };
+        if !allowed {
+            return Ok(None);
+        }
+        Ok(Some((
+            session.created_at,
+            self.root_actor_input_required(&session).await?,
+        )))
     }
 
     pub(crate) async fn child_wait_expiry_birth_under_lifecycle(
