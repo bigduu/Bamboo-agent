@@ -9,7 +9,7 @@ const test = require('node:test')
 const root = path.resolve(__dirname, '..')
 const targets = require('../npm/targets.json')
 const platform = process.platform + '-' + process.arch
-const nativeNames = Object.keys(targets).sort().map((name) => 'bamboo-agent-' + name)
+const nativeNames = Object.keys(targets).sort().flatMap((name) => ['bamboo-agent-' + name, 'bamboo-browser-runtime-' + name])
 const packageNames = [...nativeNames, 'bamboo-agent']
 const version = '9999.1.2'
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex')
@@ -60,10 +60,10 @@ test('the npm launcher runs the verified local executable using the original CLI
   assert.match(run().stderr, /Missing @bigduu\/bamboo-agent-.*optional dependencies enabled/)
 })
 
-test('the packer preserves the verified Browser Host and all five executable archives', (t) => {
+test('the packer retains all executable and browser archives and their exact npm identities', (t) => {
   const dir = scratch(t, 'bamboo-npm-assembly-')
   const python = [
-    'import io, json, sys, tarfile',
+    'import base64, io, json, sys, tarfile',
     'from pathlib import Path',
     'from runpy import run_path',
     'packager = run_path("scripts/npm-release.py")',
@@ -93,9 +93,26 @@ test('the packer preserves the verified Browser Host and all five executable arc
     '    entries[target] = {"target": target, "assetName": name, "sizeBytes": len(data), "sha256": sha256(data)}',
     'manifest = json.dumps({"schemaVersion": 3, "version": version, "sourceRevision": source,',
     '                       "browserHost": host, "artifacts": list(entries.values())}).encode()',
+    'browsers, receipts = {}, {}',
+    'for index, target in enumerate(sorted(targets.values()), 11):',
+    '    receipt = json.dumps({"schemaVersion": 1, "target": target, "sourceRevision": source,',
+    '                          "hostSha256": sha256(files["browser-runtime/host.cjs"]),',
+    '                          "packageLockSha256": sha256(files["browser-runtime/package-lock.json"]),',
+    '                          "filesSha256": "2" * 64}).encode()',
+    '    runtime = io.BytesIO()',
+    '    with tarfile.open(fileobj=runtime, mode="w:gz") as archive:',
+    '        for name, data in {**files, "browser-runtime/receipt.json": receipt}.items():',
+    '            member = tarfile.TarInfo(name)',
+    '            member.size = len(data)',
+    '            archive.addfile(member, io.BytesIO(data))',
+    '    raw_runtime = runtime.getvalue()',
+    '    name = "bamboo-browser-runtime-v1-" + target + ".tar.gz"',
+    '    browsers[target] = ({"assetName": name, "receiptSha256": sha256(receipt),',
+    '                         "archive": {"sha256": sha256(raw_runtime), "sizeBytes": len(raw_runtime)}}, index)',
+    '    receipts[target], blobs[index] = receipt, raw_runtime',
     'scratch = Path(sys.argv[1])',
     'def copy_asset(asset_id, file): file.write_bytes(blobs[asset_id])',
-    'packager["assemble"](scratch / "packages", manifest, raw, assets, copy_asset)',
+    'packager["assemble"](scratch / "packages", manifest, raw, assets, browsers, copy_asset)',
     'launcher = scratch / "packages/launcher"',
     'metadata = json.loads((launcher / "package.json").read_bytes())',
     'assert metadata["version"] == version and "private" not in metadata',
@@ -107,8 +124,11 @@ test('the packer preserves the verified Browser Host and all five executable arc
     'packager["pack"](scratch / "packages", archives)',
     'receipt = json.loads((archives / "receipt.json").read_bytes())',
     'assert receipt["manifestSha256"] == sha256(manifest) and receipt["sourceRevision"] == source',
-    'assert receipt["packages"][-1]["name"] == metadata["name"] and len(receipt["packages"]) == 6',
-    'for (platform, target), package in zip(sorted(targets.items()), receipt["packages"]):',
+    'assert receipt["packages"][-1]["name"] == metadata["name"] and len(receipt["packages"]) == 11',
+    'index = json.loads((launcher / "bamboo-npm-assets-v1.json").read_bytes())',
+    'assert index["bambooManifestSha256"] == sha256(manifest) and index["sourceRevision"] == source',
+    'for i, (platform, target) in enumerate(sorted(targets.items())):',
+    '    package, browser = receipt["packages"][i*2:i*2+2]',
     '    with tarfile.open(archives / package["filename"], mode="r:gz") as archive:',
     '        metadata = json.load(archive.extractfile("package/package.json"))',
     '        os_name, cpu = platform.split("-")',
@@ -118,13 +138,22 @@ test('the packer preserves the verified Browser Host and all five executable arc
     '        binary = archive.getmember("package/bin/" + entries[target]["assetName"])',
     '        assert binary.isfile() and binary.mode & 0o111',
     '        assert sha256(archive.extractfile(binary).read()) == entries[target]["sha256"]',
+    '    record, asset_id = browsers[target]',
+    '    with tarfile.open(archives / browser["filename"], mode="r:gz") as archive:',
+    '        metadata = json.load(archive.extractfile("package/package.json"))',
+    '        assert metadata["name"] == "@bigduu/bamboo-browser-runtime-" + platform',
+    '        assert archive.extractfile("package/" + record["assetName"]).read() == blobs[asset_id]',
+    '        assert archive.extractfile("package/receipt.json").read() == receipts[target]',
+    '    assert base64.b64decode(index["artifacts"][target]["browserReceipt"]) == receipts[target]',
+    '    for name, record in [("executable", package), ("browserRuntime", browser)]:',
+    '        assert index["artifacts"][target][name] == {key: record[key] for key in ("sizeBytes", "sha256")}',
     'for output, browser, reader, error in [',
     '    ("bad-host", raw[:-1] + bytes([raw[-1] ^ 1]), copy_asset, "Browser Host archive changed"),',
     '    ("bad-exe", raw, lambda asset_id, file: file.write_bytes(b"X" * len(blobs[asset_id])),',
     '     "Unexpected Bamboo executable SHA-256"),',
     ']:',
     '    try:',
-    '        packager["assemble"](scratch / output, manifest, browser, assets, reader)',
+    '        packager["assemble"](scratch / output, manifest, browser, assets, browsers, reader)',
     '    except AssertionError as failure:',
     '        assert error in str(failure)',
     '    else:',
@@ -152,6 +181,28 @@ test('npm workflow separates archive preparation, staging and OIDC publication',
   assert.doesNotMatch(publish, /NODE_AUTH_TOKEN|secrets\./)
 })
 
+test('an interrupted binary transfer retries the original asset and discards partial bytes', (t) => {
+  const dir = scratch(t, 'bamboo-npm-download-');
+  const python = [
+    'from pathlib import Path',
+    'from runpy import run_path',
+    'import subprocess, sys, time',
+    'from unittest.mock import patch',
+    'download = run_path("scripts/npm-release.py")["download_release_asset"]',
+    'calls = []',
+    'def request(command, stdout, **_):',
+    '    calls.append(command)',
+    '    stdout.write(b"partial" if len(calls) == 1 else b"official bytes")',
+    '    return subprocess.CompletedProcess(command, 1, stderr=b"unexpected EOF") if len(calls) == 1 else subprocess.CompletedProcess(command, 0, stderr=b"")',
+    'output = Path(sys.argv[1]) / "asset"',
+    'with patch.object(subprocess, "run", side_effect=request), patch.object(time, "sleep"):',
+    '    download(17, output)',
+    'assert output.read_bytes() == b"official bytes" and calls[0] == calls[1]',
+  ].join('\n');
+  const run = spawnSync('python3', ['-B', '-c', python, dir], { cwd: root, encoding: 'utf8', timeout: 10_000 });
+  assert.equal(run.status, 0, run.error?.message || run.stderr);
+});
+
 function runPublish(t, replies = {}, { mode = 'publish', publishStatus = 0, corrupt = false } = {}) {
   const dir = scratch(t, 'bamboo-npm-publish-')
   const calls = path.join(dir, 'calls')
@@ -177,7 +228,7 @@ function runPublish(t, replies = {}, { mode = 'publish', publishStatus = 0, corr
     "    if [[ \"$1\" == --output ]]; then output=\"$2\"; fi",
     "    shift",
     "  done",
-    "  [[ \"$1\" == https://registry.npmjs.org/@bigduu%2fbamboo-agent*\"/$FIXTURE_VERSION\" && -n \"$output\" ]] || return 99",
+    "  [[ \"$1\" == https://registry.npmjs.org/@bigduu%2fbamboo-*\"/$FIXTURE_VERSION\" && -n \"$output\" ]] || return 99",
     "  name=\"${1#https://registry.npmjs.org/@bigduu%2f}\"",
     "  name=\"${name%/*}\"",
     "  printf 'lookup %s\\n' \"$name\" >> \"$FIXTURE_CALLS\"",

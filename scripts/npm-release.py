@@ -12,17 +12,23 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import time
 
 
 ROOT = Path(__file__).resolve().parent.parent
 PACKAGE = '@bigduu/bamboo-agent'
+BROWSER_PACKAGE = '@bigduu/bamboo-browser-runtime'
 TARGETS = json.loads((ROOT / 'npm/targets.json').read_bytes())
 HOST_FILES = ('browser-runtime/host.cjs', 'browser-runtime/package.json', 'browser-runtime/package-lock.json')
 MANIFEST = 'bamboo-sidecars-v3.json'
-LAUNCHER_FILES = {'LICENSE', 'README.md', MANIFEST, 'bin/bamboo.cjs', 'targets.json', 'package.json', *HOST_FILES}
+NPM_MANIFEST = 'bamboo-npm-assets-v1.json'
+LAUNCHER_FILES = {'LICENSE', 'README.md', MANIFEST, NPM_MANIFEST, 'bin/bamboo.cjs', 'targets.json', 'package.json', *HOST_FILES}
 proof_spec = importlib.util.spec_from_file_location('bamboo_release_proof', ROOT / 'scripts/docker-release.py')
 release_proof = importlib.util.module_from_spec(proof_spec)
 proof_spec.loader.exec_module(release_proof)
+browser_spec = importlib.util.spec_from_file_location('bamboo_browser_release', ROOT / 'scripts/desktop-runtime-release.py')
+browser_release = importlib.util.module_from_spec(browser_spec)
+browser_spec.loader.exec_module(browser_release)
 
 
 def sha256(data):
@@ -70,10 +76,19 @@ def browser_dependencies(files):
 
 def download_release_asset(asset_id, destination):
     assert type(asset_id) is int and asset_id > 0
+    command = ['gh', 'api', '--hostname', 'github.com', '-H', 'Accept: application/octet-stream',
+               f'repos/{release_proof.REPOSITORY}/releases/assets/{asset_id}']
     with destination.open('xb') as stream:
-        subprocess.run(['gh', 'api', '--hostname', 'github.com', '-H', 'Accept: application/octet-stream',
-                        f'repos/{release_proof.REPOSITORY}/releases/assets/{asset_id}'],
-                       stdout=stream, check=True, timeout=15 * 60)
+        for delay in (1, 2, None):
+            result = subprocess.run(command, stdout=stream, stderr=subprocess.PIPE, timeout=15 * 60)
+            if result.returncode == 0:
+                return
+            error = result.stderr.decode('utf-8', errors='replace')
+            if delay is None or not re.search(r'unexpected EOF|connection reset|HTTP 50[0-4]', error, re.I):
+                raise RuntimeError(f'Cannot download Bamboo release asset {asset_id}: {error.strip()}')
+            stream.seek(0)
+            stream.truncate()
+            time.sleep(delay)
 
 
 def write_metadata(directory, metadata):
@@ -81,16 +96,19 @@ def write_metadata(directory, metadata):
     shutil.copyfile(ROOT / 'LICENSE', directory / 'LICENSE')
 
 
-def package_native(directory, platform, launcher, entry, download):
+def platform_metadata(platform, launcher, package, files):
     os_name, cpu = platform.split('-')
-    relative = 'bin/' + entry['assetName']
     metadata = {key: launcher[key] for key in ('version', 'license', 'repository', 'publishConfig')}
-    metadata.update(name=f'{PACKAGE}-{platform}', description=f'Bamboo CLI and server for {platform}',
-                    os=[os_name], cpu=[cpu], files=[relative])
+    metadata.update(name=f'{package}-{platform}', os=[os_name], cpu=[cpu], files=files)
     if os_name == 'linux':
         metadata['libc'] = 'glibc'
+    return metadata
+
+
+def package_native(directory, platform, launcher, entry, download):
+    relative = 'bin/' + entry['assetName']
     (directory / 'bin').mkdir(parents=True)
-    write_metadata(directory, metadata)
+    write_metadata(directory, platform_metadata(platform, launcher, PACKAGE, [relative]))
     binary = directory / relative
     download(binary)
     assert binary.stat().st_size == entry['sizeBytes'], f'Unexpected Bamboo executable size for {platform}'
@@ -102,12 +120,44 @@ def package_native(directory, platform, launcher, entry, download):
     binary.chmod(0o755)
 
 
-def assemble(output, manifest_bytes, raw_host, executables, download=download_release_asset):
+def browser_selection(manifest_bytes):
+    manifest = json.loads(manifest_bytes)
+    host = {entry['path']: entry['sha256'] for entry in manifest['browserHost']['files']}
+    return {'version': manifest['version'], 'source': manifest['sourceRevision'], 'manifest_sha': sha256(manifest_bytes),
+            'host_sha': host[browser_release.HOST], 'package_sha': host[browser_release.PACKAGE],
+            'package_lock_sha': host[browser_release.PACKAGE_LOCK], 'detached_receipts': True}
+
+
+def published_browser(manifest_bytes):
+    selection = browser_selection(manifest_bytes)
+    release = browser_release.read_release(selection)
+    asset = release_proof.asset(release['assets'], browser_release.MANIFEST)
+    assert asset['size'] <= 1024 * 1024, 'Oversized desktop browser manifest'
+    raw = release_proof.api(f"releases/assets/{asset['id']}", binary=True)
+    assert len(raw) == asset['size'] and asset['digest'] == 'sha256:' + sha256(raw)
+    manifest = json.loads(raw)
+    browser_release.verify_published_manifest(manifest, selection, release)
+    return {entry['target']: (entry, release_proof.asset(release['assets'], entry['assetName'])['id'])
+            for entry in manifest['artifacts']}
+
+
+def package_browser(directory, platform, launcher, record, selection, download):
+    directory.mkdir()
+    name = record['assetName']
+    assert name == browser_release.archive_name(TARGETS[platform])
+    archive = directory / name
+    download(archive)
+    receipt = browser_release.runtime_receipt(archive, record, TARGETS[platform], selection)
+    (directory / 'receipt.json').write_bytes(receipt)
+    write_metadata(directory, platform_metadata(platform, launcher, BROWSER_PACKAGE, [name, 'receipt.json']))
+
+
+def assemble(output, manifest_bytes, raw_host, executables, browsers, download=download_release_asset):
     manifest = json.loads(manifest_bytes)
     assert manifest['schemaVersion'] == 3 and re.fullmatch(release_proof.VERSION, manifest['version'])
     assert re.fullmatch(release_proof.SHA, manifest['sourceRevision'])
     assert [entry['target'] for entry in manifest['artifacts']] == release_proof.TARGETS[3]
-    assert set(TARGETS.values()) == set(executables) == set(release_proof.TARGETS[3])
+    assert set(TARGETS.values()) == set(executables) == set(browsers) == set(release_proof.TARGETS[3])
     entries = {entry['target']: entry for entry in manifest['artifacts']}
     files = read_browser_host(raw_host, manifest['browserHost'])
     metadata = json.loads((ROOT / 'npm/package.json').read_text(encoding='utf-8'))
@@ -115,6 +165,7 @@ def assemble(output, manifest_bytes, raw_host, executables, download=download_re
     metadata['version'] = manifest['version']
     metadata['dependencies'] = browser_dependencies(files)
     metadata['optionalDependencies'] = {f'{PACKAGE}-{platform}': manifest['version'] for platform in TARGETS}
+    selection = browser_selection(manifest_bytes)
 
     output.mkdir()
     launcher = output / 'launcher'
@@ -135,6 +186,9 @@ def assemble(output, manifest_bytes, raw_host, executables, download=download_re
         assert entry['assetName'] == f'bamboo-{target}{suffix}'
         assert (entry['sizeBytes'], entry['sha256']) == (asset['size'], asset['sha256'])
         package_native(output / platform, platform, metadata, entry, lambda path: download(asset['id'], path))
+        runtime, asset_id = browsers[target]
+        package_browser(output / f'browser-{platform}', platform, metadata, runtime, selection,
+                        lambda path: download(asset_id, path))
 
     with ThreadPoolExecutor(max_workers=len(TARGETS)) as pool:
         list(pool.map(assemble_target, TARGETS))
@@ -149,7 +203,8 @@ def pack_archive(directory, archive, name, version, files):
     assert sorted(item['path'] for item in result['files']) == sorted(files), f'Unexpected files in {name}'
     digest, integrity = archive_hashes(archive / filename)
     assert result['integrity'] == integrity, f'npm archive integrity mismatch for {name}'
-    return {'name': name, 'filename': filename, 'sha256': digest, 'integrity': integrity}
+    return {'name': name, 'filename': filename, 'sha256': digest, 'integrity': integrity,
+            'sizeBytes': (archive / filename).stat().st_size}
 
 
 def pack(assembled, archive):
@@ -159,10 +214,24 @@ def pack(assembled, archive):
     entries = {entry['target']: entry for entry in manifest['artifacts']}
     archive.mkdir()
     packages = []
+    npm_artifacts = {}
     for platform, target in sorted(TARGETS.items()):
-        name = f'{PACKAGE}-{platform}'
         binary = 'bin/' + entries[target]['assetName']
-        packages.append(pack_archive(assembled / platform, archive, name, version, {'LICENSE', 'package.json', binary}))
+        executable = pack_archive(assembled / platform, archive, f'{PACKAGE}-{platform}', version,
+                                  {'LICENSE', 'package.json', binary})
+        browser_directory = assembled / f'browser-{platform}'
+        runtime = pack_archive(browser_directory, archive, f'{BROWSER_PACKAGE}-{platform}', version,
+                               {'LICENSE', 'package.json', 'receipt.json', browser_release.archive_name(target)})
+        packages.extend([executable, runtime])
+        npm_artifacts[target] = {
+            'executable': {key: executable[key] for key in ('sha256', 'sizeBytes')},
+            'browserRuntime': {key: runtime[key] for key in ('sha256', 'sizeBytes')},
+            'browserReceipt': base64.b64encode((browser_directory / 'receipt.json').read_bytes()).decode('ascii'),
+        }
+    index = {'schemaVersion': 1, 'version': version, 'sourceRevision': manifest['sourceRevision'],
+             'bambooManifestSha256': sha256(manifest_bytes), 'artifacts': npm_artifacts}
+    with (assembled / 'launcher' / NPM_MANIFEST).open('x', encoding='utf-8') as file:
+        file.write(json.dumps(index, indent=2) + '\n')
     packages.append(pack_archive(assembled / 'launcher', archive, PACKAGE, version, LAUNCHER_FILES))
     receipt = {'version': version, 'sourceRevision': manifest['sourceRevision'],
                'manifestSha256': sha256(manifest_bytes), 'packages': packages}
@@ -182,8 +251,9 @@ def main():
     assert verified['contract'] == 3, 'npm publication requires a completed v3 release'
     asset = verified['browser_host']
     raw = release_proof.api(f"releases/assets/{asset['id']}", binary=True)
-    assemble(Path(sys.argv[2]), verified['manifest'], raw, verified['executables'])
-    print(f'Prepared @bigduu/bamboo-agent@{version} from Bamboo {source} with five verified executables')
+    browsers = published_browser(verified['manifest'])
+    assemble(Path(sys.argv[2]), verified['manifest'], raw, verified['executables'], browsers)
+    print(f'Prepared @bigduu/bamboo-agent@{version} from Bamboo {source} with five verified executable and browser pairs')
 
 
 if __name__ == '__main__':

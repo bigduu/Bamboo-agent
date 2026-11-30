@@ -8,7 +8,8 @@ receipt_sha256="$3"
 [[ "$receipt_sha256" =~ ^[0-9a-f]{64}$ ]]
 targets="$(dirname "${BASH_SOURCE[0]}")/../npm/targets.json"
 launcher='@bigduu/bamboo-agent'
-expected="$(jq -c --arg launcher "$launcher" '[(keys[] | $launcher + "-" + .), $launcher]' "$targets")"
+expected="$(jq -c --arg launcher "$launcher" \
+  '[(keys[] | ($launcher + "-" + .), ("@bigduu/bamboo-browser-runtime-" + .)), $launcher]' "$targets")"
 
 cd "$archive"
 printf '%s  receipt.json\n' "$receipt_sha256" | sha256sum -c -
@@ -72,7 +73,7 @@ wait_for_registry() {
   done
 }
 
-# Detect an immutable launcher conflict before creating any native versions.
+# Detect an immutable launcher conflict before creating any platform versions.
 IFS=$'\t' read -r package integrity < <(jq -r '.packages[-1] | [.name, .integrity] | @tsv' receipt.json)
 check_registry
 
