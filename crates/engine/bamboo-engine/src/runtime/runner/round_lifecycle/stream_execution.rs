@@ -2638,10 +2638,14 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         );
     // The opt-in evidence check must publish only the final, checked answer.
     // A cap summary also stays private until its completion is validated.
+    let private_delivery_reply = frame
+        .output_limit_recovery
+        .is_some_and(|policy| policy.private_delivery_reply);
     let visible = !activation_pending
         && !config.features_final_evidence_check
         && !private_plan
-        && !round_cap_summary;
+        && !round_cap_summary
+        && !private_delivery_reply;
     let update = frame
         .output_limit_recovery
         .and_then(|policy| policy.immediate_update)
@@ -2728,6 +2732,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             ));
             let appended = !private_plan
                 && !round_cap_summary
+                && !private_delivery_reply
                 && append_interrupted_assistant_output(
                     session,
                     *failure.partial_output,
@@ -2773,6 +2778,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         && !activation_pending
         && !response_rejected
         && !round_cap_summary
+        && !private_delivery_reply
         && !stream_output.tool_calls.is_empty()
     {
         if stream_output.visible_message.is_none() && !stream_output.reasoning_content.is_empty() {
