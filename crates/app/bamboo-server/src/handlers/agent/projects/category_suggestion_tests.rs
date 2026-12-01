@@ -418,7 +418,22 @@ async fn project_and_input_validation_precedes_the_model_call() {
 async fn unavailable_project_returns_an_error_without_repairs() {
     let home = tempdir().unwrap();
     let (state, provider) = fixture(home.path(), &[Reply::Text("1")]).await;
-    let target = project(&state, home.path(), "busy-project");
+    let target = project(&state, home.path(), "busy-project").id;
+    let request_state = state.clone();
+
+    // Park Host maintenance while a separate Actix runtime serves the requests.
+    // Maintenance can wait on the same lock or repair the intentionally invalid floor.
+    std::thread::spawn(move || {
+        actix_web::rt::System::new().block_on(check_unavailable_project(request_state, target));
+    })
+    .join()
+    .unwrap();
+
+    assert!(provider.inputs.lock().unwrap().is_empty());
+    state.shutdown().await;
+}
+
+async fn check_unavailable_project(state: web::Data<AppState>, target: ProjectId) {
     let app = http_test::init_service(
         App::new()
             .app_data(state.clone())
@@ -432,38 +447,34 @@ async fn unavailable_project_returns_an_error_without_repairs() {
             state
                 .project_store
                 .paths()
-                .project_home(&target.id)
+                .project_home(&target)
                 .join(".project.lock"),
         )
         .unwrap();
     FileExt::lock_exclusive(&lock).unwrap();
     let busy =
-        http_test::call_service(&app, suggestion(&target.id, "Review a draft").to_request()).await;
+        http_test::call_service(&app, suggestion(&target, "Review a draft").to_request()).await;
     FileExt::unlock(&lock).unwrap();
     assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
     let error: Value = http_test::read_body_json(busy).await;
     assert_eq!(error["error"]["code"], "project_unavailable");
 
     let paths = state.project_store.paths();
-    let primary = paths.manifest_path(&target.id);
+    let primary = paths.manifest_path(&target);
     let before = std::fs::read(&primary).unwrap();
-    let floor = paths
-        .project_home(&target.id)
-        .join("state/manifest-revision");
+    let floor = paths.project_home(&target).join("state/manifest-revision");
     std::fs::write(&floor, b"2\n").unwrap();
     let inconsistent =
-        http_test::call_service(&app, suggestion(&target.id, "Review a draft").to_request()).await;
+        http_test::call_service(&app, suggestion(&target, "Review a draft").to_request()).await;
     assert_eq!(inconsistent.status(), StatusCode::CONFLICT);
     assert_eq!(std::fs::read(&primary).unwrap(), before);
     assert_eq!(std::fs::read(&floor).unwrap(), b"2\n");
     std::fs::remove_file(&floor).unwrap();
     let missing_floor =
-        http_test::call_service(&app, suggestion(&target.id, "Review a draft").to_request()).await;
+        http_test::call_service(&app, suggestion(&target, "Review a draft").to_request()).await;
     assert_eq!(missing_floor.status(), StatusCode::CONFLICT);
     assert_eq!(std::fs::read(primary).unwrap(), before);
     assert!(!floor.exists());
-    assert!(provider.inputs.lock().unwrap().is_empty());
-    state.shutdown().await;
 }
 
 #[actix_web::test]

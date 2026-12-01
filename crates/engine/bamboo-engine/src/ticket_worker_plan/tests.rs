@@ -476,10 +476,15 @@ async fn ticket_child_creation_requires_host_packet_and_starts_with_no_parent_pl
             .is_err()
     );
     let mut ordinary_input = input.clone();
-    ordinary_input.child_id = "ordinary-inherited-plan".into();
+    ordinary_input.child_id = "ordinary-local-plan".into();
     create_child_action(&port, ordinary_input).await.unwrap();
-    let ordinary = port.saved.lock().unwrap().clone().unwrap();
-    assert_eq!(ordinary.task_list_version_meta().as_deref(), Some("17"));
+    let mut ordinary = port.saved.lock().unwrap().clone().unwrap();
+    assert!(ordinary.task_list.is_none());
+    assert!(ordinary.task_list_version_meta().is_none());
+
+    // Exercise the mirrored plan that an older build could have saved.
+    ordinary.task_list = port.parent.task_list.clone();
+    ordinary.set_task_list_version_meta("17");
     let storage = tempfile::tempdir().unwrap();
     let store = Arc::new(
         bamboo_storage::SessionStoreV2::new(storage.path().into())
@@ -489,13 +494,14 @@ async fn ticket_child_creation_requires_host_packet_and_starts_with_no_parent_pl
     store.save_session(&port.parent).await.unwrap();
     store.save_session(&ordinary).await.unwrap();
     let request = json!({"updates":[{"id":"task_1","status":"in_progress"}]});
-    let updated = TaskTool::task_list_from_args_with_existing(
+    let mut updated = TaskTool::task_list_from_args_with_existing(
         &request,
-        &port.parent.id,
+        &ordinary.id,
         ordinary.task_list.as_ref(),
         None,
     )
     .unwrap();
+    updated.session_id.clone_from(&ordinary.id);
     let locked = bamboo_storage::LockedSessionStore::new(store.clone());
     assert_eq!(
         locked
@@ -505,9 +511,15 @@ async fn ticket_child_creation_requires_host_packet_and_starts_with_no_parent_pl
         Some(18)
     );
     let saved = store.load_session(&ordinary.id).await.unwrap().unwrap();
+    assert_eq!(saved.task_list_version_meta().as_deref(), Some("18"));
+    let child_plan = saved.task_list.unwrap();
+    assert_eq!(child_plan.session_id, ordinary.id);
+    assert_eq!(child_plan.items[0].status, TaskItemStatus::InProgress);
+    let parent = store.load_session(&port.parent.id).await.unwrap().unwrap();
+    assert_eq!(parent.task_list_version_meta().as_deref(), Some("17"));
     assert_eq!(
-        saved.task_list.unwrap().items[0].status,
-        TaskItemStatus::InProgress
+        parent.task_list.unwrap().items[0].status,
+        TaskItemStatus::Pending
     );
 
     let mut forged = input;

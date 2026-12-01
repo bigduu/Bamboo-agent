@@ -510,6 +510,7 @@ pub(crate) async fn execute_llm_round(
     // Scope prepared image descriptions to this request. A configuration reused
     // across rounds must never serve a description produced for another request.
     config.vision_description_reuse.clear();
+    let summary_deadline = context_preparation::RoundSummaryDeadline::new();
     let is_recovery = output_limit_recovery.is_some_and(|policy| policy.retry.is_some());
     let prepared = if is_recovery {
         context_preparation::prepare_output_limit_recovery_context(
@@ -522,14 +523,15 @@ pub(crate) async fn execute_llm_round(
         )
         .await?
     } else {
-        context_preparation::prepare_round_context(
+        context_preparation::prepare_round_context_with_summary_deadline(
             session,
             config,
             model_name,
             session_id,
             tool_schemas,
             llm,
-            Some(event_tx),
+            Some((event_tx, cancel_token)),
+            &summary_deadline,
         )
         .await?
     };
@@ -565,13 +567,14 @@ pub(crate) async fn execute_llm_round(
         prompt_memory_exposure,
     };
 
-    let execution = stream_execution::execute_llm_stream(
+    let execution = stream_execution::execute_llm_stream_with_summary_deadline(
         session,
         config,
         llm,
         &prepared.prepared_context,
         tool_schemas,
         &frame,
+        &summary_deadline,
     );
     let (stream_output, llm_duration, prompt_tokens, completion, tool_dispatch) =
         match host_gold_attempt.as_ref() {
@@ -1024,11 +1027,24 @@ mod tests {
     fn named_selection_declares_only_exact_eligible_tools() {
         let mut ultra = Session::new("forced-ultra", "model");
         ultra.set_root_orchestration_only(true).unwrap();
-        let tools = ["Read", "Glob", "browser", "load_skill", "Workspace"].map(schema);
+        let tools = [
+            "Read",
+            "Glob",
+            "browser",
+            "browser_eval",
+            "load_skill",
+            "Workspace",
+        ]
+        .map(schema);
         for (session, names, expected) in [
             (&ultra, vec!["Glob"], Some(vec!["Glob"])),
             (&ultra, vec!["Read", "Glob"], Some(vec!["Read", "Glob"])),
-            (&ultra, vec!["Read", "browser"], None),
+            (
+                &ultra,
+                vec!["Read", "browser"],
+                Some(vec!["Read", "browser"]),
+            ),
+            (&ultra, vec!["Read", "browser_eval"], None),
             (&ultra, vec!["load_skill"], None),
             (&ultra, vec!["Workspace"], None),
             (&ultra, vec!["read_file"], None),

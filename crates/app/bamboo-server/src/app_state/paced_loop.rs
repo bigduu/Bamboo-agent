@@ -453,9 +453,14 @@ impl PacedLoops {
     }
 
     async fn load(&self, id: &str) -> Result<Session, PacedLoopError> {
-        self.store
-            .load_session(id)
-            .await
+        Self::loaded(id, self.store.load_session(id).await)
+    }
+
+    fn loaded(
+        id: &str,
+        result: std::io::Result<Option<Session>>,
+    ) -> Result<Session, PacedLoopError> {
+        result
             .map_err(|error| {
                 tracing::warn!(session_id = id, %error, "could not load loop Session");
                 PacedLoopError::Internal("Could not load the session".into())
@@ -469,7 +474,11 @@ impl PacedLoops {
         command: PacedLoopCommand,
     ) -> Result<Option<PacedLoopRecord>, PacedLoopError> {
         let _guard = self.persistence.acquire_lock(id).await;
-        let session = self.load(id).await?;
+        let session = if matches!(command, PacedLoopCommand::Status) {
+            Self::loaded(id, self.store.load_session_status(id).await)?
+        } else {
+            self.load(id).await?
+        };
         self.apply_to_session(session, command, None).await
     }
 

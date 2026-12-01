@@ -73,6 +73,7 @@ enum InputAdmission {
     /// No further input can be admitted at this boundary.
     Empty,
     Recovered,
+    RecoveredExecStartup(Box<bamboo_domain::Message>),
     New(Box<bamboo_domain::Message>),
 }
 
@@ -139,7 +140,7 @@ impl SessionRepository {
                 .await
             {
                 Ok(InputAdmission::Empty) => break,
-                Ok(InputAdmission::Recovered) => {}
+                Ok(InputAdmission::Recovered | InputAdmission::RecoveredExecStartup(_)) => {}
                 Ok(InputAdmission::New(message)) => {
                     admission.merged += 1;
                     admission.committed_messages.push(*message);
@@ -201,7 +202,7 @@ impl SessionRepository {
             )
             .await?
         {
-            InputAdmission::New(message) => {
+            InputAdmission::New(message) | InputAdmission::RecoveredExecStartup(message) => {
                 *session = selected;
                 Ok(*message)
             }
@@ -377,14 +378,25 @@ impl SessionRepository {
         if let Some(budget) = outcome_budget {
             budget.record_committed(outcome_bytes);
         }
-        if !matching {
-            let message = session
-                .messages
-                .iter()
-                .find(|message| bamboo_domain::is_matching_session_message(message, envelope))
-                .ok_or_else(|| io::Error::other("Root checkpoint lost its typed input"))?;
-            return Ok(InputAdmission::New(Box::new(message.clone())));
+        // A recovered background startup was checkpointed before ACK but
+        // has not reached the provider. Storage proved its exact current
+        // checkpoint when claiming it, so continue with the existing input.
+        let recovered_exec_startup = matching
+            && matches!(selection, RootInputSelection::Runtime(_))
+            && envelope.background_exec_completion_handle().is_some();
+        if matching && !recovered_exec_startup {
+            return Ok(InputAdmission::Recovered);
         }
-        Ok(InputAdmission::Recovered)
+        let message = session
+            .messages
+            .iter()
+            .find(|message| bamboo_domain::is_matching_session_message(message, envelope))
+            .ok_or_else(|| io::Error::other("Root checkpoint lost its typed input"))?;
+        let message = Box::new(message.clone());
+        Ok(if recovered_exec_startup {
+            InputAdmission::RecoveredExecStartup(message)
+        } else {
+            InputAdmission::New(message)
+        })
     }
 }

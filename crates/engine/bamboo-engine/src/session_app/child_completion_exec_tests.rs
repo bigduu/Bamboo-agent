@@ -195,6 +195,132 @@ async fn background_exec_delivery_does_not_overwrite_an_active_human_conversatio
     assert!(registration.notifications_mut().has_changed().unwrap());
 }
 
+#[tokio::test]
+async fn background_exec_superseded_wait_does_not_feed_or_wake_a_new_run() {
+    let (_temp, store, inbox, coordinator, reservations, launches) =
+        completion_inbox_fixture().await;
+    let mut session = Session::new("superseded-exec-wait", "model");
+    let info = fixture_exec_result(&session.id);
+    session.add_message(Message::user("Original task"));
+    let mut runtime = AgentRuntimeState::new("original-run");
+    runtime.status = AgentStatusState::Suspended;
+    runtime.waiting_for_bash = Some(bamboo_domain::WaitingForBashState::for_bash(
+        vec![info.bash_id.clone()],
+        Utc::now(),
+    ));
+    write_runtime_state(&mut session, &runtime);
+    store.save_session(&session).await.unwrap();
+    let owner = BackgroundExecWaitOwner::capture(&session, &info.bash_id).unwrap();
+    let mut newer = session.clone();
+    newer.add_message(Message::user("New task after the wait"));
+    let mut new_runtime = AgentRuntimeState::new("new-human-run");
+    new_runtime.status = AgentStatusState::Completed;
+    write_runtime_state(&mut newer, &new_runtime);
+    newer.set_last_run_status("completed");
+    store.save_session(&newer).await.unwrap();
+
+    coordinator
+        .deliver_shell_completion_with_proof(
+            info,
+            ShellCompletionKind::Exec,
+            Some(session.created_at),
+            Some(owner),
+            false,
+        )
+        .await;
+
+    assert_eq!(
+        inbox.inspect(&session.id).await.unwrap().pending,
+        0,
+        "an old command's output must not enter the new task's Inbox"
+    );
+    assert_eq!(reservations.load(Ordering::SeqCst), 0);
+    assert_eq!(launches.load(Ordering::SeqCst), 0);
+    let saved = store.load_session(&session.id).await.unwrap().unwrap();
+    assert_eq!(read_runtime_state(&saved), new_runtime);
+}
+
+#[tokio::test]
+async fn background_exec_queued_before_human_takeover_is_retired_with_its_result() {
+    let (temp, store, inbox, coordinator, _, launches) = completion_inbox_fixture().await;
+    for legacy in [false, true] {
+        let id = if legacy {
+            "queued-legacy-exec"
+        } else {
+            "queued-owned-exec"
+        };
+        let info = fixture_exec_result(id);
+        let (mut session, _) = saved_exec_wait(id, &info.bash_id);
+        let mut notice = Message::assistant("Original wait", None);
+        notice.metadata = Some(serde_json::json!({
+            "source": "runtime",
+            "runtime_kind": "background_exec_wait",
+            "exec_session_id": info.bash_id,
+        }));
+        session.add_message(notice);
+        let owner = BackgroundExecWaitOwner::capture(&session, &info.bash_id).unwrap();
+        store.save_session(&session).await.unwrap();
+        let envelope = shell_completion_envelope(
+            &info,
+            ShellCompletionKind::Exec,
+            (!legacy).then_some(&owner),
+        );
+        let receipt = inbox
+            .deliver_runtime_for_target(&envelope, session.created_at)
+            .await
+            .unwrap();
+        inbox
+            .mark_message_activation_eligible(
+                &session.id,
+                &receipt,
+                SessionActivationPolicy::RespectSpecificWait,
+            )
+            .await
+            .unwrap();
+        let mut latest = clear_completed_exec_wait(
+            &coordinator.persistence,
+            &session,
+            &info.bash_id,
+            &owner,
+            |_| {},
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(inbox
+            .inspect_wake_readiness(id, Utc::now())
+            .await
+            .unwrap()
+            .ready
+            .is_some());
+        let user = Message::user("A newer task is taking over");
+        let mut runtime = read_runtime_state(&latest);
+        runtime.set_last_human_input(bamboo_domain::HumanInputMark::user(user.created_at));
+        write_runtime_state(&mut latest, &runtime);
+        latest.add_message(user);
+        store.save_session(&latest).await.unwrap();
+
+        assert!(inbox
+            .inspect_wake_readiness(id, Utc::now())
+            .await
+            .unwrap()
+            .ready
+            .is_none());
+        assert!(inbox.claim(id, 1).await.unwrap().is_empty());
+        assert_eq!(inbox.inspect(id).await.unwrap().pending, 0);
+        assert!(!inbox.was_admitted(id, &envelope.id).await.unwrap());
+        let mut retained = std::fs::read_dir(
+            temp.path().join("sessions").join(id).join("inbox/cancelled"),
+        )
+        .unwrap();
+        let receipt = std::fs::read(retained.next().unwrap().unwrap().path()).unwrap();
+        let receipt: serde_json::Value = serde_json::from_slice(&receipt).unwrap();
+        assert_eq!(receipt["body"]["body"]["data"]["result"], info.output_tail);
+        assert!(retained.next().is_none());
+    }
+    assert_eq!(launches.load(Ordering::SeqCst), 0);
+}
+
 struct BackgroundExecRecoveryLoadGate {
     inner: Arc<bamboo_storage::SessionStoreV2>,
     target: String,
@@ -770,7 +896,7 @@ async fn background_exec_unconfirmed_stop_remains_retryable_and_blocks_its_wake(
             },
             ShellCompletionKind::Exec,
             Some(session.created_at),
-            Some(BackgroundExecConversation::capture(&session).unwrap()),
+            None,
             true,
         )
         .await;
@@ -841,6 +967,7 @@ async fn background_exec_cache_publication_holds_the_same_lock_as_human_append()
             &publishing.persistence,
             &completing,
             "exec-lock",
+            &BackgroundExecWaitOwner::capture(&completing, "exec-lock").unwrap(),
             move |saved| {
                 entered_tx.send(()).unwrap();
                 release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1017,11 +1144,15 @@ async fn background_exec_owned_actor_calls_provider_only_after_exact_receipt() {
     use bamboo_domain::{is_matching_session_message, ActorActivationFinish};
     let (_temp, store, inbox, coordinator, provider) = actor_exec_fixture().await;
     let router = coordinator.agent.activation_router().unwrap();
-    for case in ["producer", "recovery"] {
+    for case in [
+        "producer",
+        "recovery",
+        "checkpoint-recovery",
+        "checkpoint-superseded",
+    ] {
         let mut root = Session::new(format!("exact-background-{case}"), "model");
         root.add_message(Message::user("prior transcript"));
         let info = fixture_exec_result(&root.id);
-        let mut envelope = shell_completion_envelope(&info, ShellCompletionKind::Exec);
         let mut runtime = AgentRuntimeState::new("prior-background-run");
         runtime.status = AgentStatusState::Suspended;
         runtime.waiting_for_bash = Some(bamboo_domain::WaitingForBashState::for_bash(
@@ -1029,6 +1160,8 @@ async fn background_exec_owned_actor_calls_provider_only_after_exact_receipt() {
             Utc::now(),
         ));
         write_runtime_state(&mut root, &runtime);
+        let owner = BackgroundExecWaitOwner::capture(&root, &info.bash_id).unwrap();
+        let mut envelope = shell_completion_envelope(&info, ShellCompletionKind::Exec, Some(&owner));
         root.metadata
             .insert("runtime.suspend_reason".into(), "waiting_for_bash".into());
         store.save_session(&root).await.unwrap();
@@ -1064,7 +1197,7 @@ async fn background_exec_owned_actor_calls_provider_only_after_exact_receipt() {
                     )
                     .await
             }
-            "recovery" => {
+            "recovery" | "checkpoint-recovery" | "checkpoint-superseded" => {
                 let receipt = inbox
                     .deliver_runtime_for_target(&envelope, root.created_at)
                     .await
@@ -1077,16 +1210,127 @@ async fn background_exec_owned_actor_calls_provider_only_after_exact_receipt() {
                     )
                     .await
                     .unwrap();
-                clear_completed_exec_wait(&coordinator.persistence, &root, &info.bash_id, |_| {})
+                clear_completed_exec_wait(&coordinator.persistence, &root, &info.bash_id, &owner, |_| {})
                     .await
                     .unwrap()
                     .unwrap();
+                if case != "recovery" {
+                    let (_, ready) = prepare_session_inbox_activation(
+                        &coordinator.persistence,
+                        &root.id,
+                        false,
+                        Some(root.created_at),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                    assert!(ready);
+                    let mut interrupted = coordinator
+                        .agent
+                        .persistence()
+                        .bind_root_actor_execution(&root, "interrupted-exec-startup")
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let bound = store
+                        .bind_root_actor_inbox(&interrupted.owner, inbox.clone())
+                        .unwrap();
+                    let claim = bound
+                        .claim_root_input(
+                            &root.id,
+                            &interrupted.owner.fence.run_id,
+                            Some(&receipt),
+                            &bamboo_domain::SessionInboxConsumerId::new(),
+                        )
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let mut checkpoint = store.load_session(&root.id).await.unwrap().unwrap();
+                    checkpoint.add_message(envelope.to_provider_message().unwrap());
+                    checkpoint
+                        .session_inbox_admission_mut()
+                        .record(receipt.id.clone(), receipt.generation);
+                    let deadline = claim.lease.expires_at;
+                    // The Root publisher runs after the canonical write and
+                    // before ACK. Expire the Inbox lease at that boundary.
+                    let error = store
+                        .save_root_actor_input(
+                            &interrupted.owner,
+                            &checkpoint,
+                            inbox.clone(),
+                            &claim,
+                            Arc::new(move |_| {
+                                if let Ok(remaining) = (deadline - Utc::now()).to_std() {
+                                    std::thread::sleep(remaining + Duration::from_millis(1));
+                                }
+                            }),
+                        )
+                        .await
+                        .unwrap_err();
+                    assert!(bamboo_domain::SessionInboxError::is_owned_lease_expired(&error));
+                    assert!(!inbox.was_admitted(&root.id, &envelope.id).await.unwrap());
+                    let mut saved = store.load_session(&root.id).await.unwrap().unwrap();
+                    assert!(!saved.has_runtime_wait());
+                    assert!(!owner.permits_completion(&saved, &info.bash_id));
+                    assert!(is_matching_session_message(saved.messages.last().unwrap(), &envelope));
+                    interrupted
+                        .directory
+                        .finish_activation(
+                            &interrupted.owner.fence,
+                            Utc::now(),
+                            ActorActivationFinish::Failed,
+                        )
+                        .await
+                        .unwrap();
+                    interrupted.disarm_abandonment();
+                    if case == "checkpoint-superseded" {
+                        let mut successor = coordinator
+                            .agent
+                            .persistence()
+                            .bind_root_actor_execution(&saved, "new-human-exec-task")
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        let user = Message::user("New task after the interrupted checkpoint");
+                        let mut runtime = read_runtime_state(&saved);
+                        runtime.set_last_human_input(bamboo_domain::HumanInputMark::user(
+                            user.created_at,
+                        ));
+                        write_runtime_state(&mut saved, &runtime);
+                        saved.add_message(user);
+                        store
+                            .save_root_actor_runtime(&successor.owner, &saved, false, Arc::new(|_| {}))
+                            .await
+                            .unwrap();
+                        successor
+                            .directory
+                            .finish_activation(
+                                &successor.owner.fence,
+                                Utc::now(),
+                                ActorActivationFinish::Succeeded,
+                            )
+                            .await
+                            .unwrap();
+                        successor.disarm_abandonment();
+                        assert!(inbox
+                            .inspect_wake_readiness(&root.id, Utc::now())
+                            .await
+                            .unwrap()
+                            .ready
+                            .is_none());
+                        router.reconcile_wake(&root.id, Utc::now()).await.unwrap();
+                        wait_for_actor_startup_to_settle(&coordinator, &root.id).await;
+                        assert!(!inbox.was_admitted(&root.id, &envelope.id).await.unwrap());
+                        assert!(provider.0.lock().unwrap().is_empty());
+                        continue;
+                    }
+                }
                 let selected = inbox
                     .inspect_wake_readiness(&root.id, Utc::now())
                     .await
                     .unwrap()
                     .ready
-                    .unwrap()
+                    .unwrap_or_else(|| panic!("{case} must retain the exact completion"))
                     .runtime_startup()
                     .unwrap();
                 assert_eq!(selected.target_created_at, root.created_at);
@@ -1165,7 +1409,7 @@ async fn background_exec_owned_actor_calls_provider_only_after_exact_receipt() {
 #[tokio::test]
 async fn background_exec_owned_actor_rejects_missing_stale_and_human_gated_startup() {
     use bamboo_domain::{
-        SessionActivationPort, SessionInboxConsumerId, SessionInboxLeaseRequest,
+        ActorActivationFinish, SessionActivationPort, SessionInboxConsumerId, SessionInboxLeaseRequest,
         SessionRuntimeStartup,
     };
     let (_temp, store, inbox, coordinator, provider) = actor_exec_fixture().await;
@@ -1178,17 +1422,37 @@ async fn background_exec_owned_actor_rejects_missing_stale_and_human_gated_start
         "human-after-reserve",
         "foreign-lifetime",
     ] {
-        let mut root = Session::new(format!("exact-background-{case}"), "model");
+        let id = format!("exact-background-{case}");
+        let info = fixture_exec_result(&id);
+        let (mut root, _) = saved_exec_wait(&id, &info.bash_id);
         root.add_message(Message::user(
             "prior transcript must not start a model call",
         ));
         store.save_session(&root).await.unwrap();
+        let mut actor = coordinator
+            .agent
+            .persistence()
+            .bind_root_actor_execution(&root, "prior-exec-run")
+            .await
+            .unwrap()
+            .unwrap();
+        actor
+            .directory
+            .finish_activation(
+                &actor.owner.fence,
+                Utc::now(),
+                ActorActivationFinish::Succeeded,
+            )
+            .await
+            .unwrap();
+        actor.disarm_abandonment();
+        root = store.load_session(&root.id).await.unwrap().unwrap();
+        let owner = BackgroundExecWaitOwner::capture(&root, &info.bash_id).unwrap();
         let mut events =
             ResumeExecutionPort::get_or_create_event_sender(coordinator.as_ref(), &root.id)
                 .await
                 .subscribe();
-        let envelope =
-            shell_completion_envelope(&fixture_exec_result(&root.id), ShellCompletionKind::Exec);
+        let envelope = shell_completion_envelope(&info, ShellCompletionKind::Exec, Some(&owner));
         let delivery = inbox
             .deliver_runtime_for_target(&envelope, root.created_at)
             .await
@@ -1201,6 +1465,16 @@ async fn background_exec_owned_actor_rejects_missing_stale_and_human_gated_start
             )
             .await
             .unwrap();
+        root = clear_completed_exec_wait(
+            &coordinator.persistence,
+            &root,
+            &info.bash_id,
+            &owner,
+            |_| {},
+        )
+        .await
+        .unwrap()
+        .unwrap();
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
         router
@@ -1277,7 +1551,7 @@ async fn background_exec_owned_actor_rejects_missing_stale_and_human_gated_start
         let disposition = activating.await.unwrap();
         assert_eq!(
             disposition,
-            if case == "foreign-lifetime" {
+            if matches!(case, "missing" | "coalesced-missing" | "foreign-lifetime") {
                 bamboo_domain::SessionActivationDisposition::ActivationCoalesced
             } else {
                 bamboo_domain::SessionActivationDisposition::ActivationReserved
@@ -1347,7 +1621,7 @@ async fn background_exec_owned_actor_preserves_existing_runtime_waits() {
         let before = store.load_session(&root.id).await.unwrap().unwrap();
         assert!(before.has_runtime_wait(), "{case}");
         let envelope =
-            shell_completion_envelope(&fixture_exec_result(&root.id), ShellCompletionKind::Exec);
+            shell_completion_envelope(&fixture_exec_result(&root.id), ShellCompletionKind::Exec, None);
         let receipt = inbox
             .deliver_runtime_for_target(&envelope, root.created_at)
             .await
@@ -1413,7 +1687,7 @@ async fn background_exec_owned_actor_cannot_pre_admit_managed_work_input() {
     write_runtime_state(&mut root, &state);
     store.save_session(&root).await.unwrap();
     let envelope =
-        shell_completion_envelope(&fixture_exec_result(&root.id), ShellCompletionKind::Exec);
+        shell_completion_envelope(&fixture_exec_result(&root.id), ShellCompletionKind::Exec, None);
     let receipt = inbox
         .deliver_runtime_for_target(&envelope, root.created_at)
         .await
@@ -1486,8 +1760,11 @@ async fn coalesced_background_startup_never_substitutes_an_earlier_ready_input()
 
     let (_temp, store, inbox, coordinator, provider) = actor_exec_fixture().await;
     let router = coordinator.agent.activation_router().unwrap();
-    let mut root = Session::new("coalesced-background-selection", "model");
+    let id = "coalesced-background-selection";
+    let info = fixture_exec_result(id);
+    let (mut root, _) = saved_exec_wait(id, &info.bash_id);
     root.add_message(Message::user("prior transcript"));
+    let wait_owner = BackgroundExecWaitOwner::capture(&root, &info.bash_id).unwrap();
     store.save_session(&root).await.unwrap();
 
     let prior_run = "prior-owner-before-producer-notification";
@@ -1519,8 +1796,7 @@ async fn coalesced_background_startup_never_substitutes_an_earlier_ready_input()
         )
         .await
         .unwrap();
-    let runtime =
-        shell_completion_envelope(&fixture_exec_result(&root.id), ShellCompletionKind::Exec);
+    let runtime = shell_completion_envelope(&info, ShellCompletionKind::Exec, Some(&wait_owner));
     let selected = inbox
         .deliver_runtime_for_target(&runtime, root.created_at)
         .await
@@ -1533,6 +1809,16 @@ async fn coalesced_background_startup_never_substitutes_an_earlier_ready_input()
         )
         .await
         .unwrap();
+    clear_completed_exec_wait(
+        &coordinator.persistence,
+        &root,
+        &info.bash_id,
+        &wait_owner,
+        |_| {},
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let now = Utc::now();
     let lease = SessionInboxLeaseRequest {
         consumer: SessionInboxConsumerId::new(),
@@ -1589,7 +1875,7 @@ async fn background_exec_owned_actor_preserves_native_human_receipt_selection() 
     let mut root = Session::new("exact-native-and-runtime", "model");
     store.save_session(&root).await.unwrap();
     let runtime =
-        shell_completion_envelope(&fixture_exec_result(&root.id), ShellCompletionKind::Exec);
+        shell_completion_envelope(&fixture_exec_result(&root.id), ShellCompletionKind::Exec, None);
     let deferred = inbox
         .deliver_runtime_for_target(&runtime, root.created_at)
         .await

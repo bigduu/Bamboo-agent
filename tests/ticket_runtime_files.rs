@@ -337,7 +337,7 @@ async fn actual_stopped_native_unknown_file_is_reconciled_offline_without_rewrit
     );
     let calls = f.probe.calls.load(Ordering::SeqCst);
     eprintln!("unknown-file fixture phase: before reconciled Host restart");
-    f.restart().await;
+    f.restart_after_boot_config().await;
     eprintln!("unknown-file fixture phase: reconciled Host ready, before inspect");
     let reconciled = post(&f.client, &f.base, "/tickets/inspect", &inspect).await;
     assert_eq!(reconciled["data"][0]["ticket"]["state"], "blocked");

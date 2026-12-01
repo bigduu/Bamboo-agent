@@ -33,7 +33,7 @@ struct TerminalRecovery {
     store: Arc<SessionStoreV2>,
     cutoff: DateTime<Utc>,
     cache: Option<bamboo_engine::SessionCache>,
-    goal_resume: Option<Arc<ChildCompletionCoordinator>>,
+    child_completion: Option<Arc<ChildCompletionCoordinator>>,
     settled: HashMap<String, Box<TerminalRecoveryVersion>>,
 }
 
@@ -93,6 +93,14 @@ impl TerminalRecovery {
             if reconciled.is_none() {
                 self.try_resume_goal(&expected).await?;
             }
+            let session = reconciled.as_ref().unwrap_or(&expected);
+            if let Some(coordinator) = self
+                .child_completion
+                .as_ref()
+                .filter(|_| same_lifetime && session.kind == SessionKind::Child)
+            {
+                return coordinator.replay_terminal_child_outcome(session).await;
+            }
             Ok::<_, std::io::Error>(same_lifetime)
         }
         .await;
@@ -121,7 +129,7 @@ impl TerminalRecovery {
     async fn try_resume_goal(&self, session: &bamboo_domain::Session) -> std::io::Result<()> {
         use bamboo_domain::ActorDirectoryPort;
 
-        let Some(coordinator) = self.goal_resume.as_ref() else {
+        let Some(coordinator) = self.child_completion.as_ref() else {
             return Ok(());
         };
         let Some(checkpoint) =
@@ -283,7 +291,7 @@ impl WakeSchedule {
 struct HostWakeServices {
     observers: Arc<super::observer_subscriptions::ObserverSubscriptionCoordinator>,
     paced_loops: Arc<super::paced_loop::PacedLoops>,
-    goal_resume: Arc<ChildCompletionCoordinator>,
+    child_completion: Arc<ChildCompletionCoordinator>,
 }
 
 /// One task handles exact due times and a paced index sweep. The index is
@@ -385,7 +393,7 @@ pub(super) async fn reconcile_startup_with_observers(
     observers: Arc<super::observer_subscriptions::ObserverSubscriptionCoordinator>,
     paced_loops: Arc<super::paced_loop::PacedLoops>,
     cache: bamboo_engine::SessionCache,
-    goal_resume: Arc<ChildCompletionCoordinator>,
+    child_completion: Arc<ChildCompletionCoordinator>,
 ) -> WakeReport {
     reconcile_startup_inner(
         store,
@@ -394,7 +402,7 @@ pub(super) async fn reconcile_startup_with_observers(
         Some(HostWakeServices {
             observers,
             paced_loops,
-            goal_resume,
+            child_completion,
         }),
         Some(cache),
     )
@@ -412,9 +420,9 @@ async fn reconcile_startup_inner(
         store: store.clone(),
         cutoff: Utc::now(),
         cache,
-        goal_resume: services
+        child_completion: services
             .as_ref()
-            .map(|services| services.goal_resume.clone()),
+            .map(|services| services.child_completion.clone()),
         settled: HashMap::new(),
     };
     let mut report = WakeReport::default();
@@ -538,6 +546,272 @@ mod tests {
         (router, spawner)
     }
 
+    #[actix_web::test]
+    async fn host_startup_delivers_a_sealed_late_child_outcome_to_the_parent_provider() {
+        use bamboo_agent_core::tools::{ToolExecutionContext, ToolOutcome};
+        use bamboo_agent_core::{FunctionCall, Message, ToolCall, ToolSchema};
+        use bamboo_domain::{ProviderModelRef, Session, SessionMessageBody};
+        use bamboo_engine::execution::{
+            ChildCompletion, ChildCompletionHandler, ChildCompletionSource,
+        };
+        use bamboo_llm::{Config, LLMChunk, LLMError, LLMProvider, LLMStream, ProviderRegistry};
+
+        const PARENT: &str = "released-child-wait-parent";
+        const FIRST: &str = "first-terminal-child";
+        const CHILD: &str = "unreported-terminal-child";
+        const FIRST_RESULT: &str = "FIRST_CHILD_SEALED_RESULT";
+        const RESULT: &str = "LATE_CHILD_SEALED_RESULT";
+        const PROVIDER: &str = "child-recovery-test";
+        const MODEL: &str = "probe-model";
+
+        struct Probe {
+            seen: tokio::sync::mpsc::UnboundedSender<(usize, usize)>,
+            finish_first: Option<Arc<tokio::sync::Semaphore>>,
+        }
+        #[async_trait]
+        impl LLMProvider for Probe {
+            async fn chat_stream(
+                &self,
+                messages: &[Message],
+                _: &[ToolSchema],
+                _: Option<u32>,
+                _: &str,
+            ) -> Result<LLMStream, LLMError> {
+                let count = |result| {
+                    messages
+                        .iter()
+                        .filter(|message| message.content.contains(result))
+                        .count()
+                };
+                let counts = (count(FIRST_RESULT), count(RESULT));
+                if counts.0 > 0 || counts.1 > 0 {
+                    let _ = self.seen.send(counts);
+                }
+                if let Some(finish_first) = self.finish_first.as_ref() {
+                    let _permit = finish_first.acquire().await.unwrap();
+                }
+                Ok(Box::pin(futures::stream::iter([
+                    Ok(LLMChunk::Token("Handled the Child result".into())),
+                    Ok(LLMChunk::Done),
+                ])))
+            }
+        }
+
+        async fn seal_child(state: &crate::AppState, id: &str, result: &str) -> ChildCompletion {
+            let mut child = state.storage.load_session(id).await.unwrap().unwrap();
+            child.add_message(Message::assistant(result, None));
+            child.set_last_run_status("completed");
+            let source = ChildCompletionSource::prepare_terminal_source_for_test(
+                &mut child,
+                &format!("{id}-terminal-run"),
+            )
+            .unwrap();
+            state.storage.save_session(&child).await.unwrap();
+            ChildCompletion {
+                parent_session_id: PARENT.into(),
+                child_session_id: id.into(),
+                status: "completed".into(),
+                error: None,
+                completed_at: child.updated_at,
+                source: Some(source),
+            }
+        }
+
+        async fn wait_for_outcome_ack(state: &crate::AppState, child_id: &str) {
+            tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    let parent = state.storage.load_session(PARENT).await.unwrap().unwrap();
+                    let outcomes: Vec<SessionMessageEnvelope> = parent
+                        .messages
+                        .iter()
+                        .filter_map(|message| message.metadata.as_ref()?.get("session_message"))
+                        .filter_map(|record| serde_json::from_value(record.clone()).ok())
+                        .filter(|envelope: &SessionMessageEnvelope| {
+                            matches!(&envelope.body, SessionMessageBody::ChildOutcome(outcome)
+                                if outcome.child_session_id == child_id)
+                        })
+                        .collect();
+                    assert!(
+                        outcomes.len() <= 1,
+                        "duplicate Child outcomes for {child_id}"
+                    );
+                    if let Some(outcome) = outcomes.first() {
+                        if state
+                            .session_inbox
+                            .was_admitted(PARENT, &outcome.id)
+                            .await
+                            .unwrap()
+                        {
+                            assert!(parent
+                                .agent_runtime_state
+                                .as_ref()
+                                .is_none_or(|runtime| runtime.waiting_for_children.is_none()));
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!("Child outcome for {child_id} was not checkpointed and ACKed")
+            });
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let workspace = home.path().canonicalize().unwrap();
+        let mut config = Config::from_data_dir(Some(workspace.clone()));
+        config.provider = PROVIDER.into();
+        config
+            .memory_mut()
+            .get_or_insert_with(Default::default)
+            .auto_dream_enabled = false;
+        let (first_seen, mut received_first) = tokio::sync::mpsc::unbounded_channel();
+        let finish_first = Arc::new(tokio::sync::Semaphore::new(0));
+        let first_provider: Arc<dyn LLMProvider> = Arc::new(Probe {
+            seen: first_seen,
+            finish_first: Some(finish_first.clone()),
+        });
+        let original = crate::AppState::new_with_provider_for_legacy_ingress_test(
+            workspace.clone(),
+            config.clone(),
+            first_provider.clone(),
+        )
+        .await
+        .unwrap();
+        original
+            .provider_registry
+            .replace_with(ProviderRegistry::new(
+                HashMap::from([(PROVIDER.into(), first_provider)]),
+                PROVIDER.into(),
+            ));
+        let mut parent = Session::new(PARENT, MODEL);
+        parent.model_ref = Some(ProviderModelRef::new(PROVIDER, MODEL));
+        parent.set_provider_name(PROVIDER);
+        parent.workspace = Some(workspace.to_string_lossy().into());
+        parent.set_workspace_path_meta(workspace.to_string_lossy());
+        parent.title_generated = true;
+        parent.add_message(Message::user("Use the Child results"));
+        original.storage.save_session(&parent).await.unwrap();
+        for id in [FIRST, CHILD] {
+            let mut child = Session::new_child_of(id, &parent, MODEL, "Child");
+            child.set_last_run_status("running");
+            original.storage.save_session(&child).await.unwrap();
+        }
+        let call = ToolCall {
+            id: "wait-for-first-child".into(),
+            tool_type: "function".into(),
+            function: FunctionCall {
+                name: "SubAgent".into(),
+                arguments: serde_json::json!({
+                    "action": "wait", "wait_for": "any", "child_session_ids": [FIRST, CHILD]
+                })
+                .to_string(),
+            },
+        };
+        let assistant_call = Message::assistant("", Some(vec![call.clone()]));
+        let mut context = ToolExecutionContext::none(&call.id);
+        context.session_id = Some(PARENT);
+        context.root_session_id = Some(PARENT);
+        let ToolOutcome::Completed(wait_result) = original
+            .tools_for(crate::tools::ToolSurface::Root)
+            .execute_with_context_outcome(&call, context)
+            .await
+            .unwrap()
+        else {
+            panic!("SubAgent wait must persist its real tool result");
+        };
+        assert!(
+            wait_result.success,
+            "SubAgent wait failed: {}",
+            wait_result.result
+        );
+        let mut parent = original
+            .storage
+            .load_session(PARENT)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(parent
+            .agent_runtime_state
+            .as_ref()
+            .unwrap()
+            .waiting_for_children
+            .is_some());
+        parent.add_message(assistant_call);
+        parent.add_message(Message::tool_result(&call.id, wait_result.result));
+        original.storage.save_session(&parent).await.unwrap();
+        original
+            .child_completion_coordinator
+            .on_child_completed(seal_child(&original, FIRST, FIRST_RESULT).await)
+            .await;
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(20), received_first.recv())
+                .await
+                .expect("the real first outcome must open a Parent turn"),
+            Some((1, 0)),
+        );
+        wait_for_outcome_ack(&original, FIRST).await;
+        // Simulate Host loss in the gap after the final Child Session commit.
+        // The still-running Parent finishes its earlier turn; no late callback runs.
+        seal_child(&original, CHILD, RESULT).await;
+        finish_first.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if original
+                    .session_activation_router
+                    .current_run_id(PARENT)
+                    .await
+                    .is_none()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the first Parent turn must finish before restarting");
+        assert_eq!(
+            original
+                .session_inbox
+                .inspect(PARENT)
+                .await
+                .unwrap()
+                .pending,
+            0
+        );
+        original.shutdown().await;
+        drop(original);
+
+        let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let state = crate::AppState::new_with_test_provider_at_startup(
+            workspace,
+            config,
+            Arc::new(Probe {
+                seen: sent,
+                finish_first: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(20), received.recv())
+                .await
+                .expect("the reopened Host must send exactly one late outcome to the Parent model"),
+            Some((1, 1)),
+        );
+
+        wait_for_outcome_ack(&state, CHILD).await;
+        let child = state.storage.load_session(CHILD).await.unwrap().unwrap();
+        assert!(state
+            .child_completion_coordinator
+            .replay_terminal_child_outcome(&child)
+            .await
+            .unwrap());
+        state.shutdown().await;
+        assert!(received.try_recv().is_err());
+    }
+
     #[tokio::test]
     async fn settled_history_is_skipped_and_a_later_inbox_still_wakes() {
         use bamboo_domain::{ActorActivationClaim, ActorActivationFinish, ActorDirectoryPort};
@@ -554,7 +828,7 @@ mod tests {
             store: store.clone(),
             cutoff: Utc::now(),
             cache: None,
-            goal_resume: None,
+            child_completion: None,
             settled: HashMap::new(),
         };
         assert!(!recovery.inspect(&archive.id).await);
@@ -924,7 +1198,7 @@ mod tests {
             store: reopened.clone(),
             cutoff: Utc::now() - chrono::Duration::hours(1),
             cache: Some(cache.clone()),
-            goal_resume: None,
+            child_completion: None,
             settled: HashMap::new(),
         };
         for (id, typed, main, directory) in evidence {

@@ -348,6 +348,7 @@ use bamboo_llm::provider::{
 use bamboo_llm::{LLMChunk, LLMError};
 use futures::stream;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 mod tool_output_pruning;
 
@@ -3612,7 +3613,7 @@ async fn retrieval_window_pre_turn_checkpoints_before_publication_and_never_summ
         "retrieval-success",
         &tool_schemas,
         &llm,
-        Some(&event_tx),
+        Some((&event_tx, &CancellationToken::new())),
     )
     .await
     .expect("retrieval-window preparation should succeed");
@@ -3821,7 +3822,7 @@ async fn retrieval_window_replans_after_concurrent_durable_suffix_before_dispatc
         "retrieval-rebase",
         &tool_schemas,
         &llm,
-        Some(&event_tx),
+        Some((&event_tx, &CancellationToken::new())),
     )
     .await
     .expect("a concurrent suffix should be rebased and replanned");
@@ -3963,7 +3964,7 @@ async fn retrieval_window_rejects_a_preexisting_summary_before_pressure_or_side_
         "retrieval-existing-summary",
         &[],
         &llm,
-        Some(&event_tx),
+        Some((&event_tx, &CancellationToken::new())),
     )
     .await
     .expect_err("strategy transition must reject an existing summary immediately");
@@ -4063,7 +4064,7 @@ async fn retrieval_window_missing_history_capability_fails_without_mutating_or_c
         "retrieval-missing-history",
         &[],
         &llm,
-        Some(&event_tx),
+        Some((&event_tx, &CancellationToken::new())),
     )
     .await
     .expect_err("missing exact history capability must fail closed");
@@ -4145,7 +4146,7 @@ async fn retrieval_window_below_trigger_does_not_require_history_capability() {
         "retrieval-below-trigger",
         &[],
         &llm,
-        Some(&event_tx),
+        Some((&event_tx, &CancellationToken::new())),
     )
     .await
     .expect("below-trigger requests must not require retrieval capability");
@@ -4220,7 +4221,7 @@ async fn retrieval_window_missing_history_capability_precedes_vision_fallback_di
         "retrieval-missing-history-image",
         &[],
         &llm,
-        Some(&event_tx),
+        Some((&event_tx, &CancellationToken::new())),
     )
     .await
     .expect_err("capability preflight must fail before vision fallback dispatch");
@@ -4249,7 +4250,7 @@ async fn retrieval_window_checkpoint_failure_leaves_live_session_byte_identical(
         "retrieval-checkpoint-failure",
         &tool_schemas,
         &llm,
-        Some(&event_tx),
+        Some((&event_tx, &CancellationToken::new())),
     )
     .await
     .expect_err("checkpoint failure must fail closed");
@@ -4281,7 +4282,7 @@ async fn retrieval_window_post_archive_projection_failure_discards_staged_state(
         "retrieval-projection-failure",
         &tool_schemas,
         &llm,
-        Some(&event_tx),
+        Some((&event_tx, &CancellationToken::new())),
     )
     .await
     .expect_err("expanded retained request must fail before checkpoint");
@@ -4594,7 +4595,7 @@ async fn retrieval_window_manual_archive_bypasses_auto_trigger_and_is_restart_id
         "retrieval-manual-archive",
         &tools,
         &llm,
-        Some(&event_tx),
+        Some((&event_tx, &CancellationToken::new())),
     )
     .await
     .expect("manual archive should apply below the automatic trigger");
@@ -4657,7 +4658,7 @@ async fn retrieval_window_manual_archive_bypasses_auto_trigger_and_is_restart_id
         "retrieval-manual-archive",
         &tools,
         &llm,
-        Some(&event_tx),
+        Some((&event_tx, &CancellationToken::new())),
     )
     .await
     .expect("a consumed manual request must not replay after restart");

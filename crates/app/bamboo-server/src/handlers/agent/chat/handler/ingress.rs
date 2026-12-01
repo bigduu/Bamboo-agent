@@ -1,7 +1,7 @@
 //! Authenticated transport admission; client references never select a role.
 use crate::error::ResponseResult;
 
-use super::ChatRequest;
+use super::{ChatRequest, SessionCreateOperationRecord};
 use crate::{app_state::AppState, handlers::agent::tickets};
 use actix_web::{http::StatusCode, HttpRequest, HttpResponse, ResponseError};
 use bamboo_domain::{Session, SessionInboxReceipt, SessionMessageEnvelope, SessionMessageId};
@@ -118,6 +118,7 @@ pub(super) async fn queue(
     request: &ChatRequest,
     effective_message: &str,
     http: &HttpRequest,
+    first_chat: Option<&mut SessionCreateOperationRecord>,
 ) -> ResponseResult<Option<SessionInboxReceipt>> {
     let bound_work_scope = state.config.read().await.features.ticket_mutation
         && state.tickets.service().ok().is_some_and(|s| {
@@ -217,7 +218,11 @@ pub(super) async fn queue(
         )
         .into());
     }
-    let envelope = construct_user_envelope(state, session, request, effective_message).await?;
+    let mut envelope = construct_user_envelope(state, session, request, effective_message).await?;
+    if let Some(admission) = first_chat.as_ref().and_then(|op| op.first_chat.as_ref()) {
+        envelope.id = admission.input_id.clone();
+    }
+    super::first_admission::bind_input(state, first_chat, &envelope).await?;
     // A new ordinary session needs a canonical address before delivery. This
     // contains no User turn or live workflow pin; the final chat checkpoint
     // remains responsible for those. A failed delivery can retry the same ID.

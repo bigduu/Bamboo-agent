@@ -650,6 +650,12 @@ mod tests {
     }
 
     #[actix_web::test]
+    async fn subscribed_worker_notice_survives_a_slow_automatic_summary() {
+        super::super::observer_subscriptions::tests::exercise_managed_notice_during_mid_turn_summary()
+            .await;
+    }
+
+    #[actix_web::test]
     async fn subscribed_worker_timeout_wakes_supervisor_with_verified_diagnostic() {
         super::super::observer_subscriptions::tests::exercise_subscribed_worker_timeout_notice()
             .await;

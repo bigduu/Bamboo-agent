@@ -1600,6 +1600,8 @@ fn selected_root_catalog_exposes_only_exact_orchestration_and_evidence_tools() {
             "Bash",
             "exec_command",
             "write_stdin",
+            "browser",
+            "browser_eval",
             "Edit",
             "Write",
             "load_skill",

@@ -280,6 +280,54 @@ async fn current_user_two_projects_and_later_roots_need_no_manual_grants() {
 }
 
 #[tokio::test]
+async fn current_user_directory_pages_observe_child_changes_from_another_store() {
+    let (home, reader, reference) = fixture().await;
+    let project = "directory-project";
+    let parent = root(&reader, "paged-root", Some(project)).await;
+    let mut first = Session::new_child_of("paged-child-a", &parent, "model", "First");
+    first.set_project_id_meta(project);
+    reader.save_session(&first).await.unwrap();
+
+    let page = reader
+        .list_supervisor_current_user_targets(&reference, Some(project), None, 1)
+        .await
+        .unwrap();
+    assert_eq!(page.targets[0].session_id, first.id);
+    assert_eq!(page.next_after.as_deref(), Some(first.id.as_str()));
+
+    let writer = SessionStoreV2::new(home.path().to_path_buf())
+        .await
+        .unwrap();
+    let mut second = Session::new_child_of("paged-child-b", &parent, "model", "Second");
+    second.set_project_id_meta(project);
+    writer.save_session(&second).await.unwrap();
+    let continuation = reader
+        .list_supervisor_current_user_targets(
+            &reference,
+            Some(project),
+            page.next_after.as_deref(),
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(continuation.targets[0].session_id, second.id);
+    assert_eq!(continuation.next_after.as_deref(), Some(second.id.as_str()));
+
+    assert!(writer.delete_session(&second.id).await.unwrap());
+    let continuation = reader
+        .list_supervisor_current_user_targets(
+            &reference,
+            Some(project),
+            page.next_after.as_deref(),
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(continuation.targets[0].session_id, parent.id);
+    assert!(continuation.next_after.is_none());
+}
+
+#[tokio::test]
 async fn current_user_main_only_child_queries_keep_control_view_and_root_proof() {
     let (_home, store, reference) = fixture().await;
     let parent = root(&store, "query-parent", Some("legacy-child-project")).await;

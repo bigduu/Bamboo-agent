@@ -3,6 +3,11 @@ use super::super::{
     AgentError,
 };
 use super::*;
+use crate::runtime::config::AuxiliaryModelConfig;
+use bamboo_domain::{ProviderModelRef, ReasoningEffort};
+use bamboo_llm::prompt_ir::PromptIR;
+use bamboo_llm::provider::{LLMRequestOptions, ProviderVisibleToolFootprint};
+use bamboo_llm::ResolvedModel;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -57,6 +62,796 @@ fn message_summary_config(provider: Arc<dyn LLMProvider>) -> AgentLoopConfig {
     config
 }
 
+fn automatic_message_summary_session() -> Session {
+    let mut session = message_summary_session();
+    session.force_manual_compression = None;
+    session
+        .messages
+        .iter_mut()
+        .find(|message| message.role == Role::Tool)
+        .unwrap()
+        .content = "tool output ".repeat(14_000);
+    session
+}
+
+struct OversizedCompletedSummary {
+    requests: Arc<AtomicUsize>,
+    oversized: std::sync::atomic::AtomicBool,
+    last_effort: Mutex<Option<ReasoningEffort>>,
+}
+
+#[async_trait::async_trait]
+impl LLMProvider for OversizedCompletedSummary {
+    async fn chat_stream(
+        &self,
+        _messages: &[Message],
+        _tools: &[ToolSchema],
+        _max_output_tokens: Option<u32>,
+        _model: &str,
+    ) -> bamboo_llm::provider::Result<LLMStream> {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        let summary = if self.oversized.load(Ordering::Relaxed) {
+            " evidence".repeat(12_000)
+        } else {
+            "A compact statement of the retained decisions.".to_owned()
+        };
+        Ok(Box::pin(stream::iter([
+            Ok(LLMChunk::Token(summary)),
+            Ok(LLMChunk::Done),
+        ])))
+    }
+
+    async fn chat_stream_with_options(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSchema],
+        max_output_tokens: Option<u32>,
+        model: &str,
+        options: Option<&LLMRequestOptions>,
+    ) -> bamboo_llm::provider::Result<LLMStream> {
+        *self.last_effort.lock().unwrap() = options.and_then(|options| options.reasoning_effort);
+        self.chat_stream(messages, tools, max_output_tokens, model)
+            .await
+    }
+}
+
+#[tokio::test]
+async fn completed_automatic_summary_that_archives_nothing_is_not_immediately_repeated() {
+    use super::super::super::maybe_apply_mid_turn_context_compression;
+
+    let requests = Arc::new(AtomicUsize::new(0));
+    let provider = Arc::new(OversizedCompletedSummary {
+        requests: requests.clone(),
+        oversized: std::sync::atomic::AtomicBool::new(true),
+        last_effort: Mutex::new(None),
+    });
+    let reasoning_effort = Arc::new(Mutex::new(ReasoningEffort::Low));
+    let configure = || {
+        let mut config = message_summary_config(provider.clone());
+        let provider = provider.clone();
+        let reasoning_effort = reasoning_effort.clone();
+        config.auxiliary_model_resolver = Some(Arc::new(move || {
+            let model_ref = ProviderModelRef::new("test-provider", "summary-model-763")
+                .with_reasoning_effort(*reasoning_effort.lock().unwrap());
+            let resolved = ResolvedModel::from_ref(provider.clone(), &model_ref);
+            AuxiliaryModelConfig {
+                summarization_model_name: Some(resolved.model_name),
+                summarization_model_provider: Some(resolved.provider),
+                ..Default::default()
+            }
+        }));
+        config
+    };
+    let config = configure();
+    let mut session = automatic_message_summary_session();
+    let before = archive_state(&session);
+    let llm = noop_llm();
+    let (events, mut received) = mpsc::channel(32);
+    assert!(!maybe_apply_mid_turn_context_compression(
+        &mut session,
+        &config,
+        &llm,
+        &events,
+        "message-summary-1827",
+        "test-model",
+        &[],
+    )
+    .await
+    .unwrap());
+    assert!(
+        std::iter::from_fn(|| received.try_recv().ok()).any(|event| matches!(
+            event,
+            AgentEvent::ContextCompressionStatus { phase, status }
+                if phase == "mid-turn"
+                    && status.starts_with("failed_postcondition:actual summary misses compression target")
+        ))
+    );
+    let first_requests = requests.load(Ordering::Relaxed);
+    assert!(first_requests > 0);
+    assert_eq!(
+        *provider.last_effort.lock().unwrap(),
+        Some(ReasoningEffort::Low)
+    );
+    let cancel = CancellationToken::new();
+    prepare_round_context(
+        &mut session,
+        &config,
+        "test-model",
+        "message-summary-1827",
+        &[],
+        &llm,
+        Some((&events, &cancel)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(archive_state(&session), before);
+    assert!(session.compression_events.is_empty());
+    assert_eq!(
+        requests.load(Ordering::Relaxed),
+        first_requests,
+        "the next preparation repeated a completed summary without a changed candidate",
+    );
+    assert!(
+        std::iter::from_fn(|| received.try_recv().ok()).any(|event| matches!(
+            event,
+            AgentEvent::ContextCompressionStatus { phase, status }
+                if phase == "pre-turn" && status == "deferred_no_progress"
+        ))
+    );
+
+    // A live Task Summary effort change can alter the result for the same input.
+    *reasoning_effort.lock().unwrap() = ReasoningEffort::High;
+    prepare_round_context(
+        &mut session,
+        &config,
+        "test-model",
+        "message-summary-1827",
+        &[],
+        &llm,
+        Some((&events, &cancel)),
+    )
+    .await
+    .unwrap();
+    let changed_effort_requests = requests.load(Ordering::Relaxed);
+    assert!(
+        changed_effort_requests > first_requests,
+        "changing Task Summary reasoning effort should permit another attempt",
+    );
+    assert_eq!(
+        *provider.last_effort.lock().unwrap(),
+        Some(ReasoningEffort::High)
+    );
+    assert_eq!(archive_state(&session), before);
+
+    // A new Run with the same provider and history starts with an empty guard.
+    let next_run = configure();
+    let next_run_cancel = CancellationToken::new();
+    prepare_round_context(
+        &mut session,
+        &next_run,
+        "test-model",
+        "message-summary-1827",
+        &[],
+        &llm,
+        Some((&events, &next_run_cancel)),
+    )
+    .await
+    .unwrap();
+    let fresh_run_requests = requests.load(Ordering::Relaxed);
+    assert!(fresh_run_requests > changed_effort_requests);
+    assert_eq!(archive_state(&session), before);
+
+    // Editing the source in place supplies new candidate content even though
+    // it retains the same message IDs. It can now complete in the first Run.
+    session.messages[1]
+        .content
+        .push_str(" A revised constraint.");
+    provider.oversized.store(false, Ordering::Relaxed);
+    prepare_round_context(
+        &mut session,
+        &config,
+        "test-model",
+        "message-summary-1827",
+        &[],
+        &llm,
+        Some((&events, &cancel)),
+    )
+    .await
+    .unwrap();
+    assert!(requests.load(Ordering::Relaxed) > fresh_run_requests);
+    assert_eq!(session.compression_events.len(), 1);
+    assert!(session.messages.iter().any(|message| message.compressed));
+}
+
+struct PendingSummaryProvider {
+    started: Arc<tokio::sync::Notify>,
+    dropped: Arc<tokio::sync::Notify>,
+    failure_delay: Option<std::time::Duration>,
+}
+
+#[async_trait::async_trait]
+impl LLMProvider for PendingSummaryProvider {
+    async fn chat_stream(
+        &self,
+        _messages: &[Message],
+        _tools: &[ToolSchema],
+        _max_output_tokens: Option<u32>,
+        _model: &str,
+    ) -> bamboo_llm::provider::Result<LLMStream> {
+        struct DropNotice(Arc<tokio::sync::Notify>);
+        impl Drop for DropNotice {
+            fn drop(&mut self) {
+                self.0.notify_one();
+            }
+        }
+        let _drop = DropNotice(self.dropped.clone());
+        self.started.notify_one();
+        if let Some(delay) = self.failure_delay {
+            tokio::time::sleep(delay).await;
+            return Err(LLMError::Stream("test summary stream failed".to_owned()));
+        }
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn stopping_a_round_cancels_pending_automatic_message_summary() {
+    use crate::runtime::context_compaction::ContextCompactions;
+    use crate::runtime::runner::round_lifecycle::execute_llm_round;
+    use std::time::Duration;
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let dropped = Arc::new(tokio::sync::Notify::new());
+    let provider = Arc::new(PendingSummaryProvider {
+        started: started.clone(),
+        dropped: dropped.clone(),
+        failure_delay: None,
+    });
+    let mut config = message_summary_config(provider);
+    let compactions = ContextCompactions::default();
+    config.context_compactions = Some(compactions.clone());
+    let (persistence, checkpoints) = RetrievalCheckpointPersistence::succeeding();
+    config.persistence = Some(persistence);
+    let mut session = automatic_message_summary_session();
+    let before = archive_state(&session);
+    let cancel = CancellationToken::new();
+    let (events, mut received) = mpsc::channel(32);
+    let (llm, main_requests) = prompt_capture_llm();
+    {
+        let round = execute_llm_round(
+            &mut session,
+            &config,
+            &llm,
+            &events,
+            &cancel,
+            "message-summary-1827",
+            "test-model",
+            &[],
+            None,
+            None,
+            None,
+        );
+        tokio::pin!(round);
+        tokio::select! {
+            result = &mut round => panic!("round finished before the summary started: {:?}", result.err()),
+            result = tokio::time::timeout(Duration::from_secs(5), started.notified()) => {
+                result.expect("automatic summary provider should start");
+            }
+        }
+        assert!(compactions.current("message-summary-1827").is_some());
+        for _ in 0..events.capacity() {
+            events
+                .try_send(AgentEvent::ContextCompressionStatus {
+                    phase: "pre-turn".into(),
+                    status: "test-progress".into(),
+                })
+                .expect("ordinary progress fills the available event slots");
+        }
+        assert_eq!(events.capacity(), 0);
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(2), &mut round)
+            .await
+            .expect("the cancelled round still awaited its automatic summary");
+        assert!(matches!(result, Err(AgentError::Cancelled)));
+        tokio::time::timeout(Duration::from_secs(1), dropped.notified())
+            .await
+            .expect("provider request was dropped at the stop boundary");
+    }
+    assert_eq!(archive_state(&session), before);
+    assert!(session.compression_events.is_empty());
+    assert!(checkpoints.lock().unwrap().is_empty());
+    assert!(main_requests.lock().unwrap().is_empty());
+    assert!(compactions.current("message-summary-1827").is_none());
+    let mut finished = false;
+    while let Ok(event) = received.try_recv() {
+        match event {
+            AgentEvent::ContextCompressionStatus { phase, status }
+                if phase == "pre-turn" && status == "cancelled" =>
+            {
+                assert!(!finished, "one terminal compression status");
+                finished = true;
+            }
+            AgentEvent::ContextSummarized { .. } => {
+                panic!("cancelled summary published a success receipt");
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        finished,
+        "cancelled summary must settle its progress status"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn automatic_message_summary_deadline_releases_the_round_without_archiving() {
+    use crate::runtime::context_compaction::ContextCompactions;
+    use crate::runtime::runner::round_lifecycle::execute_llm_round;
+    use futures::FutureExt;
+    use std::time::Duration;
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let dropped = Arc::new(tokio::sync::Notify::new());
+    let provider = Arc::new(PendingSummaryProvider {
+        started: started.clone(),
+        dropped: dropped.clone(),
+        failure_delay: None,
+    });
+    let mut config = message_summary_config(provider);
+    let compactions = ContextCompactions::default();
+    config.context_compactions = Some(compactions.clone());
+    let (persistence, checkpoints) = RetrievalCheckpointPersistence::succeeding();
+    config.persistence = Some(persistence);
+    let model = config.model_name.as_deref().unwrap();
+    let mut session = automatic_message_summary_session();
+    let before = archive_state(&session);
+    let cancel = CancellationToken::new();
+    let (events, mut received) = mpsc::channel(32);
+    let (llm, main_requests) = prompt_capture_llm();
+    {
+        let round = execute_llm_round(
+            &mut session,
+            &config,
+            &llm,
+            &events,
+            &cancel,
+            "message-summary-1827",
+            model,
+            &[],
+            None,
+            None,
+            None,
+        );
+        tokio::pin!(round);
+        tokio::select! {
+            result = &mut round => panic!("round finished before the summary started: {:?}", result.err()),
+            result = tokio::time::timeout(Duration::from_secs(5), started.notified()) => {
+                result.expect("automatic summary provider should start");
+            }
+        }
+        assert!(compactions.current("message-summary-1827").is_some());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(299), &mut round)
+                .await
+                .is_err(),
+            "the summary remains eligible before the five-minute deadline",
+        );
+        tokio::time::timeout(Duration::from_secs(2), &mut round)
+            .await
+            .unwrap_or_else(|_| {
+                let status = std::iter::from_fn(|| received.try_recv().ok())
+                    .filter_map(|event| match event {
+                        AgentEvent::ContextCompressionStatus { phase, status } => {
+                            Some((phase, status))
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                let provider_dropped = dropped.notified().now_or_never().is_some();
+                panic!(
+                    "automatic compaction still held the round beyond five minutes; status={status:?}, provider_dropped={provider_dropped}, main_requests={}",
+                    main_requests.lock().unwrap().len(),
+                );
+            })
+            .expect("a round with sufficient remaining context can continue");
+        tokio::time::timeout(Duration::from_secs(1), dropped.notified())
+            .await
+            .expect("a deferred summary must drop the provider request");
+    }
+
+    assert_eq!(archive_state(&session), before);
+    let checkpoints = checkpoints.lock().unwrap();
+    assert!(
+        !checkpoints.is_empty(),
+        "the ordinary request checkpoints its ledger"
+    );
+    assert!(checkpoints
+        .iter()
+        .all(|state| { state.compression_events.is_empty() && archive_state(state) == before }));
+    assert_eq!(main_requests.lock().unwrap().len(), 1);
+    assert!(compactions.current("message-summary-1827").is_none());
+    let mut deferred = 0;
+    while let Ok(event) = received.try_recv() {
+        match event {
+            AgentEvent::ContextCompressionStatus { phase, status }
+                if phase == "pre-turn" && status == "failed_summary_deadline" =>
+            {
+                deferred += 1;
+            }
+            AgentEvent::ContextSummarized { .. } => {
+                panic!("deferred summary published a success receipt");
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(deferred, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn mid_turn_summary_deadline_settles_with_progress_backpressure() {
+    use super::super::super::maybe_apply_mid_turn_context_compression;
+    use std::time::Duration;
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let dropped = Arc::new(tokio::sync::Notify::new());
+    let config = message_summary_config(Arc::new(PendingSummaryProvider {
+        started: started.clone(),
+        dropped: dropped.clone(),
+        failure_delay: None,
+    }));
+    let model = config.model_name.as_deref().unwrap();
+    let mut session = automatic_message_summary_session();
+    let before = archive_state(&session);
+    let llm = noop_llm();
+    let (events, mut received) = mpsc::channel(8);
+    {
+        let compaction = maybe_apply_mid_turn_context_compression(
+            &mut session,
+            &config,
+            &llm,
+            &events,
+            "message-summary-1827",
+            model,
+            &[],
+        );
+        tokio::pin!(compaction);
+        tokio::select! {
+            result = &mut compaction => panic!("compaction finished before provider start: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(5), started.notified()) => {
+                result.expect("automatic summary provider should start");
+            }
+        }
+        while events
+            .try_send(AgentEvent::ContextCompressionStatus {
+                phase: "mid-turn".into(),
+                status: "test-progress".into(),
+            })
+            .is_ok()
+        {}
+        let applied = tokio::time::timeout(Duration::from_secs(301), &mut compaction)
+            .await
+            .expect("a full progress channel must not block the summary deadline")
+            .unwrap();
+        assert!(!applied);
+        tokio::time::timeout(Duration::from_secs(1), dropped.notified())
+            .await
+            .expect("the pending summary request should be dropped");
+    }
+    assert_eq!(
+        std::iter::from_fn(|| received.try_recv().ok())
+            .filter(|event| matches!(
+                event,
+                AgentEvent::ContextCompressionStatus { phase, status }
+                    if phase == "mid-turn" && status == "failed_summary_deadline"
+            ))
+            .count(),
+        1,
+    );
+
+    let cancel = CancellationToken::new();
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        prepare_round_context(
+            &mut session,
+            &config,
+            model,
+            "message-summary-1827",
+            &[],
+            &llm,
+            Some((&events, &cancel)),
+        ),
+    )
+    .await
+    .expect("the unchanged history should not start a second summary pass")
+    .unwrap();
+    assert_eq!(archive_state(&session), before);
+    assert!(session.compression_events.is_empty());
+    assert!(
+        !std::iter::from_fn(|| received.try_recv().ok()).any(|event| matches!(
+            event,
+            AgentEvent::ContextCompressionStatus { status, .. } if status == "deferred_no_progress"
+        ))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn automatic_summary_setup_outcomes_do_not_wait_for_progress_slots() {
+    use super::super::super::maybe_apply_mid_turn_context_compression;
+    use std::time::Duration;
+
+    for model_error in [Some("test summary provider is unavailable"), None] {
+        let llm = noop_llm();
+        let mut config = message_summary_config(llm.clone());
+        config.auxiliary_model_resolver = Some(Arc::new(move || AuxiliaryModelConfig {
+            summarization_model_error: model_error.map(str::to_owned),
+            ..Default::default()
+        }));
+        let mut session = automatic_message_summary_session();
+        let before = archive_state(&session);
+        let (events, _received) = mpsc::channel(2);
+        for _ in 0..events.capacity() {
+            events
+                .try_send(AgentEvent::ContextCompressionStatus {
+                    phase: "mid-turn".into(),
+                    status: "test-progress".into(),
+                })
+                .unwrap();
+        }
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(1),
+            maybe_apply_mid_turn_context_compression(
+                &mut session,
+                &config,
+                &llm,
+                &events,
+                "message-summary-1827",
+                config.model_name.as_deref().unwrap(),
+                &[],
+            ),
+        )
+        .await
+        .expect("model setup must finish when the progress queue is full");
+        if let Some(message) = model_error {
+            assert!(matches!(outcome, Err(AgentError::Budget(error)) if error.contains(message)));
+        } else {
+            assert!(!outcome.unwrap());
+        }
+        assert_eq!(archive_state(&session), before);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_automatic_summary_reports_through_a_full_progress_queue() {
+    use super::super::super::maybe_apply_mid_turn_context_compression;
+    use std::time::Duration;
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let config = message_summary_config(Arc::new(PendingSummaryProvider {
+        started: started.clone(),
+        dropped: Arc::new(tokio::sync::Notify::new()),
+        failure_delay: Some(Duration::from_secs(299)),
+    }));
+    let mut session = automatic_message_summary_session();
+    let llm = noop_llm();
+    let (events, mut received) = mpsc::channel(8);
+    let compaction = maybe_apply_mid_turn_context_compression(
+        &mut session,
+        &config,
+        &llm,
+        &events,
+        "message-summary-1827",
+        config.model_name.as_deref().unwrap(),
+        &[],
+    );
+    tokio::pin!(compaction);
+    tokio::select! {
+        result = &mut compaction => panic!("compaction finished before provider start: {result:?}"),
+        result = tokio::time::timeout(Duration::from_secs(5), started.notified()) => {
+            result.expect("automatic summary provider should start");
+        }
+    }
+    for _ in 0..events.capacity() {
+        events
+            .try_send(AgentEvent::ContextCompressionStatus {
+                phase: "mid-turn".into(),
+                status: "test-progress".into(),
+            })
+            .unwrap();
+    }
+    let result = tokio::time::timeout(Duration::from_secs(300), &mut compaction)
+        .await
+        .expect("reporting a provider failure must not wait for a progress slot");
+    assert!(matches!(result, Err(AgentError::Budget(_))));
+    assert!(
+        std::iter::from_fn(|| received.try_recv().ok()).any(|event| matches!(
+            event,
+            AgentEvent::ContextCompressionStatus { phase, status }
+                if phase == "mid-turn" && status.starts_with("failed:")
+        ))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn archive_projection_timeout_is_shared_by_the_round_reprepare() {
+    use crate::runtime::runner::round_lifecycle::execute_llm_round;
+    use std::time::Duration;
+
+    struct StalledArchiveProjection {
+        entered: Arc<tokio::sync::Notify>,
+        staged_projections: Arc<AtomicUsize>,
+        capture: PromptCaptureLlmProvider,
+    }
+
+    #[async_trait::async_trait]
+    impl LLMProvider for StalledArchiveProjection {
+        async fn chat_stream(
+            &self,
+            messages: &[Message],
+            tools: &[ToolSchema],
+            max_output_tokens: Option<u32>,
+            model: &str,
+        ) -> bamboo_llm::provider::Result<LLMStream> {
+            self.capture
+                .chat_stream(messages, tools, max_output_tokens, model)
+                .await
+        }
+
+        async fn provider_visible_tool_footprint(
+            &self,
+            ir: &PromptIR,
+            _tools: &[ToolSchema],
+            _model: &str,
+            _required_tool: Option<&str>,
+        ) -> bamboo_llm::provider::Result<ProviderVisibleToolFootprint> {
+            let contains_summary =
+                |text: &str| text.contains("A compact statement of the retained decisions.");
+            if contains_summary(&ir.system_text)
+                || ir
+                    .segments
+                    .iter()
+                    .flat_map(|segment| &segment.messages)
+                    .any(|message| contains_summary(&message.content))
+            {
+                self.staged_projections.fetch_add(1, Ordering::Relaxed);
+                self.entered.notify_one();
+                return std::future::pending().await;
+            }
+            Ok(ProviderVisibleToolFootprint::default())
+        }
+    }
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let staged_projections = Arc::new(AtomicUsize::new(0));
+    let main_requests = Arc::new(Mutex::new(Vec::new()));
+    let llm: Arc<dyn LLMProvider> = Arc::new(StalledArchiveProjection {
+        entered: entered.clone(),
+        staged_projections: staged_projections.clone(),
+        capture: PromptCaptureLlmProvider {
+            requests: main_requests.clone(),
+        },
+    });
+    let mut config = message_summary_config(Arc::new(OversizedCompletedSummary {
+        requests: Arc::new(AtomicUsize::new(0)),
+        oversized: std::sync::atomic::AtomicBool::new(false),
+        last_effort: Mutex::new(None),
+    }));
+    let (persistence, checkpoints) = RetrievalCheckpointPersistence::succeeding();
+    config.persistence = Some(persistence);
+    let mut session = automatic_message_summary_session();
+    let before = archive_state(&session);
+    let cancel = CancellationToken::new();
+    let (events, mut received) = mpsc::channel(32);
+    {
+        let round = execute_llm_round(
+            &mut session,
+            &config,
+            &llm,
+            &events,
+            &cancel,
+            "message-summary-1827",
+            config.model_name.as_deref().unwrap(),
+            &[],
+            None,
+            None,
+            None,
+        );
+        tokio::pin!(round);
+        tokio::select! {
+            result = &mut round => panic!("round finished before the staged projection: {:?}", result.err()),
+            result = tokio::time::timeout(Duration::from_secs(5), entered.notified()) => {
+                result.expect("staged summary should reach the projection");
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(301), &mut round)
+            .await
+            .expect("a bookkeeping reprepare must not restart the deadline")
+            .expect("the original request should fit without an archive");
+    }
+    assert_eq!(staged_projections.load(Ordering::Relaxed), 1);
+    assert_eq!(main_requests.lock().unwrap().len(), 1);
+    assert_eq!(archive_state(&session), before);
+    assert!(session.compression_events.is_empty());
+    let checkpoints = checkpoints.lock().unwrap();
+    assert!(!checkpoints.is_empty());
+    assert!(checkpoints
+        .iter()
+        .all(|checkpoint| checkpoint.compression_events.is_empty()));
+    assert_eq!(
+        std::iter::from_fn(|| received.try_recv().ok())
+            .filter(|event| matches!(
+                event,
+                AgentEvent::ContextCompressionStatus { status, .. } if status == "failed_summary_deadline"
+            ))
+            .count(),
+        1,
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn summary_archive_checkpoint_can_finish_after_the_provider_deadline() {
+    use super::super::super::maybe_apply_mid_turn_context_compression;
+    use std::time::Duration;
+
+    struct SlowArchiveCheckpoint {
+        entered: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl RuntimeSessionPersistence for SlowArchiveCheckpoint {
+        async fn save_runtime_session(&self, _session: &mut Session) -> io::Result<()> {
+            Ok(())
+        }
+
+        async fn checkpoint_retrieval_window(
+            &self,
+            _expected: &Session,
+            staged: &mut Session,
+        ) -> io::Result<RetrievalWindowCheckpointOutcome> {
+            assert_eq!(staged.compression_events.len(), 1);
+            self.entered.notify_one();
+            tokio::time::sleep(Duration::from_secs(301)).await;
+            Ok(RetrievalWindowCheckpointOutcome::Committed)
+        }
+    }
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let (summary_provider, summary_requests) = prompt_capture_llm();
+    let mut config = message_summary_config(summary_provider);
+    config.persistence = Some(Arc::new(SlowArchiveCheckpoint {
+        entered: entered.clone(),
+    }));
+    let mut session = automatic_message_summary_session();
+    let llm = noop_llm();
+    let (events, mut received) = mpsc::channel(32);
+    {
+        let compaction = maybe_apply_mid_turn_context_compression(
+            &mut session,
+            &config,
+            &llm,
+            &events,
+            "message-summary-1827",
+            config.model_name.as_deref().unwrap(),
+            &[],
+        );
+        tokio::pin!(compaction);
+        tokio::select! {
+            result = &mut compaction => panic!("compaction finished before checkpoint entry: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(5), entered.notified()) => {
+                result.expect("a timely summary should enter the archive checkpoint");
+            }
+        }
+        let applied = tokio::time::timeout(Duration::from_secs(302), &mut compaction)
+            .await
+            .expect("the admitted checkpoint should complete")
+            .unwrap();
+        assert!(applied);
+    }
+    assert!(!summary_requests.lock().unwrap().is_empty());
+    assert_eq!(session.compression_events.len(), 1);
+    assert!(std::iter::from_fn(|| received.try_recv().ok())
+        .any(|event| matches!(event, AgentEvent::ContextSummarized { .. })));
+}
+
 async fn run_message_summary(
     session: &mut Session,
     config: &AgentLoopConfig,
@@ -82,6 +877,8 @@ async fn run_message_summary_with_events(
         "pre-turn",
         None,
         None,
+        None,
+        &Default::default(),
     )
     .await
 }
@@ -912,7 +1709,7 @@ async fn missing_messages_summary_limit_defers_only_automatic_compression_that_s
             "message-summary-1827",
             &[],
             &noop_llm(),
-            Some(&events),
+            Some((&events, &CancellationToken::new())),
         )
         .await;
         if forced || over_limit {

@@ -176,3 +176,44 @@ These are structured traces, not persisted aggregate histograms. A monitoring
 deployment can derive counters and latency distributions from the fixed fields;
 adding a dedicated metrics-store schema is intentionally outside this API
 correctness change.
+
+## First chat admission
+
+For the first ordinary `POST /api/v1/chat` with an omitted `session_id`, send
+one `Idempotency-Key` for each logical first message. After a timeout or a lost
+response, resend the same request body and key to the same route. The key has
+the same syntax as a Session creation key and is scoped separately from
+`POST /api/v1/sessions`.
+
+The Host durably reserves one Session ID and one input ID before creating the
+Session. It honors an explicit `message_id` and binds the actual prepared input
+to the reservation before writing to the Session Inbox. A successful retry
+returns the original `201` with the same `session_id`, `message_id` and
+`ingress_seq`. A reused key with a different chat payload returns
+`409 idempotency_key_conflict`. The first chat admits the input, and model
+execution remains a separate request.
+
+If a prior owner never saved the Session, an exact retry can continue with
+the existing reservation. A retry after a recorded rejection returns the
+recorded 4xx status and a stable error code.
+
+Use `POST /api/v1/chat/recover` with the same key and body to resolve an
+uncertain result and prevent a delayed request from admitting an input after
+recovery confirms its absence. A terminal recovery returns `200` with
+`Cache-Control: no-store` and one of these statuses.
+
+- `committed` includes the original `session_id`, `message_id`,
+  `ingress_seq` and `stream_url`.
+- `not_admitted` records that the request never reached input preparation.
+  Any later `POST /api/v1/chat` with the same key and payload returns
+  `409 first_chat_not_admitted`. An earlier partial Session can still exist.
+- `rejected` includes the recorded error code, message and HTTP status.
+
+If a prepared input lacks matching Inbox proof, recovery returns
+`503 first_chat_indeterminate`. Retain the same key while checking the
+result. The recovery route uses the existing reservation claim and only
+records an outcome. The first message is admitted through `POST /api/v1/chat`.
+
+The registry retains the compact first-chat reservation and outcome in the
+Host data directory for delayed retries. It stores digests of the request key,
+request body and prepared input alongside the Session and input identities.

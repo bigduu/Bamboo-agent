@@ -12,10 +12,10 @@ use bamboo_domain::poison::PoisonRecover;
 use bamboo_domain::session::inbox::{PACED_LOOP_INSTRUCTION, PACED_LOOP_SUBSYSTEM};
 use bamboo_domain::session::PACED_LOOP_OUTCOME_METADATA_KEY;
 use bamboo_domain::{
-    AgentHookPoint, BackgroundExecConversation, HookPayload, HookToolOutcome,
-    SessionActivationPolicy, SessionChildOutcome, SessionMessageBody, SessionMessageContent,
-    SessionMessageEnvelope, SessionMessageId, SessionMessageKind, SessionMessageSource,
-    SessionProviderMessage,
+    AgentHookPoint, BackgroundExecConversation, BackgroundExecWaitOwner, HookPayload,
+    HookToolOutcome, SessionActivationPolicy, SessionChildOutcome, SessionMessageBody,
+    SessionMessageContent, SessionMessageEnvelope, SessionMessageId, SessionMessageKind,
+    SessionMessageSource, SessionProviderMessage,
 };
 
 use crate::app_context::AgentSessionContext;
@@ -79,6 +79,13 @@ const CHILD_COMPLETION_OVERSIZE_TAIL_BYTES: usize = 8 * 1024;
 mod background_exec_stop;
 use background_exec_stop::has_background_exec_stop;
 pub use background_exec_stop::BackgroundExecStopOutcome;
+
+#[path = "child_completion_recovery.rs"]
+mod child_completion_recovery;
+use child_completion_recovery::{
+    can_replay_after_child_wait, ordinary_child_replay_candidate, ReleasedChildReplay,
+    ReleasedWaitEvidence,
+};
 
 enum ResumeOrigin {
     Legacy,
@@ -479,31 +486,6 @@ fn repaired_child_requires_source(child: &Session) -> bool {
             .metadata
             .contains_key("runtime.reconciled_activation_fence"),
     }
-}
-
-/// Reconstruct the set of completed child session ids for a parent from the
-/// session index (the single source of truth), folding in the child whose
-/// completion event is being processed so a momentarily-lagging index can never
-/// stall the parent's resume.
-async fn derive_completed_child_ids(
-    storage: &Arc<dyn Storage>,
-    parent_session_id: &str,
-    just_completed_child_id: &str,
-) -> Vec<String> {
-    let mut completed: Vec<String> = storage
-        .list_child_run_statuses(parent_session_id)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|(_, status)| status.as_deref().is_some_and(is_terminal_child_status))
-        .map(|(id, _)| id)
-        .collect();
-    if !completed.iter().any(|id| id == just_completed_child_id) {
-        completed.push(just_completed_child_id.to_string());
-    }
-    completed.sort();
-    completed.dedup();
-    completed
 }
 
 #[cfg(test)]
@@ -1651,7 +1633,7 @@ impl ChildCompletionHandler for ChildCompletionCoordinator {
     }
 
     async fn on_child_completed(&self, completion: ChildCompletion) {
-        self.handle_child_completion(completion, None).await;
+        self.handle_child_completion(completion, None, None).await;
     }
 }
 
@@ -1660,15 +1642,10 @@ impl ChildCompletionCoordinator {
         &self,
         completion: ChildCompletion,
         replay: Option<&mut ChildReplayCheck<'_>>,
+        mut released_replay: Option<&mut ReleasedChildReplay>,
     ) {
-        // Terminality guard: a child that reports a NON-terminal status (e.g.
-        // "suspended" — awaiting parent approval, its own bash wait, or its own
-        // grandchildren) is not done. It must never satisfy the parent's wait:
-        // `derive_completed_child_ids` folds the just-reported child in
-        // unconditionally, so without this guard a suspending child would
-        // resume the parent with a premature "finished with status
-        // `suspended`" message. The child will publish a real terminal
-        // completion when it later resumes and finishes.
+        // A suspended child may be awaiting approval, a shell, or children of
+        // its own. Only a terminal callback can satisfy the parent's wait.
         if !is_terminal_child_status(&completion.status) {
             tracing::info!(
                 parent_session_id = %completion.parent_session_id,
@@ -1686,6 +1663,7 @@ impl ChildCompletionCoordinator {
         let per_parent = session_resume_lock(&completion.parent_session_id);
         let _per_parent_guard = per_parent.lock().await;
 
+        let recovering_released_wait = released_replay.is_some();
         let (parent, should_resume, messenger, child_admission, child_admissions) = loop {
             let Some(mut parent) = self.load_session(&completion.parent_session_id).await else {
                 tracing::warn!(
@@ -1704,15 +1682,9 @@ impl ChildCompletionCoordinator {
             // resumes it. (Previously this bailed unless the parent was Root, which
             // silently dropped grandchild completions.)
             let mut runtime_state = read_runtime_state(&parent);
-
-            // Single source of truth: reconstruct the completed-child set from the
-            // session index rather than from a denormalized copy on the parent file.
-            let mut completed_child_ids = derive_completed_child_ids(
-                &self.storage,
-                &completion.parent_session_id,
-                &completion.child_session_id,
-            )
-            .await;
+            if recovering_released_wait && !can_replay_after_child_wait(&parent) {
+                return;
+            }
 
             let mut should_resume = false;
             let mut remaining_children = 0usize;
@@ -1738,6 +1710,11 @@ impl ChildCompletionCoordinator {
                 {
                     Ok(false) => continue,
                     Ok(true) if completion.source.is_none() => return,
+                    Ok(true)
+                        if recovering_released_wait && !can_replay_after_child_wait(&unchanged) =>
+                    {
+                        return;
+                    }
                     Ok(true) => {}
                     Err(error) => {
                         tracing::warn!(parent_session_id = %parent.id, %error,
@@ -1746,13 +1723,18 @@ impl ChildCompletionCoordinator {
                     }
                 }
             }
-            // Independent Stores can have stale child-status indexes. Refresh
-            // this arm's known children from their durable control planes.
+            // Use the terminal callback for its own child and read the durable
+            // state of its waited siblings. An independent Store's index can lag.
+            let mut completed_child_ids = Vec::new();
             if let Some(wait) = active_wait.as_ref() {
+                if tracked_wait {
+                    completed_child_ids.push(completion.child_session_id.clone());
+                }
                 for id in &wait.child_session_ids {
                     if id == &completion.child_session_id {
                         continue;
                     }
+                    // A later observation replaces an earlier one for a repeated ID.
                     completed_child_ids.retain(|completed| completed != id);
                     if let Ok(Some(child)) = self
                         .storage
@@ -1783,8 +1765,6 @@ impl ChildCompletionCoordinator {
                         }
                     }
                 }
-            }
-            if let Some(wait) = active_wait.as_ref() {
                 remaining_children = wait
                     .child_session_ids
                     .iter()
@@ -1890,6 +1870,34 @@ impl ChildCompletionCoordinator {
                     tracing::warn!(child_session_id = %completion.child_session_id,
                     "stale/unavailable committed child completion source; leaving wait armed");
                     return;
+                }
+            }
+            if let Some(disposition) = released_replay.as_deref_mut() {
+                let Some(child) = loaded_child.as_ref().filter(|child| {
+                    ordinary_child_replay_candidate(child)
+                        && child.created_at >= parent.created_at
+                        && child
+                            .parent_created_at
+                            .is_none_or(|birth| birth == parent.created_at)
+                }) else {
+                    *disposition = ReleasedChildReplay::Settled;
+                    return;
+                };
+                match self
+                    .released_wait_evidence(&parent, child, &completion)
+                    .await
+                {
+                    Ok(ReleasedWaitEvidence::Confirmed) => {}
+                    Ok(ReleasedWaitEvidence::Absent) => {
+                        *disposition = ReleasedChildReplay::Settled;
+                        return;
+                    }
+                    Ok(ReleasedWaitEvidence::Pending) => return,
+                    Err(error) => {
+                        tracing::warn!(parent_session_id = %parent.id, %error,
+                            "short-circuit Child wait release not yet confirmed");
+                        return;
+                    }
                 }
             }
             // Workflow reads its own Child result. An untracked completion
@@ -2002,6 +2010,9 @@ impl ChildCompletionCoordinator {
             // A permanent receipt suppresses another notification, but it does
             // not prove that the corresponding Guardian verdict was committed.
             if previously_admitted && !should_resume && !guardian_control_changed {
+                if let Some(disposition) = released_replay.as_deref_mut() {
+                    *disposition = ReleasedChildReplay::Settled;
+                }
                 let replay = replay.filter(|replay| {
                     parent.created_at == replay.registration.session_created_at
                         && runtime_state.run_id == replay.registration.run_id
@@ -2022,11 +2033,12 @@ impl ChildCompletionCoordinator {
                 }
                 return;
             }
-            let activation_policy = if should_resume || guardian_control_changed {
-                SessionActivationPolicy::RespectSpecificWait
-            } else {
-                SessionActivationPolicy::InterruptSpecificWait
-            };
+            let activation_policy =
+                if should_resume || guardian_control_changed || recovering_released_wait {
+                    SessionActivationPolicy::RespectSpecificWait
+                } else {
+                    SessionActivationPolicy::InterruptSpecificWait
+                };
             let mut typed_result = if let Some(child) = loaded_child.as_ref() {
                 match self
                     .project_child_completion(&completion, child, &parent)
@@ -2071,6 +2083,9 @@ impl ChildCompletionCoordinator {
             // whole queue prefix or the parent's wait release. A parent may
             // reason on this result while its unfinished wait remains armed.
             let messenger = self.agent.session_messenger().cloned();
+            if recovering_released_wait && messenger.is_none() {
+                return;
+            }
             let mut child_admission = if let Some(messenger) = messenger.as_ref() {
                 let mut envelope = child_completion_envelope(
                     &completion,
@@ -2140,6 +2155,12 @@ impl ChildCompletionCoordinator {
                                 .await
                             {
                                 Ok(false) => continue,
+                                Ok(true)
+                                    if recovering_released_wait
+                                        && !can_replay_after_child_wait(&observed) =>
+                                {
+                                    return;
+                                }
                                 Ok(true) => {}
                                 Err(error) => {
                                     tracing::warn!(parent_session_id = %parent.id, %error,
@@ -2161,6 +2182,13 @@ impl ChildCompletionCoordinator {
                                     "child outcome notification permission failed; leaving wait armed");
                                 return;
                             }
+                            if let Some(disposition) = released_replay.as_deref_mut() {
+                                *disposition = if previous_delivery.is_none() {
+                                    ReleasedChildReplay::PreparedNewOutcome
+                                } else {
+                                    ReleasedChildReplay::Settled
+                                };
+                            }
                         }
                         Some(admission)
                     }
@@ -2180,7 +2208,7 @@ impl ChildCompletionCoordinator {
 
             let mut child_admissions = child_admission.iter().cloned().collect::<Vec<_>>();
 
-            // The durable Child index can reach terminal state before its
+            // A waited sibling can commit its terminal state before its
             // completion callback acquires this parent lock. Clearing an already
             // satisfied wait after staging only the current callback would drop
             // every later callback at the no-wait guard above. Stage those exact
@@ -2205,9 +2233,7 @@ impl ChildCompletionCoordinator {
                         {
                             continue;
                         }
-                        // Check lineage before reading transcript content. The
-                        // index is parent-scoped, but ownership must still come
-                        // from this child's own durable control plane.
+                        // Recheck the child's durable lineage before loading its transcript.
                         let owned = match self
                             .storage
                             .load_child_wait_session(&parent, child_id, false)
@@ -2504,17 +2530,19 @@ impl ChildCompletionCoordinator {
                 // Control transitions have now committed. Upgrade each exact
                 // outcome, including a lower generation below an ACKed sibling,
                 // so a concurrently rearmed wait cannot suppress this batch.
-                for outcome in &child_admissions {
-                    if let Err(error) = messenger
-                        .prepare_message_activation(
-                            outcome,
-                            SessionActivationPolicy::InterruptSpecificWait,
-                        )
-                        .await
-                    {
-                        tracing::warn!(parent_session_id = %resume_parent_id, %error,
-                            "child control transition committed but notification permission failed");
-                        return;
+                if !recovering_released_wait {
+                    for outcome in &child_admissions {
+                        if let Err(error) = messenger
+                            .prepare_message_activation(
+                                outcome,
+                                SessionActivationPolicy::InterruptSpecificWait,
+                            )
+                            .await
+                        {
+                            tracing::warn!(parent_session_id = %resume_parent_id, %error,
+                                "child control transition committed but notification permission failed");
+                            return;
+                        }
                     }
                 }
                 if let Err(error) = messenger.activate_prepared(&admission).await {
@@ -3018,6 +3046,17 @@ impl ChildCompletionCoordinator {
                 "agent runtime has no SessionInbox".to_string(),
             ));
         };
+        if let Some(startup) = runtime_startup.as_ref() {
+            let current = inbox
+                .inspect_runtime_startup(target_session_id, startup.receipt.generation)
+                .await
+                .map_err(|error| {
+                    bamboo_domain::SessionActivationError::Internal(error.to_string())
+                })?;
+            if current.as_ref() != Some(startup) {
+                return Ok(SessionActivationReserveOutcome::NoWork);
+            }
+        }
         let backlog = inbox
             .inspect(target_session_id)
             .await
@@ -3687,6 +3726,7 @@ impl ChildCompletionCoordinator {
             conversation.matches(latest)
                 && latest.host_run_id() == observed.host_run_id()
                 && latest_runtime.run_id == runtime.run_id
+                && latest_runtime.last_human_input == runtime.last_human_input
                 && missing_bash_wait_started_at(latest, latest_runtime) == Some(started_at)
                 && latest.metadata.get("runtime.background_exec_id") == exec_id
                 && !exec_id.is_some_and(|handle| has_background_exec_stop(latest, handle))
@@ -3896,8 +3936,8 @@ impl ChildCompletionCoordinator {
                                 && shell.status() != "running"
                         })
                     });
-                let notice = if !bash_ids.is_empty()
-                    && session.metadata.contains_key("runtime.background_exec_id")
+                let notice = if matches!(bash_ids.as_slice(), [handle]
+                    if session.metadata.get("runtime.background_exec_id") == Some(handle))
                 {
                     exec_wait_resume_message(&bash_ids, timed_out)
                 } else if bash_ids.is_empty() || (!timed_out && !completed_shells_observed) {
@@ -3981,9 +4021,18 @@ impl ChildCompletionCoordinator {
             {
                 return BashResumeResult::Finished;
             }
+            let exec_wait = match expected_wait.bash_ids.as_slice() {
+                [handle] if session.metadata.get("runtime.background_exec_id") == Some(handle) => {
+                    let Some(owner) = BackgroundExecWaitOwner::capture(&session, handle) else {
+                        return BashResumeResult::Finished;
+                    };
+                    Some((handle.as_str(), owner))
+                }
+                _ => None,
+            };
 
-            // A Human may already be talking in the same session. Let that
-            // owner receive the durable result at its normal inbox boundary.
+            // A foreground Run owns admission until it settles. The backstop
+            // may retry only while the same saved wait still owns the resume.
             if self.runner_is_running(session_id).await {
                 return BashResumeResult::DeferredForForeground { attempts: attempt };
             }
@@ -4002,6 +4051,9 @@ impl ChildCompletionCoordinator {
                             && state.waiting_for_bash.as_ref() == Some(expected_wait)
                             && latest.metadata.get("runtime.background_exec_id")
                                 == session.metadata.get("runtime.background_exec_id")
+                            && exec_wait
+                                .as_ref()
+                                .is_none_or(|(handle, owner)| owner.matches_wait(latest, handle))
                             && !matches!(expected_wait.bash_ids.as_slice(), [handle] if has_background_exec_stop(latest, handle))
                     })
                     .await
@@ -4119,14 +4171,14 @@ impl BashResumeHook for ChildCompletionCoordinator {
         job: bamboo_tools::tools::exec_command::BackgroundExecJob,
         session: &Session,
     ) {
-        let Ok(conversation) = BackgroundExecConversation::capture(session) else {
-            tracing::warn!(session_id = %session.id, "background exec has no valid conversation generation");
+        let Some(owner) = BackgroundExecWaitOwner::capture(session, job.id()) else {
+            tracing::warn!(session_id = %session.id, "background exec has no current wait owner");
             return;
         };
         self.start_exec_completion_monitor(
             job,
             session.created_at,
-            Some(conversation),
+            Some(owner),
             read_runtime_state(session).waiting_for_bash,
         );
     }
@@ -4152,7 +4204,7 @@ impl ChildCompletionCoordinator {
         &self,
         job: bamboo_tools::tools::exec_command::BackgroundExecJob,
         session_created_at: chrono::DateTime<Utc>,
-        expected_conversation: Option<BackgroundExecConversation>,
+        expected_wait_owner: Option<BackgroundExecWaitOwner>,
         expected_wait: Option<WaitingForBashState>,
     ) {
         let session_id = job.session_id().to_owned();
@@ -4167,7 +4219,7 @@ impl ChildCompletionCoordinator {
                     info,
                     ShellCompletionKind::Exec,
                     Some(session_created_at),
-                    expected_conversation,
+                    expected_wait_owner,
                     stop_confirmed,
                 )
                 .await;
@@ -4186,22 +4238,21 @@ async fn clear_completed_exec_wait<P>(
     persistence: &LockedSessionStore,
     session: &Session,
     handle: &str,
+    owner: &BackgroundExecWaitOwner,
     publish: P,
 ) -> std::io::Result<Option<Session>>
 where
-    P: FnOnce(&Session),
+    P: FnOnce(&Session) + Send,
 {
-    let expected_wait = read_runtime_state(session).waiting_for_bash;
-    let birth = session.created_at;
-    let handle = handle.to_owned();
     persistence
-        .update_runtime_config_and_publish(
+        .mutate_runtime_session_and_publish(
             &session.id,
-            move |latest| {
-                let mut state = read_runtime_state(latest);
-                if latest.created_at != birth || state.waiting_for_bash != expected_wait {
-                    return;
+            || None,
+            |latest| {
+                if !owner.matches_wait(latest, handle) {
+                    return Err(());
                 }
+                let mut state = read_runtime_state(latest);
                 state.waiting_for_bash = None;
                 if state.status == AgentStatusState::Suspended
                     && state
@@ -4213,7 +4264,11 @@ where
                     state.suspension = None;
                 }
                 write_runtime_state(latest, &state);
-                if latest.metadata.get("runtime.background_exec_id") == Some(&handle) {
+                if latest
+                    .metadata
+                    .get("runtime.background_exec_id")
+                    .is_some_and(|id| id == handle)
+                {
                     latest.metadata.remove("runtime.background_exec_id");
                 }
                 if latest
@@ -4224,10 +4279,12 @@ where
                 {
                     latest.metadata.remove("runtime.suspend_reason");
                 }
+                Ok(())
             },
             publish,
         )
         .await
+        .map(|result| result.ok().flatten())
 }
 
 pub(crate) fn exec_wait_resume_message(ids: &[String], timed_out: bool) -> Message {
@@ -4274,18 +4331,19 @@ fn bash_completion_injection_body(info: &BashCompletionInfo) -> String {
 }
 
 fn bash_completion_envelope(info: &BashCompletionInfo) -> bamboo_domain::SessionMessageEnvelope {
-    shell_completion_envelope(info, ShellCompletionKind::Bash)
+    shell_completion_envelope(info, ShellCompletionKind::Bash, None)
 }
 
 fn shell_completion_envelope(
     info: &BashCompletionInfo,
     kind: ShellCompletionKind,
+    wait_owner: Option<&BackgroundExecWaitOwner>,
 ) -> bamboo_domain::SessionMessageEnvelope {
     let provider_message = match kind {
         ShellCompletionKind::Exec => exec_completion_message(info),
         ShellCompletionKind::Bash => bash_resume_message_from_info(info),
     };
-    let (identity_kind, instruction, content, data) = if kind == ShellCompletionKind::Exec {
+    let (identity_kind, instruction, content, mut data) = if kind == ShellCompletionKind::Exec {
         (
             "background_exec",
             "background_exec_completed",
@@ -4313,6 +4371,9 @@ fn shell_completion_envelope(
             }),
         )
     };
+    if let Some(owner) = wait_owner {
+        data["wait_owner"] = serde_json::json!(owner);
+    }
     // The id covers the immutable completion snapshot. An exact delivery retry
     // (whose transport timestamp may differ) is idempotent; a changed status,
     // output tail, command, or exit code is a distinct correction rather than
@@ -4421,7 +4482,7 @@ impl ChildCompletionCoordinator {
         mut info: BashCompletionInfo,
         kind: ShellCompletionKind,
         expected_birth: Option<chrono::DateTime<Utc>>,
-        expected_conversation: Option<BackgroundExecConversation>,
+        expected_wait_owner: Option<BackgroundExecWaitOwner>,
         stop_confirmed: bool,
     ) {
         // A background shell completes outside the originating tool call, so
@@ -4461,7 +4522,10 @@ impl ChildCompletionCoordinator {
             // a new Session lifetime.
             return;
         }
-        if expected_conversation.is_some_and(|expected| !expected.matches(&session)) {
+        if expected_wait_owner
+            .as_ref()
+            .is_some_and(|owner| !owner.matches_conversation(&session))
+        {
             return;
         }
         if kind == ShellCompletionKind::Exec && has_background_exec_stop(&session, &info.bash_id) {
@@ -4475,6 +4539,24 @@ impl ChildCompletionCoordinator {
             }
             return;
         }
+        let wait_owner = if kind == ShellCompletionKind::Exec {
+            let owner = expected_wait_owner
+                .or_else(|| BackgroundExecWaitOwner::capture(&session, &info.bash_id));
+            let Some(owner) = owner.filter(|owner| owner.matches_wait(&session, &info.bash_id))
+            else {
+                // The tool capture retains the terminal result for write_stdin.
+                // A superseded wait cannot inject into or wake a newer task.
+                tracing::info!(
+                    session_id = %info.session_id,
+                    bash_id = %info.bash_id,
+                    "background exec completed without a current wait owner"
+                );
+                return;
+            };
+            Some(owner)
+        } else {
+            None
+        };
         let runtime = read_runtime_state(&session);
         let waiting = runtime.waiting_for_bash.as_ref().is_some_and(|wait| {
             kind == ShellCompletionKind::Bash || wait.bash_ids.contains(&info.bash_id)
@@ -4505,7 +4587,7 @@ impl ChildCompletionCoordinator {
             Some(messenger) => match if kind == ShellCompletionKind::Exec {
                 messenger
                     .admit_runtime_for_target(
-                        shell_completion_envelope(&info, kind),
+                        shell_completion_envelope(&info, kind, wait_owner.as_ref()),
                         expected_birth.unwrap_or(session.created_at),
                     )
                     .await
@@ -4523,6 +4605,7 @@ impl ChildCompletionCoordinator {
                     return;
                 }
             },
+            None if wait_owner.is_some() => return,
             None => {
                 tracing::warn!(
                     session_id = %info.session_id,
@@ -4588,7 +4671,7 @@ impl ChildCompletionCoordinator {
                 status = %info.status,
                 "background bash completion: push-resuming suspended loop (event-driven)"
             );
-            if kind == ShellCompletionKind::Exec {
+            if let Some(owner) = wait_owner.as_ref() {
                 // The Human may have started a new foreground turn since the
                 // handoff. Clear only this exact wait under the persistence
                 // lock; never save the earlier message/status snapshot over
@@ -4597,6 +4680,7 @@ impl ChildCompletionCoordinator {
                     &self.persistence,
                     &session,
                     &info.bash_id,
+                    owner,
                     |saved| {
                         self.sessions.insert(
                             saved.id.clone(),
@@ -5195,7 +5279,7 @@ impl ChildCompletionCoordinator {
 
         let statuses: HashMap<String, Option<String>> = self
             .storage
-            .list_child_run_statuses(parent_session_id)
+            .list_child_run_statuses_for_ids(parent_session_id, &wait.child_session_ids)
             .await
             .unwrap_or_default()
             .into_iter()
@@ -5514,7 +5598,7 @@ impl ChildCompletionCoordinator {
             self.publish_completion(completion, |completion| {
                 // Keep the full coordinator future out of the watchdog's
                 // polling stack, as on the ordinary boxed callback path.
-                Box::pin(self.handle_child_completion(completion, replay))
+                Box::pin(self.handle_child_completion(completion, replay, None))
             })
             .await;
             if let Some(acknowledged) = check.acknowledged {
@@ -7266,8 +7350,23 @@ mod tests {
         Arc<AtomicUsize>,
     ) {
         let temp = tempfile::tempdir().unwrap();
+        let (store, inbox, coordinator, reservations, launches) =
+            open_completion_inbox_fixture(temp.path(), limits).await;
+        (temp, store, inbox, coordinator, reservations, launches)
+    }
+
+    async fn open_completion_inbox_fixture(
+        home: &std::path::Path,
+        limits: bamboo_domain::SessionInboxLimits,
+    ) -> (
+        Arc<bamboo_storage::SessionStoreV2>,
+        Arc<dyn SessionInboxPort>,
+        Arc<ChildCompletionCoordinator>,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+    ) {
         let store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(temp.path().to_path_buf())
+            bamboo_storage::SessionStoreV2::new(home.into())
                 .await
                 .unwrap(),
         );
@@ -7293,7 +7392,7 @@ mod tests {
         let config = Arc::new(RwLock::new(Config::default()));
         let metrics = bamboo_metrics::MetricsCollector::spawn(
             Arc::new(bamboo_metrics::SqliteMetricsStorage::new(
-                temp.path().join("metrics.db"),
+                home.join("metrics.db"),
             )),
             7,
         );
@@ -7328,10 +7427,10 @@ mod tests {
             config,
             registry,
             provider_router,
-            temp.path().to_path_buf(),
+            home.to_path_buf(),
             None,
         ));
-        (temp, store, inbox, coordinator, reservations, launches)
+        (store, inbox, coordinator, reservations, launches)
     }
 
     async fn save_waiting_test_parent(
@@ -7758,13 +7857,24 @@ mod tests {
         }
     }
 
-    struct CountingReplayStorage {
+    struct CountingCompletionStorage {
         inner: Arc<bamboo_storage::SessionStoreV2>,
         history_reads: AtomicUsize,
+        child_index_reads: AtomicUsize,
+    }
+
+    impl CountingCompletionStorage {
+        fn new(inner: Arc<bamboo_storage::SessionStoreV2>) -> Self {
+            Self {
+                inner,
+                history_reads: AtomicUsize::new(0),
+                child_index_reads: AtomicUsize::new(0),
+            }
+        }
     }
 
     #[async_trait]
-    impl Storage for CountingReplayStorage {
+    impl Storage for CountingCompletionStorage {
         async fn save_session(&self, session: &Session) -> std::io::Result<()> {
             self.inner.save_session(session).await
         }
@@ -7800,7 +7910,18 @@ mod tests {
             &self,
             id: &str,
         ) -> std::io::Result<Vec<(String, Option<String>)>> {
+            self.child_index_reads.fetch_add(1, Ordering::SeqCst);
             self.inner.list_child_run_statuses(id).await
+        }
+
+        async fn list_child_run_statuses_for_ids(
+            &self,
+            parent_session_id: &str,
+            child_session_ids: &[String],
+        ) -> std::io::Result<Vec<(String, Option<String>)>> {
+            self.inner
+                .list_child_run_statuses_for_ids(parent_session_id, child_session_ids)
+                .await
         }
 
         async fn list_sessions_by_run_status(
@@ -7829,10 +7950,7 @@ mod tests {
     #[tokio::test]
     async fn watchdog_skips_acknowledged_history_and_recovers_a_later_child_with_a_stale_index() {
         let (temp, store, inbox, mut coordinator, _, launches) = completion_inbox_fixture().await;
-        let storage = Arc::new(CountingReplayStorage {
-            inner: store.clone(),
-            history_reads: AtomicUsize::new(0),
-        });
+        let storage = Arc::new(CountingCompletionStorage::new(store.clone()));
         Arc::get_mut(&mut coordinator).unwrap().storage = storage.clone();
         let parent_id = "watchdog-incremental-parent";
         let first_id = "watchdog-first";
@@ -7934,6 +8052,11 @@ mod tests {
                 .waiting_for_children
                 .is_none()
         );
+        assert_eq!(
+            storage.child_index_reads.load(Ordering::SeqCst),
+            0,
+            "watchdog sweeps should look up only the current wait's Child IDs"
+        );
     }
 
     #[tokio::test]
@@ -7974,6 +8097,289 @@ mod tests {
                 .waiting_for_children
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn released_child_wait_replays_one_unreported_sibling_after_store_reopen() {
+        use bamboo_agent_core::{FunctionCall, ToolCall};
+
+        for (policy, first_status, resident_reused) in [
+            (ChildWaitPolicy::Any, "completed", false),
+            (ChildWaitPolicy::FirstError, "error", false),
+            (ChildWaitPolicy::Any, "completed", true),
+        ] {
+            let (temp, store, inbox, coordinator, _, _) = completion_inbox_fixture().await;
+            let parent_id = "cold-short-circuit-parent";
+            let first_id = "cold-short-circuit-first";
+            let late_id = "cold-short-circuit-late";
+            let children = vec![first_id.into(), late_id.into()];
+            save_waiting_test_parent(&store, parent_id, children.clone(), policy).await;
+            save_completion_test_child(&store, parent_id, first_id, "running").await;
+            save_completion_test_child(&store, parent_id, late_id, "running").await;
+            let mut parent = store.load_session(parent_id).await.unwrap().unwrap();
+            parent.add_message(Message::assistant(
+                "",
+                Some(vec![ToolCall {
+                    id: "short-circuit-wait".into(),
+                    tool_type: "function".into(),
+                    function: FunctionCall {
+                        name: "SubAgent".into(),
+                        arguments: serde_json::json!({
+                            "action": "wait", "wait_for": policy, "child_session_ids": children
+                        })
+                        .to_string(),
+                    },
+                }]),
+            ));
+            let tool_reply = Message::tool_result(
+                "short-circuit-wait",
+                serde_json::json!({
+                    "status": "waiting", "wait_for": policy, "child_session_ids": children,
+                    "runtime_control": "waiting_for_children", "parent_session_id": parent_id
+                })
+                .to_string(),
+            );
+            if policy == ChildWaitPolicy::FirstError {
+                parent.add_message(tool_reply.clone());
+            }
+            store.save_session(&parent).await.unwrap();
+
+            let first = save_completion_test_child(&store, parent_id, first_id, first_status).await;
+            let armed_child = store.load_session(first_id).await.unwrap().unwrap();
+            assert!(!coordinator
+                .replay_terminal_child_outcome(&armed_child)
+                .await
+                .unwrap());
+            assert_eq!(inbox.inspect(parent_id).await.unwrap().pending, 0);
+            coordinator.on_child_completed(first).await;
+            let parent = store.load_session(parent_id).await.unwrap().unwrap();
+            assert!(read_runtime_state(&parent).waiting_for_children.is_none());
+            let claims = inbox.claim(parent_id, 8).await.unwrap();
+            assert_eq!(claims.len(), 1);
+            acknowledge_replay_outcome(&store, inbox.as_ref(), &claims[0]).await;
+
+            let late_completion =
+                save_completion_test_child(&store, parent_id, late_id, "completed").await;
+            assert!(
+                late_completion.source.is_some(),
+                "the late Child committed a terminal seal"
+            );
+            assert_eq!(inbox.inspect(parent_id).await.unwrap().pending, 0);
+            drop(coordinator);
+            drop(inbox);
+            drop(store);
+
+            let (store, inbox, mut restarted, reservations, launches) =
+                open_completion_inbox_fixture(temp.path(), Default::default()).await;
+            let observed_storage = Arc::new(CountingCompletionStorage::new(store.clone()));
+            Arc::get_mut(&mut restarted).unwrap().storage = observed_storage.clone();
+            let late = store.load_session(late_id).await.unwrap().unwrap();
+            if policy == ChildWaitPolicy::Any {
+                // The tool call was written before dispatch. The earlier
+                // completion can release the wait before its reply is saved.
+                assert!(!restarted
+                    .replay_terminal_child_outcome(&late)
+                    .await
+                    .unwrap());
+                assert_eq!(inbox.inspect(parent_id).await.unwrap().pending, 0);
+                let mut parent = store.load_session(parent_id).await.unwrap().unwrap();
+                parent.add_message(tool_reply);
+                store.save_session(&parent).await.unwrap();
+            }
+            if resident_reused {
+                // The original sealed result was never published. A direct
+                // Parent then queued a new assignment to the same resident
+                // without arming a new wait. Commit that input and seal its run.
+                let assignment = SessionMessageEnvelope {
+                    source: SessionMessageSource::Session {
+                        session_id: parent_id.into(),
+                    },
+                    kind: SessionMessageKind::PeerMessage,
+                    ..SessionMessageEnvelope::user_input(late_id, "A fresh background assignment")
+                };
+                restarted
+                    .agent
+                    .session_messenger()
+                    .unwrap()
+                    .admit_with_activation_intent(
+                        assignment,
+                        SessionActivationPolicy::RespectSpecificWait,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                let claims = inbox.claim(late_id, 8).await.unwrap();
+                assert_eq!(claims.len(), 1);
+                acknowledge_replay_outcome(&store, inbox.as_ref(), &claims[0]).await;
+                let mut reused = store.load_session(late_id).await.unwrap().unwrap();
+                reused
+                    .metadata
+                    .insert("lifecycle".into(), "resident".into());
+                reused.add_message(Message::assistant(
+                    "Sealed result of the new assignment",
+                    None,
+                ));
+                ChildCompletionSource::prepare(
+                    &mut reused,
+                    "resident-reused-run",
+                    &Default::default(),
+                );
+                store.save_session(&reused).await.unwrap();
+                let reused = store.load_session(late_id).await.unwrap().unwrap();
+                assert!(ChildCompletionSource::from_committed_session(&reused).is_some());
+                assert!(restarted
+                    .replay_terminal_child_outcome(&reused)
+                    .await
+                    .unwrap());
+                assert_eq!(inbox.inspect(parent_id).await.unwrap().pending, 0);
+                assert_eq!(launches.load(Ordering::SeqCst), 0);
+                continue;
+            }
+            let staged_id = if policy == ChildWaitPolicy::FirstError {
+                // Reproduce a Host loss between staging the late outcome and
+                // recording its exact permission to wake the parent.
+                let result = format!("result-{late_id}");
+                let message = runtime_resume_message(&late_completion, 0, Some(&result));
+                let envelope = child_completion_envelope(
+                    &late_completion,
+                    late_completion.completed_at,
+                    Some(result),
+                    &message,
+                );
+                let id = envelope.id.clone();
+                restarted
+                    .agent
+                    .session_messenger()
+                    .unwrap()
+                    .admit(envelope)
+                    .await
+                    .unwrap();
+                assert_eq!(inbox.inspect(parent_id).await.unwrap().pending, 1);
+                assert!(inbox
+                    .inspect_wake_readiness(parent_id, Utc::now())
+                    .await
+                    .unwrap()
+                    .ready
+                    .is_none());
+                Some(id)
+            } else {
+                None
+            };
+            let (a, b) = tokio::join!(
+                restarted.replay_terminal_child_outcome(&late),
+                restarted.replay_terminal_child_outcome(&late),
+            );
+            assert!(a.unwrap() && b.unwrap());
+            assert_eq!(launches.load(Ordering::SeqCst), 1, "policy {policy:?}");
+            assert_eq!(reservations.load(Ordering::SeqCst), 1, "policy {policy:?}");
+            let claims = inbox.claim(parent_id, 8).await.unwrap();
+            assert_eq!(claims.len(), 1, "policy {policy:?}");
+            if let Some(id) = staged_id {
+                assert_eq!(claims[0].envelope.id, id);
+            }
+            let SessionMessageBody::ChildOutcome(outcome) = &claims[0].envelope.body else {
+                panic!("expected Child outcome");
+            };
+            assert_eq!(outcome.child_session_id, late_id);
+            assert!(claims[0]
+                .envelope
+                .to_provider_message()
+                .unwrap()
+                .content
+                .contains(&format!("result-{late_id}")));
+            acknowledge_replay_outcome(&store, inbox.as_ref(), &claims[0]).await;
+            observed_storage.history_reads.store(0, Ordering::SeqCst);
+            assert!(restarted
+                .replay_terminal_child_outcome(&late)
+                .await
+                .unwrap());
+            assert_eq!(observed_storage.history_reads.load(Ordering::SeqCst), 0);
+            assert_eq!(inbox.inspect(parent_id).await.unwrap().pending, 0);
+            assert_eq!(launches.load(Ordering::SeqCst), 1);
+            let parent = store.load_session(parent_id).await.unwrap().unwrap();
+            assert!(read_runtime_state(&parent).waiting_for_children.is_none());
+
+            let mut successor = late.clone();
+            successor.advance_child_launch_generation().unwrap();
+            successor.add_message(Message::assistant("Result of an unwaited later run", None));
+            ChildCompletionSource::prepare(
+                &mut successor,
+                "later-unwaited-run",
+                &Default::default(),
+            );
+            store.save_session(&successor).await.unwrap();
+            let successor = store.load_session(late_id).await.unwrap().unwrap();
+            assert!(ChildCompletionSource::from_committed_session(&successor).is_some());
+            assert!(restarted
+                .replay_terminal_child_outcome(&successor)
+                .await
+                .unwrap());
+            assert_eq!(inbox.inspect(parent_id).await.unwrap().pending, 0);
+            assert_eq!(launches.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_child_recovery_requires_the_current_committed_ordinary_child_source() {
+        let (_temp, store, inbox, coordinator, _, launches) = completion_inbox_fixture().await;
+        let parent = Session::new("child-recovery-proof-parent", "model");
+        store.save_session(&parent).await.unwrap();
+
+        let mut pending = Session::new_child_of("unconfirmed-child", &parent, "model", "Child");
+        pending.add_message(Message::assistant("still waiting for Host proof", None));
+        pending.set_last_run_status("completed");
+        ChildCompletionSource::prepare(&mut pending, "pending-host-run", &Default::default());
+        assert!(ChildCompletionSource::defer_for_durable_delivery(
+            &mut pending,
+            "pending-host-run"
+        )
+        .unwrap());
+        store.save_session(&pending).await.unwrap();
+        let pending = store.load_session(&pending.id).await.unwrap().unwrap();
+        assert!(coordinator
+            .replay_terminal_child_outcome(&pending)
+            .await
+            .unwrap());
+
+        let current_id = "successor-child";
+        save_completion_test_child(&store, &parent.id, current_id, "completed").await;
+        let stale = store.load_session(current_id).await.unwrap().unwrap();
+        let mut successor = stale.clone();
+        successor.add_message(Message::assistant("current Child result", None));
+        ChildCompletionSource::prepare(&mut successor, "successor-run", &Default::default());
+        store.save_session(&successor).await.unwrap();
+        assert!(!coordinator
+            .replay_terminal_child_outcome(&stale)
+            .await
+            .unwrap());
+        let untracked = store.load_session(current_id).await.unwrap().unwrap();
+        assert!(coordinator
+            .replay_terminal_child_outcome(&untracked)
+            .await
+            .unwrap());
+
+        for (child_id, route_marker) in [
+            (
+                "workflow-child",
+                bamboo_subagent::proto::WORKFLOW_USAGE_REQUESTED_KEY,
+            ),
+            ("ticket-child", crate::ticket_runtime::TICKET_DISPATCH_KEY),
+        ] {
+            let mut child = Session::new_child_of(child_id, &parent, "model", "Child");
+            child.metadata.insert(route_marker.into(), "true".into());
+            child.add_message(Message::assistant("result for the owning workflow", None));
+            child.set_last_run_status("completed");
+            save_sourced_test_child(&store, &child).await;
+            let child = store.load_session(child_id).await.unwrap().unwrap();
+            assert!(ChildCompletionSource::from_committed_session(&child).is_some());
+            assert!(coordinator
+                .replay_terminal_child_outcome(&child)
+                .await
+                .unwrap());
+        }
+
+        assert_eq!(inbox.inspect(&parent.id).await.unwrap().pending, 0);
+        assert_eq!(launches.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -9640,8 +10046,10 @@ mod tests {
 
     #[tokio::test]
     async fn completion_before_parent_wait_does_not_checkpoint_stale_root() {
-        let (_temp, store, inbox, coordinator, reservations, launches) =
+        let (_temp, store, inbox, mut coordinator, reservations, launches) =
             completion_inbox_fixture().await;
+        let observed_storage = Arc::new(CountingCompletionStorage::new(store.clone()));
+        Arc::get_mut(&mut coordinator).unwrap().storage = observed_storage.clone();
         let parent_id = "parent-without-wait";
         let child_id = "already-finished-child";
         let mut parent = Session::new(parent_id, "model");
@@ -9675,6 +10083,57 @@ mod tests {
         assert_eq!(inbox.inspect(parent_id).await.unwrap().pending, 0);
         assert_eq!(reservations.load(Ordering::SeqCst), 0);
         assert_eq!(launches.load(Ordering::SeqCst), 0);
+        assert_eq!(observed_storage.child_index_reads.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn completion_reads_waited_sibling_from_current_durable_state() {
+        let (temp, store, inbox, mut coordinator, reservations, launches) =
+            completion_inbox_fixture().await;
+        let observed_storage = Arc::new(CountingCompletionStorage::new(store.clone()));
+        Arc::get_mut(&mut coordinator).unwrap().storage = observed_storage.clone();
+        let parent_id = "tracked-parent";
+        let reported_id = "reported-child";
+        let sibling_id = "waited-sibling";
+        save_waiting_test_parent(
+            &store,
+            parent_id,
+            vec![reported_id.into(), sibling_id.into()],
+            ChildWaitPolicy::All,
+        )
+        .await;
+        let reported =
+            save_completion_test_child(&store, parent_id, reported_id, "completed").await;
+        save_completion_test_child(&store, parent_id, sibling_id, "running").await;
+        save_completion_test_child(&store, parent_id, "retained-child", "completed").await;
+
+        let other_store = bamboo_storage::SessionStoreV2::new(temp.path().to_path_buf())
+            .await
+            .unwrap();
+        save_completion_test_child(&other_store, parent_id, sibling_id, "completed").await;
+        assert!(store
+            .list_child_run_statuses(parent_id)
+            .await
+            .unwrap()
+            .contains(&(sibling_id.into(), Some("running".into()))));
+
+        coordinator.on_child_completed(reported).await;
+
+        let claims = inbox.claim(parent_id, 8).await.unwrap();
+        let mut delivered: Vec<_> = claims
+            .iter()
+            .map(|claim| match &claim.envelope.body {
+                SessionMessageBody::ChildOutcome(outcome) => outcome.child_session_id.as_str(),
+                _ => panic!("expected child outcome"),
+            })
+            .collect();
+        delivered.sort_unstable();
+        assert_eq!(delivered, [reported_id, sibling_id]);
+        assert_eq!(reservations.load(Ordering::SeqCst), 1);
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+        let parent = store.load_session(parent_id).await.unwrap().unwrap();
+        assert!(read_runtime_state(&parent).waiting_for_children.is_none());
+        assert_eq!(observed_storage.child_index_reads.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -9801,59 +10260,6 @@ mod tests {
                 "startup must not run a partial wait backlog for {session_id}"
             );
         }
-    }
-
-    // ── ② derive completed children from the index ──────────────────────
-
-    struct StubChildIndex {
-        children: Vec<(String, Option<String>)>,
-    }
-
-    #[async_trait]
-    impl Storage for StubChildIndex {
-        async fn save_session(&self, _session: &Session) -> std::io::Result<()> {
-            Ok(())
-        }
-        async fn load_session(&self, _id: &str) -> std::io::Result<Option<Session>> {
-            Ok(None)
-        }
-        async fn delete_session(&self, _id: &str) -> std::io::Result<bool> {
-            Ok(false)
-        }
-        async fn list_child_run_statuses(
-            &self,
-            _parent_session_id: &str,
-        ) -> std::io::Result<Vec<(String, Option<String>)>> {
-            Ok(self.children.clone())
-        }
-    }
-
-    #[tokio::test]
-    async fn derive_completed_only_includes_terminal_children() {
-        let storage: Arc<dyn Storage> = Arc::new(StubChildIndex {
-            children: vec![
-                ("a".into(), Some("completed".into())),
-                ("b".into(), Some("running".into())),
-                ("c".into(), Some("error".into())),
-                ("d".into(), None),
-            ],
-        });
-        let completed = derive_completed_child_ids(&storage, "parent-1", "b").await;
-        // Terminal from index: a, c. Plus the just-completed child b folded in.
-        assert_eq!(
-            completed,
-            vec!["a".to_string(), "b".to_string(), "c".to_string()]
-        );
-    }
-
-    #[tokio::test]
-    async fn derive_completed_folds_in_just_completed_when_index_lags() {
-        // Index hasn't caught up — reports the child as still running.
-        let storage: Arc<dyn Storage> = Arc::new(StubChildIndex {
-            children: vec![("only".into(), Some("running".into()))],
-        });
-        let completed = derive_completed_child_ids(&storage, "parent-1", "only").await;
-        assert_eq!(completed, vec!["only".to_string()]);
     }
 
     #[test]

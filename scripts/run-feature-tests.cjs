@@ -330,7 +330,24 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #1870 stays in the default agent-core (CLI) and packages-4 (Config) owners.
 // #3349 keeps cross-store child counts in default Storage packages-0 and
 // Session detail HTTP coverage in server-handlers. Additive cases stay unchanged.
-const FEATURE_SOURCE_SHA256 = "861cb2de973d5011d560fa8fd63cc022611b59c3b37c455221a22f6749f0479d";
+// #1332 keeps first-chat admission in server-chat and real Host process
+// coverage in ordinary_root_owned_inbox_restart (server-tests-1). The Inbox
+// receipt observer and all new cases are available in the default configuration.
+// #3371 exercises background exec wait ownership and checkpoint recovery in
+// default Engine (packages-3).
+// The affected Domain and Storage code retain their default owners and feature cases.
+// #1797 uses the default Engine (packages-3) and server-app-state owners.
+// The terminal-source test helper is available through the Server dev dependency.
+// #3373 keeps its Project Manager Host regression in native_work_acceptance
+// and the scoped transcript reader in the existing default Storage owner.
+// #3377 keeps catalog range and current-user scope cases in Storage (packages-0).
+// The managed-sessions Host case stays in server-handlers.
+// #3379 uses the existing default Engine round lifecycle owner (packages-3).
+// #3383 keeps round preparation and summary-deadline regressions in the same
+// default Engine owner. The stream source changed without adding an additive case.
+// #3389 adds session status and history concurrency regressions to the default
+// Storage owner (packages-0). The five additive contexts and 23 cases are unchanged.
+const FEATURE_SOURCE_SHA256 = "ce237e7c3c56d5726551481ba48ba1b61d7c6f7543b451349b1ca73b344d4339";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

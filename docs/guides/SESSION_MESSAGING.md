@@ -2,8 +2,9 @@
 
 This contract adds opt-in scheduling to `session_message` send/reply over the
 existing durable SessionInbox and SessionActivationRouter. It does not create
-another runtime, broker, task record or permission system. Task is a shared task
-list; SubAgent executes delegated work. Tracking issue: #2000; related #1997 / #1968.
+another runtime, broker, task record or permission system. Each Session owns
+its Task list. SubAgent executes delegated work in its own Session.
+Tracking issue #2000, related #1997 and #1968.
 
 ## Explicit scheduling
 

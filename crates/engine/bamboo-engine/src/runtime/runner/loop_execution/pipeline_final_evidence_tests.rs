@@ -107,9 +107,9 @@ impl LLMProvider for FinalProvider {
                 function: FunctionCall {
                     name: "report_gold_evaluation".into(),
                     arguments: json!({
-                        "decision": "continue",
+                        "decision": "blocked",
                         "confidence": "high",
-                        "reasoning": "The reported result still needs evidence.",
+                        "reasoning": "The required verification dependency is unavailable.",
                     })
                     .to_string(),
                 },
@@ -892,7 +892,6 @@ async fn gold_committed_candidate_is_revised_in_place_without_a_duplicate_or_sta
             enabled: true,
             auto_continue_enabled: true,
             goal: Some("report the check".into()),
-            max_auto_continuations: 0,
             ..Default::default()
         });
         let probe = install_probe(&mut config, false);

@@ -107,10 +107,6 @@ fn default_gold_max_output_tokens() -> u32 {
     1024
 }
 
-fn default_gold_max_auto_continuations() -> u32 {
-    3
-}
-
 fn default_gold_min_confidence() -> GoldConfidence {
     GoldConfidence::Medium
 }
@@ -159,8 +155,9 @@ pub struct GoldConfig {
     /// Output token limit for the Gold evaluator call.
     #[serde(default = "default_gold_max_output_tokens")]
     pub max_output_tokens: u32,
-    /// Maximum number of automatic Gold continuations allowed per session.
-    #[serde(default = "default_gold_max_auto_continuations")]
+    /// Legacy field retained for SDK source compatibility.
+    /// Automatic continuation follows the terminal review and run guards.
+    #[serde(skip)]
     pub max_auto_continuations: u32,
     /// Minimum evaluator confidence required before Gold auto-continues or
     /// auto-answers. Defaults to `medium` so the loop fires on reasonably
@@ -181,7 +178,7 @@ impl Default for GoldConfig {
             goal: None,
             evaluation_prompt: None,
             max_output_tokens: default_gold_max_output_tokens(),
-            max_auto_continuations: default_gold_max_auto_continuations(),
+            max_auto_continuations: 0,
             min_auto_continue_confidence: default_gold_min_confidence(),
         }
     }
@@ -219,8 +216,7 @@ pub struct GuardianConfig {
     /// Optional dedicated reviewer model. Falls back to the run's main model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_name: Option<String>,
-    /// Maximum guardian review passes per run (budget; mirrors
-    /// [`GoldConfig::max_auto_continuations`]).
+    /// Maximum guardian review passes per run.
     #[serde(default = "default_guardian_max_reviews")]
     pub max_reviews: u32,
 }
@@ -1029,6 +1025,10 @@ pub struct AgentLoopConfig {
     /// configuration resolves to the legacy summary behavior.
     pub(crate) context_management: bamboo_config::ContextManagementConfig,
     pub(crate) context_compactions: Option<super::context_compaction::ContextCompactions>,
+    /// Most recent automatic summary that timed out during generation or
+    /// returned a summary above its archive target. Each Run starts empty.
+    pub(crate) automatic_message_summary_no_progress:
+        parking_lot::Mutex<Option<super::context_compaction::AutomaticMessageSummaryNoProgress>>,
     /// Safe request ceiling as a percentage of the selected summarization
     /// model's context window.
     pub(crate) summary_safe_window_percent: u8,
@@ -1246,6 +1246,7 @@ impl Default for AgentLoopConfig {
             summary_target_ratio: 0.20,
             context_management: bamboo_config::ContextManagementConfig::default(),
             context_compactions: None,
+            automatic_message_summary_no_progress: Default::default(),
             summary_safe_window_percent: 80,
             summarization_model_name: None,
             background_model_provider: None,

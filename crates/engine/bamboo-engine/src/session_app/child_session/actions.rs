@@ -682,13 +682,6 @@ async fn create_child_action_inner(
             serde_json::to_string(ticket_context)
                 .map_err(|e| ChildSessionError::Execution(e.to_string()))?,
         );
-    } else if !ticket_creator {
-        if let Some(parent_task_list) = input.parent_session.task_list.clone() {
-            child.set_task_list(parent_task_list);
-            if let Some(version) = input.parent_session.task_list_version_meta() {
-                child.set_task_list_version_meta(version);
-            }
-        }
     }
 
     // Persist any per-child tool denylist so the spawn path (enqueue_child_run

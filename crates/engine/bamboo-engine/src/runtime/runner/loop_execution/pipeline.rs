@@ -2137,14 +2137,14 @@ async fn apply_completed_task_evaluation(
                         .map(|task_list| task_list.title.clone())
                 })
                 .unwrap_or_else(|| "Agent Tasks".to_string());
-            let task_list = ctx.to_task_list_with_title(task_list_title);
+            let mut task_list = ctx.to_task_list_with_title(task_list_title);
+            task_list.session_id.clone_from(&session.id);
             let new_version = ctx.version.to_string();
             let expected_version = result.based_on_task_context_version.to_string();
             let persisted = if let Some(persistence) = config.persistence.as_ref() {
                 match persistence
-                    .update_task_list_control_planes_if_version(
+                    .update_task_list_control_plane_if_version(
                         &state.session_id,
-                        &result.shared_session_id,
                         &expected_version,
                         &result.based_on_task_list,
                         &task_list,
@@ -2155,9 +2155,8 @@ async fn apply_completed_task_evaluation(
                     Ok(updated) => updated,
                     Err(error) => {
                         tracing::warn!(
-                            "[{}] Failed to compare-and-patch evaluated Task state on {}: {}",
+                            "[{}] Failed to compare-and-patch evaluated Task state: {}",
                             state.session_id,
-                            result.shared_session_id,
                             error
                         );
                         persistence_error = Some(error.to_string());
@@ -2173,6 +2172,7 @@ async fn apply_completed_task_evaluation(
                 session.set_task_list_version_meta(new_version);
                 session.set_task_list(task_list.clone());
                 if let Some(context) = staged_task_context.as_mut() {
+                    context.session_id.clone_from(&session.id);
                     context.record_task_plan(session);
                 }
                 state.task_context = staged_task_context;
@@ -6299,7 +6299,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_browser_discovery_loads_only_this_chats_browser() {
+    async fn legacy_browser_discovery_loads_browser_for_the_requesting_ultra_chat() {
         let mut browser = loading_test_schema_with_description(
             "browser",
             "Operate the browser page shared with this chat",
@@ -6320,11 +6320,13 @@ mod tests {
             loading_test_schema_with_description("Read", "Read files"),
             loading_test_schema_with_description("Glob", "Find paths"),
             browser.clone(),
+            loading_test_schema_with_description("browser_eval", "Run JavaScript in the browser"),
         ];
         let provider: Arc<dyn LLMProvider> = Arc::new(CodexSearchLoopProvider {
             calls: AtomicUsize::new(0),
         });
         let mut first_chat = Session::new("browser-chat-a", "chat-model");
+        first_chat.set_root_orchestration_only(true).unwrap();
         let mut second_chat = Session::new("browser-chat-b", "chat-model");
 
         let initial = crate::runtime::runner::round_lifecycle::request_tool_schemas_for_session(
@@ -6351,7 +6353,7 @@ mod tests {
             stream_output_with_tool_call(activation_call(
                 "browser-search-a",
                 bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME,
-                r#"{"query":"browser","kinds":["tool"],"limit":1}"#,
+                r#"{"query":"browser web page navigate screenshot","kinds":["tool"],"limit":3}"#,
             )),
             &mut first_chat,
             &AgentLoopConfig::default(),
@@ -12737,7 +12739,7 @@ mod tests {
     struct EvaluationCasPersistence {
         full_saves: std::sync::atomic::AtomicUsize,
         control_plane_saves: std::sync::atomic::AtomicUsize,
-        paired_task_patches: std::sync::atomic::AtomicUsize,
+        task_patches: std::sync::atomic::AtomicUsize,
     }
 
     #[async_trait::async_trait]
@@ -12752,19 +12754,19 @@ mod tests {
             Ok(())
         }
 
-        async fn update_task_list_control_planes_if_version(
+        async fn update_task_list_control_plane_if_version(
             &self,
             session_id: &str,
-            shared_session_id: &str,
             expected_version: &str,
             _expected_task_list: &bamboo_domain::TaskList,
-            _task_list: &bamboo_domain::TaskList,
+            task_list: &bamboo_domain::TaskList,
             version: &str,
         ) -> std::io::Result<bool> {
-            assert_eq!(session_id, shared_session_id);
+            assert_eq!(session_id, "session-task-eval");
+            assert_eq!(task_list.session_id, session_id);
             assert_eq!(expected_version, "1");
             assert!(version.parse::<u64>().expect("numeric version") > 1);
-            self.paired_task_patches.fetch_add(1, Ordering::SeqCst);
+            self.task_patches.fetch_add(1, Ordering::SeqCst);
             Ok(true)
         }
     }
@@ -13276,9 +13278,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn apply_completed_task_evaluation_updates_task_list_and_emits_event() {
+    async fn completed_child_task_evaluation_updates_and_emits_its_own_plan() {
         let persistence = Arc::new(EvaluationCasPersistence::default());
-        let mut session = Session::new("session-task-eval", "model");
+        let mut session =
+            Session::new_child("session-task-eval", "task-eval-root", "model", "Worker");
         session.set_task_list(bamboo_domain::TaskList {
             session_id: "session-task-eval".to_string(),
             title: "Eval Tasks".to_string(),
@@ -13311,7 +13314,6 @@ mod tests {
                 completed: Some(
                     crate::runtime::runner::task_lifecycle::AsyncTaskEvaluationResult {
                         metrics_round_id: "session-task-eval-task-evaluation-test".to_string(),
-                        shared_session_id: "session-task-eval".to_string(),
                         round_number: 1,
                         based_on_task_context_version: 1,
                         based_on_task_list,
@@ -13372,7 +13374,7 @@ mod tests {
             other => panic!("unexpected event: {other:?}"),
         }
         assert_eq!(
-            persistence.paired_task_patches.load(Ordering::SeqCst),
+            persistence.task_patches.load(Ordering::SeqCst),
             1,
             "evaluation must persist exactly one targeted Task CAS"
         );

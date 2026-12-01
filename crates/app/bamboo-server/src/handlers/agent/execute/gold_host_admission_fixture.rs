@@ -324,3 +324,170 @@ async fn host_goal_continues_past_optional_clarification_and_waits_for_required_
         }
     }
 }
+
+#[actix_web::test]
+async fn host_goal_keeps_collecting_evidence_past_the_former_continuation_limit() {
+    use bamboo_agent_core::tools::{FunctionCall, ToolCall};
+    use bamboo_engine::model_config_helper::GOLD_CONFIG_METADATA_KEY;
+    use bamboo_engine::runtime::goal_state::{read_goal_state, GoalRuntimeStatus};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const PARTS: usize = 5;
+
+    struct EvidenceProvider {
+        file: std::path::PathBuf,
+        foreground_rounds: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl LLMProvider for EvidenceProvider {
+        async fn chat_stream(
+            &self,
+            _: &[bamboo_agent_core::Message],
+            tools: &[bamboo_agent_core::tools::ToolSchema],
+            _: Option<u32>,
+            _: &str,
+        ) -> Result<LLMStream, LLMError> {
+            let chunk = if tools
+                .iter()
+                .any(|schema| schema.function.name == "report_gold_evaluation")
+            {
+                let observed = self.foreground_rounds.load(Ordering::SeqCst) / 2;
+                let verdict = if observed == PARTS {
+                    json!({
+                        "decision": "achieved",
+                        "confidence": "high",
+                        "reasoning": "all parts verified",
+                    })
+                } else {
+                    json!({
+                        "decision": "continue",
+                        "confidence": "high",
+                        "reasoning": "more parts remain",
+                        "next_action": "Read the next part of the evidence file",
+                    })
+                };
+                LLMChunk::ToolCalls(vec![ToolCall {
+                    id: format!("part-verdict-{observed}"),
+                    tool_type: "function".into(),
+                    function: FunctionCall {
+                        name: "report_gold_evaluation".into(),
+                        arguments: verdict.to_string(),
+                    },
+                }])
+            } else {
+                let round = self.foreground_rounds.fetch_add(1, Ordering::SeqCst);
+                assert!(round < PARTS * 2, "unexpected round after the last part");
+                if round.is_multiple_of(2) {
+                    assert!(tools.iter().any(|schema| schema.function.name == "Read"));
+                    LLMChunk::ToolCalls(vec![ToolCall {
+                        id: format!("read-part-{}", round / 2),
+                        tool_type: "function".into(),
+                        function: FunctionCall {
+                            name: "Read".into(),
+                            arguments: json!({
+                                "file_path": self.file,
+                                "offset": round / 2,
+                                "limit": 1,
+                            })
+                            .to_string(),
+                        },
+                    }])
+                } else {
+                    LLMChunk::Token(format!("Verified part {}.", round / 2 + 1))
+                }
+            };
+            Ok(Box::pin(futures::stream::iter([
+                Ok(chunk),
+                Ok(LLMChunk::Done),
+            ])))
+        }
+    }
+
+    let evidence = tempfile::tempdir().unwrap();
+    let workspace = evidence.path().canonicalize().unwrap();
+    let file = workspace.join("evidence.txt");
+    let contents = (0..PARTS)
+        .map(|part| format!("verified-fixture-part-{part}\n"))
+        .collect::<String>();
+    std::fs::write(&file, contents).unwrap();
+    let provider = Arc::new(EvidenceProvider {
+        file,
+        foreground_rounds: AtomicUsize::new(0),
+    });
+    let (_home, state, _) = state_with_provider(None, provider.clone()).await;
+    state
+        .session_activation_router
+        .set_spawner(Arc::new(ManualHttpOnly))
+        .await;
+    let id = "host-goal-progress";
+    let mut session = owned_http_session(&state, id);
+    session.set_workspace_path_meta(workspace.to_string_lossy());
+    session.metadata.insert(
+        GOLD_CONFIG_METADATA_KEY.into(),
+        json!({
+            "enabled": true,
+            "auto_continue_enabled": true,
+            "goal": "Verify all five parts of the evidence file",
+            "max_auto_continuations": 3,
+        })
+        .to_string(),
+    );
+    state.storage.save_session(&session).await.unwrap();
+    let app = test::init_service(
+        actix_web::App::new()
+            .app_data(state.clone())
+            .configure(crate::routes::configure_routes),
+    )
+    .await;
+    let response = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/v1/chat")
+            .set_json(json!({
+                "session_id": id,
+                "model": "test-model",
+                "message": "Check the evidence.",
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let mut events = state.get_session_event_sender(id).await.subscribe();
+    let response = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri(&format!("/api/v1/execute/{id}"))
+            .set_json(json!({"model": "test-model", "run_budget": {"max_rounds": 15}}))
+            .to_request(),
+    )
+    .await;
+    let status = response.status();
+    let execute: serde_json::Value = test::read_body_json(response).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{execute}");
+    wait_for_owned_terminal(&state, id, execute["run_id"].as_str().unwrap(), &mut events).await;
+
+    let saved = state.storage.load_session(id).await.unwrap().unwrap();
+    let goal = read_goal_state(&saved).expect("Gold persisted the goal review");
+    assert_eq!(goal.status, GoalRuntimeStatus::Complete);
+    assert_eq!(goal.stop_reason, None);
+    assert_eq!(goal.continuation_count as usize, PARTS - 1);
+    assert_eq!(goal.eval_history.len(), PARTS);
+    assert!(goal.eval_history[..PARTS - 1]
+        .iter()
+        .all(|record| record.decision == "continue"));
+    assert_eq!(goal.eval_history[PARTS - 1].decision, "achieved");
+    for part in 0..PARTS {
+        let call_id = format!("read-part-{part}");
+        let expected = format!("verified-fixture-part-{part}");
+        assert!(
+            saved.messages.iter().any(|message| {
+                message.tool_call_id.as_deref() == Some(call_id.as_str())
+                    && message.tool_success == Some(true)
+                    && message.content.contains(&expected)
+            }),
+            "the real Read tool returned evidence for part {part}",
+        );
+    }
+}

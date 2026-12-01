@@ -942,6 +942,297 @@ async fn supervisor_can_discover_projects_beyond_the_first_page() {
     state.shutdown().await;
 }
 
+struct CompatibleHistoryProvider(LocalProvider);
+
+#[async_trait::async_trait]
+impl LLMProvider for CompatibleHistoryProvider {
+    async fn capability_loading_mode(
+        &self,
+        _: &str,
+        _: Option<&str>,
+    ) -> bamboo_domain::CapabilityLoadingMode {
+        bamboo_domain::CapabilityLoadingMode::StickyFallback
+    }
+
+    async fn chat_stream(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSchema],
+        max_output_tokens: Option<u32>,
+        model: &str,
+    ) -> Result<LLMStream, LLMError> {
+        self.0
+            .chat_stream(messages, tools, max_output_tokens, model)
+            .await
+    }
+}
+
+#[actix_web::test]
+async fn project_manager_reads_old_project_sessions_with_an_empty_work_board() {
+    const PREVIOUS_MANAGER_PROMPT: &str =
+        "You are this Project's Project Manager. Use project_manager_work to list Work and its Sections. If the tool is deferred, discover it by name.";
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().canonicalize().unwrap();
+    let (send, mut requests) = mpsc::unbounded_channel();
+    let provider = Arc::new(CompatibleHistoryProvider(LocalProvider {
+        requests: send,
+        calls: AtomicUsize::new(0),
+        max_requests: 4,
+    }));
+    let (project_id, manager_id) = {
+        let state = web::Data::new(Box::pin(host(&path, provider.clone())).await);
+        let workspace = path.join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        let project = state
+            .project_store
+            .create_with_project_path(
+                "Historical Project",
+                None,
+                workspace.to_string_lossy(),
+                Vec::new(),
+            )
+            .unwrap();
+        let other = state.project_store.create("Other Project", None).unwrap();
+        let mut old = Session::new("old-project-chat", native_work::MODEL);
+        old.title = "Release notes review".into();
+        old.set_project_id_meta(project.id.to_string());
+        old.set_last_run_status("completed");
+        old.add_message(bamboo_domain::Message::system("private system prompt"));
+        old.add_message(bamboo_domain::Message::user("Review the release notes."));
+        let mut reply = bamboo_domain::Message::assistant_with_reasoning(
+            "The release notes were approved.",
+            None,
+            Some("private model reasoning".into()),
+        );
+        reply.compressed = true;
+        old.add_message(reply);
+        let mut hidden = bamboo_domain::Message::assistant("private runtime note", None);
+        hidden.metadata = Some(json!({"hidden_from_ui":true}));
+        old.add_message(hidden);
+        state.storage.save_session(&old).await.unwrap();
+
+        let section = format!("section:{}", uuid::Uuid::new_v4());
+        state
+            .project_store
+            .update(&project.id, project.revision, |project| {
+                project.sidebar = Some(bamboo_domain::ProjectSidebar {
+                    sections: vec![bamboo_domain::ProjectSidebarSection {
+                        id: section.clone(),
+                        name: "Documentation".into(),
+                        description: None,
+                    }],
+                    session_sections: BTreeMap::from([(old.id.clone(), Some(section))]),
+                    ..Default::default()
+                });
+                Ok(())
+            })
+            .unwrap();
+        let mut recent = Session::new("recent-project-chat", native_work::MODEL);
+        recent.title = "Current discussion".into();
+        recent.set_project_id_meta(project.id.to_string());
+        state.storage.save_session(&recent).await.unwrap();
+        let mut foreign = Session::new("unrelated-project-chat", native_work::MODEL);
+        foreign.set_project_id_meta(other.id.to_string());
+        foreign.add_message(bamboo_domain::Message::user("outside Project dialogue"));
+        state.storage.save_session(&foreign).await.unwrap();
+        let app = test::init_service(
+            App::new()
+                .app_data(state.clone())
+                .configure(bamboo_server::configure_routes),
+        )
+        .await;
+        let manager = owner_post!(
+            app,
+            &format!("/api/v1/projects/{}/manager", project.id),
+            &json!({}),
+            StatusCode::OK
+        );
+        let manager_id = manager["session_id"].as_str().unwrap().to_owned();
+        let mut saved_manager = state
+            .storage
+            .load_session(&manager_id)
+            .await
+            .unwrap()
+            .unwrap();
+        saved_manager
+            .metadata
+            .insert("base_system_prompt".into(), PREVIOUS_MANAGER_PROMPT.into());
+        saved_manager
+            .messages
+            .iter_mut()
+            .find(|message| message.role == Role::System)
+            .unwrap()
+            .content = PREVIOUS_MANAGER_PROMPT.into();
+        state.storage.save_session(&saved_manager).await.unwrap();
+        drop(app);
+        state.shutdown().await;
+        (project.id, manager_id)
+    };
+
+    let state = web::Data::new(Box::pin(host(&path, provider)).await);
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .configure(bamboo_server::configure_routes),
+    )
+    .await;
+    let manager = state
+        .storage
+        .load_session(&manager_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let tool = "project_manager_work";
+    let board = project_tool(&state, &manager, tool, json!({"action":"list"}), true).await;
+    assert_eq!(board["board"]["data"]["counts"]["total"], 0);
+    let denied = json!({"action":"read_session","session_id":"unrelated-project-chat"});
+    project_tool(&state, &manager, tool, denied, false).await;
+    let old = state
+        .storage
+        .load_session("old-project-chat")
+        .await
+        .unwrap()
+        .unwrap();
+    project_tool(&state, &old, tool, json!({"action":"list_sessions"}), false).await;
+
+    owner_post!(
+        app,
+        "/api/v1/chat",
+        &json!({
+            "session_id": manager_id,
+            "message": "Find the old Project chat about release notes and tell me what it decided.",
+            "model": native_work::MODEL,
+        }),
+        StatusCode::CREATED
+    );
+    owner_post!(
+        app,
+        &format!("/api/v1/execute/{manager_id}"),
+        &json!({
+            "model": native_work::MODEL
+        }),
+        StatusCode::ACCEPTED
+    );
+    let first = tokio::time::timeout(WAIT, requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(first
+        .messages
+        .iter()
+        .any(|message| message.content.contains(PREVIOUS_MANAGER_PROMPT)));
+    let schema = first
+        .tools
+        .iter()
+        .find(|schema| schema.function.name == tool)
+        .unwrap();
+    assert!(schema
+        .function
+        .description
+        .contains("including completed chats without Work"));
+    model_tool(
+        first,
+        "list-project-chats",
+        tool,
+        json!({"action":"list_sessions","limit":1}),
+    );
+
+    let second = tokio::time::timeout(WAIT, requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let page = model_tool_result(&second, "list-project-chats");
+    assert_eq!(page["project_id"], json!(project_id));
+    assert_eq!(page["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(page["sessions"][0]["session_id"], "recent-project-chat");
+    assert_eq!(
+        page["next_session_cursor"]["session_id"],
+        "recent-project-chat"
+    );
+
+    // An index entry can retain the previous Project or outlive a deletion
+    // between two pages. The continuation must pass both without exposing them.
+    let recent = state
+        .session_store
+        .get_index_entry("recent-project-chat")
+        .await
+        .unwrap();
+    let stale_at = recent.updated_at - chrono::TimeDelta::nanoseconds(1);
+    let mut removed = Session::new("removed-project-chat", native_work::MODEL);
+    removed.set_project_id_meta(project_id.to_string());
+    state.storage.save_session(&removed).await.unwrap();
+    let mut deleted_entry = state
+        .session_store
+        .get_index_entry(&removed.id)
+        .await
+        .unwrap();
+    assert!(state.storage.delete_session(&removed.id).await.unwrap());
+    deleted_entry.updated_at = stale_at;
+    state
+        .session_store
+        .edit_session_index_for_test(&removed.id, move |entry| *entry = Some(deleted_entry))
+        .await
+        .unwrap();
+    state
+        .session_store
+        .edit_session_index_for_test("unrelated-project-chat", move |entry| {
+            let entry = entry.as_mut().unwrap();
+            entry.project_id = Some(project_id.to_string());
+            entry.updated_at = stale_at;
+        })
+        .await
+        .unwrap();
+    model_tool(
+        second,
+        "page-project-chats",
+        tool,
+        json!({
+            "action":"list_sessions","limit":1,"session_cursor":page["next_session_cursor"]
+        }),
+    );
+
+    let third = tokio::time::timeout(WAIT, requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let page = model_tool_result(&third, "page-project-chats");
+    assert_eq!(page["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(page["sessions"][0]["session_id"], "old-project-chat");
+    assert_eq!(
+        page["sessions"][0]["last_persisted_run_status"],
+        "completed"
+    );
+    assert_eq!(page["sessions"][0]["section"]["name"], "Documentation");
+    assert!(page["next_session_cursor"].is_null());
+    assert!(!page.to_string().contains("unrelated-project-chat"));
+    assert!(!page.to_string().contains("removed-project-chat"));
+    model_tool(
+        third,
+        "read-project-chat",
+        tool,
+        json!({
+            "action":"read_session","session_id":page["sessions"][0]["session_id"]
+        }),
+    );
+
+    let fourth = tokio::time::timeout(WAIT, requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let read = model_tool_result(&fourth, "read-project-chat");
+    assert_eq!(read["session"]["title"], "Release notes review");
+    let dialogue = read["history"]["messages"].as_array().unwrap();
+    assert_eq!(dialogue.len(), 2);
+    assert_eq!(dialogue[0]["content"], "Review the release notes.");
+    assert_eq!(dialogue[1]["content"], "The release notes were approved.");
+    assert!(!read.to_string().contains("private "));
+    fourth
+        .reply
+        .send(LLMChunk::Token("The release notes were approved.".into()))
+        .unwrap();
+    state.shutdown().await;
+}
+
 #[actix_web::test]
 async fn existing_project_work_survives_restart_and_dispatches_into_section() {
     let _ = tracing_subscriber::fmt()

@@ -1,10 +1,150 @@
 //! Canonical current-user resolution. No ACL population or target mutation.
 
+use std::collections::BTreeSet;
+use std::fs as disk;
+
 use super::*;
 use bamboo_domain::{
-    HostScopeSessionObservation, SupervisorCurrentUserPage, SupervisorCurrentUserScope,
-    SupervisorCurrentUserTarget, MAX_SUPERVISOR_DIRECTORY_PAGE,
+    ActorDirectoryError, HostScopeSessionObservation, SupervisorCurrentUserPage,
+    SupervisorCurrentUserScope, SupervisorCurrentUserTarget, MAX_SUPERVISOR_DIRECTORY_PAGE,
 };
+
+const DIRECTORY_CANDIDATE_BATCH: usize = 64;
+const DIRECTORY_ROOT_LIMIT: usize = 4096;
+
+#[derive(Debug)]
+pub(in crate::v2) struct DirectorySnapshot {
+    generation: i64,
+    roots: Vec<Arc<DirectoryRootCandidates>>,
+    local_ids: Vec<String>,
+}
+
+impl DirectorySnapshot {
+    fn root(&self, id: &str) -> Option<&Arc<DirectoryRootCandidates>> {
+        self.roots
+            .binary_search_by(|root| root.observed.id.as_str().cmp(id))
+            .ok()
+            .map(|index| &self.roots[index])
+    }
+}
+
+#[derive(Debug)]
+struct DirectoryRoot {
+    id: String,
+    children_stamp: Option<(SystemTime, u64)>,
+    tree_revision: Option<Vec<u8>>,
+}
+
+#[derive(Debug)]
+struct DirectoryRootCandidates {
+    observed: DirectoryRoot,
+    committed: Vec<String>,
+    pending: Vec<String>,
+}
+
+impl DirectoryRootCandidates {
+    fn same_directory(&self, root: &DirectoryRoot) -> bool {
+        self.observed.id == root.id && self.observed.children_stamp == root.children_stamp
+    }
+
+    fn is_current(&self, root: &DirectoryRoot) -> bool {
+        self.same_directory(root)
+            && (self.pending.is_empty() || self.observed.tree_revision == root.tree_revision)
+    }
+
+    fn inspect(&mut self, children: &Path, id: String) -> io::Result<()> {
+        // A present Main is checked by canonical selection. A failed save
+        // before Main only leaves a name that a later save may complete.
+        match disk::symlink_metadata(children.join(&id).join("session.json")) {
+            Ok(_) => self.committed.push(id),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => self.pending.push(id),
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+}
+
+fn directory_roots(sessions: &Path) -> io::Result<Vec<DirectoryRoot>> {
+    if !disk::symlink_metadata(sessions)?.is_dir() {
+        return Err(other_io_error(
+            "canonical session tree is not a real directory",
+        ));
+    }
+    let mut roots = Vec::new();
+    for entry in disk::read_dir(sessions)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_symlink() {
+            return Err(denied("canonical Session directory cannot be a symlink"));
+        }
+        if !kind.is_dir() {
+            continue;
+        }
+        let id = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| invalid("invalid canonical Root directory name"))?;
+        validate_session_id(&id)?;
+        if roots.len() == DIRECTORY_ROOT_LIMIT {
+            return Err(invalid(
+                "canonical Supervisor directory scan budget exceeded",
+            ));
+        }
+        let children_stamp = match disk::symlink_metadata(entry.path().join("children")) {
+            Ok(metadata) if metadata.is_dir() => Some((metadata.modified()?, metadata.len())),
+            Ok(_) => {
+                return Err(other_io_error(
+                    "canonical session tree is not a real directory",
+                ))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        // The normal writer advances this revision before publishing Main,
+        // including a retry in a Child directory that already existed.
+        let path = entry.path().join(ACTOR_TREE_REVISION_FILE);
+        let tree_revision = match disk::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_file() && metadata.len() <= 4096 => Some(disk::read(path)?),
+            Ok(_) => None,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        roots.push(DirectoryRoot {
+            id,
+            children_stamp,
+            tree_revision,
+        });
+    }
+    roots.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+    Ok(roots)
+}
+
+fn unindexed_directory_children(
+    children: &Path,
+    root: DirectoryRoot,
+    indexed: &HashSet<String>,
+) -> io::Result<DirectoryRootCandidates> {
+    let mut candidate = DirectoryRootCandidates {
+        observed: root,
+        committed: Vec::new(),
+        pending: Vec::new(),
+    };
+    for entry in disk::read_dir(children)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let id = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| other_io_error("invalid canonical Child directory name"))?;
+        validate_session_id(&id)?;
+        if !indexed.contains(&id) {
+            candidate.inspect(children, id)?;
+        }
+    }
+    Ok(candidate)
+}
 
 pub(crate) struct CurrentUserTargetGuard {
     pub(crate) lock_wait: SessionLockWait,
@@ -391,8 +531,7 @@ impl SessionStoreV2 {
     ) -> io::Result<Option<SupervisorCurrentUserTarget>> {
         let guard = match self.lock_current_user_target(reference, target_id).await {
             Ok(guard) => guard,
-            // Excluded targets (pre-schema children with no actor authority)
-            // are absent from the directory listing, not a page error (#2424).
+            // A removed target or a pre-schema Child is absent from the page.
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
@@ -432,48 +571,103 @@ impl SessionStoreV2 {
         ))
     }
 
-    /// Canonical directory enumeration is bounded independently of the page.
-    /// Each returned target still goes through the strict retained read above;
-    /// a directory name or global index row never acts as an authorization.
-    async fn current_user_target_ids(&self) -> io::Result<BTreeSet<String>> {
+    async fn current_user_directory_roots(&self) -> io::Result<Vec<DirectoryRoot>> {
+        let sessions = self.sessions_dir.clone();
+        tokio::task::spawn_blocking(move || directory_roots(&sessions))
+            .await
+            .map_err(io::Error::other)?
+    }
+
+    async fn current_user_directory_snapshot(
+        &self,
+    ) -> io::Result<(Arc<DirectorySnapshot>, Option<String>)> {
+        let mut snapshot = self.current_user_directory.lock().await;
         let _lifecycle = self.lock_session_lifecycle_shared().await?;
-        let mut entries = fs::read_dir(&self.sessions_dir).await?;
-        let mut ids = BTreeSet::new();
-        let mut roots = 0usize;
-        while let Some(entry) = entries.next_entry().await? {
-            let kind = entry.file_type().await?;
-            if kind.is_symlink() {
-                return Err(denied("canonical Session directory cannot be a symlink"));
-            }
-            if !kind.is_dir() {
+        let roots = self.current_user_directory_roots().await?;
+        let (generation, last_id) = self.session_list_index.ordered_id_bounds().await?;
+        let previous = snapshot
+            .as_ref()
+            .filter(|current| current.generation == generation);
+        if let Some(previous) = previous.filter(|previous| {
+            previous.roots.len() == roots.len()
+                && previous
+                    .roots
+                    .iter()
+                    .zip(&roots)
+                    .all(|(cached, root)| cached.is_current(root))
+        }) {
+            return Ok((previous.clone(), last_id));
+        }
+
+        let mut catalog_ids: Option<Arc<HashSet<String>>> = None;
+        let mut candidates = Vec::with_capacity(roots.len());
+        for root in roots {
+            let cached = previous.and_then(|snapshot| snapshot.root(&root.id));
+            if let Some(cached) = cached.filter(|cached| cached.is_current(&root)) {
+                candidates.push(cached.clone());
                 continue;
             }
-            let id = entry
-                .file_name()
-                .into_string()
-                .map_err(|_| invalid("invalid canonical Root directory name"))?;
-            validate_session_id(&id)?;
-            roots += 1;
-            if roots > 4096 {
-                return Err(invalid(
-                    "canonical Supervisor directory scan budget exceeded",
-                ));
+            if root.children_stamp.is_none() {
+                candidates.push(Arc::new(DirectoryRootCandidates {
+                    observed: root,
+                    committed: Vec::new(),
+                    pending: Vec::new(),
+                }));
+                continue;
             }
-            if id != DEFAULT_SUPERVISOR_SESSION_ID {
-                ids.insert(id.clone());
-            }
-            for child in self.canonical_root_child_ids(&id).await? {
-                if !ids.insert(child) {
-                    return Err(denied("ambiguous canonical Session directory identity"));
-                }
-            }
-            if ids.len() > 16384 {
-                return Err(invalid(
-                    "canonical Supervisor directory scan budget exceeded",
-                ));
-            }
+            let children = self.sessions_dir.join(&root.id).join("children");
+            let cache = cached
+                .filter(|cached| cached.same_directory(&root))
+                .cloned();
+            // A Child can commit Main before it reaches the catalog. Use the
+            // writer's existing Root lock only for a cache miss or for known
+            // incomplete paths. An ordinary Actor update cannot rescan an
+            // unchanged directory.
+            let scan = if let Some(cache) = cache {
+                let tree = self.acquire_actor_tree_write_guard(&root.id).await?;
+                tokio::task::spawn_blocking(move || {
+                    let _tree = tree;
+                    let mut candidate = DirectoryRootCandidates {
+                        observed: root,
+                        committed: cache.committed.clone(),
+                        pending: Vec::new(),
+                    };
+                    for id in &cache.pending {
+                        candidate.inspect(&children, id.clone())?;
+                    }
+                    Ok(candidate)
+                })
+            } else {
+                let indexed = match &catalog_ids {
+                    Some(indexed) => indexed.clone(),
+                    None => {
+                        let indexed = Arc::new(self.session_list_index.location_ids().await?);
+                        catalog_ids = Some(indexed.clone());
+                        indexed
+                    }
+                };
+                let tree = self.acquire_actor_tree_write_guard(&root.id).await?;
+                tokio::task::spawn_blocking(move || {
+                    let _tree = tree;
+                    unindexed_directory_children(&children, root, &indexed)
+                })
+            };
+            let refreshed = scan.await.map_err(io::Error::other)??;
+            candidates.push(Arc::new(refreshed));
         }
-        Ok(ids)
+        let ids: BTreeSet<_> = candidates
+            .iter()
+            .flat_map(|root| {
+                std::iter::once(root.observed.id.clone()).chain(root.committed.iter().cloned())
+            })
+            .collect();
+        let current = Arc::new(DirectorySnapshot {
+            generation,
+            roots: candidates,
+            local_ids: ids.into_iter().collect(),
+        });
+        *snapshot = Some(current.clone());
+        Ok((current, last_id))
     }
 
     async fn current_user_project_candidate(&self, id: &str, query: &str) -> io::Result<bool> {
@@ -483,7 +677,7 @@ impl SessionStoreV2 {
         let (relative, _) = self
             .actor_authority_location(id)
             .await
-            .map_err(|error| other_io_error(error.to_string()))?;
+            .map_err(io::Error::other)?;
         let raw = match fs::read(self.abs_path_from_rel(&relative).join(RUNTIME_SIDECAR_FILE)).await
         {
             Ok(raw) => raw,
@@ -520,6 +714,32 @@ impl SessionStoreV2 {
             .is_some_and(|project| project.to_lowercase().contains(query)))
     }
 
+    async fn current_user_paged_directory_target(
+        &self,
+        reference: &SupervisorReference,
+        id: &str,
+        query: Option<&str>,
+    ) -> io::Result<Option<SupervisorCurrentUserTarget>> {
+        let project_query = query.filter(|query| !id.to_lowercase().contains(*query));
+        if let Some(query) = project_query {
+            if !self.current_user_project_candidate(id, query).await? {
+                return Ok(None);
+            }
+        }
+        let Some(target) = self.current_user_supervisor_target(reference, id).await? else {
+            return Ok(None);
+        };
+        if project_query.is_some_and(|query| {
+            !target
+                .project_id
+                .as_ref()
+                .is_some_and(|project| project.as_str().to_lowercase().contains(query))
+        }) {
+            return Ok(None);
+        }
+        Ok(Some(target))
+    }
+
     pub(crate) async fn current_user_supervisor_page(
         &self,
         reference: &SupervisorReference,
@@ -540,35 +760,65 @@ impl SessionStoreV2 {
             .map(str::trim)
             .filter(|q| !q.is_empty())
             .map(str::to_lowercase);
+        let (snapshot, last_catalog_id) = self.current_user_directory_snapshot().await?;
+        let mut scan_after = after.unwrap_or_default().to_owned();
+        // Keep the scan's upper key fixed while other Stores publish new IDs.
+        let scan_through = last_catalog_id
+            .max(snapshot.local_ids.last().cloned())
+            .unwrap_or_default();
         let mut targets = Vec::with_capacity(limit + 1);
-        for id in self.current_user_target_ids().await? {
-            if after.is_some_and(|after| id.as_str() <= after) {
-                continue;
-            }
-            // Filter bounded control metadata before any canonical Main read.
-            // This candidate is never a grant: selected rows are revalidated
-            // below, including the query after the final protected read.
-            if let Some(query) = query.as_deref() {
-                if !id.to_lowercase().contains(query)
-                    && !self.current_user_project_candidate(&id, query).await?
-                {
+        'scan: while scan_after < scan_through {
+            let mut ids = self
+                .session_list_index
+                .ordered_ids_after(&scan_after, DIRECTORY_CANDIDATE_BATCH)
+                .await?;
+            let next_local = snapshot.local_ids.partition_point(|id| id <= &scan_after);
+            ids.extend(
+                snapshot.local_ids[next_local..]
+                    .iter()
+                    .take(DIRECTORY_CANDIDATE_BATCH)
+                    .cloned(),
+            );
+            ids.sort_unstable();
+            ids.dedup();
+            ids.truncate(DIRECTORY_CANDIDATE_BATCH);
+            let Some(last) = ids.last() else {
+                break;
+            };
+            scan_after.clone_from(last);
+            let end = ids.len() < DIRECTORY_CANDIDATE_BATCH;
+            for id in ids {
+                if id > scan_through {
+                    break 'scan;
+                }
+                if id == DEFAULT_SUPERVISOR_SESSION_ID {
                     continue;
                 }
+                match self
+                    .current_user_paged_directory_target(reference, &id, query.as_deref())
+                    .await
+                {
+                    Ok(Some(target)) => targets.push(target),
+                    Ok(None) => continue,
+                    Err(error)
+                        if error
+                            .get_ref()
+                            .and_then(|source| source.downcast_ref::<ActorDirectoryError>())
+                            .is_some_and(|source| {
+                                matches!(source, ActorDirectoryError::NotFound(missing) if missing == &id)
+                            })
+                            && snapshot.root(&id).is_none() =>
+                    {
+                        // A catalog-only candidate can disappear between pages.
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
+                if targets.len() > limit {
+                    break 'scan;
+                }
             }
-            let Some(target) = self.current_user_supervisor_target(reference, &id).await? else {
-                continue;
-            };
-            if query.as_ref().is_some_and(|query| {
-                !id.to_lowercase().contains(query)
-                    && !target
-                        .project_id
-                        .as_ref()
-                        .is_some_and(|project| project.as_str().to_lowercase().contains(query))
-            }) {
-                continue;
-            }
-            targets.push(target);
-            if targets.len() > limit {
+            if end {
                 break;
             }
         }
@@ -643,6 +893,39 @@ mod observed_history_guard_tests {
     use super::*;
     use bamboo_domain::{Message, Storage};
     use std::{sync::Arc, time::Duration};
+
+    #[tokio::test]
+    async fn directory_reuses_membership_after_an_unrelated_actor_tree_update() -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let store = SessionStoreV2::new(home.path().to_owned()).await?;
+        let active = Session::new("active-directory-root", "model");
+        let other = Session::new("other-directory-root", "model");
+        store.save_session(&active).await?;
+        store.save_session(&other).await?;
+        let mut child = Session::new_child_of("indexed-directory-child", &active, "model", "Child");
+        store.save_session(&child).await?;
+        let pending = store
+            .sessions_dir
+            .join(&other.id)
+            .join("children/pending-child");
+        fs::create_dir(pending).await?;
+        let (first, _) = store.current_user_directory_snapshot().await?;
+        assert_eq!(first.root(&other.id).unwrap().pending, ["pending-child"]);
+        let revision = store
+            .sessions_dir
+            .join(&active.id)
+            .join(ACTOR_TREE_REVISION_FILE);
+        let before = fs::read(&revision).await?;
+
+        child.title = "Renamed in the active Root".into();
+        child.title_version += 1;
+        child.metadata_version += 1;
+        store.save_session(&child).await?;
+        assert_ne!(before, fs::read(revision).await?);
+        let (next, _) = store.current_user_directory_snapshot().await?;
+        assert!(Arc::ptr_eq(&first, &next));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn observed_history_guard_fences_same_id_recreation_until_snapshot_finishes(

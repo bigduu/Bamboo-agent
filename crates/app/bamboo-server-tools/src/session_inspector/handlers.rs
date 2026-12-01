@@ -383,6 +383,63 @@ pub(super) async fn handle_read_messages(
         ));
     }
 
+    let session = match loaded_session {
+        Some(session) => session,
+        None => tool.load_session(&session_id).await?,
+    };
+    let page = message_page(
+        &session,
+        from_end,
+        offset,
+        limit,
+        truncate_chars,
+        include_system,
+        include_tool,
+        include_tool_calls,
+        include_image_urls,
+        view,
+    );
+    Ok(ToolResult {
+        success: true,
+        result: page.to_string(),
+        display_preference: Some("Collapsible".to_string()),
+        images: Vec::new(),
+    })
+}
+
+/// Page the visible dialogue in a snapshot the Host has already authorized.
+pub fn visible_dialogue_page(
+    session: &bamboo_agent_core::Session,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> serde_json::Value {
+    message_page(
+        session,
+        None,
+        offset,
+        limit,
+        None,
+        None,
+        None,
+        None,
+        None,
+        MessageReadView::VisibleDialogue,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn message_page(
+    session: &bamboo_agent_core::Session,
+    from_end: Option<bool>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    truncate_chars: Option<usize>,
+    include_system: Option<bool>,
+    include_tool: Option<bool>,
+    include_tool_calls: Option<bool>,
+    include_image_urls: Option<bool>,
+    view: MessageReadView,
+) -> serde_json::Value {
     let from_end = from_end.unwrap_or(true);
     let offset = offset.unwrap_or(0).min(50_000);
     let visible_dialogue = view == MessageReadView::VisibleDialogue;
@@ -398,10 +455,6 @@ pub(super) async fn handle_read_messages(
     let include_tool_calls = !visible_dialogue && include_tool_calls.unwrap_or(false);
     let include_image_urls = !visible_dialogue && include_image_urls.unwrap_or(true);
 
-    let session = match loaded_session {
-        Some(session) => session,
-        None => tool.load_session(&session_id).await?,
-    };
     let total = session.messages.len();
 
     let mut messages: Vec<(usize, &Message)> = session
@@ -460,26 +513,20 @@ pub(super) async fn handle_read_messages(
         })
         .collect::<Vec<_>>();
 
-    Ok(ToolResult {
-        success: true,
-        result: json!({
-            "session_id": session_id,
-            "message_count_total": total,
-            "message_count_filtered": filtered_total,
-            "from_end": from_end,
-            "offset": offset,
-            "limit": limit,
-            "slice_count": slice.len(),
-            "messages": slice,
-            "note": if visible_dialogue {
-                "Cross-Session pages contain visible user and assistant text, including archived messages. Continue with read_messages using offset."
-            } else {
-                "If you need to read a lot of content, iterate with bounded read_messages calls. Only delegate to a child session if the user explicitly asks."
-            }
-        })
-        .to_string(),
-        display_preference: Some("Collapsible".to_string()),
-        images: Vec::new(),
+    json!({
+        "session_id": session.id,
+        "message_count_total": total,
+        "message_count_filtered": filtered_total,
+        "from_end": from_end,
+        "offset": offset,
+        "limit": limit,
+        "slice_count": slice.len(),
+        "messages": slice,
+        "note": if visible_dialogue {
+            "Cross-Session pages contain visible user and assistant text, including archived messages. Continue paging using offset."
+        } else {
+            "If you need to read a lot of content, iterate with bounded read_messages calls. Only delegate to a child session if the user explicitly asks."
+        }
     })
 }
 

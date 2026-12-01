@@ -445,10 +445,10 @@ impl SessionStoreV2 {
         self.recover_all_runtime_task_transactions_locked(&_task)
             .await?;
         self.recover_all_session_copy_transactions_locked().await?;
-        let index_guards = Arc::new((_lifecycle, _task));
-        let _session = self
+        let session_guard = self
             .acquire_session_maintenance_lock(DEFAULT_SUPERVISOR_SESSION_ID)
             .await?;
+        let index_guards = Arc::new((session_guard, _task, _lifecycle));
         let existing = self
             .load_root_authority_unchecked(DEFAULT_SUPERVISOR_SESSION_ID)
             .await;
@@ -543,7 +543,7 @@ impl SessionStoreV2 {
             .bamboo_home_dir
             .join(format!(".supervisor-bootstrap-{}", Uuid::new_v4()));
         let destination = self.sessions_dir.join(DEFAULT_SUPERVISOR_SESSION_ID);
-        self.remove_revoked_root_directory(DEFAULT_SUPERVISOR_SESSION_ID)
+        self.remove_revoked_root_directory(DEFAULT_SUPERVISOR_SESSION_ID, &index_guards)
             .await?;
         fs::create_dir(&staging).await?;
         let result = async {
@@ -557,9 +557,7 @@ impl SessionStoreV2 {
             Self::write_staged_supervisor_proof(&staging, &session).await?;
             sync_directory(&staging).await?;
             self.maybe_fail_root_publication(RootPublicationFault::BeforePublish)?;
-            atomic_rename(&staging, &destination).await?;
-            sync_parent_directory_entry(&staging).await?;
-            sync_parent_directory_entry(&destination).await?;
+            rename_owned(&staging, &destination, &index_guards).await?;
             self.maybe_fail_root_publication(RootPublicationFault::BeforeIndex)?;
             self.repair_index_from_authoritative_session(
                 &session,

@@ -1106,8 +1106,8 @@ pub trait LLMProvider: Send + Sync {
         None
     }
 
-    /// A compression-specific preference exposed by the provider, before a
-    /// role override. Leaving it unset preserves the provider's normal policy.
+    /// A compression-specific preference for this provider handle.
+    /// Leaving it unset preserves the provider's normal policy.
     #[doc(hidden)]
     fn default_compression_reasoning_effort(&self, _model: &str) -> Option<ReasoningEffort> {
         None

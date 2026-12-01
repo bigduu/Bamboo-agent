@@ -414,6 +414,8 @@ async fn exec_handles_survive_both_summary_strategies_and_reach_actual_provider(
                 "continuity-test",
                 None,
                 None,
+                None,
+                &Default::default(),
             )
             .await
             .unwrap());

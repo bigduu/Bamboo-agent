@@ -9,6 +9,7 @@ use bamboo_domain::{
     CompressionTriggerType, ConversationSummary, Message, MessageSummaryToolProtocolError,
     ModelContextResetReason, Session,
 };
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 /// Checks if a message is part of a skill tool chain (load_skill / read_skill_resource).
 fn is_skill_tool_chain_message(message: &Message) -> bool {
@@ -239,6 +240,27 @@ pub struct CompressionCandidatePlan {
     target_limit: u32,
     message_summary_snapshot: Option<Vec<u8>>,
     summary_budget_clamped: bool,
+}
+
+impl CompressionCandidatePlan {
+    /// Process-local identity for a MessageSummary candidate. The snapshot
+    /// already captures the transcript, existing archive and pending work.
+    pub fn message_summary_fingerprint(&self) -> Option<u64> {
+        let mut hasher = DefaultHasher::new();
+        self.message_summary_snapshot.as_ref()?.hash(&mut hasher);
+        self.compressed_message_ids.hash(&mut hasher);
+        (
+            self.merge_existing_summary,
+            self.additional_fixed_tokens,
+            self.retained_input_tokens,
+            self.context_window,
+            self.target_limit,
+            self.target_summary_tokens,
+            self.summary_target_ratio.to_bits(),
+        )
+            .hash(&mut hasher);
+        Some(hasher.finish())
+    }
 }
 
 pub const DEFAULT_SUMMARY_TARGET_RATIO: f64 = 0.20;

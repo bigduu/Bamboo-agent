@@ -3,6 +3,8 @@
 //! These traits define the boundary between the domain layer and storage
 //! implementations. Concrete implementations live in infrastructure crates.
 
+use std::collections::HashSet;
+
 use crate::session::types::Session;
 use crate::session::{RootModeOperationDecision, RootModeOperationRequest};
 use crate::{
@@ -18,6 +20,12 @@ pub struct RootActorRuntimeWrite {
     pub created_at: chrono::DateTime<chrono::Utc>,
     /// Immutable original-caller data, never replaced by a new activation.
     pub conversation_generation: crate::ConversationGenerationObservation,
+}
+
+/// Authority for a Task-only replacement made by a running Actor.
+pub enum TaskControlPlaneWriter<'a> {
+    Root(&'a RootActorRuntimeWrite),
+    Child(&'a ChildActorRuntimeWrite),
 }
 
 /// Process-local storage result. It is not serializable and is not itself a grant.
@@ -795,6 +803,19 @@ pub trait Storage: Send + Sync {
         ))
     }
 
+    /// Read one Project peer's transcript while retaining the same pairwise
+    /// Project authority and Session lifetime guards as the control view.
+    async fn load_same_project_root_history(
+        &self,
+        _caller: &crate::SessionCallerReference,
+        _target_id: &str,
+    ) -> std::io::Result<Session> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "native Project peer history is unsupported",
+        ))
+    }
+
     /// Strict metadata/runtime-only Root source for a bounded immutable view.
     /// Requires the independent installed ReadContextView right, never raw
     /// history or the older InspectBoundedProgress projection authority.
@@ -1049,6 +1070,13 @@ pub trait Storage: Send + Sync {
     /// Loads a session by ID, returns None if not found.
     async fn load_session(&self, session_id: &str) -> std::io::Result<Option<Session>>;
 
+    /// Observe durable control fields without requiring an in-memory transcript.
+    /// The result may omit messages and provider transcript groups. It must
+    /// never be used to save or admit a run on the Session.
+    async fn load_session_status(&self, session_id: &str) -> std::io::Result<Option<Session>> {
+        self.load_session(session_id).await
+    }
+
     /// Read the newest committed visible messages. A storage adapter may keep
     /// this bounded projection in memory after verifying its canonical source.
     async fn load_recent_session_history(
@@ -1099,6 +1127,31 @@ pub trait Storage: Send + Sync {
         session_id: &str,
     ) -> std::io::Result<Option<Session>> {
         self.load_session(session_id).await
+    }
+
+    /// Load the Task view without requiring a full runtime or history read.
+    async fn load_task_control_plane(&self, session_id: &str) -> std::io::Result<Option<Session>> {
+        self.load_runtime_control_plane(session_id).await
+    }
+
+    fn supports_scoped_task_control_plane(&self) -> bool {
+        false
+    }
+
+    /// Apply only Task fields and publish under the same physical Session
+    /// guard. The optional writer still has to prove its current Actor lease.
+    async fn save_scoped_task_control_plane(
+        &self,
+        original: &Session,
+        updated: &Session,
+        writer: Option<TaskControlPlaneWriter<'_>>,
+        publish: Option<RootActorRuntimePublisher>,
+    ) -> std::io::Result<Option<Session>> {
+        let _ = (original, updated, writer, publish);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "storage backend does not support scoped Task commits",
+        ))
     }
 
     /// Prove a live Root with this birth token has no earlier lifetime.
@@ -1195,6 +1248,22 @@ pub trait Storage: Send + Sync {
     ) -> std::io::Result<Vec<(String, Option<String>)>> {
         let _ = parent_session_id;
         Ok(Vec::new())
+    }
+
+    /// Read the indexed statuses of the requested direct Children.
+    /// The default filters the existing parent-scoped list.
+    async fn list_child_run_statuses_for_ids(
+        &self,
+        parent_session_id: &str,
+        child_session_ids: &[String],
+    ) -> std::io::Result<Vec<(String, Option<String>)>> {
+        if child_session_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let requested: HashSet<_> = child_session_ids.iter().map(String::as_str).collect();
+        let mut statuses = self.list_child_run_statuses(parent_session_id).await?;
+        statuses.retain(|(id, _)| requested.contains(id.as_str()));
+        Ok(statuses)
     }
 
     /// List `(session_id, parent_session_id)` for every session whose
