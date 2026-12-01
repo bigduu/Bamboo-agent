@@ -11,7 +11,11 @@ use tokio_util::sync::CancellationToken;
 use super::config::AgentLoopConfig;
 
 mod task_list_stop;
+mod workspace_file_stop;
 pub use task_list_stop::{TaskListStop, TaskListStopObservation, TaskListStopOutcome};
+pub use workspace_file_stop::{
+    WorkspaceFileStop, WorkspaceFileStopObservation, WorkspaceFileStopOutcome,
+};
 
 pub const LOOP_STATE_METADATA_KEY: &str = "runtime.counted_loop";
 pub const MAX_LOOP_ITERATIONS: u32 = 100;
@@ -30,9 +34,15 @@ mod conversation_admission_tests;
 pub struct CountedLoopConfig {
     pub max_iterations: u32,
     pub max_total_rounds: u32,
-    until_task_list_complete: bool,
+    stop_predicate: Option<StopPredicate>,
     stop: CancellationToken,
     owner: Option<CountedLoopOwner>,
+}
+
+#[derive(Clone, Debug)]
+enum StopPredicate {
+    TaskListComplete,
+    WorkspaceFileExists(String),
 }
 
 #[derive(Clone)]
@@ -46,7 +56,7 @@ impl std::fmt::Debug for CountedLoopConfig {
         f.debug_struct("CountedLoopConfig")
             .field("max_iterations", &self.max_iterations)
             .field("max_total_rounds", &self.max_total_rounds)
-            .field("until_task_list_complete", &self.until_task_list_complete)
+            .field("stop_predicate", &self.stop_predicate)
             .field("stopped", &self.stop.is_cancelled())
             .finish_non_exhaustive()
     }
@@ -57,16 +67,24 @@ impl CountedLoopConfig {
         Self {
             max_iterations,
             max_total_rounds,
-            until_task_list_complete: false,
+            stop_predicate: None,
             stop: CancellationToken::new(),
             owner: None,
         }
     }
 
     /// Finish early when a completed iteration observes a nonempty committed
-    /// Task list with every item completed. The counted limit still applies.
+    /// Task list with every item completed. Selects this run's stop predicate.
     pub fn until_task_list_complete(mut self) -> Self {
-        self.until_task_list_complete = true;
+        self.stop_predicate = Some(StopPredicate::TaskListComplete);
+        self
+    }
+
+    /// Finish early when a completed iteration observes a regular file in the
+    /// active Workspace. Selects this run's stop predicate. The request validates
+    /// its Workspace-relative path (with `/` separators) before execution.
+    pub fn until_workspace_file_exists(mut self, relative_path: impl Into<String>) -> Self {
+        self.stop_predicate = Some(StopPredicate::WorkspaceFileExists(relative_path.into()));
         self
     }
 
@@ -157,6 +175,8 @@ pub struct LoopState {
     pub control: Option<super::loop_control::ManagedLoopState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_list_stop: Option<TaskListStop>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_file_stop: Option<WorkspaceFileStop>,
 }
 
 fn invalid(reason: &str) -> AgentError {
@@ -181,27 +201,33 @@ impl LoopState {
             self.schema_version,
             self.control.as_ref(),
             self.task_list_stop,
+            self.workspace_file_stop.as_ref(),
         ) {
-            (1, None, None) => self.objective_revision == 1,
-            (2, Some(control), None) => {
+            (1, None, None, None) => self.objective_revision == 1,
+            (2, Some(control), None, None) => {
                 control.validate(self)?;
                 self.objective_revision > 0 && self.objective_revision < u64::MAX
             }
-            (3, None, Some(stop)) => {
+            (3, None, Some(stop), None) => {
                 self.objective_revision == 1
                     && stop.last_observation.is_none_or(|observation| {
-                        (1..self.max_iterations).contains(&observation.iteration)
-                            && observation.iteration <= self.iterations_completed
-                            && (observation.outcome == TaskListStopOutcome::Incomplete
-                                || (observation.iteration == self.iterations_completed
-                                    && self.iterations_started == self.iterations_completed))
-                            && (observation.outcome.failure().is_none()
-                                || matches!(
-                                    self.status,
-                                    LoopStatus::Failed
-                                        | LoopStatus::Cancelled
-                                        | LoopStatus::Stopped
-                                ))
+                        self.valid_stop_observation(
+                            observation.iteration,
+                            observation.outcome == TaskListStopOutcome::Incomplete,
+                            observation.outcome.failure().is_some(),
+                        )
+                    })
+            }
+            (4, None, None, Some(stop)) => {
+                self.objective_revision == 1
+                    && workspace_file_stop::valid_relative_path(&stop.relative_path)
+                    && stop.last_observation.as_ref().is_none_or(|observation| {
+                        observation.has_valid_workspace()
+                            && self.valid_stop_observation(
+                                observation.iteration,
+                                observation.outcome == WorkspaceFileStopOutcome::Missing,
+                                observation.outcome.failure().is_some(),
+                            )
                     })
             }
             _ => false,
@@ -226,16 +252,63 @@ impl LoopState {
         Ok(())
     }
 
+    fn valid_stop_observation(&self, iteration: u32, can_continue: bool, failed: bool) -> bool {
+        (1..self.max_iterations).contains(&iteration)
+            && iteration <= self.iterations_completed
+            && (can_continue
+                || (iteration == self.iterations_completed
+                    && self.iterations_started == self.iterations_completed))
+            && (!failed
+                || matches!(
+                    self.status,
+                    LoopStatus::Failed | LoopStatus::Cancelled | LoopStatus::Stopped
+                ))
+    }
+
     fn reached_target(&self) -> bool {
         self.iterations_completed == self.max_iterations
             || self
                 .task_list_stop
                 .and_then(|stop| stop.last_observation)
                 .is_some_and(|observation| observation.outcome == TaskListStopOutcome::Complete)
+            || self
+                .workspace_file_stop
+                .as_ref()
+                .and_then(|stop| stop.last_observation.as_ref())
+                .is_some_and(|observation| observation.outcome == WorkspaceFileStopOutcome::Present)
     }
 
     fn live(&self) -> bool {
         matches!(self.status, LoopStatus::Running | LoopStatus::Finalizing)
+    }
+
+    async fn observe_stop_predicate(
+        &mut self,
+        session: &Session,
+        config: &AgentLoopConfig,
+    ) -> Result<Option<&'static str>, AgentError> {
+        if let Some(stop) = self.task_list_stop.as_mut() {
+            let storage = config
+                .storage
+                .as_deref()
+                .ok_or_else(|| invalid("the Task list stop condition requires Session storage"))?;
+            let observation =
+                task_list_stop::observe(session, storage, self.iterations_completed).await;
+            stop.last_observation = Some(observation);
+            return Ok(observation.outcome.failure());
+        }
+        if let Some(stop) = self.workspace_file_stop.as_mut() {
+            let observation = workspace_file_stop::observe(
+                session,
+                &stop.relative_path,
+                self.iterations_completed,
+            )
+            .await;
+            let failure = observation.outcome.failure();
+            stop.last_observation = Some(observation);
+            return Ok(failure);
+        }
+        Ok(None)
     }
 }
 
@@ -573,12 +646,25 @@ pub(crate) async fn preflight(
         if counted.stop.is_cancelled() {
             return Err(invalid("the supplied generation was already stopped"));
         }
-        if counted.until_task_list_complete
-            && (config.storage.is_none() || config.persistence.is_none())
-        {
-            return Err(invalid(
-                "the Task list stop condition requires Session storage",
-            ));
+        match &counted.stop_predicate {
+            Some(StopPredicate::TaskListComplete)
+                if config.storage.is_none() || config.persistence.is_none() =>
+            {
+                return Err(invalid(
+                    "the Task list stop condition requires Session storage",
+                ));
+            }
+            Some(StopPredicate::WorkspaceFileExists(path))
+                if !workspace_file_stop::valid_relative_path(path) =>
+            {
+                return Err(invalid("invalid Workspace-relative file path"));
+            }
+            Some(StopPredicate::WorkspaceFileExists(_)) if config.persistence.is_none() => {
+                return Err(invalid(
+                    "the Workspace file condition requires Session storage",
+                ));
+            }
+            _ => {}
         }
         if config.skip_initial_user_message
             && !session.messages.last().is_some_and(|message| {
@@ -619,12 +705,20 @@ pub(crate) async fn begin(
         prompt,
     )?;
     let generation = uuid::Uuid::new_v4().to_string();
+    let (schema_version, task_list_stop, workspace_file_stop) = match &counted.stop_predicate {
+        Some(StopPredicate::TaskListComplete) => (3, Some(TaskListStop::default()), None),
+        Some(StopPredicate::WorkspaceFileExists(relative_path)) => (
+            4,
+            None,
+            Some(WorkspaceFileStop {
+                relative_path: relative_path.clone(),
+                last_observation: None,
+            }),
+        ),
+        None => (1, None, None),
+    };
     let state = LoopState {
-        schema_version: if counted.until_task_list_complete {
-            3
-        } else {
-            1
-        },
+        schema_version,
         generation: generation.clone(),
         revision: 1,
         objective_revision: 1,
@@ -637,7 +731,8 @@ pub(crate) async fn begin(
         rounds_started: 0,
         status: LoopStatus::Running,
         control: None,
-        task_list_stop: counted.until_task_list_complete.then(TaskListStop::default),
+        task_list_stop,
+        workspace_file_stop,
     };
     if let Err(error) = checkpoint(session, config, state).await {
         // The generation exists in memory before its first save returns. Keep
@@ -819,35 +914,30 @@ pub(crate) async fn terminal(
     let counted = config
         .effective_counted_loop()
         .expect("active state requires counted config");
-    let task_list_stop = state.task_list_stop.is_some();
-    let observation = if task_list_stop
+    let has_stop_predicate = state.task_list_stop.is_some() || state.workspace_file_stop.is_some();
+    let can_observe = state.task_list_stop.is_some()
+        || (state.workspace_file_stop.is_some() && state.rounds_started < state.max_total_rounds);
+    let predicate_failure = if can_observe
         && state.iterations_completed < state.max_iterations
         && !counted.stop.is_cancelled()
     {
-        let storage = config
-            .storage
-            .as_deref()
-            .ok_or_else(|| invalid("the Task list stop condition requires Session storage"))?;
         tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(AgentError::Cancelled),
             _ = counted.stop.cancelled() => None,
-            result = task_list_stop::observe(session, storage, state.iterations_completed) => Some(result),
+            result = state.observe_stop_predicate(session, config) => result?,
         }
     } else {
         None
     };
-    // The Task read and cancellation can resolve in the same poll.
-    if task_list_stop && cancel.is_cancelled() {
+    // The predicate and cancellation can resolve in the same poll.
+    if has_stop_predicate && cancel.is_cancelled() {
         return Err(AgentError::Cancelled);
-    }
-    if let (Some(stop), Some(observation)) = (&mut state.task_list_stop, observation) {
-        stop.last_observation = Some(observation);
     }
     let decision = if counted.stop.is_cancelled() {
         state.status = LoopStatus::Stopped;
         Ok(TerminalDecision::Stop)
-    } else if let Some(reason) = observation.and_then(|observation| observation.outcome.failure()) {
+    } else if let Some(reason) = predicate_failure {
         state.status = LoopStatus::Failed;
         Err(AgentError::Tool(format!("counted loop: {reason}")))
     } else if state.iterations_completed == state.max_iterations
@@ -869,7 +959,7 @@ pub(crate) async fn terminal(
         Ok(TerminalDecision::Continue)
     };
     let saved = checkpoint(session, config, state).await;
-    if task_list_stop && cancel.is_cancelled() {
+    if has_stop_predicate && cancel.is_cancelled() {
         return Err(AgentError::Cancelled);
     }
     saved?;

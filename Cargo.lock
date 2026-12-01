@@ -1007,6 +1007,7 @@ dependencies = [
  "bamboo-tools",
  "base64 0.23.1",
  "bytes",
+ "cap-std",
  "chrono",
  "colored",
  "crossbeam-skiplist",

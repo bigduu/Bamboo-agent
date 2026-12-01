@@ -53,7 +53,7 @@ impl LLMProvider for ScriptedProvider {
     }
 }
 
-async fn sdk_builder(home: &Path, provider: Arc<ScriptedProvider>) -> AgentBuilder {
+pub(super) async fn sdk_builder(home: &Path, provider: Arc<dyn LLMProvider>) -> AgentBuilder {
     let config = home.join("config.json");
     if !config.exists() {
         std::fs::write(
@@ -75,7 +75,7 @@ async fn sdk_builder(home: &Path, provider: Arc<ScriptedProvider>) -> AgentBuild
         .unwrap()
 }
 
-fn seed_task(session: &mut Session, status: TaskItemStatus) {
+pub(super) fn seed_task(session: &mut Session, status: TaskItemStatus) {
     session.set_task_list(TaskList {
         session_id: session.id.clone(),
         title: "Verification".into(),
@@ -172,6 +172,7 @@ async fn existing_count_and_incomplete_task_list_still_finish_at_the_configured_
     assert!(plain.task_list_stop.is_none());
     let plain_json = serde_json::to_value(plain).unwrap();
     assert!(plain_json.get("task_list_stop").is_none());
+    assert!(plain_json.get("workspace_file_stop").is_none());
     assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
 
     let mut no_plan = agent.new_session("sdk-counted-without-plan").unwrap();

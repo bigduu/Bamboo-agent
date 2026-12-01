@@ -62,6 +62,20 @@ observation, its iteration and the Task revision when available. The SDK exposes
 the observation through `inspect_loop`. A configured loop can end at its count
 cap with an earlier observation.
 
+`CountedLoopConfig::new(k, rounds).until_workspace_file_exists("artifacts/ready")`
+selects the Workspace file condition. An SDK counted run uses the most recently
+selected stop predicate. The file path is relative to the Session's effective
+Workspace, uses `/` separators, and is at most 1,024 UTF-8 bytes. The runner
+reads file metadata under that Workspace after a completed iteration while
+another iteration is available. A regular file advances to the existing final
+gates. A missing file or a directory leaves the count in charge. An unavailable
+Workspace or file observation fails the run at the boundary. The check has a
+five-second deadline and respects explicit stop and Session cancellation.
+
+The version-four checkpoint keeps the relative path and the latest observation
+with its iteration, Workspace path when available and typed result. Use
+`inspect_loop` to read `workspace_file_stop` from a reopened Session.
+
 `runtime.counted_loop` holds the versioned `LoopState` through normal Session
 persistence. A generation has an immutable objective revision of 1, an execution
 owner, monotonically increasing state revision, iteration admissions/completions,

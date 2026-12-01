@@ -552,6 +552,7 @@ fn interrupted_state() -> LoopState {
         status: LoopStatus::Running,
         control: None,
         task_list_stop: None,
+        workspace_file_stop: None,
     }
 }
 

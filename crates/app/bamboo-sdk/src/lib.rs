@@ -17,6 +17,7 @@ pub mod agent;
 pub use agent::{
     inspect_loop, CountedLoopConfig, ExecuteRequestBuilder, LoopControlConfig, LoopControlReceipt,
     LoopStatusSnapshot, TaskListStop, TaskListStopObservation, TaskListStopOutcome, UpstreamRetry,
+    WorkspaceFileStop, WorkspaceFileStopObservation, WorkspaceFileStopOutcome,
 };
 pub use agent::{
     Agent, AgentBuilder, AgentHook, AgentHookPoint, HookPayload, HookResult, HookRunner,

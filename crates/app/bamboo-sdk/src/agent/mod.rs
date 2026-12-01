@@ -52,6 +52,8 @@ mod tools;
 mod approval_replay_tests;
 #[cfg(test)]
 mod counted_task_list_stop_tests;
+#[cfg(test)]
+mod counted_workspace_file_stop_tests;
 
 use std::sync::Arc;
 
@@ -60,6 +62,7 @@ pub use builder::AgentBuilder;
 pub use execute_request::{
     inspect_loop, CountedLoopConfig, ExecuteRequestBuilder, LoopControlConfig, LoopControlReceipt,
     LoopStatusSnapshot, TaskListStop, TaskListStopObservation, TaskListStopOutcome, UpstreamRetry,
+    WorkspaceFileStop, WorkspaceFileStopObservation, WorkspaceFileStopOutcome,
 };
 use tokio::sync::mpsc;
 
