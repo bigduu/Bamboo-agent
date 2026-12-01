@@ -128,7 +128,7 @@ pub(super) async fn maybe_handle_taskwrite(
     );
 
     if let Some(persistence) = &config.persistence {
-        if let Err(error) = persistence.save_runtime_control_plane(session).await {
+        if let Err(error) = persistence.save_task_plan(session).await {
             tracing::warn!(%session_id, %error, "failed to save Task control plane");
             reinitialize_task_context(task_context, session, session_id, false);
             return None;

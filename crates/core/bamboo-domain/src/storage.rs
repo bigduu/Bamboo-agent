@@ -22,6 +22,12 @@ pub struct RootActorRuntimeWrite {
     pub conversation_generation: crate::ConversationGenerationObservation,
 }
 
+/// Authority for a Task-only replacement made by a running Actor.
+pub enum TaskControlPlaneWriter<'a> {
+    Root(&'a RootActorRuntimeWrite),
+    Child(&'a ChildActorRuntimeWrite),
+}
+
 /// Process-local storage result. It is not serializable and is not itself a grant.
 /// The Host must retain the exact returned value; an HTTP caller supplies only
 /// a selector, never this object. Concrete storage checks its own private type.
@@ -1121,6 +1127,31 @@ pub trait Storage: Send + Sync {
         session_id: &str,
     ) -> std::io::Result<Option<Session>> {
         self.load_session(session_id).await
+    }
+
+    /// Load the Task view without requiring a full runtime or history read.
+    async fn load_task_control_plane(&self, session_id: &str) -> std::io::Result<Option<Session>> {
+        self.load_runtime_control_plane(session_id).await
+    }
+
+    fn supports_scoped_task_control_plane(&self) -> bool {
+        false
+    }
+
+    /// Apply only Task fields and publish under the same physical Session
+    /// guard. The optional writer still has to prove its current Actor lease.
+    async fn save_scoped_task_control_plane(
+        &self,
+        original: &Session,
+        updated: &Session,
+        writer: Option<TaskControlPlaneWriter<'_>>,
+        publish: Option<RootActorRuntimePublisher>,
+    ) -> std::io::Result<Option<Session>> {
+        let _ = (original, updated, writer, publish);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "storage backend does not support scoped Task commits",
+        ))
     }
 
     /// Prove a live Root with this birth token has no earlier lifetime.

@@ -384,6 +384,12 @@ pub trait RuntimeSessionPersistence: Send + Sync {
         self.save_runtime_session(session).await
     }
 
+    /// Persist a full replacement of this Session's Task list. A backend with
+    /// a Task-only writer may leave all other runtime fields in place.
+    async fn save_task_plan(&self, session: &mut Session) -> io::Result<()> {
+        self.save_runtime_control_plane(session).await
+    }
+
     /// Commit a status-only Task update in the executing Session against the
     /// exact plan it observed.
     /// Return the committed version, at least `minimum_version`. None means
@@ -967,6 +973,10 @@ impl<T: RuntimeSessionPersistence + ?Sized> RuntimeSessionPersistence for Arc<T>
 
     async fn save_runtime_control_plane(&self, session: &mut Session) -> io::Result<()> {
         (**self).save_runtime_control_plane(session).await
+    }
+
+    async fn save_task_plan(&self, session: &mut Session) -> io::Result<()> {
+        (**self).save_task_plan(session).await
     }
 
     async fn load_runtime_control_plane(&self, session_id: &str) -> io::Result<Option<Session>> {

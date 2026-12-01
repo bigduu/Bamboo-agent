@@ -859,7 +859,7 @@ async fn a_retained_copy_rollback_marker_cannot_remove_a_reset_root() {
     assert_conflict(
         fixture
             .store
-            .rollback_session_copy_transaction(&marker, &journal)
+            .rollback_session_copy_transaction(&marker, &journal, &())
             .await
             .unwrap_err(),
     );
@@ -1109,7 +1109,7 @@ async fn prepare_copy_rollback_phase(
         .await
         .unwrap();
     store
-        .prepare_session_copy_rollback_deletion(marker, journal)
+        .prepare_session_copy_rollback_deletion(marker, journal, &())
         .await
         .unwrap()
 }

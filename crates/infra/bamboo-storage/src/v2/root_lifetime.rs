@@ -179,7 +179,16 @@ impl SessionStoreV2 {
 
     /// Caller owns lifecycle + Task exclusivity. Publication is the logical
     /// deletion point: a crash before file/index removal cannot restore access.
+    #[cfg(test)]
     pub(super) async fn revoke_root_lifetime(&self, session_id: &str) -> io::Result<bool> {
+        self.revoke_root_lifetime_owned(session_id, &()).await
+    }
+
+    pub(super) async fn revoke_root_lifetime_owned(
+        &self,
+        session_id: &str,
+        guards: &(impl Clone + Send + Sync + 'static),
+    ) -> io::Result<bool> {
         let previous = self.root_revocation(session_id).await?;
         let birth = self.canonical_root_birth(session_id).await?;
         let Some(birth) = birth else {
@@ -197,7 +206,11 @@ impl SessionStoreV2 {
             revoked_through,
         })
         .map_err(|error| invalid(error.to_string()))?;
-        durable_atomic_write(&self.root_revocation_path(session_id), &bytes).await?;
+        let path = self.root_revocation_path(session_id);
+        super::owned_filesystem_job(guards, move || {
+            super::durable_atomic_write_blocking(&path, &bytes, |_| Ok(()))
+        })
+        .await?;
         Ok(true)
     }
 
@@ -367,7 +380,11 @@ impl SessionStoreV2 {
 
     /// A revoked directory may survive a crash after the revocation commit.
     /// Remove only that old publication while holding lifecycle/Task exclusivity.
-    pub(super) async fn remove_revoked_root_directory(&self, session_id: &str) -> io::Result<()> {
+    pub(super) async fn remove_revoked_root_directory(
+        &self,
+        session_id: &str,
+        guard: &(impl Clone + Send + Sync + 'static),
+    ) -> io::Result<()> {
         let Some(cutoff) = self.root_revocation(session_id).await? else {
             return Ok(());
         };
@@ -378,12 +395,7 @@ impl SessionStoreV2 {
         {
             return Err(invalid("cannot remove a live Root during recreation"));
         }
-        let directory = self.sessions_dir.join(session_id);
-        match fs::remove_dir_all(&directory).await {
-            Ok(()) => sync_parent_directory_entry(&directory).await,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
-        }
+        super::remove_session_directory_owned(self.sessions_dir.join(session_id), guard).await
     }
 
     pub(super) async fn recreate_ordinary_root(
@@ -403,7 +415,8 @@ impl SessionStoreV2 {
         self.recover_all_runtime_task_transactions_locked(&_task)
             .await?;
         self.recover_all_session_copy_transactions_locked().await?;
-        let index_guards = Arc::new((_lifecycle, _task));
+        let session_guard = self.acquire_session_maintenance_lock(session_id).await?;
+        let index_guards = Arc::new((session_guard, _task, _lifecycle));
         if self.root_revocation(session_id).await?.is_none() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -429,7 +442,8 @@ impl SessionStoreV2 {
         session.updated_at = session.created_at;
         let main_bytes = compact_main::serialize_main(&session)?;
         let runtime_bytes = serde_json::to_vec_pretty(&session).map_err(io::Error::other)?;
-        self.remove_revoked_root_directory(session_id).await?;
+        self.remove_revoked_root_directory(session_id, &index_guards)
+            .await?;
         let staging = self
             .bamboo_home_dir
             .join(format!(".root-recreation-{}", Uuid::new_v4()));
@@ -445,9 +459,7 @@ impl SessionStoreV2 {
             Self::write_staged_root_tool_proof(&staging, &session).await?;
             sync_directory(&staging).await?;
             self.maybe_fail_root_publication(RootPublicationFault::BeforePublish)?;
-            atomic_rename(&staging, &destination).await?;
-            sync_parent_directory_entry(&staging).await?;
-            sync_parent_directory_entry(&destination).await?;
+            super::rename_owned(&staging, &destination, &index_guards).await?;
             self.maybe_fail_root_publication(RootPublicationFault::BeforeIndex)?;
             self.repair_index_from_authoritative_session(
                 &session,

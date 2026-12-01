@@ -121,8 +121,10 @@ pub(crate) mod scoped_transport_expiry;
 mod session_archive;
 mod session_fork;
 mod session_status;
+mod task_session;
 mod task_status_update;
 pub use session_fork::SessionForkError;
+pub(crate) use task_session::task_targets_match;
 mod side_chat;
 pub use side_chat::{SideChatRunLease, SIDE_CHAT_CLEAR_EPOCH_KEY, SIDE_CHAT_MAX_RECORD_BYTES};
 #[cfg(test)]
@@ -531,6 +533,8 @@ struct RuntimeTaskTransactionWriteLease {
     file: std::fs::File,
 }
 
+type RuntimeTaskPairGuard = Arc<(Vec<SessionWriteGuard>, RuntimeTaskTransactionWriteGuard)>;
+
 impl Drop for RuntimeTaskTransactionWriteLease {
     fn drop(&mut self) {
         let _ = FileExt::unlock(&self.file);
@@ -628,8 +632,14 @@ struct SessionDeletionGuards {
 /// Keeps the just-published copy isolated from cross-process storage writers
 /// while the HTTP layer mirrors it into process-local projections.
 pub struct SessionCopyProjectionGuard {
-    _claim: Arc<(SessionLifecycleWriteGuard, RuntimeTaskTransactionWriteGuard)>,
+    _claim: SessionCopyClaim,
 }
+
+type SessionCopyClaim = Arc<(
+    Vec<SessionWriteGuard>,
+    RuntimeTaskTransactionWriteGuard,
+    SessionLifecycleWriteGuard,
+)>;
 
 fn reject_incompatible_session_write(session: &Session) -> io::Result<()> {
     session.check_execution_compatibility().map_err(|error| {
@@ -2827,6 +2837,19 @@ impl SessionStoreV2 {
             .await
     }
 
+    async fn acquire_session_maintenance_locks(
+        &self,
+        mut ids: Vec<&str>,
+    ) -> io::Result<Vec<SessionWriteGuard>> {
+        ids.sort_unstable();
+        ids.dedup();
+        let mut guards = Vec::with_capacity(ids.len());
+        for id in ids {
+            guards.push(self.acquire_session_maintenance_lock(id).await?);
+        }
+        Ok(guards)
+    }
+
     async fn try_acquire_session_maintenance_lock(
         &self,
         session_id: &str,
@@ -4888,21 +4911,48 @@ impl SessionStoreV2 {
         Ok(journal)
     }
 
+    #[cfg(test)]
     async fn write_runtime_task_journal(
         &self,
         journal: &RuntimeTaskTransactionJournal,
+    ) -> io::Result<PathBuf> {
+        self.write_runtime_task_journal_owned(journal, &()).await
+    }
+
+    async fn write_runtime_task_journal_owned(
+        &self,
+        journal: &RuntimeTaskTransactionJournal,
+        guard: &(impl Clone + Send + Sync + 'static),
     ) -> io::Result<PathBuf> {
         let dir = self.ensure_runtime_task_transaction_dir().await?;
         let path = dir.join(format!("{}.json", journal.transaction_id));
         let bytes = serde_json::to_vec(journal)
             .map_err(|error| other_io_error(format!("serialize Task undo journal: {error}")))?;
-        durable_atomic_write(&path, &bytes).await?;
+        let target = path.clone();
+        owned_filesystem_job(guard, move || {
+            durable_atomic_write_blocking(&target, &bytes, |_| Ok(()))
+        })
+        .await?;
         self.record_runtime_task_durability_event(RuntimeTaskDurabilityEvent::JournalPublished);
         Ok(path)
     }
 
-    async fn remove_runtime_task_journal(&self, path: &Path) -> io::Result<()> {
-        durable_deactivate_recovery_marker(path).await?;
+    async fn remove_runtime_task_journal_owned(
+        &self,
+        path: &Path,
+        guard: &(impl Clone + Send + Sync + 'static),
+    ) -> io::Result<()> {
+        let path = path.to_path_buf();
+        owned_filesystem_job(guard, move || {
+            let tombstone = path.with_extension(format!("removed.{}", Uuid::new_v4()));
+            atomic_rename_blocking(&path, &tombstone)?;
+            sync_parent_directory_entry_blocking(&tombstone)?;
+            if std::fs::remove_file(&tombstone).is_ok() {
+                let _ = sync_parent_directory_entry_blocking(&tombstone);
+            }
+            Ok(())
+        })
+        .await?;
         self.record_runtime_task_durability_event(RuntimeTaskDurabilityEvent::JournalDeactivated);
         Ok(())
     }
@@ -4910,12 +4960,13 @@ impl SessionStoreV2 {
     async fn remove_runtime_task_journal_family(
         &self,
         journal: &RuntimeTaskTransactionJournal,
+        guard: &RuntimeTaskPairGuard,
     ) -> io::Result<()> {
         let dir = self.runtime_task_transaction_dir();
         for extension in ["json", "committing", "committed"] {
             let path = dir.join(format!("{}.{}", journal.transaction_id, extension));
             match fs::try_exists(&path).await {
-                Ok(true) => self.remove_runtime_task_journal(&path).await?,
+                Ok(true) => self.remove_runtime_task_journal_owned(&path, guard).await?,
                 Ok(false) => {}
                 Err(error) => return Err(error),
             }
@@ -4931,26 +4982,27 @@ impl SessionStoreV2 {
     async fn finalize_runtime_task_journal(
         &self,
         path: &Path,
+        guard: &RuntimeTaskPairGuard,
     ) -> Result<(), RuntimeTaskJournalFinalizeError> {
         self.maybe_fail_runtime_task_transaction(RuntimeTaskTransactionFault::JournalRemove)
             .map_err(RuntimeTaskJournalFinalizeError::Rollback)?;
 
-        let committing = path.with_extension("committing");
-        atomic_rename(path, &committing)
-            .await
-            .map_err(RuntimeTaskJournalFinalizeError::Rollback)?;
-        sync_parent_directory_entry(&committing)
-            .await
-            .map_err(RuntimeTaskJournalFinalizeError::Rollback)?;
-
-        let committed = path.with_extension("committed");
-        atomic_rename(&committing, &committed)
-            .await
-            .map_err(RuntimeTaskJournalFinalizeError::Rollback)?;
-        sync_parent_directory_entry(&committed)
-            .await
-            .map_err(RuntimeTaskJournalFinalizeError::RecoveryRequired)?;
-        self.remove_runtime_task_journal(&committed)
+        use RuntimeTaskJournalFinalizeError::{RecoveryRequired, Rollback};
+        let path = path.to_path_buf();
+        let guard_for_rename = guard.clone();
+        let committed = tokio::task::spawn_blocking(move || {
+            let _guard = guard_for_rename;
+            let committing = path.with_extension("committing");
+            atomic_rename_blocking(&path, &committing).map_err(Rollback)?;
+            sync_parent_directory_entry_blocking(&committing).map_err(Rollback)?;
+            let committed = path.with_extension("committed");
+            atomic_rename_blocking(&committing, &committed).map_err(Rollback)?;
+            sync_parent_directory_entry_blocking(&committed).map_err(RecoveryRequired)?;
+            Ok(committed)
+        })
+        .await
+        .map_err(|error| RecoveryRequired(io::Error::other(error)))??;
+        self.remove_runtime_task_journal_owned(&committed, guard)
             .await
             .map_err(RuntimeTaskJournalFinalizeError::RecoveryRequired)
     }
@@ -4989,7 +5041,7 @@ impl SessionStoreV2 {
         &self,
         prepared: &(PathBuf, Session),
         fault: RuntimeTaskTransactionFault,
-        guard: &RuntimeTaskTransactionWriteGuard,
+        guard: &(impl Clone + Send + Sync + 'static),
     ) -> io::Result<()> {
         self.maybe_fail_runtime_task_transaction(fault)?;
         let (abs_dir, current) = prepared;
@@ -5013,7 +5065,7 @@ impl SessionStoreV2 {
     async fn rollback_runtime_task_journal(
         &self,
         journal: &RuntimeTaskTransactionJournal,
-        guard: &RuntimeTaskTransactionWriteGuard,
+        guard: &(impl Clone + Send + Sync + 'static),
     ) -> io::Result<()> {
         // Preflight the entire undo before either publication. A guard only
         // inside each physical write would still permit a partial rollback.
@@ -5063,9 +5115,17 @@ impl SessionStoreV2 {
             )
         })?;
         if state != RuntimeTaskJournalMarkerState::Committed {
-            self.rollback_runtime_task_journal(journal, guard).await?;
+            let guard = self
+                .lock_task_pair_sessions(
+                    &journal.first.session_id,
+                    &journal.second.session_id,
+                    guard,
+                )
+                .await?;
+            self.rollback_runtime_task_journal(journal, &guard).await?;
+            return self.remove_runtime_task_journal_owned(path, &guard).await;
         }
-        self.remove_runtime_task_journal(path).await
+        self.remove_runtime_task_journal_owned(path, guard).await
     }
 
     async fn recover_all_runtime_task_transactions_locked(
@@ -5216,6 +5276,7 @@ impl SessionStoreV2 {
         &self,
         marker_path: &Path,
         journal: &SessionCopyTransactionJournal,
+        guard: &(impl Clone + Send + Sync + 'static),
     ) -> io::Result<PathBuf> {
         let state = SessionCopyJournalMarkerState::from_path(marker_path).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidData, "invalid copy rollback marker")
@@ -5308,31 +5369,36 @@ impl SessionStoreV2 {
             // Failure to durably hide a verified target stops before rename or
             // deletion. An in-memory-only removal is not a recovery boundary.
             let target_id = journal.target_id.clone();
-            self.update_index_entry(&journal.target_id, None, move |row| {
-                if let Some(entry) = row.as_ref() {
-                    let canonical = entry.kind == SessionKind::Root
-                        && entry.rel_path == Self::root_rel_path(&target_id)
-                        && (entry.root_session_id.is_empty() || entry.root_session_id == target_id);
-                    if target_exists
-                        && (!canonical
-                            || target_created_at.is_some_and(|birth| birth != entry.created_at))
-                    {
-                        return Err(other_io_error(
-                            "copy rollback target index identity changed",
-                        ));
+            self.update_index_entry(
+                &journal.target_id,
+                Some(Arc::new(guard.clone())),
+                move |row| {
+                    if let Some(entry) = row.as_ref() {
+                        let canonical = entry.kind == SessionKind::Root
+                            && entry.rel_path == Self::root_rel_path(&target_id)
+                            && (entry.root_session_id.is_empty()
+                                || entry.root_session_id == target_id);
+                        if target_exists
+                            && (!canonical
+                                || target_created_at.is_some_and(|birth| birth != entry.created_at))
+                        {
+                            return Err(other_io_error(
+                                "copy rollback target index identity changed",
+                            ));
+                        }
+                        if canonical {
+                            *row = None;
+                        }
                     }
-                    if canonical {
-                        *row = None;
-                    }
-                }
-                Ok(())
-            })
+                    Ok(())
+                },
+            )
             .await?;
             if target_exists {
                 // The UUID staging path was absent under lifecycle EX + Task
                 // EX. Never overwrite existing staging; that branch above owns
                 // only its payload and preserves any current canonical Root.
-                atomic_rename(&target_dir, &staging_dir).await?;
+                rename_owned(&target_dir, &staging_dir, guard).await?;
             }
         } else if !target_exists {
             // Prepared staging also covers a prepublication failure or a crash
@@ -5371,9 +5437,10 @@ impl SessionStoreV2 {
         &self,
         marker_path: &Path,
         journal: &SessionCopyTransactionJournal,
+        guard: &(impl Clone + Send + Sync + 'static),
     ) -> io::Result<()> {
         let staging_dir = self
-            .prepare_session_copy_rollback_deletion(marker_path, journal)
+            .prepare_session_copy_rollback_deletion(marker_path, journal, guard)
             .await?;
         // The durable Deleting marker owns only this UUID staging path. Partial
         // recursive cleanup can remove Main/runtime without losing ownership.
@@ -5396,6 +5463,10 @@ impl SessionStoreV2 {
                 "invalid session copy journal marker extension",
             )
         })?;
+        let guard = Arc::new(
+            self.acquire_session_maintenance_lock(&journal.target_id)
+                .await?,
+        );
         if state == SessionCopyJournalMarkerState::Committed {
             let target_dir = self.sessions_dir.join(&journal.target_id);
             let target = self
@@ -5425,14 +5496,14 @@ impl SessionStoreV2 {
                 Self::root_rel_path(&target.id),
                 false,
                 Some(has_attachments),
-                None,
+                Some(guard.clone()),
             )
             .await?;
             let (revision_path, revision) = self.publish_search_revision(&target_dir).await?;
             self.search_index_queue
                 .enqueue_upsert(&target, revision_path, revision);
         } else {
-            self.rollback_session_copy_transaction(path, journal)
+            self.rollback_session_copy_transaction(path, journal, &guard)
                 .await?;
         }
         self.remove_session_copy_journal_family(journal).await
@@ -5538,12 +5609,15 @@ impl SessionStoreV2 {
         _path: &Path,
         journal: &RuntimeTaskTransactionJournal,
         primary: io::Error,
-        guard: &RuntimeTaskTransactionWriteGuard,
+        guard: &RuntimeTaskPairGuard,
     ) -> io::Result<()> {
         let primary_kind = primary.kind();
         let primary_message = primary.to_string();
         match self.rollback_runtime_task_journal(journal, guard).await {
-            Ok(()) => match self.remove_runtime_task_journal_family(journal).await {
+            Ok(()) => match self
+                .remove_runtime_task_journal_family(journal, guard)
+                .await
+            {
                 Ok(()) => {
                     self.runtime_task_recovery_required
                         .store(false, Ordering::Release);
@@ -5572,39 +5646,40 @@ impl SessionStoreV2 {
         }
     }
 
-    /// Assess canonical Main and retained runtime under the caller's existing
-    /// exclusive Task guard. Keep the side-only snapshot as the narrow commit
+    /// Assess canonical Main and retained runtime under the caller's Session
+    /// guard. Keep the side-only snapshot as the narrow commit
     /// source: reading history for this fence must not copy it into Task state
     /// or change a compatible legacy sidecar's behavior-stamp encoding.
-    async fn validate_runtime_task_execution_contract(&self, current: &Session) -> io::Result<()> {
+    async fn validate_runtime_task_execution_contract(
+        &self,
+        current: &Session,
+    ) -> io::Result<(PathBuf, Session)> {
         validate_task_status_update_base(&current.id, Some(current))?;
         reject_incompatible_session_write(current)?;
         let rel = self.resolve_rel_path(&current.id).await.ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "Task target has no canonical path")
         })?;
         let (kind, root_id) = Self::copy_source_identity_from_rel(&current.id, &rel)?;
-        // The public admission reader would reenter the Task shared lock.
+        let directory = self.abs_path_from_rel(&rel);
         let durable = self
-            .load_session_from_dir_strict(
-                &self.abs_path_from_rel(&rel),
-                &current.id,
-                kind,
-                &root_id,
-            )
+            .load_session_from_dir_strict_view(&directory, &current.id, kind, &root_id, true)
             .await?
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "Task target has no live Main")
             })?;
         reject_incompatible_session_write(&durable)?;
-        reject_conversation_generation_change(current, &durable)
+        reject_conversation_generation_change(current, &durable)?;
+        Ok((directory, durable))
     }
 
     async fn save_runtime_task_control_plane_if_matches(
         &self,
         original: &Session,
         updated: &Session,
-        guards: &Arc<DefaultWriterGuards>,
-    ) -> io::Result<bool> {
+        guard: &Arc<SessionWriteGuard>,
+        proof: Option<task_session::TaskActorProof>,
+        publish: Option<bamboo_domain::RootActorRuntimePublisher>,
+    ) -> io::Result<Option<Session>> {
         validate_session_id(&original.id)?;
         validate_session_id(&updated.id)?;
         if original.id != updated.id {
@@ -5633,26 +5708,36 @@ impl SessionStoreV2 {
             .load_runtime_control_plane_unchecked(&original.id)
             .await?
         else {
-            return Ok(false);
+            return Ok(None);
         };
-        self.validate_runtime_task_execution_contract(&current)
+        if current.id != original.id {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Task snapshot does not match its Session ID",
+            ));
+        }
+        let (directory, canonical) = self
+            .validate_runtime_task_execution_contract(&current)
             .await?;
-        self.validate_root_context_for_save(&current).await?;
         reject_conversation_generation_change(original, &current)?;
-        if current.authority_identity != original.authority_identity
+        if !task_targets_match(original, &canonical)?
             || current.supervisor_management != original.supervisor_management
             || !Self::runtime_task_owned_snapshot_matches(&current, original)?
         {
-            return Ok(false);
+            return Ok(None);
         }
-        let committed = Self::apply_unowned_task_update(&current, updated)?;
-        self.write_existing_runtime_sidecar_durable_unchecked(
-            &committed,
-            RuntimeTaskDurabilityEvent::SingleUpdatedSidecarPublished,
-            guards,
+        let mut committed = Self::apply_unowned_task_update(&current, updated)?;
+        if let Some(root) = proof.as_ref().and_then(task_session::TaskActorProof::root) {
+            Self::adopt_managed_task_blocker(&mut committed, Some(&current), Some(root));
+        }
+        self.write_runtime_sidecar_durable_with_proof(
+            &directory, &committed, guard, proof, publish,
         )
         .await?;
-        Ok(true)
+        self.record_runtime_task_durability_event(
+            RuntimeTaskDurabilityEvent::SingleUpdatedSidecarPublished,
+        );
+        Ok(Some(committed))
     }
 
     async fn save_runtime_task_pair_transaction(
@@ -5710,6 +5795,9 @@ impl SessionStoreV2 {
                 "paired Task updates must publish identical Task lists/generations",
             ));
         }
+        let guard = &self
+            .lock_task_pair_sessions(&first_original.id, &second_original.id, guard)
+            .await?;
         // This is the final CAS boundary. Different LockedSessionStore
         // instances have independent lexical mutexes, so both may stage from
         // the same generation before either reaches this storage transaction.
@@ -5791,7 +5879,9 @@ impl SessionStoreV2 {
                     .and_then(|metadata| metadata.managed_task_blocker.clone()),
             },
         };
-        let journal_path = self.write_runtime_task_journal(&journal).await?;
+        let journal_path = self
+            .write_runtime_task_journal_owned(&journal, guard)
+            .await?;
         self.runtime_task_recovery_required
             .store(true, Ordering::Release);
 
@@ -5843,7 +5933,10 @@ impl SessionStoreV2 {
                 .map(|()| true);
         }
 
-        match self.finalize_runtime_task_journal(&journal_path).await {
+        match self
+            .finalize_runtime_task_journal(&journal_path, guard)
+            .await
+        {
             Ok(()) => {}
             Err(RuntimeTaskJournalFinalizeError::Rollback(error)) => {
                 return self
@@ -6077,6 +6170,18 @@ impl SessionStoreV2 {
         session: &Session,
         guard: &(impl Clone + Send + Sync + 'static),
     ) -> io::Result<()> {
+        self.write_runtime_sidecar_durable_with_proof(abs_dir, session, guard, None, None)
+            .await
+    }
+
+    async fn write_runtime_sidecar_durable_with_proof(
+        &self,
+        abs_dir: &Path,
+        session: &Session,
+        guard: &(impl Clone + Send + Sync + 'static),
+        proof: Option<task_session::TaskActorProof>,
+        publish: Option<bamboo_domain::RootActorRuntimePublisher>,
+    ) -> io::Result<()> {
         reject_incompatible_session_write(session)?;
         self.validate_root_context_for_save(session).await?;
         let path = abs_dir.join(RUNTIME_SIDECAR_FILE);
@@ -6088,13 +6193,26 @@ impl SessionStoreV2 {
         let hook = self.task_write_hook.lock().unwrap().clone();
         tokio::task::spawn_blocking(move || {
             let _task_guard = guard;
-            durable_atomic_write_blocking(&path, &bytes, |_phase| {
+            durable_atomic_write_blocking(&path, &bytes, |phase| {
                 #[cfg(test)]
                 if let Some(hook) = hook.as_ref() {
-                    hook.visit(&path, _phase)?;
+                    hook.visit(&path, phase)?;
+                }
+                if phase == DurableWritePhase::BeforeReplace {
+                    if let Some(proof) = proof.as_ref() {
+                        proof.validate(&snapshot)?;
+                    }
                 }
                 Ok(())
-            })
+            })?;
+            if let Some(publish) = publish {
+                if let Some(proof) = proof {
+                    publish(&proof.current()?);
+                } else {
+                    publish(&snapshot);
+                }
+            }
+            Ok(())
         })
         .await
         .map_err(|error| other_io_error(format!("join Task runtime publication job: {error}")))?
@@ -6688,8 +6806,8 @@ impl SessionStoreV2 {
     /// The caller must serialize the source with the ordinary per-session
     /// persistence lock before invoking this method. The lifecycle write lock
     /// prevents a concurrent delete/rebuild from racing the source attachment
-    /// snapshot or observing the private staging directory; the exclusive
-    /// runtime/task lock also freezes cross-process writers. The fully written
+    /// snapshot or observing the private staging directory. The source and
+    /// target Session locks also exclude scoped Task writers. The fully written
     /// directory is renamed into place before the index entry is published;
     /// any pre-commit error removes every target artifact and index projection.
     /// Once the durable committed marker is published, recovery completes the
@@ -6746,13 +6864,14 @@ impl SessionStoreV2 {
         }
 
         let _lifecycle = self.lock_session_lifecycle_exclusive().await?;
-        // Ordinary full/runtime saves hold the shared form of this lock. The
-        // exclusive claim freezes every cross-process source writer while we
-        // read session.json/runtime.json and copy referenced attachments.
         let _runtime_task = self.lock_runtime_task_transaction_exclusive().await?;
         self.recover_all_runtime_task_transactions_locked(&_runtime_task)
             .await?;
         self.recover_all_session_copy_transactions_locked().await?;
+        let sessions = self
+            .acquire_session_maintenance_locks(vec![source_id, new_id])
+            .await?;
+        let index_guards = Arc::new((sessions, _runtime_task, _lifecycle));
         let Some(source_rel) = self.resolve_rel_path(source_id).await else {
             return Ok(None);
         };
@@ -6826,13 +6945,14 @@ impl SessionStoreV2 {
                 &copied,
                 &main_bytes,
                 retained_attachments.as_ref(),
+                &index_guards,
             )
             .await
         {
             Ok(has_attachments) => has_attachments,
             Err(error) => {
                 return Err(self
-                    .rollback_session_copy_error(&journal_path, &journal, error)
+                    .rollback_session_copy_error(&journal_path, &journal, error, &index_guards)
                     .await
                     .into());
             }
@@ -6842,7 +6962,7 @@ impl SessionStoreV2 {
                 Ok(revision) => revision,
                 Err(error) => {
                     return Err(self
-                        .rollback_session_copy_error(&journal_path, &journal, error)
+                        .rollback_session_copy_error(&journal_path, &journal, error, &index_guards)
                         .await
                         .into());
                 }
@@ -6850,20 +6970,20 @@ impl SessionStoreV2 {
         let committing = journal_path.with_extension("committing");
         if let Err(error) = atomic_rename(&journal_path, &committing).await {
             return Err(self
-                .rollback_session_copy_error(&journal_path, &journal, error)
+                .rollback_session_copy_error(&journal_path, &journal, error, &index_guards)
                 .await
                 .into());
         }
         if let Err(error) = sync_parent_directory_entry(&committing).await {
             return Err(self
-                .rollback_session_copy_error(&committing, &journal, error)
+                .rollback_session_copy_error(&committing, &journal, error, &index_guards)
                 .await
                 .into());
         }
         let committed = journal_path.with_extension("committed");
         if let Err(error) = atomic_rename(&committing, &committed).await {
             return Err(self
-                .rollback_session_copy_error(&committing, &journal, error)
+                .rollback_session_copy_error(&committing, &journal, error, &index_guards)
                 .await
                 .into());
         }
@@ -6872,11 +6992,10 @@ impl SessionStoreV2 {
             // directory is synchronized. Do not acknowledge a copy whose
             // recovery decision could revert to `.committing` after power loss.
             return Err(self
-                .rollback_session_copy_error(&committed, &journal, error)
+                .rollback_session_copy_error(&committed, &journal, error, &index_guards)
                 .await
                 .into());
         }
-        let index_guards = Arc::new((_lifecycle, _runtime_task));
         // Only a durable committed marker may precede public index visibility.
         // A crash from here is completed by startup recovery; while this call
         // remains alive, any publication error is synchronously rolled back.
@@ -6891,7 +7010,7 @@ impl SessionStoreV2 {
             .await
         {
             return Err(self
-                .rollback_session_copy_error(&committed, &journal, error)
+                .rollback_session_copy_error(&committed, &journal, error, &index_guards)
                 .await
                 .into());
         }
@@ -6912,6 +7031,7 @@ impl SessionStoreV2 {
         )))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn write_copied_session(
         &self,
         source_dir: &Path,
@@ -6920,6 +7040,7 @@ impl SessionStoreV2 {
         copied: &Session,
         main_bytes: &[u8],
         retained_attachments: Option<&HashSet<String>>,
+        guard: &SessionCopyClaim,
     ) -> io::Result<bool> {
         fs::create_dir(staging_dir).await?;
         fs::create_dir(staging_dir.join("children")).await?;
@@ -6962,11 +7083,7 @@ impl SessionStoreV2 {
         // Flush the staging directory after its children/attachments are all
         // complete, before its name is published under `sessions/`.
         sync_parent_directory_entry(&staging_dir.join("session.json")).await?;
-        atomic_rename(staging_dir, target_dir).await?;
-        // This rename crosses from `$BAMBOO_HOME` into `sessions/`: both
-        // directory entries must be synchronized before publishing the target.
-        sync_parent_directory_entry(staging_dir).await?;
-        sync_parent_directory_entry(target_dir).await?;
+        rename_owned(staging_dir, target_dir, guard).await?;
         Ok(has_attachments)
     }
 
@@ -6975,6 +7092,7 @@ impl SessionStoreV2 {
         marker_path: &Path,
         journal: &SessionCopyTransactionJournal,
         primary: io::Error,
+        guard: &SessionCopyClaim,
     ) -> io::Error {
         let primary_kind = primary.kind();
         let primary_message = primary.to_string();
@@ -7000,7 +7118,7 @@ impl SessionStoreV2 {
             }
         }
         match self
-            .rollback_session_copy_transaction(&rollback_marker, journal)
+            .rollback_session_copy_transaction(&rollback_marker, journal, guard)
             .await
         {
             Ok(()) => match self.remove_session_copy_journal_family(journal).await {
@@ -7389,6 +7507,7 @@ impl SessionStoreV2 {
             // Revoke canonical Roots before removing the tree, including Roots
             // omitted by this process's stale index. Preserve the revocations
             // outside sessions/: stale writers may survive this development reset.
+            let mut root_ids = Vec::new();
             match fs::read_dir(&self.sessions_dir).await {
                 Ok(mut roots) => {
                     while let Some(root) = roots.next_entry().await? {
@@ -7398,7 +7517,7 @@ impl SessionStoreV2 {
                                 // lifecycle/Task guards, including unindexed Children.
                                 candidates.push(id.to_owned());
                                 candidates.extend(self.canonical_root_child_ids(id).await?);
-                                self.revoke_root_lifetime(id).await?;
+                                root_ids.push(id.to_owned());
                             }
                         }
                     }
@@ -7406,11 +7525,14 @@ impl SessionStoreV2 {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
-            match fs::remove_dir_all(&self.sessions_dir).await {
-                Ok(()) => sync_parent_directory_entry(&self.sessions_dir).await?,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
+            let sessions = self
+                .acquire_session_maintenance_locks(candidates.iter().map(String::as_str).collect())
+                .await?;
+            let guards = Arc::new((sessions, _runtime_task, _lifecycle));
+            for id in root_ids {
+                self.revoke_root_lifetime_owned(&id, &guards).await?;
             }
+            remove_session_directory_owned(self.sessions_dir.clone(), &guards).await?;
             fs::create_dir_all(&self.sessions_dir).await?;
             sync_parent_directory_entry(&self.sessions_dir).await?;
 
@@ -7419,7 +7541,7 @@ impl SessionStoreV2 {
             let _guards = self
                 .update_index(move |index| {
                     *index = SessionsIndex::empty();
-                    Ok((_lifecycle, _runtime_task))
+                    Ok(guards)
                 })
                 .await?;
             for (session_id, revision_path) in deleted_search_sources {
@@ -7550,10 +7672,12 @@ impl SessionStoreV2 {
         directory: &Path,
         guards: &Arc<SessionDeletionGuards>,
         tree: &Arc<ActorTreeWriteGuard>,
+        session: &Arc<SessionWriteGuard>,
     ) -> io::Result<()> {
         let directory = directory.to_path_buf();
         let guards = Arc::clone(guards);
         let tree = Arc::clone(tree);
+        let session = Arc::clone(session);
         #[cfg(test)]
         let hook = self.child_delete_hook.lock().unwrap().clone();
         tokio::task::spawn_blocking(move || {
@@ -7561,6 +7685,7 @@ impl SessionStoreV2 {
             // Retain the acquired guards until this physical removal ends.
             let _guards = guards;
             let _tree = tree;
+            let _session = session;
             #[cfg(test)]
             let _finished = hook.as_ref().map(|hook| hook.enter());
             std::fs::remove_dir_all(directory)
@@ -7598,19 +7723,19 @@ impl SessionStoreV2 {
                     "refusing to delete pinned session without force",
                 ));
             }
-            if !self.revoke_root_lifetime(session_id).await? {
+            let children = self.canonical_root_child_ids(session_id).await?;
+            let mut ids = children.iter().map(String::as_str).collect::<Vec<_>>();
+            ids.push(session_id);
+            let sessions = self.acquire_session_maintenance_locks(ids).await?;
+            let scoped = Arc::new((sessions, guards.clone()));
+            if !self.revoke_root_lifetime_owned(session_id, &scoped).await? {
                 return Err(other_io_error(
                     "cannot revoke Root without canonical birth evidence",
                 ));
             }
-            let directory = self.sessions_dir.join(session_id);
-            match fs::remove_dir_all(&directory).await {
-                Ok(()) => sync_parent_directory_entry(&directory).await?,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
+            remove_session_directory_owned(self.sessions_dir.join(session_id), &scoped).await?;
             let target_id = session_id.to_owned();
-            let index_guards = guards.clone();
+            let index_guards = scoped;
             let (removed, _guards) = self
                 .update_index(move |index| {
                     let removed = index
@@ -7646,6 +7771,7 @@ impl SessionStoreV2 {
 
         match entry.kind {
             SessionKind::Child => {
+                let session = Arc::new(self.acquire_session_maintenance_lock(session_id).await?);
                 let tree = Arc::new(
                     self.acquire_actor_tree_write_guard(&entry.root_session_id)
                         .await?,
@@ -7664,10 +7790,12 @@ impl SessionStoreV2 {
                 )
                 .await?;
                 let abs_dir = self.abs_path_from_rel(&entry.rel_path);
-                let _ = self.remove_child_directory(&abs_dir, guards, &tree).await;
+                let _ = self
+                    .remove_child_directory(&abs_dir, guards, &tree, &session)
+                    .await;
                 self.update_index_entry(
                     session_id,
-                    Some(Arc::new((guards.clone(), tree))),
+                    Some(Arc::new((session, tree, guards.clone()))),
                     |row| {
                         *row = None;
                         Ok(())
@@ -7823,6 +7951,61 @@ async fn sync_parent_directory_entry(path: &Path) -> io::Result<()> {
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
     sync_directory(parent).await
+}
+
+fn sync_parent_directory_entry_blocking(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let parent = path
+            .parent()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
+        std::fs::File::open(parent)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+async fn owned_filesystem_job<T: Send + 'static>(
+    guard: &(impl Clone + Send + Sync + 'static),
+    operation: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    let guard = guard.clone();
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        operation()
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
+async fn rename_owned(
+    from: &Path,
+    to: &Path,
+    guard: &(impl Clone + Send + Sync + 'static),
+) -> io::Result<()> {
+    let from = from.to_path_buf();
+    let to = to.to_path_buf();
+    owned_filesystem_job(guard, move || {
+        atomic_rename_blocking(&from, &to)?;
+        if from.parent() != to.parent() {
+            sync_parent_directory_entry_blocking(&from)?;
+        }
+        sync_parent_directory_entry_blocking(&to)
+    })
+    .await
+}
+
+async fn remove_session_directory_owned(
+    directory: PathBuf,
+    guard: &(impl Clone + Send + Sync + 'static),
+) -> io::Result<()> {
+    owned_filesystem_job(guard, move || match std::fs::remove_dir_all(&directory) {
+        Ok(()) => sync_parent_directory_entry_blocking(&directory),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    })
+    .await
 }
 
 async fn durable_copy_file(source: &Path, target: &Path) -> io::Result<u64> {
@@ -9872,6 +10055,25 @@ impl Storage for SessionStoreV2 {
         self.load_runtime_control_plane_unchecked(session_id).await
     }
 
+    async fn load_task_control_plane(&self, session_id: &str) -> io::Result<Option<Session>> {
+        self.load_scoped_task_session(session_id).await
+    }
+
+    fn supports_scoped_task_control_plane(&self) -> bool {
+        true
+    }
+
+    async fn save_scoped_task_control_plane(
+        &self,
+        original: &Session,
+        updated: &Session,
+        writer: Option<bamboo_domain::TaskControlPlaneWriter<'_>>,
+        publish: Option<bamboo_domain::RootActorRuntimePublisher>,
+    ) -> io::Result<Option<Session>> {
+        self.commit_scoped_task_session(original, updated, writer, publish)
+            .await
+    }
+
     async fn first_root_lifetime_matches(
         &self,
         session_id: &str,
@@ -9911,28 +10113,10 @@ impl Storage for SessionStoreV2 {
         original: &Session,
         updated: &Session,
     ) -> io::Result<bool> {
-        validate_session_id(&original.id)?;
-        let lifecycle = self.lock_default_writer_lifecycle().await?;
-        let task = match self.lock_runtime_task_sidecar_shared().await {
-            Ok(task) => task,
-            Err(error) => {
-                if self.runtime_task_journal_paths().await?.is_empty() {
-                    return Err(error);
-                }
-                {
-                    let exclusive = self.lock_runtime_task_transaction_exclusive().await?;
-                    self.recover_all_runtime_task_transactions_locked(&exclusive)
-                        .await?;
-                }
-                self.lock_runtime_task_sidecar_shared().await?
-            }
-        };
-        let writer = self
-            .acquire_session_write_lock(&original.id, SaveKind::Runtime)
-            .await?;
-        let guards = DefaultWriterGuards::shared(lifecycle, task, writer);
-        self.save_runtime_task_control_plane_if_matches(original, updated, &guards)
-            .await
+        Ok(self
+            .commit_scoped_task_session(original, updated, None, None)
+            .await?
+            .is_some())
     }
 
     async fn save_task_control_planes_atomically(

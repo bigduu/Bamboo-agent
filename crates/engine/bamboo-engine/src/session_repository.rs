@@ -92,6 +92,27 @@ impl SessionRepository {
         }
     }
 
+    fn publish_task_control_plane(&self, saved: &Session) {
+        if let Some(cached) = self.cache.get(&saved.id) {
+            cached.update(|cached| {
+                if cached.created_at != saved.created_at {
+                    return;
+                }
+                adopt_task_control_plane(cached, saved);
+                let blocker = saved
+                    .runtime_metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.managed_task_blocker.clone());
+                if blocker.is_some() || cached.runtime_metadata.is_some() {
+                    cached
+                        .runtime_metadata
+                        .get_or_insert_with(Default::default)
+                        .managed_task_blocker = blocker;
+                }
+            });
+        }
+    }
+
     fn with_root_inbox_selection(
         &self,
         selection: RootInboxSelection,
@@ -521,6 +542,29 @@ impl SessionRepository {
         }
     }
 
+    pub async fn load_task_list(
+        &self,
+        session_id: &str,
+    ) -> Option<(Option<bamboo_domain::TaskList>, u64)> {
+        let task_list = |session: &Session| {
+            let version = session
+                .task_list_version_meta()
+                .and_then(|version| version.parse().ok())
+                .unwrap_or(0);
+            (session.task_list.clone(), version)
+        };
+        if let Some(cached) = self.cache.get(session_id) {
+            return Some(task_list(&cached.read()));
+        }
+        self.storage
+            .load_task_control_plane(session_id)
+            .await
+            .ok()
+            .flatten()
+            .as_ref()
+            .map(task_list)
+    }
+
     /// Like [`load`](Self::load), but surfaces storage errors instead of
     /// swallowing them to `None`. Cache hit short-circuits; a storage hit
     /// back-fills the cache.
@@ -733,7 +777,7 @@ impl SessionRepository {
     }
 
     async fn refresh_cached_task_control_plane(&self, session_id: &str) {
-        match self.storage.load_runtime_control_plane(session_id).await {
+        match self.storage.load_task_control_plane(session_id).await {
             Ok(Some(durable)) => {
                 if let Some(cached) = self.cache.get(session_id) {
                     cached.update(|cached| adopt_task_control_plane(cached, &durable));
@@ -1004,6 +1048,18 @@ impl bamboo_domain::RuntimeSessionPersistence for SessionRepository {
             .await
     }
 
+    async fn save_task_plan(&self, session: &mut Session) -> std::io::Result<()> {
+        self.persistence
+            .save_task_plan_and_publish(session, |saved| {
+                if self.storage.supports_scoped_task_control_plane() {
+                    self.publish_task_control_plane(saved);
+                } else {
+                    self.publish_runtime_control_plane(saved);
+                }
+            })
+            .await
+    }
+
     async fn commit_task_status_updates(
         &self,
         expected: &Session,
@@ -1012,7 +1068,11 @@ impl bamboo_domain::RuntimeSessionPersistence for SessionRepository {
     ) -> std::io::Result<Option<u64>> {
         self.persistence
             .commit_task_status_updates_and_publish(expected, task_list, minimum_version, |local| {
-                self.publish_runtime_control_plane(local);
+                if self.storage.supports_scoped_task_control_plane() {
+                    self.publish_task_control_plane(local);
+                } else {
+                    self.publish_runtime_control_plane(local);
+                }
             })
             .await
     }
