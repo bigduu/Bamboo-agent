@@ -1412,11 +1412,14 @@ pub async fn send_message_to_child_action_with_gate(
                 Some(error),
             ),
         };
-        if armed_wait && !had_wait && status != "queued" {
+        let cleanup_error = if armed_wait && !had_wait && status != "queued" {
             port.rollback_parent_wait_for_child(&parent.id, &child.id)
-                .await?;
-        }
-        return Ok(json!({
+                .await
+                .err()
+        } else {
+            None
+        };
+        let mut result = json!({
             "child_session_id": child.id,
             "status": status,
             "auto_run": !matches!(
@@ -1429,7 +1432,21 @@ pub async fn send_message_to_child_action_with_gate(
             "activation_error": activation_error,
             "message_count": child.messages.len(),
             "note": note,
-        }));
+        });
+        if let Some(error) = cleanup_error {
+            tracing::warn!(
+                parent_session_id = %parent.id,
+                child_session_id = %child.id,
+                message_id = %delivery.id,
+                %error,
+                "Could not confirm parent wait rollback after Child Inbox delivery"
+            );
+            result["parent_wait_cleanup"] = json!({
+                "status": "unconfirmed",
+                "code": "parent_wait_rollback_failed",
+            });
+        }
+        return Ok(result);
     }
 
     // Explicit `auto_run=false` on an idle child retains its historical

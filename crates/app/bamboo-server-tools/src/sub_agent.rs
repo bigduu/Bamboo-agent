@@ -1598,6 +1598,9 @@ impl SubAgentTool {
                             )
                             .await
                             .map_err(tool_error_from_child_session)?;
+                            if delivery.get("parent_wait_cleanup").is_some() {
+                                return tool_result(delivery).map(ToolOutcome::Completed);
+                            }
                             if !requested_wait {
                                 false
                             } else {
