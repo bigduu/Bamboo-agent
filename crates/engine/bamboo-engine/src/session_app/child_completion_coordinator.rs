@@ -5279,7 +5279,7 @@ impl ChildCompletionCoordinator {
 
         let statuses: HashMap<String, Option<String>> = self
             .storage
-            .list_child_run_statuses(parent_session_id)
+            .list_child_run_statuses_for_ids(parent_session_id, &wait.child_session_ids)
             .await
             .unwrap_or_default()
             .into_iter()
@@ -7914,6 +7914,16 @@ mod tests {
             self.inner.list_child_run_statuses(id).await
         }
 
+        async fn list_child_run_statuses_for_ids(
+            &self,
+            parent_session_id: &str,
+            child_session_ids: &[String],
+        ) -> std::io::Result<Vec<(String, Option<String>)>> {
+            self.inner
+                .list_child_run_statuses_for_ids(parent_session_id, child_session_ids)
+                .await
+        }
+
         async fn list_sessions_by_run_status(
             &self,
             status: &str,
@@ -8041,6 +8051,11 @@ mod tests {
             read_runtime_state(&store.load_session(parent_id).await.unwrap().unwrap())
                 .waiting_for_children
                 .is_none()
+        );
+        assert_eq!(
+            storage.child_index_reads.load(Ordering::SeqCst),
+            0,
+            "watchdog sweeps should look up only the current wait's Child IDs"
         );
     }
 

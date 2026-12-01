@@ -10034,6 +10034,28 @@ impl Storage for SessionStoreV2 {
             .collect())
     }
 
+    async fn list_child_run_statuses_for_ids(
+        &self,
+        parent_session_id: &str,
+        child_session_ids: &[String],
+    ) -> io::Result<Vec<(String, Option<String>)>> {
+        let index = self.index.read().await;
+        Ok(child_session_ids
+            .iter()
+            .filter_map(|id| {
+                index
+                    .sessions
+                    .get(id)
+                    .filter(|entry| {
+                        entry.id == *id
+                            && entry.kind == SessionKind::Child
+                            && entry.parent_session_id.as_deref() == Some(parent_session_id)
+                    })
+                    .map(|entry| (entry.id.clone(), entry.last_run_status.clone()))
+            })
+            .collect())
+    }
+
     async fn list_sessions_by_run_status(
         &self,
         status: &str,
@@ -12802,6 +12824,28 @@ mod tests {
         assert_eq!(got[1].0, "ch-pending");
         // pending child has no terminal status mirrored yet.
         assert!(got[1].1.as_deref() != Some("completed"));
+        let misplaced = storage.get_index_entry("ch-done").await.unwrap();
+        storage
+            .index
+            .write()
+            .await
+            .sessions
+            .insert("ch-alias".into(), misplaced);
+        let requested = [
+            "ch-done",
+            "ch-pending",
+            "ch-foreign",
+            "p-root",
+            "not-saved",
+            "ch-alias",
+        ]
+        .map(String::from);
+        assert_eq!(
+            storage
+                .list_child_run_statuses_for_ids("p-root", &requested)
+                .await?,
+            got
+        );
         Ok(())
     }
 
