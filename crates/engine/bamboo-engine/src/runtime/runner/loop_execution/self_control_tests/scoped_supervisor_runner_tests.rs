@@ -259,7 +259,7 @@ struct ScopedPublicFixture {
     supervisor_messages: Value,
     link_revision: u64,
     policy: LoopControlConfig,
-    workspace: std::path::PathBuf,
+    expected_workspace: std::path::PathBuf,
     _dir: tempfile::TempDir,
 }
 
@@ -280,6 +280,7 @@ impl ScopedPublicFixture {
         let workspace = dir.path().join("workspace");
         let config_dir = dir.path().join("config");
         tokio::fs::create_dir_all(&workspace).await.unwrap();
+        let expected_workspace = tokio::fs::canonicalize(&workspace).await.unwrap();
         tokio::fs::create_dir_all(&config_dir).await.unwrap();
         let mut config = bamboo_llm::Config::from_data_dir_without_env(Some(config_dir));
         *config.memory_mut() = Some(bamboo_config::MemoryConfig {
@@ -400,7 +401,7 @@ impl ScopedPublicFixture {
                     crate::project_context::ProjectDescriptor {
                         id: project_id.clone(),
                         name: "Scoped fixture Project".into(),
-                        project_path: Some(workspace.canonicalize().unwrap()),
+                        project_path: Some(expected_workspace.clone()),
                         home: project_home,
                         workspace_bindings: Vec::new(),
                         resources: bamboo_domain::ProjectResourceSummary {
@@ -463,7 +464,7 @@ impl ScopedPublicFixture {
             supervisor_messages,
             link_revision,
             policy,
-            workspace,
+            expected_workspace,
             _dir: dir,
         }
     }
@@ -938,8 +939,10 @@ async fn assert_scoped_public_start_update_stop(
     assert_eq!(durable.created_at, birth);
     assert_eq!(durable.model, TARGET_MODEL);
     assert_eq!(
-        durable.workspace_path_meta().as_deref(),
-        f.workspace.to_str()
+        durable.workspace_path_meta(),
+        Some(bamboo_config::paths::path_to_display_string(
+            &f.expected_workspace
+        ))
     );
     assert!(durable
         .messages
