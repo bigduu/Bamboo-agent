@@ -637,6 +637,7 @@ sessions in the Host, with separate executors for the external actor backends.
 | Field | Purpose |
 |---|---|
 | `max_concurrent` | Cap on simultaneously running sub-agents (default: 200). |
+| `max_admitted_per_root` | Optional positive cap on admitted native Child runs across a Root tree. A reservation counts from launch preparation through publication, including queued runs. A full Root reports a capacity error. Restart the Host to apply a saved change. |
 | `max_spawn_depth` | Maximum depth for new child sessions. Defaults to 4. A root is at depth 0, and 0 disables new children. |
 | `max_total_secs` | Total time limit for a built-in local Child run in seconds (default: 3600). |
 | `max_idle_secs` | Time without recognized activity before cancelling a built-in local Child run, in seconds (default: 900). |

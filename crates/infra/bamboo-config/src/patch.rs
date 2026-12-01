@@ -2405,6 +2405,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn native_root_admission_limit_is_optional_positive_and_clearable() {
+        let mut current = Config::default();
+        current.subagents.max_concurrent = Some(4);
+        assert_eq!(current.subagents.max_admitted_per_root, None);
+
+        let configured =
+            merge_and_deserialize(&current, json!({"subagents": {"max_admitted_per_root": 2}}));
+        assert_eq!(
+            configured
+                .subagents
+                .max_admitted_per_root
+                .map(|limit| limit.get()),
+            Some(2)
+        );
+        assert_eq!(configured.subagents.max_concurrent, Some(4));
+
+        let cleared = merge_and_deserialize(
+            &configured,
+            json!({"subagents": {"max_admitted_per_root": null}}),
+        );
+        assert_eq!(cleared.subagents.max_admitted_per_root, None);
+        assert_eq!(cleared.subagents.max_concurrent, Some(4));
+        assert!(serde_json::from_value::<crate::SubagentsConfig>(
+            json!({"max_admitted_per_root": 0})
+        )
+        .is_err());
+    }
+
     // ── #505: secret-field composition (intents recognize null as clear) ──
 
     #[test]

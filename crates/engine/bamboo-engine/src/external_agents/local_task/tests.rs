@@ -263,6 +263,21 @@ impl ProviderControl {
     }
 }
 
+struct StartupNotice(mpsc::UnboundedSender<(String, &'static str)>);
+
+impl crate::execution::ChildRunLaunchHook for StartupNotice {
+    fn before_child_launch(&self, _job: &SpawnJob, _child_events: broadcast::Sender<AgentEvent>) {}
+
+    fn on_child_startup_blocked(
+        &self,
+        job: &SpawnJob,
+        _parent_events: broadcast::Sender<AgentEvent>,
+        reason: &'static str,
+    ) {
+        let _ = self.0.send((job.child_session_id.clone(), reason));
+    }
+}
+
 struct Harness {
     home: PathBuf,
     parent: Session,
@@ -303,6 +318,19 @@ impl Harness {
         tools: Arc<dyn ToolExecutor>,
         ceiling: Arc<dyn NativeToolCeilingSource>,
     ) -> Self {
+        let mut config = Config::default();
+        config.subagents_mut().max_concurrent = Some(max_concurrent);
+        Self::open_configured(home, parent_id, provider, config, tools, ceiling).await
+    }
+
+    async fn open_configured(
+        home: &std::path::Path,
+        parent_id: &str,
+        provider: Arc<dyn LLMProvider>,
+        mut config_value: Config,
+        tools: Arc<dyn ToolExecutor>,
+        ceiling: Arc<dyn NativeToolCeilingSource>,
+    ) -> Self {
         let store = Arc::new(
             bamboo_storage::SessionStoreV2::new(home.to_path_buf())
                 .await
@@ -322,9 +350,7 @@ impl Harness {
             inbox.clone(),
             activation,
         ));
-        let mut config_value = Config::default();
         config_value.provider = "local-test".into();
-        config_value.subagents_mut().max_concurrent = Some(max_concurrent);
         // A stale discovery path must not implicitly start Worker IPC.
         config_value.subagents_mut().fabric_dir = Some(
             home.join("forbidden-worker-fabric")
@@ -442,12 +468,12 @@ impl Harness {
     }
 
     async fn child(&self, suffix: &str, prompt: &str) -> Session {
-        let mut child = Session::new_child_of(
-            format!("{}-{suffix}", self.parent.id),
-            &self.parent,
-            MODEL,
-            suffix,
-        );
+        self.child_of(&self.parent, suffix, prompt).await
+    }
+
+    async fn child_of(&self, parent: &Session, suffix: &str, prompt: &str) -> Session {
+        let mut child =
+            Session::new_child_of(format!("{}-{suffix}", parent.id), parent, MODEL, suffix);
         child.set_last_run_status("queued");
         child.add_message(Message::system("Complete the current task briefly."));
         child.add_message(Message::user(prompt));
@@ -459,13 +485,25 @@ impl Harness {
         crate::sdk::spawn::run_child_spawn(
             self.ctx.clone(),
             SpawnJob {
-                parent_session_id: self.parent.id.clone(),
+                parent_session_id: child.parent_session_id.as_ref().unwrap().clone(),
                 child_session_id: child.id.clone(),
                 model: MODEL.into(),
                 disabled_tools: None,
             },
         )
         .await
+    }
+
+    async fn assert_retryable_admission_refusal(&self, child: &Session) {
+        assert!(self.router.current_run_id(&child.id).await.is_none());
+        let saved = self.store.load_session(&child.id).await.unwrap().unwrap();
+        assert_eq!(saved.last_run_status(), child.last_run_status());
+        assert!(saved.host_run_id().is_none());
+        match self.store.inspect_actor(&child.id).await {
+            Ok(observed) => assert!(observed.activation.is_none()),
+            Err(ActorDirectoryError::NotFound(_)) => {}
+            Err(error) => panic!("failed to inspect refused Child: {error}"),
+        }
     }
 
     async fn child_events(&self, child: &Session) -> broadcast::Receiver<AgentEvent> {
@@ -631,6 +669,112 @@ async fn terminal_runtime_native_preparation_refusal_does_not_create_ownerless_h
     assert!(lock(&harness.runner.executions).is_empty());
     assert!(crate::execution::ChildCompletionSource::from_committed_session(&current).is_none());
     harness.assert_no_worker_artifacts();
+}
+
+#[tokio::test]
+async fn native_root_admission_groups_nested_children_and_refuses_retryably() {
+    let home = tempfile::tempdir().unwrap();
+    let mut control = ProviderControl::new();
+    let mut config = Config::default();
+    config.subagents_mut().max_concurrent = Some(2);
+    config.subagents_mut().max_admitted_per_root = std::num::NonZeroU32::new(1);
+    let mut harness = Harness::open_configured(
+        home.path(),
+        &root_id(),
+        control.provider.clone(),
+        config,
+        Arc::new(EmptyTools),
+        Arc::new(EmptyCeiling),
+    )
+    .await;
+    harness.ctx.external_child_runner = Arc::new(
+        super::super::runtime::CompositeExternalChildRunner::new(vec![harness.runner.clone()]),
+    );
+    let (notices, mut received_notice) = mpsc::unbounded_channel();
+    harness.ctx.child_run_launch_hook = Some(Arc::new(StartupNotice(notices)));
+    let before = harness.runner.admission.available_permits();
+    let first = harness.child("one", "root A task one").await;
+    let second = harness.child("two", "root A task two").await;
+    let (active, refused, error) =
+        match tokio::join!(harness.launch(&first), harness.launch(&second)) {
+            (Ok(()), Err(error)) => (&first, &second, error),
+            (Err(error), Ok(())) => (&second, &first, error),
+            other => panic!("exactly one Root A activation may start: {other:?}"),
+        };
+    assert!(
+        error.contains("has reached its native Child admission limit"),
+        "{error}"
+    );
+    assert!(!error.contains("outcome is unconfirmed"), "{error}");
+    harness.assert_retryable_admission_refusal(refused).await;
+    assert_eq!(
+        received_notice.try_recv().unwrap(),
+        (
+            refused.id.clone(),
+            crate::execution::spawn::ROOT_CHILD_ADMISSION_LIMIT_MESSAGE,
+        )
+    );
+    while let Ok(event) = harness.parent_events.try_recv() {
+        assert!(
+            !matches!(event, AgentEvent::Error { .. }),
+            "a retryable admission refusal must leave the Root stream open"
+        );
+    }
+    let held = control.next().await;
+    assert!(held.sees(&active.messages.last().unwrap().content));
+
+    let nested = harness
+        .child_of(active, "nested", "root A nested task")
+        .await;
+    assert_eq!(nested.root_session_id, harness.parent.id);
+    let error = harness.launch(&nested).await.unwrap_err();
+    assert!(
+        error.contains("has reached its native Child admission limit"),
+        "{error}"
+    );
+    harness.assert_retryable_admission_refusal(&nested).await;
+    assert!(matches!(
+        control.calls.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+
+    let other_root = Session::new(root_id(), MODEL);
+    harness.store.save_session(&other_root).await.unwrap();
+    let independent = harness
+        .child_of(&other_root, "independent", "root B task")
+        .await;
+    harness.launch(&independent).await.unwrap();
+    let other_call = control.next().await;
+    assert!(other_call.sees("root B task"));
+    assert_eq!(control.provider.peak.load(Ordering::SeqCst), 2);
+
+    other_call.complete("Root B completed");
+    harness.ctx.agent_runners.read().await[&active.id]
+        .cancel_token
+        .cancel();
+    tokio::time::timeout(WAIT, async {
+        while harness.runner.admission.available_permits() != before {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("both owners must release admission after actual finalization");
+    harness.assert_terminal(active, "cancelled").await;
+    drop(held);
+
+    harness.launch(refused).await.unwrap();
+    let retry = control.next().await;
+    assert!(retry.sees(&refused.messages.last().unwrap().content));
+    retry.complete("Root A retry completed");
+    let (completed, status, _) = harness.completion().await;
+    assert_eq!((completed, status), (active.id.clone(), "cancelled".into()));
+    let (completed, status, error) = harness.completion().await;
+    assert_eq!(
+        (completed, status, error),
+        (refused.id.clone(), "completed".into(), None)
+    );
+    harness.assert_terminal(refused, "completed").await;
+    harness.runner.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -1662,7 +1806,18 @@ async fn checkpoint_unstarted_cancellation(
 async fn local_admission_stays_occupied_through_publication_tail_then_releases_without_harvest() {
     let home = tempfile::tempdir().unwrap();
     let mut control = ProviderControl::new();
-    let harness = Harness::open(home.path(), &root_id(), control.provider.clone(), 1).await;
+    let mut config = Config::default();
+    config.subagents_mut().max_concurrent = Some(1);
+    config.subagents_mut().max_admitted_per_root = std::num::NonZeroU32::new(1);
+    let harness = Harness::open_configured(
+        home.path(),
+        &root_id(),
+        control.provider.clone(),
+        config,
+        Arc::new(EmptyTools),
+        Arc::new(EmptyCeiling),
+    )
+    .await;
     let child = harness
         .child("publication-tail", "unused unstarted Child input")
         .await;
@@ -1733,6 +1888,51 @@ async fn local_admission_stays_occupied_through_publication_tail_then_releases_w
         before - 1,
         "finish must not release capacity while the publication tail is alive"
     );
+    let mut refused = harness
+        .child("pending-tail", "must not run during publication")
+        .await;
+    refused.set_last_run_status("pending");
+    let generation = refused.advance_child_launch_generation().unwrap();
+    refused.mark_child_auto_run_launch_intent();
+    harness.store.save_session(&refused).await.unwrap();
+    let (notices, mut received_notice) = mpsc::unbounded_channel();
+    let mut ctx = harness.ctx.clone();
+    ctx.child_run_launch_hook = Some(Arc::new(StartupNotice(notices)));
+    let scheduler = crate::execution::SpawnScheduler::new(ctx);
+    let bamboo_domain::AdmissionCommit::Committed(reservation) =
+        scheduler.reserve_queue_capacity(None).await.unwrap()
+    else {
+        panic!("the real scheduler must reserve a queue entry for the pending Child");
+    };
+    assert!(matches!(
+        reservation
+            .with_child_startup(&refused)
+            .enqueue_announced_for_generation_revalidated(
+                SpawnJob {
+                    parent_session_id: harness.parent.id.clone(),
+                    child_session_id: refused.id.clone(),
+                    model: MODEL.into(),
+                    disabled_tools: None,
+                },
+                None,
+                Some(generation),
+                None,
+                Ok(()),
+            )
+            .await
+            .unwrap(),
+        bamboo_domain::AdmissionCommit::Committed(())
+    ));
+    assert_eq!(
+        tokio::time::timeout(WAIT, received_notice.recv())
+            .await
+            .unwrap(),
+        Some((
+            refused.id.clone(),
+            crate::execution::spawn::ROOT_CHILD_ADMISSION_LIMIT_MESSAGE,
+        ))
+    );
+    harness.assert_retryable_admission_refusal(&refused).await;
     release_tail.send(()).unwrap();
     tokio::time::timeout(WAIT, async {
         while harness.runner.admission.available_permits() != before {
