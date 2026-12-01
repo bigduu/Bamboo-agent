@@ -761,6 +761,101 @@ use crate::AppState;
 use bamboo_config::AccessControlConfig;
 
 #[actix_web::test]
+async fn persistence_route_reports_provider_transcript_footprints() {
+    use bamboo_domain::{
+        provider_transcript_boundary_sha256, Message, ProviderFamily, ProviderProtocol,
+        ProviderTranscriptAuthor, ProviderTranscriptItem, ProviderTranscriptOrigin, Session,
+        Storage,
+    };
+    use serde_json::{json, Value};
+
+    let data_dir = tempdir().unwrap();
+    let state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
+    let mut session = Session::new("transcript-footprint-session", "test-model");
+    let argument = "private-footprint-fixture 雪\n\"";
+    let groups_by_route: [(&str, &[&[&str]]); 3] = [
+        ("first", &[&["first_a", "first_b"], &["first_c"]]),
+        ("empty", &[]),
+        ("latest", &[&["latest_a"]]),
+    ];
+    let make_item = |call: &str| {
+        ProviderTranscriptItem::try_from_payload(
+            ProviderFamily::OpenAi,
+            ProviderProtocol::OpenAiResponsesV1,
+            ProviderTranscriptOrigin::Provider,
+            ProviderTranscriptAuthor::Model,
+            json!({
+                "type": "tool_search_call",
+                "id": format!("tsc_{call}"),
+                "execution": "client",
+                "call_id": call,
+                "status": "completed",
+                "arguments": {"query": argument},
+            }),
+        )
+        .unwrap()
+    };
+    for (instance, groups) in groups_by_route {
+        let boundary = provider_transcript_boundary_sha256(Some(instance), Some("openai")).unwrap();
+        session
+            .activate_provider_transcript_route(
+                ProviderFamily::OpenAi,
+                ProviderProtocol::OpenAiResponsesV1,
+                &boundary,
+            )
+            .unwrap();
+        for calls in groups {
+            let assistant = Message::assistant("discovery", None);
+            let anchor = assistant.id.clone();
+            session.add_message(assistant);
+            let items = calls.iter().copied().map(make_item).collect();
+            session
+                .append_provider_transcript_group(anchor, None, items)
+                .unwrap();
+        }
+    }
+    state.session_store.save_session(&session).await.unwrap();
+    let loaded = state
+        .session_store
+        .load_session(&session.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(loaded.provider_transcript, session.provider_transcript);
+    let compact_bytes = serde_json::to_vec(&loaded.provider_transcript)
+        .unwrap()
+        .len();
+    let app = test::init_service(App::new().app_data(state).configure(configure_routes)).await;
+    let request = test::TestRequest::get()
+        .uri("/api/v1/metrics/persistence")
+        .to_request();
+    let response = test::call_service(&app, request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = test::read_body(response).await;
+    let text = std::str::from_utf8(&body).unwrap();
+    for label in ["private-footprint-fixture", "tsc_first_a", &session.id] {
+        assert!(!text.contains(label));
+    }
+    let payload: Value = serde_json::from_slice(&body).unwrap();
+    let metrics = &payload["provider_transcript"];
+    assert_eq!(metrics["eligible_full_saves"], 1);
+    assert_eq!(metrics["sampled_full_saves"], 1);
+    assert_eq!(metrics["recent_samples"], 1);
+    for (label, value) in [
+        ("historical_epochs", 1),
+        ("retained_groups", 3),
+        ("retained_items", 4),
+        ("compact_json_bytes", compact_bytes),
+    ] {
+        assert_eq!(
+            metrics[label],
+            json!({"last": value, "max": value, "p50": value, "p95": value}),
+            "{label}",
+        );
+    }
+}
+
+#[actix_web::test]
 async fn configure_routes_registers_expected_api_prefixes() {
     let app = test::init_service(App::new().configure(configure_routes)).await;
 

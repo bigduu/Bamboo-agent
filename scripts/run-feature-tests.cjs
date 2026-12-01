@@ -360,7 +360,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #3426 keeps the idle Child publication checks in the default Server
 // server-other owner. The tool-dispatch scope and Storage changes use the
 // existing default package builds and additive case owners.
-const FEATURE_SOURCE_SHA256 = "a49e79d340a462d8e50d3e98947b3cb43fe31304f140aebaa197877224fe574b";
+// #3428 keeps the transcript sampling cases in default Storage (packages-0).
+// The registered metrics route stays in the default Server server-other owner.
+const FEATURE_SOURCE_SHA256 = "6a7731e2d5606c565145e125eaaf16faeb03029fab4cfecd9222ba8cd69fe45b";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
