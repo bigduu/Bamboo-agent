@@ -105,6 +105,7 @@ mod compact_main_tests;
 mod conversation_task_undo;
 mod default_actor_context;
 mod host_registry;
+mod idle_child_draft;
 mod recent_history;
 mod root_actor_input;
 #[cfg(test)]
@@ -552,6 +553,7 @@ struct RuntimeTaskFirstWritePause {
 #[derive(Debug, Clone)]
 struct FullSavePause {
     session_id: String,
+    after_main: bool,
     reached: Arc<tokio::sync::Barrier>,
     release: Arc<tokio::sync::Barrier>,
 }
@@ -3124,10 +3126,21 @@ impl SessionStoreV2 {
         &self,
         session_id: &str,
     ) -> (Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>) {
+        self.pause_full_save_at_main_for_test(session_id, false)
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn pause_full_save_at_main_for_test(
+        &self,
+        session_id: &str,
+        after_main: bool,
+    ) -> (Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>) {
         let reached = Arc::new(tokio::sync::Barrier::new(2));
         let release = Arc::new(tokio::sync::Barrier::new(2));
         *self.full_save_pause.lock().expect("full save pause lock") = Some(FullSavePause {
             session_id: session_id.to_string(),
+            after_main,
             reached: reached.clone(),
             release: release.clone(),
         });
@@ -3135,13 +3148,12 @@ impl SessionStoreV2 {
     }
 
     #[cfg(any(test, feature = "test-utils"))]
-    async fn maybe_pause_full_save_before_filesystem_commit(&self, session_id: &str) {
+    async fn maybe_pause_full_save_at_main(&self, session_id: &str, after_main: bool) {
         let pause = {
             let mut configured = self.full_save_pause.lock().expect("full save pause lock");
-            if configured
-                .as_ref()
-                .is_some_and(|pause| pause.session_id == session_id)
-            {
+            if configured.as_ref().is_some_and(|pause| {
+                pause.session_id == session_id && pause.after_main == after_main
+            }) {
                 configured.take()
             } else {
                 None
@@ -9057,8 +9069,7 @@ impl SessionStoreV2 {
         // Both buffers were preflighted before this publisher prepared directories.
 
         #[cfg(any(test, feature = "test-utils"))]
-        self.maybe_pause_full_save_before_filesystem_commit(&session.id)
-            .await;
+        self.maybe_pause_full_save_at_main(&session.id, false).await;
 
         let filesystem_started = Instant::now();
         let root_proof_prepared = self
@@ -9095,6 +9106,8 @@ impl SessionStoreV2 {
         }
         self.write_default_bytes(&path, session_bytes, guards)
             .await?;
+        #[cfg(any(test, feature = "test-utils"))]
+        self.maybe_pause_full_save_at_main(&session.id, true).await;
         #[cfg(feature = "test-utils")]
         self.check_full_save_fault(&session.id, true)?;
         if root_proof_prepared {

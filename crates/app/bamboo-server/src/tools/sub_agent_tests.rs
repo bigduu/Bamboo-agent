@@ -1,6 +1,9 @@
 #[path = "compact_shared_workspace_tests.rs"]
 mod compact_shared_workspace_tests;
 
+#[path = "idle_child_draft_tests.rs"]
+mod idle_child_draft_tests;
+
 #[path = "tagged_wait_registration_regression_tests.rs"]
 mod tagged_wait_registration_regression_tests;
 
