@@ -391,6 +391,46 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn recent_history_leaves_profile_gate_free_while_waiting_for_a_session() -> io::Result<()>
+    {
+        use std::time::Duration;
+
+        let home = tempfile::tempdir()?;
+        let store = Arc::new(SessionStoreV2::new(home.path().to_path_buf()).await?);
+        let id = "busy-recent-history";
+        let mut session = Session::new(id, "model");
+        session.add_message(Message::user("before"));
+        store.save_session(&session).await?;
+        let held = store.acquire_session_maintenance_lock(id).await?;
+        let queue = store.session_write_locks.get(id).unwrap().value().clone();
+        let held_refs = Arc::strong_count(&queue);
+        let reader = tokio::spawn({
+            let store = store.clone();
+            async move { store.load_recent_session_history(id).await }
+        });
+        let deadline = Duration::from_secs(3);
+        tokio::time::timeout(deadline, async {
+            while Arc::strong_count(&queue) <= held_refs {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("recent reader reached the contended Session");
+
+        tokio::time::timeout(
+            deadline,
+            store.save_session(&Session::new("independent-root-birth", "model")),
+        )
+        .await
+        .expect("an unrelated Root can acquire its exclusive lifecycle gate")?;
+        assert!(!reader.is_finished());
+        drop(held);
+        let window = reader.await.unwrap()?.unwrap();
+        assert_eq!(window.messages[0].content, "before");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn recent_history_uses_durable_saves_and_invalidates_across_stores() -> io::Result<()> {
         let home = tempfile::tempdir()?;
         let store = SessionStoreV2::new(home.path().to_path_buf()).await?;
