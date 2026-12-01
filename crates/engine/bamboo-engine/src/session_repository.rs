@@ -1011,21 +1011,9 @@ impl bamboo_domain::RuntimeSessionPersistence for SessionRepository {
         minimum_version: u64,
     ) -> std::io::Result<Option<u64>> {
         self.persistence
-            .commit_task_status_updates_and_publish(
-                expected,
-                task_list,
-                minimum_version,
-                |local, shared| {
-                    if let Some(shared) = shared {
-                        if let Some(version) = local.task_list_version_meta() {
-                            self.publish_task_list(&local.id, task_list, &version);
-                            self.publish_task_list(&shared.id, task_list, &version);
-                        }
-                    } else {
-                        self.publish_runtime_control_plane(local);
-                    }
-                },
-            )
+            .commit_task_status_updates_and_publish(expected, task_list, minimum_version, |local| {
+                self.publish_runtime_control_plane(local);
+            })
             .await
     }
 

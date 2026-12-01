@@ -384,8 +384,8 @@ pub trait RuntimeSessionPersistence: Send + Sync {
         self.save_runtime_session(session).await
     }
 
-    /// Commit a status-only Task update against the executing Session and the
-    /// exact plan it observed. A shared Child plan must commit in both Sessions.
+    /// Commit a status-only Task update in the executing Session against the
+    /// exact plan it observed.
     /// Return the committed version, at least `minimum_version`. None means
     /// the update cannot be confirmed, including unsupported
     /// persisters. The existing full-list write has its own compatibility path.

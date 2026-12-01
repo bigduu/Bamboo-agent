@@ -33,7 +33,9 @@ pub(super) async fn finalize_task_context(
         .map(|task_list| task_list.title.clone())
         .unwrap_or_else(|| "Agent Tasks".to_string());
     session.set_task_list_version_meta(version.to_string());
-    session.task_list = Some(ctx.into_task_list_with_title(task_list_title));
+    let mut task_list = ctx.into_task_list_with_title(task_list_title);
+    task_list.session_id.clone_from(&session.id);
+    session.task_list = Some(task_list);
     session.updated_at = Utc::now();
 
     tracing::debug!(

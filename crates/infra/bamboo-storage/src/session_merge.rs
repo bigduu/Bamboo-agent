@@ -1798,72 +1798,22 @@ impl LockedSessionStore {
         expected: &Session,
         task_list: &bamboo_domain::TaskList,
         minimum_version: u64,
-        mut publish: F,
+        publish: F,
     ) -> std::io::Result<Option<u64>>
     where
-        F: FnMut(&Session, Option<&Session>) + Send,
+        F: FnOnce(&Session) + Send,
     {
-        let Some(previous) = expected.task_list.as_ref() else {
+        if expected.task_list.is_none() {
             return Ok(None);
-        };
+        }
         let child_writer = self.child_actor_writer.as_ref().map(|(owner, _, _)| owner);
         if child_writer.is_some_and(|owner| {
             owner.fence.actor_id != expected.id || owner.root_session_id != expected.root_session_id
         }) {
             return Ok(None);
         }
-        let inherited;
-        let expected = if expected.kind == bamboo_domain::SessionKind::Child
-            && expected.task_list_version_meta().is_none()
-        {
-            // Older Children inherited the plan but not its revision. Adopt
-            // only the version of the identical shared snapshot through the
-            // Child's normal writer, then use the usual paired transaction.
-            let Some(root) = self
-                .load_child_runtime_control_plane(&expected.root_session_id)
-                .await?
-            else {
-                return Ok(None);
-            };
-            let Some(root_version) = root
-                .task_list_version_meta()
-                .filter(|value| value.parse::<u64>().is_ok_and(|version| version < u64::MAX))
-            else {
-                return Ok(None);
-            };
-            if !task_list_snapshot_matches(&root, previous)? {
-                return Ok(None);
-            }
-            let Some(durable_child) = self.load_child_runtime_control_plane(&expected.id).await?
-            else {
-                return Ok(None);
-            };
-            let mut candidate = expected.clone();
-            candidate.set_task_list_version_meta(root_version);
-            if durable_child.task_list_version_meta().is_none() {
-                crate::v2::with_task_status_update_base(
-                    expected,
-                    child_writer,
-                    self.save_runtime_only_and_publish_on_success(&mut candidate, |saved| {
-                        publish(saved, None);
-                    }),
-                )
-                .await?;
-            } else {
-                // A previous attempt may have adopted the version before the
-                // paired write failed. Accept that exact durable base on retry.
-                crate::v2::with_task_status_update_base(&candidate, child_writer, async {
-                    crate::v2::validate_task_status_update_base(&expected.id, Some(&durable_child))
-                })
-                .await?;
-            }
-            inherited = candidate;
-            &inherited
-        } else {
-            expected
-        };
-        let previous_version = expected.task_list_version_meta();
-        let Some(version) = previous_version
+        let Some(version) = expected
+            .task_list_version_meta()
             .as_deref()
             .unwrap_or("0")
             .parse::<u64>()
@@ -1873,32 +1823,13 @@ impl LockedSessionStore {
         else {
             return Ok(None);
         };
-        let version_text = version.to_string();
+
         crate::v2::with_task_status_update_base(expected, child_writer, async {
-            if expected.kind == bamboo_domain::SessionKind::Child {
-                let Some(previous_version) = previous_version else {
-                    return Ok(None);
-                };
-                let committed = self
-                    .update_task_list_control_planes_if_version_and_publish(
-                        &expected.id,
-                        &expected.root_session_id,
-                        &previous_version,
-                        previous,
-                        task_list,
-                        &version_text,
-                        |local, shared| publish(local, Some(shared)),
-                    )
-                    .await?;
-                return Ok(committed.then_some(version));
-            }
             let mut candidate = expected.clone();
             candidate.set_task_list(task_list.clone());
-            candidate.set_task_list_version_meta(version_text);
-            self.save_runtime_only_and_publish_on_success(&mut candidate, |saved| {
-                publish(saved, None);
-            })
-            .await?;
+            candidate.set_task_list_version_meta(version.to_string());
+            self.save_runtime_only_and_publish_on_success(&mut candidate, publish)
+                .await?;
             Ok(Some(version))
         })
         .await
@@ -3421,7 +3352,7 @@ impl RuntimeSessionPersistence for LockedSessionStore {
         task_list: &bamboo_domain::TaskList,
         minimum_version: u64,
     ) -> std::io::Result<Option<u64>> {
-        self.commit_task_status_updates_and_publish(expected, task_list, minimum_version, |_, _| {})
+        self.commit_task_status_updates_and_publish(expected, task_list, minimum_version, |_| {})
             .await
     }
 

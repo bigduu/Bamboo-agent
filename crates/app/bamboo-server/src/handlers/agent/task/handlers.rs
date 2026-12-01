@@ -15,15 +15,13 @@ pub async fn get_task_list(
         })));
     };
 
-    let task_session = super::session::task_session(&state, session).await;
-
-    let version = task_session
+    let version = session
         .task_list_version_meta()
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(0);
-    let Some(task_list) = task_session.task_list.as_ref() else {
+    let Some(task_list) = session.task_list.as_ref() else {
         return Ok(HttpResponse::Ok().json(super::types::TaskListResponse {
-            session_id: task_session.id,
+            session_id: session.id,
             title: None,
             items: Vec::new(),
             progress: super::types::TaskProgress {
@@ -37,7 +35,7 @@ pub async fn get_task_list(
         }));
     };
 
-    Ok(HttpResponse::Ok().json(to_task_list_response(task_list, version)))
+    Ok(HttpResponse::Ok().json(to_task_list_response(session.id, task_list, version)))
 }
 
 /// Check if a session has a task list.
@@ -52,11 +50,9 @@ pub async fn has_task_list(
         })));
     };
 
-    let task_session = super::session::task_session(&state, session).await;
-
     Ok(HttpResponse::Ok().json(serde_json::json!({
-        "has_task_list": task_session.task_list.is_some(),
-        "session_id": task_session.id
+        "has_task_list": session.task_list.is_some(),
+        "session_id": session.id
     })))
 }
 

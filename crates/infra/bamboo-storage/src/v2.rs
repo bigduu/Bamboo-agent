@@ -4782,7 +4782,7 @@ impl SessionStoreV2 {
         &self,
         session: &Session,
         event: RuntimeTaskDurabilityEvent,
-        guard: &RuntimeTaskTransactionWriteGuard,
+        guard: &(impl Clone + Send + Sync + 'static),
     ) -> io::Result<()> {
         self.ensure_no_session_version_migration_locked().await?;
         validate_session_id(&session.id)?;
@@ -5603,7 +5603,7 @@ impl SessionStoreV2 {
         &self,
         original: &Session,
         updated: &Session,
-        guard: &RuntimeTaskTransactionWriteGuard,
+        guards: &Arc<DefaultWriterGuards>,
     ) -> io::Result<bool> {
         validate_session_id(&original.id)?;
         validate_session_id(&updated.id)?;
@@ -5649,7 +5649,7 @@ impl SessionStoreV2 {
         self.write_existing_runtime_sidecar_durable_unchecked(
             &committed,
             RuntimeTaskDurabilityEvent::SingleUpdatedSidecarPublished,
-            guard,
+            guards,
         )
         .await?;
         Ok(true)
@@ -6075,7 +6075,7 @@ impl SessionStoreV2 {
         &self,
         abs_dir: &Path,
         session: &Session,
-        guard: &RuntimeTaskTransactionWriteGuard,
+        guard: &(impl Clone + Send + Sync + 'static),
     ) -> io::Result<()> {
         reject_incompatible_session_write(session)?;
         self.validate_root_context_for_save(session).await?;
@@ -6083,7 +6083,7 @@ impl SessionStoreV2 {
         let snapshot = runtime_sidecar_snapshot(session);
         let bytes = serde_json::to_vec_pretty(&snapshot)
             .map_err(|error| other_io_error(error.to_string()))?;
-        let guard = guard.clone();
+        let guard = (*guard).clone();
         #[cfg(test)]
         let hook = self.task_write_hook.lock().unwrap().clone();
         tokio::task::spawn_blocking(move || {
@@ -9911,10 +9911,27 @@ impl Storage for SessionStoreV2 {
         original: &Session,
         updated: &Session,
     ) -> io::Result<bool> {
-        let _guard = self.lock_runtime_task_transaction_exclusive().await?;
-        self.recover_all_runtime_task_transactions_locked(&_guard)
+        validate_session_id(&original.id)?;
+        let lifecycle = self.lock_default_writer_lifecycle().await?;
+        let task = match self.lock_runtime_task_sidecar_shared().await {
+            Ok(task) => task,
+            Err(error) => {
+                if self.runtime_task_journal_paths().await?.is_empty() {
+                    return Err(error);
+                }
+                {
+                    let exclusive = self.lock_runtime_task_transaction_exclusive().await?;
+                    self.recover_all_runtime_task_transactions_locked(&exclusive)
+                        .await?;
+                }
+                self.lock_runtime_task_sidecar_shared().await?
+            }
+        };
+        let writer = self
+            .acquire_session_write_lock(&original.id, SaveKind::Runtime)
             .await?;
-        self.save_runtime_task_control_plane_if_matches(original, updated, &_guard)
+        let guards = DefaultWriterGuards::shared(lifecycle, task, writer);
+        self.save_runtime_task_control_plane_if_matches(original, updated, &guards)
             .await
     }
 
@@ -10381,6 +10398,40 @@ mod tests {
                 Some(metadata_value)
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn child_task_cas_commits_with_another_store_reading() -> io::Result<()> {
+        let (storage, temp) = create_temp_storage().await?;
+        let (child, mut updated, root, _) = seed_runtime_task_transaction_pair(&storage).await?;
+        updated
+            .task_list
+            .as_mut()
+            .unwrap()
+            .session_id
+            .clone_from(&child.id);
+        let reader = SessionStoreV2::new(temp.path().to_path_buf()).await?;
+        let read_guard = reader.lock_runtime_task_sidecar_shared().await?;
+
+        let committed = tokio::time::timeout(
+            Duration::from_secs(3),
+            storage.save_task_control_plane_if_matches(&child, &updated),
+        )
+        .await;
+        drop(read_guard);
+        assert!(committed.expect("a local Task CAS can share the profile read gate")?);
+        assert_eq!(
+            storage.take_runtime_task_durability_events(),
+            vec![RuntimeTaskDurabilityEvent::SingleUpdatedSidecarPublished],
+        );
+        let saved = reader.load_runtime_control_plane(&child.id).await?.unwrap();
+        assert_eq!(saved.task_list_version_meta().as_deref(), Some("2"));
+        assert_eq!(saved.task_list.unwrap().session_id, child.id);
+        let parent = reader.load_runtime_control_plane(&root.id).await?.unwrap();
+        assert!(SessionStoreV2::runtime_task_owned_snapshot_matches(
+            &parent, &root
+        )?);
         Ok(())
     }
 
