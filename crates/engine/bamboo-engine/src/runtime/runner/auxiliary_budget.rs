@@ -347,7 +347,6 @@ mod tests {
                         evaluation_id: "task-eval".to_string(),
                         metrics_round_id: "task-metrics".to_string(),
                         session_id: task_session.id.clone(),
-                        shared_session_id: task_session.id.clone(),
                         round_number: 1,
                         based_on_task_context_version: task_context.version,
                         based_on_task_list: task_session
@@ -520,7 +519,6 @@ mod tests {
                         evaluation_id: "queued-task".to_string(),
                         metrics_round_id: "queued-task-metrics".to_string(),
                         session_id: task_session.id.clone(),
-                        shared_session_id: task_session.id.clone(),
                         round_number: 1,
                         based_on_task_context_version: task_context.version,
                         based_on_task_list: task_session

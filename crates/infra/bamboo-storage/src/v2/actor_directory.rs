@@ -794,13 +794,8 @@ impl SessionStoreV2 {
         let child_id = child_id.to_owned();
         let guards = Arc::clone(guards);
         let tree = Arc::clone(tree);
-        #[cfg(test)]
-        let hook = self.actor_write_hook.lock().unwrap().clone();
-        tokio::task::spawn_blocking(move || {
-            // The original acquired guards cover the actual scan and every
-            // durable row replacement, including caller/runtime cancellation.
-            let _guards = guards;
-            let _tree = tree;
+        let scan_guard = Arc::new((tree.clone(), guards.clone()));
+        let replacements = super::owned_filesystem_job(&scan_guard, move || {
             let invalid = || {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -810,7 +805,7 @@ impl SessionStoreV2 {
             match std::fs::symlink_metadata(&directory) {
                 Ok(metadata) if metadata.file_type().is_dir() => {}
                 Ok(_) => return Err(invalid()),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
                 Err(error) => return Err(error),
             }
             let entries = std::fs::read_dir(&directory)?;
@@ -893,10 +888,24 @@ impl SessionStoreV2 {
                 entry.revision = checked_next(entry.revision).map_err(|_| invalid())?;
                 entry.validate().map_err(|_| invalid())?;
                 let bytes = serde_json::to_vec_pretty(&entry).map_err(|_| invalid())?;
-                replacements.push((path, bytes));
+                replacements.push((entry.actor.actor_id, path, bytes));
             }
             replacements.sort_by(|left, right| left.0.cmp(&right.0));
-            for (path, bytes) in replacements {
+            Ok(replacements)
+        })
+        .await?;
+        // Lifecycle and tree exclusion keep the scan valid. Task-only writers
+        // use the individual Session lock also needed for these cancellations.
+        let sessions = self
+            .acquire_session_maintenance_locks(
+                replacements.iter().map(|(id, _, _)| id.as_str()).collect(),
+            )
+            .await?;
+        let guard = Arc::new((sessions, tree, guards));
+        #[cfg(test)]
+        let hook = self.actor_write_hook.lock().unwrap().clone();
+        super::owned_filesystem_job(&guard, move || {
+            for (_, path, bytes) in replacements {
                 durable_atomic_write_blocking(&path, &bytes, |phase| {
                     #[cfg(test)]
                     if let Some(hook) = &hook {
@@ -909,7 +918,6 @@ impl SessionStoreV2 {
             Ok(())
         })
         .await
-        .map_err(|error| io::Error::other(format!("join descendant Actor cancellation: {error}")))?
     }
 
     /// Retire a resident only while its exact physical activation is still

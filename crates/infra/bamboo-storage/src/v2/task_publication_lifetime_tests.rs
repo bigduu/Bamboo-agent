@@ -186,15 +186,11 @@ async fn stores(home: &Path) -> io::Result<(Arc<SessionStoreV2>, Arc<SessionStor
     Ok((first, second, (child, updated_child, root, updated_root)))
 }
 
-fn probe(store: &SessionStoreV2) -> bool {
+fn probe(path: &Path) -> bool {
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .open(
-            store
-                .bamboo_home_dir
-                .join(RUNTIME_TASK_TRANSACTION_LOCK_FILE),
-        )
+        .open(path)
         .unwrap();
     match FileExt::try_lock_exclusive(&file) {
         Ok(()) => {
@@ -208,9 +204,25 @@ fn probe(store: &SessionStoreV2) -> bool {
     }
 }
 
-fn wait_released(store: &SessionStoreV2) {
+fn assert_task_lock_held(store: &SessionStoreV2, case: WriteCase) {
+    assert!(
+        !probe(&store.session_write_lock_path(case.target())),
+        "started Task job released the target Session lock: {case:?}"
+    );
+    assert_eq!(
+        probe(
+            &store
+                .bamboo_home_dir
+                .join(RUNTIME_TASK_TRANSACTION_LOCK_FILE)
+        ),
+        !case.pending(),
+        "wrong profile lock ownership for {case:?}"
+    );
+}
+
+fn wait_released(store: &SessionStoreV2, case: WriteCase) {
     let deadline = Instant::now() + DEADLINE;
-    while !probe(store) {
+    while !probe(&store.session_write_lock_path(case.target())) {
         assert!(
             Instant::now() < deadline,
             "started job retained Task lock forever"
@@ -438,6 +450,159 @@ const CASES: [WriteCase; 7] = [
 ];
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unrelated_task_commits_while_legacy_pair_is_recovering() -> Result {
+    let home = tempfile::tempdir()?;
+    let (first, _, pair) = stores(home.path()).await?;
+    let mut other = Session::new("independent-task", "model");
+    other.set_task_list(tests::transaction_task_list(&other.id, "Keep working"));
+    other.set_task_list_version_meta("1");
+    first.save_session(&other).await?;
+    let second = Arc::new(SessionStoreV2::new(home.path().to_path_buf()).await?);
+    // Leave the undo journal only after the second Store is ready, so opening
+    // it cannot recover the pair before the planned publication barrier.
+    seed_pending(&first, &pair).await?;
+    assert!(second.load_task_control_plane(CHILD).await.is_err());
+    let hook = TaskWriteHook::new(CHILD, DurableWritePhase::BeforeReplace, 0, false);
+    TaskWriteHook::install(&first, &hook);
+    let _release = ReleaseOnDrop(hook.clone());
+    let recovery = tokio::spawn(async move {
+        first
+            .recover_task_control_plane_transaction(CHILD, ROOT)
+            .await
+    });
+    hook.wait_entered();
+    tokio::time::timeout(DEADLINE, async {
+        let store = crate::LockedSessionStore::new(second.clone());
+        let expected = other.task_list.as_ref().unwrap();
+        assert!(
+            store
+                .update_task_list_control_plane_if_version_and_publish(
+                    &other.id,
+                    "1",
+                    expected,
+                    expected,
+                    "2",
+                    |_| {},
+                )
+                .await?
+        );
+        let saved = second.load_task_control_plane(&other.id).await?.unwrap();
+        assert_eq!(saved.task_list_version_meta().as_deref(), Some("2"));
+        io::Result::Ok(())
+    })
+    .await??;
+    assert!(!recovery.is_finished());
+    hook.release();
+    recovery.await??;
+    for original in [&pair.0, &pair.2] {
+        let saved = second.load_task_control_plane(&original.id).await?.unwrap();
+        assert_eq!(saved.task_list_version_meta().as_deref(), Some("1"));
+        assert_eq!(
+            saved.task_list.unwrap().title,
+            original.task_list.as_ref().unwrap().title
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unrelated_task_tool_writes_continue_during_copy_and_delete() -> Result {
+    let home = tempfile::tempdir()?;
+    let first = Arc::new(SessionStoreV2::new(home.path().to_path_buf()).await?);
+    let mut source = Session::new("copy-or-delete", "model");
+    source.set_task_list(tests::transaction_task_list(&source.id, "Source"));
+    source.set_task_list_version_meta("1");
+    first.save_session(&source).await?;
+    let mut other = Session::new("independent-task", "model");
+    first.save_session(&other).await?;
+    let second = Arc::new(SessionStoreV2::new(home.path().to_path_buf()).await?);
+    let tool = crate::LockedSessionStore::new(second.clone());
+    let mut stale = source.clone();
+    stale.set_task_list_version_meta("99");
+
+    for (copy, revision) in [(true, 1), (false, 3)] {
+        // Park the real lifecycle operation when it attempts to take the
+        // source's per-Session lock, with both profile locks held.
+        let held = second.acquire_session_maintenance_lock(&source.id).await?;
+        let operation = {
+            let first = first.clone();
+            let id = source.id.clone();
+            tokio::spawn(async move {
+                if copy {
+                    first
+                        .copy_session(&id, "copied-target")
+                        .await
+                        .map(|value| value.is_some())
+                } else {
+                    first.delete_session_recursive(&id, true).await
+                }
+            })
+        };
+        let task_gate = home.path().join(RUNTIME_TASK_TRANSACTION_LOCK_FILE);
+        let lifecycle_gate = home.path().join(SESSION_LIFECYCLE_LOCK_FILE);
+        tokio::time::timeout(DEADLINE, async {
+            while probe(&task_gate) || probe(&lifecycle_gate) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await?;
+
+        tokio::time::timeout(DEADLINE, async {
+            let plan = tests::transaction_task_list(&other.id, "Keep working");
+            other.set_task_list(plan.clone());
+            other.set_task_list_version_meta(revision.to_string());
+            tool.save_task_plan_and_publish(&mut other, |_| {}).await?;
+            let before = second.load_task_control_plane(&other.id).await?.unwrap();
+            assert_eq!(
+                before.task_list_version_meta().as_deref(),
+                Some(revision.to_string().as_str())
+            );
+            let mut changed = plan;
+            changed.items[0].status = bamboo_domain::TaskItemStatus::Completed;
+            assert_eq!(
+                tool.commit_task_status_updates_and_publish(
+                    &before,
+                    &changed,
+                    revision + 1,
+                    |_| {}
+                )
+                .await?,
+                Some(revision + 1)
+            );
+            io::Result::Ok(())
+        })
+        .await??;
+        assert!(!operation.is_finished());
+        drop(held);
+        assert!(operation.await??);
+    }
+    assert!(
+        !second
+            .save_task_control_plane_if_matches(&source, &stale)
+            .await?
+    );
+    assert!(second.load_task_control_plane(&source.id).await?.is_none());
+    assert!(first
+        .load_task_control_plane("copied-target")
+        .await?
+        .is_some());
+    let mut recreated = first.recreate_root_session(&source.id, "model").await?;
+    recreated.task_list = source.task_list.clone();
+    recreated.set_task_list_version_meta("1");
+    first.save_runtime_state(&recreated).await?;
+    // The matching ID, revision and list cannot authorize a different birth.
+    assert!(
+        !first
+            .save_task_control_plane_if_matches(&source, &stale)
+            .await?
+    );
+    let saved = first.load_task_control_plane(&source.id).await?.unwrap();
+    assert_eq!(saved.created_at, recreated.created_at);
+    assert_eq!(saved.task_list_version_meta().as_deref(), Some("1"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn abort_matrix_retains_actual_task_lock_and_cannot_publish_after_successor_claim() -> Result
 {
     for case in CASES {
@@ -464,20 +629,17 @@ async fn abort_matrix_retains_actual_task_lock_and_cannot_publish_after_successo
         hook.wait_entered();
         writer.abort();
         assert!(writer.await.unwrap_err().is_cancelled(), "{case:?}");
-        assert!(
-            !probe(&first),
-            "abort released physical Task ownership: {case:?}"
-        );
+        assert_task_lock_held(&first, case);
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let contender = {
             let second = Arc::clone(&second);
             tokio::spawn(async move {
                 let _ = started_tx.send(());
-                second.load_runtime_control_plane(CHILD).await
+                second.load_task_control_plane(CHILD).await
             })
         };
         started_rx.await?;
-        assert!(!probe(&first));
+        assert_task_lock_held(&first, case);
         assert!(!contender.is_finished());
         hook.release();
         let result = tokio::time::timeout(DEADLINE, contender).await??;
@@ -546,12 +708,9 @@ fn runtime_shutdown_matrix_retains_started_task_jobs() -> Result {
             runtime.shutdown_timeout(Duration::from_millis(20));
         }
         cancelled_rx.recv_timeout(DEADLINE)?;
-        assert!(
-            !probe(&first),
-            "runtime loss released Task ownership: {case:?}"
-        );
+        assert_task_lock_held(&first, case);
         hook.release();
-        wait_released(&first);
+        wait_released(&first, case);
         drop(writer);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -593,13 +752,13 @@ async fn before_and_after_replace_errors_preserve_distinct_publication_and_clean
             })
         };
         hook.wait_entered();
-        assert!(!probe(&first));
+        assert_task_lock_held(&first, WriteCase::Single);
         hook.release();
         let error = tokio::time::timeout(DEADLINE, writer).await??.unwrap_err();
         assert!(error
             .to_string()
             .contains("injected Task runtime publication failure"));
-        assert!(probe(&first));
+        assert!(probe(&first.session_write_lock_path(CHILD)));
         assert_no_temps(home.path());
         let current = second.load_runtime_control_plane(CHILD).await?.unwrap();
         assert_eq!(published_context(&current), old_context);
@@ -655,9 +814,9 @@ async fn abort_at_error_cleanup_keeps_task_lock_until_temp_cleanup_terminates() 
         hook.wait_entered();
         writer.abort();
         assert!(writer.await.unwrap_err().is_cancelled());
-        assert!(!probe(&first));
+        assert_task_lock_held(&first, WriteCase::Single);
         hook.release();
-        wait_released(&first);
+        wait_released(&first, WriteCase::Single);
         assert_no_temps(home.path());
         let current = second.load_runtime_control_plane(CHILD).await?.unwrap();
         let expected = if phase == DurableWritePhase::BeforeReplace {
@@ -699,9 +858,9 @@ fn runtime_shutdown_at_error_cleanup_retains_physical_task_ownership() -> Result
         hook.wait_entered();
         runtime.shutdown_timeout(Duration::from_millis(20));
         cancelled_rx.recv_timeout(DEADLINE)?;
-        assert!(!probe(&first));
+        assert_task_lock_held(&first, WriteCase::Single);
         hook.release();
-        wait_released(&first);
+        wait_released(&first, WriteCase::Single);
         drop(writer);
         assert_no_temps(home.path());
         let runtime = tokio::runtime::Builder::new_current_thread()

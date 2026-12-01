@@ -16,6 +16,7 @@ struct TaskUpdateBase {
     root_id: String,
     authority: SessionAuthorityIdentity,
     conversation: Option<String>,
+    clear_epoch: Option<String>,
     run_id: Option<String>,
     task_version: Option<String>,
     task_list: serde_json::Value,
@@ -41,6 +42,10 @@ pub(crate) async fn with_task_status_update_base<T>(
         conversation: expected
             .conversation_reset_sha256()
             .map_err(io::Error::other)?,
+        clear_epoch: expected
+            .metadata
+            .get(super::SIDE_CHAT_CLEAR_EPOCH_KEY)
+            .cloned(),
         run_id: expected
             .agent_runtime_state
             .as_ref()
@@ -84,6 +89,8 @@ pub(crate) fn validate_task_status_update_base(
                     .conversation_reset_sha256()
                     .map_err(io::Error::other)?
                     != base.conversation
+                || current.metadata.get(super::SIDE_CHAT_CLEAR_EPOCH_KEY)
+                    != base.clear_epoch.as_ref()
                 || current
                     .agent_runtime_state
                     .as_ref()

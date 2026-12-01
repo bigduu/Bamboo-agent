@@ -148,52 +148,6 @@ struct SaveOnlyPersistence {
     storage: Arc<dyn Storage>,
 }
 
-struct RootCasPauseStorage {
-    inner: Arc<bamboo_storage::SessionStoreV2>,
-    root_id: String,
-    root_cas_reached: Arc<tokio::sync::Barrier>,
-    release_root_cas: Arc<tokio::sync::Barrier>,
-    full_saves: AtomicUsize,
-}
-
-#[async_trait]
-impl Storage for RootCasPauseStorage {
-    async fn save_session(&self, session: &Session) -> io::Result<()> {
-        self.full_saves.fetch_add(1, Ordering::SeqCst);
-        self.inner.save_session(session).await
-    }
-
-    async fn load_session(&self, session_id: &str) -> io::Result<Option<Session>> {
-        self.inner.load_session(session_id).await
-    }
-
-    async fn delete_session(&self, session_id: &str) -> io::Result<bool> {
-        self.inner.delete_session(session_id).await
-    }
-
-    async fn save_runtime_state(&self, session: &Session) -> io::Result<()> {
-        self.inner.save_runtime_state(session).await
-    }
-
-    async fn load_runtime_control_plane(&self, session_id: &str) -> io::Result<Option<Session>> {
-        self.inner.load_runtime_control_plane(session_id).await
-    }
-
-    async fn save_task_control_plane_if_matches(
-        &self,
-        original: &Session,
-        updated: &Session,
-    ) -> io::Result<bool> {
-        if original.id == self.root_id {
-            self.root_cas_reached.wait().await;
-            self.release_root_cas.wait().await;
-        }
-        self.inner
-            .save_task_control_plane_if_matches(original, updated)
-            .await
-    }
-}
-
 #[derive(Default)]
 struct FullSessionPersistence {
     full_saves: AtomicUsize,
@@ -289,7 +243,7 @@ fn task_list_value(session: &Session) -> serde_json::Value {
 }
 
 #[tokio::test]
-async fn task_status_updates_persist_and_publish_the_complete_shared_plan() {
+async fn task_status_updates_publish_the_executing_sessions_plan() {
     use bamboo_agent_core::{Tool, ToolCtx, ToolOutcome};
     use bamboo_domain::{TaskEvidence, TaskEvidenceKind};
     use bamboo_tools::TaskTool;
@@ -416,6 +370,7 @@ async fn task_status_updates_persist_and_publish_the_complete_shared_plan() {
         };
         let committed_version = inferred_version + 1;
         assert_eq!(version, Some(committed_version));
+        assert_eq!(task_list.session_id, session_id);
         assert_eq!(task_list.created_at, original.created_at);
         assert_eq!(task_list.items[0].status, TaskItemStatus::Completed);
         assert_eq!(task_list.items[0].completion_criteria, ["Inputs reviewed"]);
@@ -454,16 +409,26 @@ async fn task_status_updates_persist_and_publish_the_complete_shared_plan() {
         assert!(refusal.result.contains("Task list changed"));
         assert_eq!(stale.task_list_version_meta().as_deref(), Some("3"));
         assert!(rx.try_recv().is_err());
-        for id in [root_id, &session_id] {
-            let durable = store.load_session(id).await.unwrap().unwrap();
-            let cached = repository.load(id).await.unwrap();
-            assert_eq!(durable.messages.len(), 1);
+        let committed_version = committed_version.to_string();
+        for snapshot in [
+            store.load_session(&session_id).await.unwrap().unwrap(),
+            repository.load(&session_id).await.unwrap(),
+        ] {
+            assert_eq!(snapshot.messages.len(), 1);
             assert_eq!(
-                durable.task_list_version_meta().as_deref(),
-                Some(committed_version.to_string().as_str()),
+                snapshot.task_list_version_meta().as_deref(),
+                Some(committed_version.as_str())
             );
-            assert_eq!(task_list_value(&durable), committed);
-            assert_eq!(task_list_value(&cached), committed);
+            assert_eq!(task_list_value(&snapshot), committed);
+        }
+        if from_child {
+            let original = serde_json::to_value(&original).unwrap();
+            let durable = store.load_session(root_id).await.unwrap().unwrap();
+            let cached = repository.load(root_id).await.unwrap();
+            assert_eq!(durable.messages.len(), 1);
+            assert_eq!(durable.task_list_version_meta().as_deref(), Some("3"));
+            assert_eq!(task_list_value(&durable), original);
+            assert_eq!(task_list_value(&cached), original);
         }
     }
 }
@@ -677,7 +642,7 @@ async fn root_taskwrite_uses_control_plane_save_and_preserves_event_and_context_
 }
 
 #[tokio::test]
-async fn child_taskwrite_saves_child_and_shared_root_control_planes_without_full_history() {
+async fn child_taskwrite_saves_only_its_own_control_plane() {
     let (tool_call, result) = task_call_and_result();
     let mut root = Session::new("root-1", "model");
     root.add_message(Message::user("durable root history"));
@@ -713,8 +678,8 @@ async fn child_taskwrite_saves_child_and_shared_root_control_planes_without_full
     );
     assert_eq!(
         persistence.task_patches.load(Ordering::SeqCst),
-        1,
-        "the shared root must use one atomic Task patch"
+        0,
+        "the Child must not patch the Root"
     );
 
     {
@@ -730,18 +695,9 @@ async fn child_taskwrite_saves_child_and_shared_root_control_planes_without_full
             .patched_task_sessions
             .lock()
             .expect("recorded Task patches");
-        let root_save = patches
-            .iter()
-            .find(|saved| saved.id == "root-1")
-            .expect("root atomic Task patch");
+        assert!(patches.is_empty());
         assert_eq!(child_save.task_list_version_meta().as_deref(), Some("1"));
-        assert_eq!(root_save.task_list_version_meta().as_deref(), Some("1"));
-        assert_eq!(task_list_value(child_save), task_list_value(root_save));
-        assert_eq!(
-            root_save.messages.len(),
-            1,
-            "atomic patch must preserve unrelated root fields"
-        );
+        assert_eq!(child_save.task_list.as_ref().unwrap().session_id, "child-1");
     }
 
     assert!(
@@ -773,12 +729,12 @@ async fn child_taskwrite_saves_child_and_shared_root_control_planes_without_full
 }
 
 #[tokio::test]
-async fn child_taskwrite_publishes_snapshot_rebased_by_local_save_everywhere() {
+async fn child_taskwrite_publishes_the_rebased_local_snapshot() {
     let root_id = "rebased-task-root";
     let child_id = "rebased-task-child";
     let now = chrono::Utc::now();
     let authoritative_task_list = bamboo_domain::TaskList {
-        session_id: root_id.to_string(),
+        session_id: child_id.to_string(),
         title: "Evaluator authority".to_string(),
         items: vec![bamboo_domain::TaskItem {
             id: "evaluated-task".to_string(),
@@ -832,14 +788,7 @@ async fn child_taskwrite_publishes_snapshot_rebased_by_local_save_everywhere() {
         .lock()
         .expect("root patch recording lock")
         .clone();
-    assert_eq!(root_patches.len(), 1);
-    let (patched_root_id, patched_task_list, patched_version) = &root_patches[0];
-    assert_eq!(patched_root_id, root_id);
-    assert_eq!(patched_version, "2");
-    assert_eq!(
-        serde_json::to_value(patched_task_list).expect("serialize root patch"),
-        serde_json::to_value(&authoritative_task_list).expect("serialize authority")
-    );
+    assert!(root_patches.is_empty());
     assert_eq!(persistence.full_saves.load(Ordering::SeqCst), 0);
 
     assert_eq!(child.task_list_version_meta().as_deref(), Some("2"));
@@ -908,8 +857,8 @@ async fn child_taskwrite_custom_fallback_full_load_and_save_preserve_message_his
 
     assert_eq!(
         persistence.full_saves.load(Ordering::SeqCst),
-        2,
-        "default control-plane fallback must full-save child and root"
+        1,
+        "default control-plane fallback saves only the Child"
     );
     let saved_child = store
         .load_session("fallback-child")
@@ -928,190 +877,12 @@ async fn child_taskwrite_custom_fallback_full_load_and_save_preserve_message_his
     );
     assert_eq!(saved_root.messages.len(), 1);
     assert_eq!(saved_root.messages[0].content, "root history must survive");
-    assert_eq!(task_list_value(&saved_child), task_list_value(&saved_root));
     assert_eq!(
-        saved_root.task_list_version_meta(),
-        saved_child.task_list_version_meta()
+        saved_child.task_list.as_ref().unwrap().session_id,
+        saved_child.id
     );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn child_taskwrite_root_cas_conflict_refreshes_repository_without_full_save_fallback() {
-    let directory = tempfile::tempdir().expect("tempdir");
-    let home = directory.path().to_path_buf();
-    let first_inner = Arc::new(
-        bamboo_storage::SessionStoreV2::new(home.clone())
-            .await
-            .expect("first SessionStoreV2"),
-    );
-    let root_id = "taskwrite-cas-conflict-root";
-    let child_id = "taskwrite-cas-conflict-child";
-    let mut root = Session::new(root_id, "model");
-    root.add_message(Message::user("root transcript must survive"));
-    first_inner.save_session(&root).await.expect("seed root");
-    let second_inner = Arc::new(
-        bamboo_storage::SessionStoreV2::new(home)
-            .await
-            .expect("second SessionStoreV2"),
-    );
-
-    let root_cas_reached = Arc::new(tokio::sync::Barrier::new(2));
-    let release_root_cas = Arc::new(tokio::sync::Barrier::new(2));
-    let gated_storage = Arc::new(RootCasPauseStorage {
-        inner: first_inner.clone(),
-        root_id: root_id.to_string(),
-        root_cas_reached: root_cas_reached.clone(),
-        release_root_cas: release_root_cas.clone(),
-        full_saves: AtomicUsize::new(0),
-    });
-    let storage: Arc<dyn Storage> = gated_storage.clone();
-    let locked = Arc::new(bamboo_storage::LockedSessionStore::new(storage.clone()));
-    let repository = Arc::new(crate::SessionRepository::new(
-        Default::default(),
-        storage.clone(),
-        locked,
-    ));
-    repository.load(root_id).await.expect("cache root");
-
-    let mut child = Session::new_child(child_id, root_id, "model", "Child");
-    child.add_message(Message::user("child transcript"));
-    let config = AgentLoopConfig {
-        storage: Some(storage),
-        persistence: Some(repository.clone()),
-        ..Default::default()
-    };
-    let (tx, mut rx) = mpsc::channel(4);
-    let (tool_call, result) = task_call_and_result();
-    let taskwrite = tokio::spawn(async move {
-        let mut task_context = None;
-        maybe_handle_taskwrite(
-            &tool_call,
-            &result,
-            &mut child,
-            child_id,
-            &tx,
-            &config,
-            &mut task_context,
-        )
-        .await;
-        (child, task_context)
-    });
-
-    root_cas_reached.wait().await;
-    let stale_child_candidate = first_inner
-        .load_runtime_control_plane(child_id)
-        .await
-        .expect("load staged child candidate")
-        .expect("staged child candidate exists");
-    assert_eq!(
-        stale_child_candidate.task_list_version_meta().as_deref(),
-        Some("1")
-    );
-    let original = second_inner
-        .load_runtime_control_plane(root_id)
-        .await
-        .expect("load competing root")
-        .expect("competing root exists");
-    let now = chrono::Utc::now();
-    let mut winner = original.clone();
-    winner.task_list = Some(bamboo_domain::TaskList {
-        session_id: root_id.to_string(),
-        title: "concurrent winner".to_string(),
-        items: Vec::new(),
-        created_at: now,
-        updated_at: now,
-    });
-    winner.set_task_list_version_meta("1");
-    assert!(second_inner
-        .save_task_control_plane_if_matches(&original, &winner)
-        .await
-        .expect("commit competing root Task"));
-    release_root_cas.wait().await;
-    let (child, task_context) = taskwrite.await.expect("Taskwrite task");
-
-    assert_eq!(
-        gated_storage.full_saves.load(Ordering::SeqCst),
-        0,
-        "an unconditional CAS conflict is an error, not the Ok(false) legacy fallback signal"
-    );
-    let durable_root = first_inner
-        .load_session(root_id)
-        .await
-        .expect("load durable root")
-        .expect("durable root exists");
-    let durable_child = first_inner
-        .load_session(child_id)
-        .await
-        .expect("load durable child")
-        .expect("durable child exists");
-    let cached_root = repository.load(root_id).await.expect("cached root");
-    let cached_child = repository.load(child_id).await.expect("cached child");
-    for (tier, session) in [
-        ("durable root", &durable_root),
-        ("durable child", &durable_child),
-        ("cache root", &cached_root),
-        ("cache child", &cached_child),
-        ("live child", &child),
-    ] {
-        assert_eq!(session.task_list_version_meta().as_deref(), Some("1"));
-        assert_eq!(
-            session.task_list.as_ref().map(|list| list.title.as_str()),
-            Some("concurrent winner"),
-            "tier={tier}"
-        );
-    }
-    assert_eq!(durable_root.messages.len(), 1);
-    let winner_task_list = durable_root.task_list.as_ref().expect("winner task list");
-    let context = task_context.expect("Task context follows authoritative winner");
-    assert!(context.task_list_dirty);
-    assert_eq!(
-        serde_json::to_value(context.to_task_list_with_title(winner_task_list.title.clone()))
-            .expect("serialize Task context"),
-        serde_json::to_value(winner_task_list).expect("serialize winner task list")
-    );
-    let event_task_list = match rx.recv().await.expect("authoritative Task event") {
-        AgentEvent::TaskListUpdated { task_list, .. } => task_list,
-        other => panic!("unexpected event: {other:?}"),
-    };
-    assert_eq!(
-        serde_json::to_value(event_task_list).expect("serialize event task list"),
-        serde_json::to_value(winner_task_list).expect("serialize winner task list")
-    );
-
-    // A real evaluator result produced from the losing A/v1 snapshot must not
-    // be allowed to overwrite the reconciled B/v1 pair merely because the
-    // numeric generation is unchanged.
-    let stale_task_list = stale_child_candidate
-        .task_list
-        .expect("staged child candidate task list");
-    let mut stale_evaluation = stale_task_list.clone();
-    stale_evaluation.title = "evaluation based on losing candidate".to_string();
-    stale_evaluation.updated_at = chrono::Utc::now();
-    assert!(
-        !RuntimeSessionPersistence::update_task_list_control_planes_if_version(
-            repository.as_ref(),
-            child_id,
-            root_id,
-            "1",
-            &stale_task_list,
-            &stale_evaluation,
-            "2",
-        )
-        .await
-        .expect("stale evaluator CAS returns a clean conflict")
-    );
-    for id in [child_id, root_id] {
-        let durable = first_inner
-            .load_session(id)
-            .await
-            .expect("reload after stale evaluator")
-            .expect("session remains");
-        assert_eq!(durable.task_list_version_meta().as_deref(), Some("1"));
-        assert_eq!(
-            durable.task_list.as_ref().map(|list| list.title.as_str()),
-            Some("concurrent winner")
-        );
-    }
+    assert!(saved_root.task_list.is_none());
+    assert!(saved_root.task_list_version_meta().is_none());
 }
 
 #[tokio::test]
@@ -1143,11 +914,11 @@ async fn child_taskwrite_default_atomic_port_preserves_custom_full_session_state
     )
     .await;
 
-    assert_eq!(persistence.full_loads.load(Ordering::SeqCst), 1);
+    assert_eq!(persistence.full_loads.load(Ordering::SeqCst), 0);
     assert_eq!(
         persistence.full_saves.load(Ordering::SeqCst),
-        2,
-        "executing child and shared root use safe full-save defaults"
+        1,
+        "the executing Child uses the full-save default"
     );
     let saved_root = persistence.get("default-port-root");
     assert_eq!(saved_root.messages.len(), 1);
@@ -1158,8 +929,12 @@ async fn child_taskwrite_default_atomic_port_preserves_custom_full_session_state
             .map(|state| state.run_id.as_str()),
         Some("root-runtime")
     );
-    assert_eq!(saved_root.task_list_version_meta().as_deref(), Some("1"));
-    assert_eq!(task_list_value(&saved_root), task_list_value(&child));
+    assert!(saved_root.task_list_version_meta().is_none());
+    assert!(saved_root.task_list.is_none());
+    assert_eq!(
+        task_list_value(&persistence.get("default-port-child")),
+        task_list_value(&child)
+    );
 }
 
 #[tokio::test]
@@ -1242,13 +1017,16 @@ async fn child_task_control_planes_reload_without_rewriting_history_or_unrelated
         .expect("child exists");
     assert_eq!(
         task_list_value(&reloaded_root),
-        task_list_value(&live_child)
+        task_list_value(&durable_root)
     );
     assert_eq!(
         task_list_value(&reloaded_child),
         task_list_value(&live_child)
     );
-    assert_eq!(reloaded_root.task_list_version_meta().as_deref(), Some("1"));
+    assert_eq!(
+        reloaded_root.task_list_version_meta(),
+        durable_root.task_list_version_meta()
+    );
     assert_eq!(
         reloaded_child.task_list_version_meta().as_deref(),
         Some("1")
@@ -1256,7 +1034,7 @@ async fn child_task_control_planes_reload_without_rewriting_history_or_unrelated
     assert_eq!(
         reloaded_root.messages.len(),
         1,
-        "root Task patch must not rewrite session.json messages"
+        "Child Task writes must preserve Root history"
     );
     assert_eq!(reloaded_root.messages[0].content, "durable root transcript");
     assert_eq!(
@@ -1287,7 +1065,10 @@ async fn child_task_control_planes_reload_without_rewriting_history_or_unrelated
         .load("reload-root")
         .await
         .expect("cache-visible root");
-    assert_eq!(task_list_value(&cached_root), task_list_value(&live_child));
+    assert_eq!(
+        task_list_value(&cached_root),
+        task_list_value(&durable_root)
+    );
     assert_eq!(
         cached_root.messages.len(),
         1,
