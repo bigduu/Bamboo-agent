@@ -412,6 +412,20 @@ pub async fn get_pending_question(
 ) -> Result<HttpResponse> {
     let session_id = session_id.into_inner();
 
+    // A verified absence in both snapshots needs no transcript. A pending
+    // question still goes through the existing merge, occurrence checks and
+    // display redaction using the original tool messages.
+    if let Ok(Some(status)) = state.storage.load_session_status(&session_id).await {
+        if status.pending_question.is_none()
+            && state
+                .sessions
+                .get(&session_id)
+                .is_none_or(|cached| cached.read().pending_question.is_none())
+        {
+            return Ok(HttpResponse::Ok().json(pending_question_display(&state, &status, None)));
+        }
+    }
+
     let Some(session) = state.load_session_merged(&session_id).await else {
         return Ok(HttpResponse::NotFound().json(serde_json::json!({
             "error": crate::error::error_value("Session not found")
