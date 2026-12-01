@@ -1,0 +1,84 @@
+name: Publish compressed Bamboo downloads
+run-name: Compressed downloads from Bamboo publisher ${{ github.event.workflow_run.id }}
+
+on:
+  workflow_run:
+    workflows: [Publish Crate]
+    types: [completed]
+    branches: [dev]
+
+permissions:
+  actions: read
+  checks: read
+  contents: read
+
+concurrency:
+  group: bamboo-executable-downloads-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  pack:
+    name: Retain compressed Bamboo downloads
+    if: github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      manifest_sha256: ${{ steps.pack.outputs.manifest_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Pack and verify compressed downloads
+        id: pack
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -BI scripts/executable-downloads.py pack "$RUNNER_TEMP/bamboo-compressed-executables"
+      - name: Retain the verified archives
+        id: retain
+        if: steps.pack.outputs.manifest_sha256 != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with: &downloads
+          name: bamboo-compressed-executables
+          path: ${{ runner.temp }}/bamboo-compressed-executables/
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+          overwrite: false
+      - name: Retry retention of the same archives
+        if: steps.retain.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with: *downloads
+
+  publish:
+    name: Verify and publish retained compressed downloads
+    needs: pack
+    if: needs.pack.outputs.manifest_sha256 != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    environment: bamboo-release
+    permissions:
+      actions: read
+      checks: read
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: bamboo-compressed-executables
+          path: ${{ runner.temp }}/bamboo-compressed-executables
+      - name: Verify and publish the companion manifest last
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BAMBOO_DOWNLOAD_MANIFEST_SHA256: ${{ needs.pack.outputs.manifest_sha256 }}
+        run: python3 -BI scripts/executable-downloads.py publish "$RUNNER_TEMP/bamboo-compressed-executables"

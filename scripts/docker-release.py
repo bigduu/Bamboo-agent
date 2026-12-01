@@ -9,6 +9,7 @@ import os
 import re
 import stat
 import subprocess
+import time
 import zipfile
 
 
@@ -39,6 +40,23 @@ def api(route, *, binary=False, log=False, archive=False):
     data = subprocess.check_output(args, timeout=60, stderr=subprocess.PIPE)
     assert 0 < len(data) <= 4 * 1024 * 1024, 'GitHub publication response is empty or exceeds its bound'
     return data if binary or log or archive else json.loads(data)
+
+
+def download_release_asset(asset_id, destination):
+    positive(asset_id)
+    command = ['gh', 'api', '--hostname', 'github.com', '-H', 'Accept: application/octet-stream',
+               f'repos/{REPOSITORY}/releases/assets/{asset_id}']
+    with destination.open('xb') as stream:
+        for delay in (1, 2, None):
+            result = subprocess.run(command, stdout=stream, stderr=subprocess.PIPE, timeout=15 * 60)
+            if result.returncode == 0:
+                return
+            error = result.stderr.decode('utf-8', errors='replace')
+            if delay is None or not re.search(r'unexpected EOF|connection reset|HTTP 50[0-4]', error, re.I):
+                raise RuntimeError(f'Cannot download Bamboo release asset {asset_id}: {error.strip()}')
+            stream.seek(0)
+            stream.truncate()
+            time.sleep(delay)
 
 
 def positive(value):

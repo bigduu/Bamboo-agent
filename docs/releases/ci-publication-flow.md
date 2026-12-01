@@ -302,6 +302,23 @@ to finalize the same release with its retained native outputs.
 
 ## Main and consumers
 
+### Compressed GitHub downloads
+
+After protected Dev's original `Publish Crate` succeeds, the compressed-download
+workflow checks the frozen source for `scripts/executable-downloads.py` and
+authenticates the published v3 manifest. It writes one gzip file per native
+executable with the suffix `.gz`, including `.exe.gz` on Windows. The pack job
+verifies that each file expands to the approved original size and SHA-256, then
+retains the archives and `bamboo-executable-downloads-v1.json`. This manifest
+binds their sizes and hashes to the original Bamboo manifest, version and source.
+
+The protected publisher reuses the retained files and uploads the manifest
+after GitHub reports all five archive identities. Retry its failed jobs in
+the same compressed-download run. The original executable manifest and its
+five raw assets remain the identities consumed by npm, Docker and existing
+Bodhi releases. Historical frozen sources without the producer skip the
+companion workflow.
+
 ### Desktop browser runtime
 
 The desktop runtime consumer listens for the successful original `Publish Crate` workflow on protected Dev. A frozen v3 source with `browser-runtime/desktop.lock.json` opts into native desktop runtime packaging. The consumer authenticates the original executable manifest, packs the runtime for each of the five targets, and retains each archive before publication. The protected `bamboo-release` job verifies the original build outputs and uploads `bamboo-desktop-browser-runtimes-v1.json` after all five archives have been verified at the exact Bamboo release tag. The manifest binds the source and executable manifest SHA-256.
