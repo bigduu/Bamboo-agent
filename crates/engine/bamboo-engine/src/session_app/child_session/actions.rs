@@ -1,6 +1,6 @@
 //! Application-layer action functions for child session management.
 
-use bamboo_domain::Session;
+use bamboo_domain::{AdmissionGate, IdleChildDraftCall, Session};
 use chrono::Utc;
 use serde_json::json;
 use std::{future::Future, pin::Pin};
@@ -19,7 +19,7 @@ pub async fn create_child_action(
     port: &dyn ChildSessionPort,
     input: CreateChildInput,
 ) -> Result<CreateChildResult, ChildSessionError> {
-    create_unbound_child(port, input, false).await
+    create_unbound_child(port, input, false, None).await
 }
 
 /// Compact delegation: reuse the canonical creator with a shared-directory
@@ -28,13 +28,28 @@ pub async fn create_shared_child_action(
     port: &dyn ChildSessionPort,
     input: CreateChildInput,
 ) -> Result<CreateChildResult, ChildSessionError> {
-    create_unbound_child(port, input, true).await
+    create_unbound_child(port, input, true, None).await
+}
+
+pub async fn create_idle_child_draft_action(
+    port: &dyn ChildSessionPort,
+    input: CreateChildInput,
+    call: &IdleChildDraftCall,
+    admission: &AdmissionGate,
+) -> Result<CreateChildResult, ChildSessionError> {
+    if input.auto_run || input.resident_name.is_some() || input.child_id != call.child_id() {
+        return Err(ChildSessionError::InvalidArguments(
+            "idle draft creation requires a fresh one-shot child".into(),
+        ));
+    }
+    create_unbound_child(port, input, false, Some((call, admission))).await
 }
 
 async fn create_unbound_child(
     port: &dyn ChildSessionPort,
     input: CreateChildInput,
     shared_workspace: bool,
+    idle_draft: Option<(&IdleChildDraftCall, &AdmissionGate)>,
 ) -> Result<CreateChildResult, ChildSessionError> {
     if input
         .runtime_metadata
@@ -44,7 +59,7 @@ async fn create_unbound_child(
             "Ticket LocalPlan binding requires the trusted work-child entry point".into(),
         ));
     }
-    create_child_action_inner(port, input, None, None, shared_workspace).await
+    create_child_action_inner(port, input, None, None, shared_workspace, idle_draft).await
 }
 
 /// Host-only fresh work assignment creation; no model tool deserializes this port.
@@ -105,7 +120,7 @@ pub async fn create_ticket_child_action(
         serde_json::to_string(&required_packet)
             .map_err(|e| ChildSessionError::Execution(e.to_string()))?,
     );
-    create_child_action_inner(port, input, Some(packet), None, false).await
+    create_child_action_inner(port, input, Some(packet), None, false, None).await
 }
 
 pub(super) async fn create_profile_child_action(
@@ -121,7 +136,7 @@ pub(super) async fn create_profile_child_action(
             "invalid Workflow child input".into(),
         ));
     }
-    create_child_action_inner(port, input, None, Some(profile), false).await
+    create_child_action_inner(port, input, None, Some(profile), false, None).await
 }
 
 async fn create_child_action_inner(
@@ -130,6 +145,7 @@ async fn create_child_action_inner(
     ticket_context: Option<bamboo_tickets::WorkContextPacket>,
     pinned_profile: Option<super::named_profile::ResolvedChildProfile>,
     shared_workspace: bool,
+    idle_draft: Option<(&IdleChildDraftCall, &AdmissionGate)>,
 ) -> Result<CreateChildResult, ChildSessionError> {
     use crate::runner::refresh_prompt_snapshot;
     use bamboo_agent_core::Message;
@@ -569,11 +585,12 @@ async fn create_child_action_inner(
 
     // Publish the path that already passed the host's confinement and Project
     // ownership checks without applying process-global policy a second time.
-    let stored_workspace = port.publish_child_workspace(
-        &child.id,
-        std::path::PathBuf::from(final_workspace),
-        input.workspace_source.as_str(),
-    );
+    let stored_workspace = std::path::PathBuf::from(final_workspace);
+    let stored_workspace = if idle_draft.is_some() {
+        stored_workspace
+    } else {
+        port.publish_child_workspace(&child.id, stored_workspace, input.workspace_source.as_str())
+    };
     child.workspace = Some(stored_workspace.to_string_lossy().to_string());
     child.set_workspace_path_meta(bamboo_config::paths::path_to_display_string(
         &stored_workspace,
@@ -701,7 +718,16 @@ async fn create_child_action_inner(
     }
 
     let model = child.model.clone();
-    port.save_child_session(&mut child).await?;
+    if let Some((call, admission)) = idle_draft {
+        child = port
+            .commit_or_read_idle_child_draft(call, Some(&child), admission)
+            .await?
+            .ok_or_else(|| {
+                ChildSessionError::Execution("idle draft publication has no receipt".into())
+            })?;
+    } else {
+        port.save_child_session(&mut child).await?;
+    }
     if input.auto_run {
         port.enqueue_child_run(&input.parent_session, &child)
             .await?;

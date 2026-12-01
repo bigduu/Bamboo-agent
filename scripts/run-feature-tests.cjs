@@ -357,7 +357,10 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // server-handlers for the registered management route.
 // #3424 keeps the tool and Inbox regressions in the default Server
 // server-other owner. The Engine delivery path uses packages-3.
-const FEATURE_SOURCE_SHA256 = "1f8c240f757716cb3960f5ef4b70a0e80e627d372e5058b291ba1e5a922571e5";
+// #3426 keeps the idle Child publication checks in the default Server
+// server-other owner. The tool-dispatch scope and Storage changes use the
+// existing default package builds and additive case owners.
+const FEATURE_SOURCE_SHA256 = "a49e79d340a462d8e50d3e98947b3cb43fe31304f140aebaa197877224fe574b";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

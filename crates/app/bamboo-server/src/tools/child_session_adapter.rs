@@ -1690,6 +1690,50 @@ impl ChildSessionPort for ChildSessionAdapter {
         self.finish_child_save(child, saved)
     }
 
+    fn supports_idle_child_draft(&self) -> bool {
+        let canonical: Arc<dyn Storage> = self.session_store.clone();
+        Arc::ptr_eq(&canonical, &self.storage)
+    }
+
+    async fn commit_or_read_idle_child_draft(
+        &self,
+        call: &bamboo_domain::IdleChildDraftCall,
+        initial: Option<&Session>,
+        admission: &bamboo_domain::AdmissionGate,
+    ) -> Result<Option<Session>, ChildSessionError> {
+        let _writer = self.persistence.acquire_lock(call.child_id()).await;
+        let child = self
+            .session_store
+            .commit_or_read_idle_child_draft(call, initial, admission)
+            .await
+            .map_err(|error| {
+                if admission.is_committed() {
+                    ChildSessionError::Execution(format!(
+                        "idle Child draft {} was published; retry the same call to confirm it: {error}",
+                        call.child_id()
+                    ))
+                } else if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    ChildSessionError::InvalidArguments(error.to_string())
+                } else {
+                    ChildSessionError::Execution(error.to_string())
+                }
+            })?;
+        if let Some(child) = child
+            .as_ref()
+            .filter(|child| initial.is_some() || !self.sessions_cache.contains_key(&child.id))
+        {
+            if let Some(workspace) = child.workspace.as_deref() {
+                let source = child
+                    .metadata
+                    .get(bamboo_engine::project_context::WORKSPACE_SOURCE_METADATA_KEY)
+                    .map_or("child_draft", String::as_str);
+                self.publish_child_workspace(&child.id, workspace.into(), source);
+            }
+            self.finish_child_save(child, Ok(()))?;
+        }
+        Ok(child)
+    }
+
     async fn update_child_session(
         &self,
         parent_id: &str,
