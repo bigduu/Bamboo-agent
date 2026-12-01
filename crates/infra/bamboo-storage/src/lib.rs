@@ -26,7 +26,9 @@ pub use v2::{
     ActorInputCheckpointResult, ActorInputCheckpointStatus, ActorModelContextCheckpoint,
     ActorModelContextError, ActorModelContextOutcome, ActorTranscriptAppend,
     ActorTranscriptAppendError, ActorTranscriptGroupAppend, CleanupFailure, CleanupMode,
-    CleanupResult, DurationMetricsSnapshot, ProjectSessionSummary, SavePersistenceMetricsSnapshot,
-    SessionCopyProjectionGuard, SessionDeletionResult, SessionForkError, SessionIndexEntry,
-    SessionPersistenceMetricsSnapshot, SessionPlacement, SessionStoreV2, SessionsIndex,
+    CleanupResult, DurationMetricsSnapshot, ProjectSessionSummary,
+    ProviderTranscriptMetricDistribution, ProviderTranscriptPersistenceMetricsSnapshot,
+    SavePersistenceMetricsSnapshot, SessionCopyProjectionGuard, SessionDeletionResult,
+    SessionForkError, SessionIndexEntry, SessionPersistenceMetricsSnapshot, SessionPlacement,
+    SessionStoreV2, SessionsIndex,
 };

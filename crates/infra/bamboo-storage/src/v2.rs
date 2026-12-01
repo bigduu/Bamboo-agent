@@ -37,11 +37,11 @@ use bamboo_domain::ReasoningEffort;
 use bamboo_domain::SessionPresentationMutation;
 use bamboo_domain::{
     is_matching_session_message, Message, MessagePart, ParentQuestion, ParentQuestionResolution,
-    ParentRequest, ParentResolution, ProjectId, Role, RootModeOperationAction,
-    RootModeOperationDecision, RootModeOperationOutcome, RootModeOperationReceipt,
-    RootModeOperationRequest, RootToolAuthorityError, Session, SessionAuthorityIdentity,
-    SessionKind, SessionMessageEnvelope, SupervisorBootstrapReceipt, TaskList, TokenBudgetUsage,
-    DEFAULT_SUPERVISOR_SESSION_ID,
+    ParentRequest, ParentResolution, ProjectId, ProviderTranscriptState, Role,
+    RootModeOperationAction, RootModeOperationDecision, RootModeOperationOutcome,
+    RootModeOperationReceipt, RootModeOperationRequest, RootToolAuthorityError, Session,
+    SessionAuthorityIdentity, SessionKind, SessionMessageEnvelope, SupervisorBootstrapReceipt,
+    TaskList, TokenBudgetUsage, DEFAULT_SUPERVISOR_SESSION_ID,
 };
 
 mod actor_checkpoint_lineage;
@@ -106,6 +106,13 @@ mod conversation_task_undo;
 mod default_actor_context;
 mod host_registry;
 mod idle_child_draft;
+mod provider_transcript_metrics;
+use provider_transcript_metrics::{
+    ProviderTranscriptFootprint, ProviderTranscriptMetrics, SAMPLE_EVERY as TRANSCRIPT_SAMPLE_EVERY,
+};
+pub use provider_transcript_metrics::{
+    ProviderTranscriptMetricDistribution, ProviderTranscriptPersistenceMetricsSnapshot,
+};
 mod recent_history;
 mod root_actor_input;
 #[cfg(test)]
@@ -1372,6 +1379,7 @@ pub struct SavePersistenceMetricsSnapshot {
 pub struct SessionPersistenceMetricsSnapshot {
     pub full_save: SavePersistenceMetricsSnapshot,
     pub runtime_save: SavePersistenceMetricsSnapshot,
+    pub provider_transcript: ProviderTranscriptPersistenceMetricsSnapshot,
     pub index_lock_wait: DurationMetricsSnapshot,
     pub index_lock_hold: DurationMetricsSnapshot,
     pub search_index: DurationMetricsSnapshot,
@@ -1462,6 +1470,7 @@ impl SavePersistenceMetrics {
 struct PersistenceMetricsState {
     full_save: SavePersistenceMetrics,
     runtime_save: SavePersistenceMetrics,
+    provider_transcript: ProviderTranscriptMetrics,
     index_lock_wait: DurationMetrics,
     index_lock_hold: DurationMetrics,
     search_index: DurationMetrics,
@@ -1471,6 +1480,7 @@ struct PersistenceMetricsState {
 #[derive(Debug, Default)]
 struct SessionPersistenceMetrics {
     state: std::sync::Mutex<PersistenceMetricsState>,
+    transcript_full_saves: AtomicU64,
     waiting_saves: AtomicUsize,
     active_saves: AtomicUsize,
 }
@@ -1544,6 +1554,23 @@ impl SessionPersistenceMetrics {
         });
     }
 
+    fn record_provider_transcript(&self, transcript: &ProviderTranscriptState) {
+        if transcript.is_empty() {
+            return;
+        }
+        let preceding_saves = self.transcript_full_saves.fetch_add(1, Ordering::Relaxed);
+        if !preceding_saves.is_multiple_of(TRANSCRIPT_SAMPLE_EVERY) {
+            return;
+        }
+        if let Some(footprint) = ProviderTranscriptFootprint::measure(transcript) {
+            self.state
+                .lock()
+                .expect("session persistence metrics lock")
+                .provider_transcript
+                .record(footprint);
+        }
+    }
+
     fn record_index_lock_wait(&self, duration: Duration) {
         self.state
             .lock()
@@ -1585,6 +1612,9 @@ impl SessionPersistenceMetrics {
         SessionPersistenceMetricsSnapshot {
             full_save: state.full_save.snapshot(),
             runtime_save: state.runtime_save.snapshot(),
+            provider_transcript: state
+                .provider_transcript
+                .snapshot(self.transcript_full_saves.load(Ordering::Relaxed)),
             index_lock_wait: state.index_lock_wait.snapshot(),
             index_lock_hold: state.index_lock_hold.snapshot(),
             search_index: state.search_index.snapshot(),
@@ -8981,6 +9011,7 @@ impl SessionStoreV2 {
             ));
         }
         let session = canonicalized.as_ref().unwrap_or(session);
+        let persisted_provider_transcript = &session.provider_transcript;
 
         let mut stages = SaveStageDurations::default();
         let serialization_started = Instant::now();
@@ -9153,6 +9184,8 @@ impl SessionStoreV2 {
         stages.search_enqueue = enqueue_started.elapsed();
         self.publish_recent_history(&path, session).await;
         let index_entry_count = self.index.read().await.sessions.len();
+        self.persistence_metrics
+            .record_provider_transcript(persisted_provider_transcript);
         let total = total_started.elapsed();
         self.persistence_metrics.record_save(
             SaveKind::Full,
