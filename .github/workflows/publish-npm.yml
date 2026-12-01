@@ -138,7 +138,7 @@ jobs:
       - *npm-toolchain
       - *npm-cli
       - *download-archive
-      - name: Publish the launcher after all exact platform packages are verified
+      - name: Publish and verify platform archives, then publish the launcher
         env:
           OPERATION: ${{ inputs.operation }}
           RECEIPT_SHA256: ${{ needs.prepare.outputs.receipt_sha256 }}
