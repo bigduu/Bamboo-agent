@@ -845,6 +845,7 @@ struct WaitOrderPort {
     expect_wait_on_enqueue: AtomicBool,
     hold_wait_after_persist: AtomicBool,
     fail_wait_after_persist: AtomicBool,
+    fail_wait_rollback: AtomicBool,
     first_enqueue_entered: tokio::sync::Notify,
     release_first_enqueue: tokio::sync::Notify,
     message_delivery_entered: tokio::sync::Notify,
@@ -878,6 +879,7 @@ impl WaitOrderPort {
             expect_wait_on_enqueue: AtomicBool::new(true),
             hold_wait_after_persist: AtomicBool::new(false),
             fail_wait_after_persist: AtomicBool::new(false),
+            fail_wait_rollback: AtomicBool::new(false),
             first_enqueue_entered: tokio::sync::Notify::new(),
             release_first_enqueue: tokio::sync::Notify::new(),
             message_delivery_entered: tokio::sync::Notify::new(),
@@ -1184,6 +1186,11 @@ impl ChildSessionPort for WaitOrderPort {
         parent_session_id: &str,
         child_session_id: &str,
     ) -> Result<(), ChildSessionError> {
+        if self.fail_wait_rollback.swap(false, Ordering::SeqCst) {
+            return Err(ChildSessionError::Execution(
+                "injected parent wait rollback failure".to_string(),
+            ));
+        }
         self.inner
             .rollback_parent_wait_for_child(parent_session_id, child_session_id)
             .await
@@ -5962,6 +5969,7 @@ async fn send_message_same_tool_call_retries_activation_without_duplicate_delive
         serde_json::from_str(&first.result).expect("first tool result should be JSON");
     assert_eq!(first_payload["status"], "activation_pending");
     assert_eq!(first_payload["inbox_generation"], 1);
+    assert!(first_payload.get("parent_wait_cleanup").is_none());
     let parent_after_pending = harness
         .storage
         .load_session(&harness.parent_session_id)
@@ -6061,6 +6069,179 @@ async fn send_message_same_tool_call_retries_activation_without_duplicate_delive
         "conflicting retry must neither duplicate nor lose the original \
          delivery: backlog={final_backlog:?}, admitted={final_admitted}"
     );
+}
+
+#[tokio::test]
+async fn send_message_keeps_durable_receipt_when_parent_wait_cleanup_fails() {
+    assert_wait_cleanup_failure_reports_delivery(false).await;
+}
+
+#[tokio::test]
+async fn compact_chat_keeps_durable_receipt_when_parent_wait_cleanup_fails() {
+    assert_wait_cleanup_failure_reports_delivery(true).await;
+}
+
+async fn assert_wait_cleanup_failure_reports_delivery(compact: bool) {
+    const TOOL_CALL_ID: &str = "delivery-with-wait-failure";
+    const MESSAGE: &str = "Deliver this follow-up once";
+    let harness = build_test_harness_with_hook(None, None, true, None, false).await;
+    let port = Arc::new(WaitOrderPort::new(
+        harness.adapter.clone(),
+        harness.storage.clone(),
+    ));
+    port.fail_wait_rollback.store(true, Ordering::SeqCst);
+    harness.activation.fail_next();
+    let tool = SubAgentTool::new(port.clone(), harness.adapter.clone());
+    let (args, status_field, id_field) = if compact {
+        (
+            json!({"intent":"chat","target":harness.child_session_id,"message":MESSAGE}),
+            "observed_status",
+            "delivery_message_id",
+        )
+    } else {
+        (
+            json!({"action":"send_message","child_session_id":harness.child_session_id,"message":MESSAGE}),
+            "status",
+            "message_id",
+        )
+    };
+    let context = || subagent_test_ctx(&harness.parent_session_id, TOOL_CALL_ID);
+    let first = invoke_completed(&tool, args.clone(), context())
+        .await
+        .expect("report the committed delivery when parent wait cleanup fails");
+    assert!(first.success);
+    let first: serde_json::Value = serde_json::from_str(&first.result).unwrap();
+    assert_eq!(first[status_field], "activation_pending");
+    if compact {
+        assert_eq!(first["actor_id"], harness.child_session_id);
+        assert!(first.get("activation_error").is_none());
+    } else {
+        assert_eq!(
+            first["activation_error"],
+            "session activation failed: injected activation failure"
+        );
+    }
+    assert_eq!(first["inbox_generation"], 1);
+    assert_eq!(
+        first["parent_wait_cleanup"],
+        json!({"status":"unconfirmed","code":"parent_wait_rollback_failed"})
+    );
+    let message_id = bamboo_domain::SessionMessageId::stable(
+        "subagent_send_message",
+        &json!({
+            "source_session_id":harness.parent_session_id,
+            "target_session_id":harness.child_session_id,
+            "tool_call_id":TOOL_CALL_ID
+        }),
+    );
+    assert_eq!(first[id_field], message_id.as_str());
+    let backlog = harness
+        .session_inbox
+        .inspect(&harness.child_session_id)
+        .await
+        .unwrap();
+    assert_eq!(backlog.generation, 1);
+    assert_eq!(backlog.pending + backlog.claimed, 1);
+    assert_eq!(backlog.activation_generation, 1);
+    assert!(!harness
+        .session_inbox
+        .was_admitted(&harness.child_session_id, &message_id)
+        .await
+        .unwrap());
+    assert!(!port.fail_wait_rollback.load(Ordering::SeqCst));
+    let parent = harness
+        .storage
+        .load_session(&harness.parent_session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        parent
+            .agent_runtime_state
+            .unwrap()
+            .waiting_for_children
+            .unwrap()
+            .child_session_ids,
+        vec![harness.child_session_id.clone()]
+    );
+
+    let retry = invoke_completed(&tool, args, context()).await.unwrap();
+    let retry: serde_json::Value = serde_json::from_str(&retry.result).unwrap();
+    assert_eq!(retry[status_field], "queued");
+    assert_eq!(retry[id_field], message_id.as_str());
+    if compact {
+        assert!(retry.get("inbox_generation").is_none());
+    } else {
+        assert_eq!(retry["inbox_generation"], first["inbox_generation"]);
+    }
+    assert!(retry.get("parent_wait_cleanup").is_none());
+    assert_eq!(
+        harness
+            .session_inbox
+            .inspect(&harness.child_session_id)
+            .await
+            .unwrap()
+            .generation,
+        1
+    );
+}
+
+#[tokio::test]
+async fn resident_accumulation_keeps_receipt_and_actual_activation_when_wait_cleanup_fails() {
+    let harness = build_test_harness_with_storage(None, None, true).await;
+    let mut args = json!({
+        "action": "create",
+        "lifecycle": "resident",
+        "name": "reuse-receipt",
+        "context": "accumulate",
+        "title": "Initial resident task",
+        "responsibility": "Inspect the project note",
+        "prompt": "Read the existing note",
+        "subagent_type": "researcher",
+        "workspace": harness.workspace_path.to_string_lossy(),
+        "auto_run": false
+    });
+    let initial = invoke_completed(
+        &harness.tool,
+        args.clone(),
+        subagent_test_ctx(&harness.parent_session_id, "create-resident-for-receipt"),
+    )
+    .await
+    .unwrap();
+    let initial: serde_json::Value = serde_json::from_str(&initial.result).unwrap();
+    let resident_id = initial["child_session_id"].as_str().unwrap();
+    let port = Arc::new(WaitOrderPort::new(
+        harness.adapter.clone(),
+        harness.storage.clone(),
+    ));
+    port.fail_wait_rollback.store(true, Ordering::SeqCst);
+    harness.activation.fail_next();
+    let tool = SubAgentTool::new(port, harness.adapter.clone());
+    args["prompt"] = json!("Compare the note with this follow-up");
+    args["auto_run"] = json!(true);
+    args["wait"] = json!(true);
+    let reused = invoke_completed(
+        &tool,
+        args,
+        subagent_test_ctx(
+            &harness.parent_session_id,
+            "accumulate-resident-for-receipt",
+        ),
+    )
+    .await
+    .expect("report the accumulated delivery");
+    let reused: serde_json::Value = serde_json::from_str(&reused.result).unwrap();
+    assert_eq!(reused["status"], "activation_pending");
+    assert_eq!(reused["child_session_id"], resident_id);
+    assert_eq!(reused["inbox_generation"], 1);
+    assert!(bamboo_domain::SessionMessageId::parse(reused["message_id"].as_str().unwrap()).is_ok());
+    assert_eq!(
+        reused["parent_wait_cleanup"],
+        json!({"status":"unconfirmed","code":"parent_wait_rollback_failed"})
+    );
+    let inbox = harness.session_inbox.inspect(resident_id).await.unwrap();
+    assert_eq!(inbox.generation, 1);
+    assert_eq!(inbox.pending + inbox.claimed, 1);
 }
 
 #[tokio::test]
