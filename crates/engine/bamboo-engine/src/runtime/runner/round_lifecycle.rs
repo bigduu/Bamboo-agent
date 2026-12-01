@@ -409,7 +409,7 @@ pub(crate) struct TaskSplitPrompt<'a> {
     pub private_plan: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct RoundRecoveryPolicy<'a> {
     pub retry: Option<OutputLimitRecovery>,
     pub remaining_run_tokens: Option<u64>,
@@ -417,6 +417,7 @@ pub(crate) struct RoundRecoveryPolicy<'a> {
     pub task_split: Option<TaskSplitPrompt<'a>>,
     pub standalone_discovery: bool,
     pub round_cap_summary: bool,
+    pub private_delivery_reply: bool,
     pub immediate_update: Option<&'a std::sync::atomic::AtomicBool>,
 }
 

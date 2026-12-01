@@ -627,7 +627,7 @@ mod tests {
     #[actix_web::test]
     async fn subscribed_creation_retries_converge_and_wake_with_a_short_verified_handoff() {
         super::super::observer_subscriptions::tests::exercise_subscribed_create_handoff(
-            None, false,
+            None, false, false,
         )
         .await;
     }
@@ -637,14 +637,21 @@ mod tests {
         super::super::observer_subscriptions::tests::exercise_subscribed_create_handoff(
             Some(PermissionDecisionKind::AllowOnce),
             false,
+            true,
         )
         .await;
+    }
+
+    #[actix_web::test]
+    async fn subscribed_creation_preserves_the_worker_report_after_supervisor_provider_error() {
+        super::super::observer_subscriptions::tests::exercise_scoped_delivery_when_supervisor_provider_fails().await;
     }
 
     #[actix_web::test]
     async fn subscribed_creation_wakes_supervisor_after_permission_denial() {
         super::super::observer_subscriptions::tests::exercise_subscribed_create_handoff(
             Some(PermissionDecisionKind::DenyOnce),
+            false,
             false,
         )
         .await;
@@ -655,6 +662,7 @@ mod tests {
         super::super::observer_subscriptions::tests::exercise_subscribed_create_handoff(
             Some(PermissionDecisionKind::AllowOnce),
             true,
+            false,
         )
         .await;
     }

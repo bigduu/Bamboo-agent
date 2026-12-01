@@ -51,6 +51,11 @@ const HANDOFF_HEAD: &str = "The independent task verified the requested source."
 const HANDOFF_EVIDENCE: &str = "src/fixture.rs:42";
 const HANDOFF_RISK: &str = "The external integration was not exercised.";
 const HANDOFF_TAIL: &str = "DETAILS_STAY_IN_THE_EXECUTION_SESSION";
+const UNRELATED_DELIVERY_RECAP: &str =
+    "The unrelated open assignment and its earlier command approval also need attention.";
+const SCOPED_DELIVERY_OPERATION: &str = "scoped-delivery-fixture";
+const SCOPED_DELIVERY_RESULT: &str = "The independent check verified the delivered change.";
+const SCOPED_DELIVERY_VERIFY: &str = "verify-only-the-delivered-run";
 const WAIT: Duration = Duration::from_secs(40);
 
 #[derive(Default)]
@@ -72,6 +77,8 @@ struct Probe {
     parent_calls: AtomicUsize,
     parent_inputs: StdMutex<Vec<Vec<Message>>>,
     parent_dispatch: StdMutex<Option<Vec<ToolCall>>>,
+    parent_delivery_recap: AtomicBool,
+    parent_delivery_failure: bool,
     parent_request_diagnostics: StdMutex<Vec<Value>>,
     diagnostic_home: StdMutex<Option<std::path::PathBuf>>,
     diagnostic_phase: StdMutex<&'static str>,
@@ -457,6 +464,22 @@ impl LLMProvider for Probe {
                         "the managed Worker must receive the Git handoff format without a subscription"
                     );
                     LLMChunk::Token(report)
+                } else if messages
+                    .iter()
+                    .rev()
+                    .filter_map(|message| message.metadata.as_ref()?.get("session_message"))
+                    .find(|marker| {
+                        marker["kind"] == "peer_message"
+                            && marker["source"]["type"] == "session"
+                            && marker["source"]["session_id"]
+                                == bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID
+                            && marker["target_session_id"] == ROOT_A
+                    })
+                    .is_some_and(|marker| marker["correlation_id"] == SCOPED_DELIVERY_OPERATION)
+                {
+                    LLMChunk::Token(format!(
+                        "<!-- bamboo-handoff:v1 -->\n- **Task** Independent check\n- **Conclusion** {SCOPED_DELIVERY_RESULT}\n- **Evidence** n/a\n- **Risk** n/a\n<!-- /bamboo-handoff:v1 -->"
+                    ))
                 } else {
                     LLMChunk::Token("Synthetic original Root finished.".into())
                 }
@@ -472,8 +495,49 @@ impl LLMProvider for Probe {
             PARENT => {
                 self.parent_calls.fetch_add(1, Ordering::SeqCst);
                 self.parent_inputs.lock().unwrap().push(messages.to_vec());
+                if self.parent_delivery_failure {
+                    return Err(LLMError::Auth(
+                        "fixture delivery provider refused the request".into(),
+                    ));
+                }
+                let recap = self.parent_delivery_recap.load(Ordering::SeqCst);
                 match self.parent_dispatch.lock().unwrap().take() {
-                    Some(calls) => {
+                    Some(mut calls) => {
+                        if recap {
+                            let delivered = messages
+                                .iter()
+                                .rev()
+                                .filter_map(|message| message.metadata.as_ref())
+                                .map(|metadata| &metadata["session_message"]["body"]["data"])
+                                .find(|data| {
+                                    data["target_session_id"] == ROOT_A
+                                        && data["status"] == "completed"
+                                })
+                                .expect("the scoped Supervisor receives the canonical delivery");
+                            let followup: Value =
+                                serde_json::from_str(&calls[0].function.arguments).unwrap();
+                            calls.insert(
+                                0,
+                                ToolCall {
+                                    id: SCOPED_DELIVERY_VERIFY.into(),
+                                    tool_type: "function".into(),
+                                    function: FunctionCall {
+                                        name: "session_control".into(),
+                                        arguments: json!({
+                                            "action":"verify_delivery",
+                                            "target_ref":followup["target_ref"],
+                                            "expected_run_id":delivered["run_id"],
+                                        })
+                                        .to_string(),
+                                    },
+                                },
+                            );
+                            return Ok(Box::pin(futures::stream::iter([
+                                Ok(LLMChunk::Token(UNRELATED_DELIVERY_RECAP.into())),
+                                Ok(LLMChunk::ToolCalls(calls)),
+                                Ok(LLMChunk::Done),
+                            ])));
+                        }
                         let name = crate::schedule_app::log_monitor::TOOL_NAME;
                         if calls.iter().any(|call| call.function.name == name) {
                             assert!(tools.iter().any(|tool| tool.function.name == name));
@@ -487,6 +551,7 @@ impl LLMProvider for Probe {
                         }
                         LLMChunk::ToolCalls(calls)
                     }
+                    None if recap => LLMChunk::Token(UNRELATED_DELIVERY_RECAP.into()),
                     None => LLMChunk::Token("Parent processed its current canonical input.".into()),
                 }
             }
@@ -2342,6 +2407,64 @@ async fn settle_material_notices(f: &Fixture) {
     .expect("unchanged sources must finish their finite proof I/O");
 }
 
+pub(in crate::app_state) async fn exercise_scoped_delivery_when_supervisor_provider_fails() {
+    let f = Fixture::new_with_probe(
+        true,
+        Arc::new(Probe {
+            parent_delivery_recap: AtomicBool::new(true),
+            parent_delivery_failure: true,
+            ..Default::default()
+        }),
+    )
+    .await;
+    let target = managed_target(&f.state, &f.reference, ROOT_A).await;
+    let delivered = invoke_managed_control(
+        &f.state,
+        &f.reference,
+        SCOPED_DELIVERY_OPERATION,
+        json!({
+            "action":"followup",
+            "target_session_id":ROOT_A,
+            "target_ref":target,
+            "operation_id":SCOPED_DELIVERY_OPERATION,
+            "message":"Check an independent task.",
+            "notify_on_material_event":true
+        }),
+    )
+    .await;
+    assert_eq!(delivered["admitted"], true);
+    drive_material_notices(&f, 1).await;
+    settle_material_notices(&f).await;
+    let worker = load(&f.state, ROOT_A).await;
+    assert!(
+        worker.messages.iter().any(|message| {
+            message.role == bamboo_domain::Role::Assistant
+                && message.content.contains(SCOPED_DELIVERY_RESULT)
+        }),
+        "the Worker must publish the scripted result from its exact managed input"
+    );
+    let parent = load(&f.state, &f.reference.session_id).await;
+    assert_eq!(parent.last_run_status().as_deref(), Some("error"));
+    let visible_report: Vec<_> = parent
+        .messages
+        .iter()
+        .filter(|message| {
+            message.role == bamboo_domain::Role::Assistant
+                && !bamboo_engine::session_app::execute::is_hidden_from_ui(message)
+                && message.content.contains(SCOPED_DELIVERY_RESULT)
+        })
+        .collect();
+    let [report] = visible_report.as_slice() else {
+        panic!(
+            "expected one visible Worker report after the Supervisor error, found {}",
+            visible_report.len()
+        );
+    };
+    assert_eq!(report.phase, Some(bamboo_domain::MessagePhase::Commentary));
+    assert_eq!(f.probe.parent_calls.load(Ordering::SeqCst), 1);
+    f.state.shutdown().await;
+}
+
 async fn replay_settled_material_notice<T>(
     mut replay: impl AsyncFnMut() -> Result<T, SessionInboxError>,
 ) -> Result<T, SessionInboxError> {
@@ -2397,6 +2520,7 @@ async fn assert_settled_replay_retries_only_proof_contention() {
 pub(in crate::app_state) async fn exercise_subscribed_create_handoff(
     decision: Option<PermissionDecisionKind>,
     repeat: bool,
+    verify_delivery_scope: bool,
 ) {
     use actix_web::{http::StatusCode, test, App};
     use bamboo_tools::permission::{PermissionMatcher, PermissionMatcherKind, PermissionType};
@@ -2625,13 +2749,137 @@ pub(in crate::app_state) async fn exercise_subscribed_create_handoff(
                 .contains(command));
             if index == 0 {
                 let independent = managed_target(&f.state, &f.reference, ROOT_A).await;
-                admit_native_source(
-                    &f,
-                    &independent,
-                    "during-approval",
-                    "Check an independent task.",
-                )
-                .await;
+                if verify_delivery_scope {
+                    let mut events = f
+                        .state
+                        .get_session_event_sender(&f.reference.session_id)
+                        .await
+                        .subscribe();
+                    let followup_id = "continue-only-the-delivered-task";
+                    *f.probe.parent_dispatch.lock().unwrap() = Some(vec![ToolCall {
+                        id: followup_id.into(),
+                        tool_type: "function".into(),
+                        function: FunctionCall {
+                            name: "session_control".into(),
+                            arguments: json!({
+                                "action":"followup",
+                                "target_session_id":ROOT_A,
+                                "target_ref":independent,
+                                "operation_id":followup_id,
+                                "message":"Check the follow-up evidence for this same task."
+                            })
+                            .to_string(),
+                        },
+                    }]);
+                    f.probe.parent_delivery_recap.store(true, Ordering::SeqCst);
+                    let admitted = invoke_managed_control(
+                        &f.state,
+                        &f.reference,
+                        SCOPED_DELIVERY_OPERATION,
+                        json!({
+                            "action":"followup",
+                            "target_session_id":ROOT_A,
+                            "target_ref":independent,
+                            "operation_id":SCOPED_DELIVERY_OPERATION,
+                            "message":"Check an independent task.",
+                            "notify_on_material_event":true
+                        }),
+                    )
+                    .await;
+                    assert_eq!(admitted["admitted"], true);
+                    assert_eq!(admitted["notify_on_material_event"], true);
+                    drive_material_notices(&f, 5).await;
+                    f.probe.parent_delivery_recap.store(false, Ordering::SeqCst);
+                    settled(&f.state, ROOT_A).await;
+                    let parent = load(&f.state, &f.reference.session_id).await;
+                    assert!(parent.messages.iter().any(|message| {
+                        message.tool_call_id.as_deref() == Some(followup_id)
+                            && message.tool_success == Some(true)
+                    }));
+                    let verification = parent
+                        .messages
+                        .iter()
+                        .find(|message| {
+                            message.tool_call_id.as_deref() == Some(SCOPED_DELIVERY_VERIFY)
+                        })
+                        .expect("the actual Host recorded the selected Git verification");
+                    assert_eq!(verification.tool_success, Some(true), "{verification:?}");
+                    let verification: Value = serde_json::from_str(&verification.content).unwrap();
+                    assert_eq!(verification["status"], "unavailable");
+                    let independent = load(&f.state, ROOT_A).await;
+                    assert!(
+                        independent.messages.iter().any(|message| {
+                            message.role == bamboo_domain::Role::Assistant
+                                && message.content.contains(SCOPED_DELIVERY_RESULT)
+                        }),
+                        "the Worker must publish the scripted result from its exact managed input"
+                    );
+                    assert!(independent.messages.iter().any(|message| {
+                        message.content == "Check the follow-up evidence for this same task."
+                    }));
+                    assert_eq!(read_cards().await["approvals"], cards["approvals"]);
+                    let mut visible_text = String::new();
+                    let mut terminal_usage = Vec::new();
+                    while let Ok(event) = events.try_recv() {
+                        match event {
+                            bamboo_agent_core::AgentEvent::Token { content }
+                            | bamboo_agent_core::AgentEvent::ReasoningToken { content } => {
+                                visible_text.push_str(&content);
+                            }
+                            bamboo_agent_core::AgentEvent::Complete { usage } => {
+                                assert!(visible_text.contains(SCOPED_DELIVERY_RESULT));
+                                terminal_usage.push(usage);
+                            }
+                            _ => {}
+                        }
+                    }
+                    let [usage] = terminal_usage.as_slice() else {
+                        panic!("the scoped reply keeps the Supervisor's one terminal event");
+                    };
+                    assert!(usage.prompt_tokens > 0 && usage.completion_tokens > 0);
+                    assert_eq!(
+                        usage.total_tokens,
+                        usage.prompt_tokens + usage.completion_tokens
+                    );
+                    assert!(
+                        !visible_text.contains(UNRELATED_DELIVERY_RECAP),
+                        "{visible_text}"
+                    );
+                    assert!(
+                        visible_text.contains(SCOPED_DELIVERY_RESULT),
+                        "{visible_text}"
+                    );
+                    let final_reply = parent
+                        .messages
+                        .iter()
+                        .rev()
+                        .find(|message| {
+                            message.phase == Some(bamboo_domain::MessagePhase::FinalAnswer)
+                        })
+                        .expect("the independent delivery has a visible Supervisor reply");
+                    assert!(
+                        final_reply.content.contains(SCOPED_DELIVERY_RESULT),
+                        "{final_reply:?}"
+                    );
+                    assert!(visible_text
+                        .contains("Git verification was unavailable for this delivery."));
+                    assert!(final_reply
+                        .content
+                        .contains("Git verification was unavailable for this delivery."));
+                    assert!(!parent.messages.iter().any(|message| {
+                        message.role == bamboo_domain::Role::Assistant
+                            && !bamboo_engine::session_app::execute::is_hidden_from_ui(message)
+                            && message.content.contains(UNRELATED_DELIVERY_RECAP)
+                    }));
+                } else {
+                    admit_native_source(
+                        &f,
+                        &independent,
+                        "during-approval",
+                        "Check an independent task.",
+                    )
+                    .await;
+                }
                 settled(&f.state, ROOT_A).await;
                 assert_eq!(
                     bamboo_domain::pending_permission_occurrence(&load(&f.state, target).await)
@@ -2668,10 +2916,11 @@ pub(in crate::app_state) async fn exercise_subscribed_create_handoff(
             assert_eq!(receipt["receipt"]["decision"]["decision"], json!(decision));
             previous = Some(occurrence);
         }
-        drive_material_notices(&f, 4).await;
+        let delivery_calls = 4 + 2 * usize::from(verify_delivery_scope);
+        drive_material_notices(&f, delivery_calls).await;
         settle_material_notices(&f).await;
         assert_eq!(read_cards().await["approvals"], json!([]));
-        4
+        delivery_calls
     } else {
         3
     };
@@ -2700,7 +2949,9 @@ pub(in crate::app_state) async fn exercise_subscribed_create_handoff(
     );
     assert_eq!(
         f.probe.source_calls.load(Ordering::SeqCst),
-        1 + 2 * usize::from(decision.is_some()) + usize::from(repeat),
+        1 + 2 * usize::from(decision.is_some())
+            + usize::from(repeat)
+            + usize::from(verify_delivery_scope),
     );
     let facts = worker
         .runtime_metadata
@@ -2736,6 +2987,7 @@ pub(in crate::app_state) async fn exercise_subscribed_create_handoff(
         .filter(|message| {
             message.content.starts_with("# Managed Session handoff")
                 && message.content.contains("- Recorded outcome: completed\n")
+                && message.content.contains(&fact.run_id)
         })
         .collect();
     let [notice] = notices.as_slice() else {

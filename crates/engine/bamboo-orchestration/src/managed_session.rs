@@ -12,8 +12,9 @@ mod git_delivery;
 mod handoff;
 pub use git_delivery::GitDeliveryClaim;
 pub use handoff::{
-    is_internal_handoff, project_handoff_notice, project_managed_notice, worker_handoff_context,
-    DISPATCH_CONFIRMATION, SUPERVISOR_HANDOFF_GUIDANCE,
+    completed_delivery_update, is_internal_handoff, project_handoff_notice, project_managed_notice,
+    worker_handoff_context, CompletedDeliveryUpdate, DISPATCH_CONFIRMATION,
+    SUPERVISOR_HANDOFF_GUIDANCE,
 };
 
 /// Compatibility fallback for creation without an executing Supervisor observation.
