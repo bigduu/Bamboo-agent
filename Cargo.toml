@@ -269,7 +269,7 @@ bamboo-notification = { path = "crates/infra/bamboo-notification" }
 bamboo-projects = { path = "crates/infra/bamboo-projects" }
 
 [profile.release]
-opt-level = 3
+opt-level = "s"
 lto = "off"
 
 # Analytics is outside bamboo-agent's published closure. This source-audited

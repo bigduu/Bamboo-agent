@@ -89,11 +89,11 @@ legacyTest("platform matrices retain results after another platform fails", (_, 
   }
 })
 
-test("standard release disables LTO without reducing optimization or accepting profile overrides", () => {
+test("standard release optimizes for size with LTO disabled and rejects profile overrides", () => {
   const manifest = readFileSync("Cargo.toml", "utf8")
   const profile = manifest.match(/^\[profile\.release\]\n([\s\S]*?)(?=^\[|$(?![\s\S]))/mu)?.[1]
   assert.ok(profile)
-  assert.match(profile, /^opt-level = 3$/mu)
+  assert.match(profile, /^opt-level = "s"$/mu)
   assert.match(profile, /^lto = "off"$/mu)
   const config = readFileSync(".cargo/config.toml", "utf8")
   assert.doesNotMatch(config, /^\[profile\.release(?:\.|\])|CARGO_PROFILE_RELEASE_|(?:^|\s)lto\s*=/mu)
@@ -106,6 +106,7 @@ test("standard release disables LTO without reducing optimization or accepting p
   for (const value of ["true", "false", "thin", "fat", "off"]) {
     assert.throws(() => buildEnvironment({ CARGO_PROFILE_RELEASE_LTO: value }, "/own/target"))
   }
+  assert.throws(() => buildEnvironment({ CARGO_PROFILE_RELEASE_OPT_LEVEL: "3" }, "/own/target"))
   for (const overrides of [{ RUSTFLAGS: "-C lto=fat" }, { CARGO_ENCODED_RUSTFLAGS: "-Clto=thin" }]) {
     assert.throws(() => buildEnvironment(overrides, "/own/target"))
   }
