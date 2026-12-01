@@ -326,6 +326,10 @@ pub(crate) fn bamboo_relative_routes() -> impl HttpServiceFactory {
         // Skill routes
         .route("/skills", web::get().to(skill::list_skills))
         .route(
+            "/skills/reuse-drafts/candidates",
+            web::get().to(skill::list_reuse_draft_candidates),
+        )
+        .route(
             "/skills/available-tools",
             web::get().to(skill::get_available_tools),
         )

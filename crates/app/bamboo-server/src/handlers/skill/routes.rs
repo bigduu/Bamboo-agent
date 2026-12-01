@@ -1,12 +1,17 @@
 use actix_web::web;
 
 use super::{
-    get_available_tools, get_available_workflows, get_filtered_tools, get_skill, list_skills,
+    get_available_tools, get_available_workflows, get_filtered_tools, get_skill,
+    list_reuse_draft_candidates, list_skills,
 };
 
 /// Configure skill routes
 pub fn config(cfg: &mut web::ServiceConfig) {
     cfg.route("/skills", web::get().to(list_skills))
+        .route(
+            "/skills/reuse-drafts/candidates",
+            web::get().to(list_reuse_draft_candidates),
+        )
         .route("/skills/{id}", web::get().to(get_skill))
         .route(
             "/skills/available-tools",

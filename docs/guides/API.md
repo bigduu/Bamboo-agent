@@ -860,6 +860,30 @@ instructions it describes.
 The score is informational. Enablement, availability, and activation use their
 existing rules.
 
+### Pending Skill reuse drafts
+
+```http
+GET /api/v1/skills/reuse-drafts/candidates
+```
+
+Host owners can list the review-only instruction Skill drafts already emitted
+by Bamboo. Successful responses use `Cache-Control: private, no-store`. The
+response has `schema_version: 1` and a `candidates` array. Each candidate
+contains its stable `id` and `signature`, `representation` set to
+`instruction_skill`, the `distinct_session_count` recorded when the draft
+was created, and a `status` of `pending_review`.
+
+Bamboo checks up to 128 quarantine directory entries and returns up to 50
+complete candidates in ID order. Each draft file can be up to 128 KiB.
+`truncated` indicates that the listing omitted entries or candidates. `unavailable`
+counts incomplete or unreadable candidate directories among the entries
+checked. A missing quarantine returns an empty list. A listing failure returns
+HTTP 503.
+
+The list reads the existing quarantine. Generated instructions, observations,
+and local paths stay on the Host. Pending candidates remain outside the
+installed Skill list and model discovery.
+
 ---
 
 ### Health Check

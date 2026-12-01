@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
-use actix_web::{web, HttpResponse};
+use actix_web::{http::header, web, HttpRequest, HttpResponse};
 use bamboo_skills::catalog::{WorkflowCatalogSnapshot, WorkflowStatus};
+use bamboo_skills::reuse_draft::ReuseDraftCandidates;
 use bamboo_skills::store::SkillQuality;
 use bamboo_skills::types::{SkillDefinition, SkillFilter};
 
@@ -12,6 +13,42 @@ use super::types::{
     ListSkillsQuery, SkillAvailability, SkillListResponse, SkillManagementEntry,
     SkillManagementSnapshot,
 };
+
+#[derive(serde::Serialize)]
+struct ReuseDraftManagementResponse {
+    schema_version: u32,
+    #[serde(flatten)]
+    listing: ReuseDraftCandidates,
+}
+
+/// List pending Skill reuse drafts for the Host owner.
+pub async fn list_reuse_draft_candidates(
+    state: web::Data<AppState>,
+    request: HttpRequest,
+) -> HttpResponse {
+    const SCHEMA_VERSION: u32 = 1;
+    if !crate::handlers::agent::actor_snapshot::host_owner_authorized(&state, &request).await {
+        return HttpResponse::Unauthorized().json(serde_json::json!({
+            "schema_version": SCHEMA_VERSION,
+            "error": crate::error::error_value("host_authentication_required"),
+        }));
+    }
+    match state.skill_manager.list_reuse_draft_candidates().await {
+        Ok(listing) => HttpResponse::Ok()
+            .insert_header((header::CACHE_CONTROL, "private, no-store"))
+            .json(ReuseDraftManagementResponse {
+                schema_version: SCHEMA_VERSION,
+                listing,
+            }),
+        Err(error) => {
+            tracing::warn!(%error, "Could not list Skill reuse drafts");
+            HttpResponse::ServiceUnavailable().json(serde_json::json!({
+                "schema_version": SCHEMA_VERSION,
+                "error": crate::error::error_value("reuse_draft_listing_unavailable"),
+            }))
+        }
+    }
+}
 
 /// GET /skills - List all skills
 pub async fn list_skills(

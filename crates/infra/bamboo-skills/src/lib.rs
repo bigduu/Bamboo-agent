@@ -339,6 +339,13 @@ impl SkillManager {
             .await
     }
 
+    /// List bounded, review-only drafts from the quarantine beside the Skill store.
+    pub async fn list_reuse_draft_candidates(
+        &self,
+    ) -> SkillResult<reuse_draft::ReuseDraftCandidates> {
+        self.reuse_draft_collector.list_candidates().await
+    }
+
     /// Initialize the manager.
     pub async fn initialize(&self) -> SkillResult<()> {
         self.store.initialize().await?;
