@@ -286,7 +286,7 @@ async fn self_control_cas_ignores_checkpoint_revision_and_applies_goal_only_next
     };
     denied(&h.command(&stale, 2).await, "stale_generation_or_revision");
     assert!(matches!(
-        counted_loop::terminal(&mut h.session, &h.config)
+        counted_loop::terminal(&mut h.session, &h.config, &h.cancel)
             .await
             .unwrap(),
         counted_loop::TerminalDecision::Continue
@@ -525,7 +525,7 @@ async fn self_control_old_generation_receipts_are_stale_for_a_new_activation() {
     h.command(&command, 0).await;
     h.admit().await;
     assert!(matches!(
-        counted_loop::terminal(&mut h.session, &h.config)
+        counted_loop::terminal(&mut h.session, &h.config, &h.cancel)
             .await
             .unwrap(),
         counted_loop::TerminalDecision::Finalize
@@ -828,7 +828,7 @@ async fn self_control_pending_objective_allows_bound_only_tightening_without_ear
         assert_eq!(status["loop"]["pending_objective"], "B");
 
         assert!(matches!(
-            counted_loop::terminal(&mut h.session, &h.config)
+            counted_loop::terminal(&mut h.session, &h.config, &h.cancel)
                 .await
                 .unwrap(),
             counted_loop::TerminalDecision::Continue
@@ -935,7 +935,7 @@ async fn self_control_bound_only_tightening_cannot_strand_an_existing_pending_ob
         );
     }
     assert!(matches!(
-        counted_loop::terminal(&mut h.session, &h.config)
+        counted_loop::terminal(&mut h.session, &h.config, &h.cancel)
             .await
             .unwrap(),
         counted_loop::TerminalDecision::Continue

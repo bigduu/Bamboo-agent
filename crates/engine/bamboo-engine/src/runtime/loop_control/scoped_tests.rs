@@ -591,7 +591,7 @@ async fn scoped_update_retry_is_exact_and_pending_goal_applies_only_after_curren
         "an ACKed retry cannot advance control or budget"
     );
     assert!(matches!(
-        counted_loop::terminal(&mut h.session, &h.config)
+        counted_loop::terminal(&mut h.session, &h.config, &h.cancel)
             .await
             .unwrap(),
         counted_loop::TerminalDecision::Continue
@@ -764,7 +764,7 @@ async fn scoped_pending_remote_objective_keeps_its_authority_until_future_admiss
         h.send(&command).await.unwrap();
         h.drain(1).await.unwrap();
         assert!(matches!(
-            counted_loop::terminal(&mut h.session, &h.config)
+            counted_loop::terminal(&mut h.session, &h.config, &h.cancel)
                 .await
                 .unwrap(),
             counted_loop::TerminalDecision::Continue

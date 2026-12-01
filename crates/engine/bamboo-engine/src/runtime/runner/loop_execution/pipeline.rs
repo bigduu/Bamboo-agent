@@ -2694,7 +2694,8 @@ async fn handle_no_tool_calls_with_native(
     if config.effective_counted_loop().is_some() && cancel_token.is_cancelled() {
         return Err(AgentError::Cancelled);
     }
-    let counted_decision = crate::runtime::counted_loop::terminal(session, config).await?;
+    let counted_decision =
+        crate::runtime::counted_loop::terminal(session, config, cancel_token).await?;
     if config.effective_counted_loop().is_some() && cancel_token.is_cancelled() {
         return Err(AgentError::Cancelled);
     }

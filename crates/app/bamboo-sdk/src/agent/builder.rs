@@ -536,6 +536,19 @@ impl AgentBuilder {
         self
     }
 
+    #[cfg(test)]
+    pub(super) fn test_wrap_storage(
+        mut self,
+        wrap: impl FnOnce(Arc<SessionStoreV2>) -> Arc<dyn bamboo_domain::Storage>,
+    ) -> Self {
+        let store = self
+            .session_store
+            .clone()
+            .expect("assemble SDK defaults first");
+        self.inner = self.inner.storage(wrap(store));
+        self
+    }
+
     /// Inject a pre-built default tool executor.
     pub fn default_tools(mut self, tools: Arc<dyn bamboo_agent_core::tools::ToolExecutor>) -> Self {
         self.default_tools_override = Some(tools);
