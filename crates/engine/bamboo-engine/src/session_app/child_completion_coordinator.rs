@@ -488,31 +488,6 @@ fn repaired_child_requires_source(child: &Session) -> bool {
     }
 }
 
-/// Reconstruct the set of completed child session ids for a parent from the
-/// session index (the single source of truth), folding in the child whose
-/// completion event is being processed so a momentarily-lagging index can never
-/// stall the parent's resume.
-async fn derive_completed_child_ids(
-    storage: &Arc<dyn Storage>,
-    parent_session_id: &str,
-    just_completed_child_id: &str,
-) -> Vec<String> {
-    let mut completed: Vec<String> = storage
-        .list_child_run_statuses(parent_session_id)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|(_, status)| status.as_deref().is_some_and(is_terminal_child_status))
-        .map(|(id, _)| id)
-        .collect();
-    if !completed.iter().any(|id| id == just_completed_child_id) {
-        completed.push(just_completed_child_id.to_string());
-    }
-    completed.sort();
-    completed.dedup();
-    completed
-}
-
 #[cfg(test)]
 fn read_config_snapshot(config: &Arc<RwLock<Config>>, cached_config: &StdRwLock<Config>) -> Config {
     if let Ok(config_guard) = config.try_read() {
@@ -1669,14 +1644,8 @@ impl ChildCompletionCoordinator {
         replay: Option<&mut ChildReplayCheck<'_>>,
         mut released_replay: Option<&mut ReleasedChildReplay>,
     ) {
-        // Terminality guard: a child that reports a NON-terminal status (e.g.
-        // "suspended" — awaiting parent approval, its own bash wait, or its own
-        // grandchildren) is not done. It must never satisfy the parent's wait:
-        // `derive_completed_child_ids` folds the just-reported child in
-        // unconditionally, so without this guard a suspending child would
-        // resume the parent with a premature "finished with status
-        // `suspended`" message. The child will publish a real terminal
-        // completion when it later resumes and finishes.
+        // A suspended child may be awaiting approval, a shell, or children of
+        // its own. Only a terminal callback can satisfy the parent's wait.
         if !is_terminal_child_status(&completion.status) {
             tracing::info!(
                 parent_session_id = %completion.parent_session_id,
@@ -1717,19 +1686,6 @@ impl ChildCompletionCoordinator {
                 return;
             }
 
-            // Single source of truth: reconstruct the completed-child set from the
-            // session index rather than from a denormalized copy on the parent file.
-            let mut completed_child_ids = if recovering_released_wait {
-                Vec::new()
-            } else {
-                derive_completed_child_ids(
-                    &self.storage,
-                    &completion.parent_session_id,
-                    &completion.child_session_id,
-                )
-                .await
-            };
-
             let mut should_resume = false;
             let mut remaining_children = 0usize;
             let active_wait = runtime_state.waiting_for_children.clone();
@@ -1767,13 +1723,18 @@ impl ChildCompletionCoordinator {
                     }
                 }
             }
-            // Independent Stores can have stale child-status indexes. Refresh
-            // this arm's known children from their durable control planes.
+            // Use the terminal callback for its own child and read the durable
+            // state of its waited siblings. An independent Store's index can lag.
+            let mut completed_child_ids = Vec::new();
             if let Some(wait) = active_wait.as_ref() {
+                if tracked_wait {
+                    completed_child_ids.push(completion.child_session_id.clone());
+                }
                 for id in &wait.child_session_ids {
                     if id == &completion.child_session_id {
                         continue;
                     }
+                    // A later observation replaces an earlier one for a repeated ID.
                     completed_child_ids.retain(|completed| completed != id);
                     if let Ok(Some(child)) = self
                         .storage
@@ -1804,8 +1765,6 @@ impl ChildCompletionCoordinator {
                         }
                     }
                 }
-            }
-            if let Some(wait) = active_wait.as_ref() {
                 remaining_children = wait
                     .child_session_ids
                     .iter()
@@ -2249,7 +2208,7 @@ impl ChildCompletionCoordinator {
 
             let mut child_admissions = child_admission.iter().cloned().collect::<Vec<_>>();
 
-            // The durable Child index can reach terminal state before its
+            // A waited sibling can commit its terminal state before its
             // completion callback acquires this parent lock. Clearing an already
             // satisfied wait after staging only the current callback would drop
             // every later callback at the no-wait guard above. Stage those exact
@@ -2274,9 +2233,7 @@ impl ChildCompletionCoordinator {
                         {
                             continue;
                         }
-                        // Check lineage before reading transcript content. The
-                        // index is parent-scoped, but ownership must still come
-                        // from this child's own durable control plane.
+                        // Recheck the child's durable lineage before loading its transcript.
                         let owned = match self
                             .storage
                             .load_child_wait_session(&parent, child_id, false)
@@ -7900,13 +7857,24 @@ mod tests {
         }
     }
 
-    struct CountingReplayStorage {
+    struct CountingCompletionStorage {
         inner: Arc<bamboo_storage::SessionStoreV2>,
         history_reads: AtomicUsize,
+        child_index_reads: AtomicUsize,
+    }
+
+    impl CountingCompletionStorage {
+        fn new(inner: Arc<bamboo_storage::SessionStoreV2>) -> Self {
+            Self {
+                inner,
+                history_reads: AtomicUsize::new(0),
+                child_index_reads: AtomicUsize::new(0),
+            }
+        }
     }
 
     #[async_trait]
-    impl Storage for CountingReplayStorage {
+    impl Storage for CountingCompletionStorage {
         async fn save_session(&self, session: &Session) -> std::io::Result<()> {
             self.inner.save_session(session).await
         }
@@ -7942,6 +7910,7 @@ mod tests {
             &self,
             id: &str,
         ) -> std::io::Result<Vec<(String, Option<String>)>> {
+            self.child_index_reads.fetch_add(1, Ordering::SeqCst);
             self.inner.list_child_run_statuses(id).await
         }
 
@@ -7971,10 +7940,7 @@ mod tests {
     #[tokio::test]
     async fn watchdog_skips_acknowledged_history_and_recovers_a_later_child_with_a_stale_index() {
         let (temp, store, inbox, mut coordinator, _, launches) = completion_inbox_fixture().await;
-        let storage = Arc::new(CountingReplayStorage {
-            inner: store.clone(),
-            history_reads: AtomicUsize::new(0),
-        });
+        let storage = Arc::new(CountingCompletionStorage::new(store.clone()));
         Arc::get_mut(&mut coordinator).unwrap().storage = storage.clone();
         let parent_id = "watchdog-incremental-parent";
         let first_id = "watchdog-first";
@@ -8190,10 +8156,7 @@ mod tests {
 
             let (store, inbox, mut restarted, reservations, launches) =
                 open_completion_inbox_fixture(temp.path(), Default::default()).await;
-            let observed_storage = Arc::new(CountingReplayStorage {
-                inner: store.clone(),
-                history_reads: AtomicUsize::new(0),
-            });
+            let observed_storage = Arc::new(CountingCompletionStorage::new(store.clone()));
             Arc::get_mut(&mut restarted).unwrap().storage = observed_storage.clone();
             let late = store.load_session(late_id).await.unwrap().unwrap();
             if policy == ChildWaitPolicy::Any {
@@ -10068,8 +10031,10 @@ mod tests {
 
     #[tokio::test]
     async fn completion_before_parent_wait_does_not_checkpoint_stale_root() {
-        let (_temp, store, inbox, coordinator, reservations, launches) =
+        let (_temp, store, inbox, mut coordinator, reservations, launches) =
             completion_inbox_fixture().await;
+        let observed_storage = Arc::new(CountingCompletionStorage::new(store.clone()));
+        Arc::get_mut(&mut coordinator).unwrap().storage = observed_storage.clone();
         let parent_id = "parent-without-wait";
         let child_id = "already-finished-child";
         let mut parent = Session::new(parent_id, "model");
@@ -10103,6 +10068,57 @@ mod tests {
         assert_eq!(inbox.inspect(parent_id).await.unwrap().pending, 0);
         assert_eq!(reservations.load(Ordering::SeqCst), 0);
         assert_eq!(launches.load(Ordering::SeqCst), 0);
+        assert_eq!(observed_storage.child_index_reads.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn completion_reads_waited_sibling_from_current_durable_state() {
+        let (temp, store, inbox, mut coordinator, reservations, launches) =
+            completion_inbox_fixture().await;
+        let observed_storage = Arc::new(CountingCompletionStorage::new(store.clone()));
+        Arc::get_mut(&mut coordinator).unwrap().storage = observed_storage.clone();
+        let parent_id = "tracked-parent";
+        let reported_id = "reported-child";
+        let sibling_id = "waited-sibling";
+        save_waiting_test_parent(
+            &store,
+            parent_id,
+            vec![reported_id.into(), sibling_id.into()],
+            ChildWaitPolicy::All,
+        )
+        .await;
+        let reported =
+            save_completion_test_child(&store, parent_id, reported_id, "completed").await;
+        save_completion_test_child(&store, parent_id, sibling_id, "running").await;
+        save_completion_test_child(&store, parent_id, "retained-child", "completed").await;
+
+        let other_store = bamboo_storage::SessionStoreV2::new(temp.path().to_path_buf())
+            .await
+            .unwrap();
+        save_completion_test_child(&other_store, parent_id, sibling_id, "completed").await;
+        assert!(store
+            .list_child_run_statuses(parent_id)
+            .await
+            .unwrap()
+            .contains(&(sibling_id.into(), Some("running".into()))));
+
+        coordinator.on_child_completed(reported).await;
+
+        let claims = inbox.claim(parent_id, 8).await.unwrap();
+        let mut delivered: Vec<_> = claims
+            .iter()
+            .map(|claim| match &claim.envelope.body {
+                SessionMessageBody::ChildOutcome(outcome) => outcome.child_session_id.as_str(),
+                _ => panic!("expected child outcome"),
+            })
+            .collect();
+        delivered.sort_unstable();
+        assert_eq!(delivered, [reported_id, sibling_id]);
+        assert_eq!(reservations.load(Ordering::SeqCst), 1);
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+        let parent = store.load_session(parent_id).await.unwrap().unwrap();
+        assert!(read_runtime_state(&parent).waiting_for_children.is_none());
+        assert_eq!(observed_storage.child_index_reads.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -10229,59 +10245,6 @@ mod tests {
                 "startup must not run a partial wait backlog for {session_id}"
             );
         }
-    }
-
-    // ── ② derive completed children from the index ──────────────────────
-
-    struct StubChildIndex {
-        children: Vec<(String, Option<String>)>,
-    }
-
-    #[async_trait]
-    impl Storage for StubChildIndex {
-        async fn save_session(&self, _session: &Session) -> std::io::Result<()> {
-            Ok(())
-        }
-        async fn load_session(&self, _id: &str) -> std::io::Result<Option<Session>> {
-            Ok(None)
-        }
-        async fn delete_session(&self, _id: &str) -> std::io::Result<bool> {
-            Ok(false)
-        }
-        async fn list_child_run_statuses(
-            &self,
-            _parent_session_id: &str,
-        ) -> std::io::Result<Vec<(String, Option<String>)>> {
-            Ok(self.children.clone())
-        }
-    }
-
-    #[tokio::test]
-    async fn derive_completed_only_includes_terminal_children() {
-        let storage: Arc<dyn Storage> = Arc::new(StubChildIndex {
-            children: vec![
-                ("a".into(), Some("completed".into())),
-                ("b".into(), Some("running".into())),
-                ("c".into(), Some("error".into())),
-                ("d".into(), None),
-            ],
-        });
-        let completed = derive_completed_child_ids(&storage, "parent-1", "b").await;
-        // Terminal from index: a, c. Plus the just-completed child b folded in.
-        assert_eq!(
-            completed,
-            vec!["a".to_string(), "b".to_string(), "c".to_string()]
-        );
-    }
-
-    #[tokio::test]
-    async fn derive_completed_folds_in_just_completed_when_index_lags() {
-        // Index hasn't caught up — reports the child as still running.
-        let storage: Arc<dyn Storage> = Arc::new(StubChildIndex {
-            children: vec![("only".into(), Some("running".into()))],
-        });
-        let completed = derive_completed_child_ids(&storage, "parent-1", "only").await;
-        assert_eq!(completed, vec!["only".to_string()]);
     }
 
     #[test]
