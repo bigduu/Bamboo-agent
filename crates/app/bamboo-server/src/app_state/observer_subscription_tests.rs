@@ -32,6 +32,7 @@ pub(in crate::app_state) mod background_exec;
 const PROVIDER: &str = "subscription-fixture";
 const READER: &str = "subscription-reader";
 const PARENT: &str = "subscription-parent";
+const SUMMARY: &str = "subscription-summary";
 const WORK: &str = "subscription-work";
 const SOURCE: &str = "subscription-real-source";
 const OBSERVER: &str = "subscription-observer";
@@ -53,7 +54,15 @@ const HANDOFF_TAIL: &str = "DETAILS_STAY_IN_THE_EXECUTION_SESSION";
 const WAIT: Duration = Duration::from_secs(40);
 
 #[derive(Default)]
+struct SummaryGate {
+    entered: Notify,
+    release: Notify,
+    started: AtomicBool,
+}
+
+#[derive(Default)]
 struct Probe {
+    summary: Option<SummaryGate>,
     calls: AtomicUsize,
     source_calls: AtomicUsize,
     source_inputs: StdMutex<Vec<Vec<Message>>>,
@@ -441,6 +450,14 @@ impl LLMProvider for Probe {
                 }
                 LLMChunk::Token("Synthetic original Root finished.".into())
             }
+            SUMMARY => {
+                let gate = self.summary.as_ref().expect("summary fixture");
+                if !gate.started.swap(true, Ordering::SeqCst) {
+                    gate.entered.notify_one();
+                    gate.release.notified().await;
+                }
+                LLMChunk::Token("Earlier conversation retained the fixture requirements.".into())
+            }
             PARENT => {
                 self.parent_calls.fetch_add(1, Ordering::SeqCst);
                 self.parent_inputs.lock().unwrap().push(messages.to_vec());
@@ -449,6 +466,13 @@ impl LLMProvider for Probe {
                         let name = crate::schedule_app::log_monitor::TOOL_NAME;
                         if calls.iter().any(|call| call.function.name == name) {
                             assert!(tools.iter().any(|tool| tool.function.name == name));
+                        }
+                        if self.summary.is_some() {
+                            return Ok(Box::pin(futures::stream::iter([
+                                Ok(LLMChunk::Token(" active".repeat(11_000))),
+                                Ok(LLMChunk::ToolCalls(calls)),
+                                Ok(LLMChunk::Done),
+                            ])));
                         }
                         LLMChunk::ToolCalls(calls)
                     }
@@ -477,6 +501,34 @@ async fn host(home: &std::path::Path, probe: Arc<Probe>) -> web::Data<AppState> 
     *probe.diagnostic_home.lock().unwrap() = Some(home.into());
     let mut config = Config::from_data_dir(Some(home.into()));
     config.provider = PROVIDER.into();
+    if probe.summary.is_some() {
+        config.defaults = Some(
+            serde_json::from_value(json!({
+                "chat": { "provider": PROVIDER, "model": PARENT },
+                "task_summary": { "provider": PROVIDER, "model": SUMMARY },
+            }))
+            .unwrap(),
+        );
+        config.context_management.strategy =
+            bamboo_config::ContextManagementStrategy::MessageSummary;
+        config.context_management.trigger_usage_ratio = 0.52;
+        config.context_management.target_usage_ratio = 0.49;
+        let limits = json!([
+            {
+                "model_pattern": PARENT,
+                "max_context_tokens": 64_000,
+                "max_output_tokens": 20_000,
+                "safety_margin": 1_000,
+            },
+            {
+                "model_pattern": SUMMARY,
+                "max_context_tokens": 128_000,
+                "max_output_tokens": 4_096,
+                "safety_margin": 1_000,
+            },
+        ]);
+        std::fs::write(home.join("model_limits.json"), limits.to_string()).unwrap();
+    }
     config.subagents_mut().max_concurrent = Some(2);
     config
         .memory_mut()
@@ -506,13 +558,16 @@ impl Fixture {
         Self::new_with_native_source(false).await
     }
     async fn new_with_native_source(native_source: bool) -> Self {
+        Self::new_with_probe(native_source, Arc::new(Probe::default())).await
+    }
+
+    async fn new_with_probe(native_source: bool, probe: Arc<Probe>) -> Self {
         // The named Agent catalog checks every path component, including the
         // macOS /var alias in the default temporary directory.
         let temporary_root = tempfile::env::temp_dir()
             .canonicalize()
             .expect("resolve Observer fixture temporary directory");
         let home = tempfile::tempdir_in(temporary_root).expect("create Observer fixture home");
-        let probe = Arc::new(Probe::default());
         let state = host(home.path(), probe.clone()).await;
         let service = SupervisorSessionService::new(state.session_store.clone());
         let reference =
@@ -3178,6 +3233,307 @@ pub(in crate::app_state) async fn exercise_subscribed_wait_yields_to_inbox() {
     drive_material_notices(&f, 2).await;
     settle_material_notices(&f).await;
     assert_eq!(f.probe.parent_calls.load(Ordering::SeqCst), 2);
+    f.state.shutdown().await;
+}
+
+pub(in crate::app_state) async fn exercise_managed_notice_during_mid_turn_summary() {
+    use actix_web::{test, App};
+
+    let probe = Arc::new(Probe {
+        summary: Some(SummaryGate::default()),
+        ..Default::default()
+    });
+    let f = Fixture::new_with_probe(true, probe).await;
+    let parent_id = &f.reference.session_id;
+    let mut parent = load(&f.state, parent_id).await;
+    let history_start = parent.messages.len();
+    // The first request fits below the threshold. The scripted reply pushes
+    // the active turn across it while older turns remain available to archive.
+    for turn in 0..10 {
+        let context = if turn < 8 {
+            " archived".repeat(1_000)
+        } else {
+            String::new()
+        };
+        parent.add_message(Message::user(format!("Earlier request {turn}.{context}")));
+        parent.add_message(Message::assistant(format!("Earlier result {turn}."), None));
+    }
+    let earlier_history = &parent.messages[history_start..];
+    f.state.storage.save_session(&parent).await.unwrap();
+
+    let target = managed_target(&f.state, &f.reference, ROOT_A).await;
+    f.probe.hold_sources.store(true, Ordering::SeqCst);
+    let operation = "compaction-notice-dispatch";
+    let dispatch = invoke_managed_control(
+        &f.state,
+        &f.reference,
+        operation,
+        json!({
+            "action":"followup", "target_session_id":ROOT_A, "target_ref":target,
+            "operation_id":operation, "message":"Run the subscribed task.",
+            "notify_on_material_event":true,
+        }),
+    )
+    .await;
+    assert_eq!(dispatch["notify_on_material_event"], true);
+    tokio::time::timeout(WAIT, f.probe.source_entered[0].notified())
+        .await
+        .unwrap();
+    let worker_run = f
+        .state
+        .session_activation_router
+        .current_run_id(ROOT_A)
+        .await
+        .unwrap();
+    *f.probe.parent_dispatch.lock().unwrap() = Some(vec![ToolCall {
+        id: "inspect-active-worker".into(),
+        tool_type: "function".into(),
+        function: FunctionCall {
+            name: "session_control".into(),
+            arguments: json!({"action":"observe_run", "target_ref":target}).to_string(),
+        },
+    }]);
+    let mut events = f
+        .state
+        .get_session_event_sender(parent_id)
+        .await
+        .subscribe();
+    let input = bamboo_domain::SessionMessageEnvelope::user_input(
+        parent_id,
+        "Check the managed task while it runs.",
+    );
+    let active_input_id = input.id.to_string();
+    f.state.session_messenger.send(input).await.unwrap();
+    let gate = f.probe.summary.as_ref().unwrap();
+    tokio::time::timeout(WAIT, gate.entered.notified())
+        .await
+        .expect("automatic summary reached the gated provider");
+    assert_eq!(f.probe.parent_calls.load(Ordering::SeqCst), 1);
+    let phase = tokio::time::timeout(WAIT, async {
+        loop {
+            if let bamboo_agent_core::AgentEvent::ContextCompressionStatus { phase, status } =
+                events.recv().await.unwrap()
+            {
+                if status == "started" {
+                    break phase;
+                }
+            }
+        }
+    })
+    .await
+    .expect("the active summary must publish its phase");
+    assert_eq!(phase, "mid-turn");
+    let summary_run = f
+        .state
+        .session_activation_router
+        .current_run_id(parent_id)
+        .await
+        .unwrap();
+
+    let app = test::init_service(
+        App::new()
+            .app_data(f.state.clone())
+            .configure(crate::routes::agent_routes),
+    )
+    .await;
+    let request = || {
+        test::TestRequest::get()
+            .uri(&format!("/api/v1/sessions/{parent_id}/compact"))
+            .to_request()
+    };
+    let active: Value = test::call_and_read_body_json(&app, request()).await;
+    assert_eq!(active["active"]["phase"], "summarizing", "{active}");
+    let part = active["active"]["part"].as_u64().unwrap();
+    let total = active["active"]["total"].as_u64().unwrap();
+    assert!((1..=total).contains(&part), "{active}");
+    let before = f.state.session_inbox.inspect(parent_id).await.unwrap();
+    assert_eq!(before.pending, 0);
+
+    f.probe.source_release[0].notify_one();
+    settled(&f.state, ROOT_A).await;
+    let queued = tokio::time::timeout(WAIT, async {
+        loop {
+            let result = f.state.observer_subscriptions.material_tick().await;
+            assert!(
+                result.is_ok()
+                    || result
+                        .as_ref()
+                        .is_err_and(|error| error.contains("pending") || error.contains("busy")),
+                "{result:?}"
+            );
+            let status = f.state.session_inbox.inspect(parent_id).await.unwrap();
+            if status.pending > 0 {
+                break status;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Worker completion is durably enqueued during the summary");
+    assert_eq!(queued.pending, 1);
+    assert_eq!(queued.generation, before.generation + 1);
+    assert_eq!(
+        f.state
+            .session_activation_router
+            .current_run_id(parent_id)
+            .await
+            .as_deref(),
+        Some(summary_run.as_str()),
+    );
+    let _ = f.state.observer_subscriptions.material_tick().await;
+    assert_eq!(
+        f.state
+            .session_inbox
+            .inspect(parent_id)
+            .await
+            .unwrap()
+            .generation,
+        queued.generation
+    );
+
+    gate.release.notify_one();
+    let is_notice = |message: &Message| {
+        message.role == bamboo_domain::Role::User
+            && message.content.contains(ROOT_A)
+            && message.content.contains(&worker_run)
+    };
+    let final_parent = tokio::time::timeout(WAIT, async {
+        loop {
+            let result = f.state.observer_subscriptions.material_tick().await;
+            assert!(
+                result.is_ok()
+                    || result
+                        .as_ref()
+                        .is_err_and(|error| error.contains("pending") || error.contains("busy")),
+                "{result:?}"
+            );
+            let current = load(&f.state, parent_id).await;
+            let backlog = f.state.session_inbox.inspect(parent_id).await.unwrap();
+            if current.messages.iter().any(is_notice)
+                && backlog.pending == 0
+                && backlog.claimed == 0
+                && f.state
+                    .session_activation_router
+                    .current_run_id(parent_id)
+                    .await
+                    .is_none()
+            {
+                break current;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Supervisor consumes the queued receipt after compaction");
+    assert_eq!(final_parent.last_run_status().as_deref(), Some("completed"));
+    assert_eq!(
+        final_parent
+            .messages
+            .iter()
+            .filter(|message| is_notice(message))
+            .count(),
+        1
+    );
+    let retained_history: Vec<_> = final_parent
+        .messages
+        .iter()
+        .filter(|message| {
+            earlier_history
+                .iter()
+                .any(|earlier| earlier.id == message.id)
+        })
+        .collect();
+    assert_eq!(retained_history.len(), earlier_history.len());
+    for (actual, earlier) in retained_history.into_iter().zip(earlier_history) {
+        assert_eq!(actual.id, earlier.id);
+        assert_eq!(actual.role, earlier.role);
+        assert_eq!(actual.content, earlier.content);
+    }
+    assert_eq!(
+        final_parent
+            .messages
+            .iter()
+            .filter(|message| message.id == active_input_id)
+            .count(),
+        1
+    );
+    assert!(final_parent
+        .messages
+        .iter()
+        .any(
+            |message| message.tool_call_id.as_deref() == Some("inspect-active-worker")
+                && message.tool_success == Some(true)
+        ));
+    assert!(final_parent
+        .compression_events
+        .iter()
+        .any(|event| event.trigger_type == bamboo_domain::CompressionTriggerType::Auto));
+    let notice = final_parent
+        .messages
+        .iter()
+        .find(|message| is_notice(message))
+        .unwrap();
+    let envelope: bamboo_domain::SessionMessageEnvelope =
+        serde_json::from_value(notice.metadata.as_ref().unwrap()["session_message"].clone())
+            .unwrap();
+    assert_eq!(envelope.target_session_id, *parent_id);
+    assert_eq!(envelope.correlation_id.as_deref(), Some(operation));
+    assert!(
+        matches!(&envelope.source, bamboo_domain::SessionMessageSource::Runtime { subsystem }
+        if subsystem == "supervised_root_outcome")
+    );
+    assert_eq!(
+        envelope.kind,
+        bamboo_domain::SessionMessageKind::RuntimeInstruction
+    );
+    let bamboo_domain::SessionMessageBody::RuntimeInstruction(instruction) = &envelope.body else {
+        panic!("the Worker result must be a typed runtime instruction");
+    };
+    assert_eq!(instruction.instruction, "supervised_root_outcome_v1");
+    let outcome = instruction.data.as_ref().unwrap();
+    assert_eq!(outcome["target_session_id"], ROOT_A);
+    assert_eq!(outcome["run_id"], worker_run);
+    assert_eq!(outcome["status"], "completed");
+    assert!(bamboo_domain::is_matching_session_message(
+        notice, &envelope
+    ));
+    assert!(f
+        .state
+        .session_inbox
+        .was_admitted(parent_id, &envelope.id)
+        .await
+        .unwrap());
+    assert!(f
+        .probe
+        .parent_inputs
+        .lock()
+        .unwrap()
+        .iter()
+        .flatten()
+        .any(|message| bamboo_domain::is_matching_session_message(message, &envelope)));
+
+    settle_material_notices(&f).await;
+    let current = load(&f.state, parent_id).await;
+    assert_eq!(
+        current
+            .messages
+            .iter()
+            .filter(|message| is_notice(message))
+            .count(),
+        1
+    );
+    assert_eq!(
+        f.state
+            .session_inbox
+            .inspect(parent_id)
+            .await
+            .unwrap()
+            .generation,
+        queued.generation
+    );
+    let done: Value = test::call_and_read_body_json(&app, request()).await;
+    assert_eq!(done["active"], Value::Null);
+    assert_eq!(done["applied"]["strategy"], "message_summary");
     f.state.shutdown().await;
 }
 
