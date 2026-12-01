@@ -351,7 +351,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // Its parser uses packages-3 and the normal registered tool uses server-app-state.
 // #2673 keeps the managed handoff and scoped reply regressions in their default
 // Orchestration, Engine (packages-3) and Server (server-app-state) owners.
-const FEATURE_SOURCE_SHA256 = "2d8a349708d5dbbba11c2416e9dd4270893d06320368c33c9194f21b65c1f568";
+// #3420 keeps the native admission and config tests in default Engine (packages-3)
+// and Config (packages-4). The additive case ownership is unchanged.
+const FEATURE_SOURCE_SHA256 = "1236805091a8ddb8b092b7eca3d1c42265ceae4c1d386d4226faf57203f566f6";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

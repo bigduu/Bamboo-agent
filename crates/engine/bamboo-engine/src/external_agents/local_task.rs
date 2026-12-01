@@ -3,7 +3,8 @@
 //! There is no broker, Worker IPC, or remote fallback in this backend.
 use super::runtime::NativeToolCeilingSource;
 use crate::execution::spawn::{
-    ExternalChildRunner, NativeTaskStartup, SessionInboxRuntimeBinding, SpawnJob,
+    ChildPreparationError, ExternalChildRunner, NativeTaskStartup, SessionInboxRuntimeBinding,
+    SpawnJob,
 };
 use crate::runtime::{Agent, ExecuteRequestBuilder};
 use async_trait::async_trait;
@@ -22,7 +23,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, OnceLock,
+        Arc, Mutex, OnceLock, Weak,
     },
     time::Duration,
 };
@@ -140,7 +141,7 @@ struct Execution {
     stop: Mutex<Option<ConfirmedTaskStop>>,
     finalized: AtomicBool,
     launch: Mutex<LaunchState>,
-    admission: Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
+    admission: Mutex<Option<ChildAdmission>>,
     slot: Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
     launch_handoff: tokio::sync::watch::Sender<bool>,
     heartbeat_stop: CancellationToken,
@@ -219,6 +220,37 @@ impl Execution {
     }
 }
 
+struct ChildAdmission {
+    _root: Option<OwnedSemaphorePermit>,
+    _host: OwnedSemaphorePermit,
+}
+
+struct RootChildAdmissions {
+    limit: usize,
+    gates: Mutex<HashMap<String, Weak<Semaphore>>>,
+}
+
+impl RootChildAdmissions {
+    fn try_acquire(
+        &self,
+        root_session_id: &str,
+    ) -> Result<OwnedSemaphorePermit, ChildPreparationError> {
+        let mut gates = lock(&self.gates);
+        // A permit keeps its gate alive. Discard idle Root identities on reuse.
+        gates.retain(|_, gate| gate.strong_count() > 0);
+        let gate = match gates.get(root_session_id).and_then(Weak::upgrade) {
+            Some(gate) => gate,
+            None => {
+                let gate = Arc::new(Semaphore::new(self.limit));
+                gates.insert(root_session_id.to_owned(), Arc::downgrade(&gate));
+                gate
+            }
+        };
+        gate.try_acquire_owned()
+            .map_err(|_| ChildPreparationError::RootAdmissionLimit)
+    }
+}
+
 pub struct LocalTaskChildRunner {
     bindings: Mutex<Bindings>,
     executions: Mutex<HashMap<String, Arc<Execution>>>,
@@ -226,6 +258,7 @@ pub struct LocalTaskChildRunner {
     coordinator_errors: Mutex<Vec<String>>,
     concurrency: Arc<Semaphore>,
     admission: Arc<Semaphore>,
+    root_admissions: Option<RootChildAdmissions>,
     preparations: Arc<Semaphore>,
     closed: AtomicBool,
     ceiling: Option<Arc<dyn NativeToolCeilingSource>>,
@@ -454,6 +487,12 @@ impl LocalTaskChildRunner {
                     .max(1)
                     .saturating_add(MAX_CHILD_PREPARATIONS as usize),
             )),
+            root_admissions: config.subagents().max_admitted_per_root.map(|limit| {
+                RootChildAdmissions {
+                    limit: (limit.get() as usize).min(Semaphore::MAX_PERMITS),
+                    gates: Mutex::new(HashMap::new()),
+                }
+            }),
             preparations: Arc::new(Semaphore::new(MAX_CHILD_PREPARATIONS as usize)),
             closed: AtomicBool::new(false),
             ceiling,
@@ -787,6 +826,17 @@ impl ExternalChildRunner for LocalTaskChildRunner {
         run_id: &str,
         cancel: CancellationToken,
     ) -> Result<Option<Arc<dyn RuntimeSessionPersistence>>, String> {
+        self.try_prepare_child_execution(session, run_id, cancel)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn try_prepare_child_execution(
+        &self,
+        session: &Session,
+        run_id: &str,
+        cancel: CancellationToken,
+    ) -> Result<Option<Arc<dyn RuntimeSessionPersistence>>, ChildPreparationError> {
         let _preparation = self
             .preparations
             .clone()
@@ -797,7 +847,7 @@ impl ExternalChildRunner for LocalTaskChildRunner {
         }
         // Keep scheduler backpressure: an accepted setup waits for bounded
         // capacity instead of detaching an unbounded pending coordinator.
-        let admission = tokio::select! {
+        let host_admission = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err("local Child cancelled before admission".into()),
             permit = self.admission.clone().acquire_owned() => permit.map_err(|_| "local task backend is shutting down")?,
@@ -842,6 +892,15 @@ impl ExternalChildRunner for LocalTaskChildRunner {
         {
             return Err("previous local task has no confirmed stop; recovery is blocked".into());
         }
+        let root_admission = self
+            .root_admissions
+            .as_ref()
+            .map(|admissions| admissions.try_acquire(&durable.root_session_id))
+            .transpose()?;
+        let admission = ChildAdmission {
+            _root: root_admission,
+            _host: host_admission,
+        };
         store
             .ensure_actor(&session.id)
             .await
@@ -911,7 +970,7 @@ impl ExternalChildRunner for LocalTaskChildRunner {
                     )
                     .await
                     .map(drop);
-                return Err(self.record_preparation_failure(error, rollback));
+                return Err(self.record_preparation_failure(error, rollback).into());
             }
         };
         let signals = Arc::new(LiveTaskSignals::default());

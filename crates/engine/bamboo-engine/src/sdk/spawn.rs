@@ -26,8 +26,9 @@ use crate::runtime::execution::runner_lifecycle::{
 };
 use crate::runtime::execution::session_events::get_or_create_event_sender;
 use crate::runtime::execution::spawn::{
-    publish_child_completion, publish_child_completion_parts, watch_child_liveness,
-    watchdog_policy_for_session, ChildLaunchGuard, ChildStartup, SpawnContext, SpawnJob,
+    notify_child_startup_blocked, publish_child_completion, publish_child_completion_parts,
+    watch_child_liveness, watchdog_policy_for_session, ChildLaunchGuard, ChildPreparationError,
+    ChildStartup, SpawnContext, SpawnJob, ROOT_CHILD_ADMISSION_LIMIT_MESSAGE,
 };
 use crate::runtime::execution::SessionExecutionReservation;
 
@@ -559,7 +560,7 @@ async fn run_child_spawn_inner(
     // Worker-owned admission. Never silently retry a failed local bind remotely.
     let preparation = {
         use futures::FutureExt;
-        std::panic::AssertUnwindSafe(ctx.external_child_runner.prepare_child_execution(
+        std::panic::AssertUnwindSafe(ctx.external_child_runner.try_prepare_child_execution(
             &session,
             &run_id,
             execution_reservation.cancel_token().clone(),
@@ -570,6 +571,23 @@ async fn run_child_spawn_inner(
     };
     let prepared_persistence = match preparation {
         Ok(prepared) => prepared,
+        Err(error @ ChildPreparationError::RootAdmissionLimit) => {
+            execution_reservation.abandon().await;
+            if let Some(startup) = startup.as_ref() {
+                startup
+                    .notify(&ctx, &job, ROOT_CHILD_ADMISSION_LIMIT_MESSAGE)
+                    .await;
+            } else {
+                // Reserved and direct starts use the same nonterminal parent notice.
+                notify_child_startup_blocked(
+                    &ctx,
+                    &job,
+                    parent_tx.clone(),
+                    ROOT_CHILD_ADMISSION_LIMIT_MESSAGE,
+                );
+            }
+            return Err(format!("Child {} could not start. {error}", session.id));
+        }
         Err(reason) => {
             // A refusal may concern an older execution whose physical stop is
             // unknown. Report this attempt without forging a terminal Child
@@ -586,7 +604,7 @@ async fn run_child_spawn_inner(
                 &parent_tx,
                 &child_tx,
                 &session.id,
-                &reason,
+                &reason.to_string(),
                 startup.is_none(),
             );
             let failure = Err(bamboo_agent_core::AgentError::LLM(message.clone()));
