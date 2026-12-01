@@ -938,7 +938,9 @@ mod tests {
         let mut root = Session::new("catalog-root", "model");
         store.save_session(&root).await?;
         assert_eq!(generation(&store).await?, before_create + 1);
-        let child = Session::new_child_of("catalog-child", &root, "model", "fixture");
+        let mut child = Session::new_child_of("catalog-child", &root, "model", "fixture");
+        child.add_message(Message::assistant("Retained task result", None));
+        child.set_last_run_status("completed");
         store.save_session(&child).await?;
         let after_create = generation(&store).await?;
         assert_eq!(after_create, before_create + 2);
@@ -1010,6 +1012,9 @@ mod tests {
         let restored = reopened.get_index_entry(&root.id).await.unwrap();
         assert_eq!(restored.title, renamed.title);
         assert_eq!(restored.message_count, 10);
+        let restored_child = reopened.get_index_entry(&child.id).await.unwrap();
+        assert_eq!(restored_child.message_count, 1);
+        assert_eq!(restored_child.last_run_status.as_deref(), Some("completed"));
         assert_eq!(
             reopened.load_session(&root.id).await?.unwrap().title,
             renamed.title

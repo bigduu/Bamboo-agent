@@ -347,7 +347,7 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // default Engine owner. The stream source changed without adding an additive case.
 // #3389 adds session status and history concurrency regressions to the default
 // Storage owner (packages-0). The five additive contexts and 23 cases are unchanged.
-const FEATURE_SOURCE_SHA256 = "e9cbac84123b3a86a580cd5a1fc28569d625db806a401da042e7e6eb05b55598";
+const FEATURE_SOURCE_SHA256 = "32bc7cd52cfd044470d52cb187e590e4ece369eb16a2c58e6366266592390c0c";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
