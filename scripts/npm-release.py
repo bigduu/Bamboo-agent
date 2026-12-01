@@ -12,7 +12,6 @@ import shutil
 import subprocess
 import sys
 import tarfile
-import time
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -26,6 +25,7 @@ LAUNCHER_FILES = {'LICENSE', 'README.md', MANIFEST, NPM_MANIFEST, 'bin/bamboo.cj
 proof_spec = importlib.util.spec_from_file_location('bamboo_release_proof', ROOT / 'scripts/docker-release.py')
 release_proof = importlib.util.module_from_spec(proof_spec)
 proof_spec.loader.exec_module(release_proof)
+download_release_asset = release_proof.download_release_asset
 browser_spec = importlib.util.spec_from_file_location('bamboo_browser_release', ROOT / 'scripts/desktop-runtime-release.py')
 browser_release = importlib.util.module_from_spec(browser_spec)
 browser_spec.loader.exec_module(browser_release)
@@ -72,23 +72,6 @@ def browser_dependencies(files):
     assert lock['']['dependencies'] == dependencies
     assert lock['node_modules/playwright-core']['version'] == version
     return dependencies
-
-
-def download_release_asset(asset_id, destination):
-    assert type(asset_id) is int and asset_id > 0
-    command = ['gh', 'api', '--hostname', 'github.com', '-H', 'Accept: application/octet-stream',
-               f'repos/{release_proof.REPOSITORY}/releases/assets/{asset_id}']
-    with destination.open('xb') as stream:
-        for delay in (1, 2, None):
-            result = subprocess.run(command, stdout=stream, stderr=subprocess.PIPE, timeout=15 * 60)
-            if result.returncode == 0:
-                return
-            error = result.stderr.decode('utf-8', errors='replace')
-            if delay is None or not re.search(r'unexpected EOF|connection reset|HTTP 50[0-4]', error, re.I):
-                raise RuntimeError(f'Cannot download Bamboo release asset {asset_id}: {error.strip()}')
-            stream.seek(0)
-            stream.truncate()
-            time.sleep(delay)
 
 
 def write_metadata(directory, metadata):
