@@ -120,6 +120,7 @@ mod scoped_loop_control_tests;
 pub(crate) mod scoped_transport_expiry;
 mod session_archive;
 mod session_fork;
+mod session_status;
 mod task_status_update;
 pub use session_fork::SessionForkError;
 mod side_chat;
@@ -9821,6 +9822,10 @@ impl Storage for SessionStoreV2 {
     async fn load_session(&self, session_id: &str) -> io::Result<Option<Session>> {
         let _runtime_task = self.lock_runtime_task_sidecar_shared().await?;
         self.load_session_unlocked(session_id).await
+    }
+
+    async fn load_session_status(&self, session_id: &str) -> io::Result<Option<Session>> {
+        self.read_session_status(session_id).await
     }
 
     async fn load_recent_session_history(
