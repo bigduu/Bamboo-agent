@@ -67,6 +67,7 @@ impl GoalRuntimeStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GoalStopReason {
+    /// Stop reason saved by runtimes that capped cumulative continuations.
     ContinuationBudget,
     NoProgress,
     VerificationUnavailable,

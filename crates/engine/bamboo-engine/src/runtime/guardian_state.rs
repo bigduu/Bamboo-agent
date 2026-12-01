@@ -187,8 +187,7 @@ impl GuardianState {
         self.guardian_child_id = None;
     }
 
-    /// Whether the review budget is spent, mirroring the goal loop's
-    /// `continuation_count >= max_auto_continuations` gate.
+    /// Whether the review budget is spent.
     pub fn budget_exhausted(&self, max_reviews: u32) -> bool {
         self.review_count >= max_reviews
     }

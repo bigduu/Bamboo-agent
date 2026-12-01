@@ -180,9 +180,10 @@ impl LLMProvider for Probe {
                     function: FunctionCall {
                         name: "report_gold_evaluation".into(),
                         arguments: json!({
-                            "decision": "continue",
+                            "decision": "need_input",
                             "confidence": "high",
-                            "reasoning": "The managed assignment still needs verification.",
+                            "reasoning": "The managed assignment requires a user-owned document.",
+                            "missing_information": ["the user's verification document"],
                         })
                         .to_string(),
                     },
@@ -1383,7 +1384,7 @@ pub(in crate::app_state) async fn exercise_managed_wait_outcomes() {
     };
     use bamboo_domain::{Role, SessionInboxReceipt, SessionMessageId, SupervisorCurrentUserTarget};
     use bamboo_engine::model_config_helper::GOLD_CONFIG_METADATA_KEY;
-    use bamboo_engine::runtime::goal_state::{read_goal_state, GoalRuntimeStatus, GoalStopReason};
+    use bamboo_engine::runtime::goal_state::{read_goal_state, GoalRuntimeStatus};
     use bamboo_tools::permission::{PermissionMatcher, PermissionMatcherKind, PermissionType};
     use sha2::{Digest, Sha256};
 
@@ -1428,14 +1429,13 @@ pub(in crate::app_state) async fn exercise_managed_wait_outcomes() {
     second.workspace = Some(workspace.to_string_lossy().into());
     second.set_workspace_path_meta(workspace.to_string_lossy());
     // With an active Goal, the terminal answer is committed before Stop runs.
-    // Zero continuations admit a terminal Gold verdict after a single Root turn.
+    // Gold asks for the user-owned evidence after the Root's first answer.
     second.metadata.insert(
         GOLD_CONFIG_METADATA_KEY.into(),
         json!({
             "enabled": true,
             "auto_continue_enabled": true,
             "goal": "Complete the managed assignment",
-            "max_auto_continuations": 0,
         })
         .to_string(),
     );
@@ -1579,11 +1579,11 @@ pub(in crate::app_state) async fn exercise_managed_wait_outcomes() {
     );
     let second_main = load(&f.state, ROOT_B).await;
     let goal = read_goal_state(&second_main).expect("the terminal Goal verdict is durable");
-    assert_eq!(goal.status, GoalRuntimeStatus::BudgetLimited);
-    assert_eq!(goal.stop_reason, Some(GoalStopReason::ContinuationBudget));
+    assert_eq!(goal.status, GoalRuntimeStatus::NeedInput);
+    assert_eq!(goal.stop_reason, None);
     assert_eq!(goal.continuation_count, 0);
     assert_eq!(goal.eval_history.len(), 1);
-    assert_eq!(goal.eval_history[0].decision, "continue");
+    assert_eq!(goal.eval_history[0].decision, "need_input");
     let hook_context = second_main.messages.last().unwrap();
     assert_eq!(hook_context.role, Role::System);
     assert!(hook_context.content.contains("Retained Stop hook context."));

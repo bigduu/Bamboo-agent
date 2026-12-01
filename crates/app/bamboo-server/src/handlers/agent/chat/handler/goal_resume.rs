@@ -94,7 +94,7 @@ pub(super) async fn handle(state: &AppState, session_id: &str) -> HttpResponse {
     }
 
     let mut instruction = Message::user(
-        "The user asked to resume the saved Goal. Continue from the committed conversation. Verify the current state of prior outputs and side effects before taking action. Keep the same objective, remaining continuation budget, and existing permissions.",
+        "The user asked to resume the saved Goal. Continue from the committed conversation. Verify the current state of prior outputs and side effects before taking action. Keep the same objective and existing permissions.",
     );
     instruction.metadata = Some(json!({
         "hidden_from_ui": true,
