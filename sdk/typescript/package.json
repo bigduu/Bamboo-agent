@@ -1,0 +1,26 @@
+{
+  "name": "@bigduu/bamboo-sdk",
+  "version": "0.0.0",
+  "description": "JavaScript and TypeScript client for the Bamboo Agent HTTP API",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/bigduu/Bamboo-agent.git",
+    "directory": "sdk/typescript"
+  },
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "types": "./dist/index.d.ts",
+  "files": ["dist"],
+  "engines": { "node": ">=22.14.0" },
+  "scripts": {
+    "build": "tsc",
+    "prepack": "npm run build"
+  },
+  "devDependencies": { "typescript": "6.0.3" }
+}

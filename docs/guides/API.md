@@ -6,6 +6,9 @@ Welcome to the Bamboo AI Agent API documentation. Bamboo provides a fully self-c
 
 Bamboo offers RESTful API endpoints for creating and managing AI agent conversations, executing agent loops, and streaming real-time events.
 
+Install an SDK to call these operations from Python, JavaScript, TypeScript,
+Go or Java. [SDK quickstart](../../sdk/)
+
 ## Base URL
 
 ```
@@ -397,7 +400,8 @@ starting another run. The canonical nested route
 }
 ```
 
-**Note:** The `model` parameter is **required** and must be provided in every request.
+The `model` field is an optional compatibility fallback. Send an empty JSON
+object to use the session's model or the server's configured default.
 
 ---
 
