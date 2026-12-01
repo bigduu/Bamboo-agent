@@ -1,47 +1,40 @@
 # Task runtime filesystem publication lifetime
 
-Bamboo #1354 retains the existing exclusive Task transaction lock through each
-**already-started** Task runtime replacement. This covers a single CAS, either
-paired updated write, either undo write, and existing explicit or constructor
-recovery. It does not promise completion of the entire async transaction after
-caller cancellation or runtime shutdown.
+Ordinary Task reads and commits take the target Session's cross-process
+lock. Task plan replacement, status updates and evaluator CAS patch the
+existing runtime sidecar. Commits preserve unrelated runtime fields and
+revalidate the Session lifetime and Task revision. A bound tool callback
+also verifies its Actor lease before writing and publishing.
 
-## Ownership and publication
+## Lock ownership
 
-The private exclusive Task guard shares one lease through `Arc`. The lease owns
-the original process `OwnedRwLockWriteGuard` and original FileExt-locked file
-handle. Cloning retains this same authority; it does not acquire another lock.
-The final clone's destruction unlocks the physical file and releases the process
-gate. The ordinary shared guard and public Storage interfaces are unchanged.
+Legacy paired commits and undo take the profile transaction gate followed by
+both Session locks in lexical order. The journal still uses the existing
+format. A scoped Task access checks pending journals for its target while
+holding that Session's lock. General runtime readers retain the legacy gate.
+The version-migration journal remains a profile-wide maintenance barrier.
 
-Every private locked Task commit/recovery helper requires a borrowed exclusive
-guard from its existing caller. The complete runtime replacement clones that
-guard into one `spawn_blocking` closure. That closure performs the existing
-unique temporary file creation, complete write, file sync, replace, Unix parent
-directory sync, and error cleanup with synchronous filesystem calls. Its guard
-outlives every one of those operations, including cleanup when the async waiter
-has disappeared. Windows keeps the existing true replace-existing primitive.
-There is no remove-then-rename fallback introduced by this change.
+Copy holds the source and target Session locks during snapshot and
+publication. Clear holds its target Session lock. Root deletion holds
+the affected subtree's Session locks and Child deletion locks the Child
+and any descendant activation it cancels. These operations acquire Session
+locks after the existing maintenance guards. Scoped Task operations release
+their single Session lock before entering any legacy pair recovery.
 
-Existing constructor, copy, clear, cleanup, reset, recursive deletion, Supervisor
-bootstrap, and Root recreation callers pass their already-acquired exclusive
-Task guard through existing Task recovery. Their lifecycle/proof/copy protocols
-are not converted into new owned transactions. The default Session writer's
-existing holder shape is unchanged, and no helper reacquires its own Task lock.
+Bamboo #1354's ownership contract applies through every started filesystem
+replacement. The blocking job retains its acquired guards through temporary
+file creation, write, sync, replace, parent directory sync and cleanup. An
+owned legacy journal job also retains the pair's guards through publication or
+marker changes. Windows uses the replace-existing primitive. This lock
+ordering requires concurrent writers sharing a directory to use a build that
+supports Session-scoped Task writes.
 
-## Existing authority and recovery remain authoritative
-
-Single/pair CAS still revalidate the durable Task generation and non-Task fields
-under the exclusive lock. A physical replacement is built from the just-read
-current Session, patching only Task fields. Undo still rereads the strict target
-and patches only the journal's Task list/generation. Session/Root/Project/birth
-checks, journal schema and states, fault points, durability event order, and
-pending-journal fail-closed behavior are unchanged.
+## Cancellation and recovery
 
 If cancellation occurs during the first paired write, that started write can
 finish, but the second async write and journal finalization need not run. The
-retained pending journal continues to prevent ordinary shared access until
-existing exclusive recovery restores the pair. Cancellation during undo or
+retained pending journal fences both member Sessions until existing recovery
+restores the pair. Cancellation during undo or
 recovery can likewise leave recovery incomplete. The completed filesystem job
 releases its lock; a later recovery call must finish the existing protocol.
 
@@ -65,9 +58,11 @@ The bounded matrix covers:
   `shutdown_timeout` while the native job is parked after replace;
 - errors before and after replace, plus cancellation and runtime shutdown at an
   actual error-cleanup barrier;
-- precreated independent Stores and a separate FileExt probe showing the Task
-  lock remains held while the old job runs;
-- pending pair journals rejecting ordinary reads until existing recovery;
+- precreated independent Stores and FileExt probes showing ownership of the
+  target Session locks and the legacy transaction gate during their jobs;
+- rejection of scoped reads on the affected pair until recovery and continued
+  Task reads and writes on an unrelated Session during recovery, copy and
+  deletion;
 - legitimate subsequent context B publication using the now-current Task
   generation, then actual never-activated Actor claim and reopen verification
   of summary, compression events, model-context state, history and Actor birth.
@@ -80,12 +75,3 @@ terminated search worker continues to run.
 This document describes the implementation and acceptance design. Execution
 receipts separately identify the exact tested source, platform, and outcomes;
 source inspection alone does not establish native test success.
-
-## Non-goals
-
-No new journal, recovery state, generation, Actor classifier, global writer
-opt-in, exactly-once promise, or public protocol is added. Async journal
-publication/finalization/deactivation remain the existing protocol; this slice
-retains ownership for complete Task **runtime** replacements. Independent
-SupervisorManagement full-runtime jobs (#1355), SessionInbox jobs, input
-checkpoints, worker events, and unrelated writers remain separate scopes.

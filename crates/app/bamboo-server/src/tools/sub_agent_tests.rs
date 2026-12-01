@@ -3001,6 +3001,41 @@ fn spawn_depth_input(
 }
 
 #[tokio::test]
+async fn new_subagent_starts_with_its_own_empty_task_plan() {
+    let harness = build_test_harness_with_storage(None, None, true).await;
+    let mut parent = harness
+        .storage
+        .load_session(&harness.parent_session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    parent.task_list = Some(
+        bamboo_tools::TaskTool::task_list_from_args(
+            &json!({"tasks":[{"content":"Root work", "status":"pending"}]}),
+            &parent.id,
+        )
+        .unwrap(),
+    );
+    parent.set_task_list_version_meta("7");
+    harness.storage.save_session(&parent).await.unwrap();
+
+    let created = child_session::create_child_action(
+        harness.adapter.as_ref(),
+        spawn_depth_input(&harness, parent, "child-local-task-plan"),
+    )
+    .await
+    .unwrap();
+    let child = harness
+        .storage
+        .load_session(&created.child_session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(child.task_list.is_none());
+    assert!(child.task_list_version_meta().is_none());
+}
+
+#[tokio::test]
 async fn spawn_depth_zero_rejects_legacy_compact_and_direct_creation_before_effects() {
     let h = build_test_harness_with_storage(None, None, true).await;
     h.adapter

@@ -23,7 +23,11 @@ pub struct TaskProgress {
     pub percentage: u8,
 }
 
-pub(super) fn to_task_list_response(task_list: &TaskList, version: u64) -> TaskListResponse {
+pub(super) fn to_task_list_response(
+    session_id: String,
+    task_list: &TaskList,
+    version: u64,
+) -> TaskListResponse {
     let completed = task_list
         .items
         .iter()
@@ -32,7 +36,7 @@ pub(super) fn to_task_list_response(task_list: &TaskList, version: u64) -> TaskL
     let total = task_list.items.len();
 
     TaskListResponse {
-        session_id: task_list.session_id.clone(),
+        session_id,
         title: Some(task_list.title.clone()),
         items: task_list.items.clone(),
         progress: TaskProgress {

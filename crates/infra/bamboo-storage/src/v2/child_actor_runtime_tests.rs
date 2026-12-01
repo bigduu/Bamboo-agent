@@ -24,7 +24,7 @@ async fn task_status_update_uses_the_current_native_child_writer() {
     let now = Utc::now();
     let original = TaskList {
         session_id: ROOT.into(),
-        title: "Shared plan".into(),
+        title: "Legacy plan copy".into(),
         items: vec![TaskItem {
             id: "step".into(),
             description: "Work item".into(),
@@ -54,34 +54,14 @@ async fn task_status_update_uses_the_current_native_child_writer() {
         .unwrap();
     assert!(observed.task_list_version_meta().is_none());
     let mut update = original;
+    update.session_id = CHILD.into();
     update.items[0].status = TaskItemStatus::InProgress;
-    fixture
-        .a
-        .inject_runtime_task_transaction_fault(RuntimeTaskTransactionFault::SecondUpdatedWrite);
-    let error = bound
-        .commit_task_status_updates(&observed, &update, 2)
-        .await
-        .expect_err("the injected paired write must fail after version adoption");
-    assert!(error.to_string().contains("SecondUpdatedWrite"));
-    for id in [ROOT, CHILD] {
-        let saved = fixture
-            .a
-            .load_runtime_control_plane(id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(saved.task_list_version_meta().as_deref(), Some("7"));
-        assert_eq!(
-            saved.task_list.unwrap().items[0].status,
-            TaskItemStatus::Pending
-        );
-    }
     let bound = Arc::new(bound);
     assert_eq!(
-        RuntimeSessionPersistence::commit_task_status_updates(&bound, &observed, &update, 11)
+        RuntimeSessionPersistence::commit_task_status_updates(&bound, &observed, &update, 2)
             .await
             .unwrap(),
-        Some(11),
+        Some(2),
     );
 
     let observed = bound
@@ -100,22 +80,24 @@ async fn task_status_update_uses_the_current_native_child_writer() {
         .unwrap();
     update.items[0].status = TaskItemStatus::Completed;
     assert!(
-        RuntimeSessionPersistence::commit_task_status_updates(&bound, &observed, &update, 12)
+        RuntimeSessionPersistence::commit_task_status_updates(&bound, &observed, &update, 3)
             .await
             .is_err()
     );
-    for id in [ROOT, CHILD] {
+    for (id, version, status) in [
+        (ROOT, "7", TaskItemStatus::Pending),
+        (CHILD, "2", TaskItemStatus::InProgress),
+    ] {
         let saved = fixture
             .a
             .load_runtime_control_plane(id)
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(saved.task_list_version_meta().as_deref(), Some("11"));
-        assert_eq!(
-            saved.task_list.unwrap().items[0].status,
-            TaskItemStatus::InProgress
-        );
+        assert_eq!(saved.task_list_version_meta().as_deref(), Some(version));
+        let task_list = saved.task_list.unwrap();
+        assert_eq!(task_list.session_id, id);
+        assert_eq!(task_list.items[0].status, status);
     }
 }
 

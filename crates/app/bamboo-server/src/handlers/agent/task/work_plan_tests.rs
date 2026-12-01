@@ -39,8 +39,16 @@ async fn check_child_task_queries(local_work_plan: bool, has_child_plan: bool) {
         };
         child.metadata.insert(key.into(), "work-assignment".into());
     }
-    child.task_list = has_child_plan.then(|| plan(&child.id, "worker-only"));
-    child.set_task_list_version_meta("7");
+    // Exercise a legacy Child copy with a persisted Root owner as well.
+    child.task_list = has_child_plan.then(|| {
+        plan(
+            if local_work_plan { &child.id } else { &root.id },
+            "worker-only",
+        )
+    });
+    if local_work_plan || has_child_plan {
+        child.set_task_list_version_meta("7");
+    }
     state.storage.save_session(&child).await.unwrap();
     assert!(
         !state.sessions.contains_key(&child.id),
@@ -62,22 +70,21 @@ async fn check_child_task_queries(local_work_plan: bool, has_child_plan: bool) {
                 .await;
         assert_eq!(response.status(), StatusCode::OK);
         let body: Value = http_test::read_body_json(response).await;
-        let expected = if local_work_plan { &child } else { &root };
-        assert_eq!(body["session_id"], expected.id, "{path}: {body}");
-        assert_eq!(body["version"], if local_work_plan { 7 } else { 91 });
-        if local_work_plan && !has_child_plan {
+        assert_eq!(body["session_id"], child.id, "{path}: {body}");
+        assert_eq!(
+            body["version"],
+            if local_work_plan || has_child_plan {
+                7
+            } else {
+                0
+            }
+        );
+        if !has_child_plan {
             assert!(body["title"].is_null());
             assert_eq!(body["items"], serde_json::json!([]));
             assert_eq!(body["progress"]["total"], 0);
         } else {
-            assert_eq!(
-                body["items"][0]["id"],
-                if local_work_plan {
-                    "worker-only"
-                } else {
-                    "supervisor-only"
-                }
-            );
+            assert_eq!(body["items"][0]["id"], "worker-only");
             assert_eq!(body["progress"]["total"], 1);
         }
 
@@ -89,8 +96,8 @@ async fn check_child_task_queries(local_work_plan: bool, has_child_plan: bool) {
         .await;
         assert_eq!(response.status(), StatusCode::OK);
         let body: Value = http_test::read_body_json(response).await;
-        assert_eq!(body["session_id"], expected.id);
-        assert_eq!(body["has_task_list"], !local_work_plan || has_child_plan);
+        assert_eq!(body["session_id"], child.id);
+        assert_eq!(body["has_task_list"], has_child_plan);
     }
     state.shutdown().await;
 }
@@ -108,7 +115,9 @@ fn native_work_without_local_tasks_does_not_inherit_supervisor_purpose() {
 }
 
 #[test]
-fn ordinary_child_task_queries_keep_the_existing_shared_root_plan() {
-    let future = Box::pin(check_child_task_queries(false, true));
-    actix_web::rt::System::new().block_on(future);
+fn ordinary_child_task_queries_read_only_the_childs_plan() {
+    for has_child_plan in [false, true] {
+        let future = Box::pin(check_child_task_queries(false, has_child_plan));
+        actix_web::rt::System::new().block_on(future);
+    }
 }

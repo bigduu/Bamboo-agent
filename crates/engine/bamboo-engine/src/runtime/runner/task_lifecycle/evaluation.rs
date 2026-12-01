@@ -7,7 +7,7 @@ use tokio::sync::mpsc;
 
 use crate::runtime::task_context::TaskLoopContext;
 use crate::runtime::task_evaluation::{evaluate_task_progress_with_dispatch, TaskEvaluationResult};
-use bamboo_agent_core::{AgentError, AgentEvent, Session, SessionKind};
+use bamboo_agent_core::{AgentError, AgentEvent, Session};
 use bamboo_domain::task::{TaskBlocker, TaskBlockerKind, TaskEvidence, TaskEvidenceKind};
 use bamboo_domain::{ReasoningEffort, TaskItemStatus, TaskList};
 use bamboo_llm::LLMProvider;
@@ -119,7 +119,6 @@ pub(in crate::runtime::runner) struct AsyncTaskEvaluationRequest {
     pub(in crate::runtime::runner) evaluation_id: String,
     pub(in crate::runtime::runner) metrics_round_id: String,
     pub(in crate::runtime::runner) session_id: String,
-    pub(in crate::runtime::runner) shared_session_id: String,
     pub(in crate::runtime::runner) round_number: usize,
     pub(in crate::runtime::runner) based_on_task_context_version: u64,
     pub(in crate::runtime::runner) based_on_task_list: TaskList,
@@ -135,7 +134,6 @@ pub(in crate::runtime::runner) struct AsyncTaskEvaluationRequest {
 #[derive(Debug, Clone)]
 pub(in crate::runtime::runner) struct AsyncTaskEvaluationResult {
     pub(in crate::runtime::runner) metrics_round_id: String,
-    pub(in crate::runtime::runner) shared_session_id: String,
     pub(in crate::runtime::runner) round_number: usize,
     pub(in crate::runtime::runner) based_on_task_context_version: u64,
     pub(in crate::runtime::runner) based_on_task_list: TaskList,
@@ -166,11 +164,6 @@ pub(in crate::runtime::runner) fn build_async_task_evaluation_request(
     let model_name = model_name
         .ok_or_else(|| AgentError::LLM("model_name is required in AgentLoopConfig".to_string()))?;
 
-    let shared_session_id = match session.kind {
-        SessionKind::Child => session.root_session_id.clone(),
-        SessionKind::Root => session.id.clone(),
-    };
-
     let evaluation_id = crate::runtime::runner::round_prelude::new_execution_id();
     let metrics_round_id = format!("{session_id}-task-evaluation-{evaluation_id}");
 
@@ -178,7 +171,6 @@ pub(in crate::runtime::runner) fn build_async_task_evaluation_request(
         evaluation_id,
         metrics_round_id,
         session_id: session_id.to_string(),
-        shared_session_id,
         round_number,
         based_on_task_context_version: task_context_snapshot.version,
         based_on_task_list,
@@ -266,7 +258,6 @@ pub(in crate::runtime::runner) async fn execute_async_task_evaluation(
 
     AsyncTaskEvaluationResult {
         metrics_round_id: request.metrics_round_id,
-        shared_session_id: request.shared_session_id,
         round_number: request.round_number,
         based_on_task_context_version: request.based_on_task_context_version,
         based_on_task_list: request.based_on_task_list,
@@ -628,7 +619,6 @@ mod tests {
             "task-eval-session",
             AsyncTaskEvaluationResult {
                 metrics_round_id: "stale-evaluation".to_string(),
-                shared_session_id: "task-eval-session".to_string(),
                 round_number: 2,
                 based_on_task_context_version: 4,
                 based_on_task_list,
@@ -680,7 +670,6 @@ mod tests {
             "task-eval-session",
             AsyncTaskEvaluationResult {
                 metrics_round_id: "same-version-stale-evaluation".to_string(),
-                shared_session_id: "task-eval-session".to_string(),
                 round_number: 2,
                 based_on_task_context_version: original_context.version,
                 based_on_task_list,
@@ -725,7 +714,6 @@ mod tests {
             "task-eval-session",
             AsyncTaskEvaluationResult {
                 metrics_round_id: "matching-evaluation".to_string(),
-                shared_session_id: "task-eval-session".to_string(),
                 round_number: 2,
                 based_on_task_context_version: context.version,
                 based_on_task_list,
