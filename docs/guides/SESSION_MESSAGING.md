@@ -79,6 +79,32 @@ admission. On a run conflict, discover the target again. The tool uses the
 provider's deferred discovery path. Full-catalog-only requests continue to use
 the existing `session_message` surface.
 
+## Managed Git deliverables
+
+A Worker reporting integrated Git work records the full submitted commit ID and
+one to eight literal repository-relative file paths in its final result.
+
+```text
+<!-- bamboo-git-delivery:v1 -->
+{"revision":"0123456789abcdef0123456789abcdef01234567","paths":["tests/example.rs"]}
+<!-- /bamboo-git-delivery:v1 -->
+```
+
+When reviewing that result, the Supervisor calls `session_control` with
+`action=verify_delivery`, the current `target_ref` and the exact
+`expected_run_id`. The Host reads the claim from the completed Run's retained
+final message. It checks the current Workspace and Project against the assignment
+recorded with the Run's first committed managed input. It then checks regular
+files in the submitted commit's tree using the repository's local objects.
+
+`paths_verified` carries the exact final-message reference, revision and file
+checks. `paths_missing` lists which files are absent from that commit. Report
+any retained worktree test evidence and request the remaining integration step
+as appropriate. File membership is one acceptance check. Keep execution and
+test evidence in the Worker report. `unavailable` means the exact result, claim,
+workspace or revision could not be verified. Ask the Worker for the missing
+evidence when needed.
+
 ## Receipt boundaries
 
 The tool retains `admitted`, `message_id`, `inbox_generation`, `activation` and

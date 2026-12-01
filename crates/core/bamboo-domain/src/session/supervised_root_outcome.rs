@@ -669,7 +669,30 @@ pub struct SupervisedRootOutcomeFact {
     pub final_message: Option<RootFinalMessageReference>,
 }
 
+/// Main metadata occupied by the owned managed input writer.
+pub const MANAGED_WORKSPACE_BINDING_PREFIX: &str = "runtime.managed_workspace_binding:";
+
+pub fn managed_workspace_binding_key(run_id: &str) -> String {
+    format!("{MANAGED_WORKSPACE_BINDING_PREFIX}{run_id}")
+}
+
+pub fn managed_workspace_binding_digest(session: &Session) -> Option<String> {
+    let workspace = session
+        .workspace_path_meta()
+        .filter(|path| !path.is_empty())?;
+    let snapshot = serde_json::to_vec(&(session.project_id_meta(), workspace)).ok()?;
+    Some(hex::encode(Sha256::digest(snapshot)))
+}
+
 impl SupervisedRootOutcomeFact {
+    /// Exact Workspace and Project observed in the first committed managed input.
+    pub fn assigned_workspace_digest<'a>(&self, main: &'a Session) -> Option<&'a str> {
+        main.metadata
+            .get(&managed_workspace_binding_key(&self.run_id))
+            .map(String::as_str)
+            .filter(|digest| valid_digest(digest))
+    }
+
     /// Project the confirmed Stop of a monitored wait as a cancellation for
     /// its managed subscription. The runner's original suspension stays recorded.
     pub fn material_notification_result(

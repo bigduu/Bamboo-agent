@@ -32,6 +32,7 @@ pub const SUPERVISOR_HANDOFF_GUIDANCE: &str = concat!(
     "Report a fresh handoff once when it contains a verified result, an actual test failure, an actionable blocker or a decision the user needs to make. Give a brief update in the user's language with the Worker's conclusion, key sources and uncertainty. ",
     "Inspect the referenced result for a specific evidence gap, requested detail or acceptance. ",
     "For ongoing work, dispatch the next authorized step before reporting, including bounded reproduction or missing validation when needed.\n",
+    "Check reported Git delivery with session_control verify_delivery when available before reporting integration. ",
     "Verify artifacts and evidence against assigned acceptance criteria. Identify a failed criterion, reject the exact current submission when applicable and send a bounded correction. Verify the corrected result. ",
     "When user_acceptance_required is true, wait for explicit User acceptance of the exact current submission."
 );
@@ -88,24 +89,22 @@ pub fn worker_handoff_context(session: &Session, run_id: Option<&str>) -> Option
         .supervised_root_outcomes
         .as_ref()?;
     let fact = outcomes.facts.last()?;
-    if fact.run_id != run_id
-        || fact.result.is_some()
-        || !outcomes.material_inputs(fact).any(|input| {
-            input
-                .supervisor_origin
-                .as_ref()
-                .is_some_and(|origin| origin.material_notifications_requested())
-                && fact.handoff_format(input) != Some(ManagedRootHandoffFormat::Excerpt)
-        })
-    {
+    if fact.run_id != run_id || fact.result.is_some() {
         return None;
     }
-    Some(ContextBlock::new(
-        ContextBlockType::RootOrchestration,
-        ContextBlockPriority::High,
-        ContextBlockStability::RoundDynamic,
-        "Managed Session Delivery Summary",
-        format!(
+    let summarize = outcomes
+        .material_inputs(fact)
+        .any(|input| fact.handoff_format(input) != Some(ManagedRootHandoffFormat::Excerpt));
+    let report_git = fact
+        .inputs
+        .iter()
+        .any(|input| input.supervisor_origin.is_some());
+    if !summarize && !report_git {
+        return None;
+    }
+    let git_guidance = super::git_delivery::WORKER_GIT_DELIVERY_GUIDANCE;
+    let (title, body) = if summarize {
+        let mut body = format!(
             concat!(
                 "Start your final answer for this assignment with one short summary in the user's language. ",
                 "Copy the marker lines and four labels exactly. Fill each field on one line. ",
@@ -118,7 +117,21 @@ pub fn worker_handoff_context(session: &Session, run_id: Option<&str>) -> Option
             ),
             start = SUMMARY_START,
             end = SUMMARY_END,
-        ),
+        );
+        if report_git {
+            body.push_str("\n\n");
+            body.push_str(git_guidance);
+        }
+        ("Managed Session Delivery Summary", body)
+    } else {
+        ("Managed Git Delivery", git_guidance.to_owned())
+    };
+    Some(ContextBlock::new(
+        ContextBlockType::RootOrchestration,
+        ContextBlockPriority::High,
+        ContextBlockStability::RoundDynamic,
+        title,
+        body,
     ))
 }
 

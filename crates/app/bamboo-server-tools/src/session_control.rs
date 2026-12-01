@@ -576,6 +576,10 @@ enum SessionControlArgs {
     WaitOutcomes {
         outcome_targets: [root_run::ManagedOutcomeTarget; 2],
     },
+    VerifyDelivery {
+        target_ref: bamboo_domain::SupervisorCurrentUserTarget,
+        expected_run_id: String,
+    },
     DecideApproval {
         target_session_id: String,
         approval_reference: String,
@@ -965,6 +969,36 @@ impl Tool for SessionControlTool {
                 }
             }
         }
+        if self
+            .root_run
+            .as_ref()
+            .is_some_and(|port| port.supports_delivery_verification())
+        {
+            schema["properties"]["action"]["enum"]
+                .as_array_mut()
+                .expect("action enumeration")
+                .push(json!("verify_delivery"));
+            schema["properties"]["expected_run_id"]["description"] =
+                json!("For wait_run, cancel or verify_delivery. Use the exact observed run ID.");
+            let required = ["target_ref", "expected_run_id"];
+            let mut verify = json!({
+                "properties":{"action":{"const":"verify_delivery", "description":"Check the retained Git claim for this exact completed managed Run."}},
+                "required":required
+            });
+            for field in schema["properties"]
+                .as_object()
+                .expect("action properties")
+                .keys()
+            {
+                if field != "action" && !required.contains(&field.as_str()) {
+                    verify["properties"][field] = forbidden_property.clone();
+                }
+            }
+            schema["oneOf"]
+                .as_array_mut()
+                .expect("action variants")
+                .push(verify);
+        }
         schema["properties"]["notify_on_material_event"] = json!({
             "type":"boolean",
             "description":"followup only, for an independent Root. Request durable notices for a recorded blocker or handoff from the admitted input's exact run. After dispatch, finish the short coordinating response while task Sessions continue. A notice returns through this Supervisor's Inbox when evidence changes. Preserve this flag with every retry."
@@ -983,6 +1017,7 @@ impl Tool for SessionControlTool {
             || args["action"] == "observe_run"
             || args["action"] == "wait_run"
             || args["action"] == "wait_outcomes"
+            || args["action"] == "verify_delivery"
         {
             ToolClass::READONLY_PARALLEL
         } else {
@@ -1157,6 +1192,31 @@ impl Tool for SessionControlTool {
                 })?;
                 return port
                     .wait_outcomes(original, &outcome_targets)
+                    .await
+                    .map(ToolOutcome::Completed);
+            }
+            SessionControlArgs::VerifyDelivery {
+                target_ref,
+                expected_run_id,
+            } => {
+                validate_root_run_caller(original, &supervisor)?;
+                target_ref
+                    .validate_root_run_target_id(None)
+                    .map_err(|error| ToolError::InvalidArguments(error.into()))?;
+                if !bamboo_domain::valid_session_run_id(&expected_run_id) {
+                    return Err(ToolError::InvalidArguments(
+                        "invalid expected_run_id".into(),
+                    ));
+                }
+                let port = self
+                    .root_run
+                    .as_ref()
+                    .filter(|port| port.supports_delivery_verification())
+                    .ok_or_else(|| {
+                        ToolError::Execution("managed_delivery_verification_unavailable".into())
+                    })?;
+                return port
+                    .verify_delivery(original, &target_ref, &expected_run_id)
                     .await
                     .map(ToolOutcome::Completed);
             }

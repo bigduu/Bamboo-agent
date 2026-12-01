@@ -8,7 +8,9 @@ use std::{future::Future, time::Duration};
 
 pub mod approval;
 pub mod approval_handoff;
+mod git_delivery;
 mod handoff;
+pub use git_delivery::GitDeliveryClaim;
 pub use handoff::{
     is_internal_handoff, project_handoff_notice, project_managed_notice, worker_handoff_context,
     DISPATCH_CONFIRMATION, SUPERVISOR_HANDOFF_GUIDANCE,
