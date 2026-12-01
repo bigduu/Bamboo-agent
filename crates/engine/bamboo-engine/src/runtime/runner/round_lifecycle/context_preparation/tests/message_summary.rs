@@ -487,7 +487,7 @@ async fn automatic_message_summary_deadline_releases_the_round_without_archiving
     assert_eq!(deferred, 1);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn mid_turn_summary_deadline_settles_with_progress_backpressure() {
     use super::super::super::maybe_apply_mid_turn_context_compression;
     use std::time::Duration;
@@ -521,6 +521,8 @@ async fn mid_turn_summary_deadline_settles_with_progress_backpressure() {
                 result.expect("automatic summary provider should start");
             }
         }
+        // Keep startup on wall time and freeze the clock with the provider pending.
+        tokio::time::pause();
         while events
             .try_send(AgentEvent::ContextCompressionStatus {
                 phase: "mid-turn".into(),
@@ -537,6 +539,7 @@ async fn mid_turn_summary_deadline_settles_with_progress_backpressure() {
             .await
             .expect("the pending summary request should be dropped");
     }
+    tokio::time::resume();
     assert_eq!(
         std::iter::from_fn(|| received.try_recv().ok())
             .filter(|event| matches!(
