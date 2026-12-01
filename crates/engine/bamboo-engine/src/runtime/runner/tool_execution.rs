@@ -648,8 +648,11 @@ pub(crate) async fn execute_round_tool_calls(
             execution.frame.config.attachment_reader.clone(),
         )
     });
-    let dispatch =
-        bamboo_agent_core::tools::context::AssistantToolCallBatch::scope(call_batch, async move {
+    // Keep the round future on the heap while its task-local scope passes
+    // through the runner's fixed stack.
+    let dispatch = bamboo_agent_core::tools::context::AssistantToolCallBatch::scope(
+        call_batch,
+        Box::pin(async move {
             if let Some(reader) = reader {
                 bamboo_tools::tools::view_image::with_image_reference_reader(
                     &session_id,
@@ -660,7 +663,8 @@ pub(crate) async fn execute_round_tool_calls(
             } else {
                 execute_round_tool_calls_inner(execution).await
             }
-        });
+        }),
+    );
     if let Some(control) = control {
         let (result, observation) =
             bamboo_agent_core::tools::observe_tool_suspension(false, dispatch).await;
