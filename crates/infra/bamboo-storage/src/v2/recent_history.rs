@@ -364,7 +364,7 @@ impl SessionStoreV2 {
                     window.total_message_count,
                 );
                 if file_version(&path).await == Some(version) {
-                    RECENT_HISTORY.put(path, cached);
+                    RECENT_HISTORY.put(&path, cached);
                 }
             }
             return Ok(Some(window));
