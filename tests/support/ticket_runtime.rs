@@ -108,6 +108,34 @@ pub async fn command(client: &reqwest::Client, base: &str, id: &str, operations:
 }
 
 pub async fn ready(client: &reqwest::Client, base: &str, host: &mut Host, data: &Path) {
+    wait_for_host(client, base, host, data, None).await;
+}
+
+async fn live_mcp_health(
+    client: &reqwest::Client,
+    base: &str,
+) -> reqwest::Result<(Option<u64>, Option<String>)> {
+    let health = client
+        .get(format!("{base}/bamboo/config/live-health"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    Ok((
+        health["mcp"]["revision"].as_u64(),
+        health["mcp"]["status"].as_str().map(str::to_owned),
+    ))
+}
+
+async fn wait_for_host(
+    client: &reqwest::Client,
+    base: &str,
+    host: &mut Host,
+    data: &Path,
+    expected_mcp_revision: Option<u64>,
+) {
+    let mut last_mcp_health = None;
     // A cold full Host (skills/config/HTTP workers) exceeded 45s under local
     // build load. Keep a bounded startup allowance before product assertions.
     tokio::time::timeout(Duration::from_secs(120), async {
@@ -129,13 +157,36 @@ pub async fn ready(client: &reqwest::Client, base: &str, host: &mut Host, data: 
                     .await
                     .is_ok_and(|r| r.status().is_success())
             {
-                break;
+                let Some(expected) = expected_mcp_revision else {
+                    break;
+                };
+                // The live-health route serializes with the startup config
+                // watcher and reports its applied revision after publication.
+                if let Ok((revision, status)) = live_mcp_health(client, base).await {
+                    if revision == Some(expected) && status.as_deref() == Some("healthy") {
+                        assert!(
+                            host.0.try_wait().unwrap().is_none(),
+                            "actual Host exited during startup config readback"
+                        );
+                        eprintln!(
+                            "Ticket Host {} applied startup MCP configuration revision {expected}",
+                            host.0.id()
+                        );
+                        break;
+                    }
+                    last_mcp_health = Some((revision, status));
+                }
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
     .await
-    .expect("actual Host startup");
+    .unwrap_or_else(|_| {
+        panic!(
+            "actual Host startup: pid={}, expected MCP revision={expected_mcp_revision:?}, last live MCP state={last_mcp_health:?}",
+            host.0.id()
+        )
+    });
 }
 
 fn listener_started(log: &[u8], start: u64, base: &str) -> bool {
@@ -686,10 +737,31 @@ impl Fixture {
         }
     }
     pub async fn restart(&mut self) {
+        self.restart_with_config_readiness(false).await;
+    }
+
+    pub async fn restart_after_boot_config(&mut self) {
+        self.restart_with_config_readiness(true).await;
+    }
+
+    async fn restart_with_config_readiness(&mut self, wait_for_boot_config: bool) {
         let _startup = HOST_STARTUP.lock().await;
         drop(self.host.take());
+        let mcp_revision = wait_for_boot_config.then(|| {
+            let config: Value =
+                serde_json::from_slice(&std::fs::read(self.data.join("mcp.json")).unwrap())
+                    .unwrap();
+            config["revision"].as_u64().expect("fixture MCP revision")
+        });
         let mut host = start(&self.data, self.port);
-        ready(&self.client, &self.base, &mut host, &self.data).await;
+        wait_for_host(
+            &self.client,
+            &self.base,
+            &mut host,
+            &self.data,
+            mcp_revision,
+        )
+        .await;
         self.host = Some(host);
     }
     pub async fn finish(mut self) {
