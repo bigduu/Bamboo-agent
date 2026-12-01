@@ -60,7 +60,7 @@ flowchart TD
     Bamboo <-->|检查权限 / 返回工具结果| Tools["项目工具和 MCP"]
 ```
 
-[HTTP 示例](./docs/guides/GETTING_STARTED.md#b-http-server--curl) · [API 参考](./docs/guides/API.md) · [Rust SDK 示例](./examples/sdk_quickstart.rs) · [模型配置](./docs/config-reference.md#choosing-a-provider-and-model)
+[HTTP 示例](./docs/guides/GETTING_STARTED.md#b-http-server--curl) · [API 参考](./docs/guides/API.md) · [Rust SDK 示例](./examples/sdk_quickstart.rs) · [Python、JavaScript、TypeScript、Go 和 Java SDK](./sdk/) · [模型配置](./docs/config-reference.md#choosing-a-provider-and-model)
 
 ## Supervisor
 

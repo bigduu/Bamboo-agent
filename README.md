@@ -60,7 +60,7 @@ flowchart TD
     Bamboo <-->|Permission checks / tool results| Tools["Project tools and MCP"]
 ```
 
-[HTTP example](./docs/guides/GETTING_STARTED.md#b-http-server--curl) · [API reference](./docs/guides/API.md) · [Rust SDK example](./examples/sdk_quickstart.rs) · [Model setup](./docs/config-reference.md#choosing-a-provider-and-model)
+[HTTP example](./docs/guides/GETTING_STARTED.md#b-http-server--curl) · [API reference](./docs/guides/API.md) · [Rust SDK example](./examples/sdk_quickstart.rs) · [Python, JavaScript, TypeScript, Go and Java SDKs](./sdk/) · [Model setup](./docs/config-reference.md#choosing-a-provider-and-model)
 
 ## Supervisor
 
