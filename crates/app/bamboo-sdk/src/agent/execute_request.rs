@@ -6,6 +6,9 @@
 //! This module re-exports it so `bamboo_agent::ExecuteRequestBuilder` and
 //! `bamboo_agent::agent::ExecuteRequestBuilder` stay stable.
 
+pub use bamboo_engine::runtime::counted_loop::{
+    TaskListStop, TaskListStopObservation, TaskListStopOutcome,
+};
 pub use bamboo_engine::runtime::loop_control::{
     inspect_loop, LoopControlReceipt, LoopStatusSnapshot,
 };

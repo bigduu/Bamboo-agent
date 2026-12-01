@@ -47,6 +47,21 @@ belong to #897. Existing Guardian/final-evidence/Stop-hook gates run only after
 the counted target is reached, subject to the same total-round cap. A Guardian
 or human/hook suspension retains its existing wait and stops counted execution.
 
+SDK callers can opt in with
+`CountedLoopConfig::new(k, rounds).until_task_list_complete()`. After an
+iteration completes, while another iteration is still within the count, the
+runner reads the committed Task list for the same Session. A nonempty list with
+every item completed advances to the ordinary terminal gates. A missing, empty
+or incomplete list leaves the count in charge. The Task read has a five-second
+deadline, and evaluation accepts lists of up to 1,024 items. Unavailable state,
+a read timeout or a larger list fails the run at that boundary. Explicit stop
+or cancellation can interrupt a pending check.
+
+This option saves a version-three checkpoint with the latest typed
+observation, its iteration and the Task revision when available. The SDK exposes
+the observation through `inspect_loop`. A configured loop can end at its count
+cap with an earlier observation.
+
 `runtime.counted_loop` holds the versioned `LoopState` through normal Session
 persistence. A generation has an immutable objective revision of 1, an execution
 owner, monotonically increasing state revision, iteration admissions/completions,

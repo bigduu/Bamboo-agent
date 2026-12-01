@@ -10,6 +10,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::config::AgentLoopConfig;
 
+mod task_list_stop;
+pub use task_list_stop::{TaskListStop, TaskListStopObservation, TaskListStopOutcome};
+
 pub const LOOP_STATE_METADATA_KEY: &str = "runtime.counted_loop";
 pub const MAX_LOOP_ITERATIONS: u32 = 100;
 pub const MAX_LOOP_ROUNDS: u32 = 1_000;
@@ -27,6 +30,7 @@ mod conversation_admission_tests;
 pub struct CountedLoopConfig {
     pub max_iterations: u32,
     pub max_total_rounds: u32,
+    until_task_list_complete: bool,
     stop: CancellationToken,
     owner: Option<CountedLoopOwner>,
 }
@@ -42,6 +46,7 @@ impl std::fmt::Debug for CountedLoopConfig {
         f.debug_struct("CountedLoopConfig")
             .field("max_iterations", &self.max_iterations)
             .field("max_total_rounds", &self.max_total_rounds)
+            .field("until_task_list_complete", &self.until_task_list_complete)
             .field("stopped", &self.stop.is_cancelled())
             .finish_non_exhaustive()
     }
@@ -52,9 +57,17 @@ impl CountedLoopConfig {
         Self {
             max_iterations,
             max_total_rounds,
+            until_task_list_complete: false,
             stop: CancellationToken::new(),
             owner: None,
         }
+    }
+
+    /// Finish early when a completed iteration observes a nonempty committed
+    /// Task list with every item completed. The counted limit still applies.
+    pub fn until_task_list_complete(mut self) -> Self {
+        self.until_task_list_complete = true;
+        self
     }
 
     /// Bind only the request value after consuming its real execution lease.
@@ -142,6 +155,8 @@ pub struct LoopState {
     pub status: LoopStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control: Option<super::loop_control::ManagedLoopState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_list_stop: Option<TaskListStop>,
 }
 
 fn invalid(reason: &str) -> AgentError {
@@ -162,11 +177,32 @@ fn validate_bounds(iterations: u32, rounds: u32, objective: &str) -> Result<(), 
 impl LoopState {
     fn validate(&self) -> Result<(), AgentError> {
         validate_bounds(self.max_iterations, self.max_total_rounds, &self.objective)?;
-        let supported_schema = match (self.schema_version, self.control.as_ref()) {
-            (1, None) => self.objective_revision == 1,
-            (2, Some(control)) => {
+        let supported_schema = match (
+            self.schema_version,
+            self.control.as_ref(),
+            self.task_list_stop,
+        ) {
+            (1, None, None) => self.objective_revision == 1,
+            (2, Some(control), None) => {
                 control.validate(self)?;
                 self.objective_revision > 0 && self.objective_revision < u64::MAX
+            }
+            (3, None, Some(stop)) => {
+                self.objective_revision == 1
+                    && stop.last_observation.is_none_or(|observation| {
+                        (1..self.max_iterations).contains(&observation.iteration)
+                            && observation.iteration <= self.iterations_completed
+                            && (observation.outcome == TaskListStopOutcome::Incomplete
+                                || (observation.iteration == self.iterations_completed
+                                    && self.iterations_started == self.iterations_completed))
+                            && (observation.outcome.failure().is_none()
+                                || matches!(
+                                    self.status,
+                                    LoopStatus::Failed
+                                        | LoopStatus::Cancelled
+                                        | LoopStatus::Stopped
+                                ))
+                    })
             }
             _ => false,
         };
@@ -182,13 +218,20 @@ impl LoopState {
             || self.rounds_started > self.max_total_rounds
             || self.rounds_started < self.iterations_started
             || (matches!(self.status, LoopStatus::Finalizing | LoopStatus::Completed)
-                && self.iterations_completed != self.max_iterations)
-            || (self.status == LoopStatus::Running
-                && self.iterations_completed == self.max_iterations)
+                && !self.reached_target())
+            || (self.status == LoopStatus::Running && self.reached_target())
         {
             return Err(invalid("malformed or unsupported persisted state"));
         }
         Ok(())
+    }
+
+    fn reached_target(&self) -> bool {
+        self.iterations_completed == self.max_iterations
+            || self
+                .task_list_stop
+                .and_then(|stop| stop.last_observation)
+                .is_some_and(|observation| observation.outcome == TaskListStopOutcome::Complete)
     }
 
     fn live(&self) -> bool {
@@ -530,6 +573,13 @@ pub(crate) async fn preflight(
         if counted.stop.is_cancelled() {
             return Err(invalid("the supplied generation was already stopped"));
         }
+        if counted.until_task_list_complete
+            && (config.storage.is_none() || config.persistence.is_none())
+        {
+            return Err(invalid(
+                "the Task list stop condition requires Session storage",
+            ));
+        }
         if config.skip_initial_user_message
             && !session.messages.last().is_some_and(|message| {
                 message.role == bamboo_agent_core::Role::User
@@ -570,7 +620,11 @@ pub(crate) async fn begin(
     )?;
     let generation = uuid::Uuid::new_v4().to_string();
     let state = LoopState {
-        schema_version: 1,
+        schema_version: if counted.until_task_list_complete {
+            3
+        } else {
+            1
+        },
         generation: generation.clone(),
         revision: 1,
         objective_revision: 1,
@@ -583,6 +637,7 @@ pub(crate) async fn begin(
         rounds_started: 0,
         status: LoopStatus::Running,
         control: None,
+        task_list_stop: counted.until_task_list_complete.then(TaskListStop::default),
     };
     if let Err(error) = checkpoint(session, config, state).await {
         // The generation exists in memory before its first save returns. Keep
@@ -740,6 +795,7 @@ pub(crate) async fn exhaust_budget(
 pub(crate) async fn terminal(
     session: &mut Session,
     config: &AgentLoopConfig,
+    cancel: &CancellationToken,
 ) -> Result<TerminalDecision, AgentError> {
     let Some(mut state) = active_state(session, config)? else {
         return Ok(TerminalDecision::Finalize);
@@ -760,14 +816,40 @@ pub(crate) async fn terminal(
         return Err(invalid("admitted objective revision changed"));
     }
     state.iterations_completed += 1;
-    let decision = if config
+    let counted = config
         .effective_counted_loop()
-        .expect("counted config")
-        .stop
-        .is_cancelled()
+        .expect("active state requires counted config");
+    let task_list_stop = state.task_list_stop.is_some();
+    let observation = if task_list_stop
+        && state.iterations_completed < state.max_iterations
+        && !counted.stop.is_cancelled()
     {
+        let storage = config
+            .storage
+            .as_deref()
+            .ok_or_else(|| invalid("the Task list stop condition requires Session storage"))?;
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(AgentError::Cancelled),
+            _ = counted.stop.cancelled() => None,
+            result = task_list_stop::observe(session, storage, state.iterations_completed) => Some(result),
+        }
+    } else {
+        None
+    };
+    // The Task read and cancellation can resolve in the same poll.
+    if task_list_stop && cancel.is_cancelled() {
+        return Err(AgentError::Cancelled);
+    }
+    if let (Some(stop), Some(observation)) = (&mut state.task_list_stop, observation) {
+        stop.last_observation = Some(observation);
+    }
+    let decision = if counted.stop.is_cancelled() {
         state.status = LoopStatus::Stopped;
-        TerminalDecision::Stop
+        Ok(TerminalDecision::Stop)
+    } else if let Some(reason) = observation.and_then(|observation| observation.outcome.failure()) {
+        state.status = LoopStatus::Failed;
+        Err(AgentError::Tool(format!("counted loop: {reason}")))
     } else if state.iterations_completed == state.max_iterations
         && state
             .control
@@ -779,15 +861,19 @@ pub(crate) async fn terminal(
             "runtime.completion_reason".into(),
             "loop_objective_unapplied_budget".into(),
         );
-        TerminalDecision::Stop
-    } else if state.iterations_completed == state.max_iterations {
+        Ok(TerminalDecision::Stop)
+    } else if state.reached_target() {
         state.status = LoopStatus::Finalizing;
-        TerminalDecision::Finalize
+        Ok(TerminalDecision::Finalize)
     } else {
-        TerminalDecision::Continue
+        Ok(TerminalDecision::Continue)
     };
-    checkpoint(session, config, state).await?;
-    Ok(decision)
+    let saved = checkpoint(session, config, state).await;
+    if task_list_stop && cancel.is_cancelled() {
+        return Err(AgentError::Cancelled);
+    }
+    saved?;
+    decision
 }
 
 /// Covers setup hooks, provider/tool errors, cancellation, and suspension as
@@ -838,7 +924,7 @@ pub(crate) async fn finish(
                     // Question/wait diagnostics do not imply target completion.
                     _ => LoopStatus::RecoveryUnsupported,
                 }
-            } else if state.iterations_completed == state.max_iterations {
+            } else if state.reached_target() {
                 LoopStatus::Completed
             } else {
                 LoopStatus::Failed
