@@ -77,6 +77,10 @@ publishing checkout, and builds each required platform binary once. Package the
 locked frontend and managed crates, then publish the original assets with the
 same version and tag. Do not run Unit/E2E or rebuild the frontend here.
 
+The workspace's standard `cargo build --release` uses `opt-level = "s"` to
+optimize executable size and `lto = "off"`. The native release builder uses this
+profile on every target and rejects compiler and profile overrides.
+
 Once the new workflow is installed, dispatch it from protected `dev` with the
 frozen source and the feature PR and CI run that accepted that source:
 
