@@ -107,9 +107,22 @@ pub(super) async fn file_version(_path: &Path) -> Option<FileVersion> {
     None
 }
 
-struct BoundedBytes {
+pub(super) struct BoundedBytes {
     bytes: Vec<u8>,
     limit: usize,
+}
+
+impl BoundedBytes {
+    pub(super) fn new(limit: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            limit,
+        }
+    }
+
+    pub(super) fn into_boxed_slice(self) -> Box<[u8]> {
+        self.bytes.into_boxed_slice()
+    }
 }
 
 impl Write for BoundedBytes {
@@ -144,15 +157,12 @@ impl CachedHistory {
         total_message_count: usize,
     ) -> Option<Self> {
         let authority = serde_json::to_vec(authority).ok()?.into_boxed_slice();
-        let mut encoded = BoundedBytes {
-            bytes: Vec::new(),
-            limit: MAX_SESSION_CACHE_BYTES.checked_sub(authority.len())?,
-        };
+        let mut encoded = BoundedBytes::new(MAX_SESSION_CACHE_BYTES.checked_sub(authority.len())?);
         serde_json::to_writer(&mut encoded, messages).ok()?;
         Some(Self {
             version,
             authority,
-            messages: encoded.bytes.into_boxed_slice(),
+            messages: encoded.into_boxed_slice(),
             total_message_count,
         })
     }
@@ -264,71 +274,111 @@ impl SessionStoreV2 {
         id: &str,
     ) -> io::Result<Option<SessionHistoryWindow>> {
         validate_session_id(id)?;
-        let _lifecycle = self.lock_session_lifecycle_shared().await?;
-        let _task = self.lock_runtime_task_sidecar_shared().await?;
-        // Unknown GET targets must not create persistent per-Session locks.
-        let Some(indexed_path) = self.session_json_path(id).await? else {
-            self.ensure_no_unindexed_root(id).await?;
-            return Ok(None);
-        };
-        let _writer = self.acquire_session_maintenance_lock(id).await?;
-        let Some(path) = self.session_json_path(id).await? else {
-            RECENT_HISTORY.put(&indexed_path, None);
-            self.ensure_no_unindexed_root(id).await?;
-            return Ok(None);
-        };
-        let version = file_version(&path).await;
-        if let Some(cached) = version.and_then(|version| RECENT_HISTORY.get(&path, version)) {
-            let main = cached.authority_session()?;
-            if !self.session_lifetime_is_live(&main).await? {
-                RECENT_HISTORY.put(&path, None);
+        let mut prefetched = None;
+        let mut waited_for_session = false;
+        loop {
+            let lifecycle = self.lock_session_lifecycle_shared().await?;
+            let task = self.lock_runtime_task_sidecar_shared().await?;
+            // Unknown GET targets must not create persistent per-Session locks.
+            let Some(indexed_path) = self.session_json_path(id).await? else {
+                self.ensure_no_unindexed_root(id).await?;
                 return Ok(None);
-            }
-            if let Some(runtime) = self.read_checked_runtime_sidecar(id, &main).await? {
-                // A filesystem replacement outside this Store's normal write path
-                // retires the projection even when the index row did not change.
-                if file_version(&path).await == version {
-                    return cached.window(runtime).map(Some);
+            };
+            let writer = match self.try_acquire_session_maintenance_lock(id).await {
+                Ok(guard) => guard,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock && !waited_for_session => {
+                    // An unrelated profile writer can proceed while we wait
+                    // for this Session. Reacquire in the normal lock order.
+                    drop((task, lifecycle));
+                    drop(self.acquire_session_maintenance_lock(id).await?);
+                    waited_for_session = true;
+                    continue;
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    // If another writer slipped in, retain the original FIFO
+                    // acquisition to make progress under sustained contention.
+                    self.acquire_session_maintenance_lock(id).await?
+                }
+                Err(error) => return Err(error),
+            };
+            let Some(path) = self.session_json_path(id).await? else {
+                RECENT_HISTORY.put(&indexed_path, None);
+                self.ensure_no_unindexed_root(id).await?;
+                return Ok(None);
+            };
+            let version = file_version(&path).await;
+            if let Some(cached) = version.and_then(|version| RECENT_HISTORY.get(&path, version)) {
+                let main = cached.authority_session()?;
+                if !self.session_lifetime_is_live(&main).await? {
+                    RECENT_HISTORY.put(&path, None);
+                    return Ok(None);
+                }
+                if let Some(runtime) = self.read_checked_runtime_sidecar(id, &main).await? {
+                    if file_version(&path).await == version {
+                        drop((writer, task, lifecycle));
+                        return cached.window(runtime).map(Some);
+                    }
                 }
             }
-        }
 
+            let loaded = match (version, prefetched.take()) {
+                (Some(version), None) => {
+                    // Deserialize the immutable file version away from all
+                    // authority gates. Recheck placement and the exact file
+                    // stamp under the original guards before using its bytes.
+                    drop((writer, task, lifecycle));
+                    let loaded = self.read_uncached_history_main(&path).await;
+                    prefetched = Some((path, version, loaded));
+                    continue;
+                }
+                (Some(version), Some((source_path, source_version, result)))
+                    if source_path == path && source_version == version =>
+                {
+                    result
+                }
+                // Replacement during the read, or an unavailable file stamp:
+                // finish with the original guarded path.
+                _ => self.read_uncached_history_main(&path).await,
+            };
+            let (main, authority) = match loaded {
+                Ok(result) => result,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    RECENT_HISTORY.put(&path, None);
+                    self.ensure_no_unindexed_root(id).await?;
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            };
+            let authority = authority.or_else(|| CompactMainAuthority::from_session(&main).ok());
+            let Some(session) = self.finish_session_read(id, main).await? else {
+                RECENT_HISTORY.put(&path, None);
+                return Ok(None);
+            };
+            drop((writer, task, lifecycle));
+            let window = SessionHistoryWindow::from_session(session, RECENT_HISTORY_MESSAGE_LIMIT);
+            if let (Some(version), Some(authority)) = (version, authority) {
+                let cached = CachedHistory::new(
+                    version,
+                    &authority,
+                    &window.messages,
+                    window.total_message_count,
+                );
+                if file_version(&path).await == Some(version) {
+                    RECENT_HISTORY.put(&path, cached);
+                }
+            }
+            return Ok(Some(window));
+        }
+    }
+
+    async fn read_uncached_history_main(
+        &self,
+        path: &Path,
+    ) -> io::Result<(Session, Option<CompactMainAuthority>)> {
         #[cfg(test)]
         self.recent_history_cold_reads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let (main, authority) = match Self::load_session_main_at(&path).await {
-            Ok(result) => result,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                RECENT_HISTORY.put(&path, None);
-                self.ensure_no_unindexed_root(id).await?;
-                return Ok(None);
-            }
-            Err(error) => return Err(error),
-        };
-        let authority = authority.or_else(|| CompactMainAuthority::from_session(&main).ok());
-        let Some(session) = self.finish_session_read(id, main).await? else {
-            RECENT_HISTORY.put(&path, None);
-            return Ok(None);
-        };
-        let window = SessionHistoryWindow::from_session(session, RECENT_HISTORY_MESSAGE_LIMIT);
-        let cached = if let Some(version) = version {
-            if file_version(&path).await == Some(version) {
-                authority.and_then(|authority| {
-                    CachedHistory::new(
-                        version,
-                        &authority,
-                        &window.messages,
-                        window.total_message_count,
-                    )
-                })
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        RECENT_HISTORY.put(&path, cached);
-        Ok(Some(window))
+        Self::load_session_main_at(path).await
     }
 }
 
@@ -339,6 +389,46 @@ mod tests {
     use bamboo_domain::storage::Storage;
 
     use super::*;
+
+    #[tokio::test]
+    async fn recent_history_leaves_profile_gate_free_while_waiting_for_a_session() -> io::Result<()>
+    {
+        use std::time::Duration;
+
+        let home = tempfile::tempdir()?;
+        let store = Arc::new(SessionStoreV2::new(home.path().to_path_buf()).await?);
+        let id = "busy-recent-history";
+        let mut session = Session::new(id, "model");
+        session.add_message(Message::user("before"));
+        store.save_session(&session).await?;
+        let held = store.acquire_session_maintenance_lock(id).await?;
+        let queue = store.session_write_locks.get(id).unwrap().value().clone();
+        let held_refs = Arc::strong_count(&queue);
+        let reader = tokio::spawn({
+            let store = store.clone();
+            async move { store.load_recent_session_history(id).await }
+        });
+        let deadline = Duration::from_secs(3);
+        tokio::time::timeout(deadline, async {
+            while Arc::strong_count(&queue) <= held_refs {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("recent reader reached the contended Session");
+
+        tokio::time::timeout(
+            deadline,
+            store.save_session(&Session::new("independent-root-birth", "model")),
+        )
+        .await
+        .expect("an unrelated Root can acquire its exclusive lifecycle gate")?;
+        assert!(!reader.is_finished());
+        drop(held);
+        let window = reader.await.unwrap()?.unwrap();
+        assert_eq!(window.messages[0].content, "before");
+        Ok(())
+    }
 
     #[tokio::test]
     async fn recent_history_uses_durable_saves_and_invalidates_across_stores() -> io::Result<()> {

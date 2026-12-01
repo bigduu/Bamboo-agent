@@ -135,7 +135,26 @@ pub async fn get_session(
             // Load the authoritative session once for both its ETag and the
             // public-safe active Workflow identity. The index deliberately
             // does not mirror this richer lifecycle object.
-            let durable_session = match state.storage.load_session(&session_id).await {
+            let read_status = async {
+                let status = state.storage.load_session_status(&session_id).await?;
+                // Interrupted-resume eligibility inspects the actual transcript
+                // and tool chains. Ordinary detail reads only need control fields.
+                if !is_running
+                    && running_child_count == 0
+                    && status.as_ref().is_some_and(|session| {
+                        crate::skill_runtime::registered_main(session)
+                            && matches!(
+                                session.last_run_status().as_deref(),
+                                Some("running" | "error" | "failed" | "timeout" | "cancelled")
+                            )
+                    })
+                {
+                    state.storage.load_session(&session_id).await
+                } else {
+                    Ok(status)
+                }
+            };
+            let durable_session = match read_status.await {
                 Ok(Some(session)) => session,
                 Ok(None) => {
                     tracing::warn!(
