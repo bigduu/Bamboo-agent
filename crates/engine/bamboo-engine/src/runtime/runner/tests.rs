@@ -2455,7 +2455,9 @@ async fn suspended_session_resume_uses_a_new_metric_round_and_preserves_tool_lin
 #[tokio::test]
 async fn synthetic_provider_usage_reaches_read_only_hook_and_same_local_span() {
     use bamboo_agent_core::AgentHook;
-    use bamboo_domain::{AgentHookPoint, HookPayload, HookResult, ModelCallStatus};
+    use bamboo_domain::{AgentHookPoint, HookPayload, HookResult, ModelCallStatus, Storage};
+    use bamboo_storage::{LockedSessionStore, SessionStoreV2};
+
     struct Capture {
         sender: mpsc::UnboundedSender<bamboo_domain::ModelCallUsage>,
         birth: chrono::DateTime<Utc>,
@@ -2486,20 +2488,23 @@ async fn synthetic_provider_usage_reaches_read_only_hook_and_same_local_span() {
     let trace = bamboo_infrastructure::telemetry::test_support::LocalTraceTest::isolated();
     let mut session = Session::new("synthetic-usage-hook", "synthetic-model");
     let birth = session.created_at;
+    let data = tempfile::tempdir().unwrap();
+    let store = Arc::new(SessionStoreV2::new(data.path().to_owned()).await.unwrap());
+    store.save_session(&session).await.unwrap();
+    let repository = Arc::new(crate::session_repository::SessionRepository::new(
+        Arc::default(),
+        store.clone(),
+        Arc::new(LockedSessionStore::new(store)),
+    ));
     let (observed_tx, mut observed_rx) = mpsc::unbounded_channel();
     let mut hooks = crate::runtime::hooks::HookRunner::new();
     hooks.register(Arc::new(Capture {
         sender: observed_tx,
         birth,
     }));
-    let config = AgentLoopConfig {
-        hook_runner: Arc::new(hooks),
-        model_name: Some("synthetic-model".into()),
-        system_prompt: Some("synthetic system prompt".into()),
-        ..Default::default()
-    };
-    let provider = Arc::new(MetricsQueueProvider {
-        queue: Mutex::new(vec![vec![
+    let hooks = Arc::new(hooks);
+    let response = || {
+        vec![
             Ok(LLMChunk::ProviderUsage {
                 input_tokens: Some(100),
                 output_tokens: Some(20),
@@ -2511,53 +2516,93 @@ async fn synthetic_provider_usage_reaches_read_only_hook_and_same_local_span() {
             }),
             Ok(LLMChunk::Token("synthetic answer".into())),
             Ok(LLMChunk::Done),
-        ]]),
+        ]
+    };
+    let provider = Arc::new(MetricsQueueProvider {
+        queue: Mutex::new(vec![response(), response()]),
         requested_messages: Mutex::new(Vec::new()),
     });
     let tools: Arc<dyn bamboo_agent_core::tools::ToolExecutor> =
         Arc::new(bamboo_tools::BuiltinToolExecutor::new());
-    let (events, _receiver) = mpsc::channel(128);
-    trace
-        .scope(super::run_agent_loop_with_config(
-            &mut session,
-            "PRIVATE_PROMPT_SENTINEL".into(),
-            events,
-            provider,
-            tools,
-            CancellationToken::new(),
-            config,
-        ))
-        .await
-        .expect("observer abort cannot reject the model call");
-    let event = tokio::time::timeout(std::time::Duration::from_secs(2), observed_rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(event.status, ModelCallStatus::Success);
-    let usage = event.usage.unwrap();
-    assert_eq!(usage.cache_read_input_tokens, Some(0));
-    assert_eq!(usage.cache_creation_input_tokens, None);
-    assert_eq!(usage.cache_write_input_tokens, Some(12));
-    assert_eq!(usage.reasoning_tokens, Some(3));
+    let mut observations = Vec::new();
+    for turn in 1..=2 {
+        let (events, _receiver) = mpsc::channel(128);
+        let config = AgentLoopConfig {
+            hook_runner: hooks.clone(),
+            model_name: Some("synthetic-model".into()),
+            system_prompt: Some("synthetic system prompt".into()),
+            persistence: Some(repository.clone()),
+            ..Default::default()
+        };
+        trace
+            .scope(super::run_agent_loop_with_config(
+                &mut session,
+                format!("PRIVATE_PROMPT_SENTINEL {turn}"),
+                events,
+                provider.clone(),
+                tools.clone(),
+                CancellationToken::new(),
+                config,
+            ))
+            .await
+            .expect("observer abort cannot reject the model call");
+        let event = tokio::time::timeout(std::time::Duration::from_secs(2), observed_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.status, ModelCallStatus::Success);
+        let usage = event.usage.as_ref().unwrap();
+        assert_eq!(usage.cache_read_input_tokens, Some(0));
+        assert_eq!(usage.cache_creation_input_tokens, None);
+        assert_eq!(usage.cache_write_input_tokens, Some(12));
+        assert_eq!(usage.reasoning_tokens, Some(3));
+        let detail = trace
+            .store
+            .detail(&session.id, birth, event.trace_id.as_deref().unwrap())
+            .unwrap();
+        let span = detail
+            .spans
+            .iter()
+            .find(|span| span.span_id == event.span_id.as_deref().unwrap())
+            .unwrap();
+        assert_eq!(span.call_id.as_deref(), Some(event.call_id.as_str()));
+        assert_eq!(span.usage.as_ref(), Some(usage));
+        assert!(span.performance.contains_key("model_first_text_us"));
+        assert!(!span.performance.contains_key("token_cache_process_hits"));
+        assert!(!span.performance.contains_key("token_cache_process_misses"));
+        assert!(!span.performance.contains_key("token_cache_process_entries"));
+        assert!(!serde_json::to_string(&detail)
+            .unwrap()
+            .contains("PRIVATE_PROMPT_SENTINEL"));
+        observations.push(event);
+    }
     let page = trace.store.page(&session.id, birth, 10, None);
-    let trace_id = event.trace_id.unwrap();
-    assert_eq!(page.traces.len(), 1);
-    assert_eq!(page.traces[0].trace_id, trace_id);
-    let detail = trace.store.detail(&session.id, birth, &trace_id).unwrap();
-    let span = detail
-        .spans
-        .iter()
-        .find(|span| span.span_id == event.span_id.as_deref().unwrap())
-        .unwrap();
-    assert_eq!(span.call_id.as_deref(), Some(event.call_id.as_str()));
-    assert_eq!(span.usage.as_ref(), Some(&usage));
-    assert!(span.performance.contains_key("model_first_text_us"));
-    assert!(!span.performance.contains_key("token_cache_process_hits"));
-    assert!(!span.performance.contains_key("token_cache_process_misses"));
-    assert!(!span.performance.contains_key("token_cache_process_entries"));
-    assert!(!serde_json::to_string(&detail)
-        .unwrap()
-        .contains("PRIVATE_PROMPT_SENTINEL"));
+    assert_eq!(page.traces.len(), 2);
+    assert_ne!(observations[0].call_id, observations[1].call_id);
+    if cfg!(any(debug_assertions, feature = "token-usage-log")) {
+        let path = data
+            .path()
+            .join("sessions")
+            .join(&session.id)
+            .join("token-usage.jsonl");
+        let journal = tokio::fs::read_to_string(path).await.unwrap();
+        assert!(!journal.contains("PRIVATE_PROMPT_SENTINEL"));
+        let rows: Vec<serde_json::Value> = journal
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), observations.len());
+        for (row, event) in rows.iter().zip(observations) {
+            assert_eq!(row["session_id"], session.id);
+            assert_eq!(row["output_tokens"], 20);
+            assert_eq!(row["cache_read_input_tokens"], 0);
+            assert_eq!(
+                row.get("model_call")
+                    .expect("journal row should carry the versioned model observation"),
+                &serde_json::to_value(event).unwrap(),
+            );
+        }
+    }
 }
 
 #[tokio::test]

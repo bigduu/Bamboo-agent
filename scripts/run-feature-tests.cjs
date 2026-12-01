@@ -362,7 +362,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // existing default package builds and additive case owners.
 // #3428 keeps the transcript sampling cases in default Storage (packages-0).
 // The registered metrics route stays in the default Server server-other owner.
-const FEATURE_SOURCE_SHA256 = "6a7731e2d5606c565145e125eaaf16faeb03029fab4cfecd9222ba8cd69fe45b";
+// #3430 extends a default Engine (packages-3) test to verify the usage
+// journal under its existing debug or explicit token-usage-log gate.
+const FEATURE_SOURCE_SHA256 = "e0a84253adbc4b90a378f96761787b9fc87af435d9c2348ce822564e02693895";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
