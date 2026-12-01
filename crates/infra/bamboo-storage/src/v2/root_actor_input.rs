@@ -76,6 +76,37 @@ fn input_claim_error(error: SessionInboxError) -> io::Error {
     }
 }
 
+/// Preserve only Workspace proofs tied to retained canonical Run facts.
+pub(super) fn retain_managed_workspace_bindings(
+    candidate: &mut Session,
+    durable: Option<&Session>,
+) {
+    use bamboo_domain::session::{managed_workspace_binding_key, MANAGED_WORKSPACE_BINDING_PREFIX};
+
+    if candidate.kind != SessionKind::Root {
+        return;
+    }
+    candidate
+        .metadata
+        .retain(|key, _| !key.starts_with(MANAGED_WORKSPACE_BINDING_PREFIX));
+    let Some(durable) = durable else { return };
+    let Some(outcomes) = durable
+        .runtime_metadata
+        .as_ref()
+        .and_then(|metadata| metadata.supervised_root_outcomes.as_ref())
+    else {
+        return;
+    };
+    for fact in &outcomes.facts {
+        if let Some(digest) = fact.assigned_workspace_digest(durable) {
+            candidate.metadata.insert(
+                managed_workspace_binding_key(&fact.run_id),
+                digest.to_owned(),
+            );
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct RootActorInputProof {
     root: RootActorWriteProof,
@@ -120,7 +151,10 @@ impl RootActorInputProof {
         &self,
         durable: &Session,
         runtime: Option<&Session>,
-    ) -> io::Result<Option<bamboo_domain::SupervisedRootOutcomes>> {
+    ) -> io::Result<(
+        Option<bamboo_domain::SupervisedRootOutcomes>,
+        Option<String>,
+    )> {
         self.root.validate_deadline(self.claim.lease.expires_at)?;
         let (envelope, intent, message_policy) = self
             .inbox
@@ -174,7 +208,7 @@ impl RootActorInputProof {
             .as_ref()
             .and_then(|metadata| metadata.supervised_root_outcomes.clone());
         if previous.is_none() && origin.is_none() {
-            return Ok(None);
+            return Ok((None, None));
         }
         let owner = self.root.owner();
         let mut outcomes = match previous {
@@ -216,9 +250,17 @@ impl RootActorInputProof {
                         .mark_predecessor_interrupted(&owner.fence, reset.as_deref())
                         .map_err(conflict)?;
                 }
-                return Ok(Some(outcomes));
+                return Ok((Some(outcomes), None));
             }
         }
+        let first_managed_input = origin.is_some()
+            && !outcomes.facts.last().is_some_and(|fact| {
+                fact.run_id == owner.fence.run_id
+                    && fact
+                        .inputs
+                        .iter()
+                        .any(|input| input.supervisor_origin.is_some())
+            });
         if outcomes
             .facts
             .last()
@@ -234,7 +276,7 @@ impl RootActorInputProof {
                 .reserve(&owner.fence, reset.as_deref())
                 .map_err(conflict)?;
         }
-        outcomes
+        let recorded = outcomes
             .record_input(
                 &owner.fence,
                 bamboo_domain::SupervisedRootOutcomeInput {
@@ -244,7 +286,12 @@ impl RootActorInputProof {
                 },
             )
             .map_err(conflict)?;
-        Ok(Some(outcomes))
+        let workspace_binding = if first_managed_input && recorded {
+            bamboo_domain::session::managed_workspace_binding_digest(durable)
+        } else {
+            None
+        };
+        Ok((Some(outcomes), workspace_binding))
     }
 }
 

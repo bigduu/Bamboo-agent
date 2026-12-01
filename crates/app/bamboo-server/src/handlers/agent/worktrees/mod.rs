@@ -3,6 +3,8 @@ mod forge;
 mod git;
 mod merge_state;
 
+pub(crate) use git::committed_file_presence;
+
 use crate::app_state::{AppState, ConfigUpdateEffects};
 use crate::error::AppError;
 use actix_web::{web, HttpResponse};

@@ -808,6 +808,8 @@ pub(crate) fn runtime_sidecar_snapshot(session: &Session) -> Session {
         // leading runtime sidecar cannot prove the final Main was committed.
         metadata.supervised_root_outcomes = None;
     }
+    // Workspace bindings share the same Main boundary as the managed inputs.
+    root_actor_input::retain_managed_workspace_bindings(&mut snapshot, None);
     snapshot
 }
 
@@ -846,6 +848,7 @@ fn overlay_runtime_sidecar(main: Session, sidecar: Option<Session>) -> Session {
                 }
             }
             retain_side_chat_clear_epoch(&main, &mut side);
+            root_actor_input::retain_managed_workspace_bindings(&mut side, Some(&main));
             let admission = main
                 .runtime_metadata
                 .as_ref()
@@ -8712,6 +8715,10 @@ impl SessionStoreV2 {
             Err(error) => return Err(error),
         };
 
+        root_actor_input::retain_managed_workspace_bindings(
+            &mut normalized,
+            previous_main.as_ref(),
+        );
         if let Some(previous) = previous_main.as_ref() {
             retain_side_chat_clear_epoch(previous, &mut normalized);
             let key = bamboo_domain::session::PACED_LOOP_OUTCOME_METADATA_KEY;
@@ -8806,7 +8813,7 @@ impl SessionStoreV2 {
                     ),
                 )
             })?;
-            let mut outcomes = if let Some(input) = guards.input.clone() {
+            let (mut outcomes, workspace_binding) = if let Some(input) = guards.input.clone() {
                 let durable = durable.clone();
                 let runtime = previous_sidecar.clone();
                 Self::default_writer_job(guards, move || {
@@ -8814,7 +8821,7 @@ impl SessionStoreV2 {
                 })
                 .await?
             } else {
-                durable_outcomes.cloned()
+                (durable_outcomes.cloned(), None)
             };
             if guards.input.is_none() {
                 if let (Some(outcomes), Some(response)) = (
@@ -8847,7 +8854,10 @@ impl SessionStoreV2 {
                     )
                     .map_err(io::Error::other)?;
             }
-            let current = if incoming_outcomes != outcomes.as_ref() || durable_outcomes.is_some() {
+            let current = if incoming_outcomes != outcomes.as_ref()
+                || durable_outcomes.is_some()
+                || workspace_binding.is_some()
+            {
                 let mut current = session.clone();
                 if let Some(durable_outcomes) = durable_outcomes {
                     rebase_supervised_input_transcript(&mut current, durable, durable_outcomes)?;
@@ -8934,6 +8944,12 @@ impl SessionStoreV2 {
                 }
             }
             if let Some(mut current) = current {
+                if let Some(binding) = workspace_binding {
+                    let key = bamboo_domain::session::managed_workspace_binding_key(
+                        &root_actor.owner().fence.run_id,
+                    );
+                    current.metadata.insert(key, binding);
+                }
                 if let Some(outcomes) = outcomes {
                     current
                         .runtime_metadata

@@ -22,6 +22,21 @@ pub struct ManagedOutcomeTarget {
 
 #[async_trait]
 pub trait SupervisedRootRunPort: Send + Sync {
+    fn supports_delivery_verification(&self) -> bool {
+        false
+    }
+
+    async fn verify_delivery(
+        &self,
+        _caller: &SessionCallerReference,
+        _target: &SupervisorCurrentUserTarget,
+        _expected_run_id: &str,
+    ) -> Result<ToolResult, ToolError> {
+        Err(ToolError::Execution(
+            "managed_delivery_verification_unavailable".into(),
+        ))
+    }
+
     async fn observe_run(
         &self,
         caller: &SessionCallerReference,
