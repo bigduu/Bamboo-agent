@@ -3,6 +3,8 @@
 //! These traits define the boundary between the domain layer and storage
 //! implementations. Concrete implementations live in infrastructure crates.
 
+use std::collections::HashSet;
+
 use crate::session::types::Session;
 use crate::session::{RootModeOperationDecision, RootModeOperationRequest};
 use crate::{
@@ -1215,6 +1217,22 @@ pub trait Storage: Send + Sync {
     ) -> std::io::Result<Vec<(String, Option<String>)>> {
         let _ = parent_session_id;
         Ok(Vec::new())
+    }
+
+    /// Read the indexed statuses of the requested direct Children.
+    /// The default filters the existing parent-scoped list.
+    async fn list_child_run_statuses_for_ids(
+        &self,
+        parent_session_id: &str,
+        child_session_ids: &[String],
+    ) -> std::io::Result<Vec<(String, Option<String>)>> {
+        if child_session_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let requested: HashSet<_> = child_session_ids.iter().map(String::as_str).collect();
+        let mut statuses = self.list_child_run_statuses(parent_session_id).await?;
+        statuses.retain(|(id, _)| requested.contains(id.as_str()));
+        Ok(statuses)
     }
 
     /// List `(session_id, parent_session_id)` for every session whose
