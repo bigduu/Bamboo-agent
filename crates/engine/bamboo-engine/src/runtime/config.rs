@@ -1025,10 +1025,10 @@ pub struct AgentLoopConfig {
     /// configuration resolves to the legacy summary behavior.
     pub(crate) context_management: bamboo_config::ContextManagementConfig,
     pub(crate) context_compactions: Option<super::context_compaction::ContextCompactions>,
-    /// The last completed automatic attempt that could not meet its target.
-    /// Each Run starts with an empty record.
-    pub(crate) rejected_automatic_message_summary:
-        parking_lot::Mutex<Option<super::context_compaction::AutomaticMessageSummaryAttempt>>,
+    /// Most recent automatic summary that timed out during generation or
+    /// returned a summary above its archive target. Each Run starts empty.
+    pub(crate) automatic_message_summary_no_progress:
+        parking_lot::Mutex<Option<super::context_compaction::AutomaticMessageSummaryNoProgress>>,
     /// Safe request ceiling as a percentage of the selected summarization
     /// model's context window.
     pub(crate) summary_safe_window_percent: u8,
@@ -1246,7 +1246,7 @@ impl Default for AgentLoopConfig {
             summary_target_ratio: 0.20,
             context_management: bamboo_config::ContextManagementConfig::default(),
             context_compactions: None,
-            rejected_automatic_message_summary: Default::default(),
+            automatic_message_summary_no_progress: Default::default(),
             summary_safe_window_percent: 80,
             summarization_model_name: None,
             background_model_provider: None,

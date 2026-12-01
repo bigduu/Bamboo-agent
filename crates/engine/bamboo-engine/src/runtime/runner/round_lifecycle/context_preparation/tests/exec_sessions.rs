@@ -415,6 +415,7 @@ async fn exec_handles_survive_both_summary_strategies_and_reach_actual_provider(
                 None,
                 None,
                 None,
+                &Default::default(),
             )
             .await
             .unwrap());

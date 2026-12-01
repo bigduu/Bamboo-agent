@@ -26,6 +26,11 @@ impl AutomaticMessageSummaryAttempt {
     }
 }
 
+pub(crate) enum AutomaticMessageSummaryNoProgress {
+    AboveTarget(AutomaticMessageSummaryAttempt),
+    TimedOut(AutomaticMessageSummaryAttempt),
+}
+
 #[derive(Clone, Copy, Serialize)]
 #[serde(tag = "phase", rename_all = "snake_case")]
 pub(crate) enum CompactionPhase {
