@@ -357,11 +357,16 @@ the unpacked original assets against their approved release identities.
 The `verify` operation packs and verifies all eleven archives without publishing.
 The `stage` and `publish` operations retain the same archives and a receipt
 with their SHA-256 and npm integrity. The upload jobs recheck those archive
-hashes. The publish job first confirms all ten exact platform versions and
-integrities, then publishes the launcher. For an absent version it attempts
-one upload and checks the registry every 15 seconds for up to 30 minutes,
-including when the upload result is uncertain. An existing version must match
-the prepared integrity. A conflict stops publication.
+hashes. Direct OIDC publication restores the archive set once and processes
+the ten platform packages with up to four concurrent workers. Each worker
+checks its package independently. The launcher publishes after all ten exact
+platform versions and integrities pass. Separate releases queue in the
+publication workflow to serialize updates to `latest`.
+
+For an absent version the publisher attempts one upload and checks the
+registry every 15 seconds for up to 30 minutes, including when the upload
+result is uncertain. An existing version must match the prepared integrity.
+A failed platform check fails the job and blocks the launcher.
 
 If the wait expires, inspect the exact public version before retrying. A
 matching public version completes verification and needs no further upload.

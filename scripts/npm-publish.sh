@@ -23,9 +23,7 @@ jq -e --argjson expected "$expected" '
     (.sha256 | test("^[0-9a-f]{64}$")) and (.integrity | test("^sha512-[A-Za-z0-9+/]{86}==$")))
 ' receipt.json > /dev/null
 jq -r '.packages[] | "\(.sha256)  \(.filename)"' receipt.json | sha256sum -c -
-version="$(jq -er .version receipt.json)"
-response="$(mktemp)"
-trap 'rm -f "$response"' EXIT
+release_version="$(jq -er .version receipt.json)"
 
 registry_status() {
   curl -q --silent --show-error --max-time 10 --header 'Cache-Control: no-cache' \
@@ -42,8 +40,6 @@ verify_response() {
 }
 
 check_registry() {
-  package_version="$package@$version"
-  registry_url="https://registry.npmjs.org/@bigduu%2f${package#@bigduu/}/$version"
   status="$(registry_status)" || status=unavailable
   case "$status" in
     200) verify_response ;;
@@ -73,30 +69,51 @@ wait_for_registry() {
   done
 }
 
-# Detect an immutable launcher conflict before creating any platform versions.
-IFS=$'\t' read -r package integrity < <(jq -r '.packages[-1] | [.name, .integrity] | @tsv' receipt.json)
-check_registry
+publish_package() (
+  local action="$1" version="$2" package="$3" tarball="$4" integrity="$5"
+  local package_version="$package@$version"
+  local registry_url="https://registry.npmjs.org/@bigduu%2f${package#@bigduu/}/$version"
+  local response status
+  response="$(mktemp)"
+  trap 'rm -f "$response"' EXIT
 
-while IFS=$'\t' read -r package tarball integrity; do
-  if [[ "$mode" == stage && "$package" == "$launcher" ]]; then
-    continue
-  fi
   check_registry
+  if [[ "$action" == preflight ]]; then
+    return 0
+  fi
   if [[ "$status" == 200 ]]; then
     echo "Skipping upload for existing $package_version"
-    continue
+    return 0
   fi
-
-  if [[ "$mode" == stage ]]; then
+  if [[ "$action" == stage ]]; then
     npm stage publish "./$tarball" --access public --tag latest --ignore-scripts --fetch-retries=0 --json
-    continue
+    return
   fi
-  if [[ "$mode" == publish || "$package" == "$launcher" ]]; then
+  if [[ "$action" == publish ]]; then
+    echo "Publishing $package_version to npm"
     if ! npm publish "./$tarball" --access public --tag latest --provenance --ignore-scripts --fetch-retries=0; then
-      echo "Checking the exact registry version after the publish error"
+      echo "Checking $package_version on npm after the publish error"
     fi
   else
     echo "Approve the staged $package_version on npm to continue"
   fi
   wait_for_registry
-done < <(jq -r '.packages[] | [.name, .filename, .integrity] | @tsv' receipt.json)
+)
+
+# Detect an immutable launcher conflict before creating any platform versions.
+IFS=$'\t' read -r launcher_tarball launcher_integrity < <(jq -r '.packages[-1] | [.filename, .integrity] | @tsv' receipt.json)
+publish_package preflight "$release_version" "$launcher" "$launcher_tarball" "$launcher_integrity"
+
+if [[ "$mode" == publish ]]; then
+  export -f registry_status verify_response check_registry wait_for_registry publish_package
+  jq -j '.packages[:-1][] | [.name, .filename, .integrity] | join("\u0000") + "\u0000"' receipt.json |
+    xargs -0 -n 3 -P 4 bash -euo pipefail -c 'publish_package "$@"' _ publish "$release_version" || exit 1
+else
+  while IFS=$'\t' read -r package tarball integrity; do
+    publish_package "$mode" "$release_version" "$package" "$tarball" "$integrity"
+  done < <(jq -r '.packages[:-1][] | [.name, .filename, .integrity] | @tsv' receipt.json)
+fi
+
+if [[ "$mode" != stage ]]; then
+  publish_package publish "$release_version" "$launcher" "$launcher_tarball" "$launcher_integrity"
+fi
