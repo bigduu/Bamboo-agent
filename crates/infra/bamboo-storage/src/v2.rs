@@ -2314,15 +2314,17 @@ impl SessionStoreV2 {
                 .await?;
             storage.reconcile_root_revocations().await?;
         } else {
-            let locations = storage
-                .index
-                .read()
-                .await
-                .sessions
-                .values()
-                .cloned()
-                .collect();
-            storage.hydrate_index_projections(locations).await;
+            let (first, second) = {
+                let index = storage.index.read().await;
+                let mut locations = index.sessions.values().cloned();
+                let first = locations.by_ref().take(index.sessions.len() / 2).collect();
+                (first, locations.collect())
+            };
+            // Limit the number of in-flight full Main reads before returning the Store.
+            tokio::join!(
+                storage.hydrate_index_projections(first),
+                storage.hydrate_index_projections(second),
+            );
         }
 
         if needs_rebuild || !fs::try_exists(&storage.index_path).await? {
