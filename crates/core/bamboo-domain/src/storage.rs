@@ -1062,6 +1062,13 @@ pub trait Storage: Send + Sync {
     /// Loads a session by ID, returns None if not found.
     async fn load_session(&self, session_id: &str) -> std::io::Result<Option<Session>>;
 
+    /// Observe durable control fields without requiring an in-memory transcript.
+    /// The result may omit messages and provider transcript groups. It must
+    /// never be used to save or admit a run on the Session.
+    async fn load_session_status(&self, session_id: &str) -> std::io::Result<Option<Session>> {
+        self.load_session(session_id).await
+    }
+
     /// Read the newest committed visible messages. A storage adapter may keep
     /// this bounded projection in memory after verifying its canonical source.
     async fn load_recent_session_history(

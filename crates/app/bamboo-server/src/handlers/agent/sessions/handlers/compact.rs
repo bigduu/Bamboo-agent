@@ -35,9 +35,13 @@ pub async fn get_session_compaction(
     // Take the live observation first. Reading disk second also covers a commit
     // completed between the two reads.
     let active = state.agent.context_compaction_progress(&id);
-    let Some(session) = state.storage.load_session(&id).await.map_err(|error| {
-        json_internal_server_error(format!("Could not load the Session: {error}"))
-    })?
+    let Some(session) = state
+        .storage
+        .load_session_status(&id)
+        .await
+        .map_err(|error| {
+            json_internal_server_error(format!("Could not load the Session: {error}"))
+        })?
     else {
         return Ok(not_found());
     };

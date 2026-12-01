@@ -107,9 +107,22 @@ pub(super) async fn file_version(_path: &Path) -> Option<FileVersion> {
     None
 }
 
-struct BoundedBytes {
+pub(super) struct BoundedBytes {
     bytes: Vec<u8>,
     limit: usize,
+}
+
+impl BoundedBytes {
+    pub(super) fn new(limit: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            limit,
+        }
+    }
+
+    pub(super) fn into_boxed_slice(self) -> Box<[u8]> {
+        self.bytes.into_boxed_slice()
+    }
 }
 
 impl Write for BoundedBytes {
@@ -144,15 +157,12 @@ impl CachedHistory {
         total_message_count: usize,
     ) -> Option<Self> {
         let authority = serde_json::to_vec(authority).ok()?.into_boxed_slice();
-        let mut encoded = BoundedBytes {
-            bytes: Vec::new(),
-            limit: MAX_SESSION_CACHE_BYTES.checked_sub(authority.len())?,
-        };
+        let mut encoded = BoundedBytes::new(MAX_SESSION_CACHE_BYTES.checked_sub(authority.len())?);
         serde_json::to_writer(&mut encoded, messages).ok()?;
         Some(Self {
             version,
             authority,
-            messages: encoded.bytes.into_boxed_slice(),
+            messages: encoded.into_boxed_slice(),
             total_message_count,
         })
     }
