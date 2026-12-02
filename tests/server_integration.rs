@@ -461,8 +461,8 @@ mod startup_access_password {
                     &mut master,
                     &mut terminal,
                     std::ptr::null_mut(),
-                    std::ptr::null(),
-                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
                 ),
                 0
             );
@@ -472,7 +472,8 @@ mod startup_access_password {
                 libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK),
                 0
             );
-            (AsyncFd::new(master).unwrap(), terminal)
+            // SAFETY: The file owns the descriptor for the full registration.
+            (AsyncFd::register(master).unwrap(), terminal)
         };
         let original_mode = terminal_mode(&terminal);
         let (mut command, _) = command(temp.path());
