@@ -1494,6 +1494,159 @@ async fn mock_responses_provider_captures_four_exact_prefix_final_bodies() {
 }
 
 #[tokio::test]
+async fn openai_responses_wire_caches_growing_engine_history_with_compatibility_controls() {
+    use bamboo_config::{
+        BodyPatch, BodyPatchOp, PatchValue, RequestOverridesConfig, RequestScopeOverride,
+    };
+    use bamboo_llm::providers::OpenAIProvider;
+    use serde_json::{json, Value};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let _env_lock = isolate_prompt_safe_env_cache();
+    for (model, compatibility_controls, override_mode, expected_mode) in [
+        ("gpt-5.6-sol", true, None, Some("implicit")),
+        ("gpt-5.6-sol", false, None, None),
+        ("gpt-5.4", true, None, None),
+        ("gpt-5.6-sol", true, Some("explicit"), Some("explicit")),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                concat!(
+                    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"fixture reply\"}\n\n",
+                    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_fixture\"}}\n\n",
+                ),
+                "text/event-stream",
+            ))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let overrides = override_mode.map(|mode| RequestOverridesConfig {
+            common: RequestScopeOverride {
+                body_patch: vec![BodyPatch {
+                    path: "prompt_cache_options.mode".into(),
+                    op: BodyPatchOp::Set,
+                    value: Some(PatchValue::Json(json!(mode))),
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let llm: Arc<dyn LLMProvider> = Arc::new(
+            OpenAIProvider::new("fixture-key")
+                .with_base_url(server.uri())
+                .with_responses_only_models(vec![model.into()])
+                .with_explicit_prompt_cache(compatibility_controls)
+                .with_request_overrides(overrides),
+        );
+        let mut config = test_config("Stable system identity");
+        config.provider_type = Some("openai".into());
+        config.mcp_tool_guidance = Some("FIXED_GUIDE_CACHE_FIXTURE".into());
+        let tools = [ToolSchema {
+            schema_type: "function".into(),
+            function: FunctionSchema {
+                name: "lookup".into(),
+                description: "Look up a fixture value".into(),
+                parameters: json!({"type": "object"}),
+            },
+        }];
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let frame = LlmStreamFrame {
+            event_tx: &event_tx,
+            cancel_token: &CancellationToken::new(),
+            session_id: "responses-history-cache",
+            model,
+            provider_name: Some("local-openai-fixture"),
+            provider_type: Some("openai"),
+            reasoning_effort: None,
+            output_limit_recovery: None,
+            budget: &TokenBudget::new(400_000, 128, Default::default()),
+            observation_progress_hint: None,
+            prompt_memory_exposure: None,
+        };
+        let mut session = Session::new(frame.session_id, frame.model);
+        session.add_message(Message::user("cache fixture conversation ".repeat(1_500)));
+        for step in 0..2 {
+            if step == 1 {
+                session.add_message(Message::assistant(
+                    "Looking up the requested value.",
+                    Some(vec![ToolCall {
+                        id: "call_history_fixture".into(),
+                        tool_type: "function".into(),
+                        function: FunctionCall {
+                            name: "lookup".into(),
+                            arguments: "{}".into(),
+                        },
+                    }]),
+                ));
+                session.add_message(Message::tool_result(
+                    "call_history_fixture",
+                    "APPENDED_TOOL_RESULT",
+                ));
+            }
+            let prepared = PreparedContext {
+                messages: session.messages.clone(),
+                token_usage: usage(0, 22),
+                truncation_occurred: false,
+                segments_removed: 0,
+                compressed_message_ids: Vec::new(),
+                prompt_cached_tool_outputs: 0,
+                prompt_cached_tool_tokens_saved: 0,
+            };
+            execute_llm_stream(&mut session, &config, &llm, &prepared, &tools, &frame)
+                .await
+                .expect("dispatch fixture through the OpenAI Responses route");
+        }
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        let first: Value = requests[0].body_json().unwrap();
+        let second: Value = requests[1].body_json().unwrap();
+        let first_input = first["input"].as_array().unwrap();
+        let second_input = second["input"].as_array().unwrap();
+        assert_eq!(first["instructions"], second["instructions"]);
+        assert_eq!(first["tools"], second["tools"]);
+        assert!(second_input.starts_with(first_input));
+        assert!(
+            second_input[first_input.len()..].iter().any(|item| {
+                item["type"] == "function_call_output" && item["output"] == "APPENDED_TOOL_RESULT"
+            }),
+            "the new request includes an eligible tool-response boundary",
+        );
+        for body in [&first, &second] {
+            assert_eq!(
+                body.pointer("/prompt_cache_options/mode").and_then(Value::as_str),
+                expected_mode,
+                "model {model}, generated controls {compatibility_controls}, override {override_mode:?}",
+            );
+            let guide = body["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|item| item["content"].as_array())
+                .flatten()
+                .find(|part| {
+                    part["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("FIXED_GUIDE_CACHE_FIXTURE"))
+                })
+                .expect("stable tool guide remains on the wire");
+            assert_eq!(
+                guide
+                    .pointer("/prompt_cache_breakpoint/mode")
+                    .and_then(Value::as_str),
+                expected_mode.map(|_| "explicit"),
+            );
+            if expected_mode.is_none() {
+                assert!(body.get("prompt_cache_options").is_none());
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn anthropic_wire_reuses_history_across_tool_rounds_and_memory_updates() {
     use bamboo_llm::providers::AnthropicProvider;
     use wiremock::matchers::{method, path};
