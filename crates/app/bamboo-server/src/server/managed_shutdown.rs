@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -428,9 +429,9 @@ async fn await_shutdown(
     directory: &Path,
     state: Option<&AppState>,
 ) -> Option<ManagedShutdownCommit> {
-    let stop = directory.join("stop");
+    let stop = Arc::<Path>::from(directory.join("stop"));
     let Some(state) = state else {
-        while !stop_requested(&stop) {
+        while !poll_control_files(Some(stop.clone()), None).await.0 {
             tokio::time::sleep(CONTROL_POLL).await;
         }
         return None;
@@ -441,43 +442,44 @@ async fn await_shutdown(
         phase: UpdatePhase::Idle,
         revoked: None,
     };
-    let command_path = directory.join(UPDATE_COMMAND);
+    let command_path = Arc::<Path>::from(directory.join(UPDATE_COMMAND));
     let mut sequence = 0;
     let mut pending = None;
     loop {
+        let (stopped, command) = poll_control_files(
+            (!matches!(protocol.phase, UpdatePhase::Committing { .. })).then(|| stop.clone()),
+            pending.is_none().then(|| command_path.clone()),
+        )
+        .await;
         protocol.expire_preparation();
-        if !matches!(protocol.phase, UpdatePhase::Committing { .. }) && stop_requested(&stop) {
+        if stopped {
             return None;
         }
-        if pending.is_none() {
-            if let Ok(command) = read_command(&command_path) {
-                if command.sequence > sequence {
-                    sequence = command.sequence;
-                    let result = UpdateResult {
-                        version: UPDATE_VERSION,
-                        request_id: command.request_id,
-                        sequence,
-                        status: protocol.process(command.request_id, command.command).await,
-                    };
-                    if matches!(result.status, UpdateStatus::Committed) {
-                        let UpdatePhase::Committing {
-                            host,
-                            handoff: Some(handoff),
-                            ..
-                        } = protocol.phase
-                        else {
-                            unreachable!("a committed reply belongs to a committing Host");
-                        };
-                        return Some(ManagedShutdownCommit {
-                            _host: host,
-                            handoff,
-                            directory: directory.to_path_buf(),
-                            result,
-                        });
-                    }
-                    pending = Some(result);
-                }
+        if let Some(command) = command.filter(|command| command.sequence > sequence) {
+            sequence = command.sequence;
+            let result = UpdateResult {
+                version: UPDATE_VERSION,
+                request_id: command.request_id,
+                sequence,
+                status: protocol.process(command.request_id, command.command).await,
+            };
+            if matches!(result.status, UpdateStatus::Committed) {
+                let UpdatePhase::Committing {
+                    host,
+                    handoff: Some(handoff),
+                    ..
+                } = protocol.phase
+                else {
+                    unreachable!("a committed reply belongs to a committing Host");
+                };
+                return Some(ManagedShutdownCommit {
+                    _host: host,
+                    handoff,
+                    directory: directory.to_path_buf(),
+                    result,
+                });
             }
+            pending = Some(result);
         }
         if let Some(result) = &mut pending {
             if protocol.revoked == Some(result.request_id)
@@ -495,6 +497,28 @@ async fn await_shutdown(
         }
         tokio::time::sleep(CONTROL_POLL).await;
     }
+}
+
+// Stop has priority over processing an update command in the same poll.
+async fn poll_control_files(
+    stop: Option<Arc<Path>>,
+    command: Option<Arc<Path>>,
+) -> (bool, Option<UpdateCommand>) {
+    if stop.is_none() && command.is_none() {
+        return (false, None);
+    }
+    tokio::task::spawn_blocking(move || {
+        if stop.as_deref().is_some_and(stop_requested) {
+            (true, None)
+        } else {
+            (
+                false,
+                command.as_deref().and_then(|path| read_command(path).ok()),
+            )
+        }
+    })
+    .await
+    .unwrap_or_default()
 }
 
 fn stop_requested(marker: &Path) -> bool {
