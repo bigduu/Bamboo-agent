@@ -346,6 +346,14 @@ impl SkillManager {
         self.reuse_draft_collector.list_candidates().await
     }
 
+    /// Read the generated review preview for one pending Skill reuse draft.
+    pub async fn reuse_draft_candidate_preview(
+        &self,
+        id: &str,
+    ) -> SkillResult<Option<reuse_draft::ReuseDraftCandidatePreview>> {
+        self.reuse_draft_collector.preview_candidate(id).await
+    }
+
     /// Initialize the manager.
     pub async fn initialize(&self) -> SkillResult<()> {
         self.store.initialize().await?;

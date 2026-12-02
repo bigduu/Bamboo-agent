@@ -5,6 +5,7 @@
 //! shapes; argument and result literals are deliberately not persisted.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
 use bamboo_domain::{canonical_tool_name, Message, MessagePhase, Role, Session, SessionKind};
@@ -221,6 +222,13 @@ pub struct ReuseDraftCandidate {
     pub status: ReuseDraftReviewStatus,
 }
 
+/// Generated review document for one complete pending candidate.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct ReuseDraftCandidatePreview {
+    pub candidate: ReuseDraftCandidate,
+    pub markdown: String,
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReuseDraftReviewStatus {
@@ -254,17 +262,9 @@ impl ReuseDraftCollector {
 
     pub(crate) async fn list_candidates(&self) -> SkillResult<ReuseDraftCandidates> {
         let mut listing = ReuseDraftCandidates::default();
-        let directory = self.root.join("candidates");
-        match fs::symlink_metadata(&directory).await {
-            Ok(metadata) if metadata.is_dir() => {}
-            Ok(_) => {
-                return Err(SkillError::Storage(
-                    "Invalid reuse draft candidate directory".into(),
-                ));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(listing),
-            Err(error) => return Err(error.into()),
-        }
+        let Some(directory) = self.candidate_directory().await? else {
+            return Ok(listing);
+        };
 
         let mut entries = fs::read_dir(&directory).await?;
         let mut ids = Vec::new();
@@ -282,15 +282,56 @@ impl ReuseDraftCollector {
         listing.truncated = entries.next_entry().await?.is_some();
         ids.sort_unstable();
         for id in ids {
-            match read_candidate(&directory.join(&id), id).await {
-                Some(candidate) if listing.candidates.len() < MAX_LISTED_CANDIDATES => {
-                    listing.candidates.push(candidate);
+            match read_candidate_bundle(&directory.join(&id), &id).await {
+                Some(draft) if listing.candidates.len() < MAX_LISTED_CANDIDATES => {
+                    listing.candidates.push(candidate_summary(draft));
                 }
                 Some(_) => listing.truncated = true,
                 None => listing.unavailable += 1,
             }
         }
         Ok(listing)
+    }
+
+    pub(crate) async fn preview_candidate(
+        &self,
+        id: &str,
+    ) -> SkillResult<Option<ReuseDraftCandidatePreview>> {
+        if !is_candidate_id(id) {
+            return Ok(None);
+        }
+        let Some(directory) = self.candidate_directory().await? else {
+            return Ok(None);
+        };
+        let path = directory.join(id);
+        match fs::symlink_metadata(&path).await {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+        let Some(draft) = read_candidate_bundle(&path, id).await else {
+            return Ok(None);
+        };
+        let Some(markdown) = render_candidate_preview(&draft)? else {
+            return Ok(None);
+        };
+        Ok(Some(ReuseDraftCandidatePreview {
+            candidate: candidate_summary(draft),
+            markdown,
+        }))
+    }
+
+    async fn candidate_directory(&self) -> SkillResult<Option<PathBuf>> {
+        let directory = self.root.join("candidates");
+        match fs::symlink_metadata(&directory).await {
+            Ok(metadata) if metadata.is_dir() => Ok(Some(directory)),
+            Ok(_) => Err(SkillError::Storage(
+                "Invalid reuse draft candidate directory".into(),
+            )),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub(crate) async fn observe(
@@ -358,7 +399,7 @@ fn is_candidate_id(id: &str) -> bool {
         })
 }
 
-async fn read_candidate(path: &Path, id: String) -> Option<ReuseDraftCandidate> {
+async fn read_candidate_bundle(path: &Path, id: &str) -> Option<ReuseDraftArtifact> {
     let draft: ReuseDraftArtifact = serde_json::from_slice(
         &read_skill_file_bounded(
             &path.join("draft.json"),
@@ -369,7 +410,7 @@ async fn read_candidate(path: &Path, id: String) -> Option<ReuseDraftCandidate> 
         .ok()?,
     )
     .ok()?;
-    if !matches_published_identity(&draft, &id) {
+    if !matches_published_identity(&draft, id) {
         return None;
     }
 
@@ -393,13 +434,17 @@ async fn read_candidate(path: &Path, id: String) -> Option<ReuseDraftCandidate> 
         .await
         .ok()?;
     validate_generated_markdown(&markdown, &draft)?;
-    Some(ReuseDraftCandidate {
-        id,
+    Some(draft)
+}
+
+fn candidate_summary(draft: ReuseDraftArtifact) -> ReuseDraftCandidate {
+    ReuseDraftCandidate {
+        id: draft.proposed_name,
         signature: draft.signature,
         representation: draft.representation,
         distinct_session_count: draft.distinct_session_count,
         status: ReuseDraftReviewStatus::PendingReview,
-    })
+    }
 }
 
 fn matches_published_identity(draft: &ReuseDraftArtifact, id: &str) -> bool {
@@ -436,6 +481,69 @@ fn validate_generated_markdown(markdown: &[u8], draft: &ReuseDraftArtifact) -> O
     let expected_frontmatter = serde_yaml::from_str::<serde_yaml::Value>(&expected_yaml).ok()?;
     let frontmatter = serde_yaml::from_str::<serde_yaml::Value>(&yaml).ok()?;
     (body.trim() == expected_body.trim() && frontmatter == expected_frontmatter).then_some(())
+}
+
+fn render_candidate_preview(draft: &ReuseDraftArtifact) -> SkillResult<Option<String>> {
+    let mut prompt = String::from(
+        "This is a review-only reuse draft. Parameter labels in this preview are placeholders.\n\n## Inputs\n",
+    );
+    let steps = &draft.match_example.steps;
+    let mut input_count = 0;
+    for (index, step) in steps.iter().enumerate() {
+        if !append_preview_inputs(&mut prompt, &step.arguments, index + 1, &mut input_count) {
+            return Ok(None);
+        }
+    }
+    prompt.push_str("\n## Procedure\n");
+    for (index, step) in steps.iter().enumerate() {
+        let _ = writeln!(prompt, "{}. Call `{}`.", index + 1, step.tool_name);
+        if prompt.len() > MAX_DRAFT_FILE_BYTES {
+            return Ok(None);
+        }
+    }
+    prompt.push_str("\n## Outputs\n");
+    for (index, step) in steps.iter().enumerate() {
+        let _ = writeln!(
+            prompt,
+            "- Step {} result (`{}`).",
+            index + 1,
+            step.output.type_label()
+        );
+        if prompt.len() > MAX_DRAFT_FILE_BYTES {
+            return Ok(None);
+        }
+    }
+    prompt.push_str("- Final answer (`string`).\n");
+    let skill = draft_skill_definition(
+        draft,
+        "Generated Skill reuse draft for review".to_owned(),
+        prompt,
+    );
+    let markdown = render_skill_markdown(&skill)?;
+    Ok((markdown.len() <= MAX_DRAFT_FILE_BYTES).then_some(markdown))
+}
+
+fn append_preview_inputs(
+    prompt: &mut String,
+    shape: &NormalizedValueShape,
+    step: usize,
+    count: &mut usize,
+) -> bool {
+    match shape {
+        // Map keys can name user data. Traverse the values and assign labels.
+        NormalizedValueShape::Object { fields } if !fields.is_empty() => fields
+            .values()
+            .all(|child| append_preview_inputs(prompt, child, step, count)),
+        shape => {
+            *count += 1;
+            let _ = writeln!(
+                prompt,
+                "- `input_{count}` (`{}`) for step {step}.",
+                shape.type_label()
+            );
+            prompt.len() <= MAX_DRAFT_FILE_BYTES
+        }
+    }
 }
 
 fn extract_completed_trace(
@@ -749,10 +857,18 @@ fn skill_definition_for_artifact(artifact: &ReuseDraftArtifact) -> SkillDefiniti
         artifact.signature
     ));
 
+    draft_skill_definition(artifact, artifact.description.clone(), prompt)
+}
+
+fn draft_skill_definition(
+    artifact: &ReuseDraftArtifact,
+    description: String,
+    prompt: String,
+) -> SkillDefinition {
     let mut skill = SkillDefinition::new(
         artifact.proposed_name.clone(),
         artifact.proposed_name.clone(),
-        artifact.description.clone(),
+        description,
         prompt,
     );
     skill.tool_refs = artifact.tool_sequence.clone();
@@ -959,6 +1075,11 @@ mod tests {
             .join(&artifact.proposed_name)
             .join("SKILL.md");
         let current = fs::read_to_string(&path).await.unwrap();
+        let original_preview = owner
+            .preview_candidate(&artifact.proposed_name)
+            .await
+            .unwrap()
+            .unwrap();
         let (frontmatter, body) = split_frontmatter(&current).unwrap();
         let mut yaml: serde_yaml::Mapping = serde_yaml::from_str(&frontmatter).unwrap();
         let metadata = serde_yaml::Value::String("metadata".into());
@@ -972,6 +1093,14 @@ mod tests {
         assert_eq!(listing.candidates.len(), 1);
         assert_eq!(listing.candidates[0].id, artifact.proposed_name);
         assert_eq!(listing.unavailable, 0);
+
+        let preview = owner
+            .preview_candidate(&artifact.proposed_name)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(preview.candidate, listing.candidates[0]);
+        assert_eq!(preview.markdown, original_preview.markdown);
     }
 
     #[tokio::test]

@@ -366,7 +366,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // journal under its existing debug or explicit token-usage-log gate.
 // #3432 uses the default Engine wire (packages-3) and OpenAI provider
 // regressions (bamboo-llm/packages-2), with unchanged feature selections.
-const FEATURE_SOURCE_SHA256 = "9bcd9ae77507c793b06ff4110d8b4be5f3642f55892bc06c887c7b4348ce86a9";
+// #3439 retains generated preview cases in default Skills packages-1 and
+// registered Skill preview coverage in server-handlers. Additive cases are unchanged.
+const FEATURE_SOURCE_SHA256 = "63d16b673b6d722140374f604ce21e121d278176d5260d9ddfcc9481fcccc8db";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
