@@ -606,15 +606,15 @@ pub async fn patch_session(
                         .release_activation_across_cached_scopes(&commit_session_id)
                         .await;
                 }
+                let workspace = match session.workspace_path_meta().map(std::path::PathBuf::from) {
+                    Some(path) => Some(tokio::fs::canonicalize(&path).await.unwrap_or(path)),
+                    None => None,
+                };
                 commit_state.sessions.insert(
                     commit_session_id.clone(),
                     std::sync::Arc::new(bamboo_engine::SessionSnapshot::new(session.clone())),
                 );
-                if let Some(workspace) = session
-                    .workspace_path_meta()
-                    .map(std::path::PathBuf::from)
-                    .and_then(|path| std::fs::canonicalize(&path).ok().or(Some(path)))
-                {
+                if let Some(workspace) = workspace {
                     commit_state.workspace_resolver.publish_resolved_workspace(
                         &commit_session_id,
                         workspace,
