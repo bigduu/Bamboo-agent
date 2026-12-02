@@ -2569,8 +2569,8 @@ const ROOT_CATALOG_TASKS: [&str; 3] = [
     "Report the first Ultra catalog check.",
     "Report the same Ultra Root catalog again.",
 ];
-const ROOT_CATALOG_TITLE_SYSTEM: &str = "Generate a 3-7 word title summarising this conversation. Output the title text only - no quotes, no trailing punctuation, no preamble.";
 
+#[derive(Default)]
 struct RootCatalogProbe {
     requests: Mutex<Vec<Value>>,
     titles: Mutex<Vec<usize>>,
@@ -2592,24 +2592,33 @@ async fn root_catalog_provider(
         })
         .and_then(|message| message["content"].as_str());
     let title_task = body["messages"].as_array().and_then(|messages| {
-        (messages.len() == 2
-            && messages[0]["role"] == "system"
-            && messages[0]["content"] == ROOT_CATALOG_TITLE_SYSTEM
-            && messages[1]["role"] == "user"
-            && body["tools"].as_array().is_some_and(Vec::is_empty))
-        .then(|| {
-            ROOT_CATALOG_TASKS[..2]
+        let [system, user] = messages.as_slice() else {
+            return None;
+        };
+        if system["role"] != "system"
+            || user["role"] != "user"
+            || !body["tools"].as_array().is_some_and(Vec::is_empty)
+        {
+            return None;
+        }
+        let evidence: Value = serde_json::from_str(user["content"].as_str()?).ok()?;
+        let excerpts = evidence["conversation_excerpts"].as_array()?;
+        let title_prompt = bamboo_engine::title_gen::build_title_messages("");
+        if system["content"] != title_prompt[0].content.as_str() {
+            return None;
+        }
+        ROOT_CATALOG_TASKS[..2].iter().position(|task| {
+            excerpts
                 .iter()
-                .position(|task| messages[1]["content"].as_str() == Some(*task))
+                .any(|excerpt| excerpt["role"] == "user" && excerpt["text"] == *task)
         })
-        .flatten()
     });
     let reply = if let Some(ordinal) = title_task {
         let mut titles = probe.titles.lock().unwrap();
         assert!(!titles.contains(&ordinal), "duplicate Root title request");
         titles.push(ordinal);
         assert!(titles.len() <= 2, "more than two Root title requests");
-        "Root Catalog Test"
+        r#"{"title":"Root Catalog Test"}"#
     } else if let Some(ordinal) = ROOT_CATALOG_TASKS
         .iter()
         .position(|task| last_user == Some(*task))
@@ -2690,6 +2699,52 @@ async fn root_catalog_provider(
     HttpResponse::Ok()
         .content_type("text/event-stream")
         .body(format!("data: {event}\n\ndata: [DONE]\n\n"))
+}
+
+#[actix_web::test]
+async fn root_catalog_probe_counts_structured_titles_separately() {
+    let probe = web::Data::new(RootCatalogProbe::default());
+    let standard = json!({"conversation_excerpts": [
+        {"role": "user", "text": ROOT_CATALOG_TASKS[0]}
+    ]});
+    let ultra = json!({"conversation_excerpts": [
+        {"role": "user", "text": ROOT_CATALOG_TASKS[1]},
+        {"role": "assistant", "text": ROOT_CATALOG_REPLIES[1]},
+        {"role": "user", "text": ROOT_CATALOG_TASKS[2]}
+    ]});
+    let auxiliary = json!({
+        "model": "catalog-root",
+        "tools": [],
+        "messages": [
+            {"role": "system", "content": "Review auxiliary run context."},
+            {"role": "user", "content": standard.to_string()}
+        ]
+    });
+    for _ in 0..4 {
+        let response = root_catalog_provider(web::Json(auxiliary.clone()), probe.clone()).await;
+        assert!(response.status().is_success());
+    }
+    for evidence in [ultra, standard] {
+        let messages = bamboo_engine::title_gen::build_title_messages(&evidence.to_string())
+            .into_iter()
+            .map(|message| json!({"role": message.role, "content": message.content}))
+            .collect::<Vec<_>>();
+        let request = json!({"model": "catalog-root", "tools": [], "messages": messages});
+        let response = root_catalog_provider(web::Json(request), probe.clone()).await;
+        let body = actix_web::body::to_bytes(response.into_body())
+            .await
+            .unwrap();
+        let frame = std::str::from_utf8(&body).unwrap().lines().next().unwrap();
+        let event: Value = serde_json::from_str(frame.strip_prefix("data: ").unwrap()).unwrap();
+        let reply = event["choices"][0]["delta"]["content"].as_str().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(reply).unwrap(),
+            json!({"title": "Root Catalog Test"})
+        );
+    }
+    assert_eq!(*probe.titles.lock().unwrap(), [1, 0]);
+    assert_eq!(probe.auxiliary.lock().unwrap().len(), 4);
+    assert!(probe.requests.lock().unwrap().is_empty());
 }
 
 async fn root_catalog_turn(
@@ -2801,11 +2856,7 @@ async fn root_catalog_fixture() {
     let project = projects
         .create_with_project_path("root-catalog", None, workspace.to_string_lossy(), vec![])
         .unwrap();
-    let probe = web::Data::new(RootCatalogProbe {
-        requests: Mutex::new(Vec::new()),
-        titles: Mutex::new(Vec::new()),
-        auxiliary: Mutex::new(Vec::new()),
-    });
+    let probe = web::Data::new(RootCatalogProbe::default());
     let provider_probe = probe.clone();
     let server = HttpServer::new(move || {
         App::new()
