@@ -202,9 +202,18 @@ enum Commands {
         workers: Option<usize>,
 
         /// Require the access password on this listener, including from the local network.
-        /// First startup prompts on a terminal or reads --password-file.
+        /// First startup prompts on a terminal or uses a password argument.
         #[arg(long, conflicts_with_all = ["parent_pid", "supervisor_scope_native_confirmation"])]
         require_password: bool,
+
+        /// Set or change the access password before listening. Implies --require-password.
+        /// The value is visible in command-line arguments. To provision a secret, use --password-file.
+        #[arg(
+            long,
+            value_name = "PASSWORD",
+            conflicts_with_all = ["password_file", "parent_pid", "supervisor_scope_native_confirmation"]
+        )]
+        password: Option<String>,
 
         /// Read the initial access password from a UTF-8 file. Implies --require-password.
         /// Once saved, manage the password in Bamboo's Access Password settings.
@@ -1593,6 +1602,7 @@ async fn run(telemetry: &mut bamboo_infrastructure::telemetry::TelemetryGuard) {
             static_dir,
             workers,
             require_password,
+            password,
             password_file,
             parent_pid,
             supervisor_scope_native_confirmation,
@@ -1686,19 +1696,27 @@ async fn run(telemetry: &mut bamboo_infrastructure::telemetry::TelemetryGuard) {
                 )
                 .await
             } else if parent_pid.is_none() {
-                let interactive = access_password::is_interactive();
-                let require_password = require_password
-                    || password_file.is_some()
-                    || (interactive
-                        && !bamboo_server::config::is_loopback_bind(&config.server.bind));
+                use bamboo_agent::server::StartupPassword;
+
+                let startup_password = match password {
+                    Some(password) => StartupPassword::Set(password),
+                    None => StartupPassword::Initialize {
+                        required: require_password
+                            || password_file.is_some()
+                            || (access_password::is_interactive()
+                                && !bamboo_server::config::is_loopback_bind(&config.server.bind)),
+                        read_initial_password: Box::new(move || {
+                            access_password::read_initial_password(password_file.as_deref())
+                        }),
+                    },
+                };
                 bamboo_agent::server::run_with_startup_access_password(
                     bamboo_home_dir,
                     config.server.port,
                     &config.server.bind,
                     config.server.static_dir.clone(),
                     tls,
-                    require_password,
-                    move || access_password::read_initial_password(password_file.as_deref()),
+                    startup_password,
                 )
                 .await
             } else {

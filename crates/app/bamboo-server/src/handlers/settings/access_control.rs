@@ -409,45 +409,51 @@ fn replace_access_verifier(config: &mut Config, verifier: Option<(String, String
 
 pub(crate) async fn prepare_startup_access_password(
     app_state: &AppState,
-    read_initial_password: impl FnOnce() -> Result<String, String> + Send + 'static,
+    startup: crate::server::StartupPassword,
 ) -> Result<(), String> {
+    use crate::server::StartupPassword;
+
     // AppState loads the encrypted verifier. The exact status snapshot below
     // deliberately strips verifier material and supplies the initial CAS revision.
-    if has_usable_access_password(&*app_state.config.read().await) {
+    let saved_password_usable = has_usable_access_password(&*app_state.config.read().await);
+    if saved_password_usable && matches!(&startup, StartupPassword::Initialize { .. }) {
         return Ok(());
     }
     let exact = app_state
         .read_exact_credential_section(bamboo_config::SectionId::AccessControl)
         .await
         .map_err(|error| format!("Cannot load the Bamboo access password: {error}"))?;
-    if exact
-        .config
-        .access_control
-        .as_ref()
-        .is_some_and(|access| access.password_enabled || access.repair_required)
-    {
+    if exact.config.access_control.as_ref().is_some_and(|access| {
+        access.repair_required || (access.password_enabled && !saved_password_usable)
+    }) {
         return Err("Cannot load the saved Bamboo access password. If access settings changed, restart the server. Repair unavailable credentials in local Access Password settings.".into());
     }
-    let verifier = {
-        let password = tokio::task::spawn_blocking(read_initial_password)
+    let password = match startup {
+        StartupPassword::Set(password) => password,
+        StartupPassword::Initialize {
+            read_initial_password,
+            ..
+        } => tokio::task::spawn_blocking(read_initial_password)
             .await
-            .map_err(|_| "Cannot read the initial Bamboo access password.".to_string())??;
-        let password = password.trim();
-        if password.chars().count() < 4
-            || password.contains(['\r', '\n'])
-            || bamboo_config::patch::is_masked_api_key(password)
-        {
-            return Err("The Bamboo access password must be a single line with at least four characters and cannot be a mask.".into());
-        }
-        generate_access_verifier(password).map_err(|error| error.to_string())?
+            .map_err(|_| "Cannot read the initial Bamboo access password.".to_string())??,
     };
+    let trimmed = password.trim();
+    if trimmed.chars().count() < 4
+        || trimmed.contains(['\r', '\n'])
+        || bamboo_config::patch::is_masked_api_key(trimmed)
+    {
+        return Err("The Bamboo access password must be a single line with at least four characters and cannot be a mask.".into());
+    }
     app_state
         .update_access_control_credentials(
             exact.section.revision,
             true,
             BTreeSet::new(),
             move |config| {
-                replace_access_verifier(config, Some(verifier));
+                let password = password.trim();
+                if !verify_password(config, password) {
+                    replace_access_verifier(config, Some(generate_access_verifier(password)?));
+                }
                 Ok(())
             },
         )

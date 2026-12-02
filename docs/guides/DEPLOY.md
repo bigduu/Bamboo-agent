@@ -29,6 +29,16 @@ Open that server address on port `9562` and enter the password in Lotus.
 The same password protects the API and WebSocket. Manage later password
 changes under **Settings → System → Access Password**.
 
+You can also set or change the saved password directly at startup.
+
+```text
+bamboo serve --bind 192.168.1.50 --password "<access-password>"
+```
+
+An explicit `--password` value enables password protection and takes effect
+before the listener starts. The value can appear in process listings and
+shell history. Use a terminal prompt or a password file for secret input.
+
 For a background service, require authentication explicitly and supply the
 initial password through a private UTF-8 file containing one line. The path
 can be a regular filesystem path or a mounted secret.

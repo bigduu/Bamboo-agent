@@ -329,17 +329,14 @@ pub async fn run_with_bind_and_static_tls(
     .await
 }
 
-/// Start the standalone CLI listener. A password-protected listener initializes
-/// its credential before binding and uses the regular access credential store.
-/// The input callback is called only when that store needs its first password.
+/// Start the standalone CLI listener with its access-password input policy.
 pub async fn run_with_startup_access_password(
     bamboo_home_dir: PathBuf,
     port: u16,
     bind: &str,
     static_dir: Option<PathBuf>,
     tls: Option<TlsConfig>,
-    require_password: bool,
-    read_initial_password: impl FnOnce() -> Result<String, String> + Send + 'static,
+    startup_password: StartupPassword,
 ) -> Result<(), String> {
     run_with_static_options(
         bamboo_home_dir,
@@ -348,10 +345,7 @@ pub async fn run_with_startup_access_password(
         static_dir,
         tls,
         ServeOptions {
-            startup_password: Some(StartupPassword {
-                required: require_password,
-                read_initial_password: Box::new(read_initial_password),
-            }),
+            startup_password: Some(startup_password),
             ..ServeOptions::default()
         },
     )
@@ -422,9 +416,15 @@ struct ServeOptions {
     startup_password: Option<StartupPassword>,
 }
 
-struct StartupPassword {
-    required: bool,
-    read_initial_password: Box<dyn FnOnce() -> Result<String, String> + Send>,
+/// Operator-provided input for the standalone access credential store.
+pub enum StartupPassword {
+    /// Set this password explicitly before opening the listener.
+    Set(String),
+    /// Reuse the saved password or read a seed for first setup.
+    Initialize {
+        required: bool,
+        read_initial_password: Box<dyn FnOnce() -> Result<String, String> + Send>,
+    },
 }
 
 async fn run_with_static_options(
@@ -468,11 +468,14 @@ async fn run_with_static_options(
             .access_control
             .as_ref()
             .is_some_and(|access| access.password_enabled || access.repair_required);
-        require_password = startup.required || (apply_rate_limit && password_configured);
+        require_password = match &startup {
+            StartupPassword::Set(_) => true,
+            StartupPassword::Initialize { required, .. } => {
+                *required || (apply_rate_limit && password_configured)
+            }
+        };
         if require_password {
-            if let Err(error) =
-                prepare_startup_access_password(&app_state, startup.read_initial_password).await
-            {
+            if let Err(error) = prepare_startup_access_password(&app_state, startup).await {
                 app_state.finish_shutdown(false).await;
                 return Err(error);
             }

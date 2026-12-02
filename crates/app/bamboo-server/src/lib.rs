@@ -167,5 +167,5 @@ pub use server::{
     native_scope_confirmation_helper_entry, run, run_with_bind, run_with_bind_and_static,
     run_with_bind_and_static_tls, run_with_bind_tls, run_with_managed_shutdown,
     run_with_native_scope_confirmation, run_with_startup_access_password, run_with_tls,
-    tailscale_serve_helper_entry, WebService, MANAGED_SHUTDOWN_DIR_ENV,
+    tailscale_serve_helper_entry, StartupPassword, WebService, MANAGED_SHUTDOWN_DIR_ENV,
 };

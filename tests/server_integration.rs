@@ -347,6 +347,48 @@ mod startup_access_password {
     }
 
     #[tokio::test]
+    async fn explicit_cli_password_can_initialize_and_replace_the_saved_password() {
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = temp.path();
+        let initial_password = uuid::Uuid::new_v4().to_string();
+        let replacement = uuid::Uuid::new_v4().to_string();
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+
+        for password in [&initial_password, &replacement] {
+            let (mut process, base) = command(fixture);
+            process.arg("--password").arg(password);
+            let mut process = ready(process, &client, &base, fixture).await;
+            assert_eq!(
+                client
+                    .get(format!("{base}/api/v1/sessions"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::UNAUTHORIZED
+            );
+            if password == &replacement {
+                assert_eq!(
+                    verify(&client, &base, &initial_password).await.status(),
+                    StatusCode::UNAUTHORIZED
+                );
+            }
+            assert_eq!(
+                verify(&client, &base, password).await.status(),
+                StatusCode::OK
+            );
+            process.kill().await.unwrap();
+
+            let log = fs::read_to_string(fixture.join("bamboo-test.log")).unwrap();
+            assert!(!log.contains(password), "server logged the password");
+        }
+    }
+
+    #[tokio::test]
     async fn required_password_without_a_valid_seed_exits_before_serving() {
         let temp = tempfile::tempdir().unwrap();
         let password_file = temp.path().join("empty-password");
