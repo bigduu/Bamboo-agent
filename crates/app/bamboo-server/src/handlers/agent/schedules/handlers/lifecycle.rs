@@ -2,8 +2,9 @@ use actix_web::{http::StatusCode, web, HttpResponse, Result};
 use chrono::{DateTime, Utc};
 
 use crate::app_state::AppState;
+use crate::schedule_app::manager::ScheduleSubmissionError;
 use crate::schedule_app::store::{ScheduleClockKind, SchedulePatchRejection};
-use crate::schedule_app::{ScheduleRunJob, ScheduleRunStatus};
+use crate::schedule_app::ScheduleRunStatus;
 
 use super::super::types::{
     CreateScheduleRequest, PatchScheduleRequest, RenameScheduleRequest, ScheduleRunRecordView,
@@ -491,35 +492,28 @@ pub async fn run_now(state: web::Data<AppState>, path: web::Path<String>) -> Res
     if let Err(response) = validate_auto_execute_run_config(&state, &schedule.run_config).await {
         return Ok(*response);
     }
-    let Some(claimed) = state
-        .schedule_store
-        .create_run_now_if_config(&id, &schedule.run_config)
-        .await
-        .map_err(|error| internal_server_error("create run job", error))?
-    else {
-        return Ok(schedule_not_found(&id));
-    };
-
-    let enqueued_at = claimed.claimed_at;
-    state
+    let submitted = match state
         .schedule_manager
-        .enqueue_run_now(ScheduleRunJob {
-            run_id: claimed.run_id.clone(),
-            schedule_id: claimed.schedule_id.clone(),
-            schedule_name: claimed.schedule_name.clone(),
-            run_config: claimed.run_config.clone(),
-            scheduled_for: claimed.scheduled_for,
-            claimed_at: claimed.claimed_at,
-            was_catch_up: claimed.was_catch_up,
-        })
+        .submit_run_now(id.clone(), schedule.run_config)
         .await
-        .map_err(|error| internal_server_error("enqueue run", error))?;
+    {
+        Ok(Some(submitted)) => submitted,
+        Ok(None) => return Ok(schedule_not_found(&id)),
+        Err(error @ ScheduleSubmissionError::UpdatePaused) => {
+            return Ok(crate::error::json_error_with_code(
+                StatusCode::SERVICE_UNAVAILABLE,
+                error.to_string(),
+                Some("schedule_admission_paused"),
+            ));
+        }
+        Err(error) => return Err(internal_server_error("submit schedule run", error)),
+    };
 
     Ok(HttpResponse::Ok().json(serde_json::json!({
         "success": true,
-        "schedule_id": claimed.schedule_id,
-        "run_id": claimed.run_id,
-        "enqueued_at": enqueued_at
+        "schedule_id": submitted.schedule_id,
+        "run_id": submitted.run_id,
+        "enqueued_at": submitted.enqueued_at
     })))
 }
 

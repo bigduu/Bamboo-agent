@@ -2015,6 +2015,23 @@ impl ScheduleStore {
             .await
     }
 
+    /// Remove a manual claim after the worker queue rejects that exact job.
+    pub(super) async fn discard_unsubmitted_manual_run(
+        &self,
+        schedule_id: &str,
+        run_id: &str,
+    ) -> io::Result<()> {
+        self.update_index(|index| {
+            if index.run_records.get(run_id).is_some_and(|record| {
+                record.schedule_id == schedule_id && record.status == ScheduleRunStatus::Queued
+            }) {
+                index.run_records.remove(run_id);
+            }
+            Ok(())
+        })
+        .await
+    }
+
     async fn create_run_now_inner(
         &self,
         id: &str,
