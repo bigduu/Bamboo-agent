@@ -408,29 +408,49 @@ async fn policy_a_aux_b_capture_never_publishes_reader_authority_from_management
     let fixture = Fixture::new().await;
     std::fs::create_dir_all(fixture.bundle.join("agents")).unwrap();
     let policy = fixture.bundle.join("agents/bamboo.yaml");
-    std::fs::write(
-        &policy,
-        "invocation_policy:\n  explicit: true\n  automatic: true\n",
-    )
-    .unwrap();
+    let allowed = "invocation_policy:\n  explicit: true\n  automatic: true\n";
+    let denied = "invocation_policy:\n  explicit: false\n  automatic: false\n";
+    std::fs::write(&policy, allowed).unwrap();
     let catalog = fixture.catalog().await;
-    fixture.store.set_source_snapshot_hook(move || {
+    // Force a new capture with the same policy, then revoke it between capture
+    // and auxiliary validation. An unchanged publication does not recapture.
+    std::fs::write(&policy, format!("# edited\n{allowed}")).unwrap();
+    let path = policy.clone();
+    fixture
+        .store
+        .set_source_snapshot_hook(move || std::fs::write(path, denied).unwrap());
+    assert!(fixture
+        .store
+        .selected_source_for_mode(None, &Fixture::access(), &catalog, "chosen", "SKILL.md")
+        .await
+        .is_err());
+    assert_eq!(std::fs::read_to_string(policy).unwrap(), denied);
+    assert_eq!(
+        fixture.store.get_skill("chosen").await.unwrap().prompt,
+        "Body 界🦀",
+        "management LKG keeps the old parsed body"
+    );
+    assert_eq!(fixture.store.selected_budget().usage(), (0, 0, 0));
+}
+
+#[tokio::test]
+async fn policy_revoked_after_warm_projection_denies_the_selected_read() {
+    let fixture = Fixture::new().await;
+    let catalog = fixture.catalog().await;
+    let agents = fixture.bundle.join("agents");
+    fixture.store.set_projection_hook(move || {
+        std::fs::create_dir_all(&agents).unwrap();
         std::fs::write(
-            policy,
+            agents.join("bamboo.yaml"),
             "invocation_policy:\n  explicit: false\n  automatic: false\n",
         )
-        .unwrap()
+        .unwrap();
     });
     assert!(fixture
         .store
         .selected_source_for_mode(None, &Fixture::access(), &catalog, "chosen", "SKILL.md")
         .await
         .is_err());
-    assert_eq!(
-        fixture.store.get_skill("chosen").await.unwrap().prompt,
-        "Body 界🦀",
-        "management LKG keeps the old parsed body"
-    );
     assert_eq!(fixture.store.selected_budget().usage(), (0, 0, 0));
 }
 
