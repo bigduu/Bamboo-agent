@@ -3,7 +3,7 @@ use std::{
     sync::{Arc, Mutex as StdMutex},
 };
 
-use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard};
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 /// Close a live route whose detached work has no process replacement
 /// certificate. Once it dispatches, the process cannot prove its tails ended.
@@ -20,8 +20,8 @@ enum DispatchState {
 
 impl UntrackedUpdateAdmission {
     /// Let a periodic producer skip its tick while admission is held.
-    pub(crate) fn try_enter(&self) -> Option<DispatchPermit<'_>> {
-        let guard = self.0.try_lock().ok()?;
+    pub(crate) fn try_enter(&self) -> Option<DispatchPermit> {
+        let guard = self.0.clone().try_lock_owned().ok()?;
         (*guard != DispatchState::Closed).then_some(DispatchPermit(guard))
     }
 
@@ -30,8 +30,8 @@ impl UntrackedUpdateAdmission {
         Ok(())
     }
 
-    pub(crate) async fn enter(&self) -> io::Result<DispatchPermit<'_>> {
-        let state = self.0.lock().await;
+    pub(crate) async fn enter(&self) -> io::Result<DispatchPermit> {
+        let state = self.0.clone().lock_owned().await;
         if *state == DispatchState::Closed {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -61,9 +61,9 @@ impl UntrackedUpdateAdmission {
     }
 }
 
-pub(crate) struct DispatchPermit<'a>(MutexGuard<'a, DispatchState>);
+pub(crate) struct DispatchPermit(OwnedMutexGuard<DispatchState>);
 
-impl DispatchPermit<'_> {
+impl DispatchPermit {
     pub(crate) fn record_dispatch(&mut self) {
         *self.0 = DispatchState::Dispatched;
     }

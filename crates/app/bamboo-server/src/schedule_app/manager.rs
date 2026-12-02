@@ -34,6 +34,38 @@ pub struct ScheduleRunJob {
     pub was_catch_up: bool,
 }
 
+impl From<ClaimedScheduleRun> for ScheduleRunJob {
+    fn from(claimed: ClaimedScheduleRun) -> Self {
+        Self {
+            run_id: claimed.run_id,
+            schedule_id: claimed.schedule_id,
+            schedule_name: claimed.schedule_name,
+            run_config: claimed.run_config,
+            scheduled_for: claimed.scheduled_for,
+            claimed_at: claimed.claimed_at,
+            was_catch_up: claimed.was_catch_up,
+        }
+    }
+}
+
+pub(crate) struct ScheduleSubmission {
+    pub(crate) schedule_id: String,
+    pub(crate) run_id: String,
+    pub(crate) enqueued_at: chrono::DateTime<Utc>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ScheduleSubmissionError {
+    #[error("Schedule runs are paused for a managed update")]
+    UpdatePaused,
+    #[error("Schedule manager is not running")]
+    QueueClosed,
+    #[error(transparent)]
+    Store(#[from] std::io::Error),
+    #[error("Schedule submission task failed: {0}")]
+    Task(#[from] tokio::task::JoinError),
+}
+
 /// Resolved run configuration computed by the adapter layer.
 ///
 /// The schedule crate delegates model/prompt/workspace resolution to the
@@ -96,6 +128,7 @@ enum ScheduleRunLifecycleResult {
 #[derive(Clone)]
 pub struct ScheduleManager {
     tx: mpsc::Sender<ScheduleRunJob>,
+    schedule_store: Arc<ScheduleStore>,
     update_admission: crate::app_state::update_admission::UntrackedUpdateAdmission,
     ordinary_run_owners: OrdinaryRunOwners,
     agent_runners: Arc<RwLock<HashMap<String, AgentRunner>>>,
@@ -435,19 +468,7 @@ impl ScheduleManager {
                     for c in claimed {
                         let schedule_id = c.schedule_id.clone();
                         let run_id = c.run_id.clone();
-                        if tx
-                            .send(ScheduleRunJob {
-                                run_id: c.run_id,
-                                schedule_id: c.schedule_id,
-                                schedule_name: c.schedule_name,
-                                run_config: c.run_config,
-                                scheduled_for: c.scheduled_for,
-                                claimed_at: c.claimed_at,
-                                was_catch_up: c.was_catch_up,
-                            })
-                            .await
-                            .is_err()
-                        {
+                        if tx.send(c.into()).await.is_err() {
                             let _ = store
                                 .mark_run_dequeued_without_start(
                                     &schedule_id,
@@ -463,6 +484,7 @@ impl ScheduleManager {
 
         Self {
             tx,
+            schedule_store: ctx.schedule_store,
             update_admission,
             ordinary_run_owners,
             agent_runners: ctx.agent_runners,
@@ -508,6 +530,48 @@ impl ScheduleManager {
         &self.update_admission
     }
 
+    pub(crate) async fn submit_run_now(
+        &self,
+        schedule_id: String,
+        validated_config: ScheduleRunConfig,
+    ) -> Result<Option<ScheduleSubmission>, ScheduleSubmissionError> {
+        let mut admission = self
+            .update_admission
+            .enter()
+            .await
+            .map_err(|_| ScheduleSubmissionError::UpdatePaused)?;
+        let tx = self.tx.clone();
+        if tx.is_closed() {
+            return Err(ScheduleSubmissionError::QueueClosed);
+        }
+        let store = self.schedule_store.clone();
+        // Once admitted, own the durable claim and worker handoff even if
+        // the initiating request stops waiting.
+        tokio::spawn(async move {
+            let Some(claimed) = store
+                .create_run_now_if_config(&schedule_id, &validated_config)
+                .await?
+            else {
+                return Ok(None);
+            };
+            let submission = ScheduleSubmission {
+                schedule_id: claimed.schedule_id.clone(),
+                run_id: claimed.run_id.clone(),
+                enqueued_at: claimed.claimed_at,
+            };
+            if let Err(mpsc::error::SendError(job)) = tx.send(claimed.into()).await {
+                store
+                    .discard_unsubmitted_manual_run(&job.schedule_id, &job.run_id)
+                    .await?;
+                return Err(ScheduleSubmissionError::QueueClosed);
+            }
+            admission.record_dispatch();
+            Ok(Some(submission))
+        })
+        .await?
+    }
+
+    /// Enqueue an occurrence that the caller has already claimed.
     pub async fn enqueue_run_now(&self, job: ScheduleRunJob) -> Result<(), String> {
         self.update_admission
             .record_dispatch()
