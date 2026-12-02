@@ -988,9 +988,53 @@ impl SessionMessageEnvelope {
 /// marker carrying the full idempotency-defining envelope semantics, not
 /// against cursor membership alone.
 pub fn is_matching_session_message(message: &Message, envelope: &SessionMessageEnvelope) -> bool {
-    let Ok(expected) = envelope.to_provider_message() else {
-        return false;
-    };
+    validate_session_message_match(message, envelope).is_ok()
+}
+
+pub(super) fn validate_session_message_match(
+    message: &Message,
+    envelope: &SessionMessageEnvelope,
+) -> Result<(), &'static str> {
+    let expected = envelope
+        .to_provider_message()
+        .map_err(|_| "input envelope cannot be rendered as a message")?;
+    if message.role != Role::User {
+        return Err("message.role differs from the input envelope");
+    }
+    if message.id != envelope.id.as_str() {
+        return Err("message.id differs from the input envelope");
+    }
+    if message.content != expected.content || message.content_parts != expected.content_parts {
+        // Before attributed peer presentation, public SDK callers could
+        // persist threaded PeerMessages verbatim. Accept only that exact old
+        // presentation with the same complete canonical marker below.
+        let legacy = match &envelope.body {
+            SessionMessageBody::Content(content)
+                if envelope.kind == SessionMessageKind::PeerMessage
+                    && envelope.thread_id.is_some() =>
+            {
+                Some(content)
+            }
+            _ => None,
+        };
+        let legacy_content_matches = legacy.is_some_and(|content| message.content == content.text);
+        let legacy_parts_match = legacy.is_some_and(|content| match &message.content_parts {
+            None => content.parts.is_empty(),
+            Some(parts) => !content.parts.is_empty() && parts == &content.parts,
+        });
+        if !(legacy_content_matches && legacy_parts_match) {
+            return Err(
+                if message.content == expected.content || legacy_content_matches {
+                    "message.content_parts differs from the input envelope"
+                } else {
+                    "message.content differs from the input envelope"
+                },
+            );
+        }
+    }
+    if message.never_compress != expected.never_compress {
+        return Err("message.never_compress differs from the input envelope");
+    }
     let provider_metadata_matches = || {
         let mut actual = message.metadata.as_ref()?.as_object()?.clone();
         let mut wanted = expected.metadata.as_ref()?.as_object()?.clone();
@@ -1004,33 +1048,13 @@ pub fn is_matching_session_message(message: &Message, envelope: &SessionMessageE
                 == expected.metadata.as_ref()?.get("session_message")?,
         )
     };
-    let presentation_matches = || {
-        if message.content == expected.content && message.content_parts == expected.content_parts {
-            return true;
-        }
-        // Before attributed peer presentation, public SDK callers could
-        // persist threaded PeerMessages verbatim. Accept only that exact old
-        // presentation with the same complete canonical marker below.
-        match &envelope.body {
-            SessionMessageBody::Content(content)
-                if envelope.kind == SessionMessageKind::PeerMessage
-                    && envelope.thread_id.is_some() =>
-            {
-                message.content == content.text
-                    && match &message.content_parts {
-                        None => content.parts.is_empty(),
-                        Some(parts) => !content.parts.is_empty() && parts == &content.parts,
-                    }
-            }
-            _ => false,
-        }
-    };
-    message.role == Role::User
-        && message.id == envelope.id.as_str()
-        && presentation_matches()
-        && message.never_compress == expected.never_compress
-        && provider_metadata_matches() == Some(true)
-        && canonical_marker_matches() == Some(true)
+    if provider_metadata_matches() != Some(true) {
+        return Err("message.metadata differs from the input envelope");
+    }
+    if canonical_marker_matches() != Some(true) {
+        return Err("message.metadata.session_message differs from the input envelope");
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

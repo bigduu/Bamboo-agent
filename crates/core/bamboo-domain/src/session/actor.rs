@@ -500,6 +500,8 @@ pub enum ActorDirectoryError {
     PlacementIntentConflict,
     #[error("actor authority record is malformed, unsupported, or inconsistent")]
     Corrupt,
+    #[error("Root Main terminal fact failed validation: {0}")]
+    RootTerminalFactInvalid(&'static str),
     #[error("actor activation is already owned by another live attempt")]
     Busy,
     #[error("actor activation fence is stale or expired")]
