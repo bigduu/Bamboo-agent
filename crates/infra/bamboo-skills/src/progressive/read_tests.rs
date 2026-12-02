@@ -144,6 +144,10 @@ async fn shared_manager_scopes_and_teardown_do_not_make_ledger_owner_cycle() {
         .await
         .unwrap();
     assert!(Arc::ptr_eq(&ledger, &project_store.selected_budget()));
+    // Let the independent catalog catch-up finish before testing ownership
+    // of the retained bytes.
+    scoped.wait_for_initial_catalog_watch().await;
+    project_store.wait_for_initial_catalog_watch().await;
     let mode_budget = scoped.selected_mode_budget("reader-mode").await;
     assert!(Arc::ptr_eq(&ledger, &mode_budget));
     drop((project_store, mode_budget));

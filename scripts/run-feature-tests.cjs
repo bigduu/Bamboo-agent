@@ -372,7 +372,7 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // Root becoming Work's execution Session. Feature ownership is unchanged.
 // #3451 covers the live model route in default server-execute and stale writes in
 // default Storage and Engine. The additive feature cases keep their existing owners.
-const FEATURE_SOURCE_SHA256 = "99ce2eb95bd4c411f3f67251d3a05932f51442b0e39afe1f90a352e636d3f92c";
+const FEATURE_SOURCE_SHA256 = "d8505471d89ff4eb8739e4473d48b83772f9548a48cdf653254594716ac32298";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
