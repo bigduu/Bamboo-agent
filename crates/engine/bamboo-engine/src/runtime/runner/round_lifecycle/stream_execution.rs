@@ -107,22 +107,22 @@ impl ModelUsageGuard {
         &mut self,
         status: bamboo_domain::ModelCallStatus,
         usage: Option<crate::runtime::stream::handler::ProviderUsageSnapshot>,
-    ) {
-        if let Some(mut snapshot) = self.snapshot.take() {
-            snapshot.status = status;
-            snapshot.usage = reported_token_usage(usage);
-            self.runner.notify_model_usage(
-                snapshot,
-                self.session_birth,
-                self.root_session_id.clone(),
-            );
-        }
+    ) -> Option<bamboo_domain::ModelCallUsage> {
+        let mut snapshot = self.snapshot.take()?;
+        snapshot.status = status;
+        snapshot.usage = reported_token_usage(usage);
+        self.runner.notify_model_usage(
+            &snapshot,
+            self.session_birth,
+            self.root_session_id.as_deref(),
+        );
+        Some(snapshot)
     }
 }
 
 impl Drop for ModelUsageGuard {
     fn drop(&mut self) {
-        self.finish(
+        let _ = self.finish(
             bamboo_infrastructure::telemetry::dropped_model_call_status(),
             None,
         );
@@ -2541,7 +2541,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     let stream = match stream {
         Ok(stream) => stop_repeated_reasoning(stream, completion.clone()),
         Err(error) => {
-            usage_guard.finish(usage_status(&error), None);
+            let _ = usage_guard.finish(usage_status(&error), None);
             observation.finish(crate::runtime::runner::telemetry_error_outcome(&error));
             return Err(error);
         }
@@ -2677,7 +2677,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     let mut stream_output = match stream_output_result {
         Ok(output) => output,
         Err(failure) if update.as_ref().is_some_and(StreamInterruption::committed) => {
-            usage_guard.finish(
+            let _ = usage_guard.finish(
                 usage_status(&failure.error),
                 failure.partial_output.provider_usage,
             );
@@ -2723,7 +2723,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             if let Some(usage) = failure.partial_output.provider_usage {
                 observation.model_usage(&token_usage(usage));
             }
-            usage_guard.finish(
+            let _ = usage_guard.finish(
                 usage_status(&failure.error),
                 failure.partial_output.provider_usage,
             );
@@ -2765,7 +2765,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                 bamboo_infrastructure::telemetry::Outcome::Success,
             )
         };
-    usage_guard.finish(status, stream_output.provider_usage);
+    let model_call = usage_guard.finish(status, stream_output.provider_usage);
     observation.finish(outcome);
 
     let response_rejected = finish_reason == REASONING_REPETITION_FINISH_REASON
@@ -2879,7 +2879,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                 stream_output.thinking_tokens,
                 context_management_telemetry(session, config),
             );
-            match record.to_json_line() {
+            match record.to_json_line_with_model_call(model_call.as_ref()) {
                 Ok(line) => {
                     if let Err(error) = persistence
                         .append_token_usage_record(session_id, &line)

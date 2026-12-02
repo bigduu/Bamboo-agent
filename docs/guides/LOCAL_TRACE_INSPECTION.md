@@ -178,6 +178,12 @@ Deduplicate on `event_id`; retain IDs according to your plugin's own policy.
 When present, `trace_id` and `span_id` identify the real model-call span and can
 be matched with the authenticated local trace API. They do not grant access.
 
+With the diagnostic `token-usage.jsonl` journal enabled, each new row carries
+that versioned usage observation under `model_call` when available. Use its
+`call_id` to match a journal row to a hook event or trace span. The nested
+provider counters distinguish unknown values from reported zero. Existing
+analysis scripts can continue reading the flat journal columns.
+
 The existing legacy numeric session counters cannot represent an unknown
 value; when malformed provider evidence clears a count, compatibility paths
 may use zero or a local estimate. The optional prompt/cache detail is omitted
