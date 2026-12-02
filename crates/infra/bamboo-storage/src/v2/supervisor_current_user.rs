@@ -380,7 +380,7 @@ impl SessionStoreV2 {
             .await?
             .ok_or_else(|| denied("current-user history target is unavailable"))?;
         let target_root = target.identity.root_session_id.clone();
-        let guards = self
+        let (guards, [current, _]) = self
             .lock_host_scope_control_observations(&[source_observation, target], wait)
             .await?;
         for root_id in [&caller.root_session_id, &target_root] {
@@ -388,9 +388,6 @@ impl SessionStoreV2 {
                 .await?
                 .ok_or_else(|| denied("current-user history Root is unavailable"))?;
         }
-        let current = self
-            .peer_delivery_control_session(&caller.session_id, &caller.root_session_id)
-            .await?;
         validate_peer_history_caller(caller, &current)?;
         Ok(CurrentUserPeerGuards {
             source: current,
@@ -482,15 +479,12 @@ impl SessionStoreV2 {
                     "current-user target has no usable actor authority",
                 )
             })?;
-        let authority = self
+        let (authority, [source, current]) = self
             .lock_host_scope_control_observations(&[caller, target.clone()], wait)
             .await?;
         // Re-read protected proof while the same source/target/ancestry guards
         // are held. Copying serialized observations never creates authority.
         let proof = self.management_supervisor_locked(reference).await?;
-        let source = self
-            .peer_delivery_control_session(&reference.session_id, &reference.session_id)
-            .await?;
         if source.created_at != proof.created_at
             || source.authority_identity != proof.authority_identity
         {
@@ -499,9 +493,6 @@ impl SessionStoreV2 {
         self.load_root_authority_unchecked(&target.identity.root_session_id)
             .await?
             .ok_or_else(|| denied("canonical target Root authority changed"))?;
-        let current = self
-            .peer_delivery_control_session(target_id, &target.identity.root_session_id)
-            .await?;
         target
             .check_session(&current)
             .map_err(|error| denied(&error.to_string()))?;

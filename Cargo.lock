@@ -1536,6 +1536,7 @@ dependencies = [
  "chrono",
  "dashmap",
  "fs2",
+ "kqueue",
  "libc",
  "notify",
  "quick_cache",

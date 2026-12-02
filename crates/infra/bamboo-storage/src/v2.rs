@@ -102,6 +102,7 @@ mod cold_main;
 mod compact_main;
 #[cfg(test)]
 mod compact_main_tests;
+mod control_main;
 mod conversation_task_undo;
 mod default_actor_context;
 mod host_registry;
@@ -2652,16 +2653,26 @@ impl SessionStoreV2 {
         expected_root_id: &str,
         control_only: bool,
     ) -> io::Result<Option<Session>> {
-        let raw = match cold_main::read_text(abs_dir.join("session.json")).await {
-            Ok(raw) => raw,
+        let path = abs_dir.join("session.json");
+        let source = if control_only {
+            control_main::read(&path).await
+        } else {
+            cold_main::read(&path).await.and_then(|bytes| {
+                compact_main::validate_full_main(&bytes)?;
+                Ok(Arc::new(bytes))
+            })
+        };
+        let bytes = match source {
+            Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
-        compact_main::validate_full_main(raw.as_bytes())?;
+        let raw = std::str::from_utf8(&bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         let mut main = if control_only {
-            serde_json::from_str::<SessionControlPlane>(&raw).map(|value| value.session)
+            serde_json::from_str::<SessionControlPlane>(raw).map(|value| value.session)
         } else {
-            serde_json::from_str::<Session>(&raw)
+            serde_json::from_str::<Session>(raw)
         }
         .map_err(|error| {
             io::Error::new(
@@ -2737,7 +2748,7 @@ impl SessionStoreV2 {
                 crate::session_merge::main_may_have_uncommitted_response_control(&main, side)
             })
         {
-            let transcript: Session = serde_json::from_str(&raw)?;
+            let transcript: Session = serde_json::from_str(raw)?;
             main.messages = transcript.messages;
         }
         let mut session = overlay_runtime_sidecar(main, sidecar);

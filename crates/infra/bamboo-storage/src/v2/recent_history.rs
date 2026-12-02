@@ -31,6 +31,23 @@ pub(super) struct FileVersion {
     changed: (i64, i64),
 }
 
+impl FileVersion {
+    // An in-place edit can share the previous timestamp within a filesystem
+    // clock tick. Only retain authority input after that tick has passed.
+    pub(super) fn settled_for_control_cache(&self) -> bool {
+        #[cfg(unix)]
+        {
+            let (seconds, nanos) = self.changed;
+            nanos != 0 && chrono::Utc::now().timestamp().saturating_sub(seconds) > 1
+        }
+        #[cfg(not(unix))]
+        {
+            // Do not retain an open canonical Main across Windows replacements.
+            false
+        }
+    }
+}
+
 #[cfg(unix)]
 pub(super) async fn file_version(path: &Path) -> Option<FileVersion> {
     version_from_metadata(&tokio::fs::symlink_metadata(path).await.ok()?)

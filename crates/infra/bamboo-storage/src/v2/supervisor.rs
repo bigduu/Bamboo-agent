@@ -151,7 +151,7 @@ async fn real_directory(path: &Path) -> io::Result<bool> {
     }
 }
 
-async fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
+async fn require_regular(path: &Path) -> io::Result<()> {
     let metadata = fs::symlink_metadata(path).await.map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
             invalid("published Root has missing canonical files")
@@ -162,6 +162,11 @@ async fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
     if !metadata.file_type().is_file() {
         return Err(invalid("canonical authority is not a regular file"));
     }
+    Ok(())
+}
+
+async fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
+    require_regular(path).await?;
     cold_main::read_state_file(path).await
 }
 
@@ -391,8 +396,9 @@ impl SessionStoreV2 {
             side.authority_identity,
             SessionAuthorityIdentity::Supervisor { .. }
         ) {
-            let main_bytes = read_regular(&directory.join("session.json")).await?;
-            compact_main::validate_full_main(&main_bytes)?;
+            let path = directory.join("session.json");
+            require_regular(&path).await?;
+            let main_bytes = super::control_main::read(&path).await?;
             let main: MainIdentity = serde_json::from_slice(&main_bytes)
                 .map_err(|_| invalid("invalid canonical session.json"))?;
             validate_management(
