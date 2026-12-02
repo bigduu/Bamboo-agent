@@ -470,6 +470,9 @@ impl Agent {
         &self,
         session: &Session,
     ) -> Arc<super::context_compaction::ContextCompaction> {
+        self.runtime
+            .background_message_summaries
+            .discard(&session.id);
         self.runtime.context_compactions.begin(session)
     }
 

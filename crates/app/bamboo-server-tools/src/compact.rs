@@ -3,11 +3,10 @@ use bamboo_agent_core::tools::{Tool, ToolClass, ToolCtx, ToolError, ToolOutcome,
 use serde::Deserialize;
 use serde_json::json;
 
-/// Server-side tool for manually triggering conversation context compression.
+/// Server-side tool for requesting conversation context compression.
 ///
-/// Unlike automatic compression (which triggers based on token thresholds), this
-/// tool lets the model or user proactively compress history at natural task boundaries.
-/// It bypasses the exposure gate and always forces a compression cycle.
+/// The model can request a pass at a natural task boundary before automatic
+/// thresholds are reached. The runner owns admission and publication.
 pub struct CompactContextTool;
 
 #[derive(Debug, Deserialize)]
@@ -23,11 +22,12 @@ impl Tool for CompactContextTool {
     }
 
     fn description(&self) -> &str {
-        "Manually compress conversation history using the configured summary or \
+        "Request conversation compression using the configured summary or \
          message_summary strategy to free up context window space. \
          Use at natural task boundaries (after finishing a feature, before starting a new topic). \
          message_summary summarizes historical user/assistant text, retains the current user \
-         request, and removes completed tool exchanges from the next model context. \
+         request, and removes archived tool exchanges from subsequent model context. \
+         It can generate a summary in the background while requests still fit. \
          Message summaries wait for the current tool batch and can archive unanswered calls \
          superseded by a newer user turn. \
          The summary strategy accepts optional focus instructions; message_summary ignores \
@@ -71,7 +71,7 @@ impl Tool for CompactContextTool {
         Ok(ToolOutcome::Completed(ToolResult {
             success: true,
             result: format!(
-                "Context compression requested{}. Compression will be applied before the next turn.",
+                "Context compression requested{}. Continue the current work. A valid summary is applied at a safe request boundary.",
                 instructions_note
             ),
             display_preference: Some("Collapsible".to_string()),
@@ -98,7 +98,7 @@ mod tests {
         assert!(result.success);
         assert_eq!(
             result.result,
-            "Context compression requested. Compression will be applied before the next turn."
+            "Context compression requested. Continue the current work. A valid summary is applied at a safe request boundary."
         );
         assert_eq!(result.display_preference.as_deref(), Some("Collapsible"));
     }

@@ -5,9 +5,9 @@ use crate::{BudgetStrategy, TokenBudget};
 use bamboo_domain::MessagePhase;
 use bamboo_domain::{
     is_post_compaction_recovery, message_summary_archive_message_ids,
-    message_summary_tool_work_pending, CompressionEvent, CompressionEventKind,
-    CompressionTriggerType, ConversationSummary, Message, MessageSummaryToolProtocolError,
-    ModelContextResetReason, Session,
+    message_summary_archive_prefix_ids, message_summary_tool_work_pending, sha256_hex,
+    CompressionEvent, CompressionEventKind, CompressionTriggerType, ConversationSummary, Message,
+    MessageSummaryToolProtocolError, ModelContextResetReason, Session,
 };
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -184,6 +184,7 @@ pub struct CompressionPlan {
     /// Stable identifier for all requests and the persisted event belonging to
     /// one logical compression pass.
     pub logical_pass_id: Option<String>,
+    message_summary_prefix_len: Option<usize>,
     /// Tokens from active prompt blocks rendered outside `Session.messages`.
     pub fixed_prompt_tokens: u32,
     pub compressed_message_ids: Vec<String>,
@@ -238,11 +239,22 @@ pub struct CompressionCandidatePlan {
     retained_input_tokens: u32,
     context_window: u32,
     target_limit: u32,
-    message_summary_snapshot: Option<Vec<u8>>,
+    message_summary_snapshot: Option<String>,
+    message_summary_prefix_len: Option<usize>,
     summary_budget_clamped: bool,
 }
 
 impl CompressionCandidatePlan {
+    /// Allow a message-summary candidate to be applied to the same snapshot
+    /// with an appended suffix. Finalization still verifies the captured rows,
+    /// archive, and tool protocol against the live session.
+    pub fn at_message_summary_checkpoint(mut self, prefix_len: usize) -> Self {
+        if self.kind == CompressionEventKind::MessageSummary {
+            self.message_summary_prefix_len = Some(prefix_len);
+        }
+        self
+    }
+
     /// Process-local identity for a MessageSummary candidate. The snapshot
     /// already captures the transcript, existing archive and pending work.
     pub fn message_summary_fingerprint(&self) -> Option<u64> {
@@ -592,17 +604,25 @@ pub fn build_forced_compression_candidate_plan_with_input_costs(
         context_window,
         target_limit,
         message_summary_snapshot: None,
+        message_summary_prefix_len: None,
         summary_budget_clamped,
     })
 }
 
-fn message_summary_snapshot(session: &Session) -> Result<Vec<u8>, CompressionPlanError> {
+fn message_summary_snapshot(
+    session: &Session,
+    prefix_len: usize,
+) -> Result<String, CompressionPlanError> {
     serde_json::to_vec(&(
-        &session.messages,
+        session
+            .messages
+            .get(..prefix_len)
+            .ok_or(CompressionPlanError::CandidateSetChanged)?,
         &session.conversation_summary,
         &session.compression_events,
         message_summary_tool_work_pending(session),
     ))
+    .map(|snapshot| sha256_hex(&snapshot))
     .map_err(|_| CompressionPlanError::CandidateSetChanged)
 }
 
@@ -795,7 +815,8 @@ pub fn build_message_summary_candidate_plan_with_input_costs(
         retained_input_tokens,
         context_window: budget.compression_window_tokens(),
         target_limit,
-        message_summary_snapshot: Some(message_summary_snapshot(session)?),
+        message_summary_snapshot: Some(message_summary_snapshot(session, session.messages.len())?),
+        message_summary_prefix_len: None,
         summary_budget_clamped: target_summary_tokens < desired_summary_tokens,
     })
 }
@@ -814,7 +835,12 @@ pub fn finalize_compression_candidate_plan(
         return Err(CompressionPlanError::EmptyMessageSummary);
     }
     if let Some(expected) = candidate.message_summary_snapshot.as_ref() {
-        let actual = message_summary_snapshot(session)?;
+        let actual = message_summary_snapshot(
+            session,
+            candidate
+                .message_summary_prefix_len
+                .unwrap_or(session.messages.len()),
+        )?;
         if expected != &actual {
             return Err(CompressionPlanError::CandidateSetChanged);
         }
@@ -838,6 +864,13 @@ pub fn finalize_compression_candidate_plan(
         .iter()
         .map(String::as_str)
         .collect::<HashSet<_>>();
+    if let Some(prefix_len) = candidate.message_summary_prefix_len {
+        let eligible = message_summary_archive_prefix_ids(session, prefix_len)
+            .map_err(|_| CompressionPlanError::CandidateSetChanged)?;
+        if eligible != candidate_ids {
+            return Err(CompressionPlanError::CandidateSetChanged);
+        }
+    }
     let counter = TiktokenTokenCounter::default();
     let summary_tokens = summary_prompt_tokens(candidate.kind, &summary_content, &counter);
     let actual_summary_content_tokens = counter.count_text(&summary_content);
@@ -856,7 +889,10 @@ pub fn finalize_compression_candidate_plan(
         .saturating_add(candidate.retained_input_tokens)
         .saturating_add(summary_tokens)
         .saturating_add(recovery_tokens);
-    if projected_tokens > candidate.target_limit {
+    // An appended suffix can change both the retained footprint and the
+    // current provider budget. The background path requires a fresh complete
+    // provider projection before committing, instead of using this estimate.
+    if candidate.message_summary_prefix_len.is_none() && projected_tokens > candidate.target_limit {
         return Err(CompressionPlanError::SummaryExceedsTarget {
             projected_tokens,
             target_tokens: candidate.target_limit,
@@ -866,6 +902,7 @@ pub fn finalize_compression_candidate_plan(
     Ok(CompressionPlan {
         kind: candidate.kind,
         logical_pass_id: None,
+        message_summary_prefix_len: candidate.message_summary_prefix_len,
         fixed_prompt_tokens: candidate.additional_fixed_tokens,
         compressed_message_ids: candidate.compressed_message_ids,
         messages_to_summarize: candidate.messages_to_summarize,
@@ -1262,6 +1299,7 @@ fn build_compression_plan_with_summary_internal(
     Ok(CompressionPlan {
         kind: CompressionEventKind::Summary,
         logical_pass_id: None,
+        message_summary_prefix_len: None,
         fixed_prompt_tokens: 0,
         compressed_message_ids,
         messages_to_summarize,
@@ -1471,7 +1509,10 @@ pub fn apply_compression_plan(session: &mut Session, plan: CompressionPlan) -> u
         .collect();
 
     let mut changed_indexes = Vec::new();
-    for (index, message) in session.messages.iter_mut().enumerate() {
+    let prefix_len = plan
+        .message_summary_prefix_len
+        .unwrap_or(session.messages.len());
+    for (index, message) in session.messages.iter_mut().take(prefix_len).enumerate() {
         if message.compressed || !compressed_ids.contains(message.id.as_str()) {
             continue;
         }
@@ -1495,6 +1536,7 @@ pub fn apply_compression_plan(session: &mut Session, plan: CompressionPlan) -> u
         plan.latency_ms,
     );
     event.kind = plan.kind;
+    event.message_summary_prefix_len = plan.message_summary_prefix_len;
     if let Some(logical_pass_id) = plan.logical_pass_id.as_ref() {
         event.id.clone_from(logical_pass_id);
     }
