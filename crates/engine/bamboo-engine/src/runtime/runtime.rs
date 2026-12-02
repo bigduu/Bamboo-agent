@@ -1228,6 +1228,15 @@ impl AgentRuntime {
                     }),
             );
         }
+        // Work shares one durable token budget across chat and auxiliary calls.
+        // A pending summary must not reserve the foreground request's tokens.
+        let background_message_summaries =
+            if config.features.async_message_summary && ticket_token_budget.is_none() {
+                Some(self.background_message_summaries.clone())
+            } else {
+                self.background_message_summaries.discard(&session.id);
+                None
+            };
         let mut loop_config = AgentLoopConfig {
             ticket_worker_plan: ticket_worker_plan.clone(),
             guidance_active_run_id,
@@ -1290,7 +1299,7 @@ impl AgentRuntime {
                 .unwrap_or(0.20),
             context_management: config.context_management.clone(),
             context_compactions: Some(self.context_compactions.clone()),
-            background_message_summaries: Some(self.background_message_summaries.clone()),
+            background_message_summaries,
             automatic_message_summary_no_progress: Default::default(),
             summary_safe_window_percent: config
                 .memory()

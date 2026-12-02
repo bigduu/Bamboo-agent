@@ -27,7 +27,7 @@ impl Tool for CompactContextTool {
          Use at natural task boundaries (after finishing a feature, before starting a new topic). \
          message_summary summarizes historical user/assistant text, retains the current user \
          request, and removes archived tool exchanges from subsequent model context. \
-         It can generate a summary in the background while requests still fit. \
+         If enabled, background generation lets the conversation continue while requests still fit. \
          Message summaries wait for the current tool batch and can archive unanswered calls \
          superseded by a newer user turn. \
          The summary strategy accepts optional focus instructions; message_summary ignores \
