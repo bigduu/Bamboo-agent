@@ -149,7 +149,6 @@ async fn native_dispatch_events(
         policy_guard: &mut super::ToolPolicyGuard::default(),
         task_context: &mut task_context,
         compression_model_name: None,
-        compression_model_provider: None,
         tool_schemas: &schemas,
         effective_callable_set: &effective,
     })
