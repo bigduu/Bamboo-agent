@@ -272,10 +272,26 @@ fn request_host_candidates(req: &HttpRequest) -> Vec<String> {
     candidates
 }
 
+pub(crate) struct RequireAccessPassword;
+
+fn server_password_required(req: &HttpRequest) -> bool {
+    req.app_data::<RequireAccessPassword>().is_some()
+}
+
+pub(crate) fn ensure_password_can_be_cleared(req: &HttpRequest) -> Result<(), AppError> {
+    if server_password_required(req) {
+        return Err(AppError::BadRequest(
+            "This Bamboo listener requires an access password. Change the password instead."
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn is_local_request(req: &HttpRequest) -> bool {
     // The managed listener receives Tailnet traffic from the local Tailscale
     // daemon. Its socket address distinguishes it from the desktop listener.
-    if crate::server::tailscale::is_ingress(req) {
+    if server_password_required(req) || crate::server::tailscale::is_ingress(req) {
         return false;
     }
     // The real TCP peer is the source of truth for the local-bypass decision. A
@@ -369,6 +385,91 @@ fn compute_password_hash(password: &str, salt_hex: &str) -> Option<String> {
     hasher.update(&salt);
     hasher.update(password.as_bytes());
     Some(hex::encode(hasher.finalize()))
+}
+
+fn generate_access_verifier(password: &str) -> Result<(String, String), AppError> {
+    let mut salt = [0_u8; 16];
+    rand::rng().fill(&mut salt);
+    let salt = hex::encode(salt);
+    let hash = compute_password_hash(password, &salt).ok_or_else(|| {
+        AppError::InternalError(anyhow::anyhow!("failed to compute password hash"))
+    })?;
+    Ok((hash, salt))
+}
+
+fn replace_access_verifier(config: &mut Config, verifier: Option<(String, String)>) {
+    // Update the verifier in place so password changes retain paired devices.
+    let access = config.access_control.get_or_insert_with(Default::default);
+    access.password_enabled = verifier.is_some();
+    (access.password_hash, access.password_salt) = verifier
+        .map(|(hash, salt)| (Some(hash), Some(salt)))
+        .unwrap_or_default();
+    access.updated_at = Some(Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true));
+}
+
+pub(crate) struct StartupAccessPasswordUpdate {
+    revision: u64,
+    password: String,
+}
+
+pub(crate) async fn prepare_startup_access_password(
+    app_state: &AppState,
+    startup: crate::server::StartupPassword,
+) -> Result<Option<StartupAccessPasswordUpdate>, String> {
+    use crate::server::StartupPassword;
+
+    // AppState loads the encrypted verifier. The exact status snapshot below
+    // deliberately strips verifier material and supplies the initial CAS revision.
+    let saved_password_usable = has_usable_access_password(&*app_state.config.read().await);
+    if saved_password_usable && matches!(&startup, StartupPassword::Initialize { .. }) {
+        return Ok(None);
+    }
+    let exact = app_state
+        .read_exact_credential_section(bamboo_config::SectionId::AccessControl)
+        .await
+        .map_err(|error| format!("Cannot load the Bamboo access password: {error}"))?;
+    if exact.config.access_control.as_ref().is_some_and(|access| {
+        access.repair_required || (access.password_enabled && !saved_password_usable)
+    }) {
+        return Err("Cannot load the saved Bamboo access password. If access settings changed, restart the server. Repair unavailable credentials in local Access Password settings.".into());
+    }
+    let password = match startup {
+        StartupPassword::Set(password) => password,
+        StartupPassword::Initialize {
+            read_initial_password,
+            ..
+        } => tokio::task::spawn_blocking(read_initial_password)
+            .await
+            .map_err(|_| "Cannot read the initial Bamboo access password.".to_string())??,
+    };
+    let trimmed = password.trim();
+    if trimmed.chars().count() < 4
+        || trimmed.contains(['\r', '\n'])
+        || bamboo_config::patch::is_masked_api_key(trimmed)
+    {
+        return Err("The Bamboo access password must be a single line with at least four characters and cannot be a mask.".into());
+    }
+    Ok(Some(StartupAccessPasswordUpdate {
+        revision: exact.section.revision,
+        password,
+    }))
+}
+
+impl StartupAccessPasswordUpdate {
+    pub(crate) async fn save(self, app_state: &AppState) -> Result<(), String> {
+        let Self { revision, password } = self;
+        app_state
+            .update_access_control_credentials(revision, true, BTreeSet::new(), move |config| {
+                let password = password.trim();
+                if !verify_password(config, password) {
+                    replace_access_verifier(config, Some(generate_access_verifier(password)?));
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|error| format!("Cannot save the Bamboo access password: {error}"))?;
+        Ok(())
+    }
 }
 
 fn verify_password(config: &Config, password: &str) -> bool {
@@ -682,7 +783,9 @@ fn is_public_access_route(path: &str) -> bool {
 /// This MUST stay a pure extraction of the middleware's prior allow expression:
 /// changing it changes the gate for every route at once.
 pub(crate) fn request_is_authorized(req: &HttpRequest, config: &Config) -> bool {
-    if crate::server::tailscale::is_ingress(req) && !has_usable_access_password(config) {
+    if (server_password_required(req) || crate::server::tailscale::is_ingress(req))
+        && !has_usable_access_password(config)
+    {
         return false;
     }
     if access_repair_required(config) {
@@ -715,7 +818,8 @@ pub(crate) fn bootstrap_access_snapshot(
         .as_ref()
         .is_some_and(|access| access.password_enabled);
     let device_auth_enabled = has_active_devices(config);
-    let repair_required = access_repair_required(config);
+    let repair_required = access_repair_required(config)
+        || (server_password_required(req) && !has_usable_access_password(config));
 
     let policy = if repair_required {
         BootstrapAuthPolicy::RepairRequired
@@ -825,8 +929,10 @@ fn build_access_status(config: &Config, req: &HttpRequest) -> AccessStatusRespon
     // v2-P2 (#181): once any device is paired, public access requires a
     // credential even if the root password itself is unset — the device tokens
     // become the gating mechanism. No devices + no password ⇒ unchanged behavior.
-    let credential_required =
-        password_enabled || has_active_devices(config) || access_repair_required(config);
+    let credential_required = server_password_required(req)
+        || password_enabled
+        || has_active_devices(config)
+        || access_repair_required(config);
 
     AccessStatusResponse {
         password_enabled,
@@ -857,7 +963,11 @@ fn build_exact_access_status(
     AccessStatusResponse {
         password_enabled,
         local_bypass,
-        requires_password: (password_enabled || has_device || repair_required) && !local_bypass,
+        requires_password: (server_password_required(req)
+            || password_enabled
+            || has_device
+            || repair_required)
+            && !local_bypass,
     }
 }
 
@@ -962,6 +1072,9 @@ pub async fn update_access_password(
     let local_bypass = is_local_request(&req);
     let payload = payload.into_inner();
     let action = payload.action.unwrap_or(AccessPasswordAction::Replace);
+    if matches!(action, AccessPasswordAction::Clear) {
+        ensure_password_can_be_cleared(&req)?;
+    }
     if !payload.value.is_empty() && !payload.new_password.is_empty() {
         return Err(AppError::BadRequest(
             "password replace must use either value or new_password, not both".to_string(),
@@ -994,18 +1107,11 @@ pub async fn update_access_password(
 
     let expected_revision = payload.expected_revision;
     let current_password = payload.current_password.trim().to_string();
-    let (password_hash, salt_hex) = if matches!(action, AccessPasswordAction::Replace) {
-        let mut salt_bytes = [0_u8; 16];
-        rand::rng().fill(&mut salt_bytes);
-        let salt_hex = hex::encode(salt_bytes);
-        let password_hash = compute_password_hash(replacement, &salt_hex).ok_or_else(|| {
-            AppError::InternalError(anyhow::anyhow!("failed to compute password hash"))
-        })?;
-        (Some(password_hash), Some(salt_hex))
+    let verifier = if matches!(action, AccessPasswordAction::Replace) {
+        Some(generate_access_verifier(replacement)?)
     } else {
-        (None, None)
+        None
     };
-    let updated_at = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
 
     let (updated, revision, metadata, section) = app_state
         .update_access_control_credentials(
@@ -1032,15 +1138,7 @@ pub async fn update_access_password(
                         ));
                     }
                 }
-                // Mutate in place so an existing `access_control` keeps its paired
-                // `devices` across a root-password change. Replacing the whole
-                // struct with `devices: vec![]` would silently wipe every device
-                // token on every password update (#181).
-                let access = config.access_control.get_or_insert_with(Default::default);
-                access.password_enabled = matches!(action, AccessPasswordAction::Replace);
-                access.password_hash = password_hash.clone();
-                access.password_salt = salt_hex.clone();
-                access.updated_at = Some(updated_at.clone());
+                replace_access_verifier(config, verifier);
                 Ok(())
             },
         )

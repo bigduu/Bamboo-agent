@@ -1,4 +1,4 @@
-use actix_web::{web, HttpResponse};
+use actix_web::{web, HttpRequest, HttpResponse};
 use bamboo_config::{
     credential_ref, patch::is_masked_api_key, ConfigStoreError, CredentialRef, DefaultsConfig,
     FeatureFlags, HooksSection, MemorySection, ModelLimitsSection, ModelPolicySection,
@@ -644,12 +644,16 @@ pub async fn put_typed_section(
 /// section revision as the CAS authority. Credential-backed resets rebase on
 /// unrelated credential changes inside their recoverable exact transaction.
 pub async fn reset_typed_section(
+    req: HttpRequest,
     app_state: web::Data<AppState>,
     path: web::Path<String>,
     payload: web::Json<ResetTypedSectionRequest>,
 ) -> Result<HttpResponse, AppError> {
     let name = path.into_inner();
     let id = section_id(&name)?;
+    if id == SectionId::AccessControl {
+        super::super::access_control::ensure_password_can_be_cleared(&req)?;
+    }
     let expected_revision = payload.expected_revision;
 
     match id {
