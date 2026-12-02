@@ -66,6 +66,7 @@ bytes = "1"
 
 [target.'cfg(windows)'.dependencies]
 rust_ocr = "0.1.5"
+tempfile = "3"
 
 [dev-dependencies]
 bamboo-infrastructure = { path = "../../infra/bamboo-infrastructure", features = ["test-utils"] }
