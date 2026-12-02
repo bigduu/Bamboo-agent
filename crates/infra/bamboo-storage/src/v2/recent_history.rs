@@ -22,7 +22,7 @@ const MAX_CACHED_SESSIONS: usize = 64;
 // All Stores share one process-local budget.
 static RECENT_HISTORY: LazyLock<RecentHistoryCache> = LazyLock::new(RecentHistoryCache::default);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) struct FileVersion {
     volume: u64,
     file_id: [u8; 16],
@@ -33,8 +33,17 @@ pub(super) struct FileVersion {
 
 #[cfg(unix)]
 pub(super) async fn file_version(path: &Path) -> Option<FileVersion> {
+    version_from_metadata(&tokio::fs::symlink_metadata(path).await.ok()?)
+}
+
+#[cfg(unix)]
+pub(super) fn opened_file_version(file: &std::fs::File) -> Option<FileVersion> {
+    version_from_metadata(&file.metadata().ok()?)
+}
+
+#[cfg(unix)]
+fn version_from_metadata(metadata: &std::fs::Metadata) -> Option<FileVersion> {
     use std::os::unix::fs::MetadataExt;
-    let metadata = tokio::fs::symlink_metadata(path).await.ok()?;
     metadata.is_file().then(|| FileVersion {
         volume: metadata.dev(),
         file_id: u128::from(metadata.ino()).to_le_bytes(),
@@ -47,12 +56,7 @@ pub(super) async fn file_version(path: &Path) -> Option<FileVersion> {
 #[cfg(windows)]
 pub(super) async fn file_version(path: &Path) -> Option<FileVersion> {
     use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_BASIC_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
-    };
-
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || {
         let file = std::fs::OpenOptions::new()
@@ -60,50 +64,64 @@ pub(super) async fn file_version(path: &Path) -> Option<FileVersion> {
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)
             .ok()?;
-        let metadata = file.metadata().ok()?;
-        if !metadata.is_file() {
-            return None;
-        }
-        let mut identity = FILE_ID_INFO::default();
-        let mut times = FILE_BASIC_INFO::default();
-        // The handle is live and each output buffer matches its information class.
-        let (identity_ok, times_ok) = unsafe {
-            (
-                GetFileInformationByHandleEx(
-                    file.as_raw_handle().cast(),
-                    FileIdInfo,
-                    (&mut identity as *mut FILE_ID_INFO).cast(),
-                    size_of::<FILE_ID_INFO>() as u32,
-                ),
-                GetFileInformationByHandleEx(
-                    file.as_raw_handle().cast(),
-                    FileBasicInfo,
-                    (&mut times as *mut FILE_BASIC_INFO).cast(),
-                    size_of::<FILE_BASIC_INFO>() as u32,
-                ),
-            )
-        };
-        if identity_ok == 0
-            || times_ok == 0
-            || times.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        {
-            return None;
-        }
-        Some(FileVersion {
-            volume: identity.VolumeSerialNumber,
-            file_id: identity.FileId.Identifier,
-            len: metadata.len(),
-            modified: (times.LastWriteTime, 0),
-            changed: (times.ChangeTime, 0),
-        })
+        opened_file_version(&file)
     })
     .await
     .ok()
     .flatten()
 }
 
+#[cfg(windows)]
+pub(super) fn opened_file_version(file: &std::fs::File) -> Option<FileVersion> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_BASIC_INFO, FILE_ID_INFO,
+    };
+
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let mut identity = FILE_ID_INFO::default();
+    let mut times = FILE_BASIC_INFO::default();
+    // The handle is live and each output buffer matches its information class.
+    let (identity_ok, times_ok) = unsafe {
+        (
+            GetFileInformationByHandleEx(
+                file.as_raw_handle().cast(),
+                FileIdInfo,
+                (&mut identity as *mut FILE_ID_INFO).cast(),
+                size_of::<FILE_ID_INFO>() as u32,
+            ),
+            GetFileInformationByHandleEx(
+                file.as_raw_handle().cast(),
+                FileBasicInfo,
+                (&mut times as *mut FILE_BASIC_INFO).cast(),
+                size_of::<FILE_BASIC_INFO>() as u32,
+            ),
+        )
+    };
+    if identity_ok == 0 || times_ok == 0 || times.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    {
+        return None;
+    }
+    Some(FileVersion {
+        volume: identity.VolumeSerialNumber,
+        file_id: identity.FileId.Identifier,
+        len: metadata.len(),
+        modified: (times.LastWriteTime, 0),
+        changed: (times.ChangeTime, 0),
+    })
+}
+
 #[cfg(not(any(unix, windows)))]
 pub(super) async fn file_version(_path: &Path) -> Option<FileVersion> {
+    None
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(super) fn opened_file_version(_file: &std::fs::File) -> Option<FileVersion> {
     None
 }
 

@@ -113,6 +113,7 @@ use provider_transcript_metrics::{
 pub use provider_transcript_metrics::{
     ProviderTranscriptMetricDistribution, ProviderTranscriptPersistenceMetricsSnapshot,
 };
+mod history_pages;
 mod recent_history;
 mod root_actor_input;
 #[cfg(test)]
@@ -10077,6 +10078,15 @@ impl Storage for SessionStoreV2 {
         session_id: &str,
     ) -> io::Result<Option<bamboo_domain::session::history::SessionHistoryWindow>> {
         self.read_recent_history(session_id).await
+    }
+
+    async fn load_session_history_before(
+        &self,
+        session_id: &str,
+        end: usize,
+        limit: usize,
+    ) -> io::Result<Option<bamboo_domain::session::history::SessionHistoryBefore>> {
+        self.read_history_before(session_id, end, limit).await
     }
 
     async fn load_execution_admission_snapshot(

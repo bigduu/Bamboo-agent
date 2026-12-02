@@ -19,6 +19,7 @@ chrono = { workspace = true }
 uuid = { workspace = true }
 base64 = "0.23"
 dashmap = "6"
+quick_cache = "0.7"
 fs2 = "0.4"
 notify = "8"
 sha2 = { workspace = true }
