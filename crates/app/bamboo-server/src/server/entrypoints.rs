@@ -330,6 +330,7 @@ pub async fn run_with_bind_and_static_tls(
 }
 
 /// Start the standalone CLI listener with its access-password input policy.
+/// Call `on_listening` once its direct HTTP listeners have started accepting.
 pub async fn run_with_startup_access_password(
     bamboo_home_dir: PathBuf,
     port: u16,
@@ -337,6 +338,7 @@ pub async fn run_with_startup_access_password(
     static_dir: Option<PathBuf>,
     tls: Option<TlsConfig>,
     startup_password: StartupPassword,
+    on_listening: Option<ServeReadyNotifier>,
 ) -> Result<(), String> {
     run_with_static_options(
         bamboo_home_dir,
@@ -346,6 +348,7 @@ pub async fn run_with_startup_access_password(
         tls,
         ServeOptions {
             startup_password: Some(startup_password),
+            on_listening,
             ..ServeOptions::default()
         },
     )
@@ -414,7 +417,11 @@ struct ServeOptions {
     native_scope: bool,
     shutdown: Option<ManagedShutdown>,
     startup_password: Option<StartupPassword>,
+    on_listening: Option<ServeReadyNotifier>,
 }
+
+/// Reports the scheme and bound addresses of a running standalone server.
+pub type ServeReadyNotifier = Box<dyn FnOnce(&str, &[SocketAddr]) -> std::io::Result<()> + Send>;
 
 /// Operator-provided input for the standalone access credential store.
 pub enum StartupPassword {
@@ -439,6 +446,7 @@ async fn run_with_static_options(
         native_scope,
         shutdown,
         startup_password,
+        on_listening,
     } = options;
     info!("Starting unified server on {}:{}...", bind, port);
 
@@ -580,8 +588,8 @@ async fn run_with_static_options(
         .as_ref()
         .map(|access| TailscaleAccess::reconcile(access.clone(), app_state_for_shutdown.clone()));
     let mut committed_update = None;
-    let result = match shutdown {
-        Some(shutdown) => {
+    let result = match (shutdown, on_listening) {
+        (Some(shutdown), _) => {
             shutdown
                 .run(
                     server,
@@ -590,7 +598,20 @@ async fn run_with_static_options(
                 )
                 .await
         }
-        None => server.await,
+        (None, Some(notify)) => {
+            let mut server = server;
+            // The first poll starts the Actix workers and accept loop. An
+            // immediate startup error wins over the readiness notification.
+            tokio::select! {
+                biased;
+                result = &mut server => result,
+                ready = async { notify(scheme, &addresses) } => match ready {
+                    Ok(()) => server.await,
+                    Err(error) => Err(error),
+                },
+            }
+        }
+        (None, None) => server.await,
     };
     if let Some(reconcile) = reconcile {
         reconcile.abort();

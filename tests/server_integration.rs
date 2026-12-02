@@ -84,12 +84,24 @@ mod startup_access_password {
     use tokio::{process::Command, time};
     use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 
+    // Each fixture boots an entire AppState and extracts the embedded frontend.
+    // Keep those boots sequential so the startup deadlines are reproducible.
+    static SERVER_STARTUP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     fn command(fixture: &Path) -> (Command, String) {
         let port = TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
             .unwrap()
             .port();
+        let mut command = serve_command(fixture);
+        command
+            .args(["--bind", "0.0.0.0", "--port"])
+            .arg(port.to_string());
+        (command, format!("http://127.0.0.1:{port}"))
+    }
+
+    fn serve_command(fixture: &Path) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_bamboo"));
         command
             .env_clear()
@@ -98,8 +110,7 @@ mod startup_access_password {
             .env("USERPROFILE", fixture)
             .env("BAMBOO_JIANDU_DATA_DIR", fixture.join("jiandu"))
             .env("BAMBOO_WS_AUTH_DEADLINE_MS", "300")
-            .args(["serve", "--bind", "0.0.0.0", "--workers", "1", "--port"])
-            .arg(port.to_string())
+            .args(["serve", "--workers", "1"])
             .arg("--data-dir")
             .arg(fixture.join("data"))
             .stdin(Stdio::null())
@@ -108,7 +119,7 @@ mod startup_access_password {
         if let Some(system_root) = std::env::var_os("SystemRoot") {
             command.env("SystemRoot", system_root);
         }
-        (command, format!("http://127.0.0.1:{port}"))
+        command
     }
 
     async fn ready(
@@ -157,6 +168,7 @@ mod startup_access_password {
 
     #[tokio::test]
     async fn startup_password_protects_local_clients_and_preserves_settings_changes() {
+        let _startup = SERVER_STARTUP.lock().await;
         let temp = tempfile::tempdir().unwrap();
         let fixture = temp.path();
         let password = uuid::Uuid::new_v4().to_string();
@@ -348,6 +360,7 @@ mod startup_access_password {
 
     #[tokio::test]
     async fn explicit_cli_password_can_initialize_and_replace_the_saved_password() {
+        let _startup = SERVER_STARTUP.lock().await;
         let temp = tempfile::tempdir().unwrap();
         let fixture = temp.path();
         let initial_password = uuid::Uuid::new_v4().to_string();
@@ -390,6 +403,7 @@ mod startup_access_password {
 
     #[tokio::test]
     async fn required_password_without_a_valid_seed_exits_before_serving() {
+        let _startup = SERVER_STARTUP.lock().await;
         let temp = tempfile::tempdir().unwrap();
         let password_file = temp.path().join("empty-password");
         fs::write(&password_file, " \r\n").unwrap();
@@ -410,5 +424,165 @@ mod startup_access_password {
             assert!(!result.status.success(), "{stderr}");
             assert!(stderr.contains(diagnostic), "{stderr}");
         }
+    }
+
+    // Only constructed from our fixture launcher's startup receipt, never
+    // from a configured port or a machine-wide process lookup.
+    struct BackgroundFixture(u32);
+
+    impl BackgroundFixture {
+        fn from_stdout(stdout: &str) -> Option<Self> {
+            let pid = stdout.lines().find_map(|line| {
+                line.strip_prefix("Bamboo is running in the background (PID ")
+                    .and_then(|pid| pid.strip_suffix(")."))
+            })?;
+            let pid: u32 = pid.parse().ok()?;
+            (pid > 1).then_some(Self(pid))
+        }
+    }
+
+    impl Drop for BackgroundFixture {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            unsafe {
+                libc::kill(self.0 as libc::pid_t, libc::SIGKILL);
+            }
+            #[cfg(windows)]
+            unsafe {
+                use windows_sys::Win32::{
+                    Foundation::CloseHandle,
+                    System::Threading::{
+                        OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+                        PROCESS_TERMINATE,
+                    },
+                };
+
+                let handle = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, self.0);
+                if !handle.is_null() {
+                    TerminateProcess(handle, 1);
+                    WaitForSingleObject(handle, 5_000);
+                    CloseHandle(handle);
+                }
+            }
+        }
+    }
+
+    async fn background_output(mut command: Command) -> std::process::Output {
+        time::timeout(Duration::from_secs(75), command.output())
+            .await
+            .expect("background launcher should return")
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn background_lan_is_ready_after_the_launcher_exits_and_requires_the_password() {
+        let _startup = SERVER_STARTUP.lock().await;
+        let temp = tempfile::Builder::new()
+            .prefix("bamboo background test ")
+            .tempdir()
+            .unwrap();
+        let password = uuid::Uuid::new_v4().to_string();
+        let mut command = serve_command(temp.path());
+        command
+            .args([
+                "--background",
+                "--bind",
+                "0.0.0.0",
+                "--port",
+                "0",
+                "--password",
+            ])
+            .arg(&password);
+        let output = background_output(command).await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let server = BackgroundFixture::from_stdout(&stdout);
+        assert!(output.status.success(), "{stderr}\n{stdout}");
+        let _server = server.expect("launcher must report the detached process");
+        assert!(!stdout.contains(&password));
+        assert!(!stderr.contains(&password));
+        assert!(temp
+            .path()
+            .join("data/logs/background-stderr.log")
+            .is_file());
+
+        let port = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("Listening on http://0.0.0.0:"))
+            .expect("launcher must report the dynamic IPv4 address");
+        let base = format!("http://127.0.0.1:{port}");
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        assert_eq!(
+            client
+                .get(format!("{base}/api/v1/sessions"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            verify(&client, &base, &password).await.status(),
+            StatusCode::OK
+        );
+
+        #[cfg(unix)]
+        {
+            let pid = _server.0;
+            // SAFETY: getsid only queries the PID reported by our own launcher.
+            assert_eq!(
+                unsafe { libc::getsid(pid as libc::pid_t) },
+                pid as libc::pid_t
+            );
+            let argv = Command::new("/bin/ps")
+                .args(["-p", &pid.to_string(), "-o", "args="])
+                .output()
+                .await
+                .unwrap();
+            assert!(argv.status.success());
+            let argv = String::from_utf8_lossy(&argv.stdout);
+            assert!(argv.contains("--background-ready-file"));
+            assert!(
+                !argv.contains(&password),
+                "password reached the server process command line"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn background_lan_without_an_access_password_fails() {
+        let _startup = SERVER_STARTUP.lock().await;
+        let temp = tempfile::tempdir().unwrap();
+        let mut command = serve_command(temp.path());
+        command.args(["--background", "--bind", "0.0.0.0", "--port", "0"]);
+        let output = background_output(command).await;
+        let _server = BackgroundFixture::from_stdout(&String::from_utf8_lossy(&output.stdout));
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("background-stderr.log"), "{stderr}");
+        let log = fs::read_to_string(temp.path().join("data/logs/background-stderr.log")).unwrap();
+        assert!(log.contains("must be initialized"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn background_does_not_report_success_for_an_existing_listener() {
+        let _startup = SERVER_STARTUP.lock().await;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let mut command = serve_command(temp.path());
+        command
+            .args(["--background", "--bind", "127.0.0.1", "--port"])
+            .arg(address.port().to_string());
+        let output = background_output(command).await;
+        let _server = BackgroundFixture::from_stdout(&String::from_utf8_lossy(&output.stdout));
+        assert!(!output.status.success());
+        let log = fs::read_to_string(temp.path().join("data/logs/background-stderr.log")).unwrap();
+        assert!(log.contains("Failed to bind listener"), "{log}");
+        std::net::TcpStream::connect_timeout(&address, Duration::from_secs(1)).unwrap();
     }
 }

@@ -59,6 +59,30 @@ For passwords and session cookies in transit, configure Bamboo's
 devices trust. The same-origin page and API share one address. Page assets
 have their own rate-limit budget on this listener.
 
+### Run the binary in the background
+
+Use the same command on macOS, Linux, or Windows to detach from the terminal.
+
+```text
+bamboo serve --background
+```
+
+For a first start bound to the local network, set a password with `--password`
+or initialize it with `--password-file`.
+
+```text
+bamboo serve --background --bind 192.168.1.50 --password "<access-password>"
+```
+
+Later starts with the same data directory reuse the saved password. Bamboo
+prints the PID and actual addresses after the listener is ready, then returns
+control to the terminal. The data directory's `logs/` contains the rotating
+server log and `background-stderr.log` for process errors. A failed start
+returns a nonzero exit status and prints the path to that diagnostic file.
+
+Stop the process with `kill -TERM <PID>` on macOS or Linux, or
+`Stop-Process -Id <PID>` in Windows PowerShell.
+
 ## Option 2 — systemd (bare-metal Linux server)
 
 ```ini
