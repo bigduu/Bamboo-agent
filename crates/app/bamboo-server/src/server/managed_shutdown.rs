@@ -571,6 +571,23 @@ mod tests {
         assert!(read_command(&path).is_err());
     }
 
+    #[tokio::test]
+    async fn a_stop_marker_takes_priority_over_a_pending_command_in_the_same_poll() {
+        let directory = tempfile::tempdir().unwrap();
+        let stop = Arc::<Path>::from(directory.path().join("stop"));
+        let command = Arc::<Path>::from(directory.path().join(UPDATE_COMMAND));
+        let id = Uuid::new_v4();
+        let payload = serde_json::json!({"version": 1, "sequence": 1, "request_id": id, "command": "prepare"});
+        fs::write(&command, payload.to_string()).unwrap();
+        fs::write(&stop, b"").unwrap();
+        let (stopped, request) =
+            poll_control_files(Some(stop.clone()), Some(command.clone())).await;
+        assert!(stopped && request.is_none());
+        let (stopped, request) = poll_control_files(None, Some(command)).await;
+        assert!(!stopped);
+        assert_eq!(request.unwrap().request_id, id);
+    }
+
     #[actix_web::test]
     async fn stop_marker_allows_a_serving_request_to_finish() {
         let directory = tempfile::tempdir().unwrap();
