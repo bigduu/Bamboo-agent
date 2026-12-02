@@ -130,7 +130,12 @@ async fn reuse_draft_management_lists_only_complete_collector_output() {
             tool_type: "function".into(),
             function: FunctionCall {
                 name: name.into(),
-                arguments: json!({"path": format!("/private-fixture/{number}")}).to_string(),
+                arguments: json!({
+                    "path": format!("/private-fixture/{number}"),
+                    "paths": [format!("/private-fixture/{number}/child")],
+                    "labels": {"private-operator-label": true},
+                })
+                .to_string(),
             },
         });
         session.add_message(Message::assistant("", Some(calls.collect())));
@@ -189,6 +194,78 @@ async fn reuse_draft_management_lists_only_complete_collector_output() {
     let alias = test::call_service(&app, local_get("/v1/skills/reuse-drafts/candidates")).await;
     assert_eq!(alias.status(), StatusCode::OK);
     assert_eq!(test::read_body_json::<Value, _>(alias).await, expected);
+
+    let preview_uri = format!("{URI}/{}", candidate.proposed_name);
+    let preview = test::call_service(&app, local_get(&preview_uri)).await;
+    assert_eq!(preview.status(), StatusCode::OK);
+    assert_eq!(
+        preview.headers().get(header::CACHE_CONTROL).unwrap(),
+        "private, no-store"
+    );
+    let selected: Value = test::read_body_json(preview).await;
+    assert_eq!(selected["schema_version"], 1);
+    assert_eq!(selected["candidate"], expected["candidates"][0]);
+    let markdown = selected["markdown"].as_str().unwrap();
+    assert!(markdown.contains("Read") && markdown.contains("Grep"));
+    assert!(markdown.contains("`input_1` (`boolean`) for step 1"));
+    assert!(markdown.contains("`input_3` (`array<string>`) for step 1"));
+    for private in [
+        "private-user-content",
+        "private-operator-label",
+        "private-result",
+        "/private-fixture/",
+        "reuse-session-",
+    ] {
+        assert!(!markdown.contains(private));
+    }
+
+    let stored_skill_path = path.with_file_name("SKILL.md");
+    let stored = tokio::fs::read_to_string(&stored_skill_path).await.unwrap();
+    assert!(stored.contains("private-operator-label"));
+    let with_comment = stored.replacen("---\n", "---\n# a local draft note\n", 1);
+    assert_ne!(stored, with_comment);
+    tokio::fs::write(&stored_skill_path, &with_comment)
+        .await
+        .unwrap();
+    let alias = test::call_service(
+        &app,
+        local_get(&format!(
+            "/v1/skills/reuse-drafts/candidates/{}",
+            candidate.proposed_name
+        )),
+    )
+    .await;
+    assert_eq!(alias.status(), StatusCode::OK);
+    let normalized: Value = test::read_body_json(alias).await;
+    assert_eq!(normalized["candidate"], selected["candidate"]);
+    assert!(!normalized["markdown"]
+        .as_str()
+        .unwrap()
+        .contains("a local draft note"));
+
+    let denied_preview = test::call_service(
+        &app,
+        test::TestRequest::get()
+            .uri(&preview_uri)
+            .peer_addr("203.0.113.9:1234".parse().unwrap())
+            .insert_header((header::HOST, "bamboo.example.com"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(denied_preview.status(), StatusCode::UNAUTHORIZED);
+    for absent in [
+        "invalid-id",
+        "reuse-absent-aaaaaaaaaaaa",
+        "reuse-partial-aaaaaaaaaaaa",
+    ] {
+        let response = test::call_service(&app, local_get(&format!("{URI}/{absent}"))).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{absent}");
+    }
+    assert_eq!(
+        tokio::fs::read_to_string(&stored_skill_path).await.unwrap(),
+        with_comment
+    );
+    assert_eq!(tokio::fs::read(&path).await.unwrap(), before);
 
     let installed = test::call_service(
         &app,

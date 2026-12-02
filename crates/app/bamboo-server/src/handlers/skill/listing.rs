@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
-use actix_web::{http::header, web, HttpRequest, HttpResponse};
+use actix_web::{http::header, web, HttpRequest, HttpResponse, HttpResponseBuilder};
 use bamboo_skills::catalog::{WorkflowCatalogSnapshot, WorkflowStatus};
-use bamboo_skills::reuse_draft::ReuseDraftCandidates;
+use bamboo_skills::reuse_draft::{ReuseDraftCandidatePreview, ReuseDraftCandidates};
 use bamboo_skills::store::SkillQuality;
 use bamboo_skills::types::{SkillDefinition, SkillFilter};
 
@@ -14,6 +14,8 @@ use super::types::{
     SkillManagementSnapshot,
 };
 
+const REUSE_DRAFT_SCHEMA_VERSION: u32 = 1;
+
 #[derive(serde::Serialize)]
 struct ReuseDraftManagementResponse {
     schema_version: u32,
@@ -21,31 +23,68 @@ struct ReuseDraftManagementResponse {
     listing: ReuseDraftCandidates,
 }
 
+#[derive(serde::Serialize)]
+struct ReuseDraftPreviewResponse {
+    schema_version: u32,
+    #[serde(flatten)]
+    preview: ReuseDraftCandidatePreview,
+}
+
+fn reuse_draft_error(mut response: HttpResponseBuilder, reason: &'static str) -> HttpResponse {
+    response.json(serde_json::json!({
+        "schema_version": REUSE_DRAFT_SCHEMA_VERSION,
+        "error": crate::error::error_value(reason),
+    }))
+}
+
 /// List pending Skill reuse drafts for the Host owner.
 pub async fn list_reuse_draft_candidates(
     state: web::Data<AppState>,
     request: HttpRequest,
 ) -> HttpResponse {
-    const SCHEMA_VERSION: u32 = 1;
     if !crate::handlers::agent::actor_snapshot::host_owner_authorized(&state, &request).await {
-        return HttpResponse::Unauthorized().json(serde_json::json!({
-            "schema_version": SCHEMA_VERSION,
-            "error": crate::error::error_value("host_authentication_required"),
-        }));
+        return reuse_draft_error(HttpResponse::Unauthorized(), "host_authentication_required");
     }
     match state.skill_manager.list_reuse_draft_candidates().await {
         Ok(listing) => HttpResponse::Ok()
             .insert_header((header::CACHE_CONTROL, "private, no-store"))
             .json(ReuseDraftManagementResponse {
-                schema_version: SCHEMA_VERSION,
+                schema_version: REUSE_DRAFT_SCHEMA_VERSION,
                 listing,
             }),
         Err(error) => {
             tracing::warn!(%error, "Could not list Skill reuse drafts");
-            HttpResponse::ServiceUnavailable().json(serde_json::json!({
-                "schema_version": SCHEMA_VERSION,
-                "error": crate::error::error_value("reuse_draft_listing_unavailable"),
-            }))
+            reuse_draft_error(
+                HttpResponse::ServiceUnavailable(),
+                "reuse_draft_listing_unavailable",
+            )
+        }
+    }
+}
+
+/// Preview the generated Markdown for a pending Skill reuse draft.
+pub async fn get_reuse_draft_candidate_preview(
+    state: web::Data<AppState>,
+    request: HttpRequest,
+    id: web::Path<String>,
+) -> HttpResponse {
+    if !crate::handlers::agent::actor_snapshot::host_owner_authorized(&state, &request).await {
+        return reuse_draft_error(HttpResponse::Unauthorized(), "host_authentication_required");
+    }
+    match state.skill_manager.reuse_draft_candidate_preview(&id).await {
+        Ok(Some(preview)) => HttpResponse::Ok()
+            .insert_header((header::CACHE_CONTROL, "private, no-store"))
+            .json(ReuseDraftPreviewResponse {
+                schema_version: REUSE_DRAFT_SCHEMA_VERSION,
+                preview,
+            }),
+        Ok(None) => reuse_draft_error(HttpResponse::NotFound(), "reuse_draft_unavailable"),
+        Err(error) => {
+            tracing::warn!(%error, "Could not read Skill reuse draft preview");
+            reuse_draft_error(
+                HttpResponse::ServiceUnavailable(),
+                "reuse_draft_preview_unavailable",
+            )
         }
     }
 }
