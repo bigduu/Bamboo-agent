@@ -148,6 +148,9 @@ pub struct SessionSummary {
     /// Detail-only observation for offering an explicit interrupted resume.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resume_interrupted: Option<bool>,
+    /// Present on detail reads when the Host can retarget this conversation between requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_model_selection: Option<bool>,
     #[serde(default)]
     pub project_id: Option<bamboo_domain::ProjectId>,
     pub category: Option<String>,
@@ -321,6 +324,7 @@ impl SessionSummary {
             id: entry.id,
             execution_compatibility: None,
             resume_interrupted: None,
+            live_model_selection: None,
             project_id,
             category: entry
                 .category
@@ -910,6 +914,7 @@ mod tests {
         let summary = SessionSummary {
             execution_compatibility: None,
             resume_interrupted: None,
+            live_model_selection: None,
             id: "test-id".to_string(),
             project_id: Some("project-1".parse().unwrap()),
             category: Some("Support".into()),
@@ -975,6 +980,7 @@ mod tests {
         let summary = SessionSummary {
             execution_compatibility: None,
             resume_interrupted: None,
+            live_model_selection: None,
             id: "session-123".to_string(),
             project_id: Some("project-1".parse().unwrap()),
             category: None,
@@ -1127,6 +1133,7 @@ mod tests {
         let summary = SessionSummary {
             execution_compatibility: None,
             resume_interrupted: None,
+            live_model_selection: None,
             id: "test".to_string(),
             project_id: None,
             category: None,

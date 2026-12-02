@@ -138,7 +138,7 @@ async fn supervisor_child_inspection_wait_fixture() {
                 provider.clone(),
                 tools.clone(),
                 &cancel,
-                &config,
+                &mut config,
                 &mut state,
             )
             .await

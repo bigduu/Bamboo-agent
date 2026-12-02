@@ -8762,6 +8762,7 @@ impl SessionStoreV2 {
             previous_main.as_ref(),
         );
         if let Some(previous) = previous_main.as_ref() {
+            normalized.adopt_model_selection(previous);
             retain_side_chat_clear_epoch(previous, &mut normalized);
             let key = bamboo_domain::session::PACED_LOOP_OUTCOME_METADATA_KEY;
             let owns_paced_outcome = guards.root_outcome_finalized

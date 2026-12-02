@@ -337,6 +337,7 @@ async fn handle_chat(
         existing_project_id,
         existing_workspace,
         existing_workspace_source,
+        selected_model,
     ) = match state.storage.load_session(&session_id).await {
         Ok(Some(existing)) => {
             if let Some(response) =
@@ -368,9 +369,10 @@ async fn handle_chat(
                     .metadata
                     .get(bamboo_engine::project_context::WORKSPACE_SOURCE_METADATA_KEY)
                     .cloned(),
+                existing.model_selection_revision().map(|_| existing.model),
             )
         }
-        Ok(None) => (false, None, None, None),
+        Ok(None) => (false, None, None, None, None),
         Err(error) => {
             tracing::error!(%error, "failed to load chat session for Project validation");
             return crate::error::json_error(
@@ -505,13 +507,10 @@ async fn handle_chat(
         parse_goal_command(&req.message).is_some(),
         req.images.as_ref().map(|i| i.len()).unwrap_or(0),
     );
-    // Only resolve the server-side default (a config read + the shared
-    // resolution cascade) when the request omitted `model` — the common case
-    // (an explicit model) pays none of that cost. #480: fall back to the SAME
-    // resolved default the connect bridge and `GET /execute/defaults` use, so
-    // there is one implementation of "what model does this server default to".
+    // An existing explicitly selected model also applies to a subsequent chat.
+    let requested_model = selected_model.as_deref().or(req.model.as_deref());
     let config_snapshot = state.config.read().await.clone();
-    let default_model = if request::optional_non_empty(req.model.as_deref()).is_some() {
+    let default_model = if request::optional_non_empty(requested_model).is_some() {
         None
     } else {
         bamboo_engine::resolved_defaults::resolve_default_run_config(
@@ -521,7 +520,7 @@ async fn handle_chat(
         .model_roster
         .model
     };
-    let model = match request::resolve_model(req.model.as_deref(), default_model.as_deref()) {
+    let model = match request::resolve_model(requested_model, default_model.as_deref()) {
         Ok(model) => model,
         Err(response) => return *response,
     };

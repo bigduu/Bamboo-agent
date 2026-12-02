@@ -753,6 +753,22 @@ impl Agent {
         Self::from_runtime(Arc::new(runtime))
     }
 
+    /// Allow a Host-owned interactive run to follow explicit Session profile edits.
+    #[doc(hidden)]
+    pub fn with_session_model_selection(
+        &self,
+        registry: Arc<bamboo_llm::ProviderRegistry>,
+        sessions: crate::session_cache::SessionCache,
+    ) -> Self {
+        let mut runtime = (*self.runtime).clone();
+        runtime.session_model_router = Some(Arc::new(crate::runtime::config::SessionModelRouter {
+            config: runtime.config.clone(),
+            registry,
+            sessions,
+        }));
+        Self::from_runtime(Arc::new(runtime))
+    }
+
     /// Bind a live background route to this execution without changing other roles.
     #[doc(hidden)]
     pub fn with_background_model_resolver(

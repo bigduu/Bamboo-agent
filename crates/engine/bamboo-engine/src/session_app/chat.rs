@@ -297,6 +297,11 @@ pub fn prepare_chat_turn_from_authoritative_session_with_workspace_policy(
     }
     refresh_prompt_snapshot(&mut session);
 
+    // A confirmed picker selection also applies to clients echoing an older
+    // model, and to follow-up chat requests that omit their model.
+    if session.model_selection_revision().is_some() {
+        return Ok(session);
+    }
     // ---- Persist model/provider selection ----
     let request_model_ref = derive_model_ref(
         input.model_ref.as_ref(),

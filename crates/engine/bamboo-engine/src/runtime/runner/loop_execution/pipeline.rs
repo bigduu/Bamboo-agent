@@ -2563,7 +2563,10 @@ fn spawn_task_evaluation_if_needed(
     Ok(())
 }
 
-fn refresh_auxiliary_models_for_round(state: &mut LoopRunState, config: &AgentLoopConfig) {
+pub(super) fn refresh_auxiliary_models_for_round(
+    state: &mut LoopRunState,
+    config: &AgentLoopConfig,
+) {
     state.auxiliary_models = resolve_auxiliary_models(config);
     state.runtime_state.llm.fast_model_name = state.auxiliary_models.fast_model_name.clone();
     state.runtime_state.llm.background_model_name =
@@ -3689,7 +3692,7 @@ pub(super) async fn run_pipeline(
     llm: Arc<dyn LLMProvider>,
     tools: Arc<dyn ToolExecutor>,
     cancel_token: &CancellationToken,
-    config: &AgentLoopConfig,
+    config: &mut AgentLoopConfig,
     state: &mut LoopRunState,
 ) -> super::super::Result<bool> {
     state.terminal_usage_after_task = None;
@@ -3758,7 +3761,7 @@ fn boxed_pipeline_inner<'a>(
     llm: Arc<dyn LLMProvider>,
     tools: Arc<dyn ToolExecutor>,
     cancel_token: &'a CancellationToken,
-    config: &'a AgentLoopConfig,
+    config: &'a mut AgentLoopConfig,
     state: &'a mut LoopRunState,
     delivery: &'a mut DeliveryReplies,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = super::super::Result<bool>> + Send + 'a>> {
@@ -3777,10 +3780,10 @@ fn boxed_pipeline_inner<'a>(
 async fn run_pipeline_inner(
     session: &mut Session,
     event_tx: &mpsc::Sender<AgentEvent>,
-    llm: Arc<dyn LLMProvider>,
+    mut llm: Arc<dyn LLMProvider>,
     tools: Arc<dyn ToolExecutor>,
     cancel_token: &CancellationToken,
-    config: &AgentLoopConfig,
+    config: &mut AgentLoopConfig,
     state: &mut LoopRunState,
     delivery: &mut DeliveryReplies,
 ) -> super::super::Result<bool> {
@@ -3833,6 +3836,7 @@ async fn run_pipeline_inner(
     // to ever fire (#2425).
     let mut no_tool_call_continuation_streak: u32 = 0;
     let mut split_recovery: Option<SplitRecovery> = None;
+    let mut applied_model_revision = None;
     let recovery_token_limit = config.run_budget.max_total_tokens;
 
     loop {
@@ -4097,6 +4101,15 @@ async fn run_pipeline_inner(
             })
             .await;
 
+        super::session_model::refresh(
+            session,
+            state,
+            config,
+            &mut llm,
+            &mut applied_model_revision,
+        )
+        .await?;
+
         // --- Metrics: round started ---
         crate::runtime::runner::metrics_lifecycle::record_round_started(
             state.metrics_collector.as_ref(),
@@ -4185,6 +4198,8 @@ async fn run_pipeline_inner(
                     }
                 }
             }
+            super::session_model::refresh(session, state, config, &mut llm, &mut applied_model_revision)
+                .await?;
             // Retry cleanup may remove only an interrupted record created by
             // THIS attempt.  An older durable interrupted tail can legitimately
             // be the session's starting point and must never be mistaken for a
@@ -4325,6 +4340,8 @@ async fn run_pipeline_inner(
                                 state.overflow_recovery.consecutive_recoveries,
                                 turn_counter + 1,
                             );
+                            super::session_model::refresh(session, state, config, &mut llm, &mut applied_model_revision)
+                                .await?;
                             let tool_schemas_after_recovery =
                                 resolve_available_tool_schemas_for_session(
                                     config,
@@ -5832,7 +5849,7 @@ mod tests {
                     .await
                     .unwrap();
             }
-            let config = AgentLoopConfig {
+            let mut config = AgentLoopConfig {
                 storage: Some(storage),
                 persistence: Some(persistence),
                 session_inbox: Some(inbox.clone()),
@@ -5856,7 +5873,7 @@ mod tests {
                 provider.clone(),
                 tools.clone(),
                 &cancel,
-                &config,
+                &mut config,
                 &mut state,
                 &mut super::DeliveryReplies::default(),
             )
@@ -5886,7 +5903,7 @@ mod tests {
                 provider.clone(),
                 tools,
                 &cancel,
-                &config,
+                &mut config,
                 &mut state,
             )
             .await;
@@ -7181,7 +7198,7 @@ mod tests {
                         calls: AtomicUsize::new(0),
                         failure,
                     });
-                    let config = AgentLoopConfig {
+                    let mut config = AgentLoopConfig {
                         provider_name: Some("supervisor-loading-test".into()),
                         provider_type: Some("openai".into()),
                         model_name: Some("gpt-5.6".into()),
@@ -7196,7 +7213,7 @@ mod tests {
                         provider.clone(),
                         executor.clone(),
                         &tokio_util::sync::CancellationToken::new(),
-                        &config,
+                        &mut config,
                         &mut state
                     )
                     .await
@@ -7270,7 +7287,7 @@ mod tests {
                 provider.clone(),
                 executor.clone(),
                 &tokio_util::sync::CancellationToken::new(),
-                &delegation_loop_config(),
+                &mut delegation_loop_config(),
                 &mut state,
             )
             .await
@@ -7423,7 +7440,7 @@ mod tests {
         let executor = Arc::new(CodexSearchLoopExecutor {
             calls: AtomicUsize::new(0),
         });
-        let config = AgentLoopConfig {
+        let mut config = AgentLoopConfig {
             disabled_tools: std::collections::BTreeSet::from(["hidden_lookup".to_string()]),
             ..delegation_loop_config()
         };
@@ -7435,7 +7452,7 @@ mod tests {
             provider.clone(),
             executor.clone(),
             &tokio_util::sync::CancellationToken::new(),
-            &config,
+            &mut config,
             &mut state
         )
         .await
@@ -7594,7 +7611,7 @@ mod tests {
         let executor = Arc::new(CodexSearchLoopExecutor {
             calls: AtomicUsize::new(0),
         });
-        let config = AgentLoopConfig {
+        let mut config = AgentLoopConfig {
             disabled_tools: std::collections::BTreeSet::from(["hidden_lookup".to_string()]),
             provider_name: Some("codex-search-test".to_string()),
             provider_type: Some("openai".to_string()),
@@ -7610,7 +7627,7 @@ mod tests {
             provider.clone(),
             executor.clone(),
             &tokio_util::sync::CancellationToken::new(),
-            &config,
+            &mut config,
             &mut state
         )
         .await
@@ -9668,7 +9685,7 @@ mod tests {
         let tools: Arc<dyn bamboo_agent_core::tools::ToolExecutor> =
             Arc::new(bamboo_tools::BuiltinToolExecutor::new());
 
-        let config = AgentLoopConfig {
+        let mut config = AgentLoopConfig {
             gold_config: Some(crate::runtime::config::GoldConfig {
                 enabled: true,
                 auto_continue_enabled: true,
@@ -9696,10 +9713,17 @@ mod tests {
         let mut state = e2e_loop_state("session-full-e2e");
         let cancel = tokio_util::sync::CancellationToken::new();
 
-        let sent_complete =
-            super::run_pipeline(&mut session, &tx, llm, tools, &cancel, &config, &mut state)
-                .await
-                .expect("pipeline runs to completion");
+        let sent_complete = super::run_pipeline(
+            &mut session,
+            &tx,
+            llm,
+            tools,
+            &cancel,
+            &mut config,
+            &mut state,
+        )
+        .await
+        .expect("pipeline runs to completion");
 
         assert!(sent_complete, "the run emits a terminal Complete");
 
@@ -9832,7 +9856,7 @@ mod tests {
             calls: AtomicUsize::new(0),
             success_on: None,
         });
-        let config = delegation_loop_config();
+        let mut config = delegation_loop_config();
         let cancel = tokio_util::sync::CancellationToken::new();
         for run in 1..=2 {
             let mut state = e2e_loop_state(&session.id);
@@ -9842,7 +9866,7 @@ mod tests {
                 provider.clone(),
                 executor.clone(),
                 &cancel,
-                &config,
+                &mut config,
                 &mut state,
             )
             .await
@@ -9884,7 +9908,7 @@ mod tests {
             calls: AtomicUsize::new(0),
             success_on: Some(2),
         });
-        let config = delegation_loop_config();
+        let mut config = delegation_loop_config();
         let cancel = tokio_util::sync::CancellationToken::new();
         let mut state = e2e_loop_state(&session.id);
         let complete = super::run_pipeline(
@@ -9893,7 +9917,7 @@ mod tests {
             provider.clone(),
             executor.clone(),
             &cancel,
-            &config,
+            &mut config,
             &mut state,
         )
         .await
@@ -9986,7 +10010,7 @@ mod tests {
             }),
             Arc::new(OversizedSubAgentPageExecutor),
             &tokio_util::sync::CancellationToken::new(),
-            &delegation_loop_config(),
+            &mut delegation_loop_config(),
             &mut state,
         )
         .await
@@ -10059,7 +10083,7 @@ mod tests {
             provider.clone(),
             executor.clone(),
             &tokio_util::sync::CancellationToken::new(),
-            &delegation_loop_config(),
+            &mut delegation_loop_config(),
             &mut state,
         )
         .await
@@ -10137,7 +10161,7 @@ mod tests {
                 provider.clone(),
                 executor.clone(),
                 &cancel,
-                &config,
+                &mut config,
                 &mut state,
             )
             .await
@@ -10202,7 +10226,7 @@ mod tests {
             provider.clone(),
             executor.clone(),
             &tokio_util::sync::CancellationToken::new(),
-            &delegation_loop_config(),
+            &mut delegation_loop_config(),
             &mut state,
         )
         .await
@@ -10321,7 +10345,7 @@ mod tests {
         });
         let llm: Arc<dyn LLMProvider> = provider.clone();
         let tools: Arc<dyn bamboo_agent_core::tools::ToolExecutor> = Arc::new(AlwaysOkExecutor);
-        let config = AgentLoopConfig {
+        let mut config = AgentLoopConfig {
             prompt_memory_flags: PromptMemoryFlags {
                 project_prompt_injection: false,
                 relevant_recall: false,
@@ -10339,10 +10363,17 @@ mod tests {
         let mut state = e2e_loop_state("session-max-rounds");
         let cancel = tokio_util::sync::CancellationToken::new();
 
-        let sent_complete =
-            super::run_pipeline(&mut session, &tx, llm, tools, &cancel, &config, &mut state)
-                .await
-                .expect("pipeline runs to completion");
+        let sent_complete = super::run_pipeline(
+            &mut session,
+            &tx,
+            llm,
+            tools,
+            &cancel,
+            &mut config,
+            &mut state,
+        )
+        .await
+        .expect("pipeline runs to completion");
 
         // (a) Distinguishable: session carries the exhaustion reason.
         assert_eq!(
@@ -10791,7 +10822,7 @@ mod tests {
         });
         let llm: Arc<dyn LLMProvider> = provider.clone();
         let tools: Arc<dyn bamboo_agent_core::tools::ToolExecutor> = Arc::new(AlwaysOkExecutor);
-        let config = AgentLoopConfig {
+        let mut config = AgentLoopConfig {
             model_name: Some("model".to_string()),
             run_budget: bamboo_config::RunBudgetConfig {
                 max_rounds: Some(0),
@@ -10802,10 +10833,17 @@ mod tests {
         let mut state = e2e_loop_state("session-zero-max-rounds");
         let cancel = tokio_util::sync::CancellationToken::new();
 
-        let error =
-            super::run_pipeline(&mut session, &tx, llm, tools, &cancel, &config, &mut state)
-                .await
-                .expect_err("a zero round cap must be rejected before execution");
+        let error = super::run_pipeline(
+            &mut session,
+            &tx,
+            llm,
+            tools,
+            &cancel,
+            &mut config,
+            &mut state,
+        )
+        .await
+        .expect_err("a zero round cap must be rejected before execution");
 
         assert!(matches!(error, AgentError::Budget(_)));
         assert_eq!(provider.main_calls.load(Ordering::SeqCst), 0);
@@ -11025,7 +11063,7 @@ mod tests {
             llm,
             tools,
             &tokio_util::sync::CancellationToken::new(),
-            &canonical_usage_pipeline_config(),
+            &mut canonical_usage_pipeline_config(),
             &mut state,
         )
         .await
@@ -11087,7 +11125,7 @@ mod tests {
             provider.clone(),
             tools,
             &tokio_util::sync::CancellationToken::new(),
-            &config,
+            &mut config,
             &mut state,
         )
         .await
@@ -11218,7 +11256,7 @@ mod tests {
             provider.clone(),
             Arc::new(AlwaysOkExecutor),
             &cancel,
-            &config,
+            &mut config,
             &mut state,
         )
         .await;
@@ -11300,7 +11338,7 @@ mod tests {
             llm,
             tools,
             &tokio_util::sync::CancellationToken::new(),
-            &canonical_usage_pipeline_config(),
+            &mut canonical_usage_pipeline_config(),
             &mut state,
         )
         .await
@@ -11512,7 +11550,7 @@ mod tests {
                 Arc::new(llm),
                 Arc::new(tools),
                 &CancellationToken::new(),
-                &config,
+                &mut config,
                 &mut state,
             )
             .await
@@ -11733,7 +11771,7 @@ mod tests {
                 Arc::new(llm),
                 tools.clone(),
                 &CancellationToken::new(),
-                &config,
+                &mut config,
                 &mut state,
             )
             .await;
@@ -11941,7 +11979,7 @@ mod tests {
                 Arc::new(llm),
                 tools.clone(),
                 &CancellationToken::new(),
-                &config,
+                &mut config,
                 &mut state,
             )
             .await;
@@ -12060,7 +12098,7 @@ mod tests {
             Arc::new(llm),
             tools.clone(),
             &CancellationToken::new(),
-            &config,
+            &mut config,
             &mut state,
         )
         .await;
@@ -12134,7 +12172,7 @@ mod tests {
             llm,
             tools,
             &tokio_util::sync::CancellationToken::new(),
-            &config,
+            &mut config,
             &mut state,
         )
         .await
@@ -12195,7 +12233,7 @@ mod tests {
             llm,
             tools,
             &tokio_util::sync::CancellationToken::new(),
-            &config,
+            &mut config,
             &mut state,
         )
         .await
@@ -12252,7 +12290,7 @@ mod tests {
             Arc::new(FailBeforeUsageProvider),
             tools,
             &tokio_util::sync::CancellationToken::new(),
-            &canonical_usage_pipeline_config(),
+            &mut canonical_usage_pipeline_config(),
             &mut state,
         )
         .await
@@ -12292,7 +12330,7 @@ mod tests {
         });
         let llm: Arc<dyn LLMProvider> = provider.clone();
         let tools: Arc<dyn bamboo_agent_core::tools::ToolExecutor> = Arc::new(AlwaysOkExecutor);
-        let config = AgentLoopConfig {
+        let mut config = AgentLoopConfig {
             prompt_memory_flags: PromptMemoryFlags {
                 project_prompt_injection: false,
                 relevant_recall: false,
@@ -12312,10 +12350,17 @@ mod tests {
         let mut state = e2e_loop_state("session-token-budget");
         let cancel = tokio_util::sync::CancellationToken::new();
 
-        let sent_complete =
-            super::run_pipeline(&mut session, &tx, llm, tools, &cancel, &config, &mut state)
-                .await
-                .expect("pipeline runs to completion");
+        let sent_complete = super::run_pipeline(
+            &mut session,
+            &tx,
+            llm,
+            tools,
+            &cancel,
+            &mut config,
+            &mut state,
+        )
+        .await
+        .expect("pipeline runs to completion");
 
         assert_eq!(
             session
@@ -12386,7 +12431,7 @@ mod tests {
         });
         let llm: Arc<dyn LLMProvider> = provider.clone();
         let tools: Arc<dyn bamboo_agent_core::tools::ToolExecutor> = Arc::new(AlwaysOkExecutor);
-        let config = AgentLoopConfig {
+        let mut config = AgentLoopConfig {
             prompt_memory_flags: PromptMemoryFlags {
                 project_prompt_injection: false,
                 relevant_recall: false,
@@ -12406,9 +12451,17 @@ mod tests {
         let mut state = e2e_loop_state("session-tool-call-budget");
         let cancel = tokio_util::sync::CancellationToken::new();
 
-        let _ = super::run_pipeline(&mut session, &tx, llm, tools, &cancel, &config, &mut state)
-            .await
-            .expect("pipeline runs to completion");
+        let _ = super::run_pipeline(
+            &mut session,
+            &tx,
+            llm,
+            tools,
+            &cancel,
+            &mut config,
+            &mut state,
+        )
+        .await
+        .expect("pipeline runs to completion");
 
         assert_eq!(
             session
@@ -12438,7 +12491,7 @@ mod tests {
         });
         let llm: Arc<dyn LLMProvider> = provider.clone();
         let tools: Arc<dyn bamboo_agent_core::tools::ToolExecutor> = Arc::new(AlwaysOkExecutor);
-        let config = AgentLoopConfig {
+        let mut config = AgentLoopConfig {
             prompt_memory_flags: PromptMemoryFlags {
                 project_prompt_injection: false,
                 relevant_recall: false,
@@ -12458,9 +12511,17 @@ mod tests {
         let mut state = e2e_loop_state("session-subagent-budget");
         let cancel = tokio_util::sync::CancellationToken::new();
 
-        let _ = super::run_pipeline(&mut session, &tx, llm, tools, &cancel, &config, &mut state)
-            .await
-            .expect("pipeline runs to completion");
+        let _ = super::run_pipeline(
+            &mut session,
+            &tx,
+            llm,
+            tools,
+            &cancel,
+            &mut config,
+            &mut state,
+        )
+        .await
+        .expect("pipeline runs to completion");
 
         assert_eq!(
             session
@@ -12490,7 +12551,7 @@ mod tests {
         });
         let llm: Arc<dyn LLMProvider> = provider.clone();
         let tools: Arc<dyn bamboo_agent_core::tools::ToolExecutor> = Arc::new(AlwaysOkExecutor);
-        let config = AgentLoopConfig {
+        let mut config = AgentLoopConfig {
             prompt_memory_flags: PromptMemoryFlags {
                 project_prompt_injection: false,
                 relevant_recall: false,
@@ -12510,9 +12571,17 @@ mod tests {
         let mut state = e2e_loop_state("session-under-budget");
         let cancel = tokio_util::sync::CancellationToken::new();
 
-        let _ = super::run_pipeline(&mut session, &tx, llm, tools, &cancel, &config, &mut state)
-            .await
-            .expect("pipeline runs to completion");
+        let _ = super::run_pipeline(
+            &mut session,
+            &tx,
+            llm,
+            tools,
+            &cancel,
+            &mut config,
+            &mut state,
+        )
+        .await
+        .expect("pipeline runs to completion");
 
         assert_eq!(
             session
@@ -12754,7 +12823,7 @@ mod tests {
         });
         let llm: Arc<dyn LLMProvider> = provider.clone();
         let tools: Arc<dyn bamboo_agent_core::tools::ToolExecutor> = Arc::new(AlwaysOkExecutor);
-        let tripping_config = AgentLoopConfig {
+        let mut tripping_config = AgentLoopConfig {
             prompt_memory_flags: flags,
             model_name: Some("model".to_string()),
             run_budget: bamboo_config::RunBudgetConfig {
@@ -12773,7 +12842,7 @@ mod tests {
             llm,
             tools.clone(),
             &cancel,
-            &tripping_config,
+            &mut tripping_config,
             &mut state,
         )
         .await
@@ -12796,7 +12865,7 @@ mod tests {
             main_calls: std::sync::atomic::AtomicUsize::new(0),
         });
         let llm2: Arc<dyn LLMProvider> = provider2.clone();
-        let unlimited_config = AgentLoopConfig {
+        let mut unlimited_config = AgentLoopConfig {
             prompt_memory_flags: flags,
             model_name: Some("model".to_string()),
             run_budget: bamboo_config::RunBudgetConfig {
@@ -12812,7 +12881,7 @@ mod tests {
             llm2,
             tools,
             &cancel,
-            &unlimited_config,
+            &mut unlimited_config,
             &mut state2,
         )
         .await
@@ -13093,7 +13162,7 @@ mod tests {
             .await
             .unwrap();
 
-        let config = AgentLoopConfig {
+        let mut config = AgentLoopConfig {
             storage: Some(storage),
             persistence: Some(persistence),
             session_inbox: Some(inbox),
@@ -13122,7 +13191,7 @@ mod tests {
             Arc::new(ContextProbeProvider::default()),
             Arc::new(AlwaysOkExecutor),
             &cancel,
-            &config,
+            &mut config,
             &mut state,
         )
         .await
@@ -13193,7 +13262,7 @@ mod tests {
         session.add_message(Message::system("base prompt"));
         session.add_message(Message::user("run the cancellation fixture"));
         session.set_project_id_meta(project_id.to_string());
-        let config = AgentLoopConfig {
+        let mut config = AgentLoopConfig {
             project_context_resolver: Some(Arc::new(ProjectContextResolver::new(source.clone()))),
             app_data_dir: Some(directory.path().to_path_buf()),
             prompt_memory_flags: crate::runtime::config::PromptMemoryFlags {
@@ -13219,7 +13288,7 @@ mod tests {
             provider.clone(),
             Arc::new(AlwaysOkExecutor),
             &cancel,
-            &config,
+            &mut config,
             &mut state,
         )
         .await
@@ -13827,7 +13896,7 @@ mod tests {
             Arc::new(FastChildWaitProvider),
             Arc::new(FastChildWaitExecutor(storage.clone())),
             &CancellationToken::new(),
-            &config,
+            &mut config,
             &mut state,
         )
         .await
@@ -13855,7 +13924,7 @@ mod tests {
             Arc::new(ChildOutcomeConsumerProvider(outcome_seen.clone())),
             Arc::new(FastChildWaitExecutor(storage)),
             &CancellationToken::new(),
-            &config,
+            &mut config,
             &mut state,
         )
         .await
@@ -14293,7 +14362,7 @@ mod tests {
                 provider.clone(),
                 tools.clone(),
                 &CancellationToken::new(),
-                &config,
+                &mut config,
                 &mut state,
             )
             .await
@@ -14401,7 +14470,7 @@ mod tests {
                 provider.clone(),
                 Arc::new(PartialChildWorkExecutor::default()),
                 &CancellationToken::new(),
-                &config,
+                &mut config,
                 &mut state,
             )
             .await
@@ -15803,7 +15872,7 @@ mod tests {
                 .to_string();
             let current = Arc::new(Mutex::new(original.clone()));
             let current_for_resolver = current.clone();
-            let config = AgentLoopConfig {
+            let mut config = AgentLoopConfig {
                 model_name: Some("main-model".into()),
                 system_prompt: Some("synthetic system".into()),
                 gold_config: Some(GoldConfig {
@@ -15990,7 +16059,7 @@ mod tests {
                 main,
                 Arc::new(AlwaysOkExecutor),
                 &CancellationToken::new(),
-                &config,
+                &mut config,
                 &mut state,
             )
             .await;
@@ -16110,7 +16179,7 @@ mod tests {
             Arc::new(StubProvider),
             Arc::new(AlwaysOkExecutor),
             &CancellationToken::new(),
-            &config,
+            &mut config,
             &mut state,
         )
         .await;
@@ -16143,7 +16212,7 @@ mod tests {
             }),
             Arc::new(AlwaysOkExecutor),
             &CancellationToken::new(),
-            &config,
+            &mut config,
             &mut state,
         )
         .await;
@@ -16787,7 +16856,7 @@ mod tests {
             second_round: SecondRoundBehavior::BlockForever,
         });
         let tools: Arc<dyn bamboo_agent_core::tools::ToolExecutor> = Arc::new(AlwaysOkExecutor);
-        let config = eval_abort_config();
+        let mut config = eval_abort_config();
         let mut session = Session::new("session-eval-cancel", "model");
         let mut state = e2e_loop_state("session-eval-cancel");
         let (tx, _rx) = tokio::sync::mpsc::channel(64);
@@ -16808,7 +16877,15 @@ mod tests {
 
         let result = tokio::time::timeout(
             Duration::from_secs(5),
-            super::run_pipeline(&mut session, &tx, llm, tools, &cancel, &config, &mut state),
+            super::run_pipeline(
+                &mut session,
+                &tx,
+                llm,
+                tools,
+                &cancel,
+                &mut config,
+                &mut state,
+            ),
         )
         .await
         .expect("run_pipeline did not return within 5s after cancel");
@@ -16862,7 +16939,7 @@ mod tests {
             second_round: SecondRoundBehavior::TerminalError,
         });
         let tools: Arc<dyn bamboo_agent_core::tools::ToolExecutor> = Arc::new(AlwaysOkExecutor);
-        let config = eval_abort_config();
+        let mut config = eval_abort_config();
         let mut session = Session::new("session-eval-terminal", "model");
         let mut state = e2e_loop_state("session-eval-terminal");
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
@@ -16871,7 +16948,15 @@ mod tests {
 
         let result = tokio::time::timeout(
             Duration::from_secs(5),
-            super::run_pipeline(&mut session, &tx, llm, tools, &cancel, &config, &mut state),
+            super::run_pipeline(
+                &mut session,
+                &tx,
+                llm,
+                tools,
+                &cancel,
+                &mut config,
+                &mut state,
+            ),
         )
         .await
         .expect("run_pipeline did not return within 5s");
@@ -17321,7 +17406,7 @@ mod tests {
             ),
             Some(5000)
         );
-        let config = crate::runtime::config::AgentLoopConfig {
+        let mut config = crate::runtime::config::AgentLoopConfig {
             gold_config: Some(crate::runtime::config::GoldConfig {
                 enabled: true,
                 auto_continue_enabled: true,
@@ -17347,7 +17432,7 @@ mod tests {
                 Arc::new(StubProvider),
                 Arc::new(AlwaysOkExecutor),
                 &cancel,
-                &config,
+                &mut config,
                 &mut state,
             ),
         )
@@ -17459,7 +17544,7 @@ mod tests {
             session.add_message(Message::user("View the image"));
             let mut state = e2e_loop_state(&session.id);
             state.model_name = "actual-model".into();
-            let config = AgentLoopConfig {
+            let mut config = AgentLoopConfig {
                 model_name: Some("actual-model".into()),
                 image_fallback: (support == Some(true)).then_some(crate::ImageFallbackConfig {
                     mode: crate::ImageFallbackMode::Error,
@@ -17482,7 +17567,7 @@ mod tests {
                 provider.clone(),
                 tools,
                 &tokio_util::sync::CancellationToken::new(),
-                &config,
+                &mut config,
                 &mut state
             )
             .await
@@ -17597,7 +17682,7 @@ mod tests {
             let vision: Arc<dyn LLMProvider> = Arc::new(AuxiliaryVisionMock(vision_calls.clone()));
             let target_resolutions = Arc::new(AtomicUsize::new(0));
             let resolutions = target_resolutions.clone();
-            let config = AgentLoopConfig {
+            let mut config = AgentLoopConfig {
                 model_name: Some("actual-model".into()),
                 attachment_reader: Some(store.clone()),
                 // An enabled legacy hook cannot eagerly describe uploads.
@@ -17637,7 +17722,7 @@ mod tests {
                 provider.clone(),
                 Arc::new(bamboo_tools::BuiltinToolExecutor::new()),
                 &tokio_util::sync::CancellationToken::new(),
-                &config,
+                &mut config,
                 &mut state,
             )
             .await
@@ -17746,7 +17831,7 @@ mod tests {
         session.add_message(Message::user("View the image"));
         let mut state = e2e_loop_state(&session.id);
         state.model_name = "actual-model".into();
-        let config = AgentLoopConfig {
+        let mut config = AgentLoopConfig {
             model_name: Some("actual-model".into()),
             vision_model_resolver: Some(Arc::new(move || {
                 let provider = vision.clone();
@@ -17767,7 +17852,7 @@ mod tests {
             main.clone(),
             Arc::new(bamboo_tools::BuiltinToolExecutor::new()),
             &cancel,
-            &config,
+            &mut config,
             &mut state,
         );
         let (result, ()) = tokio::join!(work, async {
@@ -17898,7 +17983,7 @@ mod tests {
                 fast_a.queue_requires_current_route(),
                 "a managed Host route must be marked"
             );
-            let config = AgentLoopConfig {
+            let mut config = AgentLoopConfig {
                 model_name: Some("main-model".into()),
                 system_prompt: Some("synthetic system".into()),
                 gold_config: Some(GoldConfig {
@@ -18025,7 +18110,7 @@ mod tests {
                 main,
                 Arc::new(AlwaysOkExecutor),
                 &CancellationToken::new(),
-                &config,
+                &mut config,
                 &mut state,
             )
             .await
@@ -18214,7 +18299,7 @@ mod tests {
                 resolver_markers.lock().unwrap().push(guard.clone());
                 guard
             });
-        let config = AgentLoopConfig {
+        let mut config = AgentLoopConfig {
             model_name: Some("main-model".into()),
             system_prompt: Some("synthetic system".into()),
             gold_config: Some(GoldConfig {
@@ -18292,7 +18377,7 @@ mod tests {
             main,
             Arc::new(AlwaysOkExecutor),
             &CancellationToken::new(),
-            &config,
+            &mut config,
             &mut state,
         )
         .await

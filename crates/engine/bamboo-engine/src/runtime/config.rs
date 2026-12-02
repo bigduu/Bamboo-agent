@@ -914,27 +914,18 @@ pub trait LiveBootstrapHost: Send + Sync {
     ) -> std::io::Result<Box<dyn Send>>;
 }
 
+pub(crate) struct SessionModelRouter {
+    pub config: Arc<tokio::sync::RwLock<bamboo_llm::Config>>,
+    pub registry: Arc<bamboo_llm::ProviderRegistry>,
+    pub sessions: crate::session_cache::SessionCache,
+}
+
 /// Configuration for the agent loop.
 ///
-/// # One-config-per-run invariant (#44)
-///
-/// These values are SNAPSHOTTED once, from the live `Config` under a brief read
-/// lock, at the start of `AgentRuntime::execute()`. The entire multi-round run —
-/// which can last minutes — then uses this frozen snapshot. Changing config
-/// (model names, provider, `disabled_tools`/`disabled_skills`, memory flags,
-/// token budget, …) while a run is in flight does NOT affect that run; the new
-/// values are picked up on the NEXT execution (i.e. the next user turn / session
-/// restart), not the next round of the current run.
-///
-/// This is intentional: a run sees a stable configuration, so its behavior can't
-/// shift underneath it mid-execution. The deliberate exceptions are the
-/// late-bound handles that resolve LIVE each time they're
-/// used rather than being snapshotted — `auxiliary_model_resolver` (auxiliary
-/// model selection), `vision_model_resolver` (explicit ViewImage target),
-/// `model_limits_section` (validated model limits), and
-/// `guardian_spawner` (the reviewer child). If a frozen
-/// field ever needs to become live-per-round, follow that resolver pattern
-/// rather than widening the snapshot.
+/// Each execution snapshots the global configuration (#44). The interactive
+/// Host can apply an explicit Session model or reasoning selection before each
+/// primary request. Auxiliary and vision resolvers, validated model limits
+/// and the guardian spawner also resolve their targets when used.
 #[non_exhaustive]
 pub struct AgentLoopConfig {
     /// Keep tool guidance stable while activation updates append to model context.
@@ -990,6 +981,7 @@ pub struct AgentLoopConfig {
     pub(crate) attachment_reader: Option<Arc<dyn AttachmentReader>>,
     /// Optional asynchronous metrics collector
     pub(crate) metrics_collector: Option<MetricsCollector>,
+    pub(crate) session_model_router: Option<Arc<crate::runtime::config::SessionModelRouter>>,
     /// Model name used for metrics attribution
     pub(crate) model_name: Option<String>,
     /// Fast/cheap model for lightweight tasks (task evaluation, search, etc.).
@@ -1237,6 +1229,7 @@ impl Default for AgentLoopConfig {
             session_update_router: None,
             attachment_reader: None,
             metrics_collector: None,
+            session_model_router: None,
             model_name: None,
             fast_model_name: None,
             fast_model_provider: None,

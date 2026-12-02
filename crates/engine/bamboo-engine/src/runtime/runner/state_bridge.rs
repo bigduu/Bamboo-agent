@@ -1410,6 +1410,7 @@ async fn refresh_turn_boundary_inner(
         .map(|(disk_mode, _)| *disk_mode);
 
     if let Some(latest) = latest.as_ref() {
+        session.adopt_model_selection(latest);
         // Keep the live snapshot's bounded audit record in the same revision as
         // the typed mode returned below. Runtime persistence also adopts these
         // keys under its session lock, so both the current round and any later

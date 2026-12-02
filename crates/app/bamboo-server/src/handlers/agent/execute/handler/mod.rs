@@ -541,17 +541,17 @@ async fn handle_reserved_execute(
         .collect();
     let disabled_skill_ids_vec: Vec<String> =
         config_snapshot.disabled_skill_ids().into_iter().collect();
-    let saved_model = interrupted_expected
-        .as_deref()
+    let selected_session = interrupted_expected.as_deref().or_else(|| {
+        stored_session
+            .as_ref()
+            .filter(|session| session.model_selection_revision().is_some())
+    });
+    let saved_model = selected_session
         .and_then(bamboo_engine::session_app::provider_model::session_effective_model_ref);
     let saved_provider = saved_model
         .as_ref()
         .map(|model| model.provider.clone())
-        .or_else(|| {
-            interrupted_expected
-                .as_ref()
-                .and_then(|session| session.provider_name())
-        });
+        .or_else(|| selected_session.and_then(|session| session.provider_name()));
     let explicit_provider = scheduled_provider
         .as_deref()
         .or(saved_provider.as_deref())

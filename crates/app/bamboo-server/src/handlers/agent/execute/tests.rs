@@ -233,6 +233,10 @@ mod execution_input_http {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
+    mod session_model_tests {
+        include!("session_model_tests.rs");
+    }
+
     include!("live_retry_vertical_fixture.rs");
     include!("gold_host_admission_fixture.rs");
 

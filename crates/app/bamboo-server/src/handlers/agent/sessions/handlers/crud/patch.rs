@@ -100,6 +100,7 @@ fn metadata_revision_exhausted(session_id: &str) -> HttpResponse {
 enum ConfigPatchError {
     StaleVersion(u64),
     RevisionExhausted,
+    InvalidModel(String),
     PermissionScopeChanged,
     PermissionAudit(bamboo_domain::PermissionAuditRevisionExhausted),
 }
@@ -793,8 +794,8 @@ pub async fn patch_session(
             patch_test_hooks::pause_after_authoritative_fields(&session_id).await;
         }
 
-        // Serialize local commits and cache publication. The Supervisor
-        // reloads under the physical writer lock as other Hosts also write it.
+        // Serialize local commits and cache publication. Model edits also reload
+        // under the physical writer lock to preserve concurrent runtime writes.
         let guard = state.persistence.acquire_lock(&session_id).await;
         let Some(mut session) = state
             .persistence
@@ -817,6 +818,29 @@ pub async fn patch_session(
             &patch_test_hooks::execution_profile_key(&state.app_data_dir, &session_id),
         )
         .await;
+        let edits_model_profile = req.model.is_some()
+            || req.model_ref.is_some()
+            || req.provider.is_some()
+            || req.reasoning_effort.is_some()
+            || req.clear_reasoning_effort == Some(true);
+        let active_model_config = if edits_model_profile
+            && is_session_running(&state, &session_id).await
+        {
+            if !bamboo_engine::session_app::provider_model::supports_live_model_selection(&session)
+            {
+                return Ok(HttpResponse::Conflict().json(serde_json::json!({
+                    "error": crate::error::error_value("This running execution has a fixed model assignment"),
+                    "session_id": session_id,
+                })));
+            }
+            if req.model_ref.is_some() || req.model.is_some() || req.provider.is_some() {
+                Some(state.config.read().await.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let supervisor = session.supervisor_incarnation_id().is_some();
         let edit = |session: &mut bamboo_domain::Session| {
             if let Some(expected) = config_expected_version {
@@ -893,25 +917,57 @@ pub async fn patch_session(
 
             let model_changed = session.model != prev_model
                 || session.model_ref != prev_model_ref
-                || (supervisor && session.provider_name() != prev_provider);
+                || session.provider_name() != prev_provider;
+            if model_changed {
+                if let Some(live) = active_model_config.as_ref() {
+                    let target = session.model_ref.clone().unwrap_or_else(|| {
+                        bamboo_domain::ProviderModelRef::new(
+                            session
+                                .provider_name()
+                                .unwrap_or_else(|| live.effective_default_provider().into()),
+                            &session.model,
+                        )
+                    });
+                    bamboo_engine::model_config_helper::try_resolve_primary_model(
+                        live,
+                        &state.provider_registry,
+                        &target,
+                    )
+                    .map_err(|error| ConfigPatchError::InvalidModel(error.to_string()))?;
+                }
+                if session.model != prev_model || session.provider_name() != prev_provider {
+                    session.invalidate_provider_transcript(
+                        bamboo_domain::ProviderTranscriptResetReason::ProviderSwitch,
+                    );
+                    session.metadata.remove("responses.previous_response_id");
+                    if let Some(runtime) = session.agent_runtime_state.as_mut() {
+                        runtime.llm.responses_previous_id = None;
+                    }
+                }
+            }
             let reasoning_changed = session.reasoning_effort != prev_reasoning;
             let config_changed =
                 model_changed || reasoning_changed || permission_transition.is_some();
             if config_changed {
                 session.metadata_version = match session.metadata_version.checked_add(1) {
                     Some(version) => version,
-                    None if !supervisor => u64::MAX,
+                    None if !supervisor && !model_changed && !reasoning_changed => u64::MAX,
                     None => return Err(ConfigPatchError::RevisionExhausted),
                 };
+            }
+            if model_changed || reasoning_changed {
+                session
+                    .advance_model_selection_revision()
+                    .ok_or(ConfigPatchError::RevisionExhausted)?;
             }
             session.updated_at = chrono::Utc::now();
             Ok((model_changed, reasoning_changed, permission_transition))
         };
 
-        let outcome = if supervisor {
+        let outcome = if supervisor || edits_model_profile {
             match state
                 .session_store
-                .update_supervisor_execution_profile(&session, edit)
+                .update_session_execution_profile(&session, edit)
                 .await
             {
                 Ok(result) => result.map(|(committed, changes)| {
@@ -957,6 +1013,12 @@ pub async fn patch_session(
             }
             Err(ConfigPatchError::RevisionExhausted) => {
                 return Ok(metadata_revision_exhausted(&session_id));
+            }
+            Err(ConfigPatchError::InvalidModel(detail)) => {
+                return Ok(HttpResponse::BadRequest().json(serde_json::json!({
+                    "error": crate::error::error_value(detail),
+                    "session_id": session_id,
+                })));
             }
             Err(ConfigPatchError::PermissionScopeChanged) => {
                 return Ok(HttpResponse::PreconditionFailed().json(serde_json::json!({

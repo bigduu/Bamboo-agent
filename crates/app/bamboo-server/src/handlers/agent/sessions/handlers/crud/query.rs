@@ -202,6 +202,14 @@ pub async fn get_session(
             summary.root_orchestration_only =
                 Some(durable_session.root_orchestration_only_enabled());
             summary.thinking_mode = Some(durable_session.root_thinking_mode());
+            summary.live_model_selection = Some(
+                bamboo_engine::session_app::provider_model::supports_live_model_selection(
+                    &durable_session,
+                ),
+            );
+            summary.model.clone_from(&durable_session.model);
+            summary.model_ref.clone_from(&durable_session.model_ref);
+            summary.provider = durable_session.provider_name();
             summary.reasoning_effort = durable_session.reasoning_effort;
             if let Some(runtime) = durable_session.agent_runtime_state.as_ref() {
                 summary.permission_mode = runtime.effective_permission_mode();

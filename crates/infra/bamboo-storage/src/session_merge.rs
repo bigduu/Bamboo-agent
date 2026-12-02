@@ -4413,6 +4413,7 @@ fn apply_authoritative_metadata(session: &mut Session, latest: &Session) {
     // Paced registration has its own compare-and-set under the physical writer
     // and never advances the title / Project metadata revision.
     preserve_paced_loop(session, Some(latest));
+    session.adopt_model_selection(latest);
     if session.host_run_id().is_some() && session.host_run_id() == latest.host_run_id() {
         let key = "runtime.host_prior_activation_fence";
         match latest.metadata.get(key) {

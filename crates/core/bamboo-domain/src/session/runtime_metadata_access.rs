@@ -15,6 +15,8 @@
 use super::runtime_metadata::{keys, SessionRuntimeMetadata};
 use super::types::{Session, SessionKind};
 
+const MODEL_SELECTION_REVISION: &str = "session.model_selection_revision";
+
 impl Session {
     /// Mutable handle to the typed runtime metadata, creating it on demand.
     fn runtime_metadata_mut(&mut self) -> &mut SessionRuntimeMetadata {
@@ -163,6 +165,53 @@ impl Session {
     }
 
     // ------------------------------------------------------------------
+    /// Revision of the model/effort explicitly selected through the Session API.
+    /// Older sessions keep their original execution defaults until edited.
+    pub fn model_selection_revision(&self) -> Option<u64> {
+        self.metadata.get(MODEL_SELECTION_REVISION)?.parse().ok()
+    }
+
+    pub fn advance_model_selection_revision(&mut self) -> Option<u64> {
+        let revision = self
+            .model_selection_revision()
+            .unwrap_or_default()
+            .checked_add(1)?;
+        self.metadata
+            .insert(MODEL_SELECTION_REVISION.into(), revision.to_string());
+        Some(revision)
+    }
+
+    /// Runtime snapshots own the transcript. Only an explicit selection may
+    /// supersede a saved selection for the same session lifetime.
+    pub fn adopt_model_selection(&mut self, latest: &Self) {
+        let Some(revision) = latest.model_selection_revision() else {
+            return;
+        };
+        if self.id != latest.id
+            || self.created_at != latest.created_at
+            || self.authority_identity != latest.authority_identity
+            || self
+                .model_selection_revision()
+                .is_some_and(|own| own > revision)
+        {
+            return;
+        }
+        self.model.clone_from(&latest.model);
+        self.model_ref.clone_from(&latest.model_ref);
+        self.reasoning_effort = latest.reasoning_effort;
+        match latest.provider_name() {
+            Some(provider) => self.set_provider_name(provider),
+            None => {
+                self.metadata.remove(keys::PROVIDER_NAME);
+                if let Some(meta) = self.runtime_metadata.as_mut() {
+                    meta.provider_name = None;
+                }
+            }
+        }
+        self.metadata
+            .insert(MODEL_SELECTION_REVISION.into(), revision.to_string());
+    }
+
     // pending_injected_messages (JSON-string on the legacy map)
     // ------------------------------------------------------------------
 

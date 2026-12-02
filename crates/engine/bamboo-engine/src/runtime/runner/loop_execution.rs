@@ -15,6 +15,7 @@ mod final_answer;
 mod gold;
 mod output_limit_split;
 mod pipeline;
+mod session_model;
 mod startup;
 
 #[cfg(test)]
@@ -91,7 +92,7 @@ async fn run_agent_loop_with_config_inner(
     llm: Arc<dyn LLMProvider>,
     tools: Arc<dyn ToolExecutor>,
     cancel_token: CancellationToken,
-    config: AgentLoopConfig,
+    mut config: AgentLoopConfig,
 ) -> super::Result<()> {
     let scoped_transport = config
         .loop_control
@@ -312,7 +313,7 @@ async fn run_agent_loop_with_config_inner(
             llm,
             tools,
             &cancel_token,
-            &config,
+            &mut config,
             &mut state,
         )
         .await;
