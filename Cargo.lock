@@ -805,6 +805,7 @@ dependencies = [
  "clap_complete",
  "colored",
  "cron",
+ "crossterm 0.29.0",
  "dashmap",
  "dirs",
  "eventsource-client",

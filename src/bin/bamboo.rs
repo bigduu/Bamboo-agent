@@ -6,6 +6,10 @@ use bamboo_llm::Config;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
+#[path = "bamboo/access_password.rs"]
+mod access_password;
+#[path = "bamboo/background_serve.rs"]
+mod background_serve;
 #[path = "bamboo/nofile_limit.rs"]
 mod nofile_limit;
 
@@ -170,6 +174,73 @@ fn parse_nonzero_u32(s: &str) -> Result<u32, String> {
     Ok(n)
 }
 
+#[derive(clap::Args)]
+struct ServeArgs {
+    /// Port to listen on (overrides config file)
+    #[arg(short, long)]
+    port: Option<u16>,
+
+    /// Bind address (overrides config file)
+    #[arg(short, long)]
+    bind: Option<String>,
+
+    /// Data directory (overrides config file)
+    #[arg(short, long)]
+    data_dir: Option<PathBuf>,
+
+    /// Static files directory (for Docker mode)
+    #[arg(short, long)]
+    static_dir: Option<PathBuf>,
+
+    /// Number of worker threads (overrides config file)
+    #[arg(short, long)]
+    workers: Option<usize>,
+
+    /// Require the access password on this listener, including from the local network.
+    /// First startup prompts on a terminal or uses a password argument.
+    #[arg(long, conflicts_with_all = ["parent_pid", "supervisor_scope_native_confirmation"])]
+    require_password: bool,
+
+    /// Set or change the access password before serving. Implies --require-password.
+    /// The value is visible in command-line arguments. To provision a secret, use --password-file.
+    #[arg(
+        long,
+        value_name = "PASSWORD",
+        conflicts_with_all = ["password_file", "parent_pid", "supervisor_scope_native_confirmation"]
+    )]
+    password: Option<String>,
+
+    /// Read the initial access password from a UTF-8 file. Implies --require-password.
+    /// Once saved, manage the password in Bamboo's Access Password settings.
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["parent_pid", "supervisor_scope_native_confirmation"])]
+    password_file: Option<PathBuf>,
+
+    /// Exit when this parent process id no longer exists. The Bodhi desktop
+    /// shell spawns `bamboo serve` as a sidecar and passes its own PID here, so
+    /// the backend shuts down if the shell dies — including via SIGKILL /
+    /// force-quit, which run no cleanup. Polled on a dedicated thread, so it is
+    /// independent of the async runtime and of how the parent wired our stdio.
+    #[arg(long)]
+    parent_pid: Option<u32>,
+
+    /// Let Bamboo request its own native confirmation for each exact Supervisor
+    /// Project scope change over stdio. Does not grant consent or enable HTTP writes.
+    #[arg(long)]
+    supervisor_scope_native_confirmation: bool,
+
+    /// Run independently of this terminal. Prints the PID, listening addresses and log paths.
+    #[arg(long, conflicts_with_all = ["parent_pid", "supervisor_scope_native_confirmation"])]
+    background: bool,
+
+    /// Private startup receipt used by the background launcher.
+    #[arg(
+        long,
+        hide = true,
+        conflicts_with_all = ["background", "password", "parent_pid", "supervisor_scope_native_confirmation"]
+    )]
+    background_ready_file: Option<PathBuf>,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Explicit offline Supervisor Ticket administration.
@@ -178,40 +249,7 @@ enum Commands {
         command: bamboo_agent::ticket_cli::TicketCommands,
     },
     /// Start the Bamboo HTTP server
-    Serve {
-        /// Port to listen on (overrides config file)
-        #[arg(short, long)]
-        port: Option<u16>,
-
-        /// Bind address (overrides config file)
-        #[arg(short, long)]
-        bind: Option<String>,
-
-        /// Data directory (overrides config file)
-        #[arg(short, long)]
-        data_dir: Option<PathBuf>,
-
-        /// Static files directory (for Docker mode)
-        #[arg(short, long)]
-        static_dir: Option<PathBuf>,
-
-        /// Number of worker threads (overrides config file)
-        #[arg(short, long)]
-        workers: Option<usize>,
-
-        /// Exit when this parent process id no longer exists. The Bodhi desktop
-        /// shell spawns `bamboo serve` as a sidecar and passes its own PID here, so
-        /// the backend shuts down if the shell dies — including via SIGKILL /
-        /// force-quit, which run no cleanup. Polled on a dedicated thread, so it is
-        /// independent of the async runtime and of how the parent wired our stdio.
-        #[arg(long)]
-        parent_pid: Option<u32>,
-
-        /// Let Bamboo request its own native confirmation for each exact Supervisor
-        /// Project scope change over stdio. Does not grant consent or enable HTTP writes.
-        #[arg(long)]
-        supervisor_scope_native_confirmation: bool,
-    },
+    Serve(ServeArgs),
 
     /// Full-screen terminal client (TUI) over a running server: chat,
     /// sessions, MCP, schedules, skills and config in one keyboard-driven
@@ -1416,11 +1454,14 @@ async fn run(telemetry: &mut bamboo_infrastructure::telemetry::TelemetryGuard) {
     // owns its quiet-by-default policy; embedding applications do not need to
     // pass a log-level argument based on how the binary was built.
     match &cli.command {
-        Some(Commands::Serve {
+        Some(Commands::Serve(ServeArgs {
+            background: true, ..
+        })) => {}
+        Some(Commands::Serve(ServeArgs {
             data_dir,
             supervisor_scope_native_confirmation,
             ..
-        }) => {
+        })) => {
             let home = data_dir
                 .clone()
                 .unwrap_or_else(bamboo_config::paths::resolve_bamboo_dir);
@@ -1574,18 +1615,44 @@ async fn run(telemetry: &mut bamboo_infrastructure::telemetry::TelemetryGuard) {
     };
 
     match command {
-        Commands::Serve {
-            port,
-            bind,
-            data_dir,
-            static_dir,
-            workers,
-            parent_pid,
-            supervisor_scope_native_confirmation,
-        } => {
-            let bamboo_home_dir = data_dir
+        Commands::Serve(args) => {
+            let bamboo_home_dir = args
+                .data_dir
                 .clone()
                 .unwrap_or_else(bamboo_config::paths::resolve_bamboo_dir);
+            if args.background {
+                if let Err(error) = background_serve::launch(&bamboo_home_dir, args).await {
+                    eprintln!("Failed to start Bamboo in the background: {error}");
+                    exit_after_telemetry(telemetry, 1);
+                }
+                return;
+            }
+            let ServeArgs {
+                port,
+                bind,
+                static_dir,
+                workers,
+                require_password,
+                password,
+                password_file,
+                parent_pid,
+                supervisor_scope_native_confirmation,
+                background_ready_file,
+                ..
+            } = args;
+            let is_background_child = background_ready_file.is_some();
+            let password = if is_background_child {
+                match background_serve::read_password() {
+                    Ok(password) => password,
+                    Err(error) => {
+                        eprintln!("Cannot read Bamboo background startup parameters: {error}");
+                        exit_after_telemetry(telemetry, 1);
+                    }
+                }
+            } else {
+                password
+            };
+
             // Stabilize the data dir for the lifetime of this process.
             bamboo_config::paths::init_bamboo_dir(bamboo_home_dir.clone());
             // Keep runtime path resolution consistent: most helpers derive their base dir from
@@ -1671,20 +1738,37 @@ async fn run(telemetry: &mut bamboo_infrastructure::telemetry::TelemetryGuard) {
                     tls,
                 )
                 .await
-            } else if config.server.static_dir.is_some() {
-                bamboo_agent::server::run_with_bind_and_static_tls(
+            } else if parent_pid.is_none() {
+                use bamboo_agent::server::StartupPassword;
+
+                let startup_password = match password {
+                    Some(password) => StartupPassword::Set(password),
+                    None => StartupPassword::Initialize {
+                        required: require_password
+                            || password_file.is_some()
+                            || ((is_background_child || access_password::is_interactive())
+                                && !bamboo_server::config::is_loopback_bind(&config.server.bind)),
+                        read_initial_password: Box::new(move || {
+                            access_password::read_initial_password(password_file.as_deref())
+                        }),
+                    },
+                };
+                bamboo_agent::server::run_with_startup_access_password(
                     bamboo_home_dir,
                     config.server.port,
                     &config.server.bind,
                     config.server.static_dir.clone(),
                     tls,
+                    startup_password,
+                    background_ready_file.map(background_serve::notify_listening),
                 )
                 .await
             } else {
-                bamboo_agent::server::run_with_bind_tls(
+                bamboo_agent::server::run_with_bind_and_static_tls(
                     bamboo_home_dir,
                     config.server.port,
                     &config.server.bind,
+                    config.server.static_dir.clone(),
                     tls,
                 )
                 .await
@@ -2392,7 +2476,7 @@ mod tests {
         ] {
             let parsed = super::Cli::try_parse_from(argv).unwrap();
             assert!(
-                matches!(parsed.command, Some(super::Commands::Serve {supervisor_scope_native_confirmation, ..}) if supervisor_scope_native_confirmation == expected)
+                matches!(parsed.command, Some(super::Commands::Serve(super::ServeArgs { supervisor_scope_native_confirmation, .. })) if supervisor_scope_native_confirmation == expected)
             );
         }
         assert!(

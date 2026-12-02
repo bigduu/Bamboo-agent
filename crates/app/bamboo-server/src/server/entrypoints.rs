@@ -17,9 +17,10 @@ use super::tailscale::{restrict_ingress, TailscaleAccess};
 use super::tls::build_rustls_config;
 use crate::app_state::AppState;
 use crate::config::{
-    build_cors, build_rate_limiter, build_security_headers, is_loopback_bind,
+    build_cors, build_security_headers, is_loopback_bind, production_rate_limiter,
     require_limiter_for_nonloopback, wrap_governor_and_cors,
 };
+use crate::handlers::settings::{prepare_startup_access_password, RequireAccessPassword};
 use crate::routes::{configure_routes, configure_routes_with_rate_limiting};
 use crate::services::frontend_package::{
     ensure_current_frontend_dir_in, frontend_package_env_is_configured,
@@ -317,7 +318,41 @@ pub async fn run_with_bind_and_static_tls(
     static_dir: Option<PathBuf>,
     tls: Option<TlsConfig>,
 ) -> Result<(), String> {
-    run_with_static_options(bamboo_home_dir, port, bind, static_dir, tls, false, None).await
+    run_with_static_options(
+        bamboo_home_dir,
+        port,
+        bind,
+        static_dir,
+        tls,
+        ServeOptions::default(),
+    )
+    .await
+}
+
+/// Start the standalone CLI listener with its access-password input policy.
+/// Call `on_listening` once its direct HTTP listeners have started accepting.
+pub async fn run_with_startup_access_password(
+    bamboo_home_dir: PathBuf,
+    port: u16,
+    bind: &str,
+    static_dir: Option<PathBuf>,
+    tls: Option<TlsConfig>,
+    startup_password: StartupPassword,
+    on_listening: Option<ServeReadyNotifier>,
+) -> Result<(), String> {
+    run_with_static_options(
+        bamboo_home_dir,
+        port,
+        bind,
+        static_dir,
+        tls,
+        ServeOptions {
+            startup_password: Some(startup_password),
+            on_listening,
+            ..ServeOptions::default()
+        },
+    )
+    .await
 }
 
 /// Explicit native UI channel for desktop hosts. This enables requests for
@@ -333,7 +368,18 @@ pub async fn run_with_native_scope_confirmation(
     if !is_loopback_bind(bind) {
         return Err("Native Supervisor confirmation requires a loopback desktop bind".into());
     }
-    run_with_static_options(bamboo_home_dir, port, bind, static_dir, tls, true, None).await
+    run_with_static_options(
+        bamboo_home_dir,
+        port,
+        bind,
+        static_dir,
+        tls,
+        ServeOptions {
+            native_scope: true,
+            ..ServeOptions::default()
+        },
+    )
+    .await
 }
 
 /// Desktop server with a private, per-process shutdown directory.
@@ -357,10 +403,35 @@ pub async fn run_with_managed_shutdown(
         bind,
         static_dir,
         tls,
-        native_scope,
-        Some(shutdown),
+        ServeOptions {
+            native_scope,
+            shutdown: Some(shutdown),
+            ..ServeOptions::default()
+        },
     )
     .await
+}
+
+#[derive(Default)]
+struct ServeOptions {
+    native_scope: bool,
+    shutdown: Option<ManagedShutdown>,
+    startup_password: Option<StartupPassword>,
+    on_listening: Option<ServeReadyNotifier>,
+}
+
+/// Reports the scheme and bound addresses of a running standalone server.
+pub type ServeReadyNotifier = Box<dyn FnOnce(&str, &[SocketAddr]) -> std::io::Result<()> + Send>;
+
+/// Operator-provided input for the standalone access credential store.
+pub enum StartupPassword {
+    /// Set this password explicitly before serving requests.
+    Set(String),
+    /// Reuse the saved password or read a seed for first setup.
+    Initialize {
+        required: bool,
+        read_initial_password: Box<dyn FnOnce() -> Result<String, String> + Send>,
+    },
 }
 
 async fn run_with_static_options(
@@ -369,9 +440,14 @@ async fn run_with_static_options(
     bind: &str,
     static_dir: Option<PathBuf>,
     tls: Option<TlsConfig>,
-    native_scope: bool,
-    shutdown: Option<ManagedShutdown>,
+    options: ServeOptions,
 ) -> Result<(), String> {
+    let ServeOptions {
+        native_scope,
+        shutdown,
+        startup_password,
+        on_listening,
+    } = options;
     info!("Starting unified server on {}:{}...", bind, port);
 
     // Loopback/desktop binds skip the limiter (see is_loopback_bind): the local
@@ -384,25 +460,56 @@ async fn run_with_static_options(
     require_limiter_for_nonloopback(bind, apply_rate_limit)?;
 
     let static_dir = resolve_runtime_static_dir(&bamboo_home_dir, static_dir)?;
+    let rustls_cfg = tls.as_ref().map(build_rustls_config).transpose()?;
 
     let app_state = if shutdown.is_some() {
         AppState::new_for_managed_update(bamboo_home_dir.clone()).await
     } else {
         AppState::new(bamboo_home_dir.clone()).await
     }
-    .map_err(|e| format!("Failed to initialize app state: {e}"))?
-    .into_http_data();
+    .map_err(|e| format!("Failed to initialize app state: {e}"))?;
+    let mut require_password = false;
+    let mut password_update = None;
+    if let Some(startup) = startup_password {
+        let password_configured = app_state
+            .config
+            .read()
+            .await
+            .access_control
+            .as_ref()
+            .is_some_and(|access| access.password_enabled || access.repair_required);
+        require_password = match &startup {
+            StartupPassword::Set(_) => true,
+            StartupPassword::Initialize { required, .. } => {
+                *required || (apply_rate_limit && password_configured)
+            }
+        };
+        if require_password {
+            match prepare_startup_access_password(&app_state, startup).await {
+                Ok(update) => password_update = update,
+                Err(error) => {
+                    app_state.finish_shutdown(false).await;
+                    return Err(error);
+                }
+            }
+        }
+    }
+    let mut listeners = build_bind_listeners(bind, port)?;
+    let addresses = bound_addresses(&listeners)?;
+    // Reserve the requested sockets before changing persisted credentials.
+    // Actix starts accepting only after the save has succeeded.
+    if let Some(update) = password_update {
+        if let Err(error) = update.save(&app_state).await {
+            drop(listeners);
+            app_state.finish_shutdown(false).await;
+            return Err(error);
+        }
+    }
+    let app_state = app_state.into_http_data();
     // Retained for graceful shutdown after the server stops — the `move` factory
     // below consumes `app_state`. #119.
     let app_state_for_shutdown = app_state.clone();
     let workers = resolve_worker_count();
-    // Validate the TLS configuration before opening any listeners.
-    let rustls_cfg = match &tls {
-        Some(tls) => Some(build_rustls_config(tls)?),
-        None => None,
-    };
-    let mut listeners = build_bind_listeners(bind, port)?;
-    let addresses = bound_addresses(&listeners)?;
     let tailscale = if !apply_rate_limit
         && rustls_cfg.is_none()
         && static_dir.is_some()
@@ -426,7 +533,7 @@ async fn run_with_static_options(
     // Per-IP rate limiter for the network-exposed production server (#13). Built
     // once and shared (Clone) across workers. It is wrapped so that a throttled
     // request is rejected with 429 before any handler work runs.
-    let rate_limiter = build_rate_limiter();
+    let rate_limiter = production_rate_limiter(require_password && static_dir.is_some());
     let bind_for_cors = bind.to_string();
     let app_factory = move || {
         // Request size limits (base64-image chats) come from the one shared
@@ -454,6 +561,9 @@ async fn run_with_static_options(
         .wrap(actix_web::middleware::from_fn(restrict_ingress))
         .configure(configure_routes_with_rate_limiting);
 
+        if require_password {
+            app = app.app_data(RequireAccessPassword);
+        }
         if let Some(access) = &tailscale_for_factory {
             app = app.app_data(access.clone());
         }
@@ -487,8 +597,8 @@ async fn run_with_static_options(
         .as_ref()
         .map(|access| TailscaleAccess::reconcile(access.clone(), app_state_for_shutdown.clone()));
     let mut committed_update = None;
-    let result = match shutdown {
-        Some(shutdown) => {
+    let result = match (shutdown, on_listening) {
+        (Some(shutdown), _) => {
             shutdown
                 .run(
                     server,
@@ -497,7 +607,20 @@ async fn run_with_static_options(
                 )
                 .await
         }
-        None => server.await,
+        (None, Some(notify)) => {
+            let mut server = server;
+            // The first poll starts the Actix workers and accept loop. An
+            // immediate startup error wins over the readiness notification.
+            tokio::select! {
+                biased;
+                result = &mut server => result,
+                ready = async { notify(scheme, &addresses) } => match ready {
+                    Ok(()) => server.await,
+                    Err(error) => Err(error),
+                },
+            }
+        }
+        (None, None) => server.await,
     };
     if let Some(reconcile) = reconcile {
         reconcile.abort();

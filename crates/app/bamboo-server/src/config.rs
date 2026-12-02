@@ -145,12 +145,11 @@ fn rate_limiter_config(
     // One cell replenishes every `1000 / per_second` ms (>=1), allowing `per_second`
     // sustained req/s with a `burst` bucket. Clamp to >=1 so a bad env value can't
     // produce a zero period/burst (which `RateLimiterConfig::new` would panic on).
-    let ms_per_request = (1000 / per_second.max(1)).max(1);
-    RateLimiterConfig::new(
-        std::time::Duration::from_millis(ms_per_request),
-        burst.max(1),
-        key_extractor,
-    )
+    RateLimiterConfig::new(rate_limit_period(per_second), burst.max(1), key_extractor)
+}
+
+fn rate_limit_period(per_second: u64) -> std::time::Duration {
+    std::time::Duration::from_millis((1000 / per_second.max(1)).max(1))
 }
 
 /// Build the per-IP rate-limiter config applied to the PRODUCTION (network-bound)
@@ -166,6 +165,12 @@ fn rate_limiter_config(
 /// because trusting the header when NOT behind a trusted proxy lets any client
 /// spoof its rate-limit key; see [`ClientIpKeyExtractor`].
 pub fn build_rate_limiter() -> RateLimiterConfig<ClientIpKeyExtractor> {
+    production_rate_limiter(false)
+}
+
+pub(crate) fn production_rate_limiter(
+    serve_frontend_assets: bool,
+) -> RateLimiterConfig<ClientIpKeyExtractor> {
     let per_second = std::env::var("BAMBOO_RATE_LIMIT_PER_SECOND")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
@@ -196,14 +201,21 @@ pub fn build_rate_limiter() -> RateLimiterConfig<ClientIpKeyExtractor> {
         );
     }
 
-    rate_limiter_config(
+    let limiter = rate_limiter_config(
         per_second,
         burst,
         ClientIpKeyExtractor {
             trust_xff,
             trusted_hops,
         },
-    )
+    );
+    if serve_frontend_assets {
+        // A cold Lotus page loads many asset chunks together. Give these reads
+        // their own finite burst so they cannot exhaust the API/login budget.
+        limiter.with_frontend_asset_quota(rate_limit_period(per_second), 256)
+    } else {
+        limiter
+    }
 }
 
 /// True when `bind` is a loopback/desktop address, for which the per-IP DoS
