@@ -115,8 +115,20 @@ impl SessionCacheMap {
         if !Arc::ptr_eq(entry.value(), &snapshot) {
             let next = snapshot.session.load_full();
             let birth = next.created_at;
-            let previous = entry.value().session.swap(next);
-            entry.value().publish_model_revision(previous.created_at != birth);
+            let previous = entry.value().session.rcu(|latest| {
+                if latest.created_at == birth
+                    && latest.model_selection_revision() > next.model_selection_revision()
+                {
+                    let mut merged = (*next).clone();
+                    merged.adopt_model_selection(latest);
+                    Arc::new(merged)
+                } else {
+                    next.clone()
+                }
+            });
+            entry
+                .value()
+                .publish_model_revision(previous.created_at != birth);
         }
     }
 
@@ -160,6 +172,27 @@ impl SessionCacheMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stale_publication_keeps_the_profile_observed_by_retrying_requests() {
+        let cache = SessionCacheMap::new();
+        let mut selected = Session::new("active", "first");
+        let stale = selected.clone();
+        selected.model = "second".into();
+        selected.advance_model_selection_revision();
+        cache.insert(
+            selected.id.clone(),
+            Arc::new(SessionSnapshot::new(selected)),
+        );
+        let entry = cache.get("active").unwrap();
+        let changes = entry.model_selection_changes();
+        cache.insert(stale.id.clone(), Arc::new(SessionSnapshot::new(stale)));
+        assert_eq!(entry.read().model, "second");
+        assert_eq!(
+            entry.read().model_selection_revision(),
+            Some(*changes.borrow())
+        );
+    }
 
     #[test]
     fn retained_reader_does_not_block_publication_or_change_its_version() {

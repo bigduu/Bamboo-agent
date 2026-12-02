@@ -374,6 +374,9 @@ async fn send_managed_attempt(
     attempt_timeout: Duration,
     build: impl FnOnce() -> RequestBuilder,
 ) -> RetryAttempt<Result<Response, LLMError>> {
+    if let Ok(observer) = INITIAL_HTTP_RETRY_OBSERVER.try_with(Arc::clone) {
+        observer.before_attempt().await;
+    }
     let started = Instant::now();
     if deadline.is_some_and(|deadline| started >= deadline) {
         return RetryAttempt::final_result(Err(LLMError::RequestFailed(
