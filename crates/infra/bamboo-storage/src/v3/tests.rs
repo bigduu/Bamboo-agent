@@ -250,3 +250,130 @@ fn canonical_buffers_keep_the_prior_row_bytes() {
     assert_eq!(reuse, expected);
     assert_eq!(reuse.capacity(), capacity);
 }
+
+#[test]
+fn append_batch_commits_once_preserves_proof_and_rejects_partial_or_stale_writes() {
+    let (temp, store, mut original) = fixture();
+    let envelope = SessionMessageEnvelope::user_input("root", "accepted input");
+    original.add_message(envelope.to_provider_message().unwrap());
+    original
+        .runtime_metadata
+        .get_or_insert_with(Default::default)
+        .session_inbox_admission
+        .get_or_insert_with(Default::default)
+        .record(envelope.id, 7);
+    let first = store.put(&original, None).unwrap();
+    let observed = store.load_runtime(&original.id).unwrap().unwrap();
+    assert_eq!(store.append_message_batch(&observed, &[]).unwrap(), first);
+    let batch = [Message::user("third"), Message::assistant("fourth", None)];
+    let second = store.append_message_batch(&observed, &batch).unwrap();
+    assert_eq!(
+        second,
+        V3Revision {
+            history: first.history + 1,
+            runtime: first.runtime
+        }
+    );
+    original.messages.extend(batch.clone());
+    assert!(store.verify_shadow(&original).unwrap());
+    assert!(matches!(
+        store.append_message_batch(&observed, &[]),
+        Err(V3Error::Conflict)
+    ));
+    let reopen = SessionStoreV3::open(temp.path().join("shadow.sqlite")).unwrap();
+    let current = reopen.load_runtime("root").unwrap().unwrap();
+    let fresh = Message::user("not yet durable");
+    for invalid in [
+        vec![fresh.clone(), original.messages[0].clone()],
+        vec![fresh.clone(), fresh.clone()],
+    ] {
+        assert!(matches!(
+            reopen.append_message_batch(&current, &invalid),
+            Err(V3Error::Invalid(_))
+        ));
+        assert!(store.verify_shadow(&original).unwrap());
+        assert_eq!(
+            store.load_runtime("root").unwrap().unwrap().revision,
+            second
+        );
+    }
+    let mut wrong_birth = reopen.load_runtime("root").unwrap().unwrap();
+    wrong_birth.session.created_at += chrono::Duration::seconds(1);
+    assert!(matches!(
+        reopen.append_message_batch(&wrong_birth, &[fresh]),
+        Err(V3Error::Conflict)
+    ));
+    // A full put still supports moving two existing IDs once the lookup index exists.
+    original.messages.swap(0, 1);
+    reopen.put(&original, Some(second)).unwrap();
+    assert!(store.verify_shadow(&original).unwrap());
+}
+
+#[test]
+fn append_lookup_preserves_complete_ids_including_json_escapes_and_nuls() {
+    let (_directory, store, mut source) = fixture();
+    source.messages[0].id = "quoted \" 中文\0first".into();
+    store.put(&source, None).unwrap();
+    let old = store.load_runtime(&source.id).unwrap().unwrap();
+    let mut new = Message::user("same prefix");
+    new.id = "quoted \" 中文\0second".into();
+    let revision = store
+        .append_message_batch(&old, std::slice::from_ref(&new))
+        .unwrap();
+    let fresh = store.load_runtime(&source.id).unwrap().unwrap();
+    assert_eq!(fresh.revision, revision);
+    assert!(matches!(
+        store.append_message_batch(&fresh, &[new]),
+        Err(V3Error::Invalid(_))
+    ));
+    assert!(matches!(
+        store.append_message_batch(&fresh, &source.messages[..1]),
+        Err(V3Error::Invalid(_))
+    ));
+}
+
+#[test]
+fn independently_observed_append_batches_have_one_cas_winner() {
+    let (temp, first, source) = fixture();
+    first.put(&source, None).unwrap();
+    let observer = SessionStoreV3::open(temp.path().join("shadow.sqlite")).unwrap();
+    let second = SessionStoreV3::open(temp.path().join("shadow.sqlite")).unwrap();
+    let observations = [
+        first.load_runtime("root").unwrap().unwrap(),
+        second.load_runtime("root").unwrap().unwrap(),
+    ];
+    let gate = std::sync::Barrier::new(2);
+    let results = std::thread::scope(|scope| {
+        [&first, &second]
+            .into_iter()
+            .zip(observations)
+            .enumerate()
+            .map(|(n, (store, snapshot))| {
+                let gate = &gate;
+                scope.spawn(move || {
+                    let batch: Vec<_> =
+                        (0..16).map(|i| Message::user(format!("{n}-{i}"))).collect();
+                    gate.wait();
+                    store.append_message_batch(&snapshot, &batch)
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    assert_eq!(
+        results
+            .iter()
+            .filter(|r| matches!(r, Err(V3Error::Conflict)))
+            .count(),
+        1
+    );
+    let winner = results.iter().position(Result::is_ok).unwrap();
+    let result = observer.load("root").unwrap().unwrap();
+    assert_eq!(result.session.messages.len(), 18);
+    for (i, msg) in result.session.messages[2..].iter().enumerate() {
+        assert_eq!(msg.content, format!("{winner}-{i}"));
+    }
+}
