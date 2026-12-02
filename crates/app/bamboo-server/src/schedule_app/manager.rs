@@ -1,8 +1,9 @@
 use std::collections::HashMap;
+use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use tokio::sync::{broadcast, mpsc, RwLock};
 
 use bamboo_agent_core::tools::ToolExecutor;
@@ -17,10 +18,11 @@ use bamboo_engine::execution::{
 use bamboo_engine::{AuxiliaryModelConfig, ModelRoster};
 use bamboo_storage::LockedSessionStore;
 
+use crate::app_state::update_admission::{DispatchHold, UntrackedUpdateAdmission};
 use crate::permission_audit::record_bamboo_runtime_permission_metadata;
 
 use super::store::{ClaimedScheduleRun, ScheduleStore};
-use super::trigger_engine::DynTriggerEngine;
+use super::trigger_engine::{DynTriggerEngine, TriggerEngine};
 use bamboo_domain::{ScheduleRunConfig, ScheduleRunStatus};
 
 #[derive(Debug, Clone)]
@@ -125,11 +127,64 @@ enum ScheduleRunLifecycleResult {
     BackgroundExecutionInProgress,
 }
 
+#[derive(Default)]
+struct ScheduledWorkflowActivity {
+    active: usize,
+    unconfirmed: bool,
+}
+
+struct ScheduledWorkflowWork {
+    activity: Arc<Mutex<ScheduledWorkflowActivity>>,
+    confirmed: bool,
+}
+
+impl ScheduledWorkflowWork {
+    fn begin(activity: &Arc<Mutex<ScheduledWorkflowActivity>>) -> Self {
+        activity.lock().unwrap().active += 1;
+        Self {
+            activity: Arc::clone(activity),
+            confirmed: false,
+        }
+    }
+}
+
+impl Drop for ScheduledWorkflowWork {
+    fn drop(&mut self) {
+        let mut activity = self.activity.lock().unwrap();
+        activity.active -= 1;
+        // A lost handoff cannot certify this Host for replacement.
+        activity.unconfirmed |= !self.confirmed;
+    }
+}
+
+fn confirm_scheduled_workflow(work: Option<ScheduledWorkflowWork>) {
+    if let Some(mut work) = work {
+        work.confirmed = true;
+    }
+}
+
+struct QueuedScheduleRun {
+    job: ScheduleRunJob,
+    workflow_work: Option<ScheduledWorkflowWork>,
+}
+
+impl QueuedScheduleRun {
+    fn new(job: ScheduleRunJob, activity: &Arc<Mutex<ScheduledWorkflowActivity>>) -> Self {
+        let workflow_work = job
+            .run_config
+            .workflow_target
+            .is_some()
+            .then(|| ScheduledWorkflowWork::begin(activity));
+        Self { job, workflow_work }
+    }
+}
+
 #[derive(Clone)]
 pub struct ScheduleManager {
-    tx: mpsc::Sender<ScheduleRunJob>,
+    tx: mpsc::Sender<QueuedScheduleRun>,
     schedule_store: Arc<ScheduleStore>,
-    update_admission: crate::app_state::update_admission::UntrackedUpdateAdmission,
+    update_admission: UntrackedUpdateAdmission,
+    scheduled_workflows: Arc<Mutex<ScheduledWorkflowActivity>>,
     ordinary_run_owners: OrdinaryRunOwners,
     agent_runners: Arc<RwLock<HashMap<String, AgentRunner>>>,
     #[cfg(test)]
@@ -317,9 +372,9 @@ fn guard_progress_for_received_job(
 
 impl ScheduleManager {
     pub fn new(ctx: ScheduleContext) -> Self {
-        let (tx, mut rx) = mpsc::channel::<ScheduleRunJob>(128);
-        let update_admission =
-            crate::app_state::update_admission::UntrackedUpdateAdmission::default();
+        let (tx, mut rx) = mpsc::channel::<QueuedScheduleRun>(128);
+        let update_admission = UntrackedUpdateAdmission::default();
+        let scheduled_workflows = Arc::new(Mutex::new(ScheduledWorkflowActivity::default()));
         let ordinary_run_owners = OrdinaryRunOwners::default();
         #[cfg(test)]
         let guard_progress = ScheduleGuardObservers::default();
@@ -331,7 +386,11 @@ impl ScheduleManager {
             #[cfg(test)]
             let guard_progress = guard_progress.clone();
             async move {
-                while let Some(job) = rx.recv().await {
+                while let Some(QueuedScheduleRun {
+                    job,
+                    mut workflow_work,
+                }) = rx.recv().await
+                {
                     #[cfg(test)]
                     let progress = {
                         let progress = guard_progress_for_received_job(&guard_progress, &job);
@@ -351,6 +410,7 @@ impl ScheduleManager {
                             Ok(false) => {
                                 #[cfg(test)]
                                 progress.at("occurrence_claim_skipped");
+                                confirm_scheduled_workflow(workflow_work);
                                 continue;
                             }
                             Err(error) => {
@@ -374,122 +434,137 @@ impl ScheduleManager {
                     }
                     let schedule_id = job.schedule_id.clone();
                     let run_id = job.run_id.clone();
-                    match run_schedule_job_with_owners(
+                    let outcome = run_schedule_job_with_owners(
                         ctx.clone(),
                         job,
                         &ordinary_run_owners,
+                        &mut workflow_work,
                         #[cfg(test)]
                         progress.clone(),
                     )
-                    .await
-                    {
-                        Ok(ScheduleRunLifecycleResult::Terminal(status)) => {
-                            #[cfg(test)]
-                            progress.at("worker_terminal_publish_pending");
-                            if let Err(error) = ctx
-                                .schedule_store
-                                .mark_run_terminal(&schedule_id, &run_id, status, None)
-                                .await
-                            {
-                                #[cfg(test)]
-                                progress.at("worker_terminal_publish_failed");
-                                tracing::warn!(
-                                    "failed to mark schedule run terminal state for {} / {}: {}",
-                                    schedule_id,
-                                    run_id,
-                                    error
-                                );
-                            } else {
-                                #[cfg(test)]
-                                progress.at("worker_terminal_published");
-                            }
+                    .await;
+                    let (status, reason) = match outcome {
+                        Ok(ScheduleRunLifecycleResult::Terminal(status)) => (status, None),
+                        Ok(ScheduleRunLifecycleResult::BackgroundExecutionInProgress) => continue,
+                        Err(error) => {
+                            tracing::warn!("schedule job failed: {error}");
+                            (ScheduleRunStatus::Failed, Some(error))
                         }
-                        Ok(ScheduleRunLifecycleResult::BackgroundExecutionInProgress) => {}
-                        Err(e) => {
-                            tracing::warn!("schedule job failed: {e}");
-                            #[cfg(test)]
-                            progress.at("worker_failure_publish_pending");
-                            if let Err(error) = ctx
-                                .schedule_store
-                                .mark_run_terminal(
-                                    &schedule_id,
-                                    &run_id,
-                                    ScheduleRunStatus::Failed,
-                                    Some(e.clone()),
-                                )
-                                .await
-                            {
-                                #[cfg(test)]
-                                progress.at("worker_failure_publish_failed");
-                                tracing::warn!(
-                                    "failed to mark schedule run failed state for {} / {}: {}",
-                                    schedule_id,
-                                    run_id,
-                                    error
-                                );
-                            } else {
-                                #[cfg(test)]
-                                progress.at("worker_failure_published");
-                            }
-                        }
+                    };
+                    #[cfg(test)]
+                    let (pending, failed, published) = if reason.is_some() {
+                        (
+                            "worker_failure_publish_pending",
+                            "worker_failure_publish_failed",
+                            "worker_failure_published",
+                        )
+                    } else {
+                        (
+                            "worker_terminal_publish_pending",
+                            "worker_terminal_publish_failed",
+                            "worker_terminal_published",
+                        )
+                    };
+                    #[cfg(test)]
+                    progress.at(pending);
+                    let publication = if workflow_work.is_some() {
+                        ctx.schedule_store
+                            .finish_workflow_occurrence(&schedule_id, &run_id, None, status, reason)
+                            .await
+                    } else {
+                        ctx.schedule_store
+                            .mark_run_terminal(&schedule_id, &run_id, status, reason)
+                            .await
+                    };
+                    if let Err(error) = publication {
+                        #[cfg(test)]
+                        progress.at(failed);
+                        tracing::warn!(%error, %schedule_id, %run_id, "failed to publish terminal Schedule occurrence");
+                    } else {
+                        #[cfg(test)]
+                        progress.at(published);
+                        confirm_scheduled_workflow(workflow_work);
                     }
                 }
             }
         });
 
-        // Ticker: claims due schedules and enqueues jobs.
-        tokio::spawn({
-            let tx = tx.clone();
-            let store = ctx.schedule_store.clone();
-            let trigger_engine = ctx.trigger_engine.clone();
-            let update_admission = update_admission.clone();
-            async move {
-                let mut ticker = tokio::time::interval(Duration::from_secs(15));
-                loop {
-                    ticker.tick().await;
-                    let Some(mut admission) = update_admission.try_enter() else {
-                        continue;
-                    };
-                    let now = Utc::now();
-                    let claimed: Vec<ClaimedScheduleRun> = match store
-                        .claim_due_runs_with_engine(now, trigger_engine.as_ref())
-                        .await
-                    {
-                        Ok(v) => v,
-                        Err(e) => {
-                            tracing::warn!("claim_due_runs failed: {e}");
-                            continue;
-                        }
-                    };
-                    if !claimed.is_empty() {
-                        admission.record_dispatch();
-                    }
-                    drop(admission);
-                    for c in claimed {
-                        let schedule_id = c.schedule_id.clone();
-                        let run_id = c.run_id.clone();
-                        if tx.send(c.into()).await.is_err() {
-                            let _ = store
-                                .mark_run_dequeued_without_start(
-                                    &schedule_id,
-                                    &run_id,
-                                    Some("schedule manager is not running".to_string()),
-                                )
-                                .await;
-                        }
-                    }
-                }
-            }
-        });
-
-        Self {
+        let manager = Self {
             tx,
             schedule_store: ctx.schedule_store,
             update_admission,
+            scheduled_workflows,
             ordinary_run_owners,
             agent_runners: ctx.agent_runners,
             #[cfg(test)]
             guard_progress,
+        };
+        let ticker_manager = manager.clone();
+        let trigger_engine = ctx.trigger_engine;
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(15));
+            loop {
+                ticker.tick().await;
+                ticker_manager
+                    .enqueue_due_runs_at(Utc::now(), trigger_engine.as_ref())
+                    .await;
+            }
+        });
+        manager
+    }
+
+    async fn enqueue_due_runs_at(&self, now: DateTime<Utc>, trigger_engine: &dyn TriggerEngine) {
+        let Some(mut admission) = self.update_admission.try_enter() else {
+            return;
+        };
+        let claimed = match self
+            .schedule_store
+            .claim_due_runs_with_engine(now, trigger_engine)
+            .await
+        {
+            Ok(claimed) => claimed,
+            Err(error) => {
+                tracing::warn!("claim_due_runs failed: {error}");
+                return;
+            }
+        };
+        // Register the whole batch before releasing the admission fence, even
+        // when a queue send has to wait for capacity.
+        let queued: Vec<_> = claimed
+            .into_iter()
+            .map(|claim| QueuedScheduleRun::new(claim.into(), &self.scheduled_workflows))
+            .collect();
+        if queued.iter().any(|run| run.workflow_work.is_none()) {
+            admission.record_dispatch();
+        }
+        drop(admission);
+
+        for run in queued {
+            if let Err(mpsc::error::SendError(rejected)) = self.tx.send(run).await {
+                let reason = Some("schedule manager is not running".to_string());
+                let publication = if rejected.workflow_work.is_some() {
+                    self.schedule_store
+                        .finish_workflow_occurrence(
+                            &rejected.job.schedule_id,
+                            &rejected.job.run_id,
+                            None,
+                            ScheduleRunStatus::Missed,
+                            reason,
+                        )
+                        .await
+                } else {
+                    self.schedule_store
+                        .mark_run_dequeued_without_start(
+                            &rejected.job.schedule_id,
+                            &rejected.job.run_id,
+                            reason,
+                        )
+                        .await
+                };
+                if publication.is_ok() {
+                    confirm_scheduled_workflow(rejected.workflow_work);
+                }
+            }
         }
     }
 
@@ -524,10 +599,32 @@ impl ScheduleManager {
         true
     }
 
-    pub(crate) fn update_admission(
-        &self,
-    ) -> &crate::app_state::update_admission::UntrackedUpdateAdmission {
+    #[cfg(test)]
+    pub(crate) fn update_admission(&self) -> &UntrackedUpdateAdmission {
         &self.update_admission
+    }
+
+    pub(crate) fn try_hold_for_planned_update(&self) -> io::Result<DispatchHold> {
+        // Hold the queue's admission fence during this read so no new
+        // scheduled Workflow can enter after readiness is observed.
+        let hold = self.update_admission.try_hold(
+            "Waiting for schedule admission to finish",
+            "This Host has dispatched scheduled work without an update checkpoint",
+        )?;
+        let workflows = self.scheduled_workflows.lock().unwrap();
+        if workflows.unconfirmed {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "A scheduled Workflow has an unconfirmed outcome for this update",
+            ));
+        }
+        if workflows.active != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Waiting for scheduled Workflows to finish",
+            ));
+        }
+        Ok(hold)
     }
 
     pub(crate) async fn submit_run_now(
@@ -545,6 +642,7 @@ impl ScheduleManager {
             return Err(ScheduleSubmissionError::QueueClosed);
         }
         let store = self.schedule_store.clone();
+        let scheduled_workflows = self.scheduled_workflows.clone();
         // Once admitted, own the durable claim and worker handoff even if
         // the initiating request stops waiting.
         tokio::spawn(async move {
@@ -559,13 +657,18 @@ impl ScheduleManager {
                 run_id: claimed.run_id.clone(),
                 enqueued_at: claimed.claimed_at,
             };
-            if let Err(mpsc::error::SendError(job)) = tx.send(claimed.into()).await {
+            let queued = QueuedScheduleRun::new(claimed.into(), &scheduled_workflows);
+            let untracked = queued.workflow_work.is_none();
+            if let Err(mpsc::error::SendError(rejected)) = tx.send(queued).await {
                 store
-                    .discard_unsubmitted_manual_run(&job.schedule_id, &job.run_id)
+                    .discard_unsubmitted_manual_run(&rejected.job.schedule_id, &rejected.job.run_id)
                     .await?;
+                confirm_scheduled_workflow(rejected.workflow_work);
                 return Err(ScheduleSubmissionError::QueueClosed);
             }
-            admission.record_dispatch();
+            if untracked {
+                admission.record_dispatch();
+            }
             Ok(Some(submission))
         })
         .await?
@@ -573,15 +676,21 @@ impl ScheduleManager {
 
     /// Enqueue an occurrence that the caller has already claimed.
     pub async fn enqueue_run_now(&self, job: ScheduleRunJob) -> Result<(), String> {
-        self.update_admission
-            .record_dispatch()
+        let mut admission = self
+            .update_admission
+            .enter()
             .await
             .map_err(|error| error.to_string())?;
         #[cfg(test)]
         let progress = guard_progress_for_job(&self.guard_progress, &job);
+        let queued = QueuedScheduleRun::new(job, &self.scheduled_workflows);
+        if queued.workflow_work.is_none() {
+            admission.record_dispatch();
+        }
+        drop(admission);
         let result = self
             .tx
-            .send(job)
+            .send(queued)
             .await
             .map_err(|_| "schedule manager is not running".to_string());
         #[cfg(test)]
@@ -697,13 +806,14 @@ async fn run_schedule_job(
     job: ScheduleRunJob,
     progress: Option<Arc<ScheduleGuardProgress>>,
 ) -> Result<ScheduleRunLifecycleResult, String> {
-    run_schedule_job_with_owners(ctx, job, &OrdinaryRunOwners::default(), progress).await
+    run_schedule_job_with_owners(ctx, job, &OrdinaryRunOwners::default(), &mut None, progress).await
 }
 
 async fn run_schedule_job_with_owners(
     ctx: ScheduleContext,
     job: ScheduleRunJob,
     ordinary_run_owners: &OrdinaryRunOwners,
+    workflow_work: &mut Option<ScheduledWorkflowWork>,
     #[cfg(test)] progress: Option<Arc<ScheduleGuardProgress>>,
 ) -> Result<ScheduleRunLifecycleResult, String> {
     if let Some(status) = super::log_monitor::run_log_monitor(&ctx, &job)
@@ -868,11 +978,16 @@ async fn run_schedule_job_with_owners(
     let scheduled_startup_expected = session.clone();
     #[cfg(test)]
     progress.at("session_bind_pending");
-    let session_bound = match ctx
-        .schedule_store
-        .bind_run_session(&job.schedule_id, &job.run_id, &session_id)
-        .await
-    {
+    let binding = if job.run_config.workflow_target.is_some() {
+        ctx.schedule_store
+            .bind_workflow_occurrence_session(&job.schedule_id, &job.run_id, &session_id)
+            .await
+    } else {
+        ctx.schedule_store
+            .bind_run_session(&job.schedule_id, &job.run_id, &session_id)
+            .await
+    };
+    let session_bound = match binding {
         Ok(()) => true,
         Err(_) if job.run_config.workflow_target.is_some() => {
             return Err(
@@ -910,6 +1025,7 @@ async fn run_schedule_job_with_owners(
             ctx,
             job,
             session_id,
+            workflow_work,
             #[cfg(test)]
             progress,
         )
@@ -1253,6 +1369,7 @@ async fn dispatch_scheduled_workflow(
     ctx: ScheduleContext,
     job: ScheduleRunJob,
     session_id: String,
+    workflow_work: &mut Option<ScheduledWorkflowWork>,
     #[cfg(test)] progress: Option<Arc<ScheduleGuardProgress>>,
 ) -> Result<ScheduleRunLifecycleResult, String> {
     let access = ctx
@@ -1335,8 +1452,10 @@ async fn dispatch_scheduled_workflow(
     }
     #[cfg(test)]
     progress.at("workflow_correlated");
+    let workflow_work = workflow_work.take();
     tokio::spawn(async move {
         loop {
+            let was_active = access.is_run_active(&snapshot.run_id);
             #[cfg(test)]
             progress.watch("workflow_terminal_read_pending");
             let workflow_progress = match access
@@ -1370,43 +1489,67 @@ async fn dispatch_scheduled_workflow(
                 bamboo_domain::WorkflowRunStatus::Cancelled => Some(ScheduleRunStatus::Cancelled),
                 _ => None,
             };
-            if let Some(status) = status {
-                // A cancelled snapshot can precede the readonly Tool future's
-                // return. Preserve overlap accounting until the existing engine
-                // reports that this run has actually left the active set.
-                if access.is_run_active(&snapshot.run_id) {
-                    #[cfg(test)]
+            // A cancelled snapshot can precede the readonly Tool future's
+            // return. Preserve overlap accounting until that owner has exited.
+            if access.is_run_active(&snapshot.run_id) {
+                #[cfg(test)]
+                if status.is_some() {
                     progress.watch("workflow_terminal_waiting_for_exit");
-                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
+            }
+            let Some(status) = status else {
+                if was_active {
+                    // The read may have preceded the last commit. Reread after
+                    // observing exit before treating the outcome as unconfirmed.
                     continue;
                 }
-                let reason = (status != ScheduleRunStatus::Success)
-                    .then(|| format!("Workflow ended with {status:?}"));
-                #[cfg(test)]
-                progress.watch("workflow_terminal_publish_pending");
-                if let Err(error) = ctx
+                let _ = ctx
                     .schedule_store
-                    .mark_run_terminal(&job.schedule_id, &job.run_id, status, reason)
-                    .await
-                {
-                    #[cfg(test)]
-                    progress.watch("workflow_terminal_publish_failed");
-                    tracing::warn!(%error, run_id = %job.run_id, "scheduled Workflow terminal outcome could not be persisted");
-                } else {
-                    #[cfg(test)]
-                    progress.watch("workflow_terminal_published");
-                }
-                notify_schedule_run_outcome(
-                    &ctx.notification_relay,
-                    &session_id,
-                    status == ScheduleRunStatus::Success,
-                    schedule_run_title(&job.schedule_name, status == ScheduleRunStatus::Success),
-                    format!("Workflow ended with {status:?}."),
+                    .note_workflow_unknown(
+                        &job.schedule_id,
+                        &job.run_id,
+                        "Workflow exited without a durable terminal state; scheduled run remains Running"
+                            .to_string(),
+                    )
+                    .await;
+                break;
+            };
+            let reason = (status != ScheduleRunStatus::Success)
+                .then(|| format!("Workflow ended with {status:?}"));
+            #[cfg(test)]
+            progress.watch("workflow_terminal_publish_pending");
+            let publication = ctx
+                .schedule_store
+                .finish_workflow_occurrence(
+                    &job.schedule_id,
+                    &job.run_id,
+                    Some((&session_id, &snapshot.run_id)),
+                    status,
+                    reason,
                 )
                 .await;
-                break;
+            if let Err(error) = &publication {
+                #[cfg(test)]
+                progress.watch("workflow_terminal_publish_failed");
+                tracing::warn!(%error, run_id = %job.run_id, "scheduled Workflow terminal outcome could not be persisted");
+            } else {
+                #[cfg(test)]
+                progress.watch("workflow_terminal_published");
             }
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            notify_schedule_run_outcome(
+                &ctx.notification_relay,
+                &session_id,
+                status == ScheduleRunStatus::Success,
+                schedule_run_title(&job.schedule_name, status == ScheduleRunStatus::Success),
+                format!("Workflow ended with {status:?}."),
+            )
+            .await;
+            if publication.is_ok() {
+                confirm_scheduled_workflow(workflow_work);
+            }
+            break;
         }
     });
     Ok(ScheduleRunLifecycleResult::BackgroundExecutionInProgress)
@@ -2261,6 +2404,17 @@ mod scheduled_workflow_tests {
         Arc<NoWorkflowProvider>,
         Arc<GatedReadonlyTools>,
     ) {
+        fixture_for_host(false).await
+    }
+
+    async fn fixture_for_host(
+        managed_update: bool,
+    ) -> (
+        tempfile::TempDir,
+        web::Data<crate::AppState>,
+        Arc<NoWorkflowProvider>,
+        Arc<GatedReadonlyTools>,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("skills/read-once");
         std::fs::create_dir_all(&root).unwrap();
@@ -2330,22 +2484,37 @@ budgets:
             .unwrap();
         }
         let provider = Arc::new(NoWorkflowProvider::default());
-        let state = web::Data::new(
-            crate::AppState::new_with_provider(
+        let config = bamboo_llm::Config::default();
+        let mut state = if managed_update {
+            crate::AppState::new_with_provider_for_managed_update_test(
                 dir.path().to_path_buf(),
-                bamboo_llm::Config::default(),
+                config,
                 provider.clone(),
             )
             .await
-            .unwrap(),
-        );
+        } else {
+            crate::AppState::new_with_provider(dir.path().to_path_buf(), config, provider.clone())
+                .await
+        }
+        .unwrap();
         let tools = Arc::new(GatedReadonlyTools {
             inner: state.tool_factory.get(crate::tools::ToolSurface::Root),
             calls: AtomicUsize::new(0),
             entered: Semaphore::new(0),
             release: Semaphore::new(0),
         });
-        (dir, state, provider, tools)
+        if managed_update {
+            let mut schedule = context(&state, state.schedule_store.clone(), tools.clone()).await;
+            // Keep the Host's status routes and the Schedule worker on the
+            // same real engine while the fixture controls physical Tool exit.
+            state.workflow_runs = schedule.workflow_runs.take().unwrap().with_project_scope(
+                state.project_store.clone(),
+                state.workspace_resolver.clone(),
+            );
+            schedule.workflow_runs = Some(state.workflow_runs.clone());
+            state.schedule_manager = Arc::new(ScheduleManager::new(schedule));
+        }
+        (dir, web::Data::new(state), provider, tools)
     }
 
     async fn context(
@@ -2501,6 +2670,29 @@ budgets:
         })
         .await;
         result.unwrap_or_else(|_| guard.failed("terminal", last_record, Some(poll_pending)))
+    }
+
+    async fn held_workflow_occurrence(
+        store: &ScheduleStore,
+        run_id: &str,
+        guard: &WorkflowGuard,
+    ) -> bamboo_domain::ScheduleRunRecord {
+        tokio::time::timeout(Duration::from_secs(30), guard.tools.entered.acquire())
+            .await
+            .unwrap_or_else(|_| guard.failed("readonly_tool_entry", None, None))
+            .unwrap()
+            .forget();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let record = store.get_run_record(run_id).await.unwrap();
+                if record.workflow_run_id.is_some() {
+                    break record;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| guard.failed("workflow_correlation", None, None))
     }
 
     // Focused safety regression: exercises the real non-Workflow Schedule run
@@ -2807,6 +2999,239 @@ budgets:
         }
     }
 
+    async fn managed_read_schedule(
+        dir: &tempfile::TempDir,
+        state: &crate::AppState,
+        at: DateTime<Utc>,
+    ) -> super::super::ScheduleEntry {
+        let workspace = dir.path().join("managed-scheduled-project");
+        std::fs::create_dir(&workspace).unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let file = workspace.join("notes.txt");
+        std::fs::write(&file, "SCHEDULED-WORKFLOW-UPDATE").unwrap();
+        let project = state
+            .project_store
+            .create_with_project_path(
+                "Managed Workflow Project",
+                None,
+                workspace.to_string_lossy(),
+                Vec::new(),
+            )
+            .unwrap();
+        let run_config = serde_json::from_value(json!({
+            "project_id": project.id,
+            "auto_execute": true,
+            "model": "bookkeeping-model",
+            "workflow_target": {"workflow_id": "read-once", "revision": 7,
+                "args": {"file_path": file}}
+        }))
+        .unwrap();
+        state
+            .schedule_store
+            .create_schedule(
+                "Read before update".into(),
+                ScheduleTrigger::Once { at },
+                true,
+                run_config,
+            )
+            .await
+            .unwrap()
+    }
+
+    #[actix_web::test]
+    async fn scheduled_workflows_hold_a_managed_update_until_the_terminal_receipt() {
+        use crate::app_state::planned_update::HostUpdateReadiness;
+
+        let (dir, state, provider, tools) = fixture_for_host(true).await;
+        state.wait_for_boot_reconcile_services().await;
+        let at = Utc::now() + chrono::Duration::hours(1);
+        let schedule = managed_read_schedule(&dir, &state, at).await;
+        let app = test::init_service(
+            App::new()
+                .app_data(state.clone())
+                .configure(crate::routes::configure_routes),
+        )
+        .await;
+        for (case, run_now) in [true, false].into_iter().enumerate() {
+            let run_id = if run_now {
+                let response = test::call_service(
+                    &app,
+                    test::TestRequest::post()
+                        .uri(&format!("/api/v1/schedules/{}/run", schedule.id))
+                        .to_request(),
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::OK);
+                let body: Value = test::read_body_json(response).await;
+                body["run_id"].as_str().unwrap().to_owned()
+            } else {
+                state
+                    .schedule_manager
+                    .enqueue_due_runs_at(at, super::super::default_trigger_engine().as_ref())
+                    .await;
+                state
+                    .schedule_store
+                    .list_run_records_for_schedule(&schedule.id)
+                    .await
+                    .into_iter()
+                    .find(|record| record.scheduled_for == at)
+                    .expect("the timer path should claim the exact due occurrence")
+                    .run_id
+            };
+            let guard =
+                WorkflowGuard::new(&state.schedule_manager, &run_id, &provider, &tools, case);
+            let running = held_workflow_occurrence(&state.schedule_store, &run_id, &guard).await;
+            assert_eq!(running.status, ScheduleRunStatus::Running);
+            let busy = state.begin_update(true).await.err().expect("held Workflow");
+            assert_eq!(busy.kind(), io::ErrorKind::WouldBlock);
+            assert!(busy.to_string().contains("scheduled Workflows"));
+            let status_url = format!(
+                "/api/v1/sessions/{}/workflow-runs/{}",
+                running.session_id.as_deref().unwrap(),
+                running.workflow_run_id.as_deref().unwrap(),
+            );
+            let response =
+                test::call_service(&app, test::TestRequest::get().uri(&status_url).to_request())
+                    .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let status: Value = test::read_body_json(response).await;
+            assert_eq!(status["status"], "running");
+
+            tools.release.add_permits(1);
+            let completed = terminal(&state.schedule_store, &run_id, &guard).await;
+            assert_eq!(
+                completed.status,
+                ScheduleRunStatus::Success,
+                "{completed:?}"
+            );
+            let reopened = ScheduleStore::new(dir.path().to_path_buf()).await.unwrap();
+            assert_eq!(reopened.get_run_record(&run_id).await.unwrap(), completed);
+            let mut preparation = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    match state.begin_update(true).await {
+                        Ok(pending) => break pending,
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        Err(error) => {
+                            panic!("a completed scheduled Workflow refused update: {error}")
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("managed update can prepare after the Schedule has physically settled");
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while !matches!(
+                    preparation.observe().await.unwrap(),
+                    HostUpdateReadiness::Ready
+                ) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(tools.calls.load(Ordering::SeqCst), 2);
+        state.shutdown().await;
+    }
+
+    #[actix_web::test]
+    async fn a_scheduled_workflow_with_an_unconfirmed_receipt_refuses_managed_update() {
+        for (case, delete_schedule) in [false, true].into_iter().enumerate() {
+            let (dir, state, provider, tools) = fixture_for_host(true).await;
+            state.wait_for_boot_reconcile_services().await;
+            let at = Utc::now() + chrono::Duration::hours(1);
+            let schedule = managed_read_schedule(&dir, &state, at).await;
+            let app = test::init_service(
+                App::new()
+                    .app_data(state.clone())
+                    .configure(crate::routes::configure_routes),
+            )
+            .await;
+            let url = format!("/api/v1/schedules/{}", schedule.id);
+            let response = test::call_service(
+                &app,
+                test::TestRequest::post()
+                    .uri(&format!("{url}/run"))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body: Value = test::read_body_json(response).await;
+            let run_id = body["run_id"].as_str().unwrap();
+            let guard =
+                WorkflowGuard::new(&state.schedule_manager, run_id, &provider, &tools, case);
+            let running = held_workflow_occurrence(&state.schedule_store, run_id, &guard).await;
+            let session_id = running.session_id.as_deref().unwrap();
+            let workflow_id = running.workflow_run_id.as_deref().unwrap();
+            let before = state
+                .workflow_runs
+                .progress_for_session(session_id, workflow_id, u64::MAX)
+                .await
+                .unwrap()
+                .snapshot;
+            assert_eq!(before.status, WorkflowRunStatus::Running);
+            if delete_schedule {
+                let deleted =
+                    test::call_service(&app, test::TestRequest::delete().uri(&url).to_request())
+                        .await;
+                assert_eq!(deleted.status(), StatusCode::OK);
+            } else {
+                // Reject the next journal stage while keeping the last real
+                // Running snapshot readable through the normal access path.
+                let next_sequence = before.last_sequence + 1;
+                let stage = dir
+                    .path()
+                    .join("workflow-runs")
+                    .join(workflow_id)
+                    .join(format!(".snapshot-{next_sequence}.tmp"));
+                tokio::fs::create_dir(stage).await.unwrap();
+            }
+            tools.release.add_permits(1);
+            let refusal = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    match state.begin_update(true).await {
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        Err(error) => break error,
+                        Ok(_) => panic!("unconfirmed Schedule outcome permitted managed update"),
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| guard.failed("unconfirmed_update", None, None));
+            assert_eq!(refusal.kind(), io::ErrorKind::Unsupported);
+            assert!(refusal.to_string().contains("unconfirmed outcome"));
+            assert!(!state.workflow_runs.is_run_active(workflow_id));
+            let after = state
+                .workflow_runs
+                .progress_for_session(session_id, workflow_id, u64::MAX)
+                .await
+                .unwrap()
+                .snapshot;
+            let reopened = ScheduleStore::new(dir.path().to_path_buf()).await.unwrap();
+            let receipt = reopened.get_run_record(run_id).await;
+            if delete_schedule {
+                assert_eq!(after.status, WorkflowRunStatus::Succeeded);
+                assert!(receipt.is_none());
+            } else {
+                assert_eq!(after.status, WorkflowRunStatus::Running);
+                assert_eq!(after.last_sequence, before.last_sequence);
+                let receipt = receipt.unwrap();
+                assert_eq!(receipt.status, ScheduleRunStatus::Running);
+                assert!(receipt
+                    .outcome_reason
+                    .unwrap()
+                    .contains("without a durable terminal state"));
+            }
+            assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+            state.shutdown().await;
+        }
+    }
+
     #[actix_web::test]
     async fn authenticated_once_schedule_reloads_dispatches_real_read_once_and_tracks_terminal() {
         let (dir, state, provider, tools) = fixture().await;
@@ -2913,6 +3338,10 @@ budgets:
         let running = store.get_run_record(&claims[0].run_id).await.unwrap();
         assert_eq!(running.status, ScheduleRunStatus::Running);
         assert_eq!(
+            manager.try_hold_for_planned_update().err().unwrap().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
             store
                 .get_schedule(schedule_id)
                 .await
@@ -2925,6 +3354,20 @@ budgets:
         tools.release.add_permits(1);
         let completed = terminal(&store, &claims[0].run_id, &guard).await;
         assert_eq!(completed.status, ScheduleRunStatus::Success);
+        let hold = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                match manager.try_hold_for_planned_update() {
+                    Ok(hold) => break hold,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Err(error) => panic!("completed due Workflow refused update: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("the original and duplicate queue handoffs should both settle");
+        drop(hold);
         assert_eq!(tools.calls.load(Ordering::SeqCst), 1);
         assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
         let session_id = completed.session_id.as_deref().unwrap();
@@ -3137,6 +3580,10 @@ budgets:
                     .await
                     .unwrap();
                 assert_eq!(
+                    manager.try_hold_for_planned_update().err().unwrap().kind(),
+                    io::ErrorKind::WouldBlock
+                );
+                assert_eq!(
                     state
                         .schedule_store
                         .get_run_record(&claim.run_id)
@@ -3221,7 +3668,8 @@ budgets:
         let bytes = tokio::fs::read(path).await.unwrap();
         tokio::fs::remove_file(path).await.unwrap();
         tokio::fs::create_dir(path).await.unwrap();
-        let result = dispatch_scheduled_workflow(ctx, job, session.id.clone(), None).await;
+        let result =
+            dispatch_scheduled_workflow(ctx, job, session.id.clone(), &mut None, None).await;
         let runs = access.list_for_session(&session.id).await.unwrap();
         assert_eq!(runs.len(), 1);
         match result {
@@ -3331,6 +3779,21 @@ budgets:
             .as_deref()
             .unwrap()
             .contains("not retried"));
+        let refusal = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let error = manager
+                    .try_hold_for_planned_update()
+                    .err()
+                    .expect("an unresolved Workflow must continue to block update");
+                if error.kind() != io::ErrorKind::WouldBlock {
+                    break error;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(refusal.kind(), io::ErrorKind::Unsupported);
         manager.enqueue_run_now(job(&claim)).await.unwrap();
         assert_eq!(
             state

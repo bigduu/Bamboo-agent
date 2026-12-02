@@ -130,10 +130,7 @@ impl AppState {
         .ok_or_else(|| busy("Another planned update owns session admission"))?;
         // An admitted Schedule may still own Workflow startup or its status
         // watcher. Keep the existing Schedule hold before pausing Workflows.
-        let schedule = self.schedule_manager.update_admission().try_hold(
-            "Waiting for schedule admission to finish",
-            "This Host has dispatched scheduled work without an update checkpoint",
-        )?;
+        let schedule = self.schedule_manager.try_hold_for_planned_update()?;
         let side_chat = self
             .side_chats
             .update_admission
