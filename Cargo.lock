@@ -1023,6 +1023,7 @@ dependencies = [
  "libc",
  "mockall",
  "parking_lot 0.13.0",
+ "quick_cache",
  "rand 0.10.4",
  "regex",
  "reqwest",

@@ -1510,7 +1510,8 @@ fn build_request_envelope_with_context_hashes<'a>(
             context_blocks.iter().filter(|block| !archive_block(block)),
         );
     }
-    let ledger = super::context_ledger::reconcile_model_context(
+    let ledger = super::context_ledger::reconcile_with_digests(
+        &config.message_digests,
         session,
         context_blocks,
         &real_transcript,

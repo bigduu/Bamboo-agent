@@ -1092,6 +1092,8 @@ pub struct AgentLoopConfig {
     /// same nondeterministic Legacy Vision description again.
     pub(crate) vision_description_reuse:
         std::sync::Arc<super::runner::image_fallback::VisionDescriptionReuse>,
+    /// Content-checked message digests shared by projections of this run.
+    pub(crate) message_digests: super::runner::round_lifecycle::MessageDigests,
     /// Feature flags controlling prompt-time memory injection behavior.
     pub(crate) prompt_memory_flags: PromptMemoryFlags,
     /// Maximum tool calls allowed per round (default: 80).
@@ -1262,6 +1264,7 @@ impl Default for AgentLoopConfig {
             vision_model_resolver: None,
             legacy_vision_model_resolver: None,
             vision_description_reuse: Default::default(),
+            message_digests: Default::default(),
             prompt_memory_flags: PromptMemoryFlags::default(),
             max_tool_calls_per_round: 80,
             max_consecutive_failures_per_tool: 3,
