@@ -2612,6 +2612,60 @@ fn commit_assistant_message(
     Ok(())
 }
 
+/// Record failed requests outside the callable tool list at the same durable
+/// boundary as their usable siblings. Preserve any provider-native anchor.
+fn commit_tool_call_checkpoint(
+    session: &mut Session,
+    mut assistant: Message,
+    native_items: &mut Option<Vec<ProviderTranscriptItem>>,
+    rejected: &[&bamboo_domain::ToolCall],
+) -> Result<(), AgentError> {
+    if rejected.is_empty() {
+        return commit_assistant_message(session, assistant, native_items);
+    }
+
+    let mut failures = Vec::with_capacity(rejected.len());
+    let mut notice = Vec::with_capacity(rejected.len());
+    for call in rejected {
+        failures.push(serde_json::json!({
+            "id": call.id, "name": call.function.name, "reason": "invalid_arguments"
+        }));
+        let error =
+            crate::runtime::runner::tool_execution::invalid_arguments_message(&call.function.name);
+        notice.push(format!("{error} (call ID {:?})", call.id));
+    }
+    let mut failure_message = Message::user(notice.join("\n"));
+    failure_message.metadata = Some(serde_json::json!({
+        "invalid_tool_calls": failures, "hidden_from_ui": true,
+        "runtime_kind": bamboo_domain::INVALID_TOOL_CALLS_RUNTIME_KIND
+    }));
+    if assistant.tool_calls.as_ref().is_none_or(Vec::is_empty) {
+        // Messages treats a trailing assistant as prefill. Without callable
+        // results the runtime notice supplies the user turn for the retry.
+        if assistant.content.trim().is_empty() {
+            // Keep the original assistant ID and reasoning. Its normalized
+            // replay also needs content when thinking is disabled or unsigned.
+            assistant.content = "The tool arguments in this response could not be parsed.".into();
+        }
+        commit_assistant_message(session, assistant, native_items)?;
+        session.add_message(failure_message);
+    } else {
+        // Keep usable calls adjacent to their results, including when native
+        // replay replaces their assistant. Commit both messages as one unit.
+        let previous_updated_at = session.updated_at;
+        session.add_message(failure_message);
+        if let Err(error) = commit_assistant_message(session, assistant, native_items) {
+            session.messages.pop();
+            session.updated_at = previous_updated_at;
+            return Err(error);
+        }
+    }
+    // A stored Responses turn still contains the rejected provider call. The
+    // next request must replay the history that this checkpoint actually saved.
+    session.metadata.remove("responses.previous_response_id");
+    Ok(())
+}
+
 /// Record the terminal `Complete` round metrics for a no-tool-calls turn. Shared
 /// by the gold-continue and the completion branches of [`handle_no_tool_calls`].
 fn record_no_tool_calls_round_completed(
@@ -3251,19 +3305,31 @@ async fn handle_tool_calls_path(
     let reasoning_signature = reasoning
         .as_ref()
         .and_then(|_| stream_output.reasoning_signature.clone());
-    let mut native_items = Some(stream_output.provider_transcript_items.clone());
-    commit_assistant_message(
+    let mut usable = Vec::with_capacity(stream_output.tool_calls.len());
+    let mut rejected = Vec::new();
+    for call in &stream_output.tool_calls {
+        if crate::runtime::runner::tool_execution::executable_arguments(&call.function.arguments)
+            .is_some()
+        {
+            usable.push(call.clone());
+        } else {
+            rejected.push(call);
+        }
+    }
+    let mut native_items = Some(stream_output.provider_transcript_items);
+    commit_tool_call_checkpoint(
         session,
         assistant_with_visible_identity(
             Message::assistant_with_reasoning(
                 stream_output.content,
-                Some(stream_output.tool_calls.clone()),
+                (!usable.is_empty()).then_some(usable),
                 reasoning,
             )
             .with_reasoning_signature(reasoning_signature),
             stream_output.visible_message,
         ),
         &mut native_items,
+        &rejected,
     )?;
 
     // Tool calls are a durable conversation boundary. In particular,
@@ -3310,7 +3376,7 @@ async fn handle_tool_calls_path(
     let tool_execution = tokio::select! {
         biased;
         _ = cancel_token.cancelled() => return Err(AgentError::Cancelled),
-        result = crate::runtime::runner::tool_execution::execute_round_tool_calls(
+        result = crate::runtime::runner::tool_execution::execute_checkpointed_tool_calls(
             crate::runtime::runner::tool_execution::RoundToolExecution {
                 tool_calls: &stream_output.tool_calls,
                 frame,
@@ -3322,21 +3388,15 @@ async fn handle_tool_calls_path(
                 tool_schemas: &tool_schemas,
                 effective_callable_set: &effective_callable_set,
             },
+            rejected.iter().map(|call| call.function.arguments.clone()).collect(),
         ) => result?,
     };
 
     // Track round state for metrics
     let mut awaiting_clarification = false;
     let mut waiting_for_children = false;
-    let mut round_status = MetricsRoundStatus::Success;
-    let mut round_error: Option<String> = None;
-
-    if tool_execution.round_status != MetricsRoundStatus::Success {
-        round_status = tool_execution.round_status;
-    }
-    if let Some(e) = tool_execution.round_error {
-        round_error = Some(e);
-    }
+    let round_status = tool_execution.round_status;
+    let round_error = tool_execution.round_error;
     if tool_execution.awaiting_clarification {
         awaiting_clarification = true;
     }
@@ -8533,6 +8593,92 @@ mod tests {
         assert!(before.messages.is_empty());
         assert_eq!(rejected.provider_transcript, before.provider_transcript);
         assert_eq!(rejected.updated_at, before.updated_at);
+    }
+
+    #[test]
+    fn invalid_tool_notice_survives_native_replay_and_rolls_back_with_a_rejected_group() {
+        let failed = bamboo_domain::ToolCall {
+            id: "broken".into(),
+            tool_type: "function".into(),
+            function: bamboo_domain::FunctionCall {
+                name: "Read".into(),
+                arguments: "{".into(),
+            },
+        };
+        let mut session = Session::new("native-with-failed-call", "model");
+        session.metadata.insert(
+            "responses.previous_response_id".into(),
+            "resp_broken".into(),
+        );
+        let original = Message::assistant("normalized", None);
+        let anchor = original.id.clone();
+        let mut items = Some(vec![native_client_search_item()]);
+        super::commit_tool_call_checkpoint(&mut session, original, &mut items, &[&failed]).unwrap();
+        assert_eq!(session.messages.len(), 2);
+        assert!(!session
+            .metadata
+            .contains_key("responses.previous_response_id"));
+        assert_eq!(session.messages[0].content, "normalized");
+        assert_eq!(session.messages[1].role, bamboo_agent_core::Role::User);
+        assert_eq!(
+            session.messages[1].metadata.as_ref().unwrap()["invalid_tool_calls"][0]["id"],
+            "broken"
+        );
+        assert!(session.messages[1]
+            .content
+            .contains("Invalid JSON arguments for tool 'Read'"));
+        assert_eq!(
+            session.provider_transcript.groups()[0].anchor_message_id(),
+            anchor
+        );
+        assert!(session.messages.iter().all(|m| m.tool_calls.is_none()));
+
+        let mut mixed = Session::new("mixed-native", "model");
+        let assistant = Message::assistant("mixed", Some(vec![single_read_call()]));
+        let anchor = assistant.id.clone();
+        super::commit_tool_call_checkpoint(
+            &mut mixed,
+            assistant,
+            &mut Some(vec![native_client_search_item()]),
+            &[&failed],
+        )
+        .unwrap();
+        assert_eq!(mixed.messages[0].role, bamboo_agent_core::Role::User);
+        assert_eq!(mixed.messages[1].id, anchor);
+        assert_eq!(
+            mixed.provider_transcript.groups()[0].anchor_message_id(),
+            anchor
+        );
+
+        let mut incompatible = Session::new("invalid-native-route", "model");
+        incompatible
+            .metadata
+            .insert("responses.previous_response_id".into(), "resp_prior".into());
+        let boundary = bamboo_domain::provider_transcript_boundary_sha256(
+            Some("anthropic-route"),
+            Some("anthropic"),
+        )
+        .unwrap();
+        incompatible
+            .activate_provider_transcript_route(
+                bamboo_domain::ProviderFamily::Anthropic,
+                bamboo_domain::ProviderProtocol::AnthropicMessages2023_06_01,
+                &boundary,
+            )
+            .unwrap();
+        let before = incompatible.clone();
+        let mut items = Some(vec![native_client_search_item()]);
+        assert!(super::commit_tool_call_checkpoint(
+            &mut incompatible,
+            Message::assistant("original", Some(vec![single_read_call()])),
+            &mut items,
+            &[&failed]
+        )
+        .is_err());
+        assert!(incompatible.messages.is_empty());
+        assert_eq!(incompatible.metadata, before.metadata);
+        assert_eq!(incompatible.provider_transcript, before.provider_transcript);
+        assert_eq!(incompatible.updated_at, before.updated_at);
     }
 
     #[test]
@@ -15027,6 +15173,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancel_interrupts_checkpointed_failure_on_a_full_event_channel() {
+        let started = Arc::new(AtomicBool::new(false));
+        let tools: Arc<dyn ToolExecutor> = Arc::new(CancelProbeToolExecutor {
+            block: false,
+            started: started.clone(),
+        });
+        let (event_tx, _event_rx) = mpsc::channel(1);
+        event_tx
+            .try_send(AgentEvent::Token {
+                content: "queued".into(),
+            })
+            .unwrap();
+        let llm: Arc<dyn LLMProvider> = Arc::new(StubProvider);
+        let config = AgentLoopConfig {
+            max_tool_calls_per_round: 1,
+            ..Default::default()
+        };
+        let frame = RoundFrame {
+            vision_support: true,
+            session_id: "cancel-rejected",
+            round_id: "round",
+            turn: 0,
+            debug_enabled: false,
+            event_tx: &event_tx,
+            metrics_collector: None,
+            config: &config,
+            llm: &llm,
+            tools: &tools,
+        };
+        let mut malformed = single_read_call();
+        malformed.id = "broken".into();
+        malformed.function.arguments = "{".into();
+        let mut output = stream_output_with_tool_call(malformed);
+        output.tool_calls.push(single_read_call());
+        let mut session = Session::new("cancel-rejected", "model");
+        let mut state = AgentRuntimeState::new(&session.id);
+        let mut policy = crate::runtime::runner::tool_execution::ToolPolicyGuard::default();
+        let auxiliary = crate::runtime::config::AuxiliaryModelConfig::default();
+        let mut task = None;
+        let cancel = CancellationToken::new();
+        let dispatch = super::RoundToolDispatch {
+            mode: CapabilityLoadingMode::LegacyFullCatalog,
+            catalog: tools.list_tools(),
+            fallback_discovery: false,
+            selection: Default::default(),
+        };
+        {
+            let pending = handle_tool_calls_path(
+                &frame,
+                output,
+                MetricsTokenUsage {
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    total_tokens: 0,
+                },
+                &mut session,
+                &mut state,
+                &mut policy,
+                &auxiliary,
+                "model",
+                &mut task,
+                &cancel,
+                false,
+                &dispatch,
+            );
+            tokio::pin!(pending);
+            assert!(futures::poll!(&mut pending).is_pending());
+            cancel.cancel();
+            let result = tokio::time::timeout(Duration::from_secs(2), pending)
+                .await
+                .unwrap();
+            assert!(matches!(result, Err(AgentError::Cancelled)));
+        }
+        assert_eq!(
+            session.messages[0].metadata.as_ref().unwrap()["invalid_tool_calls"][0]["id"],
+            "broken"
+        );
+        assert!(!started.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
     async fn tool_execution_cancel_returns_promptly() {
         // A long-running tool must NOT pin the loop after cancel. The probe
         // sleeps 120s; if cancel isn't honored *during* tool execution this test
@@ -18396,6 +18623,10 @@ mod tests {
 #[cfg(test)]
 #[path = "pipeline_final_evidence_tests.rs"]
 mod final_evidence_tests;
+
+#[cfg(test)]
+#[path = "pipeline_invalid_tool_input_tests.rs"]
+mod invalid_tool_input_tests;
 
 #[cfg(test)]
 #[path = "pipeline_model_routing_tests.rs"]

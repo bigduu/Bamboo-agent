@@ -351,6 +351,9 @@ impl Message {
     }
 }
 
+/// Model-visible failure notice for an irrecoverable provider tool input.
+pub const INVALID_TOOL_CALLS_RUNTIME_KIND: &str = "invalid_tool_calls";
+
 /// Returns true if the message was synthesized by the runtime to resume a
 /// suspended session (child completion, retry, clarification, or gold
 /// auto-continue).
