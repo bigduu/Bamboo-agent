@@ -7967,7 +7967,12 @@ mod tests {
         incomplete.messages[3].tool_call_id = Some("orphan-result".into());
         let mut staged = valid.clone();
         staged.messages[3].tool_call_id = Some("orphan-result".into());
-        assert!(validate_staged_message_summary_transition(&incomplete, &staged).is_err());
+        assert!(
+            validate_staged_message_summary_transition(&expected, &staged).is_err(),
+            "archival must not change the result's original call ID"
+        );
+        validate_staged_message_summary_transition(&incomplete, &staged)
+            .expect("the existing unmatched result and superseded call can both be archived");
         let mut protected = expected.clone();
         protected.messages[3].never_compress = true;
         let mut staged = valid;

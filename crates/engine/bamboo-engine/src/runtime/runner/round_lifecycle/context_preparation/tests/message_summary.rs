@@ -1897,6 +1897,10 @@ async fn run_message_summary_with_events(
 async fn message_summary_excludes_tools_and_metadata_from_summary_and_next_request() {
     let mut session = message_summary_session();
     session.force_manual_compression = Some("PRIVATE_MANUAL_TOOL_ARGUMENT".into());
+    session.messages.insert(
+        session.messages.len() - 1,
+        Message::tool_result("older-call", "PRIVATE_TOOL_ORPHAN"),
+    );
     let originals = session.messages.clone();
     let current = session.messages.last().unwrap().clone();
     let boundary = provider_transcript_boundary_sha256(Some("test"), Some("openai")).unwrap();
@@ -1954,6 +1958,7 @@ async fn message_summary_excludes_tools_and_metadata_from_summary_and_next_reque
         "PRIVATE_METADATA",
         "PRIVATE_NATIVE_REASONING",
         "PRIVATE_MANUAL_TOOL_ARGUMENT",
+        "PRIVATE_TOOL_ORPHAN",
     ] {
         assert!(!sent.contains(excluded), "summary source leaked {excluded}");
     }
@@ -2091,6 +2096,11 @@ async fn automatic_message_summary_compresses_once_after_the_last_tool_result() 
     session
         .messages
         .insert(previous_turn_end, abandoned_poll.clone());
+    let late_result =
+        Message::tool_result("private-tool-call", "Late output from the earlier batch");
+    session
+        .messages
+        .insert(previous_turn_end + 1, late_result.clone());
     let mut second = calls[0].clone();
     second.id = "last-call".into();
     calls.push(second);
@@ -2188,22 +2198,29 @@ async fn automatic_message_summary_compresses_once_after_the_last_tool_result() 
         .collect::<Vec<_>>();
     assert_eq!(statuses, ["started", "completed"]);
 
-    let saved = storage.load_session(&session.id).await.unwrap().unwrap();
+    let reopened = bamboo_storage::SessionStoreV2::new(directory.path().to_path_buf())
+        .await
+        .unwrap();
+    let saved = reopened.load_session(&session.id).await.unwrap().unwrap();
     assert_eq!(saved.compression_events.len(), 1);
     assert_eq!(saved.compression_events[0].id, applied.id);
     assert_eq!(saved.messages.len(), session.messages.len());
-    let mut saved_poll = saved.messages[previous_turn_end].clone();
-    assert!(saved_poll.compressed);
-    assert_eq!(
-        saved_poll.compressed_by_event_id.take(),
-        Some(applied.id.clone())
-    );
-    saved_poll.compressed = false;
-    assert_eq!(
-        serde_json::to_value(&saved_poll).unwrap(),
-        serde_json::to_value(&abandoned_poll).unwrap(),
-        "archive the exact historical call without fabricating a result"
-    );
+    for (saved, original) in saved.messages[previous_turn_end..]
+        .iter()
+        .zip([abandoned_poll, late_result])
+    {
+        let mut saved = saved.clone();
+        assert!(saved.compressed);
+        assert_eq!(
+            saved.compressed_by_event_id.take().as_ref(),
+            Some(&applied.id)
+        );
+        saved.compressed = false;
+        assert_eq!(
+            serde_json::to_value(saved).unwrap(),
+            serde_json::to_value(original).unwrap()
+        );
+    }
 }
 
 #[tokio::test]

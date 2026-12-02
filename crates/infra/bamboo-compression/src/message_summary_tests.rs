@@ -270,7 +270,7 @@ fn completed_batches_can_reuse_a_tool_call_identifier() {
 }
 
 #[test]
-fn orphan_or_mismatched_results_reject_the_whole_pass_without_mutation() {
+fn unmatched_results_leave_the_active_view_with_raw_history_intact() {
     for messages in [
         vec![Message::tool_result("orphan", "orphan payload")],
         vec![
@@ -291,13 +291,75 @@ fn orphan_or_mismatched_results_reject_the_whole_pass_without_mutation() {
             session.add_message(message);
         }
         session.add_message(Message::user("current request"));
-        let original = serde_json::to_value(&session).unwrap();
-        assert!(matches!(
-            candidate(&session),
-            Err(CompressionPlanError::MessageSummaryToolProtocol { .. })
-        ));
-        assert_eq!(serde_json::to_value(&session).unwrap(), original);
+        let original = session.messages.clone();
+        assert!(bamboo_domain::validate_message_summary_tool_protocol(&session).is_err());
+        let candidate = candidate(&session).unwrap();
+        assert!(candidate
+            .messages_to_summarize
+            .iter()
+            .all(|m| m.role != Role::Tool));
+        let plan = finalize_compression_candidate_plan(&session, candidate, "earlier work".into())
+            .unwrap();
+        assert_eq!(
+            apply_compression_plan(&mut session, plan),
+            original.len() - 1
+        );
+        bamboo_domain::validate_message_summary_tool_protocol(&session).unwrap();
+        assert_eq!(session.messages.len(), original.len());
+        let event = &session.compression_events[0];
+        for (index, (saved, raw)) in session.messages.iter().zip(&original).enumerate() {
+            let mut saved = saved.clone();
+            if index + 1 < original.len() {
+                assert!(saved.compressed);
+                assert_eq!(
+                    saved.compressed_by_event_id.take().as_ref(),
+                    Some(&event.id)
+                );
+                saved.compressed = false;
+            }
+            assert_eq!(
+                serde_json::to_value(saved).unwrap(),
+                serde_json::to_value(raw).unwrap()
+            );
+        }
     }
+}
+
+#[test]
+fn orphan_archival_respects_live_calls_pins_and_the_frozen_cut() {
+    let mut session = Session::new("summary-orphan-boundary", "test-model");
+    session.add_message(Message::user("current request"));
+    let mut call = tool_call("pending", "checking", "Read");
+    call.never_compress = true;
+    session.add_message(call);
+    let orphan = Message::tool_result("earlier", "unmatched result");
+    session.add_message(orphan.clone());
+
+    assert!(matches!(
+        candidate(&session),
+        Err(CompressionPlanError::MessageSummaryPendingToolResults)
+    ));
+    session.add_message(Message::tool_result("pending", "completed"));
+    session.messages[2].never_compress = true;
+    assert!(matches!(
+        candidate(&session),
+        Err(CompressionPlanError::MessageSummaryToolProtocol { .. })
+    ));
+
+    session.messages[2].never_compress = false;
+    let plan = candidate(&session).unwrap();
+    assert_eq!(plan.compressed_message_ids, [orphan.id]);
+    assert!(plan.messages_to_summarize.is_empty());
+    let plan = plan.at_message_summary_checkpoint(session.messages.len());
+    session.add_message(Message::tool_result(
+        "pending",
+        "late duplicate in retained suffix",
+    ));
+    assert!(matches!(
+        finalize_compression_candidate_plan(&session, plan, String::new()),
+        Err(CompressionPlanError::CandidateSetChanged)
+    ));
+    assert!(session.messages.iter().all(|m| !m.compressed));
 }
 
 #[test]
