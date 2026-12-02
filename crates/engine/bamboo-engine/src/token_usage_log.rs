@@ -13,7 +13,7 @@
 //! stats — notably cache-creation and OpenAI cache-write dimensions, which are
 //! NOT part of `TokenBudgetUsage` and would otherwise only exist transiently.
 
-use bamboo_domain::TokenBudgetUsage;
+use bamboo_domain::{ModelCallUsage, TokenBudgetUsage};
 use serde::Serialize;
 
 /// Non-content context-management correlation captured for one provider call.
@@ -157,6 +157,24 @@ impl TokenUsageRecord {
     /// layer frames the line).
     pub fn to_json_line(&self) -> Result<String, serde_json::Error> {
         serde_json::to_string(self)
+    }
+
+    pub(crate) fn to_json_line_with_model_call(
+        &self,
+        model_call: Option<&ModelCallUsage>,
+    ) -> Result<String, serde_json::Error> {
+        #[derive(Serialize)]
+        struct JournalRow<'a> {
+            #[serde(flatten)]
+            record: &'a TokenUsageRecord,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            model_call: Option<&'a ModelCallUsage>,
+        }
+
+        serde_json::to_string(&JournalRow {
+            record: self,
+            model_call,
+        })
     }
 }
 

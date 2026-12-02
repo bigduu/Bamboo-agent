@@ -11,7 +11,7 @@ use crate::runtime::task_context::TaskLoopContext;
 use bamboo_agent_core::tools::{
     ExecutingSupervisorObservation, ToolCall, ToolExecutor, ToolSchema,
 };
-use bamboo_agent_core::{AgentError, AgentEvent, Session};
+use bamboo_agent_core::{AgentError, AgentEvent, Role, Session};
 use bamboo_domain::{
     AgentHookPoint, AgentRuntimeState, CapabilityLoadingMode, ClassifiedToolSchema,
     EffectiveCallableSet,
@@ -476,56 +476,41 @@ async fn execute_and_apply_single_tool_call(
     })
 }
 
-/// Check if the most recent tool result is from `compact_context` and set
-/// the manual compression flag on the session so the next compression check
-/// forces a compression cycle regardless of threshold.
-///
-/// Detection is based on the tool call name in the assistant message, not the
-/// tool result content — this avoids fragility if the tool output text changes.
-fn detect_manual_compression_request(session: &mut Session) {
+/// Request compression when the just-completed call in the current batch
+/// produced a successful compact_context result.
+fn detect_manual_compression_request(session: &mut Session, completed_call_id: &str) {
     if session.force_manual_compression.is_some() {
         return;
     }
 
-    // Find the most recent assistant message containing a compact_context tool call.
-    let Some((call_id, instructions)) = session
+    let Some((index, assistant)) = session
         .messages
         .iter()
+        .enumerate()
         .rev()
-        .take(6)
-        .find(|m| {
-            m.role == bamboo_agent_core::Role::Assistant
-                && m.tool_calls
-                    .as_ref()
-                    .is_some_and(|calls| calls.iter().any(|c| c.function.name == "compact_context"))
-        })
-        .and_then(|m| {
-            m.tool_calls.as_ref().and_then(|calls| {
-                let call = calls
-                    .iter()
-                    .find(|c| c.function.name == "compact_context")?;
-                let instructions =
-                    serde_json::from_str::<serde_json::Value>(&call.function.arguments)
-                        .ok()
-                        .and_then(|args| args.get("instructions").cloned())
-                        .and_then(|v| v.as_str().map(String::from));
-                Some((call.id.clone(), instructions))
-            })
-        })
+        .find(|(_, message)| matches!(message.role, Role::Assistant | Role::User))
+        .filter(|(_, message)| message.role == Role::Assistant && !message.compressed)
     else {
         return;
     };
-
-    // Verify the corresponding tool result exists (call completed, not in-flight).
-    let result_exists = session.messages.iter().rev().take(4).any(|m| {
-        m.role == bamboo_agent_core::Role::Tool
-            && m.tool_call_id.as_deref() == Some(call_id.as_str())
-    });
-
-    if result_exists {
-        tracing::info!("detected compact_context tool call, flagging for manual compression");
-        session.force_manual_compression = Some(instructions.unwrap_or_default());
-    }
+    let results = &session.messages[index + 1..];
+    let Some(call) = assistant.tool_calls.iter().flatten().find(|call| {
+        call.id == completed_call_id
+            && call.function.name == "compact_context"
+            && results.iter().any(|result| {
+                result.role == Role::Tool
+                    && !result.compressed
+                    && result.tool_success == Some(true)
+                    && result.tool_call_id.as_deref() == Some(call.id.as_str())
+            })
+    }) else {
+        return;
+    };
+    let instructions = serde_json::from_str::<serde_json::Value>(&call.function.arguments)
+        .ok()
+        .and_then(|args| args["instructions"].as_str().map(str::to_owned));
+    tracing::info!("detected compact_context tool call, flagging for manual compression");
+    session.force_manual_compression = Some(instructions.unwrap_or_default());
 }
 
 /// Best-effort mid-turn context compression, run after a single tool result.
@@ -555,14 +540,14 @@ async fn maybe_apply_mid_turn_context_compression_after_tool(
     event_tx: &mpsc::Sender<AgentEvent>,
     session_id: &str,
     model_name: Option<&str>,
-    _compression_model_provider: Option<&Arc<dyn LLMProvider>>,
+    completed_call_id: &str,
     tool_schemas: &[ToolSchema],
 ) {
     let Some(model_name) = model_name else {
         return;
     };
 
-    detect_manual_compression_request(session);
+    detect_manual_compression_request(session, completed_call_id);
 
     match super::round_lifecycle::maybe_apply_mid_turn_context_compression(
         session,
@@ -602,7 +587,6 @@ pub(crate) struct RoundToolExecution<'a, 'frame> {
     pub(crate) policy_guard: &'a mut ToolPolicyGuard,
     pub(crate) task_context: &'a mut Option<TaskLoopContext>,
     pub(crate) compression_model_name: Option<&'a str>,
-    pub(crate) compression_model_provider: Option<&'a Arc<dyn LLMProvider>>,
     pub(crate) tool_schemas: &'a [ToolSchema],
     /// Provider/session-resolved function membership at this conversation position.
     pub(crate) effective_callable_set: &'a EffectiveCallableSet,
@@ -614,6 +598,24 @@ pub(crate) async fn execute_round_tool_calls(
     // Retain observation outside the pre-Start parallel timeouts. Per-call
     // observers share this token, even if their futures are dropped.
     let control = execution.frame.config.loop_control.as_ref();
+    let call_batch = if execution.frame.config.persistence.is_some()
+        && execution.session.kind == bamboo_domain::SessionKind::Root
+        && execution.session.authority_identity.is_ordinary()
+    {
+        bamboo_agent_core::tools::context::AssistantToolCallBatch::capture(
+            execution.session,
+            execution.tool_calls,
+            |reference| {
+                per_call::resolve_callable_for_session(
+                    execution.session.session_version,
+                    execution.effective_callable_set,
+                    reference,
+                )
+            },
+        )
+    } else {
+        None
+    };
     let session_id = execution.session.id.clone();
     let reader = super::image_fallback::round_needs_image_references(
         execution.tool_calls,
@@ -630,18 +632,23 @@ pub(crate) async fn execute_round_tool_calls(
             execution.frame.config.attachment_reader.clone(),
         )
     });
-    let dispatch = async move {
-        if let Some(reader) = reader {
-            bamboo_tools::tools::view_image::with_image_reference_reader(
-                &session_id,
-                reader,
-                execute_round_tool_calls_inner(execution),
-            )
-            .await
-        } else {
-            execute_round_tool_calls_inner(execution).await
-        }
-    };
+    // Keep the round future on the heap while its task-local scope passes
+    // through the runner's fixed stack.
+    let dispatch = bamboo_agent_core::tools::context::AssistantToolCallBatch::scope(
+        call_batch,
+        Box::pin(async move {
+            if let Some(reader) = reader {
+                bamboo_tools::tools::view_image::with_image_reference_reader(
+                    &session_id,
+                    reader,
+                    execute_round_tool_calls_inner(execution),
+                )
+                .await
+            } else {
+                execute_round_tool_calls_inner(execution).await
+            }
+        }),
+    );
     if let Some(control) = control {
         let (result, observation) =
             bamboo_agent_core::tools::observe_tool_suspension(false, dispatch).await;
@@ -675,7 +682,6 @@ async fn execute_round_tool_calls_inner(
         policy_guard,
         task_context,
         compression_model_name,
-        compression_model_provider,
         tool_schemas,
         effective_callable_set,
     } = execution;
@@ -812,7 +818,7 @@ async fn execute_round_tool_calls_inner(
                         event_tx,
                         session_id,
                         compression_model_name,
-                        compression_model_provider,
+                        &batch_call.id,
                         tool_schemas,
                     )
                     .await;
@@ -854,7 +860,7 @@ async fn execute_round_tool_calls_inner(
                     event_tx,
                     session_id,
                     compression_model_name,
-                    compression_model_provider,
+                    &batch[0].id,
                     tool_schemas,
                 )
                 .await;
@@ -1115,7 +1121,7 @@ async fn execute_round_tool_calls_inner(
                     event_tx,
                     session_id,
                     compression_model_name,
-                    compression_model_provider,
+                    &batch_call.id,
                     tool_schemas,
                 )
                 .await;
@@ -1158,7 +1164,7 @@ async fn execute_round_tool_calls_inner(
             event_tx,
             session_id,
             compression_model_name,
-            compression_model_provider,
+            &tool_call.id,
             tool_schemas,
         )
         .await;
@@ -1738,7 +1744,6 @@ mod tests {
             policy_guard: &mut super::ToolPolicyGuard::default(),
             task_context: &mut task_context,
             compression_model_name: None,
-            compression_model_provider: None,
             tool_schemas: &tool_schemas,
             effective_callable_set: &effective_callable_set,
         })
@@ -2804,7 +2809,7 @@ mod tests {
         session.messages.push(tool_result);
 
         assert!(session.force_manual_compression.is_none());
-        detect_manual_compression_request(&mut session);
+        detect_manual_compression_request(&mut session, "call-1");
         assert_eq!(
             session.force_manual_compression.as_deref(),
             Some("keep API signatures")
@@ -2836,7 +2841,7 @@ mod tests {
         tool_result.id = "msg-2".to_string();
         session.messages.push(tool_result);
 
-        detect_manual_compression_request(&mut session);
+        detect_manual_compression_request(&mut session, "call-2");
         assert!(session.force_manual_compression.is_some());
         assert_eq!(session.force_manual_compression.as_deref(), Some(""));
     }
@@ -2867,7 +2872,7 @@ mod tests {
         tool_result.id = "msg-2".to_string();
         session.messages.push(tool_result);
 
-        detect_manual_compression_request(&mut session);
+        detect_manual_compression_request(&mut session, "call-3");
         assert_eq!(
             session.force_manual_compression.as_deref(),
             Some("already set")
@@ -2896,7 +2901,7 @@ mod tests {
         }]);
         session.messages.push(assistant);
 
-        detect_manual_compression_request(&mut session);
+        detect_manual_compression_request(&mut session, "call-4");
         assert!(session.force_manual_compression.is_none());
     }
 
@@ -2925,7 +2930,49 @@ mod tests {
         tool_result.id = "msg-2".to_string();
         session.messages.push(tool_result);
 
-        detect_manual_compression_request(&mut session);
+        detect_manual_compression_request(&mut session, "call-5");
+        assert!(session.force_manual_compression.is_none());
+    }
+
+    #[test]
+    fn detect_manual_compression_request_ignores_rejected_and_historical_calls() {
+        use super::detect_manual_compression_request;
+        use bamboo_agent_core::{tools::FunctionCall, Message};
+
+        let mut session = Session::new("compact-history", "model");
+        session.add_message(Message::assistant(
+            "",
+            Some(vec![ToolCall {
+                id: "compact".into(),
+                tool_type: "function".into(),
+                function: FunctionCall {
+                    name: "compact_context".into(),
+                    arguments: "{}".into(),
+                },
+            }]),
+        ));
+        session.add_message(Message::tool_result_with_status(
+            "compact",
+            "Tool was not loaded",
+            false,
+        ));
+        detect_manual_compression_request(&mut session, "compact");
+        assert!(session.force_manual_compression.is_none());
+
+        session.messages[1] = Message::tool_result("compact", "Compression was requested");
+        session.add_message(Message::assistant(
+            "",
+            Some(vec![ToolCall {
+                id: "read".into(),
+                tool_type: "function".into(),
+                function: FunctionCall {
+                    name: "Read".into(),
+                    arguments: "{}".into(),
+                },
+            }]),
+        ));
+        session.add_message(Message::tool_result("read", "File contents"));
+        detect_manual_compression_request(&mut session, "read");
         assert!(session.force_manual_compression.is_none());
     }
 
@@ -2961,19 +3008,24 @@ mod tests {
         ]);
         session.messages.push(assistant);
 
-        let mut read_result = Message::tool_result("call-read", "file a");
-        read_result.id = "msg-2".to_string();
-        session.messages.push(read_result);
-
         let mut compact_result = Message::tool_result("call-compact", "ok");
         compact_result.id = "msg-3".to_string();
         session.messages.push(compact_result);
 
-        detect_manual_compression_request(&mut session);
+        detect_manual_compression_request(&mut session, "call-compact");
         assert_eq!(
             session.force_manual_compression.as_deref(),
             Some("preserve error traces")
         );
+
+        // Legacy compression can consume the request before later siblings
+        // finish, while the original successful result stays visible.
+        session.force_manual_compression = None;
+        session
+            .messages
+            .push(Message::tool_result("call-read", "file a"));
+        detect_manual_compression_request(&mut session, "call-read");
+        assert!(session.force_manual_compression.is_none());
     }
     struct CapRecordingExecutor {
         parallel: bool,
@@ -3083,7 +3135,6 @@ mod tests {
             policy_guard: &mut super::ToolPolicyGuard::default(),
             task_context: &mut None,
             compression_model_name: None,
-            compression_model_provider: None,
             tool_schemas: &schemas,
             effective_callable_set: &callable,
         })
@@ -3180,7 +3231,6 @@ mod tests {
             policy_guard: &mut policy_guard,
             task_context: &mut None,
             compression_model_name: None,
-            compression_model_provider: None,
             tool_schemas: &tool_schemas,
             effective_callable_set: &callable,
         })

@@ -1201,6 +1201,8 @@ mod execution_input_http {
                     rounds_started: 1,
                     status: LoopStatus::Running,
                     control: None,
+                    task_list_stop: None,
+                    workspace_file_stop: None,
                 };
                 session.metadata.insert(
                     LOOP_STATE_METADATA_KEY.into(),

@@ -390,6 +390,58 @@ fn workspace_root_by(path: &Path, deadline_at: Instant) -> Result<PathBuf, Strin
     fs::canonicalize(value).map_err(|e| e.to_string())
 }
 
+/// Read regular-file membership from one exact local commit in the assigned checkout.
+pub(crate) fn committed_file_presence(
+    workspace: &Path,
+    revision: &str,
+    paths: &[String],
+    deadline: Instant,
+) -> Result<Vec<bool>, &'static str> {
+    if !workspace.is_absolute() {
+        return Err("git_workspace_unavailable");
+    }
+    let workspace = fs::canonicalize(workspace).map_err(|_| "git_workspace_unavailable")?;
+    let repository =
+        workspace_root_by(&workspace, deadline).map_err(|_| "git_workspace_unavailable")?;
+    if repository != workspace {
+        return Err("git_workspace_unavailable");
+    }
+
+    let commit = format!("{revision}^{{commit}}");
+    let resolved = git_by(
+        &repository,
+        &["--no-replace-objects", "rev-parse", "--verify", &commit],
+        deadline,
+    )
+    .map_err(|_| "git_revision_unavailable")?;
+    if resolved.trim_end_matches(['\r', '\n']) != revision {
+        return Err("git_revision_unavailable");
+    }
+
+    let mut args = vec![
+        "--no-replace-objects",
+        "--literal-pathspecs",
+        "ls-tree",
+        "-z",
+        "--full-tree",
+        revision,
+        "--",
+    ];
+    args.extend(paths.iter().map(String::as_str));
+    let tree = git_by(&repository, &args, deadline).map_err(|_| "git_revision_unavailable")?;
+    let mut files = Vec::new();
+    for entry in tree.split_terminator('\0') {
+        let (metadata, path) = entry.split_once('\t').ok_or("git_revision_unavailable")?;
+        if metadata.starts_with("100644 blob ") || metadata.starts_with("100755 blob ") {
+            files.push(path);
+        }
+    }
+    Ok(paths
+        .iter()
+        .map(|path| files.contains(&path.as_str()))
+        .collect())
+}
+
 #[derive(Debug, Default)]
 pub struct Discovery {
     pub repositories: Vec<PathBuf>,

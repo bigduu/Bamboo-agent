@@ -14,13 +14,19 @@ use sha2::{Digest, Sha256};
 use tokio::fs;
 use tokio::sync::Mutex;
 
-use crate::store::parser::render_skill_markdown;
+use crate::store::parser::{is_valid_skill_id, render_skill_markdown, split_frontmatter};
+use crate::store::storage::read_skill_file_bounded;
 use crate::{SkillDefinition, SkillError, SkillResult};
 
 const REUSE_DRAFT_VERSION: u32 = 1;
 const DEFAULT_REPETITION_THRESHOLD: usize = 3;
 const DEFAULT_MAX_IDENTICAL_CALLS: usize = 2;
 const MIN_TRACE_STEPS: usize = 2;
+const DRAFT_NAME_STEM_LIMIT: usize = 96;
+const DRAFT_SIGNATURE_PREFIX_LEN: usize = 12;
+const MAX_CANDIDATE_ENTRIES: usize = 128;
+const MAX_LISTED_CANDIDATES: usize = 50;
+const MAX_DRAFT_FILE_BYTES: usize = 128 * 1024;
 
 /// Bounded policy for promoting repeated observations into one review draft.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,6 +201,32 @@ pub struct ReuseDraftArtifact {
     pub validation: ReuseDraftValidation,
 }
 
+/// Bounded management projection of the existing quarantine.
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ReuseDraftCandidates {
+    pub candidates: Vec<ReuseDraftCandidate>,
+    /// More directory entries or candidates exist than the listing can return.
+    pub truncated: bool,
+    /// Candidate directories examined whose complete publication was unreadable.
+    pub unavailable: usize,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct ReuseDraftCandidate {
+    pub id: String,
+    pub signature: String,
+    pub representation: ReuseDraftRepresentation,
+    /// The distinct session count recorded when the draft was emitted.
+    pub distinct_session_count: usize,
+    pub status: ReuseDraftReviewStatus,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReuseDraftReviewStatus {
+    PendingReview,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct ReuseDraftObservation {
     version: u32,
@@ -218,6 +250,47 @@ impl ReuseDraftCollector {
             config: config.normalized(),
             write_lock: Mutex::new(()),
         }
+    }
+
+    pub(crate) async fn list_candidates(&self) -> SkillResult<ReuseDraftCandidates> {
+        let mut listing = ReuseDraftCandidates::default();
+        let directory = self.root.join("candidates");
+        match fs::symlink_metadata(&directory).await {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                return Err(SkillError::Storage(
+                    "Invalid reuse draft candidate directory".into(),
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(listing),
+            Err(error) => return Err(error.into()),
+        }
+
+        let mut entries = fs::read_dir(&directory).await?;
+        let mut ids = Vec::new();
+        for _ in 0..MAX_CANDIDATE_ENTRIES {
+            let Some(entry) = entries.next_entry().await? else {
+                break;
+            };
+            let Ok(id) = entry.file_name().into_string() else {
+                continue;
+            };
+            if is_candidate_id(&id) && entry.file_type().await?.is_dir() {
+                ids.push(id);
+            }
+        }
+        listing.truncated = entries.next_entry().await?.is_some();
+        ids.sort_unstable();
+        for id in ids {
+            match read_candidate(&directory.join(&id), id).await {
+                Some(candidate) if listing.candidates.len() < MAX_LISTED_CANDIDATES => {
+                    listing.candidates.push(candidate);
+                }
+                Some(_) => listing.truncated = true,
+                None => listing.unavailable += 1,
+            }
+        }
+        Ok(listing)
     }
 
     pub(crate) async fn observe(
@@ -271,6 +344,98 @@ impl ReuseDraftCollector {
 
         Ok(Some(artifact))
     }
+}
+
+fn is_candidate_id(id: &str) -> bool {
+    is_valid_skill_id(id)
+        && id.len() <= DRAFT_NAME_STEM_LIMIT + 1 + DRAFT_SIGNATURE_PREFIX_LEN
+        && id.rsplit_once('-').is_some_and(|(stem, prefix)| {
+            stem.starts_with("reuse-")
+                && prefix.len() == DRAFT_SIGNATURE_PREFIX_LEN
+                && prefix
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
+}
+
+async fn read_candidate(path: &Path, id: String) -> Option<ReuseDraftCandidate> {
+    let draft: ReuseDraftArtifact = serde_json::from_slice(
+        &read_skill_file_bounded(
+            &path.join("draft.json"),
+            "reuse draft",
+            MAX_DRAFT_FILE_BYTES,
+        )
+        .await
+        .ok()?,
+    )
+    .ok()?;
+    if !matches_published_identity(&draft, &id) {
+        return None;
+    }
+
+    // The existing publisher writes validation.json last. A marker for this
+    // same draft, together with its Markdown file, identifies a complete bundle.
+    let validation: ReuseDraftValidation = serde_json::from_slice(
+        &read_skill_file_bounded(
+            &path.join("validation.json"),
+            "reuse draft validation",
+            MAX_DRAFT_FILE_BYTES,
+        )
+        .await
+        .ok()?,
+    )
+    .ok()?;
+    if validation != draft.validation {
+        return None;
+    }
+    let skill_path = path.join("SKILL.md");
+    let markdown = read_skill_file_bounded(&skill_path, "reuse draft Skill", MAX_DRAFT_FILE_BYTES)
+        .await
+        .ok()?;
+    validate_generated_markdown(&markdown, &draft)?;
+    Some(ReuseDraftCandidate {
+        id,
+        signature: draft.signature,
+        representation: draft.representation,
+        distinct_session_count: draft.distinct_session_count,
+        status: ReuseDraftReviewStatus::PendingReview,
+    })
+}
+
+fn matches_published_identity(draft: &ReuseDraftArtifact, id: &str) -> bool {
+    let trace = &draft.match_example;
+    let validation = &draft.validation;
+    if draft.version != REUSE_DRAFT_VERSION
+        || draft.proposed_name != id
+        || draft.distinct_session_count == 0
+        || trace.steps.len() < MIN_TRACE_STEPS
+        || validation.expected_signature != draft.signature
+        || validation.nonmatch_signature == draft.signature
+        || &validation.match_example != trace
+        || validation.nonmatch_example != draft.nonmatch_example
+        || !draft
+            .tool_sequence
+            .iter()
+            .eq(trace.steps.iter().map(|step| &step.tool_name))
+    {
+        return false;
+    }
+    let signature = trace.signature();
+    signature == draft.signature
+        && proposed_name(&draft.tool_sequence, &signature) == id
+        && draft.nonmatch_example == nonmatching_example(trace)
+        && draft.nonmatch_example.signature() == validation.nonmatch_signature
+}
+
+fn validate_generated_markdown(markdown: &[u8], draft: &ReuseDraftArtifact) -> Option<()> {
+    let expected = render_skill_markdown(&skill_definition_for_artifact(draft)).ok()?;
+    let (expected_yaml, expected_body) = split_frontmatter(&expected).ok()?;
+    let (yaml, body) = split_frontmatter(std::str::from_utf8(markdown).ok()?).ok()?;
+    // v1 drafts predate the current installed-Skill name limit and can use a
+    // different YAML field order. Compare the stored contents semantically.
+    let expected_frontmatter = serde_yaml::from_str::<serde_yaml::Value>(&expected_yaml).ok()?;
+    let frontmatter = serde_yaml::from_str::<serde_yaml::Value>(&yaml).ok()?;
+    (body.trim() == expected_body.trim() && frontmatter == expected_frontmatter).then_some(())
 }
 
 fn extract_completed_trace(
@@ -453,11 +618,11 @@ fn proposed_name(tool_sequence: &[String], signature: &str) -> String {
         parts.push("tools".to_string());
     }
     let mut stem = format!("reuse-{}", parts.join("-"));
-    stem.truncate(96);
+    stem.truncate(DRAFT_NAME_STEM_LIMIT);
     while stem.ends_with('-') {
         stem.pop();
     }
-    format!("{stem}-{}", &signature[..12])
+    format!("{stem}-{}", &signature[..DRAFT_SIGNATURE_PREFIX_LEN])
 }
 
 fn slug_component(value: &str) -> String {
@@ -693,6 +858,166 @@ mod tests {
                 ..Default::default()
             },
         )
+    }
+
+    #[tokio::test]
+    async fn candidate_listing_reopens_complete_draft_and_counts_unavailable_metadata() {
+        let home = TempDir::new().unwrap();
+        let original = collector(&home, 1);
+        let artifact = original
+            .observe(&completed_session("one", "/owned/project", 1), 0)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(original);
+        let reopened = collector(&home, 1);
+        let root = reopened
+            .root
+            .join("candidates")
+            .join(&artifact.proposed_name);
+        let complete = reopened.list_candidates().await.unwrap();
+        assert_eq!(
+            complete,
+            ReuseDraftCandidates {
+                candidates: vec![ReuseDraftCandidate {
+                    id: artifact.proposed_name.clone(),
+                    signature: artifact.signature.clone(),
+                    representation: ReuseDraftRepresentation::InstructionSkill,
+                    distinct_session_count: 1,
+                    status: ReuseDraftReviewStatus::PendingReview,
+                }],
+                truncated: false,
+                unavailable: 0,
+            }
+        );
+
+        let marker = root.join("validation.json");
+        let validation = fs::read(&marker).await.unwrap();
+        fs::remove_file(&marker).await.unwrap();
+        let unavailable = ReuseDraftCandidates {
+            candidates: Vec::new(),
+            truncated: false,
+            unavailable: 1,
+        };
+        assert_eq!(reopened.list_candidates().await.unwrap(), unavailable);
+        let mut mismatched_validation = artifact.validation.clone();
+        mismatched_validation
+            .expected_signature
+            .clone_from(&artifact.validation.nonmatch_signature);
+        write_json(&marker, &mismatched_validation).await.unwrap();
+        assert_eq!(reopened.list_candidates().await.unwrap(), unavailable);
+        fs::write(&marker, &validation).await.unwrap();
+        assert_eq!(reopened.list_candidates().await.unwrap(), complete);
+
+        let skill_file = root.join("SKILL.md");
+        let markdown = fs::read(&skill_file).await.unwrap();
+        fs::write(&skill_file, b"---\nbroken: [\n---\nIncomplete Skill\n")
+            .await
+            .unwrap();
+        assert_eq!(reopened.list_candidates().await.unwrap(), unavailable);
+        let (yaml, _) = split_frontmatter(std::str::from_utf8(&markdown).unwrap()).unwrap();
+        fs::write(&skill_file, format!("---\n{yaml}---\n\n## Inputs\n"))
+            .await
+            .unwrap();
+        assert_eq!(reopened.list_candidates().await.unwrap(), unavailable);
+        fs::write(&skill_file, markdown).await.unwrap();
+
+        let draft_file = root.join("draft.json");
+        let bytes = fs::read(&draft_file).await.unwrap();
+        let mut mismatched = artifact.clone();
+        mismatched.match_example.steps.swap(0, 1);
+        mismatched
+            .validation
+            .match_example
+            .clone_from(&mismatched.match_example);
+        write_json(&draft_file, &mismatched).await.unwrap();
+        write_json(&marker, &mismatched.validation).await.unwrap();
+        assert_eq!(reopened.list_candidates().await.unwrap(), unavailable);
+        fs::write(&marker, validation).await.unwrap();
+        let mut oversized = bytes.clone();
+        oversized.resize(MAX_DRAFT_FILE_BYTES + 1, b' ');
+        fs::write(&draft_file, oversized).await.unwrap();
+        assert_eq!(reopened.list_candidates().await.unwrap(), unavailable);
+        fs::write(&draft_file, bytes).await.unwrap();
+        assert_eq!(reopened.list_candidates().await.unwrap(), complete);
+    }
+
+    #[tokio::test]
+    async fn candidate_listing_reads_legacy_markdown_order_and_long_generated_name() {
+        let home = TempDir::new().unwrap();
+        let owner = collector(&home, 1);
+        let mut session = completed_session("long-tool", "/owned/project", 1);
+        session.messages[1].tool_calls.as_mut().unwrap()[0]
+            .function
+            .name =
+            "PreviewProjectDraftSourcesAndCompareRetainedArtifactsBeforeExplicitReview".into();
+        let artifact = owner.observe(&session, 0).await.unwrap().unwrap();
+        assert!(artifact.proposed_name.len() > 64);
+        let path = owner
+            .root
+            .join("candidates")
+            .join(&artifact.proposed_name)
+            .join("SKILL.md");
+        let current = fs::read_to_string(&path).await.unwrap();
+        let (frontmatter, body) = split_frontmatter(&current).unwrap();
+        let mut yaml: serde_yaml::Mapping = serde_yaml::from_str(&frontmatter).unwrap();
+        let metadata = serde_yaml::Value::String("metadata".into());
+        let value = yaml.remove(&metadata).unwrap();
+        yaml.insert(metadata, value);
+        let legacy = format!("---\n{}---\n{body}", serde_yaml::to_string(&yaml).unwrap());
+        assert_ne!(legacy, current);
+        fs::write(path, legacy).await.unwrap();
+
+        let listing = owner.list_candidates().await.unwrap();
+        assert_eq!(listing.candidates.len(), 1);
+        assert_eq!(listing.candidates[0].id, artifact.proposed_name);
+        assert_eq!(listing.unavailable, 0);
+    }
+
+    #[tokio::test]
+    async fn candidate_listing_caps_rows_in_id_order_and_reports_scan_truncation() {
+        let home = TempDir::new().unwrap();
+        let owner = collector(&home, 1);
+        let mut ids = Vec::new();
+        for number in 0..=MAX_LISTED_CANDIDATES {
+            let mut session =
+                completed_session(&format!("candidate-{number}"), "/owned/project", 1);
+            let step = &mut session.messages[1].tool_calls.as_mut().unwrap()[0];
+            let key = format!("argument-{number}");
+            step.function.arguments = json!({(key): 1}).to_string();
+            let artifact = owner.observe(&session, 0).await.unwrap().unwrap();
+            ids.push(artifact.proposed_name);
+        }
+        let listing = owner.list_candidates().await.unwrap();
+        ids.sort_unstable();
+        assert_eq!(
+            listing
+                .candidates
+                .iter()
+                .map(|row| &row.id)
+                .collect::<Vec<_>>(),
+            ids[..MAX_LISTED_CANDIDATES].iter().collect::<Vec<_>>()
+        );
+        assert!(listing.truncated);
+        assert_eq!(listing.unavailable, 0);
+
+        let scan_home = TempDir::new().unwrap();
+        let scan_owner = collector(&scan_home, 1);
+        let candidates = scan_owner.root.join("candidates");
+        fs::create_dir_all(&candidates).await.unwrap();
+        for number in 0..=MAX_CANDIDATE_ENTRIES {
+            fs::create_dir(candidates.join(format!("reuse-incomplete-{number:012x}")))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            scan_owner.list_candidates().await.unwrap(),
+            ReuseDraftCandidates {
+                candidates: Vec::new(),
+                truncated: true,
+                unavailable: MAX_CANDIDATE_ENTRIES,
+            }
+        );
     }
 
     #[test]

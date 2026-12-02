@@ -284,10 +284,13 @@ pub(super) fn select_request_tool_schemas<'a>(
         let name = &schema.function.name;
         selection.allows(name)
             && session.allows_model_tool_execution(name)
-            // This capability requires discovery even when the current route
-            // would otherwise disclose every eligible tool up front.
+            // Keep these tools out of legacy default disclosure. An explicit
+            // named selection of compact_context still has to match its wire policy.
             && !(mode == CapabilityLoadingMode::LegacyFullCatalog
-                && name == SESSION_COORDINATION_TOOL_NAME)
+                && (name == SESSION_COORDINATION_TOOL_NAME
+                    || (name == "compact_context"
+                        && !selection.restricts_names()
+                        && !session.compression_events.is_empty())))
             && ClassifiedToolIdentity::from_schema_name(name)
                 .is_some_and(|tool| tool.loading_class() != CapabilityLoadingClass::HostOnly)
     };
@@ -409,7 +412,7 @@ pub(crate) struct TaskSplitPrompt<'a> {
     pub private_plan: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct RoundRecoveryPolicy<'a> {
     pub retry: Option<OutputLimitRecovery>,
     pub remaining_run_tokens: Option<u64>,
@@ -417,6 +420,7 @@ pub(crate) struct RoundRecoveryPolicy<'a> {
     pub task_split: Option<TaskSplitPrompt<'a>>,
     pub standalone_discovery: bool,
     pub round_cap_summary: bool,
+    pub private_delivery_reply: bool,
     pub immediate_update: Option<&'a std::sync::atomic::AtomicBool>,
 }
 

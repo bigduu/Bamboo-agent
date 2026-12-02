@@ -482,6 +482,24 @@ fn project(projection: Projection, input: &Value) -> Value {
             );
             if let Some(id) = input.get("message_id") {
                 output["delivery_message_id"] = id.clone();
+                if projection == Projection::Chat {
+                    let cleanup = &input["parent_wait_cleanup"];
+                    if let (
+                        Some(generation),
+                        Some("unconfirmed"),
+                        Some("parent_wait_rollback_failed"),
+                    ) = (
+                        input["inbox_generation"].as_u64(),
+                        cleanup["status"].as_str(),
+                        cleanup["code"].as_str(),
+                    ) {
+                        output["inbox_generation"] = json!(generation);
+                        output["parent_wait_cleanup"] = json!({
+                            "status": "unconfirmed",
+                            "code": "parent_wait_rollback_failed",
+                        });
+                    }
+                }
             }
             let diagnostic = match input["status"].as_str() {
                 Some("activation_pending") => Some("Input is durable; activation is pending."),

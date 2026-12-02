@@ -90,6 +90,121 @@ async fn skill_config_registers_expected_routes() {
     }
 }
 
+#[actix_web::test]
+async fn reuse_draft_management_lists_only_complete_collector_output() {
+    use actix_web::{http::header, test};
+    use bamboo_domain::{FunctionCall, Message, Session, ToolCall};
+    use serde_json::{json, Value};
+
+    const URI: &str = "/api/v1/skills/reuse-drafts/candidates";
+    let home = tempfile::tempdir().unwrap();
+    let state = web::Data::new(AppState::new(home.path().into()).await.unwrap());
+    let app = test::init_service(
+        actix_web::App::new()
+            .app_data(state.clone())
+            .configure(crate::routes::configure_routes),
+    )
+    .await;
+    let local_get = |uri: &str| {
+        test::TestRequest::get()
+            .uri(uri)
+            .peer_addr("127.0.0.1:1234".parse().unwrap())
+            .insert_header((header::HOST, "localhost"))
+            .to_request()
+    };
+
+    let empty = test::call_service(&app, local_get(URI)).await;
+    assert_eq!(empty.status(), StatusCode::OK);
+    assert_eq!(
+        test::read_body_json::<Value, _>(empty).await,
+        json!({"schema_version":1,"candidates":[],"truncated":false,"unavailable":0}),
+    );
+    assert!(!home.path().join("reuse-drafts").exists());
+
+    let mut candidate = None;
+    for number in 1..=3 {
+        let mut session = Session::new(format!("reuse-session-{number}"), "fixture");
+        session.add_message(Message::user("private-user-content"));
+        let calls = ["Read", "Grep"].into_iter().map(|name| ToolCall {
+            id: name.into(),
+            tool_type: "function".into(),
+            function: FunctionCall {
+                name: name.into(),
+                arguments: json!({"path": format!("/private-fixture/{number}")}).to_string(),
+            },
+        });
+        session.add_message(Message::assistant("", Some(calls.collect())));
+        session.add_message(Message::tool_result("Read", "private-result"));
+        session.add_message(Message::tool_result("Grep", "private-result"));
+        session.add_message(Message::assistant("Complete", None));
+        candidate = state
+            .skill_manager
+            .observe_completed_tool_trace(&session, 0)
+            .await
+            .unwrap();
+        assert_eq!(candidate.is_some(), number == 3);
+    }
+    let candidate = candidate.unwrap();
+    let candidates = home.path().join("reuse-drafts/candidates");
+    let path = candidates.join(&candidate.proposed_name).join("draft.json");
+    let before = tokio::fs::read(&path).await.unwrap();
+    let incomplete = candidates.join("reuse-partial-aaaaaaaaaaaa");
+    tokio::fs::create_dir(&incomplete).await.unwrap();
+    tokio::fs::write(incomplete.join("draft.json"), b"{")
+        .await
+        .unwrap();
+
+    let denied = test::call_service(
+        &app,
+        test::TestRequest::get()
+            .uri(URI)
+            .peer_addr("203.0.113.9:1234".parse().unwrap())
+            .insert_header((header::HOST, "bamboo.example.com"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+
+    let response = test::call_service(&app, local_get(URI)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get(header::CACHE_CONTROL).unwrap(),
+        "private, no-store"
+    );
+    let expected = json!({
+        "schema_version": 1,
+        "candidates": [{
+            "id": candidate.proposed_name,
+            "signature": candidate.signature,
+            "representation": "instruction_skill",
+            "distinct_session_count": 3,
+            "status": "pending_review",
+        }],
+        "truncated": false,
+        "unavailable": 1,
+    });
+    assert_eq!(test::read_body_json::<Value, _>(response).await, expected);
+    assert_eq!(tokio::fs::read(&path).await.unwrap(), before);
+
+    let alias = test::call_service(&app, local_get("/v1/skills/reuse-drafts/candidates")).await;
+    assert_eq!(alias.status(), StatusCode::OK);
+    assert_eq!(test::read_body_json::<Value, _>(alias).await, expected);
+
+    let installed = test::call_service(
+        &app,
+        local_get(&format!(
+            "/api/v1/skills?search={}",
+            candidate.proposed_name
+        )),
+    )
+    .await;
+    assert_eq!(installed.status(), StatusCode::OK);
+    assert_eq!(
+        test::read_body_json::<Value, _>(installed).await["skills"],
+        json!([])
+    );
+}
+
 #[tokio::test]
 async fn get_available_workflows_returns_sorted_workflow_names() {
     let temp_dir = tempfile::tempdir().expect("create temp dir");

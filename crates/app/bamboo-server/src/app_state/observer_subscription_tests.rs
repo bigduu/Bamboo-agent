@@ -51,6 +51,11 @@ const HANDOFF_HEAD: &str = "The independent task verified the requested source."
 const HANDOFF_EVIDENCE: &str = "src/fixture.rs:42";
 const HANDOFF_RISK: &str = "The external integration was not exercised.";
 const HANDOFF_TAIL: &str = "DETAILS_STAY_IN_THE_EXECUTION_SESSION";
+const UNRELATED_DELIVERY_RECAP: &str =
+    "The unrelated open assignment and its earlier command approval also need attention.";
+const SCOPED_DELIVERY_OPERATION: &str = "scoped-delivery-fixture";
+const SCOPED_DELIVERY_RESULT: &str = "The independent check verified the delivered change.";
+const SCOPED_DELIVERY_VERIFY: &str = "verify-only-the-delivered-run";
 const WAIT: Duration = Duration::from_secs(40);
 
 #[derive(Default)]
@@ -66,11 +71,14 @@ struct Probe {
     calls: AtomicUsize,
     source_calls: AtomicUsize,
     source_inputs: StdMutex<Vec<Vec<Message>>>,
+    source_git_delivery_report: StdMutex<Option<String>>,
     source_timeouts: StdMutex<usize>,
     source_timeout_usage: StdMutex<Option<(u64, u64)>>,
     parent_calls: AtomicUsize,
     parent_inputs: StdMutex<Vec<Vec<Message>>>,
     parent_dispatch: StdMutex<Option<Vec<ToolCall>>>,
+    parent_delivery_recap: AtomicBool,
+    parent_delivery_failure: bool,
     parent_request_diagnostics: StdMutex<Vec<Value>>,
     diagnostic_home: StdMutex<Option<std::path::PathBuf>>,
     diagnostic_phase: StdMutex<&'static str>,
@@ -448,7 +456,33 @@ impl LLMProvider for Probe {
                     self.source_entered[slot].notify_one();
                     self.source_release[slot].notified().await;
                 }
-                LLMChunk::Token("Synthetic original Root finished.".into())
+                if let Some(report) = self.source_git_delivery_report.lock().unwrap().clone() {
+                    assert!(
+                        messages.iter().any(|message| message
+                            .content
+                            .contains("<!-- bamboo-git-delivery:v1 -->")),
+                        "the managed Worker must receive the Git handoff format without a subscription"
+                    );
+                    LLMChunk::Token(report)
+                } else if messages
+                    .iter()
+                    .rev()
+                    .filter_map(|message| message.metadata.as_ref()?.get("session_message"))
+                    .find(|marker| {
+                        marker["kind"] == "peer_message"
+                            && marker["source"]["type"] == "session"
+                            && marker["source"]["session_id"]
+                                == bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID
+                            && marker["target_session_id"] == ROOT_A
+                    })
+                    .is_some_and(|marker| marker["correlation_id"] == SCOPED_DELIVERY_OPERATION)
+                {
+                    LLMChunk::Token(format!(
+                        "<!-- bamboo-handoff:v1 -->\n- **Task** Independent check\n- **Conclusion** {SCOPED_DELIVERY_RESULT}\n- **Evidence** n/a\n- **Risk** n/a\n<!-- /bamboo-handoff:v1 -->"
+                    ))
+                } else {
+                    LLMChunk::Token("Synthetic original Root finished.".into())
+                }
             }
             SUMMARY => {
                 let gate = self.summary.as_ref().expect("summary fixture");
@@ -461,8 +495,49 @@ impl LLMProvider for Probe {
             PARENT => {
                 self.parent_calls.fetch_add(1, Ordering::SeqCst);
                 self.parent_inputs.lock().unwrap().push(messages.to_vec());
+                if self.parent_delivery_failure {
+                    return Err(LLMError::Auth(
+                        "fixture delivery provider refused the request".into(),
+                    ));
+                }
+                let recap = self.parent_delivery_recap.load(Ordering::SeqCst);
                 match self.parent_dispatch.lock().unwrap().take() {
-                    Some(calls) => {
+                    Some(mut calls) => {
+                        if recap {
+                            let delivered = messages
+                                .iter()
+                                .rev()
+                                .filter_map(|message| message.metadata.as_ref())
+                                .map(|metadata| &metadata["session_message"]["body"]["data"])
+                                .find(|data| {
+                                    data["target_session_id"] == ROOT_A
+                                        && data["status"] == "completed"
+                                })
+                                .expect("the scoped Supervisor receives the canonical delivery");
+                            let followup: Value =
+                                serde_json::from_str(&calls[0].function.arguments).unwrap();
+                            calls.insert(
+                                0,
+                                ToolCall {
+                                    id: SCOPED_DELIVERY_VERIFY.into(),
+                                    tool_type: "function".into(),
+                                    function: FunctionCall {
+                                        name: "session_control".into(),
+                                        arguments: json!({
+                                            "action":"verify_delivery",
+                                            "target_ref":followup["target_ref"],
+                                            "expected_run_id":delivered["run_id"],
+                                        })
+                                        .to_string(),
+                                    },
+                                },
+                            );
+                            return Ok(Box::pin(futures::stream::iter([
+                                Ok(LLMChunk::Token(UNRELATED_DELIVERY_RECAP.into())),
+                                Ok(LLMChunk::ToolCalls(calls)),
+                                Ok(LLMChunk::Done),
+                            ])));
+                        }
                         let name = crate::schedule_app::log_monitor::TOOL_NAME;
                         if calls.iter().any(|call| call.function.name == name) {
                             assert!(tools.iter().any(|tool| tool.function.name == name));
@@ -476,6 +551,7 @@ impl LLMProvider for Probe {
                         }
                         LLMChunk::ToolCalls(calls)
                     }
+                    None if recap => LLMChunk::Token(UNRELATED_DELIVERY_RECAP.into()),
                     None => LLMChunk::Token("Parent processed its current canonical input.".into()),
                 }
             }
@@ -1810,6 +1886,377 @@ pub(in crate::app_state) async fn exercise_managed_wait_outcomes() {
     );
 }
 
+pub(in crate::app_state) async fn exercise_managed_git_delivery() {
+    use bamboo_tools::permission::{PermissionMatcher, PermissionMatcherKind, PermissionType};
+    use std::{path::Path, process::Command};
+
+    async fn completed_git_run(f: &Fixture, target_id: &str, calls: usize) -> String {
+        tokio::time::timeout(WAIT, f.probe.source_entered[0].notified())
+            .await
+            .expect("the created or continued managed Worker must start");
+        let router = &f.state.session_activation_router;
+        let run_id = router.current_run_id(target_id).await.unwrap();
+        f.probe.source_release[0].notify_one();
+        tokio::time::timeout(WAIT, async {
+            while router.current_run_id(target_id).await.is_some() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the managed Worker must commit and release its Run");
+        assert_eq!(f.probe.source_calls.load(Ordering::SeqCst), calls);
+        let completed = load(&f.state, target_id).await;
+        assert_eq!(completed.last_run_status().as_deref(), Some("completed"));
+        run_id
+    }
+
+    fn git(workspace: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .current_dir(workspace)
+            .args([
+                "--literal-pathspecs",
+                "-c",
+                "user.name=Bamboo Test",
+                "-c",
+                "user.email=bamboo@example.test",
+                "-c",
+                "commit.gpgSign=false",
+            ])
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "fixture Git operation failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    let f = Fixture::new_with_native_source(true).await;
+    f.state.config.write().await.defaults = Some(
+        serde_json::from_value(json!({"chat": ProviderModelRef::new(PROVIDER, SOURCE)})).unwrap(),
+    );
+    let workspace = f.home.path().join("managed-git-workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let workspace = workspace.canonicalize().unwrap();
+    git(&workspace, &["init", "--quiet", "--object-format=sha256"]);
+    let workspace_display = bamboo_config::paths::path_to_display_string(&workspace);
+    let project = f
+        .state
+        .project_store
+        .create_with_project_path("Managed Git delivery", None, &workspace_display, Vec::new())
+        .unwrap();
+    let permissions = f.state.permission_checker.permission_config().unwrap();
+    permissions.set_default_session_permission_mode(SessionPermissionMode::Auto);
+    permissions
+        .grant_typed_scoped_session_permission(
+            &f.reference.session_id,
+            PermissionType::ExecuteCommand,
+            PermissionMatcher {
+                id: "managed-git-create".into(),
+                kind: PermissionMatcherKind::ExactResource,
+                value: format!("session_control create {} {workspace_display}", project.id),
+            },
+        )
+        .unwrap();
+    std::fs::write(workspace.join("README.md"), "Managed source fixture\n").unwrap();
+    git(&workspace, &["add", "--", "README.md"]);
+    git(
+        &workspace,
+        &["commit", "--quiet", "-m", "Initial integration"],
+    );
+    let first_revision = git(&workspace, &["rev-parse", "HEAD"]).trim().to_owned();
+
+    let worker = f.home.path().join("worker-checkout");
+    git(
+        &workspace,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "--detach",
+            worker.to_str().unwrap(),
+            &first_revision,
+        ],
+    );
+    let claimed_path = "tests/claimed [case].rs";
+    std::fs::create_dir(worker.join("tests")).unwrap();
+    std::fs::write(
+        worker.join(claimed_path),
+        "#[test] fn claimed_case() { assert_eq!(2 + 2, 4); }",
+    )
+    .unwrap();
+    let executable = f
+        .home
+        .path()
+        .join(format!("claimed-case{}", std::env::consts::EXE_SUFFIX));
+    let compiler = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let compiled = Command::new(compiler)
+        .current_dir(&worker)
+        .args(["--test", "--crate-name", "claimed_case", claimed_path, "-o"])
+        .arg(&executable)
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let executed = Command::new(&executable)
+        .current_dir(&worker)
+        .args(["--exact", "claimed_case"])
+        .output()
+        .unwrap();
+    assert!(
+        executed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&executed.stderr)
+    );
+    assert!(String::from_utf8_lossy(&executed.stdout).contains("test claimed_case ... ok"));
+    assert_eq!(
+        git(
+            &worker,
+            &["status", "--porcelain", "-z", "--", claimed_path]
+        ),
+        format!("?? {claimed_path}\0")
+    );
+
+    let report = |revision: &str| {
+        format!(
+            "Worker reports an integrated test.\n<!-- bamboo-git-delivery:v1 -->\n{}\n<!-- /bamboo-git-delivery:v1 -->\nThe test passed in the Worker checkout.",
+            json!({"revision":revision,"paths":["README.md", claimed_path]})
+        )
+    };
+    *f.probe.source_git_delivery_report.lock().unwrap() = Some(report(&first_revision));
+    f.probe.hold_sources.store(true, Ordering::SeqCst);
+    let created = invoke_managed_control(
+        &f.state,
+        &f.reference,
+        "managed-git-create",
+        json!({"action":"create","request":{
+            "operation_id":uuid::Uuid::new_v4(),
+            "expected_state_revision":f.revision().await,
+            "project_id":project.id, "workspace_path":workspace_display,
+            "title":"Managed Git delivery",
+            "message":"Verify the first submitted test.",
+            "notify_on_material_event":false
+        }}),
+    )
+    .await;
+    let target_id = created["target_session_id"].as_str().unwrap();
+    let first_run = completed_git_run(&f, target_id, 1).await;
+    let first_target = managed_target(&f.state, &f.reference, target_id).await;
+    permissions
+        .grant_typed_scoped_session_permission(
+            &f.reference.session_id,
+            PermissionType::ExecuteCommand,
+            PermissionMatcher {
+                id: "managed-git-continue".into(),
+                kind: PermissionMatcherKind::ExactResource,
+                value: format!("session_control followup {target_id}"),
+            },
+        )
+        .unwrap();
+    let verify = |target: &bamboo_domain::SupervisorCurrentUserTarget, run: &str| json!({"action":"verify_delivery", "target_ref":target, "expected_run_id":run});
+    let negative = invoke_managed_control(
+        &f.state,
+        &f.reference,
+        "verify-untracked-test",
+        verify(&first_target, &first_run),
+    )
+    .await;
+    assert_eq!(negative["status"], "paths_missing", "{negative}");
+    assert_eq!(negative["run_id"], first_run);
+    assert_eq!(negative["revision"], first_revision);
+    assert_eq!(
+        negative["paths"],
+        json!([
+            {"path":"README.md","present_in_revision":true},
+            {"path":claimed_path,"present_in_revision":false},
+        ])
+    );
+    let first_source = load(&f.state, target_id).await;
+    assert!(
+        first_source.workspace.is_none(),
+        "normal managed create stores the Workspace in runtime metadata"
+    );
+    assert_eq!(
+        first_source.workspace_path_meta().as_deref(),
+        Some(workspace_display.as_str())
+    );
+    let first_report = first_source
+        .messages
+        .iter()
+        .find(|message| message.content == report(&first_revision))
+        .expect("the real Worker result remains committed");
+    assert_eq!(
+        negative["final_message"],
+        serde_json::to_value(
+            bamboo_domain::RootFinalMessageReference::capture(first_report).unwrap()
+        )
+        .unwrap()
+    );
+
+    git(&worker, &["add", "--", claimed_path]);
+    git(
+        &worker,
+        &["commit", "--quiet", "-m", "Integrate the tested case"],
+    );
+    let second_revision = git(&worker, &["rev-parse", "HEAD"]).trim().to_owned();
+    assert_ne!(second_revision, first_revision);
+    assert_eq!(
+        git(&workspace, &["rev-parse", "HEAD"]).trim(),
+        first_revision
+    );
+    assert!(!workspace.join(claimed_path).exists());
+    *f.probe.source_git_delivery_report.lock().unwrap() = Some(report(&second_revision));
+    admit_native_source(
+        &f,
+        &first_target,
+        "managed-git-corrected",
+        "Verify the corrected submitted test.",
+    )
+    .await;
+    let second_run = completed_git_run(&f, target_id, 2).await;
+    let binding_key = bamboo_domain::session::managed_workspace_binding_key(&second_run);
+    let first_binding_key = bamboo_domain::session::managed_workspace_binding_key(&first_run);
+    let mut runtime_checkpoint = load(&f.state, target_id).await;
+    assert!(runtime_checkpoint.metadata.contains_key(&first_binding_key));
+    assert!(runtime_checkpoint.metadata.remove(&binding_key).is_some());
+    f.state
+        .storage
+        .save_runtime_state(&runtime_checkpoint)
+        .await
+        .unwrap();
+    let sidecar_path = f
+        .home
+        .path()
+        .join("sessions")
+        .join(target_id)
+        .join("runtime.json");
+    let sidecar: Value = serde_json::from_slice(&std::fs::read(sidecar_path).unwrap()).unwrap();
+    assert!(sidecar["metadata"]
+        .get(first_binding_key.as_str())
+        .is_none());
+    let second_target = managed_target(&f.state, &f.reference, target_id).await;
+    let positive = invoke_managed_control(
+        &f.state,
+        &f.reference,
+        "verify-committed-test",
+        verify(&second_target, &second_run),
+    )
+    .await;
+    assert_eq!(positive["status"], "paths_verified", "{positive}");
+    assert_eq!(positive["run_id"], second_run);
+    assert_eq!(positive["revision"], second_revision);
+    assert_eq!(
+        positive["paths"],
+        json!([
+            {"path":"README.md","present_in_revision":true},
+            {"path":claimed_path,"present_in_revision":true},
+        ])
+    );
+    assert_ne!(positive["final_message"], negative["final_message"]);
+    let retained = invoke_managed_control(
+        &f.state,
+        &f.reference,
+        "verify-original-after-integration",
+        verify(&second_target, &first_run),
+    )
+    .await;
+    assert_eq!(
+        retained, negative,
+        "a later Run and commit must preserve the exact first proof"
+    );
+    let unknown = invoke_managed_control(
+        &f.state,
+        &f.reference,
+        "verify-unknown-run",
+        verify(&second_target, "missing-run"),
+    )
+    .await;
+    assert_eq!(unknown["status"], "unavailable");
+    assert_eq!(unknown["reason"], "completed_result_unavailable");
+
+    let abbreviation = &second_revision[..40];
+    assert_eq!(
+        git(&workspace, &["rev-parse", "--verify", abbreviation]).trim(),
+        second_revision,
+        "Git can resolve a 40-character prefix of a SHA-256 commit"
+    );
+    *f.probe.source_git_delivery_report.lock().unwrap() = Some(report(abbreviation));
+    admit_native_source(
+        &f,
+        &second_target,
+        "managed-git-abbreviation",
+        "Verify the abbreviated test revision.",
+    )
+    .await;
+    let short_run = completed_git_run(&f, target_id, 3).await;
+    let third_target = managed_target(&f.state, &f.reference, target_id).await;
+    let shortened = invoke_managed_control(
+        &f.state,
+        &f.reference,
+        "verify-abbreviated-commit",
+        verify(&third_target, &short_run),
+    )
+    .await;
+    assert_eq!(shortened["status"], "unavailable");
+    assert_eq!(shortened["reason"], "git_revision_unavailable");
+
+    // The alternate checkout shares the same objects. A historical result
+    // cannot use it as authority after the Session changes workspaces.
+    let mut moved = load(&f.state, target_id).await;
+    let assigned = moved.metadata.get(&binding_key).unwrap().clone();
+    moved.set_workspace_path_meta(worker.to_string_lossy());
+    let changed_binding = bamboo_domain::session::managed_workspace_binding_digest(&moved).unwrap();
+    assert_ne!(changed_binding, assigned);
+    moved.metadata.insert(binding_key.clone(), changed_binding);
+    f.state.storage.save_session(&moved).await.unwrap();
+    let durable = load(&f.state, target_id).await;
+    assert_eq!(durable.metadata[&binding_key], assigned);
+    let runtime_target = managed_target(&f.state, &f.reference, target_id).await;
+    assert_eq!(
+        third_target.authority_sha256,
+        runtime_target.authority_sha256
+    );
+    let runtime_changed = invoke_managed_control(
+        &f.state,
+        &f.reference,
+        "verify-changed-runtime-workspace",
+        verify(&runtime_target, &second_run),
+    )
+    .await;
+    assert_eq!(runtime_changed["status"], "unavailable");
+    assert_eq!(runtime_changed["reason"], "git_workspace_changed");
+
+    let other_project = load(&f.state, ROOT_B).await.project_id_meta().unwrap();
+    let mut moved = load(&f.state, target_id).await;
+    moved.set_workspace_path_meta(&workspace_display);
+    moved.set_project_id_meta(other_project);
+    moved.metadata_version = moved.metadata_version.checked_add(1).unwrap();
+    f.state.storage.save_session(&moved).await.unwrap();
+    let moved_target = managed_target(&f.state, &f.reference, target_id).await;
+    assert_ne!(third_target.project_id, moved_target.project_id);
+    let binding_changed = invoke_managed_control(
+        &f.state,
+        &f.reference,
+        "verify-changed-project",
+        verify(&moved_target, &second_run),
+    )
+    .await;
+    assert_eq!(binding_changed["status"], "unavailable");
+    assert_eq!(binding_changed["reason"], "git_workspace_changed");
+}
+
 async fn run_native_source(
     f: &Fixture,
     text: &str,
@@ -1960,6 +2407,64 @@ async fn settle_material_notices(f: &Fixture) {
     .expect("unchanged sources must finish their finite proof I/O");
 }
 
+pub(in crate::app_state) async fn exercise_scoped_delivery_when_supervisor_provider_fails() {
+    let f = Fixture::new_with_probe(
+        true,
+        Arc::new(Probe {
+            parent_delivery_recap: AtomicBool::new(true),
+            parent_delivery_failure: true,
+            ..Default::default()
+        }),
+    )
+    .await;
+    let target = managed_target(&f.state, &f.reference, ROOT_A).await;
+    let delivered = invoke_managed_control(
+        &f.state,
+        &f.reference,
+        SCOPED_DELIVERY_OPERATION,
+        json!({
+            "action":"followup",
+            "target_session_id":ROOT_A,
+            "target_ref":target,
+            "operation_id":SCOPED_DELIVERY_OPERATION,
+            "message":"Check an independent task.",
+            "notify_on_material_event":true
+        }),
+    )
+    .await;
+    assert_eq!(delivered["admitted"], true);
+    drive_material_notices(&f, 1).await;
+    settle_material_notices(&f).await;
+    let worker = load(&f.state, ROOT_A).await;
+    assert!(
+        worker.messages.iter().any(|message| {
+            message.role == bamboo_domain::Role::Assistant
+                && message.content.contains(SCOPED_DELIVERY_RESULT)
+        }),
+        "the Worker must publish the scripted result from its exact managed input"
+    );
+    let parent = load(&f.state, &f.reference.session_id).await;
+    assert_eq!(parent.last_run_status().as_deref(), Some("error"));
+    let visible_report: Vec<_> = parent
+        .messages
+        .iter()
+        .filter(|message| {
+            message.role == bamboo_domain::Role::Assistant
+                && !bamboo_engine::session_app::execute::is_hidden_from_ui(message)
+                && message.content.contains(SCOPED_DELIVERY_RESULT)
+        })
+        .collect();
+    let [report] = visible_report.as_slice() else {
+        panic!(
+            "expected one visible Worker report after the Supervisor error, found {}",
+            visible_report.len()
+        );
+    };
+    assert_eq!(report.phase, Some(bamboo_domain::MessagePhase::Commentary));
+    assert_eq!(f.probe.parent_calls.load(Ordering::SeqCst), 1);
+    f.state.shutdown().await;
+}
+
 async fn replay_settled_material_notice<T>(
     mut replay: impl AsyncFnMut() -> Result<T, SessionInboxError>,
 ) -> Result<T, SessionInboxError> {
@@ -2015,6 +2520,7 @@ async fn assert_settled_replay_retries_only_proof_contention() {
 pub(in crate::app_state) async fn exercise_subscribed_create_handoff(
     decision: Option<PermissionDecisionKind>,
     repeat: bool,
+    verify_delivery_scope: bool,
 ) {
     use actix_web::{http::StatusCode, test, App};
     use bamboo_tools::permission::{PermissionMatcher, PermissionMatcherKind, PermissionType};
@@ -2243,13 +2749,137 @@ pub(in crate::app_state) async fn exercise_subscribed_create_handoff(
                 .contains(command));
             if index == 0 {
                 let independent = managed_target(&f.state, &f.reference, ROOT_A).await;
-                admit_native_source(
-                    &f,
-                    &independent,
-                    "during-approval",
-                    "Check an independent task.",
-                )
-                .await;
+                if verify_delivery_scope {
+                    let mut events = f
+                        .state
+                        .get_session_event_sender(&f.reference.session_id)
+                        .await
+                        .subscribe();
+                    let followup_id = "continue-only-the-delivered-task";
+                    *f.probe.parent_dispatch.lock().unwrap() = Some(vec![ToolCall {
+                        id: followup_id.into(),
+                        tool_type: "function".into(),
+                        function: FunctionCall {
+                            name: "session_control".into(),
+                            arguments: json!({
+                                "action":"followup",
+                                "target_session_id":ROOT_A,
+                                "target_ref":independent,
+                                "operation_id":followup_id,
+                                "message":"Check the follow-up evidence for this same task."
+                            })
+                            .to_string(),
+                        },
+                    }]);
+                    f.probe.parent_delivery_recap.store(true, Ordering::SeqCst);
+                    let admitted = invoke_managed_control(
+                        &f.state,
+                        &f.reference,
+                        SCOPED_DELIVERY_OPERATION,
+                        json!({
+                            "action":"followup",
+                            "target_session_id":ROOT_A,
+                            "target_ref":independent,
+                            "operation_id":SCOPED_DELIVERY_OPERATION,
+                            "message":"Check an independent task.",
+                            "notify_on_material_event":true
+                        }),
+                    )
+                    .await;
+                    assert_eq!(admitted["admitted"], true);
+                    assert_eq!(admitted["notify_on_material_event"], true);
+                    drive_material_notices(&f, 5).await;
+                    f.probe.parent_delivery_recap.store(false, Ordering::SeqCst);
+                    settled(&f.state, ROOT_A).await;
+                    let parent = load(&f.state, &f.reference.session_id).await;
+                    assert!(parent.messages.iter().any(|message| {
+                        message.tool_call_id.as_deref() == Some(followup_id)
+                            && message.tool_success == Some(true)
+                    }));
+                    let verification = parent
+                        .messages
+                        .iter()
+                        .find(|message| {
+                            message.tool_call_id.as_deref() == Some(SCOPED_DELIVERY_VERIFY)
+                        })
+                        .expect("the actual Host recorded the selected Git verification");
+                    assert_eq!(verification.tool_success, Some(true), "{verification:?}");
+                    let verification: Value = serde_json::from_str(&verification.content).unwrap();
+                    assert_eq!(verification["status"], "unavailable");
+                    let independent = load(&f.state, ROOT_A).await;
+                    assert!(
+                        independent.messages.iter().any(|message| {
+                            message.role == bamboo_domain::Role::Assistant
+                                && message.content.contains(SCOPED_DELIVERY_RESULT)
+                        }),
+                        "the Worker must publish the scripted result from its exact managed input"
+                    );
+                    assert!(independent.messages.iter().any(|message| {
+                        message.content == "Check the follow-up evidence for this same task."
+                    }));
+                    assert_eq!(read_cards().await["approvals"], cards["approvals"]);
+                    let mut visible_text = String::new();
+                    let mut terminal_usage = Vec::new();
+                    while let Ok(event) = events.try_recv() {
+                        match event {
+                            bamboo_agent_core::AgentEvent::Token { content }
+                            | bamboo_agent_core::AgentEvent::ReasoningToken { content } => {
+                                visible_text.push_str(&content);
+                            }
+                            bamboo_agent_core::AgentEvent::Complete { usage } => {
+                                assert!(visible_text.contains(SCOPED_DELIVERY_RESULT));
+                                terminal_usage.push(usage);
+                            }
+                            _ => {}
+                        }
+                    }
+                    let [usage] = terminal_usage.as_slice() else {
+                        panic!("the scoped reply keeps the Supervisor's one terminal event");
+                    };
+                    assert!(usage.prompt_tokens > 0 && usage.completion_tokens > 0);
+                    assert_eq!(
+                        usage.total_tokens,
+                        usage.prompt_tokens + usage.completion_tokens
+                    );
+                    assert!(
+                        !visible_text.contains(UNRELATED_DELIVERY_RECAP),
+                        "{visible_text}"
+                    );
+                    assert!(
+                        visible_text.contains(SCOPED_DELIVERY_RESULT),
+                        "{visible_text}"
+                    );
+                    let final_reply = parent
+                        .messages
+                        .iter()
+                        .rev()
+                        .find(|message| {
+                            message.phase == Some(bamboo_domain::MessagePhase::FinalAnswer)
+                        })
+                        .expect("the independent delivery has a visible Supervisor reply");
+                    assert!(
+                        final_reply.content.contains(SCOPED_DELIVERY_RESULT),
+                        "{final_reply:?}"
+                    );
+                    assert!(visible_text
+                        .contains("Git verification was unavailable for this delivery."));
+                    assert!(final_reply
+                        .content
+                        .contains("Git verification was unavailable for this delivery."));
+                    assert!(!parent.messages.iter().any(|message| {
+                        message.role == bamboo_domain::Role::Assistant
+                            && !bamboo_engine::session_app::execute::is_hidden_from_ui(message)
+                            && message.content.contains(UNRELATED_DELIVERY_RECAP)
+                    }));
+                } else {
+                    admit_native_source(
+                        &f,
+                        &independent,
+                        "during-approval",
+                        "Check an independent task.",
+                    )
+                    .await;
+                }
                 settled(&f.state, ROOT_A).await;
                 assert_eq!(
                     bamboo_domain::pending_permission_occurrence(&load(&f.state, target).await)
@@ -2286,10 +2916,11 @@ pub(in crate::app_state) async fn exercise_subscribed_create_handoff(
             assert_eq!(receipt["receipt"]["decision"]["decision"], json!(decision));
             previous = Some(occurrence);
         }
-        drive_material_notices(&f, 4).await;
+        let delivery_calls = 4 + 2 * usize::from(verify_delivery_scope);
+        drive_material_notices(&f, delivery_calls).await;
         settle_material_notices(&f).await;
         assert_eq!(read_cards().await["approvals"], json!([]));
-        4
+        delivery_calls
     } else {
         3
     };
@@ -2318,7 +2949,9 @@ pub(in crate::app_state) async fn exercise_subscribed_create_handoff(
     );
     assert_eq!(
         f.probe.source_calls.load(Ordering::SeqCst),
-        1 + 2 * usize::from(decision.is_some()) + usize::from(repeat),
+        1 + 2 * usize::from(decision.is_some())
+            + usize::from(repeat)
+            + usize::from(verify_delivery_scope),
     );
     let facts = worker
         .runtime_metadata
@@ -2354,6 +2987,7 @@ pub(in crate::app_state) async fn exercise_subscribed_create_handoff(
         .filter(|message| {
             message.content.starts_with("# Managed Session handoff")
                 && message.content.contains("- Recorded outcome: completed\n")
+                && message.content.contains(&fact.run_id)
         })
         .collect();
     let [notice] = notices.as_slice() else {

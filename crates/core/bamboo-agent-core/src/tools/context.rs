@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 use serde_json::Value;
 
 use crate::tools::{BashCompletionSink, ToolCall, ToolSchema};
-use crate::{AgentEvent, Session};
+use crate::{AgentEvent, Role, Session};
 use bamboo_domain::{
     PermissionMode, SessionAuthorityIdentity, SessionCallerReference, SessionKind,
     SupervisorReference, DEFAULT_SUPERVISOR_SESSION_ID,
@@ -22,6 +22,7 @@ use uuid::Uuid;
 tokio::task_local! {
     static ROOT_ACTOR_TOOL_WRITER: Option<bamboo_domain::RootActorRuntimeWrite>;
     static EXECUTING_SESSION_CALLER: Option<Arc<SessionCallerReference>>;
+    static ASSISTANT_TOOL_CALL_BATCH: Option<AssistantToolCallBatch>;
     static ROOT_HUMAN_TOOL_INPUT: std::cell::RefCell<Option<bamboo_domain::SessionInboxReceipt>>;
 }
 
@@ -63,6 +64,64 @@ fn executing_session_caller(session_id: Option<&str>) -> Option<Arc<SessionCalle
         .ok()
         .flatten()
         .filter(|caller| Some(caller.session_id.as_str()) == session_id)
+}
+
+/// A dispatched batch anchored to the Assistant message that owns its calls.
+/// The caller must checkpoint that message before entering the dispatch scope.
+#[derive(Clone)]
+pub struct AssistantToolCallBatch {
+    session_id: String,
+    message_id: Arc<str>,
+    calls: Vec<(ToolCall, Option<String>)>,
+}
+
+impl AssistantToolCallBatch {
+    pub fn capture(
+        session: &Session,
+        calls: &[ToolCall],
+        resolve_execution_name: impl Fn(&str) -> Option<String>,
+    ) -> Option<Self> {
+        let message = session.messages.last()?;
+        if message.role != Role::Assistant
+            || message.id.is_empty()
+            || message.tool_calls.as_deref() != Some(calls)
+        {
+            return None;
+        }
+        Some(Self {
+            session_id: session.id.clone(),
+            message_id: Arc::from(message.id.as_str()),
+            calls: calls
+                .iter()
+                .map(|call| (call.clone(), resolve_execution_name(&call.function.name)))
+                .collect(),
+        })
+    }
+
+    pub async fn scope<F: std::future::Future>(batch: Option<Self>, dispatch: F) -> F::Output {
+        ASSISTANT_TOOL_CALL_BATCH.scope(batch, dispatch).await
+    }
+}
+
+/// Capture before detaching a mutation. An ambiguous or unrelated call has no
+/// durable occurrence in this dispatch scope.
+pub fn assistant_tool_call_for_dispatch(
+    session_id: &str,
+    call_id: &str,
+    execution_name: &str,
+) -> Option<(Arc<str>, String)> {
+    ASSISTANT_TOOL_CALL_BATCH
+        .try_with(|batch| {
+            let batch = batch
+                .as_ref()
+                .filter(|batch| batch.session_id == session_id)?;
+            let mut matches = batch.calls.iter().filter(|(call, _)| call.id == call_id);
+            let (call, owner) = matches.next()?;
+            (owner.as_deref() == Some(execution_name) && matches.next().is_none())
+                .then(|| (batch.message_id.clone(), call.function.arguments.clone()))
+        })
+        .ok()
+        .flatten()
 }
 
 /// Scope the actual execution's capability across asynchronous tool dispatch.

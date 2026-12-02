@@ -220,8 +220,9 @@ finalizes after authenticated recovery readback. See the
 The Bamboo npm workflow consumes the completed v3 Release and its desktop
 browser runtime assets. Use the exact source, manifests and publisher attempt.
 The preparation job verifies and packs the original executables, browser
-runtimes and the CLI launcher. Publish the launcher only after verifying all
-ten same-version platform packages on npm. An existing matching archive
-completes without another upload.
+runtimes and the CLI launcher. Direct OIDC publication uses at most four
+concurrent platform workers within one job. Publish the launcher only after
+verifying all ten same-version platform packages on npm. An existing matching
+archive completes without another upload.
 See the [npm section of the publication guide](docs/releases/ci-publication-flow.md#npm-cli-package)
 for first-version staging and npm Trusted Publishing.

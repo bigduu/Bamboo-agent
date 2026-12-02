@@ -7,7 +7,7 @@
 use async_trait::async_trait;
 use bamboo_domain::session::runtime_state::ChildWaitPolicy;
 use bamboo_domain::Session;
-use bamboo_domain::{AdmissionCommit, AdmissionGate};
+use bamboo_domain::{AdmissionCommit, AdmissionGate, IdleChildDraftCall};
 use std::collections::HashMap;
 
 mod actions;
@@ -26,10 +26,11 @@ mod tests;
 
 pub use actions::{
     apply_child_session_update, assemble_session_tree, build_session_tree_action,
-    cancel_child_action, create_child_action, create_shared_child_action,
-    create_ticket_child_action, delete_child_action, get_child_action, rollback_failed_wait_launch,
-    run_child_action, send_message_to_child_action, send_message_to_child_action_with_gate,
-    update_child_action, update_child_action_with_background, ChildSessionUpdate, SessionTreeNode,
+    cancel_child_action, create_child_action, create_idle_child_draft_action,
+    create_shared_child_action, create_ticket_child_action, delete_child_action, get_child_action,
+    rollback_failed_wait_launch, run_child_action, send_message_to_child_action,
+    send_message_to_child_action_with_gate, update_child_action,
+    update_child_action_with_background, ChildSessionUpdate, SessionTreeNode,
 };
 pub use depth_policy::validate_spawn_parent;
 pub use helpers::{
@@ -397,6 +398,22 @@ pub trait ChildSessionPort: Send + Sync {
         Ok(())
     }
     async fn save_child_session(&self, child: &mut Session) -> Result<(), ChildSessionError>;
+
+    fn supports_idle_child_draft(&self) -> bool {
+        false
+    }
+
+    /// Reconcile a committed idle create, or publish the supplied first draft.
+    async fn commit_or_read_idle_child_draft(
+        &self,
+        _call: &IdleChildDraftCall,
+        _initial: Option<&Session>,
+        _admission: &AdmissionGate,
+    ) -> Result<Option<Session>, ChildSessionError> {
+        Err(ChildSessionError::Execution(
+            "atomic idle child drafts are unavailable in this runtime".into(),
+        ))
+    }
     /// Atomically apply an update to the latest child snapshot. The adapter
     /// must fence activation, reject execution changes to active generations,
     /// and preserve concurrent transcript appends. Embeddings without those

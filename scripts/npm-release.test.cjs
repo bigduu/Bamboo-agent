@@ -223,7 +223,7 @@ function runPublish(t, replies = {}, { mode = 'publish', publishStatus = 0, corr
   const preload = path.join(dir, 'fixture.bash')
   fs.writeFileSync(preload, [
     "curl() {",
-    "  local output next integrity version name queue",
+    "  local output next integrity version name queue required deadline",
     "  while (( $# > 1 )); do",
     "    if [[ \"$1\" == --output ]]; then output=\"$2\"; fi",
     "    shift",
@@ -243,12 +243,23 @@ function runPublish(t, replies = {}, { mode = 'publish', publishStatus = 0, corr
     "    fi",
     "  fi",
     "  case \"$next\" in",
-    "    match|mismatch|wrong-version)",
+    "    match|mismatch|wrong-version|parallel-match|delayed-match)",
     "      integrity=\"$FIXTURE_INTEGRITY\"",
     "      version=\"$FIXTURE_VERSION\"",
     "      if [[ \"$next\" == mismatch ]]; then integrity='sha512-different'; fi",
     "      if [[ \"$next\" == wrong-version ]]; then version='9999.1.1'; fi",
     "      printf '{\"name\":\"@bigduu/%s\",\"version\":\"%s\",\"dist\":{\"integrity\":\"%s\"}}\\n' \"$name\" \"$version\" \"$integrity\" > \"$output\"",
+    "      if [[ \"$next\" == parallel-match || \"$next\" == delayed-match ]]; then",
+    "        printf 'readback-start %s\\n' \"$name\" >> \"$FIXTURE_CALLS\"",
+    "        required=4",
+    "        if [[ \"$next\" == delayed-match ]]; then required=5; fi",
+    "        deadline=$((SECONDS + 5))",
+    "        while [[ \"$(grep -c '^readback-start ' \"$FIXTURE_CALLS\")\" -lt \"$required\" ]]; do",
+    "          (( SECONDS < deadline )) || return 99",
+    "          command sleep 0.02",
+    "        done",
+    "        printf 'readback-end %s\\n' \"$name\" >> \"$FIXTURE_CALLS\"",
+    "      fi",
     "      printf '200'",
     "      ;;",
     "    timeout) return 28 ;;",
@@ -291,18 +302,53 @@ test('npm verifies native versions before publishing the launcher and retries re
   const [first, ...other] = nativeNames
   const result = runPublish(t, { [first]: ['404', '404', '503', 'timeout', 'match'], 'bamboo-agent': ['404', '404', 'match'] }, { publishStatus: 1 })
   assert.equal(result.status, 0, result.log)
-  assert.deepEqual(result.calls, [
-    'lookup bamboo-agent', 'lookup ' + first, 'publish ' + first, 'lookup ' + first, 'sleep 15',
+  assert.equal(result.calls[0], 'lookup bamboo-agent')
+  assert.deepEqual(result.calls.slice(-3), ['lookup bamboo-agent', 'publish bamboo-agent', 'lookup bamboo-agent'])
+  const platformCalls = result.calls.slice(1, -3)
+  assert.deepEqual(platformCalls.filter((call) => call.endsWith(' ' + first) || call.startsWith('sleep ')), [
+    'lookup ' + first, 'publish ' + first, 'lookup ' + first, 'sleep 15',
     'lookup ' + first, 'sleep 15', 'lookup ' + first, 'sleep 15', 'lookup ' + first,
-    ...other.map((name) => 'lookup ' + name),
-    'lookup bamboo-agent', 'publish bamboo-agent', 'lookup bamboo-agent',
   ])
+  assert.deepEqual(platformCalls.filter((call) => other.some((name) => call.endsWith(' ' + name))).sort(),
+    other.map((name) => 'lookup ' + name).sort())
+})
+
+test('npm publishes platform packages with at most four workers and waits for their readbacks', (t) => {
+  const replies = Object.fromEntries(nativeNames.map((name, index) => [
+    name, ['404', index === 0 ? 'delayed-match' : 'parallel-match'],
+  ]))
+  replies['bamboo-agent'] = ['404', '404', 'match']
+  // The first worker can finish only after the fifth readback starts. The
+  // others overlap their response files before returning the matching JSON.
+  const result = runPublish(t, replies)
+  assert.equal(result.status, 0, result.log)
+  assert.equal(result.calls[0], 'lookup bamboo-agent')
+  assert.deepEqual(result.calls.slice(-3), ['lookup bamboo-agent', 'publish bamboo-agent', 'lookup bamboo-agent'])
+  const platformCalls = result.calls.slice(1, -3)
+  assert.deepEqual(platformCalls.filter((call) => call.startsWith('publish ')).sort(),
+    nativeNames.map((name) => 'publish ' + name).sort())
+
+  const active = new Set()
+  let peak = 0
+  for (const call of platformCalls) {
+    const [action, name] = call.split(' ')
+    if (action === 'readback-start') {
+      active.add(name)
+      peak = Math.max(peak, active.size)
+    } else if (action === 'readback-end') {
+      assert.ok(active.delete(name), call)
+    }
+  }
+  assert.equal(peak, 4)
+  assert.equal(active.size, 0)
 })
 
 test('npm reuses matching versions and checks the entire retained archive set before any registry write', (t) => {
   const present = runPublish(t)
   assert.equal(present.status, 0, present.log)
-  assert.deepEqual(present.calls, ['lookup bamboo-agent', ...packageNames.map((name) => 'lookup ' + name)])
+  assert.equal(present.calls[0], 'lookup bamboo-agent')
+  assert.equal(present.calls.at(-1), 'lookup bamboo-agent')
+  assert.deepEqual(present.calls.slice(1, -1).sort(), nativeNames.map((name) => 'lookup ' + name).sort())
   const bad = runPublish(t, {}, { corrupt: true })
   assert.equal(bad.status, 1, bad.log)
   assert.deepEqual(bad.calls, [])
@@ -311,8 +357,8 @@ test('npm reuses matching versions and checks the entire retained archive set be
   assert.deepEqual(conflict.calls, ['lookup bamboo-agent'])
 })
 
-test('npm stops on wrong registry identity, unknown state or a missing native package', (t) => {
-  const [first] = nativeNames
+test('npm blocks the launcher when a platform worker fails verification', (t) => {
+  const [first, second] = nativeNames
   for (const [response, message] of [
     ['mismatch', /does not match the prepared package and integrity/],
     ['wrong-version', /does not match the prepared package and integrity/],
@@ -320,12 +366,17 @@ test('npm stops on wrong registry identity, unknown state or a missing native pa
   ]) {
     const result = runPublish(t, { [first]: [response] })
     assert.equal(result.status, 1, result.log)
-    assert.deepEqual(result.calls, ['lookup bamboo-agent', 'lookup ' + first])
+    assert.equal(result.calls[0], 'lookup bamboo-agent')
+    assert.deepEqual(result.calls.slice(1).sort(), nativeNames.map((name) => 'lookup ' + name).sort())
     assert.match(result.log, message)
   }
-  const absent = runPublish(t, { [first]: ['404'] })
+  const absent = runPublish(t, {
+    [first]: ['404'], [second]: ['404', 'match'], 'bamboo-agent': ['404', '404', 'match'],
+  })
   assert.equal(absent.status, 1, absent.log)
-  assert.deepEqual(absent.calls.filter((call) => call.startsWith('publish ')), ['publish ' + first])
+  assert.deepEqual(absent.calls.filter((call) => call.startsWith('publish ')).sort(),
+    [first, second].map((name) => 'publish ' + name).sort())
+  assert.equal(absent.calls.filter((call) => call === 'lookup bamboo-agent').length, 1)
   assert.ok(absent.calls.filter((call) => call.startsWith('sleep ')).length > 100)
   assert.match(absent.log, /npm did not confirm .* within 30 minutes.*404/)
 })

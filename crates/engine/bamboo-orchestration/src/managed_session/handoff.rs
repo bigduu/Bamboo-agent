@@ -2,11 +2,11 @@
 pub use bamboo_domain::session::history::is_internal_handoff;
 use bamboo_domain::{
     ContextBlock, ContextBlockPriority, ContextBlockStability, ContextBlockType,
-    ManagedRootHandoffFormat, ObserverSupervisedRootOutcome, RootFinalMessageReference, Session,
-    SessionMessageContent, SessionProviderMessage, SupervisedRootOutcomeFact,
+    ManagedRootHandoffFormat, Message, ObserverSupervisedRootOutcome, RootFinalMessageReference,
+    Session, SessionMessageContent, SessionProviderMessage, SupervisedRootOutcomeFact,
     SupervisedRootOutcomeResult, SupervisorReference,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::borrow::Cow;
 
@@ -32,6 +32,7 @@ pub const SUPERVISOR_HANDOFF_GUIDANCE: &str = concat!(
     "Report a fresh handoff once when it contains a verified result, an actual test failure, an actionable blocker or a decision the user needs to make. Give a brief update in the user's language with the Worker's conclusion, key sources and uncertainty. ",
     "Inspect the referenced result for a specific evidence gap, requested detail or acceptance. ",
     "For ongoing work, dispatch the next authorized step before reporting, including bounded reproduction or missing validation when needed.\n",
+    "Check reported Git delivery with session_control verify_delivery when available before reporting integration. ",
     "Verify artifacts and evidence against assigned acceptance criteria. Identify a failed criterion, reject the exact current submission when applicable and send a bounded correction. Verify the corrected result. ",
     "When user_acceptance_required is true, wait for explicit User acceptance of the exact current submission."
 );
@@ -88,24 +89,22 @@ pub fn worker_handoff_context(session: &Session, run_id: Option<&str>) -> Option
         .supervised_root_outcomes
         .as_ref()?;
     let fact = outcomes.facts.last()?;
-    if fact.run_id != run_id
-        || fact.result.is_some()
-        || !outcomes.material_inputs(fact).any(|input| {
-            input
-                .supervisor_origin
-                .as_ref()
-                .is_some_and(|origin| origin.material_notifications_requested())
-                && fact.handoff_format(input) != Some(ManagedRootHandoffFormat::Excerpt)
-        })
-    {
+    if fact.run_id != run_id || fact.result.is_some() {
         return None;
     }
-    Some(ContextBlock::new(
-        ContextBlockType::RootOrchestration,
-        ContextBlockPriority::High,
-        ContextBlockStability::RoundDynamic,
-        "Managed Session Delivery Summary",
-        format!(
+    let summarize = outcomes
+        .material_inputs(fact)
+        .any(|input| fact.handoff_format(input) != Some(ManagedRootHandoffFormat::Excerpt));
+    let report_git = fact
+        .inputs
+        .iter()
+        .any(|input| input.supervisor_origin.is_some());
+    if !summarize && !report_git {
+        return None;
+    }
+    let git_guidance = super::git_delivery::WORKER_GIT_DELIVERY_GUIDANCE;
+    let (title, body) = if summarize {
+        let mut body = format!(
             concat!(
                 "Start your final answer for this assignment with one short summary in the user's language. ",
                 "Copy the marker lines and four labels exactly. Fill each field on one line. ",
@@ -118,30 +117,47 @@ pub fn worker_handoff_context(session: &Session, run_id: Option<&str>) -> Option
             ),
             start = SUMMARY_START,
             end = SUMMARY_END,
-        ),
+        );
+        if report_git {
+            body.push_str("\n\n");
+            body.push_str(git_guidance);
+        }
+        ("Managed Session Delivery Summary", body)
+    } else {
+        ("Managed Git Delivery", git_guidance.to_owned())
+    };
+    Some(ContextBlock::new(
+        ContextBlockType::RootOrchestration,
+        ContextBlockPriority::High,
+        ContextBlockStability::RoundDynamic,
+        title,
+        body,
     ))
 }
 
-#[derive(Serialize)]
-struct WorkerSummary<'a> {
-    task: &'a str,
-    conclusion: &'a str,
-    evidence: Vec<&'a str>,
-    risk: &'a str,
+#[derive(Deserialize, Serialize)]
+struct WorkerSummary {
+    task: String,
+    conclusion: String,
+    evidence: Vec<String>,
+    risk: String,
 }
 
-impl<'a> WorkerSummary<'a> {
-    fn parse(text: &'a str, strict_sources: bool) -> Option<Self> {
+impl WorkerSummary {
+    fn parse(text: &str, strict_sources: bool) -> Option<Self> {
         let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
         lines.by_ref().find(|line| *line == SUMMARY_START)?;
         let summary = Self {
-            task: field(lines.next()?, "- **Task** ", 200)?,
-            conclusion: field(lines.next()?, "- **Conclusion** ", 720)?,
+            task: field(lines.next()?, "- **Task** ", 200)?.to_owned(),
+            conclusion: field(lines.next()?, "- **Conclusion** ", 720)?.to_owned(),
             evidence: source_locations(
                 field(lines.next()?, "- **Evidence** ", 750)?,
                 strict_sources,
-            )?,
-            risk: field(lines.next()?, "- **Risk** ", 480)?,
+            )?
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+            risk: field(lines.next()?, "- **Risk** ", 480)?.to_owned(),
         };
         if lines.next()? != SUMMARY_END
             || lines.any(|line| matches!(line, SUMMARY_START | SUMMARY_END))
@@ -150,6 +166,74 @@ impl<'a> WorkerSummary<'a> {
         }
         Some(summary)
     }
+
+    fn delivery_update(self) -> String {
+        use std::fmt::Write;
+
+        let mut text = format!(
+            "**{}**\n\nWorker report\n\n> {}",
+            self.task, self.conclusion
+        );
+        if !self.evidence.is_empty() {
+            let _ = write!(text, "\n\n`{}`", self.evidence.join("`, `"));
+        }
+        if self.risk != "n/a" {
+            let _ = write!(text, "\n\n{}", self.risk);
+        }
+        text
+    }
+}
+
+pub struct CompletedDeliveryUpdate {
+    pub target_session_id: String,
+    pub run_id: String,
+    pub report: String,
+}
+
+/// Render only the Worker report attached to a newly admitted completion.
+/// Historical excerpt and summary notices already carry the bounded report in
+/// the stored projection. The Inbox envelope, independently of that text,
+/// identifies the recipient and exact completion.
+pub fn completed_delivery_update(
+    message: &Message,
+    supervisor_id: &str,
+) -> Option<CompletedDeliveryUpdate> {
+    if !is_internal_handoff(message) {
+        return None;
+    }
+    let marker = &message.metadata.as_ref()?["session_message"];
+    let body = &marker["body"];
+    if marker["target_session_id"].as_str() != Some(supervisor_id)
+        || body["instruction"] != "supervised_root_outcome_v1"
+        || body["data"]["status"] != "completed"
+    {
+        return None;
+    }
+
+    let report = message
+        .content
+        .strip_prefix("# Managed Session handoff\n")
+        .and_then(|notice| {
+            notice.lines().find_map(|line| {
+                if let Some(summary) = line.strip_prefix("- Worker summary: ") {
+                    return serde_json::from_str::<WorkerSummary>(summary)
+                        .ok()
+                        .map(WorkerSummary::delivery_update);
+                }
+                let excerpt = line
+                    .strip_prefix("- Worker report text: ")
+                    .or_else(|| line.strip_prefix("- Worker report excerpt: "))?;
+                serde_json::from_str::<String>(excerpt)
+                    .ok()
+                    .filter(|text| !text.trim().is_empty())
+                    .map(|report| format!("Worker report\n\n> {report}"))
+            })
+        });
+    Some(CompletedDeliveryUpdate {
+        target_session_id: body["data"]["target_session_id"].as_str()?.to_owned(),
+        run_id: body["data"]["run_id"].as_str()?.to_owned(),
+        report: report.unwrap_or_else(|| "Worker run completed. Its report is unavailable.".into()),
+    })
 }
 
 fn field<'a>(line: &'a str, label: &str, limit: usize) -> Option<&'a str> {
@@ -449,5 +533,72 @@ mod tests {
             assert!(is_internal_handoff(&committed));
             assert!(!is_internal_handoff(&Message::user(committed.content)));
         }
+    }
+
+    #[test]
+    fn completed_delivery_update_reads_the_retained_summary_or_excerpt() {
+        let (outcome, reference) = completed();
+        let envelope = |text: String, status: &str| SessionMessageEnvelope {
+            id: SessionMessageId::stable("handoff-update", &json!(status)),
+            source: SessionMessageSource::Runtime {
+                subsystem: "supervised_root_outcome".into(),
+            },
+            target_session_id: "supervisor".into(),
+            kind: SessionMessageKind::RuntimeInstruction,
+            body: SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
+                instruction: "supervised_root_outcome_v1".into(),
+                content: Some(SessionMessageContent::text(text)),
+                data: Some(
+                    json!({ "status": status, "target_session_id": "worker", "run_id": "run" }),
+                ),
+                provider_message: None,
+            }),
+            created_at: outcome.target_created_at,
+            thread_id: None,
+            in_reply_to: None,
+            attempt: None,
+            correlation_id: None,
+        };
+        let summary = project_handoff_notice(
+            &outcome,
+            Some(&reference),
+            Some(SUMMARY),
+            ManagedRootHandoffFormat::StrictSummary,
+        );
+        let committed = envelope(summary.clone(), "completed")
+            .to_provider_message()
+            .unwrap();
+        let update = completed_delivery_update(&committed, "supervisor")
+            .unwrap()
+            .report;
+        for visible in [
+            "核查进度",
+            "已定位更新路径",
+            "src/进度.ts:12-15",
+            "重连未实测",
+        ] {
+            assert!(update.contains(visible), "{update}");
+        }
+        assert!(!update.contains("Final message"));
+        assert!(completed_delivery_update(&committed, "other").is_none());
+        assert!(completed_delivery_update(&Message::user(summary.clone()), "supervisor").is_none());
+        let failed = envelope(summary, "failed").to_provider_message().unwrap();
+        assert!(completed_delivery_update(&failed, "supervisor").is_none());
+
+        let excerpt = project_handoff_notice(
+            &outcome,
+            Some(&reference),
+            Some("Legacy result"),
+            ManagedRootHandoffFormat::Excerpt,
+        );
+        let committed = envelope(excerpt, "completed")
+            .to_provider_message()
+            .unwrap();
+        assert_eq!(
+            completed_delivery_update(&committed, "supervisor")
+                .unwrap()
+                .report,
+            "Worker report\n\n> Legacy result"
+        );
     }
 }

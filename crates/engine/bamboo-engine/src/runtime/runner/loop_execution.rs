@@ -10,6 +10,7 @@ use bamboo_agent_core::{AgentEvent, Session};
 use bamboo_domain::{AgentHookPoint, HookPayload, SessionStartSource};
 use bamboo_llm::LLMProvider;
 
+mod delivery_reply;
 mod final_answer;
 mod gold;
 mod output_limit_split;
@@ -394,7 +395,7 @@ async fn run_agent_loop_with_config_inner(
         .await;
         if let Some(usage) = state.terminal_usage_after_task {
             // The terminal frame closes the per-session stream. Send it after
-            // finalization has published any committed Task events.
+            // the owner's committed Task or managed delivery updates.
             let _ = event_tx.send(AgentEvent::Complete { usage }).await;
         }
 

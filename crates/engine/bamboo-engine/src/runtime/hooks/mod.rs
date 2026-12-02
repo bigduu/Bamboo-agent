@@ -45,9 +45,9 @@ impl HookRunner {
     /// small, content-free snapshot and a minimal session reach the observer.
     pub(crate) fn notify_model_usage(
         &self,
-        observation: bamboo_domain::ModelCallUsage,
+        observation: &bamboo_domain::ModelCallUsage,
         session_birth: chrono::DateTime<Utc>,
-        root_session_id: Option<String>,
+        root_session_id: Option<&str>,
     ) {
         use std::sync::OnceLock;
         use std::time::Duration;
@@ -73,6 +73,8 @@ impl HookRunner {
             return;
         };
         let runner = self.clone();
+        let observation = observation.clone();
+        let root_session_id = root_session_id.map(str::to_owned);
         handle.spawn(async move {
             let _permit = permit;
             let mut session = Session::new(

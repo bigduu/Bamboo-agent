@@ -53,6 +53,7 @@ use bamboo_metrics::{
 };
 
 use super::super::to_event_token_usage;
+use super::delivery_reply::{opening_has_human_input, DeliveryReplies};
 use super::gold::{
     apply_completed_gold_evaluation, evaluate_gold_terminal, poll_completed_gold_evaluation,
     select_gold_evaluation_provider, spawn_gold_evaluation_if_needed,
@@ -555,7 +556,22 @@ fn legacy_scoped_gateway(name: &str) -> bool {
     matches!(name, "load_skill" | "workflow_run")
 }
 
+fn sticky_definition_is_current(session: &Session, result: &Message, name: &str) -> bool {
+    // Compaction already resets native discovery replay. Use the saved event
+    // to give compact_context the same boundary for sticky discovery.
+    name != "compact_context"
+        || session
+            .compression_events
+            .last()
+            .map(|event| event.id.as_str())
+            == result
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata["context_compression_event_id"].as_str())
+}
+
 fn latest_sticky_fallback_definitions<'a>(
+    session: &Session,
     results: &'a [(&Message, Vec<serde_json::Value>)],
 ) -> BTreeMap<&'a str, &'a serde_json::Value> {
     let mut loaded = BTreeMap::new();
@@ -571,6 +587,9 @@ fn latest_sticky_fallback_definitions<'a>(
             let Some(name) = sticky_definition_name(definition) else {
                 continue;
             };
+            if !sticky_definition_is_current(session, message, name) {
+                continue;
+            }
             // V1 records only mark first admission. A later successful
             // discovery can refresh that name without writing another marker.
             if loaded.contains_key(name)
@@ -588,7 +607,7 @@ pub(in crate::runtime::runner) fn validated_sticky_fallback_loaded_tool_names(
     eligible: &[bamboo_agent_core::tools::ToolSchema],
 ) -> Vec<String> {
     let history = validated_sticky_fallback_results(session);
-    let latest = latest_sticky_fallback_definitions(&history);
+    let latest = latest_sticky_fallback_definitions(session, &history);
     eligible
         .iter()
         .filter_map(|schema| {
@@ -615,7 +634,7 @@ pub(in crate::runtime::runner) fn projected_sticky_fallback_results(
     if history.is_empty() {
         return BTreeMap::new();
     }
-    let latest = latest_sticky_fallback_definitions(&history);
+    let latest = latest_sticky_fallback_definitions(session, &history);
     let eligible_definitions = eligible
         .iter()
         .filter(|tool| {
@@ -663,6 +682,9 @@ pub(in crate::runtime::runner) fn projected_sticky_fallback_results(
                     let Some(name) = sticky_definition_name(definition) else {
                         return false;
                     };
+                    if !sticky_definition_is_current(session, message, name) {
+                        return false;
+                    }
                     let Some(current) = eligible_definitions.get(name) else {
                         return false;
                     };
@@ -715,7 +737,7 @@ fn sticky_fallback_definition_delta(
     schemas: &[bamboo_agent_core::tools::ToolSchema],
 ) -> Result<Vec<serde_json::Value>, serde_json::Error> {
     let history = validated_sticky_fallback_results(session);
-    let latest = latest_sticky_fallback_definitions(&history);
+    let latest = latest_sticky_fallback_definitions(session, &history);
     let mut definitions = schemas
         .iter()
         .map(serde_json::to_value)
@@ -851,7 +873,7 @@ async fn commit_sticky_fallback_discovery_round(
         let (content, success, new_names) = match definitions {
             Ok(definitions) => {
                 let history = validated_sticky_fallback_results(session);
-                let already_loaded = latest_sticky_fallback_definitions(&history);
+                let already_loaded = latest_sticky_fallback_definitions(session, &history);
                 let mut canonical_new_names = Vec::new();
                 for name in definitions.iter().filter_map(sticky_definition_name) {
                     if !already_loaded.contains_key(name)
@@ -893,9 +915,13 @@ async fn commit_sticky_fallback_discovery_round(
                     content.as_bytes(),
                 )
             });
-        session.add_message(sticky_fallback_tool_result(
-            &call.id, content, success, &new_names,
-        ));
+        let mut result = sticky_fallback_tool_result(&call.id, content, success, &new_names);
+        if let (Some(event), Some(metadata)) =
+            (session.compression_events.last(), result.metadata.as_mut())
+        {
+            metadata["context_compression_event_id"] = serde_json::json!(event.id);
+        }
+        session.add_message(result);
     }
 
     if let Some(persistence) = config.persistence.as_ref() {
@@ -2636,6 +2662,7 @@ fn record_no_tool_calls_round_completed(
 async fn handle_no_tool_calls_with_native(
     content: String,
     visible_message: Option<VisibleMessageIdentity>,
+    private_delivery: bool,
     reasoning: Option<String>,
     reasoning_signature: Option<String>,
     prompt_tokens: u64,
@@ -2657,7 +2684,7 @@ async fn handle_no_tool_calls_with_native(
     evidence_llm: Arc<dyn LLMProvider>,
     cancel_token: &CancellationToken,
     goal_no_progress_limit: bool,
-    complete_after_task: Option<&mut Option<TokenUsage>>,
+    deferred_usage: Option<&mut Option<TokenUsage>>,
 ) -> Result<TurnOutcome, AgentError> {
     // The Gold judge reads the recent transcript, so when the goal loop is active
     // the assistant's final turn must be in the session BEFORE the gate runs
@@ -2669,19 +2696,25 @@ async fn handle_no_tool_calls_with_native(
     // assistant message was appended).
     let add_message_before_gold =
         config.goal_loop_active() || config.effective_counted_loop().is_some();
-    let assistant = assistant_with_visible_identity(
+    let mut assistant = assistant_with_visible_identity(
         Message::assistant_with_reasoning(content, None, reasoning)
             .with_reasoning_signature(reasoning_signature),
         visible_message,
     );
     let answer_id = assistant.id.clone();
+    if private_delivery {
+        // Keep the provider's pending answer available to existing hooks and
+        // terminal gates. Only the run owner projects a visible delivery.
+        assistant.metadata = Some(serde_json::json!({"hidden_from_ui": true}));
+    }
     let mut deferred_assistant_message = Some(assistant);
-    let buffered_candidate = config.features_final_evidence_check.then(|| {
-        deferred_assistant_message
-            .as_ref()
-            .expect("candidate exists")
-            .clone()
-    });
+    let buffered_candidate =
+        (config.features_final_evidence_check && !private_delivery).then(|| {
+            deferred_assistant_message
+                .as_ref()
+                .expect("candidate exists")
+                .clone()
+        });
     let mut native_items = Some(provider_transcript_items);
     if add_message_before_gold {
         if let Some(message) = deferred_assistant_message.take() {
@@ -2694,7 +2727,8 @@ async fn handle_no_tool_calls_with_native(
     if config.effective_counted_loop().is_some() && cancel_token.is_cancelled() {
         return Err(AgentError::Cancelled);
     }
-    let counted_decision = crate::runtime::counted_loop::terminal(session, config).await?;
+    let counted_decision =
+        crate::runtime::counted_loop::terminal(session, config, cancel_token).await?;
     if config.effective_counted_loop().is_some() && cancel_token.is_cancelled() {
         return Err(AgentError::Cancelled);
     }
@@ -2978,15 +3012,18 @@ async fn handle_no_tool_calls_with_native(
     if let Some(message) = deferred_assistant_message.take() {
         commit_assistant_message(session, message, &mut native_items)?;
     }
-    record_root_final_message_candidate(session, config, &answer_id);
+    if !private_delivery {
+        record_root_final_message_candidate(session, config, &answer_id);
+    }
     let usage = to_event_token_usage(
         complete_usage.prompt_tokens,
         complete_usage.completion_tokens,
     );
     // Counted publication belongs to the outer runner, after AfterRound,
     // normal finalization and the terminal LoopState checkpoint all succeed.
-    if !super::defers_terminal_complete(config) {
-        if let Some(pending_usage) = complete_after_task {
+    let defer_complete = super::defers_terminal_complete(config);
+    if !defer_complete {
+        if let Some(pending_usage) = deferred_usage {
             *pending_usage = Some(usage);
         } else {
             let _ = event_tx.send(AgentEvent::Complete { usage }).await;
@@ -3001,7 +3038,7 @@ async fn handle_no_tool_calls_with_native(
     );
     Ok(TurnOutcome {
         should_break: true,
-        sent_complete: !super::defers_terminal_complete(config),
+        sent_complete: !defer_complete,
     })
 }
 
@@ -3079,6 +3116,7 @@ async fn handle_no_tool_calls(
     handle_no_tool_calls_with_native(
         content,
         None,
+        false,
         reasoning,
         reasoning_signature,
         prompt_tokens,
@@ -3278,10 +3316,6 @@ async fn handle_tool_calls_path(
                 policy_guard,
                 task_context,
                 compression_model_name: (!output_limit_recovery).then_some(model_name),
-                compression_model_provider: auxiliary_models
-                    .summarization_model_provider
-                    .as_ref()
-                    .or(auxiliary_models.background_model_provider.as_ref()),
                 tool_schemas: &tool_schemas,
                 effective_callable_set: &effective_callable_set,
             },
@@ -3659,8 +3693,18 @@ pub(super) async fn run_pipeline(
     state: &mut LoopRunState,
 ) -> super::super::Result<bool> {
     state.terminal_usage_after_task = None;
-    let result =
-        boxed_pipeline_inner(session, event_tx, llm, tools, cancel_token, config, state).await;
+    let mut delivery = DeliveryReplies::default();
+    let result = boxed_pipeline_inner(
+        session,
+        event_tx,
+        llm,
+        tools,
+        cancel_token,
+        config,
+        state,
+        &mut delivery,
+    )
+    .await;
     // Stop/budget checkpoint awaits can race Session cancellation. Until a
     // Complete was actually published, cancellation retains its error path.
     let result = if config.effective_counted_loop().is_some()
@@ -3671,6 +3715,23 @@ pub(super) async fn run_pipeline(
     } else {
         result
     };
+    let final_delivery = delivery.private_reply
+        && result.is_ok()
+        && state.runtime_state.suspension.is_none()
+        && !session.metadata.contains_key("runtime.suspend_reason");
+    if let Some(mut reply) = delivery.into_message() {
+        session.metadata.remove("responses.previous_response_id");
+        if !final_delivery {
+            reply.phase = Some(bamboo_domain::MessagePhase::Commentary);
+        }
+        session.add_message(reply.clone());
+        if final_delivery {
+            record_root_final_message_candidate(session, config, &reply.id);
+        }
+        // The existing Host save publishes durable history. Until that fence
+        // succeeds this reply uses the regular provisional message stream.
+        publish_buffered_message(event_tx, &reply).await;
+    }
 
     // This outer lifecycle fence deliberately catches every return from the
     // implementation below, including `?` from prompt refresh and hook paths.
@@ -3690,6 +3751,7 @@ pub(super) async fn run_pipeline(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn boxed_pipeline_inner<'a>(
     session: &'a mut Session,
     event_tx: &'a mpsc::Sender<AgentEvent>,
@@ -3698,6 +3760,7 @@ fn boxed_pipeline_inner<'a>(
     cancel_token: &'a CancellationToken,
     config: &'a AgentLoopConfig,
     state: &'a mut LoopRunState,
+    delivery: &'a mut DeliveryReplies,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = super::super::Result<bool>> + Send + 'a>> {
     Box::pin(run_pipeline_inner(
         session,
@@ -3707,6 +3770,7 @@ fn boxed_pipeline_inner<'a>(
         cancel_token,
         config,
         state,
+        delivery,
     ))
 }
 
@@ -3718,6 +3782,7 @@ async fn run_pipeline_inner(
     cancel_token: &CancellationToken,
     config: &AgentLoopConfig,
     state: &mut LoopRunState,
+    delivery: &mut DeliveryReplies,
 ) -> super::super::Result<bool> {
     if config.run_budget.max_rounds == Some(0) {
         return Err(AgentError::Budget(
@@ -3731,6 +3796,8 @@ async fn run_pipeline_inner(
     let supervisor_inherited_wait = session
         .supervisor_incarnation_id()
         .and_then(|_| state.runtime_state.waiting_for_children.clone());
+    let opening_human_input =
+        session.supervisor_incarnation_id().is_some() && opening_has_human_input(session);
     let ordinary_root = SessionCallerReference::from(&*session).is_ordinary_root();
     let mut sent_complete = false;
     let mut turn_counter: u32 = 0;
@@ -3932,6 +3999,8 @@ async fn run_pipeline_inner(
                     || input.wrapper.as_deref() == Some("root_chat_turn_v1")
             })
         });
+        let delivery_opening = turn_counter == 0 && !opening_human_input && !fresh_human_input;
+        delivery.observe_admission(session, delivery_opening, &admitted_messages);
         if split_request.is_some() && fresh_human_input {
             return Err(AgentError::LLMNonRetryable(
                 "output-limit task recovery stopped after new user input; confirmed progress is in the session".into(),
@@ -4137,6 +4206,7 @@ async fn run_pipeline_inner(
                 }),
                 standalone_discovery,
                 round_cap_summary: max_rounds_summary_used,
+                private_delivery_reply: delivery.private_reply,
                 immediate_update: (attempt == 1
                     && split_recovery.is_none()
                     && output_limit_recovery.is_none()
@@ -4277,7 +4347,10 @@ async fn run_pipeline_inner(
                                         provenance: &prompt_memory_exposure,
                                     },
                                 ),
-                                None,
+                                delivery.private_reply.then_some(RoundRecoveryPolicy {
+                                    private_delivery_reply: true,
+                                    ..Default::default()
+                                }),
                             )
                             .await
                             {
@@ -4412,7 +4485,7 @@ async fn run_pipeline_inner(
             };
 
             // --- Handle LLM output ---
-            let stream_output = llm_output.stream_output;
+            let mut stream_output = llm_output.stream_output;
             // Capture before any field is moved out of `stream_output` below.
             round_had_tool_calls = round_counts_as_progress(
                 &stream_output.tool_calls,
@@ -4421,22 +4494,42 @@ async fn run_pipeline_inner(
             // Every successful provider call is billed, including an explicit
             // activation attempt that the fail-closed guard rejects below.
             round_activity.absorb_attempt(&stream_output, llm_output.attempt_usage);
+            let private_draft = if delivery.private_reply {
+                // Keep the provider's tool calls and native tool transcript.
+                // The public reply comes from the admitted Worker report.
+                let draft = stream_output.tool_calls.is_empty().then(|| {
+                    (
+                        std::mem::take(&mut stream_output.content),
+                        std::mem::take(&mut stream_output.reasoning_content),
+                        stream_output.reasoning_signature.take(),
+                    )
+                });
+                stream_output.content.clear();
+                stream_output.reasoning_content.clear();
+                stream_output.reasoning_signature = None;
+                stream_output.visible_message = None;
+                draft
+            } else {
+                None
+            };
             if max_rounds_summary_used {
                 // A provider may disregard the empty catalog. Don't persist
                 // its tool calls or native items as unpaired transcript actions.
-                let content = if llm_output.terminal_validation_error.is_some()
-                    || stream_output.content.trim().is_empty()
-                {
-                    "The round limit was reached before a complete progress summary was available. \
-                     Work completed so far remains available.".into()
-                } else {
-                    stream_output.content
-                };
-                let message = Message::assistant(content, None);
-                let answer_id = message.id.clone();
-                publish_buffered_message(event_tx, &message).await;
-                session.add_message(message);
-                record_root_final_message_candidate(session, config, &answer_id);
+                if !delivery.private_reply {
+                    let content = if llm_output.terminal_validation_error.is_some()
+                        || stream_output.content.trim().is_empty()
+                    {
+                        "The round limit was reached before a complete progress summary was available. \
+                         Work completed so far remains available.".into()
+                    } else {
+                        stream_output.content
+                    };
+                    let message = Message::assistant(content, None);
+                    let answer_id = message.id.clone();
+                    publish_buffered_message(event_tx, &message).await;
+                    session.add_message(message);
+                    record_root_final_message_candidate(session, config, &answer_id);
+                }
                 record_no_tool_calls_round_completed(
                     state.metrics_collector.as_ref(), &round_id, &state.session_id,
                     session, round_activity.token_usage(),
@@ -4713,7 +4806,9 @@ async fn run_pipeline_inner(
                             .is_some_and(|wait| {
                                 state.runtime_state.waiting_for_children.as_ref() == Some(wait)
                             });
-                        if inherited_untagged_wait || supervisor_reasoning_reply {
+                        if (inherited_untagged_wait || supervisor_reasoning_reply)
+                            && !delivery.private_reply
+                        {
                             // This safety-net wait can also survive a real user
                             // input. Keep its answer as an intermediate message
                             // while the remaining children still prevent Complete.
@@ -4790,6 +4885,11 @@ async fn run_pipeline_inner(
                 // only runs once Gold decides to STOP, so a premature terminal
                 // (goal not met) loops on a continuation without spending a
                 // guardian review on incomplete work (issue #343).
+                if let Some((content, reasoning, signature)) = private_draft {
+                    stream_output.content = content;
+                    stream_output.reasoning_content = reasoning;
+                    stream_output.reasoning_signature = signature;
+                }
                 let reasoning = (!stream_output.reasoning_content.trim().is_empty())
                     .then_some(stream_output.reasoning_content);
                 let reasoning_signature = reasoning
@@ -4808,6 +4908,7 @@ async fn run_pipeline_inner(
                 match handle_no_tool_calls_with_native(
                     stream_output.content,
                     stream_output.visible_message,
+                    delivery.private_reply,
                     reasoning,
                     reasoning_signature,
                     llm_output.prompt_tokens,
@@ -4834,7 +4935,7 @@ async fn run_pipeline_inner(
                     cancel_token,
                     no_tool_call_continuation_streak
                         >= MAX_NO_TOOL_CALL_CONTINUATIONS - 1,
-                    (ordinary_root && state.task_context.is_some())
+                    (delivery.pending() || (ordinary_root && state.task_context.is_some()))
                         .then_some(&mut state.terminal_usage_after_task),
                 )
                 .await
@@ -4959,6 +5060,7 @@ async fn run_pipeline_inner(
                 }
             };
 
+            delivery.observe_tool_batch(session.messages.get(before_tool..).unwrap_or_default());
             match handler_result {
                 Ok(outcome) => {
                     if let Some(attempt) = activation_attempt.as_ref() {
@@ -5329,7 +5431,7 @@ async fn run_pipeline_inner(
             if !super::defers_terminal_complete(config) {
                 let usage = round_activity.token_usage();
                 let usage = to_event_token_usage(usage.prompt_tokens, usage.completion_tokens);
-                if ordinary_root && state.task_context.is_some() {
+                if delivery.pending() || (ordinary_root && state.task_context.is_some()) {
                     state.terminal_usage_after_task = Some(usage);
                 } else {
                     let _ = event_tx.send(AgentEvent::Complete { usage }).await;
@@ -5755,7 +5857,8 @@ mod tests {
                 tools.clone(),
                 &cancel,
                 &config,
-                &mut state
+                &mut state,
+                &mut super::DeliveryReplies::default(),
             )
             .await
             .unwrap());
@@ -7724,6 +7827,129 @@ mod tests {
         assert_eq!(
             validated_sticky_fallback_loaded_tool_names(&resumed, &tools),
             vec!["ReadArchive"]
+        );
+    }
+
+    #[tokio::test]
+    async fn sticky_compression_tool_requires_discovery_after_compaction() {
+        use super::projected_sticky_fallback_results;
+        use crate::runtime::runner::round_lifecycle::{
+            request_tool_schemas_for_loading_mode, select_request_tool_schemas,
+        };
+        use bamboo_compression::compression_tooling::{
+            apply_compression_plan, build_message_summary_candidate_plan_with_fixed_tokens,
+            finalize_compression_candidate_plan,
+        };
+        use bamboo_domain::CompressionTriggerType;
+        use bamboo_llm::provider::RequestToolSelection;
+
+        let tools = [
+            loading_test_schema_with_description(
+                "compact_context",
+                "Compress conversation context",
+            ),
+            loading_test_schema_with_description("Glob", "Match repository paths"),
+        ];
+        let mode = CapabilityLoadingMode::StickyFallback;
+        let config = AgentLoopConfig::default();
+        let model = "chat-model";
+        let mut session = Session::new("compact-discovery", model);
+        session.add_message(Message::user("Earlier request to review the code."));
+        session.add_message(Message::assistant("The tests passed.", None));
+        session.add_message(Message::user("Continue with the next step."));
+        for (call_id, arguments) in [
+            ("load-compact", r#"{"query":"compact_context","limit":1}"#),
+            ("load-glob", r#"{"query":"Glob","limit":1}"#),
+        ] {
+            commit_sticky_fallback_discovery_round(
+                stream_output_with_tool_call(activation_call(
+                    call_id,
+                    bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME,
+                    arguments,
+                )),
+                &mut session,
+                &config,
+                &tools,
+            )
+            .await
+            .unwrap();
+        }
+        let original_discovery = session.messages[4].clone();
+        assert!(effective_callable_set_for_round(&session, &tools, mode)
+            .contains_execution_name("compact_context"));
+
+        let candidate = build_message_summary_candidate_plan_with_fixed_tokens(
+            &session,
+            model,
+            None,
+            0.20,
+            CompressionTriggerType::Manual,
+            0,
+        )
+        .unwrap();
+        let plan = finalize_compression_candidate_plan(&session, candidate, "Tests passed.".into())
+            .unwrap();
+        assert!(apply_compression_plan(&mut session, plan) > 0);
+        let mut session: Session =
+            serde_json::from_value(serde_json::to_value(&session).unwrap()).unwrap();
+        let callable = effective_callable_set_for_round(&session, &tools, mode);
+        assert!(callable.contains_execution_name("Glob"));
+        assert_eq!(callable.resolve_callable_reference("compact_context"), None);
+
+        let wire = request_tool_schemas_for_loading_mode(&session, &tools, mode, true);
+        assert!(wire.iter().any(|schema| schema.function.name == "Glob"));
+        assert!(!wire
+            .iter()
+            .any(|schema| schema.function.name == "compact_context"));
+        let projected = projected_sticky_fallback_results(&session, &tools, &wire, mode);
+        let (original, replacement) = &projected[&original_discovery.id];
+        assert_eq!(original, &original_discovery.content);
+        assert!(!replacement.contains("compact_context"));
+        assert_eq!(session.messages[4].content, original_discovery.content);
+
+        let legacy = select_request_tool_schemas(
+            &session,
+            &tools,
+            &RequestToolSelection::Automatic,
+            CapabilityLoadingMode::LegacyFullCatalog,
+        )
+        .unwrap();
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0].function.name, "Glob");
+        let named = RequestToolSelection::Named {
+            names: vec!["compact_context".into(), "Glob".into()],
+            required: false,
+        };
+        assert_eq!(
+            select_request_tool_schemas(
+                &session,
+                &tools,
+                &named,
+                CapabilityLoadingMode::LegacyFullCatalog
+            )
+            .unwrap()
+            .len(),
+            2,
+        );
+
+        commit_sticky_fallback_discovery_round(
+            stream_output_with_tool_call(activation_call(
+                "reload-compact",
+                bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME,
+                r#"{"query":"compact_context","limit":1}"#,
+            )),
+            &mut session,
+            &config,
+            &tools,
+        )
+        .await
+        .unwrap();
+        assert!(effective_callable_set_for_round(&session, &tools, mode)
+            .contains_execution_name("compact_context"));
+        assert!(
+            request_tool_schemas_for_loading_mode(&session, &tools, mode, true)
+                .iter()
+                .any(|schema| schema.function.name == "compact_context")
         );
     }
 
@@ -14902,7 +15128,6 @@ mod tests {
                 // No compression model -> mid-turn compression short-circuits, so
                 // the healthy path is exercised without any auxiliary LLM call.
                 compression_model_name: None,
-                compression_model_provider: None,
                 tool_schemas: &tool_schemas,
                 effective_callable_set: &effective_callable_set,
             }),

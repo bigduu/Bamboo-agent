@@ -3,9 +3,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use bamboo_agent_core::Session;
+use bamboo_agent_core::{AgentEvent, Session};
 use chrono::{DateTime, Utc};
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -215,7 +215,7 @@ impl ChildStartup {
         tokio::spawn(async move { self.notify(&ctx, &job, SETUP_FAILED).await });
     }
 
-    async fn notify(&self, ctx: &SpawnContext, job: &SpawnJob, reason: &'static str) {
+    pub(crate) async fn notify(&self, ctx: &SpawnContext, job: &SpawnJob, reason: &'static str) {
         let storage = ctx.agent.storage();
         let observation = tokio::time::timeout(STARTUP_INSPECTION_LIMIT, async {
             let parent_events = ctx
@@ -258,8 +258,8 @@ impl ChildStartup {
             reason,
             "Child startup needs attention"
         );
-        if let (Some(hook), Some(parent_events)) = (&ctx.child_run_launch_hook, parent_events) {
-            hook.on_child_startup_blocked(job, parent_events, reason);
+        if let Some(parent_events) = parent_events {
+            notify_child_startup_blocked(ctx, job, parent_events, reason);
         }
     }
 
@@ -272,6 +272,25 @@ impl ChildStartup {
                     !cancel.is_cancelled() && *progress.borrow() == NativeTaskStartup::Preparing
                 }
             }
+    }
+}
+
+pub(crate) fn notify_child_startup_blocked(
+    ctx: &SpawnContext,
+    job: &SpawnJob,
+    parent_events: broadcast::Sender<AgentEvent>,
+    reason: &'static str,
+) {
+    if let Some(hook) = &ctx.child_run_launch_hook {
+        let invoked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            hook.on_child_startup_blocked(job, parent_events, reason);
+        }));
+        if invoked.is_err() {
+            tracing::warn!(
+                child_session_id = %job.child_session_id,
+                "Child startup notice hook panicked"
+            );
+        }
     }
 }
 

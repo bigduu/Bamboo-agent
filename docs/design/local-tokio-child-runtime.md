@@ -120,6 +120,12 @@ does not mutate storage or advance its cursor. Lotus accepts both strict wire
 versions, preserves canonical business outcomes, and shows unconfirmed stops
 without offering a forged success or automatic takeover.
 
-The adjacent draft-publication, parent-wait rollback receipt and interrupted
-steering journals tracked by #1328, #1330 and #1331 remain separate work. Their
-current generic action paths are not presented as fixed by this backend.
+When a Child Inbox delivery commits and the parent wait rollback returns an
+error, `SubAgent.send_message` and resident accumulation report the committed
+`message_id` and `inbox_generation` with the actual activation outcome. The
+result includes `parent_wait_cleanup` with status `unconfirmed` and code
+`parent_wait_rollback_failed`. Compact Chat returns the same cleanup fields
+with `delivery_message_id` and its existing `observed_status`.
+
+Exact wait compensation and recovery continue in #1330. Draft publication and
+interrupted steering remain tracked by #1328 and #1331.

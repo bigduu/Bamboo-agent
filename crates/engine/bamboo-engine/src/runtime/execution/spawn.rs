@@ -33,7 +33,7 @@ use super::runner_state::AgentRunner;
 pub type QueueAdmissionCheck = dyn Fn() -> Result<(), String> + Send + Sync;
 
 mod startup;
-pub(crate) use startup::ChildStartup;
+pub(crate) use startup::{notify_child_startup_blocked, ChildStartup};
 
 /// One in-memory queue slot, not an execution grant. Dropping it releases
 /// capacity without publishing a job or Start. The original cancellation gate
@@ -269,6 +269,31 @@ impl NativeTaskLiveness {
     }
 }
 
+pub(crate) const ROOT_CHILD_ADMISSION_LIMIT_MESSAGE: &str =
+    "This Root has reached its native Child admission limit.";
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ChildPreparationError {
+    /// The local admission check refused this attempt before creating an Actor activation.
+    #[error("{}", ROOT_CHILD_ADMISSION_LIMIT_MESSAGE)]
+    RootAdmissionLimit,
+    #[error("{0}")]
+    RequiresRecovery(String),
+}
+
+impl From<String> for ChildPreparationError {
+    fn from(error: String) -> Self {
+        Self::RequiresRecovery(error)
+    }
+}
+
+impl From<&str> for ChildPreparationError {
+    fn from(error: &str) -> Self {
+        Self::RequiresRecovery(error.to_owned())
+    }
+}
+
 /// External child session runtimes emit events and respect the cancel token.
 #[async_trait::async_trait]
 pub trait ExternalChildRunner: Send + Sync {
@@ -376,6 +401,18 @@ pub trait ExternalChildRunner: Send + Sync {
         _cancel: CancellationToken,
     ) -> Result<Option<Arc<dyn RuntimeSessionPersistence>>, String> {
         Ok(None)
+    }
+
+    /// Distinguish an explicitly retryable pre-claim refusal from other preparation errors.
+    async fn try_prepare_child_execution(
+        &self,
+        session: &Session,
+        run_id: &str,
+        cancel: CancellationToken,
+    ) -> Result<Option<Arc<dyn RuntimeSessionPersistence>>, ChildPreparationError> {
+        self.prepare_child_execution(session, run_id, cancel)
+            .await
+            .map_err(ChildPreparationError::RequiresRecovery)
     }
 
     /// Roll back a prepared execution whose initial canonical checkpoint failed.

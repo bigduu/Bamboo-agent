@@ -35,7 +35,7 @@ use std::time::Duration;
 
 use actix_web::body::{EitherBody, MessageBody};
 use actix_web::dev::{forward_ready, Service, ServiceRequest, ServiceResponse, Transform};
-use actix_web::http::StatusCode;
+use actix_web::http::{Method, StatusCode};
 use actix_web::{Error, HttpResponse, ResponseError};
 use futures::future::LocalBoxFuture;
 use governor::clock::{Clock, DefaultClock};
@@ -224,6 +224,7 @@ where
 /// worker thread) — mirrors `actix_governor::GovernorConfig`.
 pub struct RateLimiterConfig<K: KeyExtractor> {
     limiter: Arc<ManagedKeyedLimiter<K::Key>>,
+    frontend_asset_limiter: Option<Arc<ManagedKeyedLimiter<K::Key>>>,
     key_extractor: K,
 }
 
@@ -231,6 +232,7 @@ impl<K: KeyExtractor> Clone for RateLimiterConfig<K> {
     fn clone(&self) -> Self {
         Self {
             limiter: self.limiter.clone(),
+            frontend_asset_limiter: self.frontend_asset_limiter.clone(),
             key_extractor: self.key_extractor.clone(),
         }
     }
@@ -255,14 +257,22 @@ impl<K: KeyExtractor> RateLimiterConfig<K> {
                 GovernorRateLimiter::keyed(quota),
                 KEYED_STATE_CLEANUP_EVERY_REQUESTS,
             )),
+            frontend_asset_limiter: None,
             key_extractor,
         }
+    }
+
+    pub(crate) fn with_frontend_asset_quota(mut self, period: Duration, burst_size: u32) -> Self {
+        self.frontend_asset_limiter =
+            Some(Self::new(period, burst_size, self.key_extractor.clone()).limiter);
+        self
     }
 }
 
 /// Rate-limiting middleware factory — mirrors `actix_governor::Governor`.
 pub struct RateLimit<K: KeyExtractor> {
     limiter: Arc<ManagedKeyedLimiter<K::Key>>,
+    frontend_asset_limiter: Option<Arc<ManagedKeyedLimiter<K::Key>>>,
     key_extractor: K,
 }
 
@@ -271,6 +281,7 @@ impl<K: KeyExtractor> RateLimit<K> {
     pub fn new(config: &RateLimiterConfig<K>) -> Self {
         Self {
             limiter: config.limiter.clone(),
+            frontend_asset_limiter: config.frontend_asset_limiter.clone(),
             key_extractor: config.key_extractor.clone(),
         }
     }
@@ -292,6 +303,7 @@ where
         ready(Ok(RateLimitMiddleware {
             service: Rc::new(service),
             limiter: self.limiter.clone(),
+            frontend_asset_limiter: self.frontend_asset_limiter.clone(),
             key_extractor: self.key_extractor.clone(),
         }))
     }
@@ -300,6 +312,7 @@ where
 pub struct RateLimitMiddleware<S, K: KeyExtractor> {
     service: Rc<S>,
     limiter: Arc<ManagedKeyedLimiter<K::Key>>,
+    frontend_asset_limiter: Option<Arc<ManagedKeyedLimiter<K::Key>>>,
     key_extractor: K,
 }
 
@@ -326,13 +339,22 @@ where
             }
         };
 
-        match self.limiter.check_key(&key) {
+        let limiter = if matches!(*req.method(), Method::GET | Method::HEAD)
+            && req.path().starts_with("/assets/")
+        {
+            self.frontend_asset_limiter
+                .as_ref()
+                .unwrap_or(&self.limiter)
+        } else {
+            &self.limiter
+        };
+        match limiter.check_key(&key) {
             Ok(_) => {
                 let fut = self.service.call(req);
                 Box::pin(async move { fut.await.map(|res| res.map_into_left_body()) })
             }
             Err(negative) => {
-                let wait_time = negative.wait_time_from(self.limiter.now()).as_secs();
+                let wait_time = negative.wait_time_from(limiter.now()).as_secs();
                 let mut response = crate::error::json_error(
                     StatusCode::TOO_MANY_REQUESTS,
                     format!("Too many requests, retry in {wait_time}s"),

@@ -229,6 +229,10 @@ clap_complete = "4"
 # Process management
 sysinfo = "0.40"
 libc = "0.2"
+tempfile = "3"
+
+# Hidden terminal input for the standalone access-password setup.
+crossterm = { version = "0.29", default-features = false, features = ["events", "windows"] }
 
 # Database
 rusqlite = { version = "0.41", features = ["bundled", "chrono"] }
@@ -249,7 +253,6 @@ ticket-runtime-fixtures = ["bamboo-server/ticket-runtime-fixtures"]
 
 [dev-dependencies]
 async-trait = "0.1"
-tempfile = "3"
 wiremock = "0.6"
 tokio-test = "0.4"
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect"] }
@@ -269,7 +272,7 @@ bamboo-notification = { path = "crates/infra/bamboo-notification" }
 bamboo-projects = { path = "crates/infra/bamboo-projects" }
 
 [profile.release]
-opt-level = 3
+opt-level = "s"
 lto = "off"
 
 # Analytics is outside bamboo-agent's published closure. This source-audited

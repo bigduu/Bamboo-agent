@@ -15,8 +15,8 @@ pub use bamboo_tools::tools::loop_control::LoopControlRequest;
 
 use super::config::AgentLoopConfig;
 use super::counted_loop::{
-    self, CountedLoopConfig, LoopState, LoopStatus, MAX_LOOP_ITERATIONS, MAX_LOOP_PROMPT_BYTES,
-    MAX_LOOP_ROUNDS,
+    self, CountedLoopConfig, LoopState, LoopStatus, TaskListStop, WorkspaceFileStop,
+    MAX_LOOP_ITERATIONS, MAX_LOOP_PROMPT_BYTES, MAX_LOOP_ROUNDS,
 };
 
 pub(crate) mod output_limits;
@@ -328,6 +328,10 @@ pub struct LoopStatusSnapshot {
     pub max_total_rounds: u32,
     pub remaining_iterations: u32,
     pub remaining_rounds: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_list_stop: Option<TaskListStop>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_file_stop: Option<WorkspaceFileStop>,
 }
 
 /// Inspect only an already-authorized Session value. This grants no target read,
@@ -361,6 +365,8 @@ pub fn inspect_loop(session: &Session) -> Result<LoopStatusSnapshot, AgentError>
         remaining_rounds: state
             .as_ref()
             .map_or(0, |s| s.max_total_rounds.saturating_sub(s.rounds_started)),
+        task_list_stop: state.as_ref().and_then(|s| s.task_list_stop),
+        workspace_file_stop: state.and_then(|s| s.workspace_file_stop),
     })
 }
 
@@ -658,6 +664,8 @@ fn accept_command_at_boundary(
                     pending_objective: None,
                     operations: Vec::new(),
                 }),
+                task_list_stop: None,
+                workspace_file_stop: None,
             }
         }
         LoopControlRequest::Update {

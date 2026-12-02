@@ -26,6 +26,8 @@ use tokio::sync::{broadcast, RwLock};
 
 use super::{fresh_sync::FreshSyncRegistry, live_retry::LiveRetryBridge, AgentRunner, AgentStatus};
 
+mod git_delivery;
+
 pub(super) struct SupervisedRootRunController {
     pub(super) approval_runtime: super::approval_handoff::ApprovalRuntime,
     pub(super) store: Arc<SessionStoreV2>,
@@ -396,6 +398,20 @@ impl SupervisedRootRunController {
 
 #[async_trait]
 impl SupervisedRootRunPort for SupervisedRootRunController {
+    fn supports_delivery_verification(&self) -> bool {
+        true
+    }
+
+    async fn verify_delivery(
+        &self,
+        caller: &SessionCallerReference,
+        target: &SupervisorCurrentUserTarget,
+        expected_run_id: &str,
+    ) -> Result<ToolResult, ToolError> {
+        self.verify_git_delivery(caller, target, expected_run_id)
+            .await
+    }
+
     async fn decide_approval(
         &self,
         caller: &SessionCallerReference,
@@ -611,7 +627,7 @@ mod tests {
     #[actix_web::test]
     async fn subscribed_creation_retries_converge_and_wake_with_a_short_verified_handoff() {
         super::super::observer_subscriptions::tests::exercise_subscribed_create_handoff(
-            None, false,
+            None, false, false,
         )
         .await;
     }
@@ -621,14 +637,21 @@ mod tests {
         super::super::observer_subscriptions::tests::exercise_subscribed_create_handoff(
             Some(PermissionDecisionKind::AllowOnce),
             false,
+            true,
         )
         .await;
+    }
+
+    #[actix_web::test]
+    async fn subscribed_creation_preserves_the_worker_report_after_supervisor_provider_error() {
+        super::super::observer_subscriptions::tests::exercise_scoped_delivery_when_supervisor_provider_fails().await;
     }
 
     #[actix_web::test]
     async fn subscribed_creation_wakes_supervisor_after_permission_denial() {
         super::super::observer_subscriptions::tests::exercise_subscribed_create_handoff(
             Some(PermissionDecisionKind::DenyOnce),
+            false,
             false,
         )
         .await;
@@ -639,6 +662,7 @@ mod tests {
         super::super::observer_subscriptions::tests::exercise_subscribed_create_handoff(
             Some(PermissionDecisionKind::AllowOnce),
             true,
+            false,
         )
         .await;
     }
@@ -703,6 +727,11 @@ mod tests {
     #[actix_web::test]
     async fn managed_wait_returns_either_exact_recorded_outcome_and_can_read_it_after_restart() {
         super::super::observer_subscriptions::tests::exercise_managed_wait_outcomes().await;
+    }
+
+    #[actix_web::test]
+    async fn managed_git_delivery_checks_the_claimed_revision_instead_of_checkout_files() {
+        super::super::observer_subscriptions::tests::exercise_managed_git_delivery().await;
     }
 
     #[actix_web::test]

@@ -215,7 +215,7 @@ async fn self_control_active_new_or_pending_objective_accepts_exactly_two_future
         assert_eq!(current_terminal_round.objective, "A");
         assert_eq!(current_terminal_round.control, accepted.control);
         assert!(matches!(
-            counted_loop::terminal(&mut h.session, &h.config)
+            counted_loop::terminal(&mut h.session, &h.config, &h.cancel)
                 .await
                 .unwrap(),
             counted_loop::TerminalDecision::Continue
@@ -267,7 +267,7 @@ async fn self_control_active_new_or_pending_objective_accepts_exactly_two_future
         );
         assert_pending_rounds_checkpoint(&h, &admitted_b).await;
         assert!(matches!(
-            counted_loop::terminal(&mut h.session, &h.config)
+            counted_loop::terminal(&mut h.session, &h.config, &h.cancel)
                 .await
                 .unwrap(),
             counted_loop::TerminalDecision::Finalize
@@ -366,7 +366,7 @@ async fn self_control_pre_first_new_or_pending_objective_can_use_one_future_roun
         assert_eq!(h.state(), admitted_b);
         assert_pending_rounds_checkpoint(&h, &admitted_b).await;
         assert!(matches!(
-            counted_loop::terminal(&mut h.session, &h.config)
+            counted_loop::terminal(&mut h.session, &h.config, &h.cancel)
                 .await
                 .unwrap(),
             counted_loop::TerminalDecision::Finalize

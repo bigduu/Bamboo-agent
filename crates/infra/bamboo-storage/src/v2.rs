@@ -37,11 +37,11 @@ use bamboo_domain::ReasoningEffort;
 use bamboo_domain::SessionPresentationMutation;
 use bamboo_domain::{
     is_matching_session_message, Message, MessagePart, ParentQuestion, ParentQuestionResolution,
-    ParentRequest, ParentResolution, ProjectId, Role, RootModeOperationAction,
-    RootModeOperationDecision, RootModeOperationOutcome, RootModeOperationReceipt,
-    RootModeOperationRequest, RootToolAuthorityError, Session, SessionAuthorityIdentity,
-    SessionKind, SessionMessageEnvelope, SupervisorBootstrapReceipt, TaskList, TokenBudgetUsage,
-    DEFAULT_SUPERVISOR_SESSION_ID,
+    ParentRequest, ParentResolution, ProjectId, ProviderTranscriptState, Role,
+    RootModeOperationAction, RootModeOperationDecision, RootModeOperationOutcome,
+    RootModeOperationReceipt, RootModeOperationRequest, RootToolAuthorityError, Session,
+    SessionAuthorityIdentity, SessionKind, SessionMessageEnvelope, SupervisorBootstrapReceipt,
+    TaskList, TokenBudgetUsage, DEFAULT_SUPERVISOR_SESSION_ID,
 };
 
 mod actor_checkpoint_lineage;
@@ -105,6 +105,14 @@ mod compact_main_tests;
 mod conversation_task_undo;
 mod default_actor_context;
 mod host_registry;
+mod idle_child_draft;
+mod provider_transcript_metrics;
+use provider_transcript_metrics::{
+    ProviderTranscriptFootprint, ProviderTranscriptMetrics, SAMPLE_EVERY as TRANSCRIPT_SAMPLE_EVERY,
+};
+pub use provider_transcript_metrics::{
+    ProviderTranscriptMetricDistribution, ProviderTranscriptPersistenceMetricsSnapshot,
+};
 mod recent_history;
 mod root_actor_input;
 #[cfg(test)]
@@ -552,6 +560,7 @@ struct RuntimeTaskFirstWritePause {
 #[derive(Debug, Clone)]
 struct FullSavePause {
     session_id: String,
+    after_main: bool,
     reached: Arc<tokio::sync::Barrier>,
     release: Arc<tokio::sync::Barrier>,
 }
@@ -808,6 +817,8 @@ pub(crate) fn runtime_sidecar_snapshot(session: &Session) -> Session {
         // leading runtime sidecar cannot prove the final Main was committed.
         metadata.supervised_root_outcomes = None;
     }
+    // Workspace bindings share the same Main boundary as the managed inputs.
+    root_actor_input::retain_managed_workspace_bindings(&mut snapshot, None);
     snapshot
 }
 
@@ -846,6 +857,7 @@ fn overlay_runtime_sidecar(main: Session, sidecar: Option<Session>) -> Session {
                 }
             }
             retain_side_chat_clear_epoch(&main, &mut side);
+            root_actor_input::retain_managed_workspace_bindings(&mut side, Some(&main));
             let admission = main
                 .runtime_metadata
                 .as_ref()
@@ -1367,6 +1379,7 @@ pub struct SavePersistenceMetricsSnapshot {
 pub struct SessionPersistenceMetricsSnapshot {
     pub full_save: SavePersistenceMetricsSnapshot,
     pub runtime_save: SavePersistenceMetricsSnapshot,
+    pub provider_transcript: ProviderTranscriptPersistenceMetricsSnapshot,
     pub index_lock_wait: DurationMetricsSnapshot,
     pub index_lock_hold: DurationMetricsSnapshot,
     pub search_index: DurationMetricsSnapshot,
@@ -1457,6 +1470,7 @@ impl SavePersistenceMetrics {
 struct PersistenceMetricsState {
     full_save: SavePersistenceMetrics,
     runtime_save: SavePersistenceMetrics,
+    provider_transcript: ProviderTranscriptMetrics,
     index_lock_wait: DurationMetrics,
     index_lock_hold: DurationMetrics,
     search_index: DurationMetrics,
@@ -1466,6 +1480,7 @@ struct PersistenceMetricsState {
 #[derive(Debug, Default)]
 struct SessionPersistenceMetrics {
     state: std::sync::Mutex<PersistenceMetricsState>,
+    transcript_full_saves: AtomicU64,
     waiting_saves: AtomicUsize,
     active_saves: AtomicUsize,
 }
@@ -1539,6 +1554,23 @@ impl SessionPersistenceMetrics {
         });
     }
 
+    fn record_provider_transcript(&self, transcript: &ProviderTranscriptState) {
+        if transcript.is_empty() {
+            return;
+        }
+        let preceding_saves = self.transcript_full_saves.fetch_add(1, Ordering::Relaxed);
+        if !preceding_saves.is_multiple_of(TRANSCRIPT_SAMPLE_EVERY) {
+            return;
+        }
+        if let Some(footprint) = ProviderTranscriptFootprint::measure(transcript) {
+            self.state
+                .lock()
+                .expect("session persistence metrics lock")
+                .provider_transcript
+                .record(footprint);
+        }
+    }
+
     fn record_index_lock_wait(&self, duration: Duration) {
         self.state
             .lock()
@@ -1580,6 +1612,9 @@ impl SessionPersistenceMetrics {
         SessionPersistenceMetricsSnapshot {
             full_save: state.full_save.snapshot(),
             runtime_save: state.runtime_save.snapshot(),
+            provider_transcript: state
+                .provider_transcript
+                .snapshot(self.transcript_full_saves.load(Ordering::Relaxed)),
             index_lock_wait: state.index_lock_wait.snapshot(),
             index_lock_hold: state.index_lock_hold.snapshot(),
             search_index: state.search_index.snapshot(),
@@ -3121,10 +3156,21 @@ impl SessionStoreV2 {
         &self,
         session_id: &str,
     ) -> (Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>) {
+        self.pause_full_save_at_main_for_test(session_id, false)
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn pause_full_save_at_main_for_test(
+        &self,
+        session_id: &str,
+        after_main: bool,
+    ) -> (Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>) {
         let reached = Arc::new(tokio::sync::Barrier::new(2));
         let release = Arc::new(tokio::sync::Barrier::new(2));
         *self.full_save_pause.lock().expect("full save pause lock") = Some(FullSavePause {
             session_id: session_id.to_string(),
+            after_main,
             reached: reached.clone(),
             release: release.clone(),
         });
@@ -3132,13 +3178,12 @@ impl SessionStoreV2 {
     }
 
     #[cfg(any(test, feature = "test-utils"))]
-    async fn maybe_pause_full_save_before_filesystem_commit(&self, session_id: &str) {
+    async fn maybe_pause_full_save_at_main(&self, session_id: &str, after_main: bool) {
         let pause = {
             let mut configured = self.full_save_pause.lock().expect("full save pause lock");
-            if configured
-                .as_ref()
-                .is_some_and(|pause| pause.session_id == session_id)
-            {
+            if configured.as_ref().is_some_and(|pause| {
+                pause.session_id == session_id && pause.after_main == after_main
+            }) {
                 configured.take()
             } else {
                 None
@@ -8712,6 +8757,10 @@ impl SessionStoreV2 {
             Err(error) => return Err(error),
         };
 
+        root_actor_input::retain_managed_workspace_bindings(
+            &mut normalized,
+            previous_main.as_ref(),
+        );
         if let Some(previous) = previous_main.as_ref() {
             retain_side_chat_clear_epoch(previous, &mut normalized);
             let key = bamboo_domain::session::PACED_LOOP_OUTCOME_METADATA_KEY;
@@ -8806,7 +8855,7 @@ impl SessionStoreV2 {
                     ),
                 )
             })?;
-            let mut outcomes = if let Some(input) = guards.input.clone() {
+            let (mut outcomes, workspace_binding) = if let Some(input) = guards.input.clone() {
                 let durable = durable.clone();
                 let runtime = previous_sidecar.clone();
                 Self::default_writer_job(guards, move || {
@@ -8814,7 +8863,7 @@ impl SessionStoreV2 {
                 })
                 .await?
             } else {
-                durable_outcomes.cloned()
+                (durable_outcomes.cloned(), None)
             };
             if guards.input.is_none() {
                 if let (Some(outcomes), Some(response)) = (
@@ -8847,7 +8896,10 @@ impl SessionStoreV2 {
                     )
                     .map_err(io::Error::other)?;
             }
-            let current = if incoming_outcomes != outcomes.as_ref() || durable_outcomes.is_some() {
+            let current = if incoming_outcomes != outcomes.as_ref()
+                || durable_outcomes.is_some()
+                || workspace_binding.is_some()
+            {
                 let mut current = session.clone();
                 if let Some(durable_outcomes) = durable_outcomes {
                     rebase_supervised_input_transcript(&mut current, durable, durable_outcomes)?;
@@ -8934,6 +8986,12 @@ impl SessionStoreV2 {
                 }
             }
             if let Some(mut current) = current {
+                if let Some(binding) = workspace_binding {
+                    let key = bamboo_domain::session::managed_workspace_binding_key(
+                        &root_actor.owner().fence.run_id,
+                    );
+                    current.metadata.insert(key, binding);
+                }
                 if let Some(outcomes) = outcomes {
                     current
                         .runtime_metadata
@@ -8953,6 +9011,7 @@ impl SessionStoreV2 {
             ));
         }
         let session = canonicalized.as_ref().unwrap_or(session);
+        let persisted_provider_transcript = &session.provider_transcript;
 
         let mut stages = SaveStageDurations::default();
         let serialization_started = Instant::now();
@@ -9041,8 +9100,7 @@ impl SessionStoreV2 {
         // Both buffers were preflighted before this publisher prepared directories.
 
         #[cfg(any(test, feature = "test-utils"))]
-        self.maybe_pause_full_save_before_filesystem_commit(&session.id)
-            .await;
+        self.maybe_pause_full_save_at_main(&session.id, false).await;
 
         let filesystem_started = Instant::now();
         let root_proof_prepared = self
@@ -9079,6 +9137,8 @@ impl SessionStoreV2 {
         }
         self.write_default_bytes(&path, session_bytes, guards)
             .await?;
+        #[cfg(any(test, feature = "test-utils"))]
+        self.maybe_pause_full_save_at_main(&session.id, true).await;
         #[cfg(feature = "test-utils")]
         self.check_full_save_fault(&session.id, true)?;
         if root_proof_prepared {
@@ -9124,6 +9184,8 @@ impl SessionStoreV2 {
         stages.search_enqueue = enqueue_started.elapsed();
         self.publish_recent_history(&path, session).await;
         let index_entry_count = self.index.read().await.sessions.len();
+        self.persistence_metrics
+            .record_provider_transcript(persisted_provider_transcript);
         let total = total_started.elapsed();
         self.persistence_metrics.record_save(
             SaveKind::Full,

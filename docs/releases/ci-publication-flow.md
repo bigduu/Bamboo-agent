@@ -77,6 +77,10 @@ publishing checkout, and builds each required platform binary once. Package the
 locked frontend and managed crates, then publish the original assets with the
 same version and tag. Do not run Unit/E2E or rebuild the frontend here.
 
+The workspace's standard `cargo build --release` uses `opt-level = "s"` to
+optimize executable size and `lto = "off"`. The native release builder uses this
+profile on every target and rejects compiler and profile overrides.
+
 Once the new workflow is installed, dispatch it from protected `dev` with the
 frozen source and the feature PR and CI run that accepted that source:
 
@@ -298,6 +302,25 @@ to finalize the same release with its retained native outputs.
 
 ## Main and consumers
 
+### Compressed GitHub downloads
+
+After protected Dev's original `Publish Crate` succeeds, the compressed-download
+workflow checks the frozen source for `scripts/executable-downloads.py` and
+authenticates the published v3 manifest. It writes one gzip file per native
+executable with the suffix `.gz`, including `.exe.gz` on Windows. Up to three
+workers within the pack job download, compress and verify targets concurrently.
+The job checks that each archive expands to the approved original size and
+SHA-256. After all five pass, it writes `bamboo-executable-downloads-v1.json`
+in canonical target order and retains it with the archives. The manifest
+binds their sizes and hashes to the original Bamboo manifest, version and source.
+
+The protected publisher reuses the retained files and uploads the manifest
+after GitHub reports all five archive identities. Retry its failed jobs in
+the same compressed-download run. The original executable manifest and its
+five raw assets remain the identities consumed by npm, Docker and existing
+Bodhi releases. Historical frozen sources without the producer skip the
+companion workflow.
+
 ### Desktop browser runtime
 
 The desktop runtime consumer listens for the successful original `Publish Crate` workflow on protected Dev. A frozen v3 source with `browser-runtime/desktop.lock.json` opts into native desktop runtime packaging. The consumer authenticates the original executable manifest, packs the runtime for each of the five targets, and retains each archive before publication. The protected `bamboo-release` job verifies the original build outputs and uploads `bamboo-desktop-browser-runtimes-v1.json` after all five archives have been verified at the exact Bamboo release tag. The manifest binds the source and executable manifest SHA-256.
@@ -357,11 +380,16 @@ the unpacked original assets against their approved release identities.
 The `verify` operation packs and verifies all eleven archives without publishing.
 The `stage` and `publish` operations retain the same archives and a receipt
 with their SHA-256 and npm integrity. The upload jobs recheck those archive
-hashes. The publish job first confirms all ten exact platform versions and
-integrities, then publishes the launcher. For an absent version it attempts
-one upload and checks the registry every 15 seconds for up to 30 minutes,
-including when the upload result is uncertain. An existing version must match
-the prepared integrity. A conflict stops publication.
+hashes. Direct OIDC publication restores the archive set once and processes
+the ten platform packages with up to four concurrent workers. Each worker
+checks its package independently. The launcher publishes after all ten exact
+platform versions and integrities pass. Separate releases queue in the
+publication workflow to serialize updates to `latest`.
+
+For an absent version the publisher attempts one upload and checks the
+registry every 15 seconds for up to 30 minutes, including when the upload
+result is uncertain. An existing version must match the prepared integrity.
+A failed platform check fails the job and blocks the launcher.
 
 If the wait expires, inspect the exact public version before retrying. A
 matching public version completes verification and needs no further upload.

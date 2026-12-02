@@ -347,7 +347,26 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // default Engine owner. The stream source changed without adding an additive case.
 // #3389 adds session status and history concurrency regressions to the default
 // Storage owner (packages-0). The five additive contexts and 23 cases are unchanged.
-const FEATURE_SOURCE_SHA256 = "ce237e7c3c56d5726551481ba48ba1b61d7c6f7543b451349b1ca73b344d4339";
+// #2678 records the managed Workspace binding in the default Storage owner.
+// Its parser uses packages-3 and the normal registered tool uses server-app-state.
+// #2673 keeps the managed handoff and scoped reply regressions in their default
+// Orchestration, Engine (packages-3) and Server (server-app-state) owners.
+// #3420 keeps the native admission and config tests in default Engine (packages-3)
+// and Config (packages-4). The additive case ownership is unchanged.
+// #3422 uses default Skills (packages-1) for persisted draft listing and
+// server-handlers for the registered management route.
+// #3424 keeps the tool and Inbox regressions in the default Server
+// server-other owner. The Engine delivery path uses packages-3.
+// #3426 keeps the idle Child publication checks in the default Server
+// server-other owner. The tool-dispatch scope and Storage changes use the
+// existing default package builds and additive case owners.
+// #3428 keeps the transcript sampling cases in default Storage (packages-0).
+// The registered metrics route stays in the default Server server-other owner.
+// #3430 extends a default Engine (packages-3) test to verify the usage
+// journal under its existing debug or explicit token-usage-log gate.
+// #3432 uses the default Engine wire (packages-3) and OpenAI provider
+// regressions (bamboo-llm/packages-2), with unchanged feature selections.
+const FEATURE_SOURCE_SHA256 = "9bcd9ae77507c793b06ff4110d8b4be5f3642f55892bc06c887c7b4348ce86a9";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
