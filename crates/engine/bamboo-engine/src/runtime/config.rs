@@ -1025,6 +1025,8 @@ pub struct AgentLoopConfig {
     /// configuration resolves to the legacy summary behavior.
     pub(crate) context_management: bamboo_config::ContextManagementConfig,
     pub(crate) context_compactions: Option<super::context_compaction::ContextCompactions>,
+    pub(crate) background_message_summaries:
+        Option<super::context_compaction::BackgroundMessageSummaries>,
     /// Most recent automatic summary that timed out during generation or
     /// returned a summary above its archive target. Each Run starts empty.
     pub(crate) automatic_message_summary_no_progress:
@@ -1246,6 +1248,7 @@ impl Default for AgentLoopConfig {
             summary_target_ratio: 0.20,
             context_management: bamboo_config::ContextManagementConfig::default(),
             context_compactions: None,
+            background_message_summaries: None,
             automatic_message_summary_no_progress: Default::default(),
             summary_safe_window_percent: 80,
             summarization_model_name: None,

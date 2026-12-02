@@ -564,6 +564,10 @@ pub struct CompressionEvent {
     pub summarization_reduce_calls: u32,
     #[serde(default)]
     pub summarization_fallback_used: bool,
+    /// Original transcript length for a background message-summary pass.
+    /// Rows appended beyond this boundary were not eligible for this event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_summary_prefix_len: Option<usize>,
     /// Exact active input tokens before a summary-free retrieval-window
     /// boundary. Zero for summary events and legacy data.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
@@ -662,6 +666,7 @@ impl CompressionEvent {
             summarization_map_calls: 0,
             summarization_reduce_calls: 0,
             summarization_fallback_used: false,
+            message_summary_prefix_len: None,
             retrieval_active_tokens_before: 0,
             retrieval_active_message_count_before: 0,
             retrieval_active_state_sha256: None,

@@ -4184,8 +4184,11 @@ fn validate_staged_message_summary_transition(
             "message-summary checkpoint has an invalid archive event",
         ));
     }
-    let archive_ids =
-        bamboo_domain::message_summary_archive_message_ids(expected).map_err(|error| {
+    let prefix_len = event
+        .message_summary_prefix_len
+        .unwrap_or(expected.messages.len());
+    let archive_ids = bamboo_domain::message_summary_archive_prefix_ids(expected, prefix_len)
+        .map_err(|error| {
             invalid_retrieval_window_checkpoint(format!(
                 "message-summary checkpoint blocked: {error}"
             ))
@@ -7983,6 +7986,63 @@ mod tests {
                 validation.expect("the complete pinned batch can stay active");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn message_summary_checkpoint_commits_a_prefix_with_a_new_complete_tool_batch() {
+        use bamboo_domain::Message;
+
+        let (_temp, storage) = make_storage().await;
+        let store = LockedSessionStore::new(storage.clone());
+        let (mut expected, mut staged) = message_summary_fixture("message-summary-prefix");
+        let prefix_len = expected.messages.len();
+        let mut call = expected.messages[2].tool_calls.as_ref().unwrap()[0].clone();
+        call.id = "suffix-tool-call".into();
+        let suffix = [
+            Message::user("New user message after taking the checkpoint"),
+            Message::assistant("New assistant tool call", Some(vec![call])),
+            Message::tool_result("suffix-tool-call", "New tool output to keep verbatim"),
+        ];
+        expected.messages.extend(suffix.clone());
+        staged.messages.extend(suffix.clone());
+        staged.compression_events[0].message_summary_prefix_len = Some(prefix_len);
+
+        let mut split_batch = staged.clone();
+        split_batch.compression_events[0].message_summary_prefix_len = Some(3);
+        assert!(validate_staged_message_summary_transition(&expected, &split_batch).is_err());
+        let mut archived_suffix = staged.clone();
+        archived_suffix.messages[prefix_len].compressed = true;
+        archived_suffix.messages[prefix_len].compressed_by_event_id =
+            Some(staged.compression_events[0].id.clone());
+        assert!(validate_staged_message_summary_transition(&expected, &archived_suffix).is_err());
+        let mut rewritten_suffix = staged.clone();
+        rewritten_suffix
+            .messages
+            .last_mut()
+            .unwrap()
+            .content
+            .clear();
+        assert!(validate_staged_message_summary_transition(&expected, &rewritten_suffix).is_err());
+
+        storage.save_session(&expected).await.unwrap();
+        assert_eq!(
+            store
+                .checkpoint_retrieval_window_and_publish(&expected, &mut staged, |_| {})
+                .await
+                .unwrap(),
+            RetrievalWindowCheckpointOutcome::Committed
+        );
+        let saved = storage.load_session(&expected.id).await.unwrap().unwrap();
+        assert_eq!(
+            saved.compression_events[0].message_summary_prefix_len,
+            Some(prefix_len)
+        );
+        assert_eq!(saved.compression_events[0].messages_compressed, 4);
+        assert!(!saved.messages[prefix_len - 1].compressed);
+        assert_eq!(
+            serde_json::to_value(&saved.messages[prefix_len..]).unwrap(),
+            serde_json::to_value(suffix).unwrap()
+        );
     }
 
     #[tokio::test]

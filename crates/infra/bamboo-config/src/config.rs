@@ -2661,6 +2661,9 @@ pub struct FeatureFlags {
     /// Check a final answer once against this request's recorded tool evidence.
     #[serde(default)]
     pub final_evidence_check: bool,
+    /// Generate message summaries in the background while the main request fits.
+    #[serde(default)]
+    pub async_message_summary: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -81,17 +81,25 @@ pub(crate) async fn resolve_auxiliary_token_budget(
     model_name: &str,
     llm: &dyn LLMProvider,
 ) -> TokenBudget {
-    let model_limits_path = model_limits_path(config);
+    let configured = auxiliary_configured_model_limit(config, model_name).await;
+    resolve_auxiliary_provider_budget(configured.as_ref(), model_name, llm).await
+}
 
-    let configured_limit =
-        resolve_configured_model_limit(config, model_name, &model_limits_path, "auxiliary").await;
+pub(super) async fn auxiliary_configured_model_limit(
+    config: &AgentLoopConfig,
+    model_name: &str,
+) -> Option<ModelLimit> {
+    resolve_configured_model_limit(config, model_name, &model_limits_path(config), "auxiliary")
+        .await
+}
+
+pub(super) async fn resolve_auxiliary_provider_budget(
+    configured: Option<&ModelLimit>,
+    model_name: &str,
+    llm: &dyn LLMProvider,
+) -> TokenBudget {
     let reported = reported_model_limits(llm, model_name).await;
-    resolve_window(
-        configured_limit.as_ref(),
-        reported.as_ref(),
-        WindowMode::Summary,
-    )
-    .budget
+    resolve_window(configured, reported.as_ref(), WindowMode::Summary).budget
 }
 
 /// Return the wire ceiling and verified joint-window allowance for this input.

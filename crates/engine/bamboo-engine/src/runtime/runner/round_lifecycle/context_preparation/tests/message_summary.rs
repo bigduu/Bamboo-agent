@@ -74,6 +74,374 @@ fn automatic_message_summary_session() -> Session {
     session
 }
 
+const BACKGROUND_SUMMARY: &str = "The prior design was verified.";
+
+struct GatedBackgroundSummary {
+    requests: Mutex<Vec<Vec<Message>>>,
+    started: tokio::sync::Notify,
+    dropped: tokio::sync::Notify,
+    release: tokio::sync::Semaphore,
+}
+
+impl Default for GatedBackgroundSummary {
+    fn default() -> Self {
+        Self {
+            requests: Mutex::default(),
+            started: tokio::sync::Notify::new(),
+            dropped: tokio::sync::Notify::new(),
+            release: tokio::sync::Semaphore::new(0),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl LLMProvider for GatedBackgroundSummary {
+    async fn chat_stream(
+        &self,
+        messages: &[Message],
+        _tools: &[ToolSchema],
+        _max_output_tokens: Option<u32>,
+        _model: &str,
+    ) -> bamboo_llm::provider::Result<LLMStream> {
+        struct NotifyOnDrop<'a>(&'a tokio::sync::Notify);
+        impl Drop for NotifyOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.notify_one();
+            }
+        }
+        self.requests.lock().unwrap().push(messages.to_vec());
+        if !messages
+            .iter()
+            .any(|message| message.content.contains("final reduce stage"))
+        {
+            let _notify = NotifyOnDrop(&self.dropped);
+            self.started.notify_one();
+            self.release.acquire().await.unwrap().forget();
+        }
+        Ok(Box::pin(stream::iter([
+            Ok(LLMChunk::Token(BACKGROUND_SUMMARY.into())),
+            Ok(LLMChunk::Done),
+        ])))
+    }
+}
+
+async fn wait_for_background_result(
+    jobs: &crate::runtime::context_compaction::BackgroundMessageSummaries,
+    session: &Session,
+) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !jobs.result_ready(&session.id) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("background summary did not finish");
+}
+
+#[tokio::test]
+async fn background_message_summary_keeps_rounds_running_and_commits_only_its_prefix() {
+    use crate::runtime::runner::round_lifecycle::execute_llm_round;
+    use std::time::Duration;
+
+    let summary = Arc::new(GatedBackgroundSummary::default());
+    let mut config = message_summary_config(summary.clone());
+    let jobs = crate::runtime::context_compaction::BackgroundMessageSummaries::default();
+    let (persistence, checkpoints) = RetrievalCheckpointPersistence::succeeding();
+    config.background_message_summaries = Some(jobs.clone());
+    config.persistence = Some(persistence.clone());
+    let (llm, main_requests) = prompt_capture_llm();
+    let (events, mut received) = mpsc::channel(64);
+    let mut session = message_summary_session();
+    session.messages[1]
+        .content
+        .push_str(&" earlier design evidence".repeat(200));
+    let prefix_len = session.messages.len();
+    let original_prefix = serde_json::to_value(&session.messages).unwrap();
+    let cancel = CancellationToken::new();
+    let id = session.id.clone();
+
+    // This models the low-usage advisory flag from a completed compact_context
+    // call. The provider cannot finish summarizing until the test releases it.
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        execute_llm_round(
+            &mut session,
+            &config,
+            &llm,
+            &events,
+            &cancel,
+            &id,
+            "test-model",
+            &[],
+            None,
+            None,
+            None,
+        ),
+    )
+    .await
+    .expect("the main round waited for background compression")
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), summary.started.notified())
+        .await
+        .expect("the compression model did not receive the checkpoint");
+    assert_eq!(main_requests.lock().unwrap().len(), 1);
+    assert!(session.compression_events.is_empty());
+    assert!(session.force_manual_compression.is_none());
+
+    session.add_message(Message::user("New user message after the checkpoint"));
+    session.add_message(Message::assistant(
+        "New tool call after the checkpoint",
+        Some(vec![ToolCall {
+            id: "later-call".into(),
+            tool_type: "function".into(),
+            function: FunctionCall {
+                name: "later_tool".into(),
+                arguments: "{}".into(),
+            },
+        }]),
+    ));
+    session.add_message(Message::tool_result("later-call", "New raw tool result"));
+    let suffix = serde_json::to_value(&session.messages[prefix_len..]).unwrap();
+
+    // A fresh run uses the Host's same pending-job registry. The foreground
+    // request still sees the original context while the worker is pending.
+    let cancel = CancellationToken::new();
+    let mut config = message_summary_config(summary.clone());
+    config.background_message_summaries = Some(jobs.clone());
+    config.persistence = Some(persistence);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        execute_llm_round(
+            &mut session,
+            &config,
+            &llm,
+            &events,
+            &cancel,
+            &id,
+            "test-model",
+            &[],
+            None,
+            None,
+            None,
+        ),
+    )
+    .await
+    .expect("a later main round waited for the same background job")
+    .unwrap();
+    assert_eq!(summary.requests.lock().unwrap().len(), 1);
+    assert!(session.compression_events.is_empty());
+    assert!(checkpoints
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|state| state.compression_events.is_empty()));
+
+    summary.release.add_permits(1);
+    wait_for_background_result(&jobs, &session).await;
+    execute_llm_round(
+        &mut session,
+        &config,
+        &llm,
+        &events,
+        &cancel,
+        &id,
+        "test-model",
+        &[],
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let summary_requests = summary.requests.lock().unwrap();
+    assert_eq!(summary_requests.len(), 2, "one map/reduce pass");
+    assert!(summary_requests.iter().flatten().all(|message| {
+        !message
+            .content
+            .contains("New user message after the checkpoint")
+            && !message.content.contains("New raw tool result")
+    }));
+    drop(summary_requests);
+    assert_eq!(session.compression_events.len(), 1);
+    assert_eq!(
+        session.compression_events[0].message_summary_prefix_len,
+        Some(prefix_len)
+    );
+    assert_eq!(
+        session.conversation_summary.as_ref().unwrap().content,
+        BACKGROUND_SUMMARY
+    );
+    assert!(
+        !session.messages[prefix_len - 1].compressed,
+        "the checkpoint's user anchor stays active"
+    );
+    assert_eq!(
+        serde_json::to_value(&session.messages[prefix_len..]).unwrap(),
+        suffix
+    );
+    let mut raw = session.messages[..prefix_len].to_vec();
+    for message in &mut raw {
+        message.compressed = false;
+        message.compressed_by_event_id = None;
+    }
+    assert_eq!(serde_json::to_value(raw).unwrap(), original_prefix);
+    let captured = main_requests.lock().unwrap();
+    assert_eq!(captured.len(), 3);
+    assert!(captured[1]
+        .iter()
+        .any(|message| message.content.contains("OLDER_USER_PROSE")));
+    assert!(captured[2]
+        .iter()
+        .any(|message| message.content.contains(BACKGROUND_SUMMARY)));
+    assert!(captured[2]
+        .iter()
+        .any(|message| message.content == "New raw tool result"));
+    assert!(!captured[2]
+        .iter()
+        .any(|message| message.content.contains("OLDER_USER_PROSE")));
+    let receipts = std::iter::from_fn(|| received.try_recv().ok())
+        .filter(|event| matches!(event, AgentEvent::ContextSummarized { .. }))
+        .count();
+    assert_eq!(receipts, 1);
+}
+
+#[tokio::test]
+async fn background_message_summary_discards_a_rewritten_prefix() {
+    let summary = Arc::new(GatedBackgroundSummary::default());
+    let mut config = message_summary_config(summary.clone());
+    let jobs = crate::runtime::context_compaction::BackgroundMessageSummaries::default();
+    config.background_message_summaries = Some(jobs.clone());
+    let (persistence, checkpoints) = RetrievalCheckpointPersistence::succeeding();
+    config.persistence = Some(persistence);
+    let mut session = automatic_message_summary_session();
+    let id = session.id.clone();
+    let llm = noop_llm();
+    prepare_round_context(&mut session, &config, "test-model", &id, &[], &llm, None)
+        .await
+        .unwrap();
+
+    session.messages[1].never_compress = true;
+    session.add_message(Message::user("Later request"));
+    let before = archive_state(&session);
+    summary.release.add_permits(1);
+    wait_for_background_result(&jobs, &session).await;
+    prepare_round_context(&mut session, &config, "test-model", &id, &[], &llm, None)
+        .await
+        .unwrap();
+    assert_eq!(archive_state(&session), before);
+    assert!(session.conversation_summary.is_none());
+    assert!(session.compression_events.is_empty());
+    assert!(checkpoints
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|state| state.compression_events.is_empty()));
+    assert_eq!(
+        summary.requests.lock().unwrap().len(),
+        2,
+        "one map/reduce pass"
+    );
+}
+
+#[tokio::test]
+async fn stopping_the_originating_run_cancels_background_message_summary() {
+    use std::time::Duration;
+
+    let summary = Arc::new(GatedBackgroundSummary::default());
+    let mut config = message_summary_config(summary.clone());
+    config.background_message_summaries = Some(Default::default());
+    config.persistence = Some(RetrievalCheckpointPersistence::succeeding().0);
+    let mut session = message_summary_session();
+    let id = session.id.clone();
+    let archive = archive_state(&session);
+    let llm = noop_llm();
+    let (events, _received) = mpsc::channel(32);
+    let cancel = CancellationToken::new();
+    prepare_round_context(
+        &mut session,
+        &config,
+        "test-model",
+        &id,
+        &[],
+        &llm,
+        Some((&events, &cancel)),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), summary.started.notified())
+        .await
+        .unwrap();
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(5), summary.dropped.notified())
+        .await
+        .expect("the auxiliary provider call outlived its cancelled turn");
+
+    prepare_round_context(&mut session, &config, "test-model", &id, &[], &llm, None)
+        .await
+        .unwrap();
+    assert_eq!(archive_state(&session), archive);
+    assert!(session.compression_events.is_empty());
+    assert!(session.conversation_summary.is_none());
+    assert_eq!(summary.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn background_message_summary_yields_to_blocking_recovery_without_headroom() {
+    use std::time::Duration;
+
+    let summary = Arc::new(GatedBackgroundSummary::default());
+    let mut config = message_summary_config(summary.clone());
+    config.background_message_summaries = Some(Default::default());
+    config.persistence = Some(RetrievalCheckpointPersistence::succeeding().0);
+    let mut session = message_summary_session();
+    let id = session.id.clone();
+    let llm = noop_llm();
+    prepare_round_context(&mut session, &config, "test-model", &id, &[], &llm, None)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), summary.started.notified())
+        .await
+        .unwrap();
+    // A completed tool result exhausts the measured input budget. It must be
+    // included in the blocking recovery, outside the original checkpoint.
+    let mut call = session.messages[2].tool_calls.as_ref().unwrap()[0].clone();
+    call.id = "overflow-call".into();
+    session.add_message(Message::assistant("Later investigation", Some(vec![call])));
+    session.add_message(Message::tool_result(
+        "overflow-call",
+        "detail ".repeat(35_000),
+    ));
+    {
+        let prepare =
+            prepare_round_context(&mut session, &config, "test-model", &id, &[], &llm, None);
+        tokio::pin!(prepare);
+        tokio::select! {
+            outcome = &mut prepare => panic!("hard pressure did not block for recovery: {outcome:?}"),
+            started = tokio::time::timeout(Duration::from_secs(5), summary.started.notified()) => {
+                started.expect("no summary request from the blocking recovery");
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(5), summary.dropped.notified())
+            .await
+            .expect("the old background provider request was not dropped");
+        summary.release.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(5), &mut prepare)
+            .await
+            .expect("the blocking summary did not finish")
+            .unwrap();
+    }
+    assert_eq!(
+        summary.requests.lock().unwrap().len(),
+        3,
+        "one cancelled map and one complete pass"
+    );
+    assert_eq!(session.compression_events.len(), 1);
+    assert!(session.compression_events[0]
+        .message_summary_prefix_len
+        .is_none());
+    assert!(session.messages.last().unwrap().compressed);
+}
+
 struct OversizedCompletedSummary {
     requests: Arc<AtomicUsize>,
     oversized: std::sync::atomic::AtomicBool,

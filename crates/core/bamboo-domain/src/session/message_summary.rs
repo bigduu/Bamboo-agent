@@ -32,7 +32,10 @@ fn is_new_user_request(message: &Message) -> bool {
 pub fn validate_message_summary_tool_protocol(
     session: &Session,
 ) -> Result<(), MessageSummaryToolProtocolError> {
-    pinned_tool_batch_rows(session).map(|_| ())
+    if message_summary_tool_work_pending(session) {
+        return Err(MessageSummaryToolProtocolError::PendingResults);
+    }
+    pinned_tool_batch_rows(&session.messages).map(|_| ())
 }
 
 /// Derive the exact eligible archive set for planning and durable commit.
@@ -41,9 +44,31 @@ pub fn validate_message_summary_tool_protocol(
 pub fn message_summary_archive_message_ids(
     session: &Session,
 ) -> Result<HashSet<&str>, MessageSummaryToolProtocolError> {
-    let pinned_rows = pinned_tool_batch_rows(session)?;
-    let latest_user = session
+    message_summary_archive_prefix_ids(session, session.messages.len())
+}
+
+/// Select the eligible rows using the user anchor and complete tool batches
+/// as they stood at the checkpoint. Appended rows are retained in full.
+pub fn message_summary_archive_prefix_ids(
+    session: &Session,
+    prefix_len: usize,
+) -> Result<HashSet<&str>, MessageSummaryToolProtocolError> {
+    use MessageSummaryToolProtocolError::{Invalid, PendingResults};
+
+    if message_summary_tool_work_pending(session) {
+        return Err(PendingResults);
+    }
+    let (prefix, suffix) = session
         .messages
+        .split_at_checked(prefix_len)
+        .ok_or(Invalid("the summary checkpoint exceeds the message array"))?;
+    let pinned_rows = pinned_tool_batch_rows(prefix)?;
+    if !suffix.is_empty() {
+        // The prefix must end after all calls in its last tool batch. A
+        // result appended after a call in the prefix cannot cross this cut.
+        pinned_tool_batch_rows(suffix)?;
+    }
+    let latest_user = prefix
         .iter()
         .rposition(|message| !message.compressed && message.role == Role::User);
     let mut archive = HashSet::new();
@@ -52,7 +77,8 @@ pub fn message_summary_archive_message_ids(
         if message.compressed {
             continue;
         }
-        let ids = if message.role == Role::System
+        let ids = if index >= prefix_len
+            || message.role == Role::System
             || Some(index) == latest_user
             || pinned_rows.contains(&index)
             || (message.never_compress && !is_post_compaction_recovery(message))
@@ -77,25 +103,18 @@ pub fn is_post_compaction_recovery(message: &Message) -> bool {
 }
 
 fn pinned_tool_batch_rows(
-    session: &Session,
+    messages: &[Message],
 ) -> Result<HashSet<usize>, MessageSummaryToolProtocolError> {
     use MessageSummaryToolProtocolError::{Invalid, PendingResults};
 
-    if message_summary_tool_work_pending(session) {
-        return Err(PendingResults);
-    }
-    let latest_request = session
-        .messages
+    let latest_request = messages
         .iter()
         .rposition(|message| !message.compressed && is_new_user_request(message));
     let mut pending_calls = HashSet::new();
     let mut batch = Vec::new();
     let mut pinned_rows = HashSet::new();
-    let batch_is_pinned = |rows: &[usize]| {
-        rows.iter()
-            .any(|&index| session.messages[index].never_compress)
-    };
-    for (index, message) in session.messages.iter().enumerate() {
+    let batch_is_pinned = |rows: &[usize]| rows.iter().any(|&index| messages[index].never_compress);
+    for (index, message) in messages.iter().enumerate() {
         if message.compressed {
             continue;
         }
