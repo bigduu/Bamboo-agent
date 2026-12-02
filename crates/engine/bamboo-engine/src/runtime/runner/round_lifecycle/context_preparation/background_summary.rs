@@ -158,6 +158,7 @@ pub(super) async fn adopt(
         llm,
         budget,
         counter,
+        None,
     );
     let (projected_tokens, prepared) = match await_summary_step(projection, cancel, None).await {
         Ok(Ok(projection)) => projection,

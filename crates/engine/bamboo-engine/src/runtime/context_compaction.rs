@@ -238,6 +238,10 @@ impl AutomaticMessageSummaryAttempt {
 
 pub(crate) enum AutomaticMessageSummaryNoProgress {
     AboveTarget(AutomaticMessageSummaryAttempt),
+    ProviderRequestAboveTarget {
+        summary: AutomaticMessageSummaryAttempt,
+        projection: AutomaticMessageSummaryAttempt,
+    },
     TimedOut(AutomaticMessageSummaryAttempt),
 }
 
