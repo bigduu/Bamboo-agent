@@ -169,7 +169,7 @@ pub async fn run(command: TicketCommands) -> anyhow::Result<()> {
             operation_id,
         } => migration_plan(&data_dir, &destination, &operation_id).await?,
         TicketCommands::Migrate { data_dir, request } => {
-            let bytes = fs::read(request)?;
+            let bytes = tokio::fs::read(request).await?;
             ensure!(bytes.len() <= 32 * 1024, "migration request exceeds budget");
             migrate(&data_dir, &serde_json::from_slice(&bytes)?).await?
         }
