@@ -3,6 +3,7 @@ use bamboo_agent_core::{Tool, ToolClass, ToolCtx, ToolError, ToolOutcome, ToolRe
 use globset::{GlobBuilder, GlobSetBuilder};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
+use tokio_util::sync::CancellationToken;
 
 use super::{parameter_schema, search_traversal, workspace_state};
 
@@ -49,51 +50,13 @@ impl GlobTool {
     }
 }
 
-impl Default for GlobTool {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[async_trait]
-impl Tool for GlobTool {
-    fn name(&self) -> &str {
-        "Glob"
-    }
-
-    fn description(&self) -> &str {
-        "Fast file pattern matching tool. Directory searches respect repository .gitignore rules, including parent rules up to the Git root; non-repository searches do not apply ignore rules. Hidden files remain visible; global Git ignores, .ignore and .git/info/exclude are not applied. Use it to find candidate files before deeper Read or Grep steps. Avoid unbounded root patterns without narrowing path or pattern."
-    }
-
-    fn classify(&self, _args: &serde_json::Value) -> ToolClass {
-        ToolClass::READONLY_PARALLEL
-    }
-
-    fn parameters_schema(&self) -> serde_json::Value {
-        parameter_schema::for_arguments::<GlobArgs>()
-    }
-
-    async fn invoke(
-        &self,
-        args: serde_json::Value,
-        ctx: ToolCtx,
+impl GlobTool {
+    fn scan(
+        parsed: GlobArgs,
+        session_id: Option<&str>,
+        cancel: &CancellationToken,
     ) -> Result<ToolOutcome, ToolError> {
-        let parsed: GlobArgs = serde_json::from_value(args)
-            .map_err(|e| ToolError::InvalidArguments(format!("Invalid Glob args: {}", e)))?;
-
-        if parsed.include_ignored && parsed.path.is_none() {
-            return Err(ToolError::InvalidArguments(
-                "include_ignored requires an explicit path.".to_string(),
-            ));
-        }
-
-        if parsed.path.is_none() && Self::is_unbounded_pattern(&parsed.pattern) {
-            return Err(ToolError::InvalidArguments(
-                SEARCH_SCOPE_TOO_BROAD_ERROR.to_string(),
-            ));
-        }
-
-        let default_root = workspace_state::workspace_or_process_cwd(ctx.session_id());
+        let default_root = workspace_state::workspace_or_process_cwd(session_id);
         let root = parsed
             .path
             .as_ref()
@@ -107,7 +70,7 @@ impl Tool for GlobTool {
             })
             .unwrap_or(default_root);
 
-        if !root.exists() || !root.is_dir() {
+        if !root.is_dir() {
             return Err(ToolError::Execution(format!(
                 "Search path is not a directory: {}",
                 root.display()
@@ -134,9 +97,11 @@ impl Tool for GlobTool {
         let mut scanned_files = 0usize;
         let mut scan_truncated = false;
 
-        for entry in
-            search_traversal::walk(&root, parsed.include_ignored).filter_map(|entry| entry.ok())
-        {
+        for entry in search_traversal::walk(&root, parsed.include_ignored) {
+            if cancel.is_cancelled() {
+                break;
+            }
+            let Ok(entry) = entry else { continue };
             if !entry.file_type().is_some_and(|kind| kind.is_file()) {
                 continue;
             }
@@ -197,6 +162,66 @@ impl Tool for GlobTool {
     }
 }
 
+impl Default for GlobTool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl Tool for GlobTool {
+    fn name(&self) -> &str {
+        "Glob"
+    }
+
+    fn description(&self) -> &str {
+        "Fast file pattern matching tool. Directory searches respect repository .gitignore rules, including parent rules up to the Git root; non-repository searches do not apply ignore rules. Hidden files remain visible; global Git ignores, .ignore and .git/info/exclude are not applied. Use it to find candidate files before deeper Read or Grep steps. Avoid unbounded root patterns without narrowing path or pattern."
+    }
+
+    fn classify(&self, _args: &serde_json::Value) -> ToolClass {
+        ToolClass::READONLY_PARALLEL
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        parameter_schema::for_arguments::<GlobArgs>()
+    }
+
+    async fn invoke(
+        &self,
+        args: serde_json::Value,
+        ctx: ToolCtx,
+    ) -> Result<ToolOutcome, ToolError> {
+        let parsed: GlobArgs = serde_json::from_value(args)
+            .map_err(|e| ToolError::InvalidArguments(format!("Invalid Glob args: {}", e)))?;
+
+        if parsed.include_ignored && parsed.path.is_none() {
+            return Err(ToolError::InvalidArguments(
+                "include_ignored requires an explicit path.".to_string(),
+            ));
+        }
+
+        if parsed.path.is_none() && Self::is_unbounded_pattern(&parsed.pattern) {
+            return Err(ToolError::InvalidArguments(
+                SEARCH_SCOPE_TOO_BROAD_ERROR.to_string(),
+            ));
+        }
+
+        let session_id = ctx.session_id().map(str::to_owned);
+        let permit = search_traversal::WORKERS
+            .acquire()
+            .await
+            .expect("static search semaphore");
+        let cancel = CancellationToken::new();
+        let _cancel_on_drop = cancel.clone().drop_guard();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            Self::scan(parsed, session_id.as_deref(), &cancel)
+        })
+        .await
+        .map_err(|error| ToolError::Execution(format!("Glob worker failed: {error}")))?
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{GlobArgs, GlobTool};
@@ -253,6 +278,23 @@ mod tests {
             .lines()
             .filter(|line| !line.is_empty())
             .collect()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn glob_keeps_the_runtime_responsive_and_can_cancel_a_blocked_walk() {
+        use super::search_traversal::discovery_test::pause_next_discovery;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (started, release) = pause_next_discovery(dir.path());
+        let args = json!({"pattern": "*.rs", "path": dir.path()});
+        let search =
+            tokio::spawn(async move { GlobTool::new().invoke(args, ToolCtx::none("t")).await });
+        started.await.unwrap();
+        tokio::task::yield_now().await;
+        assert!(!search.is_finished());
+        search.abort();
+        assert!(search.await.unwrap_err().is_cancelled());
+        release.send(()).unwrap();
     }
 
     #[tokio::test]

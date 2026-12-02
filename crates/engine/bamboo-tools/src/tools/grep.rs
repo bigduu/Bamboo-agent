@@ -12,7 +12,6 @@ use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 use super::{parameter_schema, search_traversal, workspace_state};
@@ -24,7 +23,6 @@ const MAX_RESULT_BYTES: usize = 256 * 1024;
 const MAX_MATCHES: usize = 2_000;
 const MAX_SCANNED_FILES: usize = 50_000;
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
-static GREP_WORKERS: Semaphore = Semaphore::const_new(4);
 const SEARCH_SCOPE_TOO_BROAD_ERROR: &str =
     "Search scope too broad. Add path/glob/type or reduce pattern.";
 const MULTILINE_REQUIRES_NARROWED_PATH_ERROR: &str = "Multiline grep requires narrowed path.";
@@ -202,9 +200,6 @@ impl GrepTool {
         scan_limit: usize,
         coverage: &mut SearchCoverage,
     ) -> Vec<PathBuf> {
-        #[cfg(test)]
-        tests::pause_directory_discovery(base);
-
         let ext_map = Self::extension_map();
         let allowed_ext = type_filter.and_then(|name| ext_map.get(name).copied());
 
@@ -472,22 +467,12 @@ impl Tool for GrepTool {
         let parsed: GrepArgs = serde_json::from_value(args)
             .map_err(|e| ToolError::InvalidArguments(format!("Invalid Grep args: {}", e)))?;
 
-        let cwd = workspace_state::workspace_or_process_cwd(ctx.session_id());
-        let root = Self::resolve_search_root(parsed.path.as_deref(), &cwd);
-
-        let multiline = parsed.multiline.unwrap_or(false);
-        let case_insensitive = parsed.case_insensitive.unwrap_or(false);
-        Self::validate_scope(
-            &parsed,
-            parsed.output_mode.unwrap_or_default(),
-            multiline,
-            &cwd,
-        )?;
-        let regex = Self::compile_regex(&parsed.pattern, case_insensitive, multiline)?;
-        let glob_filter = Self::compile_glob(parsed.glob.as_deref())?;
-
+        let session_id = ctx.session_id().map(str::to_owned);
         let queued_at = Instant::now();
-        let permit = GREP_WORKERS.acquire().await.expect("static Grep semaphore");
+        let permit = search_traversal::WORKERS
+            .acquire()
+            .await
+            .expect("static search semaphore");
         let record_resources = is_current_span_recording();
         let cancel = CancellationToken::new();
         let _cancel_on_drop = cancel.clone().drop_guard();
@@ -495,10 +480,24 @@ impl Tool for GrepTool {
         // search uses one worker and reuses its read buffer between files.
         let (result, metrics, scan_cpu_time) = tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            let queue_time = queued_at.elapsed();
+            let cwd = workspace_state::workspace_or_process_cwd(session_id.as_deref());
+            let root = Self::resolve_search_root(parsed.path.as_deref(), &cwd);
+
+            let multiline = parsed.multiline.unwrap_or(false);
+            let case_insensitive = parsed.case_insensitive.unwrap_or(false);
+            Self::validate_scope(
+                &parsed,
+                parsed.output_mode.unwrap_or_default(),
+                multiline,
+                &cwd,
+            )?;
+            let regex = Self::compile_regex(&parsed.pattern, case_insensitive, multiline)?;
+            let glob_filter = Self::compile_glob(parsed.glob.as_deref())?;
             let started_at = Instant::now();
             let mut metrics = SearchMetrics {
                 performance: GrepPerformance {
-                    queue_time: started_at.duration_since(queued_at),
+                    queue_time,
                     ..GrepPerformance::default()
                 },
                 record_resources,
@@ -517,10 +516,10 @@ impl Tool for GrepTool {
             let scan_cpu_time =
                 cpu_started_at.and_then(|start| thread_cpu::time()?.checked_sub(start));
             metrics.performance.scan_time = started_at.elapsed();
-            (result, metrics, scan_cpu_time)
+            Ok::<_, ToolError>((result, metrics, scan_cpu_time))
         })
         .await
-        .map_err(|error| ToolError::Execution(format!("Grep worker failed: {error}")))?;
+        .map_err(|error| ToolError::Execution(format!("Grep worker failed: {error}")))??;
         record_grep_performance(&metrics.performance);
         if record_resources {
             record_grep_resources(scan_cpu_time, metrics.read_buffer_peak_capacity_bytes);
@@ -737,51 +736,10 @@ impl GrepTool {
 
 #[cfg(test)]
 mod tests {
+    use super::search_traversal::discovery_test::pause_next_discovery;
     use super::*;
     use serde_json::json;
-    use std::sync::{mpsc, Mutex, OnceLock};
     use std::time::Duration;
-    use tokio::sync::oneshot;
-
-    struct DiscoveryPause {
-        started: oneshot::Sender<()>,
-        release: mpsc::Receiver<()>,
-    }
-
-    fn discovery_pauses() -> &'static Mutex<HashMap<PathBuf, DiscoveryPause>> {
-        static PAUSES: OnceLock<Mutex<HashMap<PathBuf, DiscoveryPause>>> = OnceLock::new();
-        PAUSES.get_or_init(Mutex::default)
-    }
-
-    pub(super) fn pause_directory_discovery(path: &Path) {
-        let pause = discovery_pauses().lock().unwrap().remove(path);
-        if let Some(pause) = pause {
-            pause.started.send(()).unwrap();
-            // A watchdog makes a regression fail instead of deadlocking the
-            // current-thread test runtime; this is not a traversal benchmark.
-            pause
-                .release
-                .recv_timeout(Duration::from_secs(5))
-                .expect("directory discovery blocked the async runtime");
-        }
-    }
-
-    fn pause_next_discovery(path: &Path) -> (oneshot::Receiver<()>, mpsc::Sender<()>) {
-        let (started, observed) = oneshot::channel();
-        let (release, wait) = mpsc::channel();
-        assert!(discovery_pauses()
-            .lock()
-            .unwrap()
-            .insert(
-                path.to_owned(),
-                DiscoveryPause {
-                    started,
-                    release: wait,
-                },
-            )
-            .is_none());
-        (observed, release)
-    }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn grep_directory_discovery_keeps_async_heartbeat_running() {
