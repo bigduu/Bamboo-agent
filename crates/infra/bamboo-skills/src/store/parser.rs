@@ -78,13 +78,53 @@ impl AllowedTools {
     fn into_refs(self) -> Vec<String> {
         match self {
             Self::Sequence(tools) => tools,
-            Self::Scalar(tools) => tools
-                .split(|c: char| c.is_whitespace() || c == ',')
-                .filter(|tool| !tool.is_empty())
-                .map(str::to_string)
-                .collect(),
+            Self::Scalar(tools) => split_scalar_tool_refs(&tools),
         }
     }
+}
+
+fn split_scalar_tool_refs(tools: &str) -> Vec<String> {
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut escaped = false;
+    let is_separator = |ch: char| ch.is_whitespace() || ch == ',';
+    let mut refs: Vec<String> = tools
+        .split(|ch: char| {
+            if depth == 0 {
+                if ch == '(' {
+                    depth = 1;
+                }
+                return is_separator(ch);
+            }
+
+            // Preserve qualifier text, including nested groups and literal parentheses.
+            match ch {
+                _ if escaped => escaped = false,
+                '\\' if quote != Some('\'') => escaped = true,
+                _ if quote == Some(ch) => quote = None,
+                _ if quote.is_some() => {}
+                '\'' | '"' => quote = Some(ch),
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => {}
+            }
+            false
+        })
+        .filter(|tool| !tool.is_empty())
+        .map(str::to_string)
+        .collect();
+    // Until a qualifier closes, its separators might still introduce ordinary
+    // tool references. Keep the legacy token boundaries for that suffix.
+    if depth != 0 {
+        if let Some(tail) = refs.pop() {
+            refs.extend(
+                tail.split(is_separator)
+                    .filter(|tool| !tool.is_empty())
+                    .map(str::to_string),
+            );
+        }
+    }
+    refs
 }
 
 pub fn parse_markdown_skill(path: &Path, content: &str) -> SkillResult<SkillDefinition> {
@@ -779,6 +819,53 @@ Use this skill when users want to create skills.
         assert_eq!(skill.name, "ckm:another-name");
         assert_eq!(skill.id, "skill-creator");
     }
+    #[test]
+    fn incomplete_scalar_qualifiers_keep_later_tool_references() {
+        let path = Path::new("tool-groups/SKILL.md");
+        for (tail, first_fragment) in [
+            ("Bash(agent-browser:* Read, Edit", "Bash(agent-browser:*"),
+            (
+                r#"Example("unfinished) Read, Edit"#,
+                r#"Example("unfinished)"#,
+            ),
+            (r"Example(literal\) Read, Edit", r"Example(literal\)"),
+        ] {
+            let text = format!(
+                "---\nname: Tool groups\ndescription: Import fixture\nallowed-tools: Example(first, second), {tail}\n---\nA local document."
+            );
+            let skill = parse_markdown_skill(path, &text).unwrap();
+            assert_eq!(
+                skill.tool_refs,
+                ["Example(first, second)", first_fragment, "Read", "Edit"]
+            );
+        }
+    }
+
+    #[test]
+    fn scalar_allowed_tools_preserve_parenthesized_references_through_discovery_and_export() {
+        let path = Path::new("tool-groups/SKILL.md");
+        let expected = [
+            "Read",
+            "Bash(agent-browser:*)",
+            "Bash(npx agent-browser:*)",
+            "Example(outer(inner, item), tail)",
+            r#"Example(")", escaped\), tail)"#,
+            "Edit",
+        ];
+        for field in [
+            "allowed-tools: Read Bash(agent-browser:*), Bash(npx agent-browser:*), Example(outer(inner, item), tail) Example(\")\", escaped\\), tail)  Edit",
+            "allowed_tools:\n  - Read\n  - 'Bash(agent-browser:*)'\n  - 'Bash(npx agent-browser:*)'\n  - 'Example(outer(inner, item), tail)'\n  - 'Example(\")\", escaped\\), tail)'\n  - Edit",
+        ] {
+            let text = format!("---\nname: Tool groups\ndescription: Import fixture\n{field}\n---\nA local document.");
+            let definition = parse_markdown_skill(path, &text).unwrap();
+            assert_eq!(definition.tool_refs, expected);
+            let discovered = parse_discovered_instruction_skill(path, &text).unwrap();
+            assert_eq!(discovered.tool_refs, expected);
+            let rendered = super::render_skill_markdown(&definition).unwrap();
+            assert_eq!(parse_markdown_skill(path, &rendered).unwrap().tool_refs, expected);
+        }
+    }
+
     #[test]
     fn codex_adapter_preserves_body_bytes_and_arbitrary_metadata() {
         let content = "  ---  \r\nname: 文件  助手\r\ndescription: >-\r\n  Process <files>\r\n  safely\r\nlicense: MIT\r\ncompatibility: Any host\r\nmetadata:\r\n  short-description:  File   work\r\n  custom: [a, b]\r\nallowed-tools: Bash, Read mcp__test__lookup\r\nunknown: ignored\r\n --- \r\n\r\nFirst line  \r\n\tCode  stays\r\nLast line\r\n";

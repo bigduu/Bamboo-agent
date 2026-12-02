@@ -35,8 +35,11 @@ host policy retains the existing invalid/last-known-good publication behavior.
 
 Bamboo additionally validates its safe managed IDs, `allowed-tools` (or
 `allowed_tools`) scalar/sequence forms, and recognized host control flags in
-metadata. Scalar tool lists split at whitespace or commas and use existing host
-normalization; unknown references are preserved and do not grant tools.
+metadata. Whitespace and commas separate scalar entries outside parenthesized
+qualifiers. Nested groups, quoted text and escapes stay in a complete
+reference. An unfinished qualifier uses the original whitespace and comma
+separators for its remaining text. The host normalizes recognized names and
+preserves unknown references as metadata without granting tool access.
 YAML repair does not quote malformed tool restrictions or a malformed metadata
 container into harmless prose, including quoted, escaped, tagged or aliased
 host keys. This is a deliberate host boundary: acceptance
