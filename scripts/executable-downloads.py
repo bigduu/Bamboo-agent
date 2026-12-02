@@ -1,6 +1,7 @@
 """Publish gzip transports for the exact executables from a completed Bamboo release."""
 # BAMBOO_GITHUB_EXECUTABLE_DOWNLOADS_V1
 
+from concurrent.futures import ThreadPoolExecutor
 import gzip
 import hashlib
 import importlib.util
@@ -24,6 +25,7 @@ KIND = 'bamboo-executable-downloads/v1'
 TARGETS = proof.TARGETS[3]
 MAX_MANIFEST = 16 * 1024
 MAX_ASSET = 1024 ** 3
+PACK_WORKERS = 3
 PACK_JOB = 'Retain compressed Bamboo downloads'
 PACK_STEP = 'Pack and verify compressed downloads'
 
@@ -102,8 +104,8 @@ def verify_payload(archive, original):
 
 def assemble(directory, binding, executables, download=proof.download_release_asset):
     directory.mkdir()
-    records = []
-    for target in TARGETS:
+
+    def pack_target(target):
         original = executables[target]
         archive = directory / archive_name(target)
         with tempfile.TemporaryDirectory(dir=directory) as temporary:
@@ -114,7 +116,10 @@ def assemble(directory, binding, executables, download=proof.download_release_as
                 with gzip.GzipFile(filename='', mode='wb', fileobj=destination, compresslevel=9, mtime=0) as compressed:
                     shutil.copyfileobj(source, compressed, length=1024 * 1024)
         verify_payload(archive, original)
-        records.append({'target': target, 'assetName': archive.name, 'archive': file_identity(archive, MAX_ASSET)})
+        return {'target': target, 'assetName': archive.name, 'archive': file_identity(archive, MAX_ASSET)}
+
+    with ThreadPoolExecutor(max_workers=PACK_WORKERS) as pool:
+        records = list(pool.map(pack_target, TARGETS))
     manifest = (json.dumps({**binding, 'artifacts': records}, indent=2) + '\n').encode()
     (directory / MANIFEST).write_bytes(manifest)
     return hashlib.sha256(manifest).hexdigest()
