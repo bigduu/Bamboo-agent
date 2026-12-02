@@ -36,7 +36,7 @@ use bamboo_domain::{
     ResponseOccurrence, RetrievalWindowCheckpointOutcome, TokenUsageBreakdown,
     MAX_MODEL_CONTEXT_EVENTS, MAX_MODEL_CONTEXT_RENDERED_BYTES,
 };
-use bamboo_llm::provider::{queued_identity_for, QueuedRouteIdentity};
+use bamboo_llm::provider::{queued_identity_for, queued_snapshot_for, QueuedRouteIdentity};
 use bamboo_llm::LLMProvider;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -52,6 +52,7 @@ use tokio_util::sync::CancellationToken;
 use super::super::prompt_context::{
     strip_existing_env_context, strip_existing_skill_context, strip_existing_tool_guide_context,
 };
+use super::stream_execution::ProjectionContextHashes;
 
 mod background_summary;
 mod logging;
@@ -1793,6 +1794,7 @@ async fn summary_boundary_fixed_tokens(
     llm: &Arc<dyn LLMProvider>,
     budget: &TokenBudget,
     counter: &dyn TokenCounter,
+    context_hashes: Option<&mut ProjectionContextHashes>,
 ) -> Result<u32, AgentError> {
     let mut staged = Box::new(session.clone());
     staged.reset_model_context_epoch(ModelContextResetReason::Compression);
@@ -1804,13 +1806,14 @@ async fn summary_boundary_fixed_tokens(
         .messages
         .retain(|message| message.role == Role::System && !message.compressed);
     let prepared = all_active_prepared_context(&staged, budget, counter);
-    let projected = super::stream_execution::project_request_usage(
+    let projected = super::stream_execution::project_request_usage_with_context_hash(
         &staged,
         &prepared,
         config,
         tool_schemas,
         model_name,
         llm,
+        context_hashes,
     )
     .await?;
     let late_bound = late_bound_tool_schema_reserve(&staged, tool_schemas, &projected, counter)?;
@@ -1844,6 +1847,7 @@ async fn projected_summary_request_tokens(
     llm: &Arc<dyn LLMProvider>,
     budget: &TokenBudget,
     counter: &dyn TokenCounter,
+    context_hashes: Option<&mut ProjectionContextHashes>,
 ) -> Result<(u32, PreparedContext), AgentError> {
     let mut staged = Box::new(session.clone());
     apply_compression_plan(&mut staged, plan.clone());
@@ -1854,13 +1858,14 @@ async fn projected_summary_request_tokens(
     let mut prepared = fit_context(&staged, config, budget, counter, ledger.tokens)?;
     transforms::apply_message_transforms(config, &mut prepared, llm, session_id, model_name)
         .await?;
-    let projected = super::stream_execution::project_request_usage(
+    let projected = super::stream_execution::project_request_usage_with_context_hash(
         &staged,
         &prepared,
         config,
         tool_schemas,
         model_name,
         llm,
+        context_hashes,
     )
     .await?;
     let late_bound = late_bound_tool_schema_reserve(&staged, tool_schemas, &projected, counter)?;
@@ -1879,6 +1884,69 @@ async fn projected_summary_request_tokens(
         .total_tokens
         .saturating_add(native_delta);
     Ok((projected.input_tokens.saturating_add(late_bound), prepared))
+}
+
+struct PrimarySummaryProjectionRoute {
+    snapshot: Arc<dyn LLMProvider>,
+    identity: Arc<dyn LLMProvider>,
+}
+
+impl PrimarySummaryProjectionRoute {
+    fn capture(llm: &Arc<dyn LLMProvider>) -> Option<Self> {
+        let snapshot = queued_snapshot_for(llm.clone()).ok()?;
+        let QueuedRouteIdentity::Stable(identity) = queued_identity_for(&snapshot) else {
+            return None;
+        };
+        Some(Self { snapshot, identity })
+    }
+
+    fn is_current(&self, llm: &Arc<dyn LLMProvider>) -> bool {
+        Self::capture(llm).is_some_and(|current| Arc::ptr_eq(&current.identity, &self.identity))
+    }
+}
+
+const SUMMARY_PRIMARY_ROUTE_CHANGED: &str = "cancelled_primary_route_changed";
+
+fn summary_projection_attempt(
+    context_hashes: ProjectionContextHashes,
+    session: &Session,
+    tool_schemas: &[ToolSchema],
+    budget: &TokenBudget,
+    config: &AgentLoopConfig,
+    route: &PrimarySummaryProjectionRoute,
+) -> Option<(AutomaticMessageSummaryAttempt, [u8; 32])> {
+    let mut hasher = DefaultHasher::new();
+    let (fixed_context, live_context) = context_hashes.finish();
+    fixed_context?.hash(&mut hasher);
+    live_context.hash(&mut hasher);
+    // The summary candidate owns the original messages. The provider's native
+    // transcript groups and retained tool previews live alongside those rows.
+    serde_json::to_vec(&(
+        tool_schemas,
+        budget,
+        session.provider_transcript.groups(),
+        session
+            .model_context_state
+            .as_ref()
+            .map(|state| &state.tool_output_previews)
+            .filter(|previews| !previews.is_empty()),
+    ))
+    .ok()?
+    .hash(&mut hasher);
+    (
+        config.interrupted_resume_context,
+        config.image_fallback.as_ref().map(|fallback| {
+            (
+                std::mem::discriminant(&fallback.mode),
+                fallback.vision_model.as_deref(),
+            )
+        }),
+    )
+        .hash(&mut hasher);
+    Some((
+        AutomaticMessageSummaryAttempt::new(hasher.finish(), &route.identity),
+        live_context,
+    ))
 }
 
 fn summary_prepared_provider_state(session: &Session) -> Result<serde_json::Value, AgentError> {
@@ -2336,6 +2404,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
                 llm,
                 budget,
                 &counter,
+                None,
             )
             .await?;
             if after
@@ -2382,6 +2451,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
                 llm,
                 budget,
                 &counter,
+                None,
             )
             .await?;
             let projected = exposure
@@ -2457,6 +2527,20 @@ async fn maybe_apply_summary_context_compression_with_budget(
 
     let compression_context_blocks =
         build_compression_context_blocks(session, config.app_data_dir.as_deref());
+    // Only synchronous automatic summary attempts use the bound projection
+    // and its no-progress memo. Background adoption keeps its own validation.
+    let live_llm = llm;
+    let projection_route = if automatic_message_summary && !can_schedule_background {
+        PrimarySummaryProjectionRoute::capture(live_llm)
+    } else {
+        None
+    };
+    let llm = projection_route
+        .as_ref()
+        .map_or(live_llm, |route| &route.snapshot);
+    let mut projection_context_hashes = projection_route
+        .as_ref()
+        .map(|_| ProjectionContextHashes::fixed_projection());
     let additional_fixed_tokens = compression_context_blocks
         .iter()
         .fold(0u32, |total, block| {
@@ -2483,6 +2567,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
                 llm,
                 budget,
                 &counter,
+                projection_context_hashes.as_mut(),
             )
             .await?,
         );
@@ -2612,9 +2697,10 @@ async fn maybe_apply_summary_context_compression_with_budget(
             model_name,
             session_id,
             tool_schemas,
-            llm,
+            live_llm,
             budget,
             &counter,
+            None,
         );
         let projected_tokens =
             match await_summary_step(projected_tokens, automatic_cancel, deadline).await {
@@ -2879,11 +2965,45 @@ async fn maybe_apply_summary_context_compression_with_budget(
     } else {
         None
     };
+    if projection_route
+        .as_ref()
+        .is_some_and(|route| !route.is_current(live_llm))
+    {
+        emit_summary_terminal_status(
+            event_tx,
+            phase_label,
+            None,
+            SUMMARY_PRIMARY_ROUTE_CHANGED,
+            automatic_message_summary,
+        )
+        .await;
+        return Ok(false);
+    }
+    let projection = attempt.as_ref().and_then(|_| {
+        summary_projection_attempt(
+            projection_context_hashes?,
+            session,
+            tool_schemas,
+            budget,
+            config,
+            projection_route.as_ref()?,
+        )
+    });
     let repeated = attempt.as_ref().and_then(|attempt| {
         let previous = config.automatic_message_summary_no_progress.lock();
         match previous.as_ref() {
             Some(AutomaticMessageSummaryNoProgress::AboveTarget(previous))
                 if previous.matches(attempt) =>
+            {
+                Some(true)
+            }
+            Some(AutomaticMessageSummaryNoProgress::ProviderRequestAboveTarget {
+                summary,
+                projection: previous,
+            }) if summary.matches(attempt)
+                && projection
+                    .as_ref()
+                    .is_some_and(|(current, _)| previous.matches(current)) =>
             {
                 Some(true)
             }
@@ -3063,6 +3183,9 @@ async fn maybe_apply_summary_context_compression_with_budget(
                 return Ok(false);
             }
         };
+    let mut final_context_hashes = projection
+        .as_ref()
+        .map(|_| ProjectionContextHashes::final_projection());
     let projected_tokens = projected_summary_request_tokens(
         session,
         &plan,
@@ -3073,6 +3196,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
         llm,
         budget,
         &counter,
+        final_context_hashes.as_mut(),
     );
     let projected_tokens =
         match await_summary_step(projected_tokens, automatic_cancel, deadline).await {
@@ -3081,6 +3205,20 @@ async fn maybe_apply_summary_context_compression_with_budget(
                 return finish_interrupted_summary(event_tx, phase_label, terminal, interruption);
             }
         };
+    if projection_route
+        .as_ref()
+        .is_some_and(|route| !route.is_current(live_llm))
+    {
+        emit_summary_terminal_status(
+            event_tx,
+            phase_label,
+            terminal,
+            SUMMARY_PRIMARY_ROUTE_CHANGED,
+            automatic_message_summary,
+        )
+        .await;
+        return Ok(false);
+    }
     let (projected_tokens, prepared_context) = match projected_tokens {
         Ok(prepared) => prepared,
         Err(error) => {
@@ -3096,6 +3234,21 @@ async fn maybe_apply_summary_context_compression_with_budget(
         }
     };
     if projected_tokens > range.target_tokens {
+        let unchanged_projection = projection.zip(final_context_hashes).and_then(
+            |((attempt, live_context), final_context)| {
+                // A rejection under changed live inputs says nothing about the
+                // earlier request and must not suppress a future attempt there.
+                (live_context == final_context.finish().1).then_some(attempt)
+            },
+        );
+        if let Some((summary, projection)) = attempt.zip(unchanged_projection) {
+            *config.automatic_message_summary_no_progress.lock() = Some(
+                AutomaticMessageSummaryNoProgress::ProviderRequestAboveTarget {
+                    summary,
+                    projection,
+                },
+            );
+        }
         tracing::warn!(
             session_id,
             phase_label,

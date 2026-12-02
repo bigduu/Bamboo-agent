@@ -952,6 +952,27 @@ pub(super) async fn project_request_usage(
     model: &str,
     llm: &Arc<dyn LLMProvider>,
 ) -> Result<ProjectedRequestUsage, AgentError> {
+    project_request_usage_with_context_hash(
+        session,
+        prepared_context,
+        config,
+        tool_schemas,
+        model,
+        llm,
+        None,
+    )
+    .await
+}
+
+pub(super) async fn project_request_usage_with_context_hash(
+    session: &Session,
+    prepared_context: &PreparedContext,
+    config: &AgentLoopConfig,
+    tool_schemas: &[ToolSchema],
+    model: &str,
+    llm: &Arc<dyn LLMProvider>,
+    mut context_hashes: Option<&mut ProjectionContextHashes>,
+) -> Result<ProjectedRequestUsage, AgentError> {
     let mut shadow = session.clone();
     let required_tool = required_tool_for_session(&shadow);
     let (loading_mode, selection) = request_tool_policy(llm.as_ref(), model, required_tool).await?;
@@ -979,7 +1000,7 @@ pub(super) async fn project_request_usage(
         project_discovery_history(&mut projected, &discovery_history);
         message_counter.count_messages(&projected)
     };
-    let envelope = build_request_envelope_reconciled_for_loading_mode(
+    let envelope = build_request_envelope_with_context_hashes(
         &mut shadow,
         prepared_context,
         config,
@@ -990,6 +1011,7 @@ pub(super) async fn project_request_usage(
         native_transcript_protocol_for(llm, model),
         false,
         None,
+        context_hashes.as_deref_mut(),
     );
     let tool_footprint = llm
         .provider_visible_tool_footprint(&envelope.ir, wire_schemas.as_ref(), model, required_tool)
@@ -999,6 +1021,14 @@ pub(super) async fn project_request_usage(
                 "provider-visible tool footprint projection failed: {error}"
             ))
         })?;
+    if let Some(hash) = context_hashes.and_then(|hashes| hashes.fixed.as_mut()) {
+        hash_projection_part(hash, required_tool.unwrap_or_default().as_bytes());
+        hash.update((tool_footprint.segments.len() as u64).to_be_bytes());
+        for segment in &tool_footprint.segments {
+            hash.update([segment.kind as u8]);
+            hash_projection_part(hash, segment.serialized.as_bytes());
+        }
+    }
     let mut usage = measure_request_usage(&shadow, &envelope, &tool_footprint);
     usage.prepared_message_input_tokens = prepared_message_input_tokens;
     usage.history_slice_callable = history_slice_callable(&shadow, wire_schemas.as_ref());
@@ -1027,6 +1057,53 @@ fn build_request_envelope_reconciled(
     )
 }
 
+/// Fixed projection inputs identify an attempt across rounds. Live context is
+/// also compared against the finalized projection before caching its rejection.
+pub(super) struct ProjectionContextHashes {
+    fixed: Option<Sha256>,
+    live: Sha256,
+}
+
+impl ProjectionContextHashes {
+    pub(super) fn fixed_projection() -> Self {
+        Self {
+            fixed: Some(Sha256::new()),
+            live: Sha256::new(),
+        }
+    }
+
+    pub(super) fn final_projection() -> Self {
+        Self {
+            fixed: None,
+            live: Sha256::new(),
+        }
+    }
+
+    pub(super) fn finish(self) -> (Option<[u8; 32]>, [u8; 32]) {
+        (
+            self.fixed.map(|hash| hash.finalize().into()),
+            self.live.finalize().into(),
+        )
+    }
+}
+
+fn hash_projection_part(hash: &mut Sha256, bytes: &[u8]) {
+    hash.update((bytes.len() as u64).to_be_bytes());
+    hash.update(bytes);
+}
+
+fn hash_projection_context_blocks<'a>(
+    hash: &mut Sha256,
+    blocks: impl IntoIterator<Item = &'a ContextBlock>,
+) {
+    let mut count = 0u64;
+    for block in blocks {
+        hash.update(bamboo_domain::model_context_block_sha256(block).as_bytes());
+        count += 1;
+    }
+    hash.update(count.to_be_bytes());
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_request_envelope_reconciled_for_loading_mode<'a>(
     session: &mut Session,
@@ -1039,6 +1116,35 @@ fn build_request_envelope_reconciled_for_loading_mode<'a>(
     native_protocol: Option<ProviderProtocol>,
     standalone_discovery: bool,
     request_advisories: impl IntoIterator<Item = &'a str>,
+) -> PreparedRequestEnvelope {
+    build_request_envelope_with_context_hashes(
+        session,
+        prepared_context,
+        config,
+        tool_schemas,
+        wire_tool_schemas,
+        model,
+        loading_mode,
+        native_protocol,
+        standalone_discovery,
+        request_advisories,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_request_envelope_with_context_hashes<'a>(
+    session: &mut Session,
+    prepared_context: &PreparedContext,
+    config: &AgentLoopConfig,
+    tool_schemas: &[ToolSchema],
+    wire_tool_schemas: &[ToolSchema],
+    model: &str,
+    loading_mode: CapabilityLoadingMode,
+    native_protocol: Option<ProviderProtocol>,
+    standalone_discovery: bool,
+    request_advisories: impl IntoIterator<Item = &'a str>,
+    mut context_hashes: Option<&mut ProjectionContextHashes>,
 ) -> PreparedRequestEnvelope {
     let gemini_native = native_protocol == Some(ProviderProtocol::GeminiGenerateContentV1Beta);
     let requested_family = if gemini_native {
@@ -1386,6 +1492,24 @@ fn build_request_envelope_reconciled_for_loading_mode<'a>(
     let cache_scope_sha256 = hex::encode(Sha256::digest(
         serde_json::to_vec(&cache_scope).expect("cache scope is serializable"),
     ));
+    if let Some(hashes) = context_hashes.as_deref_mut() {
+        // The archive plan already identifies the summary and history boundary.
+        // Hash the remaining inputs before reconciliation assigns event IDs.
+        let archive_block = |block: &&ContextBlock| {
+            matches!(
+                block.block_type,
+                ContextBlockType::ConversationSummary | ContextBlockType::HistoryBoundary
+            )
+        };
+        if let Some(fixed) = hashes.fixed.as_mut() {
+            fixed.update(cache_scope_sha256.as_bytes());
+            hash_projection_context_blocks(fixed, context_blocks.iter().filter(archive_block));
+        }
+        hash_projection_context_blocks(
+            &mut hashes.live,
+            context_blocks.iter().filter(|block| !archive_block(block)),
+        );
+    }
     let ledger = super::context_ledger::reconcile_model_context(
         session,
         context_blocks,
@@ -1397,13 +1521,11 @@ fn build_request_envelope_reconciled_for_loading_mode<'a>(
     let ledger_context = build_external_memory_context_block(session);
     let has_ledger_context = ledger_context.is_some();
     let mut current_context = ledger_context.into_iter().collect::<Vec<_>>();
+    let mut trimmed_history_reference = None;
     if !standalone_discovery {
         let permission_mode = config.permission_mode.unwrap_or_default();
-        current_context.extend(build_trimmed_history_reference(
-            session,
-            prepared_context,
-            wire_tool_schemas,
-        ));
+        trimmed_history_reference =
+            build_trimmed_history_reference(session, prepared_context, wire_tool_schemas);
         current_context.extend(build_memory_usage_context_block(
             session,
             tool_schemas,
@@ -1457,6 +1579,15 @@ fn build_request_envelope_reconciled_for_loading_mode<'a>(
             }));
         }
     }
+    if let Some(hashes) = context_hashes.as_deref_mut() {
+        if let Some(fixed) = hashes.fixed.as_mut() {
+            hash_projection_context_blocks(fixed, &trimmed_history_reference);
+        }
+        hash_projection_context_blocks(&mut hashes.live, &current_context);
+    }
+    if let Some(reference) = trimmed_history_reference {
+        current_context.insert(usize::from(has_ledger_context), reference);
+    }
     // The agenda, tool guidance and omission notice are current context,
     // outside the generated ledger. Present them before the current user.
     let has_current_context = !current_context.is_empty() || protected_history_notice.is_some();
@@ -1509,6 +1640,7 @@ fn build_request_envelope_reconciled_for_loading_mode<'a>(
     });
     // One-shot advice follows the tool batch on the wire. It is not an item in
     // the durable transcript, where dropping it would reset the cache epoch.
+    let live_tail_start = model_transcript.len();
     model_transcript.extend(request_advisories.into_iter().map(Message::user));
     if let Some(block) = build_child_tool_guidance(session, tool_schemas) {
         model_transcript.push(block.render_runtime_context_message());
@@ -1546,6 +1678,15 @@ fn build_request_envelope_reconciled_for_loading_mode<'a>(
         // handle inventory. Keeping it outside the ledger also removes every
         // stale ID from the next request as soon as its terminal poll consumes it.
         model_transcript.push(block.render_runtime_context_message());
+    }
+    if let Some(hashes) = context_hashes.as_deref_mut() {
+        let tail = &model_transcript[live_tail_start..];
+        hashes.live.update((tail.len() as u64).to_be_bytes());
+        for message in tail {
+            // These are all runtime user messages. Their text includes the
+            // typed guidance and excludes synthetic message IDs or timestamps.
+            hash_projection_part(&mut hashes.live, message.content.as_bytes());
+        }
     }
 
     // The single canonical request: stable prefix followed by one chronological
@@ -1605,6 +1746,20 @@ fn build_request_envelope_reconciled_for_loading_mode<'a>(
         cache: cache_plan,
         continuation: None,
     };
+    if let Some(hash) = context_hashes.and_then(|hashes| hashes.fixed.as_mut()) {
+        hash.update([
+            loading_mode as u8,
+            native_protocol.map_or(u8::MAX, |protocol| protocol as u8),
+        ]);
+        hash_projection_part(hash, ir.system_text.as_bytes());
+        let wire_shape = serde_json::to_vec(&(
+            wire_tool_schemas,
+            &ir.system_blocks,
+            &ir.provider_transcript_groups,
+        ))
+        .expect("provider request shape is serializable");
+        hash_projection_part(hash, &wire_shape);
+    }
     let history_catalog = if standalone_discovery {
         &[]
     } else {
