@@ -818,9 +818,10 @@ impl SessionStoreV2 {
                     if let Some(proof) = &root_mode_context {
                         proof.validate_actor_witnesses()?;
                     }
-                    if let Some(proof) = &root_actor {
-                        proof.validate()?;
-                    }
+                    let root_lease_expires_at = root_actor
+                        .as_ref()
+                        .map(|proof| proof.validate_with_lease_expiry().map(|(_, expiry)| expiry))
+                        .transpose()?;
                     if let Some(proof) = &child_actor {
                         proof.validate()?;
                     }
@@ -834,7 +835,12 @@ impl SessionStoreV2 {
                         proof.validate_publication()?;
                     }
                     if let Some(proof) = &input {
-                        proof.validate(false)?;
+                        // The retained guards pin the canonical owner for both
+                        // checks. The claim must still pass a fresh clock check.
+                        let expiry = root_lease_expires_at.ok_or_else(|| {
+                            root_actor_runtime::conflict("Root input write has no bound owner")
+                        })?;
+                        proof.validate_locked_claim(expiry, false)?;
                     }
                 }
                 let _ = phase;

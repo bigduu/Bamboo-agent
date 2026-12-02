@@ -14,6 +14,10 @@
 
 use super::runtime_metadata::{keys, SessionRuntimeMetadata};
 use super::types::{Session, SessionKind};
+use chrono::{DateTime, SecondsFormat, Utc};
+
+pub const PENDING_TURN_ID_KEY: &str = "execute.pending_turn_message_id";
+pub const STARTUP_HANDOFF_AT_KEY: &str = "execute.startup_handoff_at";
 
 const MODEL_SELECTION_REVISION: &str = "session.model_selection_revision";
 
@@ -100,6 +104,24 @@ impl Session {
         }
         self.metadata.remove(keys::LAST_RUN_ERROR);
         self.prune_runtime_metadata();
+    }
+
+    pub fn mark_startup_handoff_at(&mut self, at: DateTime<Utc>) {
+        self.metadata.insert(
+            STARTUP_HANDOFF_AT_KEY.into(),
+            at.to_rfc3339_opts(SecondsFormat::Millis, true),
+        );
+    }
+
+    /// Project the current transcript tail as work pending execution.
+    pub fn mark_turn_pending_at(&mut self, at: DateTime<Utc>) {
+        if let Some(message) = self.messages.last() {
+            self.metadata
+                .insert(PENDING_TURN_ID_KEY.into(), message.id.clone());
+        }
+        self.set_last_run_status("pending");
+        self.clear_last_run_error();
+        self.mark_startup_handoff_at(at);
     }
 
     /// The queued launch identity is durable on the logical Child session,

@@ -784,12 +784,11 @@ impl<'de> Deserialize<'de> for SessionControlPlane {
     }
 }
 
-/// Build the sidecar snapshot: the full session minus its `messages` history.
-/// Every field except `messages` is authoritative in the sidecar; on load the
-/// message history is taken back from `session.json`.
+/// Build the runtime sidecar from control state. Main owns the transcripts
+/// and the receipts that commit with them.
 pub(crate) fn runtime_sidecar_snapshot(session: &Session) -> Session {
-    let mut snapshot = session.clone();
-    snapshot.messages.clear();
+    // Native transcript groups and their anchors share the Main boundary.
+    let mut snapshot = session.clone_without_transcript();
     snapshot.metadata.remove(SIDE_CHAT_CLEAR_EPOCH_KEY);
     // The handoff's acknowledgement shares the response's Main boundary.
     // Runtime-only writes cannot publish or consume it.
@@ -803,10 +802,6 @@ pub(crate) fn runtime_sidecar_snapshot(session: &Session) -> Session {
     snapshot
         .metadata
         .remove(bamboo_domain::session::PACED_LOOP_OUTCOME_METADATA_KEY);
-    // Native transcript groups are committed atomically with the ordinary
-    // message that anchors them. Never let runtime.json expose a load/search
-    // item without the corresponding session.json history boundary.
-    snapshot.provider_transcript = Default::default();
     if let Some(metadata) = snapshot.runtime_metadata.as_mut() {
         // Admission ids must be committed atomically with their transcript
         // messages in session.json. Duplicating them into runtime.json would
@@ -8857,10 +8852,11 @@ impl SessionStoreV2 {
                 )
             })?;
             let (mut outcomes, workspace_binding) = if let Some(input) = guards.input.clone() {
+                let root_actor = root_actor.clone();
                 let durable = durable.clone();
                 let runtime = previous_sidecar.clone();
                 Self::default_writer_job(guards, move || {
-                    input.outcomes_after_input(&durable, runtime.as_ref())
+                    input.outcomes_after_input(&root_actor, &durable, runtime.as_ref())
                 })
                 .await?
             } else {
