@@ -123,7 +123,7 @@ async fn background_exec_handoff_releases_the_conversation_and_keeps_the_command
         provider.clone(),
         executor.clone(),
         &CancellationToken::new(),
-        &config,
+        &mut config,
         &mut state,
     )
     .await
@@ -179,7 +179,7 @@ async fn background_exec_handoff_releases_the_conversation_and_keeps_the_command
         conversation.clone(),
         executor.clone(),
         &CancellationToken::new(),
-        &config,
+        &mut config,
         &mut next,
     )
     .await
@@ -485,7 +485,7 @@ async fn quiet_followup(completes_at_boundary: bool) {
         provider.clone(),
         executor.clone(),
         &CancellationToken::new(),
-        &config,
+        &mut config,
         &mut state,
     )
     .await
@@ -532,7 +532,7 @@ async fn quiet_followup(completes_at_boundary: bool) {
         followup.clone(),
         executor,
         &CancellationToken::new(),
-        &config,
+        &mut config,
         &mut state,
     )
     .await
@@ -759,7 +759,7 @@ impl bamboo_agent_core::tools::Tool for MixedWaitTool {
 
 #[tokio::test]
 async fn background_exec_explicit_wait_is_reported_as_deferred_by_a_same_batch_question() {
-    let (mut session, config, mut state) = fixture("mixed-exec-wait");
+    let (mut session, mut config, mut state) = fixture("mixed-exec-wait");
     let provider = Arc::new(MixedWaitProvider::default());
     let executor = Arc::new(yielding_executor());
     executor.register_tool(MixedWaitTool("SubAgent")).unwrap();
@@ -773,7 +773,7 @@ async fn background_exec_explicit_wait_is_reported_as_deferred_by_a_same_batch_q
         provider.clone(),
         executor,
         &CancellationToken::new(),
-        &config,
+        &mut config,
         &mut state,
     )
     .await

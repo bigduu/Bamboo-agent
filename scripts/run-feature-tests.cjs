@@ -370,7 +370,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // registered Skill preview coverage in server-handlers. Additive cases are unchanged.
 // #3455 extends the existing native_work_acceptance target for an ordinary
 // Root becoming Work's execution Session. Feature ownership is unchanged.
-const FEATURE_SOURCE_SHA256 = "4099aa04f946b61c35bd6f1d6ce0c3b49953d0445386e57eedef5c3e250bcb70";
+// #3451 covers the live model route in default server-execute and stale writes in
+// default Storage and Engine. The additive feature cases keep their existing owners.
+const FEATURE_SOURCE_SHA256 = "99ce2eb95bd4c411f3f67251d3a05932f51442b0e39afe1f90a352e636d3f92c";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

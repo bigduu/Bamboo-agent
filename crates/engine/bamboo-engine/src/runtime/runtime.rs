@@ -142,6 +142,8 @@ pub struct AgentRuntime {
     /// Capturing no inherited wait is also immutable for this execution.
     pub(crate) inherited_child_wait_captured: bool,
     pub(crate) paced_loop_turn: Option<super::paced_loop_wakeup::PacedLoopTurn>,
+    /// The interactive Host supplies the provider registry and explicit Session edits.
+    pub(crate) session_model_router: Option<Arc<crate::runtime::config::SessionModelRouter>>,
     /// Config-derived fallback is an explicit per-run Host choice.
     pub(crate) legacy_image_from_config: bool,
     pub(crate) legacy_image_provider_source:
@@ -354,6 +356,7 @@ impl AgentRuntimeBuilder {
         Ok(AgentRuntime {
             inherited_child_wait_captured: false,
             paced_loop_turn: None,
+            session_model_router: None,
             legacy_image_from_config: false,
             legacy_image_provider_source: None,
             sdk_skill_execution_host: None,
@@ -1238,6 +1241,14 @@ impl AgentRuntime {
                 None
             };
         let mut loop_config = AgentLoopConfig {
+            session_model_router: if ticket_token_budget.is_none()
+                && ticket_worker_plan.is_none()
+                && crate::session_app::provider_model::supports_live_model_selection(session)
+            {
+                self.session_model_router.clone()
+            } else {
+                None
+            },
             ticket_worker_plan: ticket_worker_plan.clone(),
             guidance_active_run_id,
             system_prompt,

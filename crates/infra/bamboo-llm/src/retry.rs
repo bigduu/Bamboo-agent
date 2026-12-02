@@ -66,6 +66,8 @@ pub struct InitialHttpRetryObserver {
     terminal_diagnostic: Mutex<Option<bamboo_domain::LlmRequestDiagnostic>>,
     live_offer: Mutex<Option<tokio::sync::oneshot::Sender<LiveBootstrapOffer>>>,
     progress: std::sync::OnceLock<Box<dyn Fn(InitialHttpRetry) + Send + Sync>>,
+    request_revision: OnceLock<(u64, tokio::sync::watch::Receiver<u64>)>,
+    superseded: tokio::sync::Notify,
 }
 
 impl std::fmt::Debug for InitialHttpRetryObserver {
@@ -76,6 +78,56 @@ impl std::fmt::Debug for InitialHttpRetryObserver {
 }
 
 impl InitialHttpRetryObserver {
+    /// Run a single primary bootstrap. A changed selection can interrupt its retry
+    /// delay or suppress an unstarted send. An issued request can finish streaming.
+    pub async fn at_request_revision<F: Future>(
+        &self,
+        expected: u64,
+        revisions: tokio::sync::watch::Receiver<u64>,
+        bootstrap: F,
+    ) -> Option<F::Output> {
+        if *revisions.borrow() > expected {
+            return None;
+        }
+        self.request_revision
+            .set((expected, revisions))
+            .expect("fresh primary request observer");
+        tokio::select! {
+            biased;
+            _ = self.superseded.notified() => None,
+            result = bootstrap => Some(result),
+        }
+    }
+
+    async fn before_attempt(&self) {
+        if self
+            .request_revision
+            .get()
+            .is_some_and(|(expected, revisions)| *revisions.borrow() > *expected)
+        {
+            // at_request_revision owns this future and drops it before the transport begins.
+            self.superseded.notify_one();
+            std::future::pending::<()>().await;
+        }
+    }
+
+    async fn retry_delay(&self, delay: Duration) {
+        if let Some((expected, revisions)) = self.request_revision.get() {
+            let mut changes = revisions.clone();
+            let superseded = tokio::select! {
+                biased;
+                Ok(_) = changes.wait_for(|value| value > expected) => true,
+                _ = tokio::time::sleep(delay) => false,
+            };
+            if superseded {
+                self.superseded.notify_one();
+                std::future::pending::<()>().await;
+            }
+        } else {
+            tokio::time::sleep(delay).await;
+        }
+    }
+
     /// Install a best-effort progress listener for this request bootstrap.
     pub fn report_progress(&self, listener: impl Fn(InitialHttpRetry) + Send + Sync + 'static) {
         let _ = self.progress.set(Box::new(listener));
@@ -322,6 +374,9 @@ async fn send_managed_attempt(
     attempt_timeout: Duration,
     build: impl FnOnce() -> RequestBuilder,
 ) -> RetryAttempt<Result<Response, LLMError>> {
+    if let Ok(observer) = INITIAL_HTTP_RETRY_OBSERVER.try_with(Arc::clone) {
+        observer.before_attempt().await;
+    }
     let started = Instant::now();
     if deadline.is_some_and(|deadline| started >= deadline) {
         return RetryAttempt::final_result(Err(LLMError::RequestFailed(
@@ -755,8 +810,12 @@ where
         config.max_attempts.max(1)
     };
     let continuous = allow_continuous && !single_attempt_required();
+    let observer = INITIAL_HTTP_RETRY_OBSERVER.try_with(Arc::clone).ok();
     let mut index: u32 = initial_index;
     loop {
+        if let Some(observer) = &observer {
+            observer.before_attempt().await;
+        }
         let mut outcome = attempt().await;
         let decision = if !outcome.retry {
             RetryDecision::Return
@@ -812,7 +871,11 @@ where
             );
         }
         drop(outcome);
-        tokio::time::sleep(delay).await;
+        if let Some(observer) = &observer {
+            observer.retry_delay(delay).await;
+        } else {
+            tokio::time::sleep(delay).await;
+        }
         index = index.saturating_add(1);
     }
 }

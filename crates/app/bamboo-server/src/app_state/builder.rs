@@ -909,6 +909,7 @@ impl AppState {
             agent_builder
                 .build()
                 .expect("agent runtime should be fully configured")
+                .with_session_model_selection(provider_registry.clone(), sessions.clone())
                 .with_managed_work_runtime(
                     bamboo_engine::ticket_runtime::managed::ManagedWorkRuntime {
                         service: tickets.managed_work_service(),

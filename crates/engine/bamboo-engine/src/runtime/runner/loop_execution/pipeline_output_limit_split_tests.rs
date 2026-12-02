@@ -251,7 +251,7 @@ async fn run_with_executor<T: ToolExecutor + 'static>(
             provider,
             tools.clone(),
             &cancel,
-            &config,
+            &mut config,
             &mut state,
         ),
     )
