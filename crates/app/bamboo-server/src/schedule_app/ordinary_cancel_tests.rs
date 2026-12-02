@@ -249,7 +249,8 @@ async fn a_manual_run_handoff_survives_its_caller_only_after_admission() {
     let job = tokio::time::timeout(Duration::from_secs(30), rx.recv())
         .await
         .expect("the owned handoff reaches the worker queue")
-        .unwrap();
+        .unwrap()
+        .job;
     assert_eq!(job.schedule_id, schedule.id);
     let reopened = ScheduleStore::new(directory.path().to_path_buf())
         .await
@@ -264,17 +265,60 @@ async fn a_manual_run_handoff_survives_its_caller_only_after_admission() {
     ));
 }
 
-fn manual_queue(store: Arc<ScheduleStore>) -> (ScheduleManager, mpsc::Receiver<ScheduleRunJob>) {
+fn manual_queue(store: Arc<ScheduleStore>) -> (ScheduleManager, mpsc::Receiver<QueuedScheduleRun>) {
     let (tx, rx) = mpsc::channel(1);
     let manager = ScheduleManager {
         tx,
         schedule_store: store,
         update_admission: Default::default(),
+        scheduled_workflows: Default::default(),
         ordinary_run_owners: Default::default(),
         agent_runners: Default::default(),
         guard_progress: Default::default(),
     };
     (manager, rx)
+}
+
+#[tokio::test]
+async fn a_lost_scheduled_workflow_handoff_remains_unconfirmed_for_update() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        ScheduleStore::new(directory.path().to_path_buf())
+            .await
+            .unwrap(),
+    );
+    let schedule = store
+        .create_schedule(
+            "Workflow with a lost handoff".into(),
+            ScheduleTrigger::Once {
+                at: Utc::now() + chrono::Duration::hours(1),
+            },
+            false,
+            serde_json::from_value(json!({
+                "auto_execute": true,
+                "workflow_target": {"workflow_id": "fixture", "revision": 1, "args": {}}
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (manager, mut rx) = manual_queue(store);
+    let run = manager
+        .submit_run_now(schedule.id, schedule.run_config)
+        .await
+        .unwrap()
+        .unwrap();
+    let queued = rx.recv().await.unwrap();
+    assert_eq!(queued.job.run_id, run.run_id);
+    assert_eq!(
+        manager.try_hold_for_planned_update().err().unwrap().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    drop(queued);
+    assert_eq!(
+        manager.try_hold_for_planned_update().err().unwrap().kind(),
+        std::io::ErrorKind::Unsupported
+    );
 }
 
 #[tokio::test]
@@ -528,6 +572,7 @@ async fn old_occurrence_cancellation_never_signals_a_replacement_generation() {
             tx,
             schedule_store: schedule_store.clone(),
             update_admission: Default::default(),
+            scheduled_workflows: Default::default(),
             ordinary_run_owners: owner_table,
             agent_runners: Arc::new(RwLock::new(HashMap::from([(
                 "same-session".into(),
