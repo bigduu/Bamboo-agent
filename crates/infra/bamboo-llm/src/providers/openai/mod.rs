@@ -11,7 +11,7 @@ use reqwest::{
 };
 use serde_json::{json, Value};
 
-use crate::prompt_ir::PromptIR;
+use crate::prompt_ir::{PromptIR, SegmentRole};
 use crate::provider::{
     required_tool_from_options, LLMError, LLMProvider, LLMRequestOptions, LLMStream,
     ProviderVisibleToolFootprint, ProviderVisibleToolSegment, ProviderVisibleToolSegmentKind,
@@ -19,7 +19,9 @@ use crate::provider::{
 };
 use crate::types::LLMChunk;
 use bamboo_config::{KeywordMaskingConfig, RequestOverridesConfig};
-use bamboo_domain::{CapabilityLoadingMode, Message, ReasoningEffort, ToolSchema};
+use bamboo_domain::{
+    CapabilityLoadingMode, ContextBlockType, Message, ReasoningEffort, ToolSchema,
+};
 
 use super::common::model_fetcher;
 #[cfg(feature = "litellm-wire-types")]
@@ -31,7 +33,8 @@ use super::common::openai_compat::{
 };
 use super::common::openai_responses::{
     build_responses_body_with_capability_loading, retain_provider_transcript_family,
-    select_responses_input_messages, tools_to_progressive_responses_deferred_descriptors_json,
+    select_responses_input_messages, supports_openai_explicit_prompt_cache,
+    tools_to_progressive_responses_deferred_descriptors_json,
     tools_to_progressive_responses_footprint_json, tools_to_responses_json, ResponsesInputSource,
     ResponsesSseParser, ResponsesToolSearchExecution, ResponsesWirePrefixTracker,
 };
@@ -174,7 +177,7 @@ impl OpenAIProvider {
         self
     }
 
-    /// Enable or disable Bamboo-generated GPT-5.6+ explicit prompt-cache
+    /// Enable or disable Bamboo-generated GPT-5.6+ prompt-cache
     /// controls for this provider instance.
     ///
     /// Disabling this does not remove a caller-supplied `prompt_cache_key`, so
@@ -713,8 +716,37 @@ impl LLMProvider for OpenAIProvider {
             ir.flatten()
         };
         let mut effective_options = options.cloned().unwrap_or_default();
-        effective_options.responses =
-            Some(ir.responses_request_options(effective_options.responses.as_ref()));
+        let mut responses = ir.responses_request_options(effective_options.responses.as_ref());
+        if self.explicit_prompt_cache
+            && effective_options.request_purpose.as_deref() == Some("agent_loop")
+            && supports_openai_explicit_prompt_cache(model)
+            && ir.continuation.is_none()
+            && responses.raw_input_with_cache_breakpoints.is_none()
+            && effective_options.cache.as_ref().is_some_and(|plan| {
+                let [guide_id] = plan.breakpoint_message_ids.as_slice() else {
+                    return false;
+                };
+                ir.run(SegmentRole::StablePrefix).iter().any(|message| {
+                    &message.id == guide_id
+                        && message
+                            .metadata
+                            .as_ref()
+                            .and_then(|metadata| metadata.pointer("/bamboo_context_block/type"))
+                            .and_then(Value::as_str)
+                            == Some(ContextBlockType::ToolGuide.as_str())
+                })
+            })
+        {
+            // Keep the fixed guide breakpoint and let OpenAI also place a
+            // breakpoint at the latest eligible conversation boundary.
+            let cache_options = responses
+                .prompt_cache_options
+                .get_or_insert_with(|| json!({}));
+            if let Some(policy) = cache_options.as_object_mut() {
+                policy.entry("mode").or_insert_with(|| json!("implicit"));
+            }
+        }
+        effective_options.responses = Some(responses);
 
         // Chat-Completions models keep the existing route. If that route later
         // falls back to /responses after an upstream error, it also deliberately
@@ -2365,6 +2397,99 @@ mod tests {
         assert_eq!(body["prompt_cache_key"], "session-cache-key");
         assert!(body.get("prompt_cache_options").is_none());
         assert!(!body.to_string().contains("prompt_cache_breakpoint"));
+    }
+
+    #[tokio::test]
+    async fn responses_engine_default_preserves_explicit_caller_policy() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(RESPONSES_SSE_OK),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let guide = bamboo_domain::ContextBlock::new(
+            ContextBlockType::ToolGuide,
+            bamboo_domain::ContextBlockPriority::High,
+            bamboo_domain::ContextBlockStability::SessionStable,
+            "Tool guide",
+            "fixed caller guide",
+        )
+        .render_runtime_context_message();
+        let mut options = planned_agent_loop_options();
+        let explicit = json!({"mode": "explicit", "ttl": "12h"});
+        options.responses.as_mut().unwrap().prompt_cache_options = Some(explicit.clone());
+        let cache = crate::cache::PromptCachePlan {
+            breakpoint_message_ids: vec![guide.id.clone()],
+            ..Default::default()
+        };
+        options.cache = Some(cache.clone());
+        let ir = PromptIR {
+            segments: vec![crate::prompt_ir::Segment::new(
+                SegmentRole::StablePrefix,
+                vec![guide],
+            )],
+            cache,
+            ..Default::default()
+        };
+        let _stream = responses_provider(&server)
+            .chat_stream_ir(&ir, &[], None, "gpt-5.6-sol", Some(&options))
+            .await
+            .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let body: Value = requests[0].body_json().unwrap();
+        assert_eq!(body["prompt_cache_options"], explicit);
+        assert_eq!(
+            body["input"][0]["content"][0]["prompt_cache_breakpoint"]["mode"],
+            "explicit",
+        );
+    }
+
+    #[tokio::test]
+    async fn responses_direct_multi_marker_caller_keeps_explicit_default() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(RESPONSES_SSE_OK),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let messages = (1..=4)
+            .map(|index| Message::user(format!("fixed caller breakpoint {index}")))
+            .collect::<Vec<_>>();
+        let mut options = planned_agent_loop_options();
+        options.cache = Some(crate::cache::PromptCachePlan {
+            breakpoint_message_ids: messages.iter().map(|message| message.id.clone()).collect(),
+            ..Default::default()
+        });
+        let _stream = responses_provider(&server)
+            .chat_stream_with_options(&messages, &[], None, "gpt-5.6-sol", Some(&options))
+            .await
+            .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let body: Value = requests[0].body_json().unwrap();
+        let markers = body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["content"].as_array())
+            .flatten()
+            .filter(|part| part["prompt_cache_breakpoint"]["mode"] == "explicit")
+            .count();
+        assert_eq!(markers, 4);
+        assert_eq!(body["prompt_cache_options"]["mode"], "explicit");
     }
 
     #[tokio::test]

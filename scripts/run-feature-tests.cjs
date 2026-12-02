@@ -364,7 +364,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // The registered metrics route stays in the default Server server-other owner.
 // #3430 extends a default Engine (packages-3) test to verify the usage
 // journal under its existing debug or explicit token-usage-log gate.
-const FEATURE_SOURCE_SHA256 = "e0a84253adbc4b90a378f96761787b9fc87af435d9c2348ce822564e02693895";
+// #3432 uses the default Engine wire (packages-3) and OpenAI provider
+// regressions (bamboo-llm/packages-2), with unchanged feature selections.
+const FEATURE_SOURCE_SHA256 = "9bcd9ae77507c793b06ff4110d8b4be5f3642f55892bc06c887c7b4348ce86a9";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
