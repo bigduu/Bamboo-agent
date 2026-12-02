@@ -285,6 +285,14 @@ impl PreparedSkillInputStore {
     }
 }
 
+struct ProgressiveSources {
+    packages: HashMap<SkillId, (SourceBinding, SkillResourceSnapshot)>,
+    budget: Arc<RetainedResourceBudget>,
+    limit: usize,
+}
+
+static SKILL_PROBE_WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
 const MAX_PINNED_SKILL_ACTIVATIONS: usize = 256;
 const MAX_WORKFLOW_FILE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_WORKFLOW_SKILL_BYTES: usize = 32 * 1024 * 1024;
@@ -1405,7 +1413,7 @@ fn sync_catalog_watch_registrations<W: notify::Watcher>(
 pub struct SkillStore {
     store_token: u64,
     /// Serializes publication and observation of the correlated snapshot maps below.
-    snapshot_publish_lock: RwLock<()>,
+    snapshot_publish_lock: Arc<RwLock<()>>,
     /// In-memory cache of loaded skills, keyed by skill ID.
     skills: RwLock<HashMap<SkillId, SkillDefinition>>,
     /// Root directory of each loaded skill (keyed by skill ID).
@@ -1418,7 +1426,7 @@ pub struct SkillStore {
     /// Current valid Instruction source bindings, committed with the catalog.
     instruction_sources: RwLock<HashMap<SkillId, SourceBinding>>,
     #[cfg(test)]
-    projection_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    projection_hook: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
     #[cfg(test)]
     source_snapshot_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Workflow definitions are published independently from Skills so equal
@@ -1693,14 +1701,14 @@ impl SkillStore {
         let (watcher_test_state, _) = tokio::sync::watch::channel(SkillWatcherTestState::default());
         Self {
             store_token: NEXT_SKILL_STORE_TOKEN.fetch_add(1, Ordering::Relaxed),
-            snapshot_publish_lock: RwLock::new(()),
+            snapshot_publish_lock: Arc::new(RwLock::new(())),
             skills: RwLock::new(HashMap::new()),
             skill_roots: RwLock::new(HashMap::new()),
             skill_resources: RwLock::new(HashMap::new()),
             skill_catalog: RwLock::new(SkillCatalogPublication::default()),
             instruction_sources: RwLock::new(HashMap::new()),
             #[cfg(test)]
-            projection_hook: Mutex::new(None),
+            projection_hook: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             source_snapshot_hook: Mutex::new(None),
             workflow_definitions: RwLock::new(HashMap::new()),
@@ -2652,7 +2660,7 @@ impl SkillStore {
         mode: Option<&str>,
         access: &crate::progressive::SkillCatalogEligibility,
     ) -> SkillResult<crate::progressive::SkillCatalogSnapshot> {
-        self.progressive_projection(mode, access, |_, snapshot, _, _, _| Ok(snapshot.clone()))
+        self.progressive_projection(mode, access, |snapshot, _, _| Ok(snapshot.clone()))
             .await
     }
 
@@ -2668,11 +2676,12 @@ impl SkillStore {
         Vec<crate::progressive::SkillCatalogMetadata>,
         crate::capability_discovery::AutomaticSkillOutcome,
     )> {
-        self.progressive_projection(mode, access, |_, snapshot, _, _, published| {
+        let query = query.to_owned();
+        self.progressive_projection(mode, access, move |snapshot, published, _| {
             let (candidates, outcome) = crate::progressive::automatic_skill_prompt_candidates(
                 published,
                 &snapshot.entries,
-                query,
+                &query,
             );
             Ok((
                 snapshot.clone(),
@@ -2683,28 +2692,33 @@ impl SkillStore {
         .await
     }
 
-    async fn progressive_projection<T>(
+    async fn progressive_projection<T: Send + 'static>(
         &self,
         mode: Option<&str>,
         access: &crate::progressive::SkillCatalogEligibility,
         project: impl FnOnce(
-            &Self,
-            &crate::progressive::SkillCatalogSnapshot,
-            &HashMap<SkillId, SourceBinding>,
-            &HashMap<SkillId, SkillResourceSnapshot>,
-            &[crate::progressive::SkillCatalogMetadata],
-        ) -> SkillResult<T>,
+                &crate::progressive::SkillCatalogSnapshot,
+                &[crate::progressive::SkillCatalogMetadata],
+                &ProgressiveSources,
+            ) -> SkillResult<T>
+            + Send
+            + 'static,
     ) -> SkillResult<T> {
         let mode_store = self.skill_store_for_mode(mode).await?;
         let store = mode_store.as_deref().unwrap_or(self);
         store.refresh_current().await?;
-        let _publication = store.snapshot_publish_lock.read().await;
+        let worker = SKILL_PROBE_WORKERS
+            .acquire()
+            .await
+            .expect("static Skill probe semaphore");
+        let publication = store.snapshot_publish_lock.clone().read_owned().await;
         let skill_catalog = store.skill_catalog.read().await;
         let catalog = &skill_catalog.snapshot;
         let definitions = store.skills.read().await;
         let bindings = store.instruction_sources.read().await;
         let resources = store.skill_resources.read().await;
         let mut metadata = Vec::new();
+        let mut probes = HashMap::new();
         for entry in &catalog.entries {
             if !entry.winner
                 || entry.kind != WorkflowKind::Instruction
@@ -2720,16 +2734,7 @@ impl SkillStore {
             ) else {
                 continue;
             };
-            binding
-                .validate_charged(
-                    &store.retained_budget.sources,
-                    auxiliary,
-                    store.snapshot_limits.max_file_bytes,
-                    &store.retained_budget.selected,
-                )
-                .map_err(|error| {
-                    SkillError::Validation(format!("Skill source is unavailable: {error}"))
-                })?;
+            probes.insert(entry.id.clone(), (binding.clone(), auxiliary.clone()));
             metadata.push(crate::progressive::SkillCatalogMetadata {
                 package: entry.id.clone(),
                 name: entry.name.clone(),
@@ -2744,17 +2749,45 @@ impl SkillStore {
                 automatic: entry.invocation_policy["automatic"].as_bool() == Some(true),
             });
         }
+        let sources = ProgressiveSources {
+            packages: probes,
+            budget: store.retained_budget.clone(),
+            limit: store.snapshot_limits.max_file_bytes,
+        };
+        let token = store.store_token;
+        let revision = catalog.revision;
+        let access = access.clone();
         #[cfg(test)]
-        if let Some(hook) = store.projection_hook.lock().unwrap().take() {
-            hook();
-        }
-        let entries = crate::progressive::eligible_metadata(&metadata, access)?;
-        let snapshot = crate::progressive::SkillCatalogSnapshot::new(
-            store.store_token,
-            catalog.revision,
-            entries,
-        )?;
-        project(store, &snapshot, &bindings, &resources, &metadata)
+        let hook = store.projection_hook.clone();
+        drop((definitions, bindings, resources, skill_catalog));
+        // The blocking job owns the same publication through the last raw probe.
+        // Cancellation of the async caller cannot release its authority or charges early.
+        tokio::task::spawn_blocking(move || {
+            let _worker = worker;
+            let _publication = publication;
+            for entry in &metadata {
+                let (binding, auxiliary) = &sources.packages[&entry.package];
+                binding
+                    .validate_charged(
+                        &sources.budget.sources,
+                        auxiliary,
+                        sources.limit,
+                        &sources.budget.selected,
+                    )
+                    .map_err(|error| {
+                        SkillError::Validation(format!("Skill source is unavailable: {error}"))
+                    })?;
+            }
+            #[cfg(test)]
+            if let Some(hook) = hook.lock().unwrap().take() {
+                hook();
+            }
+            let entries = crate::progressive::eligible_metadata(&metadata, &access)?;
+            let snapshot = crate::progressive::SkillCatalogSnapshot::new(token, revision, entries)?;
+            project(&snapshot, &metadata, &sources)
+        })
+        .await
+        .map_err(|error| SkillError::Storage(error.to_string()))?
     }
 
     /// Trusted-host foundation: current eligibility/publication must agree with
@@ -2810,9 +2843,14 @@ impl SkillStore {
                 "selected resource must be a normal relative path".into(),
             ));
         }
-        let _operation = self.retained_budget.selected.operation()?;
-        self.progressive_projection(mode, access, |store, catalog, bindings, resources, _| {
-            if expected.identity != catalog.identity {
+        let operation = self.retained_budget.selected.operation()?;
+        let expected_identity = expected.identity.clone();
+        let package = package.to_owned();
+        let resource = resource.to_owned();
+        self.progressive_projection(mode, access, move |catalog, _, sources| {
+            let _operation = operation;
+            let relative = Path::new(&resource);
+            if expected_identity != catalog.identity {
                 return Err(SkillError::Validation(
                     "selected catalog generation changed".into(),
                 ));
@@ -2824,16 +2862,16 @@ impl SkillStore {
                 .ok_or_else(|| {
                     SkillError::Validation("selected Skill is not currently eligible".into())
                 })?;
-            let binding = bindings.get(package).expect("projected source binding");
-            let auxiliary = resources
-                .get(package)
-                .expect("projected auxiliary snapshot");
+            let (binding, auxiliary) = sources
+                .packages
+                .get(&package)
+                .expect("projected source binding");
             let published = if resource == "SKILL.md" {
                 None
             } else {
                 Some(
                     auxiliary
-                        .get(resource)
+                        .get(&resource)
                         .ok_or_else(|| {
                             SkillError::Validation("selected resource is not published".into())
                         })?
@@ -2843,11 +2881,11 @@ impl SkillStore {
             let read = || {
                 binding
                     .selected(
-                        &store.retained_budget.sources,
+                        &sources.budget.sources,
                         relative,
                         published,
-                        store.snapshot_limits.max_file_bytes,
-                        &store.retained_budget.selected,
+                        sources.limit,
+                        &sources.budget.selected,
                         materialize,
                     )
                     .map_err(|error| SkillError::Validation(error.to_string()))
@@ -2855,19 +2893,19 @@ impl SkillStore {
             let (identity, buffer) = read()?;
             binding
                 .validate_charged(
-                    &store.retained_budget.sources,
+                    &sources.budget.sources,
                     auxiliary,
-                    store.snapshot_limits.max_file_bytes,
-                    &store.retained_budget.selected,
+                    sources.limit,
+                    &sources.budget.selected,
                 )
                 .map_err(|error| SkillError::Validation(error.to_string()))?;
             let (current, _) = binding
                 .selected(
-                    &store.retained_budget.sources,
+                    &sources.budget.sources,
                     relative,
                     published,
-                    store.snapshot_limits.max_file_bytes,
-                    &store.retained_budget.selected,
+                    sources.limit,
+                    &sources.budget.selected,
                     false,
                 )
                 .map_err(|error| SkillError::Validation(error.to_string()))?;

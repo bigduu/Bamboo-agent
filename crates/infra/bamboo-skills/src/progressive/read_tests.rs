@@ -454,6 +454,38 @@ async fn policy_revoked_after_warm_projection_denies_the_selected_read() {
     assert_eq!(fixture.store.selected_budget().usage(), (0, 0, 0));
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn cancelled_source_probe_keeps_its_charge_until_the_blocking_job_finishes() {
+    use std::time::Duration;
+    let fixture = Fixture::new().await;
+    let catalog = fixture.catalog().await;
+    let store = Arc::new(fixture.store);
+    let (ready, started) = tokio::sync::oneshot::channel();
+    let (release, hold) = std::sync::mpsc::channel();
+    store.set_projection_hook(move || {
+        ready.send(()).unwrap();
+        hold.recv_timeout(Duration::from_secs(5)).unwrap();
+    });
+    let reader = store.clone();
+    let task = tokio::spawn(async move {
+        reader
+            .selected_source_for_mode(None, &Fixture::access(), &catalog, "chosen", "SKILL.md")
+            .await
+    });
+    started.await.unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert_eq!(store.selected_budget().usage().2, 1);
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while store.selected_budget().usage() != (0, 0, 0) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn unix_file_directory_link_fifo_and_read_error_do_not_become_empty_or_absent() {
