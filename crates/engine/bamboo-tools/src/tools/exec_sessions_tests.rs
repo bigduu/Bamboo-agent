@@ -1619,7 +1619,9 @@ mod process_tests {
         .unwrap()
         .unwrap_err();
         assert!(
-            matches!(error, ToolError::Execution(message) if message.contains("no interactive stdin"))
+            matches!(error, ToolError::Execution(message) if message == format!(
+                "Shell '{id}' has no interactive stdin pipe. Use exec_command with interactive=true for commands that need input."
+            ))
         );
         assert!(!state.process_exited());
         assert!(!state.is_complete().await);
