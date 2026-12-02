@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+from threading import Barrier, Lock
 import unittest
 from unittest.mock import patch
 
@@ -42,10 +43,35 @@ class ExecutableDownloadsTests(unittest.TestCase):
             self.assertEqual(gzip.decompress(compressed), self.payloads[original['id']])
             self.assertEqual(record['archive']['sha256'], hashlib.sha256(compressed).hexdigest())
 
+    def test_three_targets_can_pack_concurrently_and_manifest_order_is_stable(self):
+        first_wave = Barrier(3, timeout=5)
+        lock = Lock()
+        active = 0
+        peak = 0
+
+        def download(asset_id, path):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            try:
+                if asset_id <= first_wave.parties:
+                    first_wave.wait()
+                path.write_bytes(self.payloads[asset_id])
+            finally:
+                with lock:
+                    active -= 1
+
+        downloads.assemble(self.output, self.binding, self.originals, download)
+        self.assertEqual(peak, 3)
+        records = downloads.validate_manifest((self.output / downloads.MANIFEST).read_bytes(), self.binding)
+        self.assertEqual([record['target'] for record in records], downloads.TARGETS)
+
     def test_rejects_foreign_originals_and_gzip_that_expands_beyond_the_raw_limit(self):
         with self.assertRaises(AssertionError):
             downloads.assemble(self.output, self.binding, self.originals,
                                lambda _, path: path.write_bytes(b'different original'))
+        self.assertFalse((self.output / downloads.MANIFEST).exists())
         archive = self.root / 'tampered.gz'
         original = self.originals[downloads.TARGETS[0]]
         archive.write_bytes(gzip.compress(b'a' * (original['size'] + 1)))

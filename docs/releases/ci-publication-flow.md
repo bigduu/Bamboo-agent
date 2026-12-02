@@ -307,9 +307,11 @@ to finalize the same release with its retained native outputs.
 After protected Dev's original `Publish Crate` succeeds, the compressed-download
 workflow checks the frozen source for `scripts/executable-downloads.py` and
 authenticates the published v3 manifest. It writes one gzip file per native
-executable with the suffix `.gz`, including `.exe.gz` on Windows. The pack job
-verifies that each file expands to the approved original size and SHA-256, then
-retains the archives and `bamboo-executable-downloads-v1.json`. This manifest
+executable with the suffix `.gz`, including `.exe.gz` on Windows. Up to three
+workers within the pack job download, compress and verify targets concurrently.
+The job checks that each archive expands to the approved original size and
+SHA-256. After all five pass, it writes `bamboo-executable-downloads-v1.json`
+in canonical target order and retains it with the archives. The manifest
 binds their sizes and hashes to the original Bamboo manifest, version and source.
 
 The protected publisher reuses the retained files and uploads the manifest
