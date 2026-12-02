@@ -1621,9 +1621,18 @@ async fn openai_responses_wire_caches_growing_engine_history_with_compatibility_
                 expected_mode,
                 "model {model}, generated controls {compatibility_controls}, override {override_mode:?}",
             );
-            let guide = body["input"]
-                .as_array()
-                .unwrap()
+            let input = body["input"].as_array().unwrap();
+            if expected_mode.is_none() {
+                assert!(body.get("prompt_cache_options").is_none());
+                assert!(input.iter().any(|item| {
+                    item["content"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("FIXED_GUIDE_CACHE_FIXTURE"))
+                }));
+                assert!(!body.to_string().contains("\"prompt_cache_breakpoint\""));
+                continue;
+            }
+            let guide = input
                 .iter()
                 .filter_map(|item| item["content"].as_array())
                 .flatten()
@@ -1632,16 +1641,13 @@ async fn openai_responses_wire_caches_growing_engine_history_with_compatibility_
                         .as_str()
                         .is_some_and(|text| text.contains("FIXED_GUIDE_CACHE_FIXTURE"))
                 })
-                .expect("stable tool guide remains on the wire");
+                .expect("stable tool guide carries a content block on the marked route");
             assert_eq!(
                 guide
                     .pointer("/prompt_cache_breakpoint/mode")
                     .and_then(Value::as_str),
-                expected_mode.map(|_| "explicit"),
+                Some("explicit"),
             );
-            if expected_mode.is_none() {
-                assert!(body.get("prompt_cache_options").is_none());
-            }
         }
     }
 }
