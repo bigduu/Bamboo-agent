@@ -85,6 +85,7 @@ mod progress_feedback;
 #[cfg(test)]
 mod progress_hint_tests;
 mod quiet_poll;
+mod read_snapshot_feedback;
 #[cfg(test)]
 mod supervisor_dispatch_tests;
 mod task;
@@ -1244,6 +1245,95 @@ mod tests {
 
     fn builtin_tools() -> Arc<dyn ToolExecutor> {
         Arc::new(BuiltinToolExecutor::new())
+    }
+
+    #[tokio::test]
+    async fn edit_and_write_explain_a_recorded_read_after_the_live_snapshot_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        std::fs::write(&path, "alpha\n").unwrap();
+        let session_id = format!("read-history-{}", uuid::Uuid::new_v4());
+        let mut session = Session::new(&session_id, "fixture");
+        let mut original_read = tool_call_with_args("Read", json!({"file_path": path}));
+        original_read.id = "previous-read".into();
+        let mut request = Message::assistant("", Some(vec![original_read.clone()]));
+        let mut result = Message::tool_result(&original_read.id, "1\talpha");
+        request.compressed = true;
+        result.compressed = true;
+        session.add_message(request);
+        session.add_message(result);
+        session.add_message(Message::user("Continue editing"));
+        let mut edit = tool_call_with_args(
+            "Edit",
+            json!({"file_path":path,"old_string":"alpha","new_string":"beta"}),
+        );
+        edit.id = "edit-after-restart".into();
+        let mut write = tool_call_with_args("Write", json!({"file_path":path,"content":"gamma"}));
+        write.id = "write-after-restart".into();
+        let calls = [edit, write];
+        session.add_message(Message::assistant("", Some(calls.to_vec())));
+
+        let tools = builtin_tools();
+        let schemas = tools.list_tools();
+        let callable = legacy_effective_callable_set(&schemas);
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let llm: Arc<dyn LLMProvider> = Arc::new(BoundaryNoopProvider);
+        let config = crate::runtime::config::AgentLoopConfig {
+            app_data_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let frame = crate::runtime::runner::round_frame::RoundFrame {
+            vision_support: true,
+            session_id: &session_id,
+            round_id: "read-history",
+            turn: 0,
+            debug_enabled: false,
+            event_tx: &event_tx,
+            metrics_collector: None,
+            config: &config,
+            llm: &llm,
+            tools: &tools,
+        };
+        execute_round_tool_calls(RoundToolExecution {
+            tool_calls: &calls,
+            frame: &frame,
+            session: &mut session,
+            runtime_state: &mut AgentRuntimeState::new(&session_id),
+            policy_guard: &mut super::ToolPolicyGuard::default(),
+            task_context: &mut None,
+            compression_model_name: None,
+            tool_schemas: &schemas,
+            effective_callable_set: &callable,
+        })
+        .await
+        .unwrap();
+
+        let errors: HashMap<_, _> = std::iter::from_fn(|| event_rx.try_recv().ok())
+            .filter_map(|event| match event {
+                AgentEvent::ToolError {
+                    tool_call_id,
+                    error,
+                } => Some((tool_call_id, error)),
+                _ => None,
+            })
+            .collect();
+        for call in &calls {
+            let row = session
+                .messages
+                .iter()
+                .find(|m| m.tool_call_id.as_deref() == Some(&call.id))
+                .unwrap();
+            assert_eq!(row.tool_success, Some(false));
+            assert!(
+                row.content
+                    .contains("tool call named Read used this path and returned success"),
+                "{}",
+                row.content
+            );
+            assert!(row.content.contains("Call Read"), "{}", row.content);
+            assert_eq!(row.content, format!("Error: {}", errors[&call.id]));
+        }
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "alpha\n");
     }
 
     #[derive(Default)]

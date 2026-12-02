@@ -11,6 +11,15 @@ use tokio::sync::Mutex;
 #[cfg(test)]
 use tokio::sync::Notify;
 
+/// An absent process-local baseline can follow a worker restart, cache eviction,
+/// or a first mutation in this session. Callers can use the same diagnostic
+/// when adding context from a previously recorded Read.
+pub fn missing_snapshot_error() -> bamboo_agent_core::ToolError {
+    bamboo_agent_core::ToolError::Execution(
+        "No current Read snapshot for this file in this session. Call Read on the file in this session, then retry the change.".into(),
+    )
+}
+
 const MAX_TRACKED_SESSIONS: usize = 2_000;
 const STABLE_READ_ATTEMPTS: usize = 3;
 pub(crate) const MAX_TRACKED_FILE_SIZE: u64 = 10 * 1024 * 1024;
