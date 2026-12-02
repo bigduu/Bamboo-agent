@@ -97,10 +97,6 @@ impl ToolManager for DefaultToolManager {
                         .summarization_model_name
                         .as_deref()
                         .or(config.background_model_name.as_deref()),
-                    compression_model_provider: config
-                        .summarization_model_provider
-                        .as_ref()
-                        .or(config.background_model_provider.as_ref()),
                     tool_schemas,
                     effective_callable_set: &effective_callable_set,
                 },
