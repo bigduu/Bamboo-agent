@@ -26,7 +26,7 @@ use futures::{future::join_all, stream::FuturesUnordered, StreamExt};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tokio::sync::{broadcast, Mutex, Semaphore};
+use tokio::sync::{broadcast, Mutex, OwnedMutexGuard, Semaphore};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -167,6 +167,8 @@ pub enum WorkflowRunError {
     NotFound,
     #[error("workflow run is already terminal")]
     Terminal,
+    #[error("Workflow access is paused for a managed update")]
+    UpdateInProgress,
 }
 
 pub struct WorkflowRunEngine {
@@ -795,10 +797,19 @@ impl WorkflowRunEngine {
         };
         let queued = event(&snapshot, None, WorkflowRunEventKind::RunQueued);
         let session_id = snapshot.session_id.clone();
-        self.repository
-            .create(&snapshot, &queued)
-            .await
-            .map_err(storage)?;
+        // The parent may stop awaiting a nested run before it registers.
+        // Retain the journal fence through publication and runtime registration.
+        let create_guard = self.commit_fence(&run_id).lock_owned().await;
+        let repository = self.repository.clone();
+        let (snapshot, queued, create_guard) = tokio::spawn(async move {
+            repository.create(&snapshot, &queued).await?;
+            Ok::<_, std::io::Error>((snapshot, queued, create_guard))
+        })
+        .await
+        .map_err(|error| {
+            WorkflowRunError::Storage(format!("workflow create task failed: {error}"))
+        })?
+        .map_err(storage)?;
         let (sender, _) = broadcast::channel(256);
         self.events.insert(run_id.clone(), sender);
         self.publish(&queued);
@@ -821,6 +832,7 @@ impl WorkflowRunEngine {
             engine: Arc::downgrade(self),
             run_id: run_id.clone(),
         };
+        drop(create_guard);
         {
             let mut shared = snapshot.lock().await;
             let start_result = if cancellation.is_cancelled() {
@@ -1010,10 +1022,27 @@ impl WorkflowRunEngine {
         self.active.contains_key(run_id)
     }
 
+    /// Check the exact active run owned by a Session without opening its journal.
+    pub fn is_run_active_for_session(&self, session_id: &str, run_id: &str) -> bool {
+        self.active
+            .get(run_id)
+            .is_some_and(|run| run.session_id == session_id)
+    }
+
     /// Includes workers whose terminal snapshot is visible but whose cleanup
     /// has not drained. Adapters fence Session scope changes until this ends.
     pub fn is_session_active(&self, session_id: &str) -> bool {
         self.active.iter().any(|run| run.session_id == session_id)
+    }
+
+    /// Observe physical workers and any durable commit that outlives them.
+    /// The caller holds the owner's update admission closed to new operations.
+    pub fn update_work_is_idle(&self) -> bool {
+        self.active.is_empty()
+            && !self
+                .commit_fences
+                .iter()
+                .any(|fence| fence.strong_count() > 0)
     }
 
     #[cfg(test)]
@@ -1448,8 +1477,27 @@ impl WorkflowRunEngine {
         &self,
         run_id: &str,
     ) -> Result<Option<WorkflowRunSnapshot>, WorkflowRunError> {
-        let _commit_guard = self.commit_fence(run_id).lock_owned().await;
-        self.repository.load(run_id).await.map_err(storage)
+        let (_commit_guard, snapshot) = self.load_with_commit_fence(run_id).await?;
+        Ok(snapshot)
+    }
+
+    async fn load_with_commit_fence(
+        &self,
+        run_id: &str,
+    ) -> Result<(OwnedMutexGuard<()>, Option<WorkflowRunSnapshot>), WorkflowRunError> {
+        // File loads can repair a journal or promote a staged snapshot.
+        let guard = self.commit_fence(run_id).lock_owned().await;
+        let repository = self.repository.clone();
+        let run_id = run_id.to_owned();
+        let (guard, snapshot) = tokio::spawn(async move {
+            let snapshot = repository.load(&run_id).await;
+            (guard, snapshot)
+        })
+        .await
+        .map_err(|error| {
+            WorkflowRunError::Storage(format!("workflow load task failed: {error}"))
+        })?;
+        Ok((guard, snapshot.map_err(storage)?))
     }
 
     async fn transition(
@@ -1462,13 +1510,9 @@ impl WorkflowRunEngine {
         // Acquire before deriving the next sequence, then transfer the fence
         // to the owned commit. Dropping this caller cannot let a finalizer read
         // or allocate against the prior sequence while that commit is pending.
-        let commit_guard = self.commit_fence(&snapshot.run_id).lock_owned().await;
+        let (commit_guard, candidate) = self.load_with_commit_fence(&snapshot.run_id).await?;
         // In-memory state advances only after the task confirms durability.
-        let mut candidate = self
-            .repository
-            .load(&snapshot.run_id)
-            .await
-            .map_err(storage)?
+        let mut candidate = candidate
             .ok_or_else(|| WorkflowRunError::Storage("workflow snapshot missing".to_string()))?;
         mutate(&mut candidate);
         candidate.last_sequence += 1;

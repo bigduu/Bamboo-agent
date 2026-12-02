@@ -26,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
-    app_state::{update_admission::SideChatUpdateAdmission, AppState},
+    app_state::{update_admission::TrackedUpdateAdmission, AppState},
     error::{json_error, json_internal_server_error},
 };
 
@@ -179,7 +179,7 @@ struct ActiveTurn {
 pub(crate) struct SideChatRuntime {
     active: Mutex<HashMap<String, ActiveTurn>>,
     updates: broadcast::Sender<(String, Update)>,
-    pub(crate) update_admission: SideChatUpdateAdmission,
+    pub(crate) update_admission: TrackedUpdateAdmission,
 }
 
 impl Default for SideChatRuntime {
@@ -566,7 +566,7 @@ async fn start_owned_turn(
     let dispatch = state
         .side_chats
         .update_admission
-        .start_turn()
+        .enter()
         .map_err(|error| request_error(StatusCode::SERVICE_UNAVAILABLE, &error.to_string()))?;
 
     // Revalidate the source and turn before committing the prepared request.
