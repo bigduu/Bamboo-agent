@@ -23,6 +23,10 @@ use bamboo_skills::SkillManager;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::app_state::update_admission::{
+    TrackedDispatch, TrackedUpdateAdmission, TrackedUpdateHold,
+};
+
 const MAX_CONCURRENCY: usize = 8;
 const MAX_AGENTS: u32 = 16;
 const MAX_STEPS: u32 = 512;
@@ -68,7 +72,23 @@ pub struct WorkflowRunAccess {
     agents: Arc<WorkflowAgentAdapter>,
     project_scope: Option<project_scope::WorkflowProjectScope>,
     scope_admissions: Arc<Mutex<BTreeMap<String, usize>>>,
-    update_admission: crate::app_state::update_admission::UntrackedUpdateAdmission,
+    update_admission: TrackedUpdateAdmission,
+}
+
+pub(crate) struct WorkflowUpdateHold {
+    admission: TrackedUpdateHold,
+    engine: Arc<WorkflowRunEngine>,
+}
+
+impl WorkflowUpdateHold {
+    pub(crate) fn is_idle(&self) -> bool {
+        self.admission
+            .is_idle_when(|| self.engine.update_work_is_idle())
+    }
+
+    pub(crate) fn close(&mut self) {
+        self.admission.close();
+    }
 }
 
 struct WorkflowScopeSources {
@@ -254,10 +274,7 @@ impl WorkflowRunAccess {
             + Send
             + 'static,
     {
-        self.update_admission
-            .record_dispatch()
-            .await
-            .map_err(|error| WorkflowRunError::Storage(error.to_string()))?;
+        let permit = self.admit_operation()?;
         *self
             .scope_admissions
             .lock()
@@ -271,18 +288,38 @@ impl WorkflowRunAccess {
         let access = self.clone();
         // The engine may have spawned a worker before its durable-start reply.
         // HTTP cancellation must not drop the scope fence during that window.
-        tokio::spawn(async move {
+        Self::run_owned_operation(permit, async move {
             let _admission = admission;
             operation(access).await
         })
         .await
-        .map_err(|_| WorkflowRunError::Storage("workflow admission task failed".into()))?
     }
 
-    pub(crate) fn update_admission(
-        &self,
-    ) -> &crate::app_state::update_admission::UntrackedUpdateAdmission {
-        &self.update_admission
+    fn admit_operation(&self) -> Result<TrackedDispatch, WorkflowRunError> {
+        self.update_admission
+            .enter()
+            .map_err(|_| WorkflowRunError::UpdateInProgress)
+    }
+
+    async fn run_owned_operation<T: Send + 'static>(
+        permit: TrackedDispatch,
+        operation: impl std::future::Future<Output = Result<T, WorkflowRunError>> + Send + 'static,
+    ) -> Result<T, WorkflowRunError> {
+        // A disconnected caller cannot release admission while the Workflow
+        // repository is still completing the operation or a read-time repair.
+        tokio::spawn(async move {
+            let _permit = permit;
+            operation.await
+        })
+        .await
+        .map_err(|_| WorkflowRunError::Storage("workflow operation task failed".into()))?
+    }
+
+    pub(crate) fn pause_for_update(&self) -> Option<WorkflowUpdateHold> {
+        Some(WorkflowUpdateHold {
+            admission: self.update_admission.pause_for_update()?,
+            engine: self.engine.clone(),
+        })
     }
 
     pub(crate) fn bind_child_adapter(
@@ -703,6 +740,20 @@ impl WorkflowRunAccess {
         &self,
         session_id: &str,
     ) -> Result<Vec<WorkflowRunSnapshot>, WorkflowRunError> {
+        let permit = self.admit_operation()?;
+        let access = self.clone();
+        let session_id = session_id.to_owned();
+        Self::run_owned_operation(
+            permit,
+            async move { access.list_admitted(&session_id).await },
+        )
+        .await
+    }
+
+    async fn list_admitted(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<WorkflowRunSnapshot>, WorkflowRunError> {
         // Listing must not publish a cache-derived execution workspace.
         let session = self
             .sessions
@@ -760,6 +811,22 @@ impl WorkflowRunAccess {
         run_id: &str,
         since: u64,
     ) -> Result<WorkflowProgress, WorkflowRunError> {
+        let permit = self.admit_operation()?;
+        let access = self.clone();
+        let session_id = session_id.to_owned();
+        let run_id = run_id.to_owned();
+        Self::run_owned_operation(permit, async move {
+            access.progress_admitted(&session_id, &run_id, since).await
+        })
+        .await
+    }
+
+    async fn progress_admitted(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        since: u64,
+    ) -> Result<WorkflowProgress, WorkflowRunError> {
         let progress = self.engine.progress(run_id, since).await?;
         if progress.snapshot.session_id != session_id {
             return Err(WorkflowRunError::NotFound);
@@ -772,11 +839,21 @@ impl WorkflowRunAccess {
         session_id: &str,
         run_id: &str,
     ) -> Result<WorkflowRunSnapshot, WorkflowRunError> {
-        let progress = self
-            .progress_for_session(session_id, run_id, u64::MAX)
-            .await?;
-        ensure_workflow_cancel_allowed(&progress.snapshot)?;
-        self.engine.cancel(run_id).await
+        let permit = self
+            .update_admission
+            .enter_while_preparing(|| self.engine.is_run_active_for_session(session_id, run_id))
+            .map_err(|_| WorkflowRunError::UpdateInProgress)?;
+        let access = self.clone();
+        let session_id = session_id.to_owned();
+        let run_id = run_id.to_owned();
+        Self::run_owned_operation(permit, async move {
+            let progress = access
+                .progress_admitted(&session_id, &run_id, u64::MAX)
+                .await?;
+            ensure_workflow_cancel_allowed(&progress.snapshot)?;
+            access.engine.cancel(&run_id).await
+        })
+        .await
     }
 
     pub async fn restart_for_session(
@@ -809,9 +886,7 @@ impl WorkflowRunAccess {
         run_id: &str,
         automatic: bool,
     ) -> Result<WorkflowRunSnapshot, WorkflowRunError> {
-        let progress = self
-            .progress_for_session(session_id, run_id, u64::MAX)
-            .await?;
+        let progress = self.progress_admitted(session_id, run_id, u64::MAX).await?;
         ensure_workflow_restart_as_new_run_allowed(&progress.snapshot)?;
         self.ensure_run_index_capacity(session_id).await?;
         let context = self.definition_start_context(session_id).await?;
@@ -858,9 +933,7 @@ impl WorkflowRunAccess {
         session_id: &str,
         run_id: &str,
     ) -> Result<WorkflowRunSnapshot, WorkflowRunError> {
-        let progress = self
-            .progress_for_session(session_id, run_id, u64::MAX)
-            .await?;
+        let progress = self.progress_admitted(session_id, run_id, u64::MAX).await?;
         ensure_completed_prefix_allowed(&progress.snapshot)?;
         let context = self.definition_start_context(session_id).await?;
         self.engine
@@ -1699,6 +1772,7 @@ fn workflow_tool_error(error: WorkflowRunError) -> ToolError {
         WorkflowRunError::Terminal => {
             ToolError::Execution("workflow run is already terminal".to_string())
         }
+        WorkflowRunError::UpdateInProgress => ToolError::Execution(error.to_string()),
     }
 }
 
@@ -1884,9 +1958,14 @@ mod tests {
         request.abort();
         assert!(request.await.unwrap_err().is_cancelled());
         assert!(access.scope_change_is_blocked("scope-admission"));
+        let update = access.pause_for_update().unwrap();
+        assert!(
+            !update.is_idle(),
+            "the disconnected request still owns its operation"
+        );
         release.add_permits(1);
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while access.scope_change_is_blocked("scope-admission") {
+            while access.scope_change_is_blocked("scope-admission") || !update.is_idle() {
                 tokio::task::yield_now().await;
             }
         })

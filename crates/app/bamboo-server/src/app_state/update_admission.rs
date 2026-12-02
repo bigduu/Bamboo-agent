@@ -77,81 +77,92 @@ impl DispatchHold {
     }
 }
 
-/// The managed Host waits for actual Side Chat turn owners to finish before
-/// replacing the process. An update pauses new turns without stopping the
-/// turns that already own preparation, streaming, or persistence work.
-#[derive(Default)]
-pub(crate) struct SideChatUpdateAdmission(Arc<StdMutex<SideChatAdmissionState>>);
+/// The managed Host pauses new work and waits for admitted owners to finish
+/// before replacing the process.
+#[derive(Clone, Default)]
+pub(crate) struct TrackedUpdateAdmission(Arc<StdMutex<TrackedAdmissionState>>);
 
 #[derive(Default)]
-struct SideChatAdmissionState {
-    mode: SideChatAdmissionMode,
-    active_turns: usize,
+struct TrackedAdmissionState {
+    mode: TrackedAdmissionMode,
+    active: usize,
 }
 
 #[derive(Default, PartialEq, Eq)]
-enum SideChatAdmissionMode {
+enum TrackedAdmissionMode {
     #[default]
     Open,
     Preparing,
     Closed,
 }
 
-impl SideChatUpdateAdmission {
-    pub(crate) fn start_turn(&self) -> io::Result<SideChatDispatch> {
-        let mut state = self.0.lock().expect("Side Chat update admission lock");
-        if state.mode != SideChatAdmissionMode::Open {
+impl TrackedUpdateAdmission {
+    pub(crate) fn enter(&self) -> io::Result<TrackedDispatch> {
+        self.enter_while_preparing(|| false)
+    }
+
+    /// A drain control may enter preparation while its work is still active.
+    /// Evaluate that condition under the same lock used to observe readiness.
+    pub(crate) fn enter_while_preparing(
+        &self,
+        work_is_active: impl FnOnce() -> bool,
+    ) -> io::Result<TrackedDispatch> {
+        let mut state = self.0.lock().expect("tracked update admission lock");
+        if state.mode != TrackedAdmissionMode::Open
+            && !(state.mode == TrackedAdmissionMode::Preparing && work_is_active())
+        {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "Host dispatch is closed for a planned update",
             ));
         }
-        state.active_turns += 1;
-        Ok(SideChatDispatch(Arc::clone(&self.0)))
+        state.active += 1;
+        Ok(TrackedDispatch(Arc::clone(&self.0)))
     }
 
-    pub(crate) fn pause_for_update(&self) -> Option<SideChatUpdateHold> {
-        let mut state = self.0.lock().expect("Side Chat update admission lock");
-        if state.mode != SideChatAdmissionMode::Open {
+    pub(crate) fn pause_for_update(&self) -> Option<TrackedUpdateHold> {
+        let mut state = self.0.lock().expect("tracked update admission lock");
+        if state.mode != TrackedAdmissionMode::Open {
             return None;
         }
-        state.mode = SideChatAdmissionMode::Preparing;
-        Some(SideChatUpdateHold(Arc::clone(&self.0)))
+        state.mode = TrackedAdmissionMode::Preparing;
+        Some(TrackedUpdateHold(Arc::clone(&self.0)))
     }
 }
 
-pub(crate) struct SideChatDispatch(Arc<StdMutex<SideChatAdmissionState>>);
+pub(crate) struct TrackedDispatch(Arc<StdMutex<TrackedAdmissionState>>);
 
-impl Drop for SideChatDispatch {
+impl Drop for TrackedDispatch {
     fn drop(&mut self) {
-        let mut state = self.0.lock().expect("Side Chat update admission lock");
-        state.active_turns -= 1;
+        let mut state = self.0.lock().expect("tracked update admission lock");
+        state.active -= 1;
     }
 }
 
-pub(crate) struct SideChatUpdateHold(Arc<StdMutex<SideChatAdmissionState>>);
+pub(crate) struct TrackedUpdateHold(Arc<StdMutex<TrackedAdmissionState>>);
 
-impl SideChatUpdateHold {
+impl TrackedUpdateHold {
     pub(crate) fn is_idle(&self) -> bool {
-        self.0
-            .lock()
-            .expect("Side Chat update admission lock")
-            .active_turns
-            == 0
+        self.is_idle_when(|| true)
+    }
+
+    pub(crate) fn is_idle_when(&self, work_is_idle: impl FnOnce() -> bool) -> bool {
+        let state = self.0.lock().expect("tracked update admission lock");
+        state.active == 0 && work_is_idle()
     }
 
     pub(crate) fn close(&mut self) {
-        let mut state = self.0.lock().expect("Side Chat update admission lock");
-        debug_assert_eq!(state.active_turns, 0);
-        state.mode = SideChatAdmissionMode::Closed;
+        let mut state = self.0.lock().expect("tracked update admission lock");
+        debug_assert_eq!(state.active, 0);
+        state.mode = TrackedAdmissionMode::Closed;
     }
 }
 
-impl Drop for SideChatUpdateHold {
+impl Drop for TrackedUpdateHold {
     fn drop(&mut self) {
-        let mut state = self.0.lock().expect("Side Chat update admission lock");
-        if state.mode == SideChatAdmissionMode::Preparing {
-            state.mode = SideChatAdmissionMode::Open;
+        let mut state = self.0.lock().expect("tracked update admission lock");
+        if state.mode == TrackedAdmissionMode::Preparing {
+            state.mode = TrackedAdmissionMode::Open;
         }
     }
 }
