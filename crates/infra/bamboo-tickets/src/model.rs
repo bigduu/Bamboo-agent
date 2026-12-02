@@ -299,8 +299,63 @@ pub struct DispatchIntent {
     pub managed_admission: Option<bamboo_domain::ManagedRootAdmission>,
 }
 
-/// Frozen Host selection for one explicit Work dispatch. The canonical Root
-/// creation store still owns the reservation and the immutable Session birth.
+/// The selected ordinary Root and its idle checkpoint before Work takes ownership.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExistingWorkRoot {
+    pub session: bamboo_domain::SessionCallerReference,
+    pub metadata_version: u64,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub work_record_revision: u64,
+    pub prior_activation_id: Option<String>,
+    pub prior_run_id: Option<String>,
+    pub prior_writer_fence: Option<String>,
+    /// Work's LocalPlan version starts at zero. Its Session projection must
+    /// still advance past any prior ordinary Task version.
+    pub task_projection_base: u64,
+}
+
+impl ExistingWorkRoot {
+    pub fn matches_checkpoint(&self, session: &bamboo_domain::Session) -> bool {
+        self.session.matches_session(session)
+            && self.metadata_version == session.metadata_version
+            && self.updated_at == session.updated_at
+            && self.prior_run_id.as_deref() == Self::run_id(session)
+            && self.prior_writer_fence == bamboo_domain::session::root_writer_fence(session)
+            && Self::next_task_projection_base(session).ok() == Some(self.task_projection_base)
+    }
+
+    pub fn next_task_projection_base(session: &bamboo_domain::Session) -> crate::Result<u64> {
+        match session.task_list_version_meta() {
+            None => Ok(0),
+            Some(version) => version
+                .parse::<u64>()
+                .ok()
+                .and_then(|version| version.checked_add(1))
+                .ok_or_else(|| {
+                    crate::Error::ResourceBlocked("Session Task version cannot advance".into())
+                }),
+        }
+    }
+
+    /// The bound writer can fail before the Work Run is installed in the
+    /// Session's ordinary runtime state. Its durable fence still advances.
+    pub fn has_new_execution(&self, session: &bamboo_domain::Session) -> bool {
+        self.prior_run_id.as_deref() != Self::run_id(session)
+            || bamboo_domain::session::root_writer_fence(session)
+                .is_some_and(|fence| self.prior_writer_fence.as_deref() != Some(fence.as_str()))
+    }
+
+    pub fn run_id(session: &bamboo_domain::Session) -> Option<&str> {
+        session
+            .agent_runtime_state
+            .as_ref()
+            .map(|runtime| runtime.run_id.as_str())
+    }
+}
+
+/// Frozen Host selection for one explicit Work dispatch. New Roots are
+/// reserved by the creation store. Existing Roots retain their original birth.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ManagedWorkRoot {
@@ -313,12 +368,22 @@ pub struct ManagedWorkRoot {
     pub thinking_mode: Option<bamboo_domain::RootThinkingMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub section_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing: Option<ExistingWorkRoot>,
 }
 
 impl ManagedWorkRoot {
     pub fn session_id(&self) -> Result<String, &'static str> {
-        bamboo_domain::host_session_create_identity(&self.caller, self.operation_id)
-            .map(|(_, session_id)| session_id)
+        match &self.existing {
+            Some(target) if target.session.is_ordinary_root() => {
+                bamboo_domain::validate_supervisor_target_id(&target.session.session_id)
+                    .map_err(|_| "invalid existing Work Root id")?;
+                Ok(target.session.session_id.clone())
+            }
+            Some(_) => Err("existing Work requires an ordinary Root"),
+            None => bamboo_domain::host_session_create_identity(&self.caller, self.operation_id)
+                .map(|(_, session_id)| session_id),
+        }
     }
 
     pub fn supervisor(&self) -> Option<bamboo_domain::SupervisorReference> {
@@ -334,11 +399,24 @@ impl ManagedWorkRoot {
     }
 
     pub fn input_id(&self, session_id: &str) -> Option<bamboo_domain::SessionMessageId> {
-        Some(bamboo_domain::supervisor_followup_message_id(
-            &self.supervisor()?,
-            session_id,
-            &self.operation_id.to_string(),
-        ))
+        let supervisor = self.supervisor()?;
+        let operation = self.operation_id.to_string();
+        match &self.existing {
+            Some(target) if target.session.session_id == session_id => {
+                Some(bamboo_domain::supervisor_current_user_message_id_for_birth(
+                    &supervisor,
+                    session_id,
+                    target.session.created_at,
+                    &operation,
+                ))
+            }
+            Some(_) => None,
+            None => Some(bamboo_domain::supervisor_followup_message_id(
+                &supervisor,
+                session_id,
+                &operation,
+            )),
+        }
     }
 
     pub(crate) fn matches_admission(
@@ -348,6 +426,10 @@ impl ManagedWorkRoot {
     ) -> bool {
         self.session_id().as_deref() == Ok(receipt.session_id.as_str())
             && admission.target_session_id == receipt.session_id
+            && self.existing.as_ref().is_none_or(|target| {
+                target.session.created_at == admission.target_created_at
+                    && target.prior_run_id.as_deref() != Some(admission.run_id.as_str())
+            })
             && admission.run_id == receipt.run_id
             && admission.input.generation != 0
             && self.input_id(&receipt.session_id).as_ref() == Some(&admission.input.receipt_id)

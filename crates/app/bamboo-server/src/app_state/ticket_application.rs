@@ -76,6 +76,7 @@ mod admission;
 pub(crate) mod codex_handoff;
 mod initialization;
 mod managed_work;
+pub use managed_work::BindWorkSession;
 mod memory_sources;
 pub(crate) mod project_manager;
 pub(crate) mod project_scan;

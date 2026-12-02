@@ -114,13 +114,29 @@ pub fn supervisor_current_user_message_id(
     target: &SupervisorCurrentUserTarget,
     operation_id: &str,
 ) -> crate::SessionMessageId {
+    supervisor_current_user_message_id_for_birth(
+        supervisor,
+        &target.session_id,
+        target.created_at,
+        operation_id,
+    )
+}
+
+/// The deterministic address needs only the target birth. Delivery still
+/// requires the full current-user observation under the canonical writer.
+pub fn supervisor_current_user_message_id_for_birth(
+    supervisor: &SupervisorReference,
+    target_session_id: &str,
+    target_created_at: DateTime<Utc>,
+    operation_id: &str,
+) -> crate::SessionMessageId {
     crate::SessionMessageId::stable(
         "supervisor_current_user_followup_v1",
         &serde_json::json!({
-            "supervisor":supervisor,
-            "target_id":target.session_id,
-            "target_created_at":target.created_at,
-            "operation_id":operation_id,
+            "supervisor": supervisor,
+            "target_id": target_session_id,
+            "target_created_at": target_created_at,
+            "operation_id": operation_id,
         }),
     )
 }

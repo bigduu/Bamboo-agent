@@ -1957,3 +1957,363 @@ async fn ordinary_project_session_drafts_work_through_the_named_ticket_creator()
     drop(app);
     state.shutdown().await;
 }
+
+#[actix_web::test]
+async fn owner_binds_an_existing_project_session_and_submits_from_its_next_run() {
+    existing_session_work_runs_under_its_original_identity(false).await;
+}
+
+#[actix_web::test]
+async fn owner_binding_reports_failed_admission_even_with_the_prior_run_id() {
+    existing_session_work_runs_under_its_original_identity(true).await;
+}
+
+async fn existing_session_work_runs_under_its_original_identity(admission_failure: bool) {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().canonicalize().unwrap();
+    let workspace = execution_workspace(&path);
+    let retained_file = std::path::Path::new(&workspace.worktree).join("already-in-progress.txt");
+    std::fs::write(&retained_file, "ordinary session progress").unwrap();
+    let (send, mut requests) = mpsc::unbounded_channel();
+    let provider = Arc::new(LocalProvider {
+        requests: send,
+        calls: AtomicUsize::new(0),
+        max_requests: 4,
+    });
+    let state = web::Data::new(host(&path, provider.clone()).await);
+    let project = state
+        .project_store
+        .create_with_project_path(
+            "Existing Work execution Session",
+            None,
+            workspace.repo.clone(),
+            vec![WorkspaceBinding {
+                path: workspace.worktree.clone(),
+                label: None,
+                git_common_dir: None,
+            }],
+        )
+        .unwrap();
+    let mut ordinary = Session::new("existing-project-conversation", native_work::MODEL);
+    ordinary.title = "Existing planning conversation".into();
+    ordinary.title_generated = true;
+    ordinary.task_list = Some(bamboo_domain::TaskList {
+        session_id: ordinary.id.clone(),
+        title: "Previous ordinary Task plan".into(),
+        items: vec![bamboo_domain::TaskItem {
+            id: "previous".into(),
+            description: "An item from the ordinary Session".into(),
+            status: bamboo_domain::TaskItemStatus::Completed,
+            ..Default::default()
+        }],
+        created_at: ordinary.created_at,
+        updated_at: ordinary.created_at,
+    });
+    ordinary.set_task_list_version_meta("17");
+    ordinary.set_project_id_meta(project.id.to_string());
+    ordinary.set_workspace_path_meta(workspace.worktree.clone());
+    ordinary.model_ref = Some(bamboo_domain::ProviderModelRef::new(
+        "openai",
+        native_work::MODEL,
+    ));
+    state.storage.save_session(&ordinary).await.unwrap();
+    let ordinary = state
+        .storage
+        .load_session(&ordinary.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .configure(bamboo_server::configure_routes),
+    )
+    .await;
+    let (service, owner) = state
+        .tickets
+        .authority(Principal::User {
+            user_id: "host-owner".into(),
+        })
+        .await
+        .unwrap();
+    let create = service
+        .prepare_command(
+            &owner,
+            "existing-session-work",
+            vec![
+                Operation::Create {
+                    temp_id: "work".into(),
+                    kind: TicketKind::Work,
+                    parent: None,
+                    contract: Contract {
+                        title: "Verify the existing solution".into(),
+                        objective: "Review the solution in the Project worktree".into(),
+                        acceptance: vec!["Report the verification result".into()],
+                        constraints: Vec::new(),
+                        allowed_tools: BTreeSet::from(["Task".into()]),
+                        user_acceptance_required: true,
+                    },
+                    depends_on: BTreeSet::new(),
+                },
+                Operation::AssociateProject {
+                    ticket_id: "work".into(),
+                    project_id: project.id.clone(),
+                },
+            ],
+        )
+        .unwrap();
+    let work_id = service.work_update(&owner, &create).unwrap().ids["work"].clone();
+    let bind = json!({
+        "operation_id": uuid::Uuid::new_v4(),
+        "project_id": project.id,
+        "work_id": work_id,
+        "expected_record_revision": service.published().unwrap().1.tickets[&work_id].record_revision,
+        "session_id": ordinary.id,
+        "session_created_at": ordinary.created_at
+    });
+    let endpoint = "/api/v1/tickets/bind-work-session";
+
+    owner_post!(
+        app,
+        "/api/v1/chat",
+        &json!({"session_id": ordinary.id, "message": "Keep the original planning detail", "model": native_work::MODEL}),
+        StatusCode::CREATED
+    );
+    owner_post!(
+        app,
+        &format!("/api/v1/execute/{}", ordinary.id),
+        &json!({"model": native_work::MODEL}),
+        StatusCode::ACCEPTED
+    );
+    let prior_request = tokio::time::timeout(WAIT, requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    owner_post!(app, endpoint, &bind, StatusCode::LOCKED);
+    assert!(service.published().unwrap().1.assignments.is_empty());
+    prior_request
+        .reply
+        .send(LLMChunk::Token("Original planning answer.".into()))
+        .unwrap();
+    let prior_run = tokio::time::timeout(WAIT, async {
+        loop {
+            if !state
+                .session_activation_router
+                .has_activation_owner_or_reservation(&ordinary.id)
+                .await
+            {
+                let session = state
+                    .storage
+                    .load_session(&ordinary.id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if session.last_run_status().as_deref() == Some("completed") {
+                    break session.agent_runtime_state.unwrap().run_id;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("ordinary session must finish its first real Run");
+
+    let mut stale = bind.clone();
+    stale["session_created_at"] = json!(ordinary.created_at - chrono::Duration::seconds(1));
+    owner_post!(app, endpoint, &stale, StatusCode::FORBIDDEN);
+    assert!(service.published().unwrap().1.assignments.is_empty());
+
+    if admission_failure {
+        let gate = Arc::new(HeldActivation {
+            real: Some(state.child_completion_coordinator.clone()),
+            abandon_prepared: false,
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            calls: AtomicUsize::new(0),
+        });
+        state
+            .session_activation_router
+            .set_spawner(gate.clone())
+            .await;
+        let worktree_git = std::path::Path::new(&workspace.worktree).join(".git");
+        let moved_git = worktree_git.with_file_name("held-fixture-git");
+        let invalidate_worktree = async {
+            tokio::time::timeout(WAIT, gate.entered.notified())
+                .await
+                .unwrap();
+            std::fs::rename(&worktree_git, &moved_git).unwrap();
+            gate.release.notify_one();
+        };
+        let (published, ()) = tokio::join!(
+            async { owner_post!(app, endpoint, &bind, StatusCode::OK) },
+            invalidate_worktree,
+        );
+        let assignment_id = published["receipt"]["ids"]["assignment"].as_str().unwrap();
+        let failed = tokio::time::timeout(WAIT, async {
+            loop {
+                let session = state
+                    .storage
+                    .load_session(&ordinary.id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if session.last_run_status().as_deref() == Some("error") {
+                    break session;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("changed worktree should fail the prepared Run before Work admission");
+        assert_eq!(
+            failed.agent_runtime_state.as_ref().unwrap().run_id,
+            prior_run
+        );
+        let snapshot = service.published().unwrap().1;
+        let assignment = &snapshot.assignments[assignment_id];
+        assert!(assignment.runtime.is_none());
+        assert!(matches!(
+            state
+                .tickets
+                .query_dispatch(&assignment.dispatch_key)
+                .await
+                .unwrap(),
+            ticket_runtime::DispatchObservation::OutcomeUnknown { receipt: None, .. }
+        ));
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        std::fs::rename(&moved_git, &worktree_git).unwrap();
+        drop(app);
+        state.shutdown().await;
+        return;
+    }
+
+    let published = owner_post!(app, endpoint, &bind, StatusCode::OK);
+    assert_eq!(published["errors"], json!([]), "{published}");
+    let assignment_id = published["receipt"]["ids"]["assignment"].as_str().unwrap();
+    let request = match tokio::time::timeout(WAIT, requests.recv()).await {
+        Ok(Some(request)) => request,
+        _ => {
+            let session = state
+                .storage
+                .load_session(&ordinary.id)
+                .await
+                .unwrap()
+                .unwrap();
+            panic!(
+                "Work did not reach original Session: {published}; {:?}",
+                session.last_run_error()
+            )
+        }
+    };
+    assert!(request
+        .messages
+        .iter()
+        .any(|message| message.content.contains("Original planning answer.")));
+    assert!(request
+        .messages
+        .iter()
+        .any(|message| message.content.contains(&work_id)));
+    assert_eq!(
+        request
+            .tools
+            .iter()
+            .map(|tool| tool.function.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Task"]
+    );
+    let snapshot = service.published().unwrap().1;
+    let assignment = &snapshot.assignments[assignment_id];
+    let receipt = assignment.runtime.clone().unwrap();
+    assert_eq!(assignment.state, AssignmentState::Running);
+    assert_eq!(receipt.session_id, ordinary.id);
+    assert_ne!(receipt.run_id, prior_run);
+    assert_eq!(
+        owner_post!(app, endpoint, &bind, StatusCode::OK)["receipt"],
+        published["receipt"],
+    );
+    owner_post!(app, endpoint, &stale, StatusCode::CONFLICT);
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+
+    model_tool(
+        request,
+        "existing-work-task",
+        "Task",
+        json!({"tasks":[{"id":"check","content":"Review the original result","status":"completed"}]}),
+    );
+    let reply = tokio::time::timeout(WAIT, requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let task = reply
+        .messages
+        .iter()
+        .find(|msg| msg.tool_call_id.as_deref() == Some("existing-work-task"))
+        .unwrap();
+    assert_eq!(task.tool_success, Some(true), "{}", task.content);
+    reply.reply.send(LLMChunk::Token(RESULT.into())).unwrap();
+    let submitted = tokio::time::timeout(WAIT, async {
+        loop {
+            let snapshot = service.published().unwrap().1;
+            if let Some(submission) = &snapshot.tickets[&work_id].current_submission {
+                break submission.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("original Session's Run must submit to the chosen Work");
+    let facts = service
+        .work_submission_facts(&owner, &work_id, &submitted, None)
+        .unwrap()
+        .data;
+    assert!(facts.assignment.process_stopped);
+    assert_eq!(
+        facts.submission.artifacts[0].sha256,
+        content_hash(RESULT.as_bytes())
+    );
+    assert_eq!(
+        service.published().unwrap().1.tickets[&work_id].state,
+        WorkState::Submitted
+    );
+    let saved = state
+        .storage
+        .load_session(&ordinary.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.created_at, ordinary.created_at);
+    assert_eq!(saved.title, ordinary.title);
+    assert_eq!(saved.workspace_path_meta(), ordinary.workspace_path_meta());
+    assert_eq!(saved.model_ref, ordinary.model_ref);
+    assert_eq!(saved.conversation_reset, ordinary.conversation_reset);
+    let work_plan = saved.task_list.as_ref().expect("Work LocalPlan projection");
+    assert_eq!(work_plan.items[0].id, "check");
+    assert!(
+        saved
+            .task_list_version_meta()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            > 17
+    );
+    assert!(saved
+        .messages
+        .iter()
+        .any(|message| message.content == "Original planning answer."));
+    assert_eq!(
+        std::fs::read_to_string(retained_file).unwrap(),
+        "ordinary session progress"
+    );
+    assert_eq!(
+        state
+            .session_store
+            .list_index_entries()
+            .await
+            .iter()
+            .filter(|entry| entry.kind == SessionKind::Root)
+            .count(),
+        2
+    );
+    drop(app);
+    state.shutdown().await;
+}

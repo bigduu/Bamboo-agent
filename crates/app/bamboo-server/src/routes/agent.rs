@@ -174,6 +174,10 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
                 .route("/requests/respond", web::post().to(agent::tickets::respond))
                 .route("/dispatch", web::post().to(agent::tickets::dispatch))
                 .route(
+                    "/bind-work-session",
+                    web::post().to(agent::tickets::bind_work_session),
+                )
+                .route(
                     "/dispatch/{key:.*}",
                     web::get().to(agent::tickets::dispatch_query),
                 )

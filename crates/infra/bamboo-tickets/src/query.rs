@@ -746,7 +746,7 @@ impl TicketService {
                     | Operation::Pause { .. }
                     | Operation::Ready { .. }
                     | Operation::Reopen { .. }
-            )
+            ) && !(managed_start.is_some() && matches!(op, Operation::SetProjectContext { .. }))
         }) {
             return Err(Error::InvalidTransition(
                 "dispatch accepts start/steer/cancel/retry only".into(),
