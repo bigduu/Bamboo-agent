@@ -26,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
-    app_state::AppState,
+    app_state::{update_admission::SideChatUpdateAdmission, AppState},
     error::{json_error, json_internal_server_error},
 };
 
@@ -179,7 +179,7 @@ struct ActiveTurn {
 pub(crate) struct SideChatRuntime {
     active: Mutex<HashMap<String, ActiveTurn>>,
     updates: broadcast::Sender<(String, Update)>,
-    pub(crate) update_admission: crate::app_state::update_admission::UntrackedUpdateAdmission,
+    pub(crate) update_admission: SideChatUpdateAdmission,
 }
 
 impl Default for SideChatRuntime {
@@ -386,7 +386,6 @@ async fn start(
 ) -> Result<HttpResponse> {
     let source_id = path.into_inner();
     let request = request_body(body)?;
-    let run_id = request.id;
     let generation = request.source_generation.clone();
     if request.id.is_nil()
         || generation.len() != 64
@@ -405,7 +404,7 @@ async fn start(
             "Invalid side chat question or quote",
         ));
     }
-    let mut account = state.account_sink.subscribe();
+    let account = state.account_sink.subscribe();
     // Missing or ineligible sources do not acquire on-disk turn leases.
     let source = read_record(&state, &source_id)
         .await
@@ -446,12 +445,25 @@ async fn start(
         ));
     };
 
-    state
-        .side_chats
-        .update_admission
-        .record_dispatch()
+    // The store can finish a physical write after the HTTP future is dropped.
+    // Give the task ownership of the lease before it can admit a turn.
+    actix_web::rt::spawn(start_owned_turn(state, source_id, request, account, lease))
         .await
-        .map_err(|error| request_error(StatusCode::SERVICE_UNAVAILABLE, &error.to_string()))?;
+        .map_err(|error| {
+            tracing::error!(%error, "Side Chat admission task failed");
+            json_internal_server_error("Failed to start Side Chat")
+        })?
+}
+
+async fn start_owned_turn(
+    state: web::Data<AppState>,
+    source_id: String,
+    request: TurnRequest,
+    mut account: broadcast::Receiver<std::sync::Arc<bamboo_engine::events::ChangeEvent>>,
+    lease: SideChatRunLease,
+) -> Result<HttpResponse> {
+    let run_id = request.id;
+    let generation = request.source_generation.clone();
     let config = state.config.read().await.clone();
     let expected_tip = (request.expected_chat_id, request.previous_turn_id);
 
@@ -549,7 +561,14 @@ async fn start(
         }
     };
 
-    // The run lease stays held while the selected route supplies its limits.
+    // A matching retry returned its saved turn above. Count only new work and
+    // hold its admission while the selected route supplies its limits.
+    let dispatch = state
+        .side_chats
+        .update_admission
+        .start_turn()
+        .map_err(|error| request_error(StatusCode::SERVICE_UNAVAILABLE, &error.to_string()))?;
+
     // Revalidate the source and turn before committing the prepared request.
     let (budget, observed_runtime) = tokio::join!(
         state
@@ -610,6 +629,8 @@ async fn start(
         );
     state.side_chats.send(&source_id, Update::SideChatChanged);
     tokio::spawn(async move {
+        // Keep the Host admission through the final save and turn publication.
+        let _dispatch = dispatch;
         let reply = async {
             let options = LLMRequestOptions {
                 request_purpose: Some("side_chat".into()),
@@ -1039,6 +1060,205 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    async fn observe_managed_update(
+        preparation: &mut crate::app_state::planned_update::HostUpdatePreparation,
+        side_chat_active: bool,
+    ) {
+        use crate::app_state::planned_update::HostUpdateReadiness;
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match preparation
+                    .observe()
+                    .await
+                    .expect("a Side Chat should delay a managed update only while it is live")
+                {
+                    HostUpdateReadiness::Busy { message, .. }
+                        if side_chat_active && message.contains("Side Chat") =>
+                    {
+                        break
+                    }
+                    HostUpdateReadiness::Ready => {
+                        assert!(!side_chat_active, "an active Side Chat still owns work");
+                        break;
+                    }
+                    HostUpdateReadiness::Busy { .. } => {
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("managed update should observe Side Chat progress");
+    }
+
+    #[actix_web::test]
+    async fn managed_update_drains_active_side_chats_and_keeps_their_saved_turns() {
+        let home = tempfile::tempdir().unwrap();
+        let mut config = Config::from_data_dir(Some(home.path().into()));
+        config.provider = "openai".into();
+        config.providers_mut().openai = Some(bamboo_config::OpenAIConfig {
+            model: Some("main-chat-model".into()),
+            ..Default::default()
+        });
+        config
+            .memory_mut()
+            .get_or_insert_with(Default::default)
+            .auto_dream_enabled = false;
+        let (call_tx, mut calls) = mpsc::unbounded_channel();
+        let provider: Arc<dyn LLMProvider> = Arc::new(Provider(call_tx));
+        let state = web::Data::new(
+            AppState::new_with_provider_for_managed_update_test(
+                home.path().into(),
+                config,
+                provider.clone(),
+            )
+            .await
+            .unwrap(),
+        );
+        state.provider_registry.replace_with(ProviderRegistry::new(
+            HashMap::from([("openai".into(), provider)]),
+            "openai".into(),
+        ));
+        state.wait_for_boot_reconcile_services().await;
+        let mut sources = [
+            "update-side-first",
+            "update-side-second",
+            "update-side-after",
+        ]
+        .map(|id| Session::new(id, "main-chat-model"));
+        for source in &mut sources {
+            state.save_and_cache_session(source).await;
+        }
+        let [first, second, after] = &sources;
+        let app = test::init_service(
+            App::new()
+                .app_data(state.clone())
+                .configure(crate::routes::configure_routes),
+        )
+        .await;
+        let turn_request = |source: &Session, id: Uuid| {
+            test::TestRequest::post()
+                .uri(&format!("/api/v1/sessions/{}/side-chat/turns", source.id))
+                .set_json(json!({
+                    "id": id,
+                    "source_generation": source_generation(source),
+                    "message": "What is the status?"
+                }))
+                .to_request()
+        };
+        let first_run = Uuid::new_v4();
+        assert_eq!(
+            test::call_service(&app, turn_request(first, first_run))
+                .await
+                .status(),
+            StatusCode::ACCEPTED
+        );
+        let first_call = next_call(&mut calls).await;
+
+        let mut preparation = state.begin_planned_update().await.unwrap();
+        observe_managed_update(&mut preparation, true).await;
+        let second_run = Uuid::new_v4();
+        assert_eq!(
+            test::call_service(&app, turn_request(second, second_run))
+                .await
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(read_record(&state, &second.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .chat
+            .is_none());
+        assert!(matches!(
+            calls.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        drop(preparation);
+
+        let admitted = test::call_service(&app, turn_request(second, second_run)).await;
+        assert_eq!(admitted.status(), StatusCode::ACCEPTED);
+        let second_body: Value = test::read_body_json(admitted).await;
+        let second_call = next_call(&mut calls).await;
+        let mut preparation = state.begin_update(true).await.unwrap();
+        let answer = "The existing Side Chat finished before replacement.";
+        first_call
+            .reply
+            .send(LLMChunk::Token(answer.into()))
+            .unwrap();
+        first_call.reply.send(LLMChunk::Done).unwrap();
+        wait_for_status(&state, &first.id, TurnStatus::Completed).await;
+        observe_managed_update(&mut preparation, true).await;
+        let replay = test::call_service(&app, turn_request(first, first_run)).await;
+        assert_eq!(replay.status(), StatusCode::ACCEPTED);
+        let replay_body: Value = test::read_body_json(replay).await;
+        assert_eq!(replay_body["side_chat"]["turns"][0]["answer"], answer);
+        assert!(matches!(
+            calls.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        let stopped = test::call_service(
+            &app,
+            test::TestRequest::post()
+                .uri(&format!(
+                    "/api/v1/sessions/{}/side-chat/runs/{second_run}/stop",
+                    second.id
+                ))
+                .set_json(json!({"chat_id": second_body["side_chat"]["id"]}))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(stopped.status(), StatusCode::ACCEPTED);
+        wait_for_status(&state, &second.id, TurnStatus::Stopped).await;
+        assert!(first_call.reply.is_closed() && second_call.reply.is_closed());
+        observe_managed_update(&mut preparation, false).await;
+        preparation
+            .commit(|roots| {
+                assert!(roots.is_empty());
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            test::call_service(&app, turn_request(after, Uuid::new_v4()))
+                .await
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !matches!(
+                preparation.observe_committed().await.unwrap(),
+                crate::app_state::planned_update::HostUpdateReadiness::Ready
+            ) {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap();
+        state.shutdown().await;
+
+        let reopened = bamboo_storage::SessionStoreV2::new(home.path().to_owned())
+            .await
+            .unwrap();
+        for (source, run, expected_status, expected_answer) in [
+            (first, first_run, TurnStatus::Completed, answer),
+            (second, second_run, TurnStatus::Stopped, ""),
+        ] {
+            let turn = reopened
+                .with_side_chat(&source.id, |_, record: Option<SideChat>| {
+                    Ok((None, record.unwrap().turns.pop().unwrap()))
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(turn.id, run);
+            assert_eq!(turn.status, expected_status);
+            assert_eq!(turn.answer, expected_answer);
+        }
     }
 
     async fn exercise_side_chat() {

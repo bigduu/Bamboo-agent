@@ -11,7 +11,7 @@ use tokio::sync::{MutexGuard, OwnedMutexGuard};
 use tokio::task::JoinHandle;
 
 use super::ticket_application::TicketUpdatePreparation;
-use super::update_admission::{DispatchHold, UntrackedUpdateAdmission};
+use super::update_admission::{DispatchHold, SideChatUpdateHold, UntrackedUpdateAdmission};
 use super::AppState;
 use crate::browser::{BrowserManager, BrowserUpdateHold};
 
@@ -37,7 +37,6 @@ struct ReadyHosts {
     memory: MemoryMaintenanceUpdateHold,
     schedule: DispatchHold,
     workflow: DispatchHold,
-    side_chat: DispatchHold,
     lifecycle_hooks: DispatchHold,
     ticket: TicketUpdatePreparation,
     _plugin: MutexGuard<'static, ()>,
@@ -69,13 +68,13 @@ pub(crate) struct HostUpdatePreparation {
     config_io: Arc<tokio::sync::Mutex<()>>,
     schedule: UntrackedUpdateAdmission,
     workflow: UntrackedUpdateAdmission,
-    side_chat: UntrackedUpdateAdmission,
     lifecycle_hooks: UntrackedUpdateAdmission,
     services: Arc<crate::service_manager::ServiceManager>,
     mcp: Arc<bamboo_mcp::manager::McpServerManager>,
     tickets: Arc<super::ticket_application::TicketApplication>,
     fabric: bamboo_server_tools::DeployedRegistry,
     phase: HostUpdatePhase,
+    side_chat: SideChatUpdateHold,
     // Release every reversible physical hold before waking parked sessions.
     admission: SessionUpdateAdmission,
 }
@@ -129,6 +128,11 @@ impl AppState {
             router.hold_admissions_for_update().await
         }
         .ok_or_else(|| busy("Another planned update owns session admission"))?;
+        let side_chat = self
+            .side_chats
+            .update_admission
+            .pause_for_update()
+            .ok_or_else(|| busy("Side Chat admission is already held for a planned update"))?;
         Ok(HostUpdatePreparation {
             immediate,
             admission,
@@ -139,13 +143,13 @@ impl AppState {
             config_io: self.config_io_lock.clone(),
             schedule: self.schedule_manager.update_admission().clone(),
             workflow: self.workflow_runs.update_admission().clone(),
-            side_chat: self.side_chats.update_admission.clone(),
             lifecycle_hooks: runtime.lifecycle_hooks.clone(),
             services: self.service_manager.clone(),
             mcp: self.mcp_manager.clone(),
             tickets: self.tickets.clone(),
             fabric: self.fabric_deployer.registry(),
             phase: HostUpdatePhase::Preparing(None),
+            side_chat,
         })
     }
 }
@@ -199,10 +203,9 @@ impl HostUpdatePreparation {
             "Waiting for Workflow admission to finish",
             "This Host has dispatched a Workflow without an update checkpoint",
         )?;
-        let side_chat = self.side_chat.try_hold(
-            "Waiting for Side Chat admission to finish",
-            "This Host has dispatched a Side Chat without an update checkpoint",
-        )?;
+        if !self.side_chat.is_idle() {
+            return Err(busy("Waiting for active Side Chats to finish"));
+        }
         let lifecycle_hooks = self.lifecycle_hooks.try_hold(
             "Waiting for lifecycle hook admission",
             "This Host has dispatched a lifecycle hook without an update checkpoint",
@@ -232,7 +235,6 @@ impl HostUpdatePreparation {
             memory,
             schedule,
             workflow,
-            side_chat,
             lifecycle_hooks,
             ticket,
             _plugin: plugin,
@@ -283,7 +285,6 @@ impl HostUpdatePreparation {
             memory,
             schedule,
             workflow,
-            side_chat,
             lifecycle_hooks,
             mut ticket,
             _plugin,
@@ -293,7 +294,7 @@ impl HostUpdatePreparation {
         memory.close();
         schedule.close();
         workflow.close();
-        side_chat.close();
+        self.side_chat.close();
         lifecycle_hooks.close();
         ticket.commit();
         let external_child = self.child.clone();
@@ -475,12 +476,7 @@ mod tests {
         wait_until_ready(&mut preparation, true).await;
         drop(preparation);
         assert!(state.begin_planned_update().await.is_err());
-        assert!(state
-            .side_chats
-            .update_admission
-            .record_dispatch()
-            .await
-            .is_err());
+        assert!(state.side_chats.update_admission.start_turn().is_err());
         assert!(state
             .managed_lifecycle_hook_admission()
             .unwrap()
@@ -491,43 +487,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn managed_update_host_refuses_a_dispatched_side_chat_and_releases_child_admission() {
+    async fn managed_update_waits_for_owned_side_chat_and_reopens_admission_on_abort() {
         let profile = tempfile::tempdir().unwrap();
         let state = start_managed_host(&profile).await;
-        state
-            .side_chats
-            .update_admission
-            .record_dispatch()
-            .await
-            .unwrap();
+        let active = state.side_chats.update_admission.start_turn().unwrap();
         let mut preparation = state.begin_planned_update().await.unwrap();
-        let error = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                match preparation.observe().await {
-                    Err(error) => break error,
-                    Ok(HostUpdateReadiness::Busy { .. }) => {
+                match preparation.observe().await.unwrap() {
+                    HostUpdateReadiness::Busy { message, .. } if message.contains("Side Chat") => {
+                        break
+                    }
+                    HostUpdateReadiness::Busy { .. } => {
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     }
-                    Ok(HostUpdateReadiness::Ready) => panic!("detached work cannot prove closure"),
+                    HostUpdateReadiness::Ready => panic!("the Side Chat still owns work"),
                 }
             }
         })
         .await
         .unwrap();
-        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
-        assert!(error.to_string().contains("dispatched a Side Chat"));
+        assert!(state.side_chats.update_admission.start_turn().is_err());
         drop(preparation);
         assert!(state
             .external_child_runner
             .try_hold_native_children_for_update()
             .unwrap()
             .is_some());
-        state
-            .side_chats
-            .update_admission
-            .record_dispatch()
-            .await
-            .unwrap();
+        assert!(state.side_chats.update_admission.start_turn().is_ok());
+        drop(active);
         state.shutdown().await;
     }
 }
