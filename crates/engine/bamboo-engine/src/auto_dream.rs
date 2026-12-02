@@ -44,6 +44,8 @@ use crate::project_context::{ProjectContextResolver, SessionProjectIdentity};
 
 const DREAM_RUNTIME_SESSION_ID: &str = "__dream__";
 const DREAM_TRACING_TARGET: &str = "bamboo.auto_dream";
+const EXTRACTION_SYSTEM_PROMPT: &str = "Return one complete JSON object matching the durable-memory and Ledger extraction schema in the request. Follow its source and pagination rules.";
+const NOTEBOOK_SYSTEM_PROMPT: &str = "You are Bamboo's background Dream consolidator. Return only the Dream notebook body sections as plain markdown. Do not return an outer '# Bamboo Dream Notebook' title, metadata lines, or markdown fences.";
 // Auto-Dream tick cadence now lives in `MemoryConfig::auto_dream_interval_secs`
 // (default 30 min); see `spawn_auto_dream_task`.
 const DREAM_FULL_REBUILD_INTERVAL_SECS: i64 = 60 * 60 * 24 * 30;
@@ -52,6 +54,8 @@ const DREAM_MAX_SUMMARY_CHARS: usize = 12_000;
 const EXTRACTION_MAX_TOPICS_PER_SESSION: usize = 4;
 const EXTRACTION_MAX_TOPIC_CHARS: usize = 1_500;
 const EXTRACTION_MAX_CANDIDATES: usize = 8;
+const EXTRACTION_RETRY_MAX_CANDIDATES: usize = 2;
+const EXTRACTION_MAX_RESPONSE_CHARS: usize = 12_000;
 const EXTRACTION_MAX_PAGES_PER_SOURCE_BATCH: usize = 32;
 const EXTRACTION_MAX_CANDIDATES_PER_SOURCE_BATCH: usize =
     EXTRACTION_MAX_CANDIDATES * EXTRACTION_MAX_PAGES_PER_SOURCE_BATCH;
@@ -2368,21 +2372,21 @@ async fn extract_durable_candidate_batch(
     let mut ledger_fingerprints = HashSet::new();
     let provider_aliases = HashMap::from([(provider_session_alias(0), session_id.to_string())]);
 
+    let mut retry_available = true;
     for page_index in 0..EXTRACTION_MAX_PAGES_PER_SOURCE_BATCH {
-        let raw = collect_stream_text(provider.clone(), model, request_prompt).await?;
-        let mut page_memory = parse_extraction_candidates(&raw)?;
-        let source_exhausted = extraction_page_source_exhausted(&raw)?;
-        page_memory.retain_mut(|candidate| {
+        let (mut page, source_exhausted) =
+            collect_extraction_page(provider, model, request_prompt, &mut retry_available).await?;
+        page.memory.retain_mut(|candidate| {
             restore_provider_session_alias(&mut candidate.session_id, &provider_aliases)
         });
-        let mut page_ledger = parse_ledger_candidates(&raw);
-        page_ledger.retain_mut(|candidate| {
+        page.ledger.retain_mut(|candidate| {
             restore_provider_session_alias(&mut candidate.session_id, &provider_aliases)
         });
         let memory_count_before = memory.len();
         let ledger_count_before = ledger.len();
 
-        for candidate in page_memory
+        for candidate in page
+            .memory
             .into_iter()
             .filter(durable_candidate_is_secret_safe)
         {
@@ -2392,7 +2396,8 @@ async fn extract_durable_candidate_batch(
                 memory.push(candidate);
             }
         }
-        for candidate in page_ledger
+        for candidate in page
+            .ledger
             .into_iter()
             .filter(ledger_candidate_is_secret_safe)
         {
@@ -2422,10 +2427,75 @@ async fn extract_durable_candidate_batch(
     ))
 }
 
-fn extraction_page_source_exhausted(raw: &str) -> Result<bool, String> {
-    let value =
-        serde_json::from_str::<serde_json::Value>(bamboo_memory::auto_dream::strip_json_fence(raw))
-            .map_err(|error| format!("failed to parse extraction page status: {error}"))?;
+async fn collect_extraction_page(
+    provider: &Arc<dyn LLMProvider>,
+    model: &str,
+    mut prompt: String,
+    retry_available: &mut bool,
+) -> Result<(ExtractedCandidateBatch, bool), String> {
+    let mut page_limit = EXTRACTION_MAX_CANDIDATES;
+    loop {
+        let raw = collect_complete_stream_text(
+            provider.clone(),
+            model,
+            EXTRACTION_SYSTEM_PROMPT,
+            &prompt,
+        )
+        .await?;
+        let error = if raw.chars().nth(EXTRACTION_MAX_RESPONSE_CHARS).is_some() {
+            format!("AutoDream extraction page exceeded {EXTRACTION_MAX_RESPONSE_CHARS} characters")
+        } else {
+            let payload = bamboo_memory::auto_dream::strip_json_fence(&raw);
+            match serde_json::from_str::<serde_json::Value>(payload) {
+                Ok(value) => return parse_extraction_page(&raw, &value, page_limit),
+                Err(error) => {
+                    let message = format!("failed to parse durable extraction candidates: {error}");
+                    if !error.is_eof() || !payload.starts_with('{') {
+                        return Err(message);
+                    }
+                    message
+                }
+            }
+        };
+
+        if !std::mem::take(retry_available) {
+            return Err(error);
+        }
+        // Ask for a complete replacement using the same source and already-returned
+        // candidates. The failed page contributes no text or candidates to the retry.
+        page_limit = EXTRACTION_RETRY_MAX_CANDIDATES;
+        tracing::info!(target: DREAM_TRACING_TARGET, event = "extraction_page_retry", "Retrying an incomplete or oversized extraction page");
+        prompt.push_str(&format!(
+            "\n\n## Retry this extraction page\nReturn compact JSON with at most {page_limit} durable-memory candidates and {page_limit} Ledger candidates. Include both candidates and ledger_candidates arrays, using [] when empty, and an explicit source_exhausted boolean. Set it to false whenever candidates remain for another page."
+        ));
+    }
+}
+
+fn parse_extraction_page(
+    raw: &str,
+    value: &serde_json::Value,
+    page_limit: usize,
+) -> Result<(ExtractedCandidateBatch, bool), String> {
+    let memory = parse_extraction_candidates(raw)?;
+    let source_exhausted = extraction_page_source_exhausted(value, page_limit)?;
+    let ledger = if page_limit == EXTRACTION_RETRY_MAX_CANDIDATES {
+        if !value["candidates"].is_array() || !value["ledger_candidates"].is_array() {
+            return Err(
+                "AutoDream extraction retry page must include both candidate arrays".into(),
+            );
+        }
+        Vec::<LedgerExtractionCandidate>::deserialize(&value["ledger_candidates"])
+            .map_err(|error| format!("invalid Ledger candidates on extraction retry: {error}"))?
+    } else {
+        parse_ledger_candidates(raw)
+    };
+    Ok((ExtractedCandidateBatch { memory, ledger }, source_exhausted))
+}
+
+fn extraction_page_source_exhausted(
+    value: &serde_json::Value,
+    page_limit: usize,
+) -> Result<bool, String> {
     let candidate_count = |field: &str| {
         value
             .get(field)
@@ -2438,10 +2508,9 @@ fn extraction_page_source_exhausted(raw: &str) -> Result<bool, String> {
         ("durable-memory", memory_candidate_count),
         ("Ledger", ledger_candidate_count),
     ] {
-        if count > EXTRACTION_MAX_CANDIDATES {
+        if count > page_limit {
             return Err(format!(
-                "AutoDream extraction page returned {count} {label} candidates; maximum is {}",
-                EXTRACTION_MAX_CANDIDATES
+                "AutoDream extraction page returned {count} {label} candidates; maximum is {page_limit}"
             ));
         }
     }
@@ -2450,6 +2519,9 @@ fn extraction_page_source_exhausted(raw: &str) -> Result<bool, String> {
     match value.get("source_exhausted") {
         Some(serde_json::Value::Bool(exhausted)) => Ok(*exhausted),
         Some(_) => Err("AutoDream extraction source_exhausted must be a boolean".to_string()),
+        None if page_limit == EXTRACTION_RETRY_MAX_CANDIDATES => Err(
+            "AutoDream extraction retry page must declare source_exhausted; source watermark was not acknowledged".to_string(),
+        ),
         None if !page_is_saturated => Ok(true),
         None => Err(
             "AutoDream extraction saturated the eight-candidate page without source_exhausted; source watermark was not acknowledged"
@@ -3014,26 +3086,13 @@ async fn persist_ledger_candidates(
     Ok(writes)
 }
 
-async fn collect_stream_text(
-    provider: Arc<dyn LLMProvider>,
-    model: &str,
-    prompt: String,
-) -> Result<String, String> {
-    let content = collect_complete_stream_text(provider, model, prompt).await?;
-    Ok(truncate_chars(&content, DREAM_MAX_SUMMARY_CHARS))
-}
-
 async fn collect_complete_stream_text(
     provider: Arc<dyn LLMProvider>,
     model: &str,
-    prompt: String,
+    system_prompt: &str,
+    prompt: &str,
 ) -> Result<String, String> {
-    let messages = vec![
-        Message::system(
-            "You are Bamboo's background Dream consolidator. Return only the Dream notebook body sections as plain markdown. Do not return an outer '# Bamboo Dream Notebook' title, metadata lines, or markdown fences."
-        ),
-        Message::user(prompt),
-    ];
+    let messages = vec![Message::system(system_prompt), Message::user(prompt)];
     let options = LLMRequestOptions {
         session_id: Some(DREAM_RUNTIME_SESSION_ID.to_string()),
         reasoning_effort: Some(ReasoningEffort::High),
@@ -3129,7 +3188,9 @@ async fn build_dream_notebook_body(
             build_consolidation_prompt(&to_consolidation_sessions(&source_window.sessions))
         }
     };
-    let raw_body = collect_complete_stream_text(provider.clone(), model, prompt).await?;
+    let raw_body =
+        collect_complete_stream_text(provider.clone(), model, NOTEBOOK_SYSTEM_PROMPT, &prompt)
+            .await?;
     if !extraction_sources_are_secret_safe(&[raw_body.as_str()]) {
         return Err("auto-dream rejected secret-like notebook output".to_string());
     }
@@ -4371,19 +4432,24 @@ mod tests {
     #[derive(Clone)]
     struct SequenceProvider {
         responses: Arc<Mutex<Vec<String>>>,
-        prompts: Arc<Mutex<Vec<String>>>,
+        requests: Arc<Mutex<Vec<(String, String)>>>,
     }
 
     impl SequenceProvider {
         fn new(responses: Vec<String>) -> Self {
             Self {
                 responses: Arc::new(Mutex::new(responses)),
-                prompts: Arc::new(Mutex::new(Vec::new())),
+                requests: Arc::new(Mutex::new(Vec::new())),
             }
         }
 
         fn recorded_prompts(&self) -> Vec<String> {
-            self.prompts.lock().expect("lock poisoned").clone()
+            self.requests
+                .lock()
+                .expect("lock poisoned")
+                .iter()
+                .map(|(_, prompt)| prompt.clone())
+                .collect()
         }
     }
 
@@ -4429,6 +4495,10 @@ mod tests {
     }
 
     fn extraction_response(title: &str, content: &str) -> String {
+        extraction_page_response(title, content, true)
+    }
+
+    fn extraction_page_response(title: &str, content: &str, source_exhausted: bool) -> String {
         serde_json::json!({
             "candidates": [{
                 "title": title,
@@ -4440,7 +4510,7 @@ mod tests {
                 "confidence": "high"
             }],
             "ledger_candidates": [],
-            "source_exhausted": true
+            "source_exhausted": source_exhausted
         })
         .to_string()
     }
@@ -4454,8 +4524,11 @@ mod tests {
             _max_output_tokens: Option<u32>,
             _model: &str,
         ) -> Result<LLMStream, LLMError> {
-            if let Some(prompt) = messages.last().map(|message| message.content.clone()) {
-                self.prompts.lock().expect("lock poisoned").push(prompt);
+            if let (Some(system), Some(prompt)) = (messages.first(), messages.last()) {
+                self.requests
+                    .lock()
+                    .expect("lock poisoned")
+                    .push((system.content.clone(), prompt.content.clone()));
             }
             let text = self.responses.lock().expect("lock poisoned").remove(0);
             Ok(Box::pin(stream::iter(vec![
@@ -4544,9 +4617,10 @@ mod tests {
     #[tokio::test]
     async fn complete_stream_text_rejects_clean_eof_without_done() {
         let provider: Arc<dyn LLMProvider> = Arc::new(IncompleteProvider);
-        let error = collect_complete_stream_text(provider, "test-model", "prompt".to_string())
-            .await
-            .expect_err("clean EOF without Done must remain retryable");
+        let error =
+            collect_complete_stream_text(provider, "test-model", NOTEBOOK_SYSTEM_PROMPT, "prompt")
+                .await
+                .expect_err("clean EOF without Done must remain retryable");
         assert_eq!(error, "auto-dream stream ended before completion");
     }
 
@@ -6610,6 +6684,114 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn truncated_extraction_retries_the_same_continuation_without_replaying_partial_candidates(
+    ) {
+        let first = extraction_page_response("First fact", "Keep this fact", false);
+        let partial = r#"```json
+{"candidates":[{"title":"Discarded draft","type":"reference","content":"Uncommitted draft"},{"title":"cut"#;
+        let last = extraction_response("Final fact", "Keep this too");
+        let sequence = Arc::new(SequenceProvider::new(vec![first, partial.into(), last]));
+        let provider: Arc<dyn LLMProvider> = sequence.clone();
+        let batch = extract_durable_candidate_batch(
+            &provider,
+            "fixture",
+            "Review this source".into(),
+            "pagination-session",
+        )
+        .await
+        .unwrap();
+
+        let titles: Vec<_> = batch
+            .memory
+            .iter()
+            .map(|candidate| candidate.title.as_str())
+            .collect();
+        assert_eq!(titles, ["First fact", "Final fact"]);
+        let prompts = sequence.recorded_prompts();
+        assert_eq!(prompts.len(), 3);
+        assert!(prompts[1].contains("Exhaustive continuation page 2"));
+        assert!(prompts[1].contains("First fact"));
+        assert!(prompts[2].starts_with(&prompts[1]));
+        assert!(prompts[2].len() > prompts[1].len());
+        assert!(!prompts[2].contains("Discarded draft"));
+    }
+
+    #[tokio::test]
+    async fn extraction_repair_requires_complete_arrays_before_writes_or_watermarks() {
+        let truncated = r#"{"candidates":["#;
+        let mut payload: serde_json::Value = serde_json::from_str(&extraction_response(
+            "First fact",
+            "Keep complete memory on an ordinary page",
+        ))
+        .unwrap();
+        payload["ledger_candidates"] = serde_json::json!([
+            { "title": "Renew", "kind": "todo", "due_at": 42 }
+        ]);
+        let malformed_ledger = payload.to_string();
+        let normal: Arc<dyn LLMProvider> =
+            Arc::new(SequenceProvider::new(vec![malformed_ledger.clone()]));
+        let ordinary = extract_durable_candidate_batch(
+            &normal,
+            "fixture",
+            "Review this source".into(),
+            "ordinary-session",
+        )
+        .await
+        .expect("ordinary mixed pages retain valid memory");
+        assert_eq!(ordinary.memory.len(), 1);
+        assert!(ordinary.ledger.is_empty());
+
+        assert_rejected_extraction_source(
+            vec![truncated.into(), malformed_ledger],
+            "invalid Ledger candidates on extraction retry",
+        )
+        .await;
+        for incomplete in [
+            r#"{"source_exhausted":true}"#,
+            r#"{"ledger_candidates":[],"source_exhausted":true}"#,
+            r#"{"candidates":[],"source_exhausted":true}"#,
+        ] {
+            assert_rejected_extraction_source(
+                vec![truncated.into(), incomplete.into()],
+                "must include both candidate arrays",
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn extraction_repair_budget_and_page_status_preserve_unacknowledged_sources() {
+        let truncated = r#"{"candidates":[{"title":"incomplete"#;
+        let more = extraction_page_response("First fact", "Still pending", false);
+        assert_rejected_extraction_source(
+            vec![truncated.into(), more, truncated.into()],
+            "EOF while parsing a string",
+        )
+        .await;
+
+        let large = format!(
+            r#"{{"candidates":[],{}"source_exhausted":true}}"#,
+            " ".repeat(EXTRACTION_MAX_RESPONSE_CHARS),
+        );
+        assert!(parse_extraction_candidates(&large).is_ok());
+        assert_rejected_extraction_source(
+            vec![large, r#"{"candidates":[]}"#.into()],
+            "must declare source_exhausted",
+        )
+        .await;
+        assert_rejected_extraction_source(
+            vec![
+                truncated.into(),
+                r#"{"ledger_candidates":[{},{},{}],"source_exhausted":true}"#.into(),
+            ],
+            "maximum is 2",
+        )
+        .await;
+        assert_rejected_extraction_source(vec!["plain text".into()], "expected value").await;
+        assert_rejected_extraction_source(vec![String::new()], "empty content").await;
+    }
+
+    #[tokio::test]
     async fn saturated_extraction_pages_continue_to_exhaustion_and_reject_no_progress() {
         let first_page_candidates = (0..EXTRACTION_MAX_CANDIDATES)
             .map(|index| {
@@ -7214,6 +7396,11 @@ mod tests {
 
     #[tokio::test]
     async fn extraction_rejects_unknown_envelope_fields_before_sinks_and_watermark() {
+        assert_rejected_extraction_source(vec![r#"{"credential_label":"password","candidates":[{"title":"Production database","type":"reference","content":"hunter2","session_id":"session-unknown-field"}]}"#
+                .to_string()], "unknown field").await;
+    }
+
+    async fn assert_rejected_extraction_source(responses: Vec<String>, message: &str) {
         let temp_dir = tempfile::tempdir().expect("tempdir");
         bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
         let session_store = Arc::new(
@@ -7222,10 +7409,9 @@ mod tests {
                 .expect("session store"),
         );
         let storage: Arc<dyn Storage> = session_store.clone();
-        let provider: Arc<dyn LLMProvider> = Arc::new(SequenceProvider::new(vec![
-            r#"{"credential_label":"password","candidates":[{"title":"Production database","type":"reference","content":"hunter2","session_id":"session-unknown-field"}]}"#
-                .to_string(),
-        ]));
+        let expected_calls = responses.len();
+        let sequence = Arc::new(SequenceProvider::new(responses));
+        let provider: Arc<dyn LLMProvider> = sequence.clone();
 
         let mut session = bamboo_agent_core::Session::new("session-unknown-field", "model");
         session.add_message(Message::user("Remember the production database."));
@@ -7255,7 +7441,7 @@ mod tests {
         .await;
         let ledger = LedgerStore::new(temp_dir.path());
 
-        extract_and_persist_durable_candidates(
+        let outcome = extract_and_persist_durable_candidates(
             &context,
             &provider,
             &memory,
@@ -7263,8 +7449,19 @@ mod tests {
             "fast-model",
             &sessions,
         )
-        .await
-        .expect_err("unknown envelope fields must fail the extraction");
+        .await;
+        assert!(
+            memory
+                .read_session_state("session-unknown-field")
+                .await
+                .expect("read extraction state")
+                .last_extracted_at
+                .is_none(),
+            "a rejected provider payload must not acknowledge its source"
+        );
+        let error = outcome.expect_err("a rejected page must fail extraction");
+        assert!(error.contains(message), "{error}");
+        assert_eq!(sequence.recorded_prompts().len(), expected_calls);
         assert!(memory
             .list_memory_documents(MemoryScope::Global, None)
             .await
@@ -7275,15 +7472,6 @@ mod tests {
             .await
             .expect("list Ledger")
             .is_empty());
-        assert!(
-            memory
-                .read_session_state("session-unknown-field")
-                .await
-                .expect("read extraction state")
-                .last_extracted_at
-                .is_none(),
-            "a rejected provider payload must not acknowledge its source"
-        );
     }
 
     #[tokio::test]
@@ -7357,6 +7545,12 @@ mod tests {
 
         let prompts = provider.recorded_prompts();
         assert_eq!(prompts.len(), 2, "one extraction and one Dream call");
+        {
+            let requests = provider.requests.lock().expect("lock poisoned");
+            assert!(requests[0].0.contains("JSON"));
+            assert!(!requests[0].0.contains("plain markdown"));
+            assert!(requests[1].0.contains("plain markdown"));
+        }
         assert!(
             prompts[0].contains("Extract only durable memory candidates"),
             "the extraction model call must run first"
