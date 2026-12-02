@@ -97,7 +97,16 @@ pub fn matches_root(target: &ManagedWorkRoot, spec: &DispatchSpec, session: &Ses
         && session.root_session_id == session.id
         && target.session_id().as_deref() == Ok(session.id.as_str())
         && session.project_id_meta().as_deref() == Some(target.project_id.as_str())
-        && session.conversation_reset.is_none()
+        && target.existing.as_ref().map_or_else(
+            || session.conversation_reset.is_none(),
+            |target| {
+                let mut current = bamboo_domain::SessionCallerReference::from(session);
+                // Activating a Root can resolve a previously absent runtime
+                // Workspace field from its existing canonical Project path.
+                current.workspace.clone_from(&target.session.workspace);
+                current == target.session
+            },
+        )
         && spec.workspace.as_ref().is_some_and(|workspace| {
             session.workspace_path_meta().as_deref() == Some(workspace.worktree.as_str())
                 && session

@@ -109,7 +109,8 @@ impl BackgroundExecWaitOwner {
     }
 }
 
-fn root_writer_fence(session: &Session) -> Option<String> {
+/// Read the fence hash of the Root writer that published this canonical runtime.
+pub fn root_writer_fence(session: &Session) -> Option<String> {
     #[derive(Deserialize)]
     struct RuntimeObservation {
         fence_sha256: String,

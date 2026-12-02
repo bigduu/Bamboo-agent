@@ -754,6 +754,7 @@ impl AppState {
             root_creator.clone(),
             persistence.clone(),
             provider_registry.clone(),
+            file_session_inbox.clone(),
         );
         let diagnostics = Arc::new(crate::tools::diagnostics::DiagnosticsSource::default());
         let workflow_workspace_scope_guard =
