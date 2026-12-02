@@ -425,7 +425,7 @@ pub type ServeReadyNotifier = Box<dyn FnOnce(&str, &[SocketAddr]) -> std::io::Re
 
 /// Operator-provided input for the standalone access credential store.
 pub enum StartupPassword {
-    /// Set this password explicitly before opening the listener.
+    /// Set this password explicitly before serving requests.
     Set(String),
     /// Reuse the saved password or read a seed for first setup.
     Initialize {
@@ -460,6 +460,7 @@ async fn run_with_static_options(
     require_limiter_for_nonloopback(bind, apply_rate_limit)?;
 
     let static_dir = resolve_runtime_static_dir(&bamboo_home_dir, static_dir)?;
+    let rustls_cfg = tls.as_ref().map(build_rustls_config).transpose()?;
 
     let app_state = if shutdown.is_some() {
         AppState::new_for_managed_update(bamboo_home_dir.clone()).await
@@ -468,6 +469,7 @@ async fn run_with_static_options(
     }
     .map_err(|e| format!("Failed to initialize app state: {e}"))?;
     let mut require_password = false;
+    let mut password_update = None;
     if let Some(startup) = startup_password {
         let password_configured = app_state
             .config
@@ -483,10 +485,24 @@ async fn run_with_static_options(
             }
         };
         if require_password {
-            if let Err(error) = prepare_startup_access_password(&app_state, startup).await {
-                app_state.finish_shutdown(false).await;
-                return Err(error);
+            match prepare_startup_access_password(&app_state, startup).await {
+                Ok(update) => password_update = update,
+                Err(error) => {
+                    app_state.finish_shutdown(false).await;
+                    return Err(error);
+                }
             }
+        }
+    }
+    let mut listeners = build_bind_listeners(bind, port)?;
+    let addresses = bound_addresses(&listeners)?;
+    // Reserve the requested sockets before changing persisted credentials.
+    // Actix starts accepting only after the save has succeeded.
+    if let Some(update) = password_update {
+        if let Err(error) = update.save(&app_state).await {
+            drop(listeners);
+            app_state.finish_shutdown(false).await;
+            return Err(error);
         }
     }
     let app_state = app_state.into_http_data();
@@ -494,13 +510,6 @@ async fn run_with_static_options(
     // below consumes `app_state`. #119.
     let app_state_for_shutdown = app_state.clone();
     let workers = resolve_worker_count();
-    // Validate the TLS configuration before opening any listeners.
-    let rustls_cfg = match &tls {
-        Some(tls) => Some(build_rustls_config(tls)?),
-        None => None,
-    };
-    let mut listeners = build_bind_listeners(bind, port)?;
-    let addresses = bound_addresses(&listeners)?;
     let tailscale = if !apply_rate_limit
         && rustls_cfg.is_none()
         && static_dir.is_some()

@@ -1,5 +1,6 @@
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use std::fs::{self, File};
-use std::io::{self, IsTerminal, Read};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::Path;
 
 const MAX_PASSWORD_FILE_BYTES: u64 = 4096;
@@ -15,19 +16,53 @@ pub(super) fn read_initial_password(path: Option<&Path>) -> Result<String, Strin
     if !is_interactive() {
         return Err("A Bamboo access password must be initialized. Run in a terminal or supply --password-file.".into());
     }
-    // Disable echo before rpassword writes either prompt, including for
-    // terminals which send clipboard input as soon as the prompt appears.
+    // Disable echo before either prompt. Read Ctrl+C as a key so cancellation
+    // always returns through the guard that owns the original terminal mode.
     crossterm::terminal::enable_raw_mode()
         .map_err(|error| format!("Cannot disable terminal input echo: {error}"))?;
     let _terminal = RestoreTerminal;
-    let password = rpassword::prompt_password("Set Bamboo access password: ")
+    let password = read_hidden_line("Set Bamboo access password: ")
         .map_err(|error| format!("Cannot read the access password: {error}"))?;
-    let confirmation = rpassword::prompt_password("Confirm Bamboo access password: ")
+    let confirmation = read_hidden_line("Confirm Bamboo access password: ")
         .map_err(|error| format!("Cannot read the password confirmation: {error}"))?;
     if password.trim() != confirmation.trim() {
         return Err("Bamboo access passwords do not match.".into());
     }
     Ok(password)
+}
+
+fn read_hidden_line(prompt: &str) -> io::Result<String> {
+    let mut stderr = io::stderr().lock();
+    write!(stderr, "{prompt}")?;
+    stderr.flush()?;
+
+    let mut password = String::new();
+    let result = loop {
+        let Event::Key(key) = event::read()? else {
+            continue;
+        };
+        if key.kind == KeyEventKind::Release {
+            continue;
+        }
+        let control = key.modifiers.difference(KeyModifiers::SHIFT) == KeyModifiers::CONTROL;
+        match key.code {
+            KeyCode::Enter => break Ok(password),
+            KeyCode::Backspace => {
+                password.pop();
+            }
+            KeyCode::Char('c' | 'C' | 'd' | 'D') if control => {
+                break Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Password entry cancelled",
+                ));
+            }
+            KeyCode::Char('u' | 'U') if control => password.clear(),
+            KeyCode::Char(value) if !control => password.push(value),
+            _ => {}
+        }
+    };
+    write!(stderr, "\r\n")?;
+    result
 }
 
 struct RestoreTerminal;

@@ -232,8 +232,7 @@ libc = "0.2"
 tempfile = "3"
 
 # Hidden terminal input for the standalone access-password setup.
-crossterm = { version = "0.29", default-features = false }
-rpassword = "7.5.5"
+crossterm = { version = "0.29", default-features = false, features = ["events", "windows"] }
 
 # Database
 rusqlite = { version = "0.41", features = ["bundled", "chrono"] }

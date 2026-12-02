@@ -201,7 +201,7 @@ struct ServeArgs {
     #[arg(long, conflicts_with_all = ["parent_pid", "supervisor_scope_native_confirmation"])]
     require_password: bool,
 
-    /// Set or change the access password before listening. Implies --require-password.
+    /// Set or change the access password before serving. Implies --require-password.
     /// The value is visible in command-line arguments. To provision a secret, use --password-file.
     #[arg(
         long,

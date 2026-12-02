@@ -1,4 +1,5 @@
 use std::fs::{self, OpenOptions};
+use std::future::Future;
 use std::io::{self, Read};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -76,25 +77,26 @@ pub(super) async fn launch(home: &Path, args: ServeArgs) -> Result<(), String> {
     if bootstrap.len() as u64 > MAX_BOOTSTRAP_BYTES {
         return Err("Background startup parameters exceed the size limit.".into());
     }
+    let cancelled = listen_for_cancellation()
+        .map_err(|error| format!("Cannot watch for a startup interruption: {error}"))?;
     let mut child = tokio::process::Command::from(command)
         .spawn()
         .map_err(|error| format!("Cannot launch Bamboo: {error}"))?;
-    let started = time::timeout(STARTUP_TIMEOUT, async {
-        let mut input = child.stdin.take().expect("piped child stdin");
-        input.write_all(&bootstrap).await?;
-        drop(input);
-        wait_until_listening(&mut child, &ready_file).await
-    })
-    .await;
-
-    let started = started
-        .map_err(|_| {
-            format!(
+    let started = tokio::select! {
+        biased;
+        () = cancelled => Err("Startup cancelled".to_string()),
+        result = time::timeout(STARTUP_TIMEOUT, async {
+            let mut input = child.stdin.take().expect("piped child stdin");
+            input.write_all(&bootstrap).await?;
+            drop(input);
+            wait_until_listening(&mut child, &ready_file).await
+        }) => result
+            .map_err(|_| format!(
                 "Startup timed out after {} seconds",
                 STARTUP_TIMEOUT.as_secs()
-            )
-        })
-        .and_then(|result| result.map_err(|error| error.to_string()));
+            ))
+            .and_then(|result| result.map_err(|error| error.to_string())),
+    };
     let ready = match started {
         Ok(ready) => ready,
         Err(error) => {
@@ -162,6 +164,30 @@ pub(super) fn notify_listening(path: PathBuf) -> ServeReadyNotifier {
         )?;
         file.persist_noclobber(path)?;
         Ok(())
+    })
+}
+
+// Install the handlers before spawning so a signal cannot leave a just-started
+// child running unreported while the launcher is still waiting for readiness.
+#[cfg(unix)]
+fn listen_for_cancellation() -> io::Result<impl Future<Output = ()>> {
+    use tokio::signal::unix::{signal, SignalKind};
+
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+        }
+    })
+}
+
+#[cfg(windows)]
+fn listen_for_cancellation() -> io::Result<impl Future<Output = ()>> {
+    let mut interrupt = tokio::signal::windows::ctrl_c()?;
+    Ok(async move {
+        interrupt.recv().await;
     })
 }
 

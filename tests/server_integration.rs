@@ -89,6 +89,10 @@ mod startup_access_password {
     static SERVER_STARTUP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn command(fixture: &Path) -> (Command, String) {
+        command_with_bind(fixture, "0.0.0.0")
+    }
+
+    fn command_with_bind(fixture: &Path, bind: &str) -> (Command, String) {
         let port = TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -96,7 +100,7 @@ mod startup_access_password {
             .port();
         let mut command = serve_command(fixture);
         command
-            .args(["--bind", "0.0.0.0", "--port"])
+            .args(["--bind", bind, "--port"])
             .arg(port.to_string());
         (command, format!("http://127.0.0.1:{port}"))
     }
@@ -426,6 +430,86 @@ mod startup_access_password {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_the_password_prompt_restores_terminal_echo() {
+        use std::io::{Read, Write};
+        use std::mem::MaybeUninit;
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use tokio::io::{unix::AsyncFd, Interest};
+
+        fn terminal_mode(terminal: &fs::File) -> libc::tcflag_t {
+            let mut settings = MaybeUninit::<libc::termios>::uninit();
+            // SAFETY: The owned PTY descriptor and writable output location are valid.
+            unsafe {
+                assert_eq!(
+                    libc::tcgetattr(terminal.as_raw_fd(), settings.as_mut_ptr()),
+                    0
+                );
+                settings.assume_init().c_lflag
+            }
+        }
+
+        let _startup = SERVER_STARTUP.lock().await;
+        let temp = tempfile::tempdir().unwrap();
+        let (master, terminal) = unsafe {
+            let mut master = -1;
+            let mut terminal = -1;
+            // SAFETY: openpty writes the two owned descriptors on success.
+            assert_eq!(
+                libc::openpty(
+                    &mut master,
+                    &mut terminal,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                ),
+                0
+            );
+            let master = fs::File::from_raw_fd(master);
+            let terminal = fs::File::from_raw_fd(terminal);
+            assert_eq!(
+                libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK),
+                0
+            );
+            (AsyncFd::new(master).unwrap(), terminal)
+        };
+        let original_mode = terminal_mode(&terminal);
+        let (mut command, _) = command(temp.path());
+        let mut child = command
+            .stdin(terminal.try_clone().unwrap())
+            .stderr(terminal.try_clone().unwrap())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        time::timeout(Duration::from_secs(45), async {
+            let mut seen = Vec::new();
+            let mut buffer = [0; 1024];
+            let prompt = b"Set Bamboo access password: ";
+            while !seen.windows(prompt.len()).any(|part| part == prompt) {
+                let count = master
+                    .async_io(Interest::READABLE, |mut pty| pty.read(&mut buffer))
+                    .await
+                    .unwrap();
+                assert!(count > 0);
+                seen.extend_from_slice(&buffer[..count]);
+            }
+            assert_eq!(terminal_mode(&terminal) & libc::ECHO, 0);
+            assert_eq!(
+                master
+                    .async_io(Interest::WRITABLE, |mut pty| pty.write(b"\x03"))
+                    .await
+                    .unwrap(),
+                1
+            );
+            assert!(!child.wait().await.unwrap().success());
+        })
+        .await
+        .expect("password prompt must exit after Ctrl+C");
+        assert_eq!(terminal_mode(&terminal), original_mode);
+    }
+
     // Only constructed from our fixture launcher's startup receipt, never
     // from a configured port or a machine-wide process lookup.
     struct BackgroundFixture(u32);
@@ -569,20 +653,48 @@ mod startup_access_password {
     }
 
     #[tokio::test]
-    async fn background_does_not_report_success_for_an_existing_listener() {
+    async fn occupied_port_rejects_background_start_without_replacing_the_password() {
         let _startup = SERVER_STARTUP.lock().await;
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
         let temp = tempfile::tempdir().unwrap();
-        let mut command = serve_command(temp.path());
-        command
+        let fixture = temp.path();
+        let password = uuid::Uuid::new_v4().to_string();
+        let replacement = uuid::Uuid::new_v4().to_string();
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let (mut process, base) = command_with_bind(fixture, "127.0.0.1");
+        process.arg("--password").arg(&password);
+        let mut process = ready(process, &client, &base, fixture).await;
+
+        let mut blocked = serve_command(fixture);
+        blocked
             .args(["--background", "--bind", "127.0.0.1", "--port"])
-            .arg(address.port().to_string());
-        let output = background_output(command).await;
+            .arg(base.rsplit_once(':').unwrap().1)
+            .arg("--password")
+            .arg(&replacement);
+        let output = background_output(blocked).await;
         let _server = BackgroundFixture::from_stdout(&String::from_utf8_lossy(&output.stdout));
         assert!(!output.status.success());
         let log = fs::read_to_string(temp.path().join("data/logs/background-stderr.log")).unwrap();
         assert!(log.contains("Failed to bind listener"), "{log}");
-        std::net::TcpStream::connect_timeout(&address, Duration::from_secs(1)).unwrap();
+        assert_eq!(
+            verify(&client, &base, &password).await.status(),
+            StatusCode::OK
+        );
+        process.kill().await.unwrap();
+
+        let (process, base) = command(fixture);
+        let mut process = ready(process, &client, &base, fixture).await;
+        assert_eq!(
+            verify(&client, &base, &password).await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            verify(&client, &base, &replacement).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        process.kill().await.unwrap();
     }
 }

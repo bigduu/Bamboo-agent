@@ -24,7 +24,7 @@ bamboo serve --bind 192.168.1.50
 ```
 
 On the first start, enter and confirm an access password in the terminal.
-Bamboo saves the verifier in its credential store before opening the listener.
+Bamboo saves the verifier in its credential store before accepting requests.
 Open that server address on port `9562` and enter the password in Lotus.
 The same password protects the API and WebSocket. Manage later password
 changes under **Settings → System → Access Password**.
@@ -36,7 +36,7 @@ bamboo serve --bind 192.168.1.50 --password "<access-password>"
 ```
 
 An explicit `--password` value enables password protection and takes effect
-before the listener starts. The value can appear in process listings and
+before the server accepts requests. The value can appear in process listings and
 shell history. Use a terminal prompt or a password file for secret input.
 
 For a background service, require authentication explicitly and supply the

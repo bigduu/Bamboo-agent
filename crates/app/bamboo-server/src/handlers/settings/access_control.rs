@@ -407,17 +407,22 @@ fn replace_access_verifier(config: &mut Config, verifier: Option<(String, String
     access.updated_at = Some(Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true));
 }
 
+pub(crate) struct StartupAccessPasswordUpdate {
+    revision: u64,
+    password: String,
+}
+
 pub(crate) async fn prepare_startup_access_password(
     app_state: &AppState,
     startup: crate::server::StartupPassword,
-) -> Result<(), String> {
+) -> Result<Option<StartupAccessPasswordUpdate>, String> {
     use crate::server::StartupPassword;
 
     // AppState loads the encrypted verifier. The exact status snapshot below
     // deliberately strips verifier material and supplies the initial CAS revision.
     let saved_password_usable = has_usable_access_password(&*app_state.config.read().await);
     if saved_password_usable && matches!(&startup, StartupPassword::Initialize { .. }) {
-        return Ok(());
+        return Ok(None);
     }
     let exact = app_state
         .read_exact_credential_section(bamboo_config::SectionId::AccessControl)
@@ -444,22 +449,27 @@ pub(crate) async fn prepare_startup_access_password(
     {
         return Err("The Bamboo access password must be a single line with at least four characters and cannot be a mask.".into());
     }
-    app_state
-        .update_access_control_credentials(
-            exact.section.revision,
-            true,
-            BTreeSet::new(),
-            move |config| {
+    Ok(Some(StartupAccessPasswordUpdate {
+        revision: exact.section.revision,
+        password,
+    }))
+}
+
+impl StartupAccessPasswordUpdate {
+    pub(crate) async fn save(self, app_state: &AppState) -> Result<(), String> {
+        let Self { revision, password } = self;
+        app_state
+            .update_access_control_credentials(revision, true, BTreeSet::new(), move |config| {
                 let password = password.trim();
                 if !verify_password(config, password) {
                     replace_access_verifier(config, Some(generate_access_verifier(password)?));
                 }
                 Ok(())
-            },
-        )
-        .await
-        .map_err(|error| format!("Cannot save the Bamboo access password: {error}"))?;
-    Ok(())
+            })
+            .await
+            .map_err(|error| format!("Cannot save the Bamboo access password: {error}"))?;
+        Ok(())
+    }
 }
 
 fn verify_password(config: &Config, password: &str) -> bool {
