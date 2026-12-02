@@ -14,6 +14,41 @@ bamboo serve
 Good for a single-user desktop/laptop setup, or as the target a sidecar
 process manager (like Bodhi) launches directly.
 
+### Password-protected access from the local network
+
+Run the executable for your OS from a terminal and bind it to the server's
+private IP address. Replace `192.168.1.50` with that address.
+
+```text
+bamboo serve --bind 192.168.1.50
+```
+
+On the first start, enter and confirm an access password in the terminal.
+Bamboo saves the verifier in its credential store before opening the listener.
+Open that server address on port `9562` and enter the password in Lotus.
+The same password protects the API and WebSocket. Manage later password
+changes under **Settings → System → Access Password**.
+
+For a background service, require authentication explicitly and supply the
+initial password through a private UTF-8 file containing one line. The path
+can be a regular filesystem path or a mounted secret.
+
+```text
+bamboo serve --bind 192.168.1.50 --password-file /path/to/access-password
+```
+
+`--password-file` enables `--require-password` and seeds the password only on
+first setup. Later starts reuse the saved verifier. You can keep the
+`--require-password` flag and remove the seed file after commissioning. A
+protected start fails before listening if initial setup has no terminal or
+usable password file. Once a standalone network server has a saved access
+password, subsequent starts require authentication automatically.
+
+For passwords and session cookies in transit, configure Bamboo's
+[native TLS](../config-reference.md#server) with a certificate the visiting
+devices trust. The same-origin page and API share one address. Page assets
+have their own rate-limit budget on this listener.
+
 ## Option 2 — systemd (bare-metal Linux server)
 
 ```ini
@@ -79,22 +114,12 @@ you'd rather mount a file.
 
 ## Network exposure — the part you must not skip
 
-**Do not widen the Docker publish (or any bind) to `0.0.0.0`/a LAN IP without
-also putting an authenticating reverse proxy in front.** Two things compound:
-
-1. A fresh instance has no credential configured — the access-control gate is
-   inert until you set a password.
-2. Even once a password **is** set, the server treats every private-range
-   (RFC1918) peer as trusted-local and skips the password check by design
-   (desktop-mode convenience) — so any host on the same subnet reaches the
-   tool-executing agent unauthenticated.
-
-Keep the loopback-only publish/bind and put a real reverse proxy (nginx,
-Caddy, Traefik) in front on whichever network needs remote access, terminating
-TLS and its own auth there. Alternatively, set `server.tls` (`cert_file`/
-`key_file` in `config.json` — see the [config reference](../config-reference.md#server))
-for manual TLS termination inside Bamboo itself, if a separate proxy isn't an
-option.
+For direct network access, use the
+[password-protected listener](#password-protected-access-from-the-local-network)
+with native TLS. Configure the Docker port mapping for the interface you intend
+to serve. Legacy unattended starts with a fresh profile and no password options
+keep their existing mode. Keep those deployments on loopback and use an
+authenticating reverse proxy when serving other machines.
 
 ## Reverse proxy example (Caddy)
 
@@ -108,8 +133,7 @@ bamboo.example.com {
 ```
 
 Caddy handles TLS (via Let's Encrypt) and HTTP basic auth in front of a
-loopback-only Bamboo — the recommended pattern instead of Bamboo's own
-`server.tls`/`access_control` for anything beyond a single trusted LAN.
+loopback-only Bamboo.
 
 ## CORS
 

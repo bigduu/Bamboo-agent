@@ -6,6 +6,8 @@ use bamboo_llm::Config;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
+#[path = "bamboo/access_password.rs"]
+mod access_password;
 #[path = "bamboo/nofile_limit.rs"]
 mod nofile_limit;
 
@@ -198,6 +200,16 @@ enum Commands {
         /// Number of worker threads (overrides config file)
         #[arg(short, long)]
         workers: Option<usize>,
+
+        /// Require the access password on this listener, including from the local network.
+        /// First startup prompts on a terminal or reads --password-file.
+        #[arg(long, conflicts_with_all = ["parent_pid", "supervisor_scope_native_confirmation"])]
+        require_password: bool,
+
+        /// Read the initial access password from a UTF-8 file. Implies --require-password.
+        /// Once saved, manage the password in Bamboo's Access Password settings.
+        #[arg(long, value_name = "PATH", conflicts_with_all = ["parent_pid", "supervisor_scope_native_confirmation"])]
+        password_file: Option<PathBuf>,
 
         /// Exit when this parent process id no longer exists. The Bodhi desktop
         /// shell spawns `bamboo serve` as a sidecar and passes its own PID here, so
@@ -1580,6 +1592,8 @@ async fn run(telemetry: &mut bamboo_infrastructure::telemetry::TelemetryGuard) {
             data_dir,
             static_dir,
             workers,
+            require_password,
+            password_file,
             parent_pid,
             supervisor_scope_native_confirmation,
         } => {
@@ -1671,20 +1685,28 @@ async fn run(telemetry: &mut bamboo_infrastructure::telemetry::TelemetryGuard) {
                     tls,
                 )
                 .await
-            } else if config.server.static_dir.is_some() {
-                bamboo_agent::server::run_with_bind_and_static_tls(
+            } else if parent_pid.is_none() {
+                let interactive = access_password::is_interactive();
+                let require_password = require_password
+                    || password_file.is_some()
+                    || (interactive
+                        && !bamboo_server::config::is_loopback_bind(&config.server.bind));
+                bamboo_agent::server::run_with_startup_access_password(
                     bamboo_home_dir,
                     config.server.port,
                     &config.server.bind,
                     config.server.static_dir.clone(),
                     tls,
+                    require_password,
+                    move || access_password::read_initial_password(password_file.as_deref()),
                 )
                 .await
             } else {
-                bamboo_agent::server::run_with_bind_tls(
+                bamboo_agent::server::run_with_bind_and_static_tls(
                     bamboo_home_dir,
                     config.server.port,
                     &config.server.bind,
+                    config.server.static_dir.clone(),
                     tls,
                 )
                 .await

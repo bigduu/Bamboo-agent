@@ -21,8 +21,9 @@ mod workflows;
 #[cfg(test)]
 pub(crate) use access_control::issue_device_token;
 pub(crate) use access_control::{
-    bootstrap_access_snapshot, has_usable_access_password, request_is_authorized,
-    verify_device_token, BootstrapAccessSnapshot, BootstrapRequestState,
+    bootstrap_access_snapshot, has_usable_access_password, prepare_startup_access_password,
+    request_is_authorized, verify_device_token, BootstrapAccessSnapshot, BootstrapRequestState,
+    RequireAccessPassword,
 };
 pub use access_control::{
     create_pairing_code, enforce_access_password_middleware, get_access_status, list_devices,

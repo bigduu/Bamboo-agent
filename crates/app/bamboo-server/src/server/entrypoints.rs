@@ -17,9 +17,10 @@ use super::tailscale::{restrict_ingress, TailscaleAccess};
 use super::tls::build_rustls_config;
 use crate::app_state::AppState;
 use crate::config::{
-    build_cors, build_rate_limiter, build_security_headers, is_loopback_bind,
+    build_cors, build_security_headers, is_loopback_bind, production_rate_limiter,
     require_limiter_for_nonloopback, wrap_governor_and_cors,
 };
+use crate::handlers::settings::{prepare_startup_access_password, RequireAccessPassword};
 use crate::routes::{configure_routes, configure_routes_with_rate_limiting};
 use crate::services::frontend_package::{
     ensure_current_frontend_dir_in, frontend_package_env_is_configured,
@@ -317,7 +318,44 @@ pub async fn run_with_bind_and_static_tls(
     static_dir: Option<PathBuf>,
     tls: Option<TlsConfig>,
 ) -> Result<(), String> {
-    run_with_static_options(bamboo_home_dir, port, bind, static_dir, tls, false, None).await
+    run_with_static_options(
+        bamboo_home_dir,
+        port,
+        bind,
+        static_dir,
+        tls,
+        ServeOptions::default(),
+    )
+    .await
+}
+
+/// Start the standalone CLI listener. A password-protected listener initializes
+/// its credential before binding and uses the regular access credential store.
+/// The input callback is called only when that store needs its first password.
+pub async fn run_with_startup_access_password(
+    bamboo_home_dir: PathBuf,
+    port: u16,
+    bind: &str,
+    static_dir: Option<PathBuf>,
+    tls: Option<TlsConfig>,
+    require_password: bool,
+    read_initial_password: impl FnOnce() -> Result<String, String> + Send + 'static,
+) -> Result<(), String> {
+    run_with_static_options(
+        bamboo_home_dir,
+        port,
+        bind,
+        static_dir,
+        tls,
+        ServeOptions {
+            startup_password: Some(StartupPassword {
+                required: require_password,
+                read_initial_password: Box::new(read_initial_password),
+            }),
+            ..ServeOptions::default()
+        },
+    )
+    .await
 }
 
 /// Explicit native UI channel for desktop hosts. This enables requests for
@@ -333,7 +371,18 @@ pub async fn run_with_native_scope_confirmation(
     if !is_loopback_bind(bind) {
         return Err("Native Supervisor confirmation requires a loopback desktop bind".into());
     }
-    run_with_static_options(bamboo_home_dir, port, bind, static_dir, tls, true, None).await
+    run_with_static_options(
+        bamboo_home_dir,
+        port,
+        bind,
+        static_dir,
+        tls,
+        ServeOptions {
+            native_scope: true,
+            ..ServeOptions::default()
+        },
+    )
+    .await
 }
 
 /// Desktop server with a private, per-process shutdown directory.
@@ -357,10 +406,25 @@ pub async fn run_with_managed_shutdown(
         bind,
         static_dir,
         tls,
-        native_scope,
-        Some(shutdown),
+        ServeOptions {
+            native_scope,
+            shutdown: Some(shutdown),
+            ..ServeOptions::default()
+        },
     )
     .await
+}
+
+#[derive(Default)]
+struct ServeOptions {
+    native_scope: bool,
+    shutdown: Option<ManagedShutdown>,
+    startup_password: Option<StartupPassword>,
+}
+
+struct StartupPassword {
+    required: bool,
+    read_initial_password: Box<dyn FnOnce() -> Result<String, String> + Send>,
 }
 
 async fn run_with_static_options(
@@ -369,9 +433,13 @@ async fn run_with_static_options(
     bind: &str,
     static_dir: Option<PathBuf>,
     tls: Option<TlsConfig>,
-    native_scope: bool,
-    shutdown: Option<ManagedShutdown>,
+    options: ServeOptions,
 ) -> Result<(), String> {
+    let ServeOptions {
+        native_scope,
+        shutdown,
+        startup_password,
+    } = options;
     info!("Starting unified server on {}:{}...", bind, port);
 
     // Loopback/desktop binds skip the limiter (see is_loopback_bind): the local
@@ -390,8 +458,27 @@ async fn run_with_static_options(
     } else {
         AppState::new(bamboo_home_dir.clone()).await
     }
-    .map_err(|e| format!("Failed to initialize app state: {e}"))?
-    .into_http_data();
+    .map_err(|e| format!("Failed to initialize app state: {e}"))?;
+    let mut require_password = false;
+    if let Some(startup) = startup_password {
+        let password_configured = app_state
+            .config
+            .read()
+            .await
+            .access_control
+            .as_ref()
+            .is_some_and(|access| access.password_enabled || access.repair_required);
+        require_password = startup.required || (apply_rate_limit && password_configured);
+        if require_password {
+            if let Err(error) =
+                prepare_startup_access_password(&app_state, startup.read_initial_password).await
+            {
+                app_state.finish_shutdown(false).await;
+                return Err(error);
+            }
+        }
+    }
+    let app_state = app_state.into_http_data();
     // Retained for graceful shutdown after the server stops — the `move` factory
     // below consumes `app_state`. #119.
     let app_state_for_shutdown = app_state.clone();
@@ -426,7 +513,7 @@ async fn run_with_static_options(
     // Per-IP rate limiter for the network-exposed production server (#13). Built
     // once and shared (Clone) across workers. It is wrapped so that a throttled
     // request is rejected with 429 before any handler work runs.
-    let rate_limiter = build_rate_limiter();
+    let rate_limiter = production_rate_limiter(require_password && static_dir.is_some());
     let bind_for_cors = bind.to_string();
     let app_factory = move || {
         // Request size limits (base64-image chats) come from the one shared
@@ -454,6 +541,9 @@ async fn run_with_static_options(
         .wrap(actix_web::middleware::from_fn(restrict_ingress))
         .configure(configure_routes_with_rate_limiting);
 
+        if require_password {
+            app = app.app_data(RequireAccessPassword);
+        }
         if let Some(access) = &tailscale_for_factory {
             app = app.app_data(access.clone());
         }

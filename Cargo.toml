@@ -230,6 +230,10 @@ clap_complete = "4"
 sysinfo = "0.40"
 libc = "0.2"
 
+# Hidden terminal input for the standalone access-password setup.
+crossterm = { version = "0.29", default-features = false }
+rpassword = "7.5.5"
+
 # Database
 rusqlite = { version = "0.41", features = ["bundled", "chrono"] }
 
