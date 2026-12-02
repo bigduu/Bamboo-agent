@@ -148,10 +148,14 @@ pub async fn project_board(
         page: ReadEnvelope<ProjectBoard>,
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         codex_handoff_available: bool,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        bind_execution_session_available: bool,
     }
+    let features = &state.config.read().await.features;
     Ok(HttpResponse::Ok().json(BoardResponse {
         page: service.project_board(&authority, &body)?,
         codex_handoff_available: codex_handoff::require_local(&req).is_ok(),
+        bind_execution_session_available: features.ticket_mutation && features.ticket_dispatch,
     }))
 }
 
@@ -319,6 +323,20 @@ pub async fn dispatch(
         state
             .tickets
             .dispatch(user(&state, &req).await?, &body.into_inner().command())
+            .await?,
+    ))
+}
+
+pub async fn bind_work_session(
+    state: web::Data<AppState>,
+    req: HttpRequest,
+    body: web::Json<crate::app_state::ticket_application::BindWorkSession>,
+) -> std::result::Result<HttpResponse, TicketHttpError> {
+    let owner = user(&state, &req).await?;
+    Ok(HttpResponse::Ok().json(
+        state
+            .tickets
+            .bind_work_session(owner, body.into_inner())
             .await?,
     ))
 }

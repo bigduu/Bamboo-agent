@@ -368,7 +368,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // regressions (bamboo-llm/packages-2), with unchanged feature selections.
 // #3439 retains generated preview cases in default Skills packages-1 and
 // registered Skill preview coverage in server-handlers. Additive cases are unchanged.
-const FEATURE_SOURCE_SHA256 = "7bc4c702b1a410c5400c86c98e0237a0d0a685e1643f7a7488252eb51ef58ead";
+// #3455 extends the existing native_work_acceptance target for an ordinary
+// Root becoming Work's execution Session. Feature ownership is unchanged.
+const FEATURE_SOURCE_SHA256 = "4099aa04f946b61c35bd6f1d6ce0c3b49953d0445386e57eedef5c3e250bcb70";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

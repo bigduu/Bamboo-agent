@@ -44,6 +44,8 @@ pub struct TicketWorkerPlan {
     session_id: String,
     supervisor_session_id: String,
     managed_birth: Option<chrono::DateTime<chrono::Utc>>,
+    managed_conversation: Option<bamboo_domain::ConversationResetState>,
+    task_projection_base: u64,
     run_id: String,
     session_birth: std::sync::OnceLock<WorkSessionIdentity>,
 }
@@ -100,16 +102,25 @@ impl TicketWorkerPlan {
                 session_id: receipt.session_id.clone(),
             },
         );
+        let intent = &snapshot.intents[&assignment.dispatch_key];
+        let existing = intent
+            .immutable_spec
+            .managed_root
+            .as_ref()
+            .and_then(|target| target.existing.as_ref());
         Ok(Self {
             service,
             authority,
             assignment_id: assignment_id.into(),
             session_id: receipt.session_id.clone(),
             supervisor_session_id: snapshot.binding.supervisor_session_id.clone(),
-            managed_birth: snapshot.intents[&assignment.dispatch_key]
+            managed_birth: intent
                 .managed_admission
                 .as_ref()
                 .map(|admission| admission.target_created_at),
+            managed_conversation: existing
+                .and_then(|target| target.session.conversation_reset.clone()),
+            task_projection_base: existing.map_or(0, |target| target.task_projection_base),
             run_id: receipt.run_id.clone(),
             session_birth: std::sync::OnceLock::new(),
         })
@@ -153,7 +164,7 @@ impl TicketWorkerPlan {
                         && session.parent_session_id.is_none()
                         && session.root_session_id == self.session_id
                         && session.authority_identity.is_ordinary()
-                        && session.conversation_reset.is_none()
+                        && session.conversation_reset == self.managed_conversation
                 }
                 None => {
                     session.kind == SessionKind::Child
@@ -278,6 +289,12 @@ impl TicketWorkerPlan {
         self.require_session_identity(session)?;
         let (_, snapshot) = self.service.published()?;
         let assignment = &snapshot.assignments[&self.assignment_id];
+        let projection_revision = self
+            .task_projection_base
+            .checked_add(assignment.plan.plan_revision)
+            .ok_or_else(|| {
+                Error::ResourceBlocked("LocalPlan projection revision exhausted".into())
+            })?;
         session.task_list = (!assignment.plan.steps.is_empty()).then(|| TaskList {
             session_id: self.session_id.clone(),
             title: format!(
@@ -305,7 +322,7 @@ impl TicketWorkerPlan {
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
         });
-        session.set_task_list_version_meta(assignment.plan.plan_revision.to_string());
+        session.set_task_list_version_meta(projection_revision.to_string());
         session
             .metadata
             .insert(TICKET_LOCAL_PLAN_KEY.into(), self.assignment_id.clone());

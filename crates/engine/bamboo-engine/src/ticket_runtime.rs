@@ -319,17 +319,36 @@ pub async fn query_dispatch(
                 },
             );
         };
-        if !bamboo_orchestration::managed_work::matches_root(target, spec, &root)
-            || read_dispatch(&root)?.as_ref() != Some(&expected)
-        {
-            return Ok(unknown("canonical managed Root dispatch changed"));
+        if !bamboo_orchestration::managed_work::matches_root(target, spec, &root) {
+            return Ok(unknown("canonical managed Root identity changed"));
+        }
+        let current_dispatch = read_dispatch(&root)?;
+        if current_dispatch.as_ref() != Some(&expected) {
+            return Ok(
+                if current_dispatch.is_none()
+                    && assignment.runtime.is_none()
+                    && target
+                        .existing
+                        .as_ref()
+                        .is_some_and(|target| target.matches_checkpoint(&root))
+                    && require_dispatch_permission(service, &expected).is_ok()
+                {
+                    DispatchObservation::Missing
+                } else {
+                    unknown("canonical managed Root dispatch changed")
+                },
+            );
         }
         return Ok(match (&intent.managed_admission, &assignment.runtime) {
             (None, None) if require_dispatch_permission(service, &expected).is_ok() => {
                 if matches!(
                     root.last_run_status().as_deref(),
                     Some("completed" | "error" | "cancelled" | "timeout" | "skipped")
-                ) {
+                ) && target
+                    .existing
+                    .as_ref()
+                    .is_none_or(|target| target.has_new_execution(&root))
+                {
                     unknown("managed Root finished without a confirmed Work admission")
                 } else {
                     DispatchObservation::Pending {

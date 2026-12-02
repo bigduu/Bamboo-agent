@@ -413,6 +413,118 @@ fn main_context(session: &Session) -> io::Result<serde_json::Value> {
 }
 
 impl SessionStoreV2 {
+    /// Reserve a Work on an existing ordinary Root. Its running Actor, a
+    /// concurrent delivery, and the persisted Root are checked under the
+    /// same physical writers that own ordinary input/activation. The Host
+    /// publishes its dispatch intent only after these checks have passed.
+    pub async fn bind_idle_work_root<T, E>(
+        &self,
+        inbox: &crate::session_inbox::FileSessionInbox,
+        session_id: &str,
+        prepare: impl FnOnce(&Session, Option<String>) -> Result<(String, T), E>,
+    ) -> Result<T, E>
+    where
+        E: From<io::Error>,
+    {
+        use crate::session_inbox::{empty_live_bootstrap_generation_locked, InboxAuthority};
+        use bamboo_domain::AgentStatusState;
+
+        const DISPATCH: &str = "ticket.runtime.dispatch.v1";
+        let conflict = |reason| io::Error::new(io::ErrorKind::WouldBlock, reason);
+        let lifecycle = self.lock_session_lifecycle_shared().await?;
+        let task = self.lock_runtime_task_sidecar_shared().await?;
+        let writer = self.acquire_session_maintenance_lock(session_id).await?;
+        let mut guards = DefaultWriterGuards::shared(lifecycle, task, writer);
+        let mut root = self.peer_delivery_session(session_id, session_id).await?;
+        if root.kind != SessionKind::Root
+            || !root.authority_identity.is_ordinary()
+            || root.root_session_id != root.id
+            || root.parent_session_id.is_some()
+            || root.metadata.contains_key(DISPATCH)
+            || root.has_runtime_wait()
+            || bamboo_domain::pending_permission_occurrence(&root).is_some()
+            || matches!(
+                root.last_run_status().as_deref(),
+                Some("pending" | "running" | "suspended")
+            )
+            || root.agent_runtime_state.as_ref().is_some_and(|runtime| {
+                matches!(
+                    runtime.status,
+                    AgentStatusState::Initializing
+                        | AgentStatusState::Running
+                        | AgentStatusState::Suspended
+                        | AgentStatusState::Finalizing
+                ) || runtime.tools.active_tool_calls != 0
+            })
+        {
+            return Err(conflict("Work requires an idle, unbound ordinary Root").into());
+        }
+
+        let root_dir = self.sessions_dir.join(session_id);
+        let (record, marker) = self.default_actor_observation(&root_dir).await;
+        let prior_activation = match (record, marker) {
+            (ObservedFile::Absent, ObservedFile::Absent) => None,
+            (ObservedFile::Bytes(record), ObservedFile::Bytes(marker)) => {
+                let entry: ActorDirectoryEntry =
+                    serde_json::from_slice(&record).map_err(io::Error::other)?;
+                let marker: InitializedMarker =
+                    serde_json::from_slice(&marker).map_err(io::Error::other)?;
+                if entry.validate().is_err()
+                    || !entry.actor.matches_session(&root)
+                    || marker.actor_id != root.id
+                    || marker.session_created_at != root.created_at
+                    || marker.schema_version != bamboo_domain::ACTOR_DIRECTORY_SCHEMA_VERSION
+                    || matches!(
+                        entry.actor.state,
+                        ActorLogicalState::Active | ActorLogicalState::Retired
+                    )
+                    || entry
+                        .activation
+                        .as_ref()
+                        .is_some_and(|activation| activation.status.is_live())
+                {
+                    return Err(conflict("Work target Actor is busy or changed").into());
+                }
+                entry.activation.map(|activation| activation.activation_id)
+            }
+            _ => return Err(conflict("Work target Actor authority is unavailable").into()),
+        };
+
+        let (directory, filesystem) = inbox
+            .filesystem_with_authority(
+                session_id,
+                InboxAuthority::Root {
+                    _guard: guards.physical.clone(),
+                },
+            )
+            .await
+            .map_err(io::Error::other)?;
+        if directory != root_dir.join("inbox") {
+            return Err(conflict("Work target Inbox changed").into());
+        }
+        Arc::get_mut(&mut guards)
+            .expect("new Work writer is private")
+            ._input_filesystem = Some(filesystem.clone());
+        Self::default_writer_job(&guards, move || {
+            empty_live_bootstrap_generation_locked(&directory, &filesystem)
+        })
+        .await?;
+
+        // Check the canonical writer before the Host commits its ledger intent.
+        self.check_default_actor_context(&root, &root_dir, true)
+            .await?;
+        reject_incompatible_session_write(&root)?;
+        let (dispatch, result) = prepare(&root, prior_activation)?;
+        root.metadata.insert(DISPATCH.into(), dispatch);
+        root.metadata_version = root
+            .metadata_version
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("Work target metadata revision exhausted"))?;
+        self.save_session_after_lock(&root, Instant::now(), &guards, None)
+            .await?;
+        Ok(result)
+    }
+
     /// Ingress routing only: activated or unknown ordinary Root authority
     /// requires queued input. This never initializes authority or permits a
     /// default write; that writer rechecks its physical authority at commit.

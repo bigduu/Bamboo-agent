@@ -393,6 +393,47 @@ impl WorkerLocalPlan for FrozenQuestionPlan {
     }
 }
 
+#[test]
+fn bound_root_local_plan_requires_the_frozen_conversation_generation() {
+    use bamboo_domain::{
+        conversation_reset_snapshot_sha256, prepare_conversation_reset,
+        ConversationResetPreparation, ConversationResetReadSafety, ConversationResetRequest,
+    };
+
+    let fixture = Fixture::new();
+    let mut plan = fixture.plan();
+    let original = Session::new(&plan.session_id, "fixture-model");
+    let request = ConversationResetRequest {
+        session_id: original.id.clone(),
+        operation_id: format!("0:{}", uuid::Uuid::new_v4()),
+        expected_birth_token: original.root_mode_birth_token(),
+        expected_conversation_revision: 0,
+        expected_snapshot_sha256: conversation_reset_snapshot_sha256(&original).unwrap(),
+    };
+    let ConversationResetPreparation::Prepared(reset) = prepare_conversation_reset(
+        &original,
+        &Default::default(),
+        &request,
+        ConversationResetReadSafety::IdleObserved,
+        chrono::Utc::now(),
+    )
+    .unwrap() else {
+        panic!("expected a synthetic Reset generation")
+    };
+    let mut bound = reset.proposed_session;
+    bound.conversation_reset = Some(reset.proposed_state);
+    bound.agent_runtime_state = Some(AgentRuntimeState::new(&plan.run_id));
+    plan.managed_birth = Some(bound.created_at);
+    plan.managed_conversation = bound.conversation_reset.clone();
+
+    assert!(plan.require_session_identity(&bound).is_ok());
+    bound.conversation_reset = original.conversation_reset;
+    assert!(matches!(
+        plan.require_session_identity(&bound),
+        Err(Error::ScopeDenied(_))
+    ));
+}
+
 #[tokio::test]
 async fn ticket_child_creation_requires_host_packet_and_starts_with_no_parent_plan() {
     use bamboo_domain::{RuntimeSessionPersistence, Storage};

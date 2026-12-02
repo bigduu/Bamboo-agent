@@ -1068,6 +1068,8 @@ impl ActorDirectoryPort for SessionStoreV2 {
                 .checked_sub(expected.metadata_version)
                 .is_some_and(|delta| delta <= 1)
             || expected.project_id_meta() != current.project_id_meta()
+            || expected.metadata.get("ticket.runtime.dispatch.v1")
+                != current.metadata.get("ticket.runtime.dispatch.v1")
             || expected.parent_session_id != current.parent_session_id
             || expected.parent_created_at != current.parent_created_at
             || expected.spawn_depth != current.spawn_depth
