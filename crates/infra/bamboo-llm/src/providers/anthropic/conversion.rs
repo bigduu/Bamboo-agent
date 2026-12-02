@@ -462,16 +462,21 @@ pub fn convert_messages_response(
     }
 
     if let Some(tool_calls) = choice.message.tool_calls {
+        let mut warnings = super::ToolInputWarnings::default();
         for tool_call in tool_calls {
-            // Anthropic requires `tool_use.input` to be a JSON object; delegate
-            // to the shared helper (empty → `{}`, non-object/invalid → `_raw`).
-            let input = super::tool_arguments_to_input(&tool_call.function.arguments);
+            let input = warnings.input(
+                &response.id,
+                &tool_call.id,
+                &tool_call.function.name,
+                &tool_call.function.arguments,
+            );
             content_blocks.push(AnthropicResponseContentBlock::ToolUse {
                 id: tool_call.id,
                 name: tool_call.function.name,
                 input,
             });
         }
+        warnings.report();
     }
 
     let usage = response.usage.unwrap_or(Usage {
@@ -685,7 +690,7 @@ mod tests {
     fn convert_messages_response_tool_use_input_is_always_object() {
         // The response-conversion path must also produce an OBJECT `tool_use.input`
         // for empty and non-object arguments (it delegates to the shared
-        // `tool_arguments_to_input`). A bare string/scalar input 400s Anthropic.
+        // input conversion). A bare string/scalar input 400s Anthropic.
         // (`AnthropicConversionError` is not `Debug`, so unwrap via `match`.)
         let convert = |args: &str| match convert_messages_response(
             response_with_tool_args(args),
