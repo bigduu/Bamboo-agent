@@ -658,9 +658,9 @@ fn summary_prompt_tokens(
 /// Archive all eligible active history, retaining the current user request and
 /// explicit prose anchors, while summarizing only user/assistant `content`.
 ///
-/// Unpinned completed batches and abandoned calls from superseded user turns
-/// are archived. Complete pinned batches remain active and count against the
-/// budget. Pending work and malformed tool protocol block the pass.
+/// Unpinned completed batches, unmatched results with a call ID, and abandoned
+/// calls from superseded turns are archived in their original form. Pinned
+/// batches remain active. Pending work and unarchivable tool history block the pass.
 /// A mixed existing summary is rebuilt from durable prose on the first pass.
 pub fn build_message_summary_candidate_plan_with_fixed_tokens(
     session: &Session,

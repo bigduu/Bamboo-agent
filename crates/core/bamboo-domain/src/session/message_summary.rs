@@ -38,7 +38,7 @@ pub fn validate_message_summary_tool_protocol(
     if message_summary_tool_work_pending(session) {
         return Err(MessageSummaryToolProtocolError::PendingResults);
     }
-    pinned_tool_batch_rows(&session.messages).map(|_| ())
+    pinned_tool_batch_rows(&session.messages, OrphanResults::Reject).map(|_| ())
 }
 
 /// Derive the exact eligible archive set for planning and durable commit.
@@ -65,11 +65,11 @@ pub fn message_summary_archive_prefix_ids(
         .messages
         .split_at_checked(prefix_len)
         .ok_or(Invalid("the summary checkpoint exceeds the message array"))?;
-    let pinned_rows = pinned_tool_batch_rows(prefix)?;
+    let pinned_rows = pinned_tool_batch_rows(prefix, OrphanResults::ArchiveUnpinned)?;
     if !suffix.is_empty() {
         // The prefix must end after all calls in its last tool batch. A
         // result appended after a call in the prefix cannot cross this cut.
-        pinned_tool_batch_rows(suffix)?;
+        pinned_tool_batch_rows(suffix, OrphanResults::Reject)?;
     }
     let latest_user = prefix
         .iter()
@@ -124,8 +124,15 @@ pub fn is_post_compaction_recovery(message: &Message) -> bool {
     message.role == Role::Assistant && message.content.starts_with("[post-compaction-recovery]\n")
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OrphanResults {
+    Reject,
+    ArchiveUnpinned,
+}
+
 fn pinned_tool_batch_rows(
     messages: &[Message],
+    orphan_results: OrphanResults,
 ) -> Result<HashSet<usize>, MessageSummaryToolProtocolError> {
     use MessageSummaryToolProtocolError::{Invalid, PendingResults};
 
@@ -172,6 +179,11 @@ fn pinned_tool_batch_rows(
                 .filter(|id| !id.is_empty())
                 .ok_or(Invalid("a tool result has no call identifier"))?;
             if !pending_calls.remove(id) {
+                // This row has no exchange to preserve. Archive its original
+                // bytes separately, leaving the pending batch and its pins intact.
+                if orphan_results == OrphanResults::ArchiveUnpinned && !message.never_compress {
+                    continue;
+                }
                 return Err(Invalid("a tool result has no pending call in its batch"));
             }
         } else if message.tool_call_id.is_some() {
