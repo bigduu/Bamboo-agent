@@ -3316,10 +3316,6 @@ async fn handle_tool_calls_path(
                 policy_guard,
                 task_context,
                 compression_model_name: (!output_limit_recovery).then_some(model_name),
-                compression_model_provider: auxiliary_models
-                    .summarization_model_provider
-                    .as_ref()
-                    .or(auxiliary_models.background_model_provider.as_ref()),
                 tool_schemas: &tool_schemas,
                 effective_callable_set: &effective_callable_set,
             },
@@ -7920,6 +7916,21 @@ mod tests {
         .unwrap();
         assert_eq!(legacy.len(), 1);
         assert_eq!(legacy[0].function.name, "Glob");
+        let named = RequestToolSelection::Named {
+            names: vec!["compact_context".into(), "Glob".into()],
+            required: false,
+        };
+        assert_eq!(
+            select_request_tool_schemas(
+                &session,
+                &tools,
+                &named,
+                CapabilityLoadingMode::LegacyFullCatalog
+            )
+            .unwrap()
+            .len(),
+            2,
+        );
 
         commit_sticky_fallback_discovery_round(
             stream_output_with_tool_call(activation_call(
@@ -15117,7 +15128,6 @@ mod tests {
                 // No compression model -> mid-turn compression short-circuits, so
                 // the healthy path is exercised without any auxiliary LLM call.
                 compression_model_name: None,
-                compression_model_provider: None,
                 tool_schemas: &tool_schemas,
                 effective_callable_set: &effective_callable_set,
             }),

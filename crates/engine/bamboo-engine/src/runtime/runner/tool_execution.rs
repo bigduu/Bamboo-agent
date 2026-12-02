@@ -476,9 +476,9 @@ async fn execute_and_apply_single_tool_call(
     })
 }
 
-/// Request compression only for a successful compact_context call in the
-/// current tool batch. Historical results and rejected calls cannot request it.
-fn detect_manual_compression_request(session: &mut Session) {
+/// Request compression when the just-completed call in the current batch
+/// produced a successful compact_context result.
+fn detect_manual_compression_request(session: &mut Session, completed_call_id: &str) {
     if session.force_manual_compression.is_some() {
         return;
     }
@@ -495,7 +495,8 @@ fn detect_manual_compression_request(session: &mut Session) {
     };
     let results = &session.messages[index + 1..];
     let Some(call) = assistant.tool_calls.iter().flatten().find(|call| {
-        call.function.name == "compact_context"
+        call.id == completed_call_id
+            && call.function.name == "compact_context"
             && results.iter().any(|result| {
                 result.role == Role::Tool
                     && !result.compressed
@@ -539,14 +540,14 @@ async fn maybe_apply_mid_turn_context_compression_after_tool(
     event_tx: &mpsc::Sender<AgentEvent>,
     session_id: &str,
     model_name: Option<&str>,
-    _compression_model_provider: Option<&Arc<dyn LLMProvider>>,
+    completed_call_id: &str,
     tool_schemas: &[ToolSchema],
 ) {
     let Some(model_name) = model_name else {
         return;
     };
 
-    detect_manual_compression_request(session);
+    detect_manual_compression_request(session, completed_call_id);
 
     match super::round_lifecycle::maybe_apply_mid_turn_context_compression(
         session,
@@ -586,7 +587,6 @@ pub(crate) struct RoundToolExecution<'a, 'frame> {
     pub(crate) policy_guard: &'a mut ToolPolicyGuard,
     pub(crate) task_context: &'a mut Option<TaskLoopContext>,
     pub(crate) compression_model_name: Option<&'a str>,
-    pub(crate) compression_model_provider: Option<&'a Arc<dyn LLMProvider>>,
     pub(crate) tool_schemas: &'a [ToolSchema],
     /// Provider/session-resolved function membership at this conversation position.
     pub(crate) effective_callable_set: &'a EffectiveCallableSet,
@@ -682,7 +682,6 @@ async fn execute_round_tool_calls_inner(
         policy_guard,
         task_context,
         compression_model_name,
-        compression_model_provider,
         tool_schemas,
         effective_callable_set,
     } = execution;
@@ -819,7 +818,7 @@ async fn execute_round_tool_calls_inner(
                         event_tx,
                         session_id,
                         compression_model_name,
-                        compression_model_provider,
+                        &batch_call.id,
                         tool_schemas,
                     )
                     .await;
@@ -861,7 +860,7 @@ async fn execute_round_tool_calls_inner(
                     event_tx,
                     session_id,
                     compression_model_name,
-                    compression_model_provider,
+                    &batch[0].id,
                     tool_schemas,
                 )
                 .await;
@@ -1122,7 +1121,7 @@ async fn execute_round_tool_calls_inner(
                     event_tx,
                     session_id,
                     compression_model_name,
-                    compression_model_provider,
+                    &batch_call.id,
                     tool_schemas,
                 )
                 .await;
@@ -1165,7 +1164,7 @@ async fn execute_round_tool_calls_inner(
             event_tx,
             session_id,
             compression_model_name,
-            compression_model_provider,
+            &tool_call.id,
             tool_schemas,
         )
         .await;
@@ -1745,7 +1744,6 @@ mod tests {
             policy_guard: &mut super::ToolPolicyGuard::default(),
             task_context: &mut task_context,
             compression_model_name: None,
-            compression_model_provider: None,
             tool_schemas: &tool_schemas,
             effective_callable_set: &effective_callable_set,
         })
@@ -2811,7 +2809,7 @@ mod tests {
         session.messages.push(tool_result);
 
         assert!(session.force_manual_compression.is_none());
-        detect_manual_compression_request(&mut session);
+        detect_manual_compression_request(&mut session, "call-1");
         assert_eq!(
             session.force_manual_compression.as_deref(),
             Some("keep API signatures")
@@ -2843,7 +2841,7 @@ mod tests {
         tool_result.id = "msg-2".to_string();
         session.messages.push(tool_result);
 
-        detect_manual_compression_request(&mut session);
+        detect_manual_compression_request(&mut session, "call-2");
         assert!(session.force_manual_compression.is_some());
         assert_eq!(session.force_manual_compression.as_deref(), Some(""));
     }
@@ -2874,7 +2872,7 @@ mod tests {
         tool_result.id = "msg-2".to_string();
         session.messages.push(tool_result);
 
-        detect_manual_compression_request(&mut session);
+        detect_manual_compression_request(&mut session, "call-3");
         assert_eq!(
             session.force_manual_compression.as_deref(),
             Some("already set")
@@ -2903,7 +2901,7 @@ mod tests {
         }]);
         session.messages.push(assistant);
 
-        detect_manual_compression_request(&mut session);
+        detect_manual_compression_request(&mut session, "call-4");
         assert!(session.force_manual_compression.is_none());
     }
 
@@ -2932,7 +2930,7 @@ mod tests {
         tool_result.id = "msg-2".to_string();
         session.messages.push(tool_result);
 
-        detect_manual_compression_request(&mut session);
+        detect_manual_compression_request(&mut session, "call-5");
         assert!(session.force_manual_compression.is_none());
     }
 
@@ -2958,7 +2956,7 @@ mod tests {
             "Tool was not loaded",
             false,
         ));
-        detect_manual_compression_request(&mut session);
+        detect_manual_compression_request(&mut session, "compact");
         assert!(session.force_manual_compression.is_none());
 
         session.messages[1] = Message::tool_result("compact", "Compression was requested");
@@ -2974,7 +2972,7 @@ mod tests {
             }]),
         ));
         session.add_message(Message::tool_result("read", "File contents"));
-        detect_manual_compression_request(&mut session);
+        detect_manual_compression_request(&mut session, "read");
         assert!(session.force_manual_compression.is_none());
     }
 
@@ -3010,19 +3008,24 @@ mod tests {
         ]);
         session.messages.push(assistant);
 
-        let mut read_result = Message::tool_result("call-read", "file a");
-        read_result.id = "msg-2".to_string();
-        session.messages.push(read_result);
-
         let mut compact_result = Message::tool_result("call-compact", "ok");
         compact_result.id = "msg-3".to_string();
         session.messages.push(compact_result);
 
-        detect_manual_compression_request(&mut session);
+        detect_manual_compression_request(&mut session, "call-compact");
         assert_eq!(
             session.force_manual_compression.as_deref(),
             Some("preserve error traces")
         );
+
+        // Legacy compression can consume the request before later siblings
+        // finish, while the original successful result stays visible.
+        session.force_manual_compression = None;
+        session
+            .messages
+            .push(Message::tool_result("call-read", "file a"));
+        detect_manual_compression_request(&mut session, "call-read");
+        assert!(session.force_manual_compression.is_none());
     }
     struct CapRecordingExecutor {
         parallel: bool,
@@ -3132,7 +3135,6 @@ mod tests {
             policy_guard: &mut super::ToolPolicyGuard::default(),
             task_context: &mut None,
             compression_model_name: None,
-            compression_model_provider: None,
             tool_schemas: &schemas,
             effective_callable_set: &callable,
         })
@@ -3229,7 +3231,6 @@ mod tests {
             policy_guard: &mut policy_guard,
             task_context: &mut None,
             compression_model_name: None,
-            compression_model_provider: None,
             tool_schemas: &tool_schemas,
             effective_callable_set: &callable,
         })

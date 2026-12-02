@@ -284,11 +284,13 @@ pub(super) fn select_request_tool_schemas<'a>(
         let name = &schema.function.name;
         selection.allows(name)
             && session.allows_model_tool_execution(name)
-            // This capability requires discovery even when the current route
-            // would otherwise disclose every eligible tool up front.
+            // Keep these tools out of legacy default disclosure. An explicit
+            // named selection of compact_context still has to match its wire policy.
             && !(mode == CapabilityLoadingMode::LegacyFullCatalog
                 && (name == SESSION_COORDINATION_TOOL_NAME
-                    || (name == "compact_context" && !session.compression_events.is_empty())))
+                    || (name == "compact_context"
+                        && !selection.restricts_names()
+                        && !session.compression_events.is_empty())))
             && ClassifiedToolIdentity::from_schema_name(name)
                 .is_some_and(|tool| tool.loading_class() != CapabilityLoadingClass::HostOnly)
     };
