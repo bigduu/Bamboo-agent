@@ -85,6 +85,25 @@ pub(crate) async fn append_tool_error(record: ToolErrorRecord) {
     append_tool_error_to_path(record, error_log_path()).await;
 }
 
+pub(super) async fn record_hard_error(
+    session_id: &str,
+    round: usize,
+    call: &bamboo_agent_core::tools::ToolCall,
+    error: &str,
+    data_dir: Option<&std::path::Path>,
+) {
+    let record = hard_error_record(
+        session_id,
+        round,
+        &call.function.name,
+        &call.id,
+        &call.function.arguments,
+        error,
+    );
+    let path = data_dir.map_or_else(error_log_path, |dir| dir.join("tool_errors.jsonl"));
+    append_tool_error_to_path(record, path).await;
+}
+
 async fn append_tool_error_to_path(record: ToolErrorRecord, path: PathBuf) {
     let line = match serde_json::to_string(&record) {
         Ok(json) => format!("{json}\n"),

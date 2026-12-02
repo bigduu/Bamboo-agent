@@ -538,23 +538,18 @@ async fn execute_tool_call_only_with_execution_name_inner(
     }
 
     let raw_arguments = ctx.tool_call.function.arguments.trim();
-    let (args, parse_warning) = parse_tool_args_best_effort(&ctx.tool_call.function.arguments);
+    let Some((args, parse_warning)) =
+        super::executable_arguments(&ctx.tool_call.function.arguments)
+    else {
+        tracing::warn!(
+            "[{}][round:{}] Unrecoverable tool arguments rejected before ToolStart: tool_call_id={}, tool_name={}, args_len={}",
+            ctx.session_id, ctx.round, ctx.tool_call.id, execution_name, raw_arguments.len()
+        );
+        return Ok(ToolExecutionOutcome::rejected_before_dispatch(
+            super::invalid_arguments_message(execution_name),
+        ));
+    };
     if let Some(warning) = parse_warning {
-        // An explicit empty object is valid for no-argument tools. An empty
-        // fallback after malformed input cannot authorize a default action.
-        if args.as_object().is_some_and(|object| object.is_empty()) {
-            tracing::warn!(
-                "[{}][round:{}] Unrecoverable tool arguments rejected before ToolStart: tool_call_id={}, tool_name={}, args_len={}",
-                ctx.session_id,
-                ctx.round,
-                ctx.tool_call.id,
-                execution_name,
-                raw_arguments.len()
-            );
-            return Ok(ToolExecutionOutcome::rejected_before_dispatch(format!(
-                "Invalid JSON arguments for tool '{execution_name}'. Rewrite the call with a complete JSON object."
-            )));
-        }
         let (args_preview, warning) =
             parse_warning_log_details(execution_name, raw_arguments, &warning);
         tracing::warn!(
@@ -1415,7 +1410,7 @@ async fn apply_tool_execution_outcome_inner(
 }
 
 async fn apply_completed_tool_execution_outcome(
-    ctx: ToolExecutionApplyContext<'_>,
+    mut ctx: ToolExecutionApplyContext<'_>,
     mut outcome: ToolExecutionOutcome,
     feedback_cap: u32,
     loop_result_checkpointed: bool,
@@ -1581,6 +1576,10 @@ async fn apply_completed_tool_execution_outcome(
     let tool_duration_ms = outcome.tool_duration.as_millis() as u64;
     let dispatch_success = outcome.result.as_ref().is_ok_and(|result| result.success);
 
+    let checkpointed_failure = ctx
+        .state
+        .checkpointed_failed_arguments
+        .contains(&ctx.tool_call.function.arguments);
     let is_mutating = bamboo_tools::orchestrator::classify_tool(&tool_name_for_meta)
         == bamboo_tools::orchestrator::ToolMutability::Mutating;
 
@@ -1678,15 +1677,9 @@ async fn apply_completed_tool_execution_outcome(
             }
             Err(error_message) => {
                 execution_paths::handle_tool_execution_error(
-                    ctx.tool_call,
+                    &mut ctx,
                     &error_message,
-                    ctx.event_tx,
-                    ctx.metrics_collector,
-                    ctx.session_id,
-                    ctx.round_id,
-                    ctx.round,
-                    ctx.session,
-                    ctx.state,
+                    checkpointed_failure,
                 )
                 .await;
                 false
@@ -1698,27 +1691,27 @@ async fn apply_completed_tool_execution_outcome(
     // Find the last tool-result message matching this tool_call_id and
     // attach execution metadata so it is persisted in session.json and
     // available when the frontend reloads the session later.
-    if let Some(msg) =
-        ctx.session.messages.iter_mut().rev().find(|m| {
+    if !checkpointed_failure {
+        if let Some(msg) = ctx.session.messages.iter_mut().rev().find(|m| {
             m.role == Role::Tool && m.tool_call_id.as_deref() == Some(&tool_call_id_for_meta)
-        })
-    {
-        // Postprocessing can replace the dispatched result before this message is recorded.
-        let metadata_value = serde_json::json!({
-            "elapsed_ms": tool_duration_ms,
-            "is_mutating": is_mutating,
-            "auto_approved": !is_mutating,
-            "tool_name": tool_name_for_meta,
-            "success": msg.tool_success.unwrap_or(dispatch_success),
-        });
-        let metadata = msg.metadata.get_or_insert_with(|| serde_json::json!({}));
-        if let Some(object) = metadata.as_object_mut() {
-            object.extend(
-                metadata_value
-                    .as_object()
-                    .expect("lifecycle metadata object")
-                    .clone(),
-            );
+        }) {
+            // Postprocessing can replace the dispatched result before this message is recorded.
+            let metadata_value = serde_json::json!({
+                "elapsed_ms": tool_duration_ms,
+                "is_mutating": is_mutating,
+                "auto_approved": !is_mutating,
+                "tool_name": tool_name_for_meta,
+                "success": msg.tool_success.unwrap_or(dispatch_success),
+            });
+            let metadata = msg.metadata.get_or_insert_with(|| serde_json::json!({}));
+            if let Some(object) = metadata.as_object_mut() {
+                object.extend(
+                    metadata_value
+                        .as_object()
+                        .expect("lifecycle metadata object")
+                        .clone(),
+                );
+            }
         }
     }
 

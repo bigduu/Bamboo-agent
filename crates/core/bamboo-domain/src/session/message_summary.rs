@@ -1,6 +1,9 @@
 use std::collections::HashSet;
 
-use super::{is_system_resume_message, message_summary_tool_work_pending, Message, Role, Session};
+use super::{
+    is_system_resume_message, message_summary_tool_work_pending, Message, Role, Session,
+    INVALID_TOOL_CALLS_RUNTIME_KIND,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum MessageSummaryToolProtocolError {
@@ -71,6 +74,23 @@ pub fn message_summary_archive_prefix_ids(
     let latest_user = prefix
         .iter()
         .rposition(|message| !message.compressed && message.role == Role::User);
+    // Keep a failed retry and its actual user request across runtime
+    // continuations. A new genuine request ends that retry's retention.
+    let latest_request = prefix
+        .iter()
+        .rposition(|m| !m.compressed && is_new_user_request(m));
+    let turn_start = latest_request.map_or(0, |index| index + 1);
+    let latest_failure = prefix[turn_start..]
+        .iter()
+        .rposition(|m| {
+            !m.compressed
+                && m.role == Role::User
+                && m.metadata.as_ref().is_some_and(|meta| {
+                    meta["hidden_from_ui"] == true
+                        && meta["runtime_kind"] == INVALID_TOOL_CALLS_RUNTIME_KIND
+                })
+        })
+        .map(|offset| turn_start + offset);
     let mut archive = HashSet::new();
     let mut retained = HashSet::new();
     for (index, message) in session.messages.iter().enumerate() {
@@ -80,6 +100,8 @@ pub fn message_summary_archive_prefix_ids(
         let ids = if index >= prefix_len
             || message.role == Role::System
             || Some(index) == latest_user
+            || Some(index) == latest_failure
+            || (latest_failure.is_some() && Some(index) == latest_request)
             || pinned_rows.contains(&index)
             || (message.never_compress && !is_post_compaction_recovery(message))
         {
@@ -169,4 +191,46 @@ fn pinned_tool_batch_rows(
         return Err(PendingResults);
     }
     Ok(pinned_rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_tool_notice_retains_the_request_at_the_original_summary_cut() {
+        let mut session = Session::new("summary-cut", "model");
+        session.add_message(Message::user("older request"));
+        session.add_message(Message::user("current request"));
+        let mut notice = Message::user("Retry the invalid call");
+        notice.metadata = Some(serde_json::json!({
+            "runtime_kind": INVALID_TOOL_CALLS_RUNTIME_KIND, "hidden_from_ui": true
+        }));
+        session.add_message(notice.clone());
+        // A repeated failure has a separate durable message identity.
+        let mut retry = Message::user("Retry the next invalid call");
+        retry.metadata = notice.metadata.take();
+        session.add_message(retry);
+        let mut continuation = Message::user("Continue the same run");
+        continuation.metadata = Some(serde_json::json!({"runtime_kind":"stop_hook_continuation"}));
+        session.add_message(continuation);
+        let cut = session.messages.len();
+        session.add_message(Message::user("later request"));
+        let at_cut = message_summary_archive_prefix_ids(&session, cut).unwrap();
+        assert_eq!(
+            at_cut,
+            HashSet::from([
+                session.messages[0].id.as_str(),
+                session.messages[2].id.as_str()
+            ])
+        );
+        let next = message_summary_archive_message_ids(&session).unwrap();
+        assert_eq!(
+            next,
+            session.messages[..cut]
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect()
+        );
+    }
 }

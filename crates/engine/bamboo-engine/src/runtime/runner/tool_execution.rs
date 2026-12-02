@@ -1,5 +1,6 @@
 //! Tool execution helpers for the agent loop runner.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -21,6 +22,20 @@ use bamboo_metrics::{MetricsCollector, RoundStatus as MetricsRoundStatus};
 
 pub(crate) use no_progress::quiet_poll_guard_active;
 pub(crate) use policy::{discovery_tool_fingerprint, ToolPolicyGuard};
+
+/// The per-call runner treats a repair that yields an empty object as
+/// irrecoverable. An explicitly empty input or object remains valid.
+pub(super) fn executable_arguments(arguments: &str) -> Option<(serde_json::Value, Option<String>)> {
+    let (value, warning) = bamboo_agent_core::tools::parse_tool_args_best_effort(arguments);
+    if warning.is_some() && value.as_object().is_some_and(serde_json::Map::is_empty) {
+        return None;
+    }
+    Some((value, warning))
+}
+
+pub(super) fn invalid_arguments_message(tool_name: &str) -> String {
+    format!("Invalid JSON arguments for tool '{tool_name}'. Rewrite the call with a complete JSON object.")
+}
 
 fn build_context_pressure(session: &Session) -> Option<output_compressor::ContextPressure> {
     let usage = session.token_usage.as_ref()?;
@@ -595,6 +610,13 @@ pub(crate) struct RoundToolExecution<'a, 'frame> {
 pub(crate) async fn execute_round_tool_calls(
     execution: RoundToolExecution<'_, '_>,
 ) -> Result<RoundToolExecutionResult, AgentError> {
+    execute_checkpointed_tool_calls(execution, HashSet::new()).await
+}
+
+pub(super) async fn execute_checkpointed_tool_calls(
+    execution: RoundToolExecution<'_, '_>,
+    failed_arguments: HashSet<String>,
+) -> Result<RoundToolExecutionResult, AgentError> {
     // Retain observation outside the pre-Start parallel timeouts. Per-call
     // observers share this token, even if their futures are dropped.
     let control = execution.frame.config.loop_control.as_ref();
@@ -602,9 +624,10 @@ pub(crate) async fn execute_round_tool_calls(
         && execution.session.kind == bamboo_domain::SessionKind::Root
         && execution.session.authority_identity.is_ordinary()
     {
-        bamboo_agent_core::tools::context::AssistantToolCallBatch::capture(
+        bamboo_agent_core::tools::context::AssistantToolCallBatch::capture_checkpointed(
             execution.session,
             execution.tool_calls,
+            &failed_arguments,
             |reference| {
                 per_call::resolve_callable_for_session(
                     execution.session.session_version,
@@ -641,11 +664,11 @@ pub(crate) async fn execute_round_tool_calls(
                 bamboo_tools::tools::view_image::with_image_reference_reader(
                     &session_id,
                     reader,
-                    execute_round_tool_calls_inner(execution),
+                    execute_round_tool_calls_inner(execution, failed_arguments),
                 )
                 .await
             } else {
-                execute_round_tool_calls_inner(execution).await
+                execute_round_tool_calls_inner(execution, failed_arguments).await
             }
         }),
     );
@@ -673,6 +696,7 @@ pub(crate) async fn execute_round_tool_calls(
 
 async fn execute_round_tool_calls_inner(
     execution: RoundToolExecution<'_, '_>,
+    failed_arguments: HashSet<String>,
 ) -> Result<RoundToolExecutionResult, AgentError> {
     let RoundToolExecution {
         tool_calls,
@@ -713,6 +737,7 @@ async fn execute_round_tool_calls_inner(
 
     let mut state = RoundExecutionState {
         single_tool_call: tool_calls.len() == 1,
+        checkpointed_failed_arguments: failed_arguments,
         ..RoundExecutionState::default()
     };
     // Live admission may narrow placement further. Keep any restriction

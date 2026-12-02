@@ -4,6 +4,9 @@ use super::RoundToolExecutionResult;
 
 #[derive(Debug)]
 pub(super) struct RoundExecutionState {
+    /// These exact inputs already have a failure record in the assistant
+    /// checkpoint. Their positions still participate in normal dispatch policy.
+    pub checkpointed_failed_arguments: std::collections::HashSet<String>,
     pub single_tool_call: bool,
     pub quiet_exec_handle: Option<String>,
     pub explicit_exec_waits: Vec<String>,
@@ -17,6 +20,7 @@ pub(super) struct RoundExecutionState {
 impl Default for RoundExecutionState {
     fn default() -> Self {
         Self {
+            checkpointed_failed_arguments: Default::default(),
             single_tool_call: false,
             quiet_exec_handle: None,
             explicit_exec_waits: Vec::new(),
