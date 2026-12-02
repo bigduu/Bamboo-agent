@@ -479,17 +479,16 @@ impl TicketApplication {
             .intents
             .get(&assignment.dispatch_key)
             .ok_or_else(|| Error::ScopeDenied("completed Ticket dispatch intent missing".into()))?;
-        let mut expected = ticket_runtime::dispatch_binding(
+        let expected = ticket_runtime::dispatch_binding(
             service,
             &assignment.dispatch_key,
             &intent.immutable_spec,
         )?;
-        expected.receipt = Some(receipt.clone());
-        expected.receipt_created_at = Some(child.created_at);
-        let actual = ticket_runtime::read_dispatch(&child)?;
-        // The request ceiling is canonical Host metadata, additional to the
-        // unchanged immutable Ticket operation/spec identity.
-        expected.max_rounds = actual.as_ref().and_then(|binding| binding.max_rounds);
+        let dispatch_matches = ticket_runtime::read_dispatch(&child)?.is_some_and(|actual| {
+            actual.matches_dispatch_intent(&expected)
+                && actual.receipt.as_ref() == Some(receipt)
+                && actual.receipt_created_at == Some(child.created_at)
+        });
         if child.kind != bamboo_domain::SessionKind::Child
             || child.id != child_id
             || child.parent_session_id.as_deref()
@@ -499,7 +498,7 @@ impl TicketApplication {
                 .metadata
                 .get(bamboo_engine::ticket_worker_plan::TICKET_LOCAL_PLAN_KEY)
                 != Some(&assignment.id)
-            || actual.as_ref() != Some(&expected)
+            || !dispatch_matches
             || receipt.session_id != child.id
             || receipt.run_id.is_empty()
             || child.metadata.get("runtime.local_task.run_id") != Some(&receipt.run_id)

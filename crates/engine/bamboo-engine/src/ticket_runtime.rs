@@ -40,6 +40,17 @@ pub struct TicketDispatchBinding {
     pub receipt_created_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
+impl TicketDispatchBinding {
+    /// The Ticket ledger fixes these fields at dispatch. The Host freezes the
+    /// execution policy at Child creation and records the receipt at admission.
+    pub fn matches_dispatch_intent(&self, expected: &Self) -> bool {
+        self.dispatch_key == expected.dispatch_key
+            && self.spec_hash == expected.spec_hash
+            && self.assignment_id == expected.assignment_id
+            && self.binding == expected.binding
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum DispatchObservation {
@@ -401,12 +412,7 @@ pub async fn query_dispatch(
     };
     let actual = read_dispatch(&child)?
         .ok_or_else(|| Error::ScopeDenied("Child lacks dispatch binding".into()))?;
-    let mut comparable = actual.clone();
-    comparable.receipt = None;
-    comparable.receipt_created_at = None;
-    comparable.max_rounds = None;
-    comparable.highest_reasoning = false;
-    if comparable != expected
+    if !actual.matches_dispatch_intent(&expected)
         || child.kind != SessionKind::Child
         || child.parent_session_id.as_deref() != Some(&binding.supervisor_session_id)
         || child

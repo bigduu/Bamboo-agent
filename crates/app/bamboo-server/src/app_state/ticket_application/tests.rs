@@ -1536,6 +1536,10 @@ struct NativeResultFixture {
 
 impl NativeResultFixture {
     async fn new() -> Self {
+        Self::with_dispatch_policy(None, false).await
+    }
+
+    async fn with_dispatch_policy(max_rounds: Option<u32>, highest_reasoning: bool) -> Self {
         use bamboo_domain::{Message, Session, SessionInboxLimits};
         use bamboo_engine::execution::spawn::SessionInboxRuntimeBinding;
         use bamboo_storage::{FileSessionInbox, LockedSessionStore};
@@ -1580,12 +1584,14 @@ impl NativeResultFixture {
         let snapshot = service.published().unwrap().1;
         let assignment = &snapshot.assignments[&ids["assignment"]];
         let intent = &snapshot.intents[&assignment.dispatch_key];
-        let dispatch = ticket_runtime::dispatch_binding(
+        let mut dispatch = ticket_runtime::dispatch_binding(
             &service,
             &assignment.dispatch_key,
             &intent.immutable_spec,
         )
         .unwrap();
+        dispatch.max_rounds = max_rounds;
+        dispatch.highest_reasoning = highest_reasoning;
         let supervisor = storage
             .load_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
             .await
@@ -1746,6 +1752,33 @@ async fn native_result_recovery_replays_only_canonical_completed_publication() {
 }
 
 #[tokio::test]
+async fn native_result_recovery_publishes_a_child_with_frozen_ultra_policy_once() {
+    let mut f = NativeResultFixture::with_dispatch_policy(Some(7), true).await;
+    let original = ticket_runtime::read_dispatch(&f.child).unwrap().unwrap();
+    assert!(original.highest_reasoning);
+    let receipt = original.receipt.as_ref().unwrap();
+
+    for _ in 0..2 {
+        f.restart().await;
+        assert!(!f.app.config.read().await.features.work_ultra_by_default);
+        f.app.reconcile_completed_native_results().await.unwrap();
+        let snapshot = f.app.service().unwrap().published().unwrap().1;
+        assert_eq!(snapshot.tickets[&f.work_id].state, WorkState::Submitted);
+        assert!(snapshot.assignments[&f.assignment_id].process_stopped);
+        assert_eq!(snapshot.submissions.len(), 1);
+        assert_eq!(
+            &snapshot.submissions.values().next().unwrap().runtime,
+            receipt
+        );
+        let saved = f.storage.load_session(&f.child.id).await.unwrap().unwrap();
+        assert_eq!(
+            ticket_runtime::read_dispatch(&saved).unwrap().as_ref(),
+            Some(&original)
+        );
+    }
+}
+
+#[tokio::test]
 async fn native_result_recovery_rejects_incomplete_or_wrong_canonical_evidence() {
     for case in [
         "missing-stop",
@@ -1767,6 +1800,9 @@ async fn native_result_recovery_rejects_incomplete_or_wrong_canonical_evidence()
         "native-birth",
         "missing-dispatch",
         "malformed-dispatch",
+        "dispatch-key",
+        "dispatch-spec",
+        "dispatch-assignment",
         "dispatch-birth",
         "dispatch-run",
         "wrong-plan",
@@ -1823,6 +1859,9 @@ async fn native_result_recovery_rejects_incomplete_or_wrong_canonical_evidence()
                 dispatch.receipt_created_at =
                     Some(f.child.created_at - chrono::Duration::seconds(1))
             }
+            "dispatch-key" => dispatch.dispatch_key = "another-dispatch".into(),
+            "dispatch-spec" => dispatch.spec_hash = "another-spec".into(),
+            "dispatch-assignment" => dispatch.assignment_id = "another-assignment".into(),
             "dispatch-run" => dispatch.receipt.as_mut().unwrap().run_id = "wrong-run".into(),
             "wrong-plan" => {
                 f.child.metadata.insert(
