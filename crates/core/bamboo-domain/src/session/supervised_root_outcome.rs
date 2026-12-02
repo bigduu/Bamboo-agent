@@ -882,13 +882,13 @@ struct OwnedInputCheckpointProjection {
     activation_policy: SessionActivationPolicy,
 }
 
-fn matches_projected_input(
+fn validate_projected_input(
     message: &Message,
     envelope: &SessionMessageEnvelope,
     input: &SupervisedRootOutcomeInput,
     fact: &SupervisedRootOutcomeFact,
     session: &Session,
-) -> Result<bool, &'static str> {
+) -> Result<(), &'static str> {
     let Some(checkpoint) = message
         .metadata
         .as_ref()
@@ -897,7 +897,7 @@ fn matches_projected_input(
         if input.supervisor_origin.is_some() {
             return Err("Supervisor input origin has no owned checkpoint");
         }
-        return Ok(crate::is_matching_session_message(message, envelope));
+        return super::inbox::validate_session_message_match(message, envelope);
     };
     let fields = checkpoint
         .as_object()
@@ -938,20 +938,47 @@ fn matches_projected_input(
                         != SessionActivationPolicy::InterruptSpecificWait
             }
     });
-    if checkpoint.version != 1
-        || !matches!(
-            envelope.kind,
-            SessionMessageKind::UserInput | SessionMessageKind::PeerMessage
-        )
-        || !matches!(&envelope.body, SessionMessageBody::Content(content)
-            if content.parts.is_empty() && !content.text.trim().is_empty())
-        || checkpoint.envelope_id != input.receipt_id.as_str()
-        || checkpoint.target_session_id != session.id
-        || checkpoint.session_created_at != session.created_at
-        || checkpoint.generation != input.generation
-        || intent_conflicts
-    {
-        return Err("owned input checkpoint identity differs");
+    for (matches, detail) in [
+        (
+            checkpoint.version == 1,
+            "owned input checkpoint version differs",
+        ),
+        (
+            matches!(
+                envelope.kind,
+                SessionMessageKind::UserInput | SessionMessageKind::PeerMessage
+            ),
+            "owned input envelope.kind differs",
+        ),
+        (
+            matches!(&envelope.body, SessionMessageBody::Content(content)
+            if content.parts.is_empty() && !content.text.trim().is_empty()),
+            "owned input envelope.body differs",
+        ),
+        (
+            checkpoint.envelope_id == input.receipt_id.as_str(),
+            "owned input checkpoint envelope_id differs",
+        ),
+        (
+            checkpoint.target_session_id == session.id,
+            "owned input checkpoint target_session_id differs",
+        ),
+        (
+            checkpoint.session_created_at == session.created_at,
+            "owned input checkpoint session_created_at differs",
+        ),
+        (
+            checkpoint.generation == input.generation,
+            "owned input checkpoint generation differs",
+        ),
+        (
+            !intent_conflicts,
+            "owned input checkpoint activation intent or policy differs",
+        ),
+    ] {
+        if !matches {
+            return Err(detail);
+        }
     }
     // A coordinator watermark may upgrade a legacy Respect intent to an
     // effective Interrupt policy; that evidence is not reconstructed here.
@@ -962,7 +989,7 @@ fn matches_projected_input(
         .and_then(serde_json::Value::as_object_mut)
         .ok_or("invalid owned input metadata")?
         .remove(OWNED_INPUT_CHECKPOINT_KEY);
-    Ok(crate::is_matching_session_message(&plain, envelope))
+    super::inbox::validate_session_message_match(&plain, envelope)
 }
 
 impl SupervisedRootOutcomes {
@@ -1383,10 +1410,10 @@ impl SupervisedRootOutcomes {
                     .map_err(|_| "Root outcome Main input marker is invalid")?;
                 if envelope.id != input.receipt_id
                     || envelope.target_session_id != self.root_session_id
-                    || !matches_projected_input(message, &envelope, input, fact, session)?
                 {
                     return Err("Root outcome Main input marker differs");
                 }
+                validate_projected_input(message, &envelope, input, fact, session)?;
                 if let Some(origin) = &input.supervisor_origin {
                     let (supervisor, operation) = origin.reference_and_operation();
                     if envelope.source
@@ -1763,30 +1790,39 @@ impl SupervisedRootOutcomes {
                 .ok_or("Root Main typed input is missing")?;
             let envelope: SessionMessageEnvelope = serde_json::from_value(marker.clone())
                 .map_err(|_| "Root Main typed input is invalid")?;
+            if envelope.id != input.receipt_id {
+                return Err("Root Main input envelope.id differs from its receipt");
+            }
+            if envelope.target_session_id != self.root_session_id {
+                return Err("Root Main input envelope.target_session_id differs");
+            }
             let checkpoint = message
                 .metadata
                 .as_ref()
                 .and_then(|m| m.get(OWNED_INPUT_CHECKPOINT_KEY));
-            let matched = if checkpoint.is_some() {
-                matches_projected_input(message, &envelope, input, fact, main)?
+            if checkpoint.is_some() {
+                validate_projected_input(message, &envelope, input, fact, main)?;
             } else {
-                let ordinary_input = matches!(
+                let ordinary_kind = matches!(
                     envelope.kind,
                     SessionMessageKind::UserInput | SessionMessageKind::PeerMessage
-                ) && matches!(&envelope.body, SessionMessageBody::Content(content) if content.parts.is_empty() && !content.text.trim().is_empty());
-                let owned_runtime_input = input.supervisor_origin.is_none()
-                    && envelope.is_exact_runtime_startup()
-                    && main.session_inbox_admission().is_some_and(|cursor| {
-                        cursor.contains_at_sequence(&input.receipt_id, input.generation)
-                    });
-                (ordinary_input || owned_runtime_input)
-                    && crate::is_matching_session_message(message, &envelope)
-            };
-            if envelope.id != input.receipt_id
-                || envelope.target_session_id != self.root_session_id
-                || !matched
-            {
-                return Err("Root Main input differs from its protected fact");
+                );
+                let ordinary_body = matches!(&envelope.body, SessionMessageBody::Content(content)
+                    if content.parts.is_empty() && !content.text.trim().is_empty());
+                if !ordinary_kind || !ordinary_body {
+                    if input.supervisor_origin.is_none() && envelope.is_exact_runtime_startup() {
+                        if !main.session_inbox_admission().is_some_and(|cursor| {
+                            cursor.contains_at_sequence(&input.receipt_id, input.generation)
+                        }) {
+                            return Err("Root Main input admission receipt differs");
+                        }
+                    } else if !ordinary_kind {
+                        return Err("Root Main input envelope.kind differs");
+                    } else {
+                        return Err("Root Main input envelope.body differs");
+                    }
+                }
+                super::inbox::validate_session_message_match(message, &envelope)?;
             }
             if let Some(origin) = &input.supervisor_origin {
                 let (supervisor, operation) = origin.reference_and_operation();
@@ -1794,10 +1830,16 @@ impl SupervisedRootOutcomes {
                     != (crate::SessionMessageSource::Session {
                         session_id: supervisor.session_id.clone(),
                     })
-                    || envelope.kind != SessionMessageKind::PeerMessage
-                    || envelope.correlation_id.as_deref() != Some(operation.as_str())
                 {
-                    return Err("Root Main Supervisor origin differs");
+                    return Err(
+                        "Root Main input envelope.source differs from the Supervisor origin",
+                    );
+                }
+                if envelope.kind != SessionMessageKind::PeerMessage {
+                    return Err("Root Main input envelope.kind differs from the Supervisor origin");
+                }
+                if envelope.correlation_id.as_deref() != Some(operation.as_str()) {
+                    return Err("Root Main input envelope.correlation_id differs from the Supervisor operation");
                 }
             }
         }

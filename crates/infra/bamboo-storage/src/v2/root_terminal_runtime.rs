@@ -363,10 +363,7 @@ impl SessionStoreV2 {
             .and_then(|m| m.supervised_root_outcomes.as_ref())
             .map(|outcomes| outcomes.finalized_for_fence(&main, fence))
             .transpose()
-            .map_err(|reason| {
-                tracing::warn!(%reason, "Root Main terminal fact failed validation");
-                ActorDirectoryError::Corrupt
-            })?
+            .map_err(ActorDirectoryError::RootTerminalFactInvalid)?
             .flatten();
         if outcome == Some(SupervisedRootOutcomeResult::InterruptedUnknown) {
             return Ok(None);
