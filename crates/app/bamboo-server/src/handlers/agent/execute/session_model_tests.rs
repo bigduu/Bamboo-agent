@@ -9,7 +9,7 @@ async fn live_model_selection_applies_to_next_tool_round_and_survives_completion
     use tokio::sync::{mpsc, oneshot};
 
     // Each captured HTTP request stays in flight until the test releases it.
-    type Call = (String, Value, oneshot::Sender<String>);
+    type Call = (String, Value, oneshot::Sender<(StatusCode, String)>);
     let (calls, mut incoming) = mpsc::unbounded_channel::<Call>();
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let address = listener.local_addr().unwrap();
@@ -24,9 +24,12 @@ async fn live_model_selection_applies_to_next_tool_round_and_survives_completion
                     calls
                         .send((req.path().to_owned(), body.into_inner(), send))
                         .unwrap();
-                    HttpResponse::Ok()
-                        .content_type("text/event-stream")
-                        .body(response.await.unwrap())
+                    let (status, body) = response.await.unwrap();
+                    let mut reply = HttpResponse::build(status);
+                    if status == StatusCode::TOO_MANY_REQUESTS {
+                        reply.insert_header(("retry-after", "30"));
+                    }
+                    reply.content_type("text/event-stream").body(body)
                 },
             ))
     })
@@ -38,6 +41,10 @@ async fn live_model_selection_applies_to_next_tool_round_and_survives_completion
     actix_web::rt::spawn(server);
 
     let (home, state, _) = state_with_provider(None, Arc::new(LocalProvider)).await;
+    state
+        .session_activation_router
+        .set_spawner(Arc::new(ManualHttpOnly))
+        .await;
     let mut config = state.config.read().await.clone();
     config.provider = "first".into();
     config.default_provider_instance = Some("first".into());
@@ -81,7 +88,10 @@ async fn live_model_selection_applies_to_next_tool_round_and_survives_completion
                 "/sessions/{id}",
                 web::patch().to(crate::handlers::agent::sessions::patch_session),
             )
-            .route("/chat", web::post().to(crate::handlers::agent::chat::handler)),
+            .route(
+                "/chat",
+                web::post().to(crate::handlers::agent::chat::handler),
+            ),
     )
     .await;
     let uri = format!("/sessions/{id}");
@@ -99,27 +109,34 @@ async fn live_model_selection_applies_to_next_tool_round_and_survives_completion
     assert_eq!(body["reasoning_effort"], "low");
     let invalid = test::call_service(
         &app,
-        test::TestRequest::patch().uri(&uri)
-            .set_json(json!({"provider":"missing-provider"})).to_request(),
-    ).await;
+        test::TestRequest::patch()
+            .uri(&uri)
+            .set_json(json!({"provider":"missing-provider"}))
+            .to_request(),
+    )
+    .await;
     assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
     let patched = test::call_service(
         &app,
-        test::TestRequest::patch().uri(&uri)
+        test::TestRequest::patch()
+            .uri(&uri)
             .set_json(json!({
                 "model_ref":{"provider":"second","model":"model-b"},
                 "reasoning_effort":"high"
-            })).to_request(),
-    ).await;
-    assert!(patched.status().is_success(), "{:?}", patched.status());
+            }))
+            .to_request(),
+    )
+    .await;
+    let status = patched.status();
     let saved: Value = test::read_body_json(patched).await;
+    assert!(status.is_success(), "{status} {saved}");
     assert_eq!(saved["session"]["live_model_selection"], true);
     assert_eq!(saved["session"]["is_running"], true);
     assert_eq!(saved["session"]["reasoning_effort"], "high");
     // Use a harmless tool result to force the same execution into its next round.
-    fn reply(delta: Value, finish: &str) -> String {
+    fn reply(delta: Value, finish: &str) -> (StatusCode, String) {
         let chunk = json!({"id":"turn","object":"chat.completion.chunk","choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
-        format!("data: {chunk}\n\ndata: [DONE]\n\n")
+        (StatusCode::OK, format!("data: {chunk}\n\ndata: [DONE]\n\n"))
     }
     respond
         .send(reply(
@@ -163,7 +180,22 @@ async fn live_model_selection_applies_to_next_tool_round_and_survives_completion
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let saved = state.storage.load_session(id).await.unwrap().unwrap();
-            if saved.last_run_status().as_deref() == Some("completed") {
+            let still_running = state
+                .agent_runners
+                .read()
+                .await
+                .get(id)
+                .is_some_and(|runner| {
+                    matches!(runner.status, crate::app_state::AgentStatus::Running)
+                });
+            if saved.last_run_status().as_deref() == Some("completed")
+                && !still_running
+                && state
+                    .session_activation_router
+                    .current_run_id(id)
+                    .await
+                    .is_none()
+            {
                 assert_eq!(saved.model, "model-b");
                 assert_eq!(saved.provider_name().as_deref(), Some("second"));
                 assert_eq!(saved.reasoning_effort, None);
@@ -177,10 +209,14 @@ async fn live_model_selection_applies_to_next_tool_round_and_survives_completion
     // A client with stale composer defaults posts another user turn to the same Session.
     let chat = test::call_service(
         &app,
-        test::TestRequest::post().uri("/chat")
-            .set_json(json!({"session_id":id,"message":"Follow up on the inspection.","model":"model-a"}))
+        test::TestRequest::post()
+            .uri("/chat")
+            .set_json(
+                json!({"session_id":id,"message":"Follow up on the inspection.","model":"model-a"}),
+            )
             .to_request(),
-    ).await;
+    )
+    .await;
     assert_eq!(chat.status(), StatusCode::CREATED);
     let (status, result) = execute(&state, id, Some("first")).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{result}");
@@ -188,14 +224,51 @@ async fn live_model_selection_applies_to_next_tool_round_and_survives_completion
     assert!(fourth.starts_with("/second/"), "{fourth}");
     assert_eq!(body["model"], "model-b");
     assert_eq!(body["reasoning_effort"], "low");
-    assert!(body["messages"].as_array().unwrap().iter().any(|message| message["content"] == "Inspection finished."));
-    respond.send(reply(json!({"content":"Follow-up finished."}), "stop")).unwrap();
+    assert!(body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|message| message["content"] == "Inspection finished."));
+    // Switch during a real Retry-After, after the transport reported the failed attempt.
+    let mut events = state.get_session_event_sender(id).await.subscribe();
+    respond
+        .send((StatusCode::TOO_MANY_REQUESTS, "{}".into()))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !matches!(
+            events.recv().await.unwrap(),
+            bamboo_agent_core::AgentEvent::UpstreamRetryScheduled { .. }
+        ) {}
+    })
+    .await
+    .expect("second provider entered retry backoff");
+    let patched = test::call_service(&app, test::TestRequest::patch().uri(&uri)
+        .set_json(json!({"model_ref":{"provider":"first","model":"model-a"},"reasoning_effort":"medium"}))
+        .to_request()).await;
+    let status = patched.status();
+    let saved: Value = test::read_body_json(patched).await;
+    assert!(status.is_success(), "{status} {saved}");
+    let (fifth, body, respond) = next_call(&mut incoming).await;
+    assert!(fifth.starts_with("/first/"), "{fifth}");
+    assert_eq!(body["model"], "model-a");
+    assert_eq!(body["reasoning_effort"], "medium");
+    respond
+        .send(reply(json!({"content":"Follow-up finished."}), "stop"))
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let saved = state.storage.load_session(id).await.unwrap().unwrap();
-            if saved.messages.iter().any(|message| message.content == "Follow-up finished.") { break; }
+            if saved
+                .messages
+                .iter()
+                .any(|message| message.content == "Follow-up finished.")
+            {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-    }).await.expect("follow-up saved on the same Session");
+    })
+    .await
+    .expect("follow-up saved on the same Session");
     handle.stop(false).await;
 }

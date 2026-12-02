@@ -13505,6 +13505,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stale_runtime_and_full_writes_keep_another_hosts_selected_model() -> io::Result<()> {
+        let (store, home) = create_temp_storage().await?;
+        let mut root = Session::new("live-model-profile", "before");
+        root.add_message(Message::user("original history"));
+        store.save_session(&root).await?;
+        let other = SessionStoreV2::new(home.path().to_path_buf()).await?;
+        let stale = other.load_session(&root.id).await?.unwrap();
+        let (selected, _) = store
+            .update_session_execution_profile(&root, |session| {
+                session.model = "after".into();
+                session.set_provider_name("provider-b");
+                session.reasoning_effort = Some(bamboo_domain::ReasoningEffort::High);
+                session.advance_model_selection_revision().unwrap();
+                Ok::<(), io::Error>(())
+            })
+            .await??;
+        other.save_runtime_state(&stale).await?;
+        let saved = store.load_session(&root.id).await?.unwrap();
+        assert_eq!(saved.model, selected.model);
+        assert_eq!(saved.reasoning_effort, selected.reasoning_effort);
+        assert_eq!(saved.model_selection_revision(), Some(1));
+        other.save_session(&stale).await?;
+        let saved = store.load_session(&root.id).await?.unwrap();
+        assert_eq!(saved.provider_name(), selected.provider_name());
+        assert_eq!(saved.model_selection_revision(), Some(1));
+        assert_eq!(saved.messages[0].content, "original history");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn paced_loop_metadata_cas_preserves_a_live_actor_and_rejects_a_stale_host(
     ) -> io::Result<()> {
         use bamboo_domain::session::PACED_LOOP_METADATA_KEY;

@@ -101,6 +101,7 @@ enum ConfigPatchError {
     StaleVersion(u64),
     RevisionExhausted,
     InvalidModel(String),
+    ActiveUltra,
     PermissionScopeChanged,
     PermissionAudit(bamboo_domain::PermissionAuditRevisionExhausted),
 }
@@ -823,9 +824,8 @@ pub async fn patch_session(
             || req.provider.is_some()
             || req.reasoning_effort.is_some()
             || req.clear_reasoning_effort == Some(true);
-        let active_model_config = if edits_model_profile
-            && is_session_running(&state, &session_id).await
-        {
+        let active_profile = edits_model_profile && is_session_running(&state, &session_id).await;
+        let active_model_config = if active_profile {
             if !bamboo_engine::session_app::provider_model::supports_live_model_selection(&session)
             {
                 return Ok(HttpResponse::Conflict().json(serde_json::json!({
@@ -858,6 +858,12 @@ pub async fn patch_session(
                 return Err(ConfigPatchError::PermissionScopeChanged);
             }
 
+            if active_profile
+                && session.root_orchestration_only_enabled()
+                && (req.reasoning_effort.is_some() || req.clear_reasoning_effort == Some(true))
+            {
+                return Err(ConfigPatchError::ActiveUltra);
+            }
             let prev_model = session.model.clone();
             let prev_model_ref = session.model_ref.clone();
             let prev_provider = session.provider_name();
@@ -936,9 +942,6 @@ pub async fn patch_session(
                     .map_err(|error| ConfigPatchError::InvalidModel(error.to_string()))?;
                 }
                 if session.model != prev_model || session.provider_name() != prev_provider {
-                    session.invalidate_provider_transcript(
-                        bamboo_domain::ProviderTranscriptResetReason::ProviderSwitch,
-                    );
                     session.metadata.remove("responses.previous_response_id");
                     if let Some(runtime) = session.agent_runtime_state.as_mut() {
                         runtime.llm.responses_previous_id = None;
@@ -1013,6 +1016,12 @@ pub async fn patch_session(
             }
             Err(ConfigPatchError::RevisionExhausted) => {
                 return Ok(metadata_revision_exhausted(&session_id));
+            }
+            Err(ConfigPatchError::ActiveUltra) => {
+                return Ok(HttpResponse::Conflict().json(serde_json::json!({
+                    "error": crate::error::error_value("Ordinary reasoning effort is locked while Ultra is running"),
+                    "session_id": session_id,
+                })));
             }
             Err(ConfigPatchError::InvalidModel(detail)) => {
                 return Ok(HttpResponse::BadRequest().json(serde_json::json!({

@@ -215,6 +215,10 @@ pub enum AgentError {
     #[error("Session not found: {0}")]
     SessionNotFound(String),
 
+    /// An unsent primary request must be prepared with the latest Session selection.
+    #[error("Session model selection changed before dispatch")]
+    ModelSelectionChanged,
+
     /// Error from LLM provider (API error, network error, etc.)
     #[error("LLM error: {0}")]
     LLM(String),

@@ -2442,7 +2442,13 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         .with_model_window_limit(window_limit)
         .with_provider_default_output(output_limit.is_none())
         .with_tools_disabled(round_cap_summary);
-    let bootstrap_result = {
+    let changes = config
+        .session_model_router
+        .as_ref()
+        .and_then(|router| router.sessions.get(session_id))
+        .filter(|entry| entry.read().created_at == session.created_at)
+        .map(|entry| entry.model_selection_changes());
+    let bootstrap = async {
         let bootstrap = observation.scope(bamboo_llm::retry::with_upstream_retry(
             config.upstream_retry,
             crate::runtime::stream::handler::await_stream_bootstrap_observed(
@@ -2498,6 +2504,17 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         };
         drop(live_guard);
         result
+    };
+    let bootstrap_result = match changes {
+        Some(revisions) => http_retry_observer
+            .at_request_revision(
+                config.session_model_revision.unwrap_or_default(),
+                revisions,
+                bootstrap,
+            )
+            .await
+            .ok_or(AgentError::ModelSelectionChanged)?,
+        None => bootstrap.await,
     };
     let stream = bootstrap_result.and_then(|result| {
         result.map_err(|error| {

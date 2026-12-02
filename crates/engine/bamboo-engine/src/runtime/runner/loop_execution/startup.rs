@@ -316,6 +316,28 @@ pub(super) async fn initialize_loop_state(
     // into the session state. Carry those current-turn checkpoints into the
     // fresh runner-owned state. This also preserves hook context/checkpoints
     // when a suspended run resumes without a new user prompt.
+    if session.model_selection_revision().is_some()
+        && session
+            .agent_runtime_state
+            .as_ref()
+            .is_some_and(|previous| {
+                previous
+                    .llm
+                    .model_name
+                    .as_ref()
+                    .is_some_and(|model| model != &model_name)
+                    || previous
+                        .llm
+                        .provider_name
+                        .as_ref()
+                        .is_some_and(|provider| Some(provider) != config.provider_name.as_ref())
+            })
+    {
+        session.invalidate_provider_transcript(
+            bamboo_domain::ProviderTranscriptResetReason::ProviderSwitch,
+        );
+        session.metadata.remove("responses.previous_response_id");
+    }
     if let Some(previous) = session.agent_runtime_state.as_ref() {
         runtime_state.checkpoints = previous.checkpoints.clone();
         runtime_state.hook_contexts = previous.hook_contexts.clone();

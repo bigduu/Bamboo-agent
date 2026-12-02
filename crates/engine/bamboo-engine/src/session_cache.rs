@@ -2,7 +2,8 @@
 //! the responsibility of SessionRepository; readers never join their queue.
 
 use std::ops::Deref;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use tokio::sync::watch;
 
 use arc_swap::ArcSwap;
 use bamboo_agent_core::Session;
@@ -11,21 +12,51 @@ use crossbeam_skiplist::SkipMap;
 pub type SessionCache = Arc<SessionCacheMap>;
 
 /// An immutable version can remain in use while a writer publishes its successor.
-pub struct SessionSnapshot(ArcSwap<Session>);
+pub struct SessionSnapshot {
+    session: ArcSwap<Session>,
+    model_selection: OnceLock<watch::Sender<u64>>,
+}
 
 impl SessionSnapshot {
     pub fn new(session: Session) -> Self {
-        Self(ArcSwap::from_pointee(session))
+        Self {
+            session: ArcSwap::from_pointee(session),
+            model_selection: OnceLock::new(),
+        }
     }
 
     pub fn read(&self) -> SessionRead {
-        SessionRead(self.0.load_full())
+        SessionRead(self.session.load_full())
+    }
+
+    /// A primary request observes this Session only while deciding whether it may retry.
+    pub(crate) fn model_selection_changes(&self) -> watch::Receiver<u64> {
+        let channel = self.model_selection.get_or_init(|| watch::channel(0).0);
+        self.publish_model_revision(false);
+        channel.subscribe()
+    }
+
+    fn publish_model_revision(&self, new_lifetime: bool) {
+        if let Some(channel) = self.model_selection.get() {
+            let revision = self
+                .session
+                .load()
+                .model_selection_revision()
+                .unwrap_or_default();
+            channel.send_if_modified(|value| {
+                if revision == *value || (!new_lifetime && revision < *value) {
+                    return false;
+                }
+                *value = revision;
+                true
+            });
+        }
     }
 
     /// Apply a narrow patch to the latest version. The closure may be retried
     /// after a concurrent publication, so it must have no external side effects.
     pub fn update(&self, mutate: impl Fn(&mut Session)) {
-        self.0.rcu(|current| {
+        self.session.rcu(|current| {
             let mut next = (**current).clone();
             mutate(&mut next);
             next
@@ -82,7 +113,10 @@ impl SessionCacheMap {
         // retry against this publication, not succeed on an orphaned old Arc.
         let entry = self.entries.get_or_insert(id, snapshot.clone());
         if !Arc::ptr_eq(entry.value(), &snapshot) {
-            entry.value().0.store(snapshot.0.load_full());
+            let next = snapshot.session.load_full();
+            let birth = next.created_at;
+            let previous = entry.value().session.swap(next);
+            entry.value().publish_model_revision(previous.created_at != birth);
         }
     }
 

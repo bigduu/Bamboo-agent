@@ -981,6 +981,8 @@ pub struct AgentLoopConfig {
     pub(crate) attachment_reader: Option<Arc<dyn AttachmentReader>>,
     /// Optional asynchronous metrics collector
     pub(crate) metrics_collector: Option<MetricsCollector>,
+    /// Captured when the selected primary provider, model and effort are applied.
+    pub(crate) session_model_revision: Option<u64>,
     pub(crate) session_model_router: Option<Arc<crate::runtime::config::SessionModelRouter>>,
     /// Model name used for metrics attribution
     pub(crate) model_name: Option<String>,
@@ -1229,6 +1231,7 @@ impl Default for AgentLoopConfig {
             session_update_router: None,
             attachment_reader: None,
             metrics_collector: None,
+            session_model_revision: None,
             session_model_router: None,
             model_name: None,
             fast_model_name: None,

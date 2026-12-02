@@ -3836,7 +3836,6 @@ async fn run_pipeline_inner(
     // to ever fire (#2425).
     let mut no_tool_call_continuation_streak: u32 = 0;
     let mut split_recovery: Option<SplitRecovery> = None;
-    let mut applied_model_revision = None;
     let recovery_token_limit = config.run_budget.max_total_tokens;
 
     loop {
@@ -4101,14 +4100,7 @@ async fn run_pipeline_inner(
             })
             .await;
 
-        super::session_model::refresh(
-            session,
-            state,
-            config,
-            &mut llm,
-            &mut applied_model_revision,
-        )
-        .await?;
+        super::session_model::refresh(session, state, config, &mut llm).await?;
 
         // --- Metrics: round started ---
         crate::runtime::runner::metrics_lifecycle::record_round_started(
@@ -4198,8 +4190,6 @@ async fn run_pipeline_inner(
                     }
                 }
             }
-            super::session_model::refresh(session, state, config, &mut llm, &mut applied_model_revision)
-                .await?;
             // Retry cleanup may remove only an interrupted record created by
             // THIS attempt.  An older durable interrupted tail can legitimately
             // be the session's starting point and must never be mistaken for a
@@ -4241,14 +4231,8 @@ async fn run_pipeline_inner(
                 }
                 None => tool_schemas.as_slice(),
             };
-            let llm_output = match crate::runtime::runner::round_lifecycle::execute_llm_round(
-                session,
-                config,
-                &llm,
-                event_tx,
-                cancel_token,
-                &state.session_id,
-                &state.model_name,
+            let llm_output = match super::session_model::execute(
+                session, state, config, &mut llm, event_tx, cancel_token,
                 request_tools,
                 observation_progress_hint.as_deref(),
                 Some(
@@ -4340,22 +4324,14 @@ async fn run_pipeline_inner(
                                 state.overflow_recovery.consecutive_recoveries,
                                 turn_counter + 1,
                             );
-                            super::session_model::refresh(session, state, config, &mut llm, &mut applied_model_revision)
-                                .await?;
                             let tool_schemas_after_recovery =
                                 resolve_available_tool_schemas_for_session(
                                     config,
                                     tools.as_ref(),
                                     session,
                                 );
-                            match crate::runtime::runner::round_lifecycle::execute_llm_round(
-                                session,
-                                config,
-                                &llm,
-                                event_tx,
-                                cancel_token,
-                                &state.session_id,
-                                &state.model_name,
+                            match super::session_model::execute(
+                                session, state, config, &mut llm, event_tx, cancel_token,
                                 &tool_schemas_after_recovery,
                                 observation_progress_hint.as_deref(),
                                 Some(

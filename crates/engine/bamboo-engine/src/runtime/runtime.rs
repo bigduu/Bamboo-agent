@@ -142,8 +142,9 @@ pub struct AgentRuntime {
     /// Capturing no inherited wait is also immutable for this execution.
     pub(crate) inherited_child_wait_captured: bool,
     pub(crate) paced_loop_turn: Option<super::paced_loop_wakeup::PacedLoopTurn>,
-    /// Config-derived fallback is an explicit per-run Host choice.
+    /// The interactive Host supplies the provider registry and explicit Session edits.
     pub(crate) session_model_router: Option<Arc<crate::runtime::config::SessionModelRouter>>,
+    /// Config-derived fallback is an explicit per-run Host choice.
     pub(crate) legacy_image_from_config: bool,
     pub(crate) legacy_image_provider_source:
         Option<Arc<bamboo_llm::provider_registry::LegacyVisionProviderSource>>,

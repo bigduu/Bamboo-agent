@@ -19,7 +19,6 @@ pub(super) async fn refresh(
     state: &mut LoopRunState,
     config: &mut AgentLoopConfig,
     llm: &mut Arc<dyn LLMProvider>,
-    applied_revision: &mut Option<u64>,
 ) -> Result<(), AgentError> {
     let Some(router) = config.session_model_router.as_ref() else {
         return Ok(());
@@ -31,7 +30,7 @@ pub(super) async fn refresh(
         }
     }
     let revision = session.model_selection_revision();
-    if revision == *applied_revision || revision.is_none() {
+    if revision == config.session_model_revision || revision.is_none() {
         return Ok(());
     }
 
@@ -138,6 +137,45 @@ pub(super) async fn refresh(
     if !same_route {
         super::pipeline::refresh_auxiliary_models_for_round(state, config);
     }
-    *applied_revision = revision;
+    config.session_model_revision = revision;
     Ok(())
+}
+
+/// Replan only when preflight or the provider retry driver suppressed an unsent request.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn execute(
+    session: &mut Session,
+    state: &mut LoopRunState,
+    config: &mut AgentLoopConfig,
+    llm: &mut Arc<dyn LLMProvider>,
+    event_tx: &tokio::sync::mpsc::Sender<bamboo_agent_core::AgentEvent>,
+    cancel_token: &tokio_util::sync::CancellationToken,
+    tools: &[bamboo_agent_core::tools::ToolSchema],
+    progress: Option<&str>,
+    memory: Option<crate::runtime::runner::round_lifecycle::PromptMemoryExposureFrame<'_>>,
+    recovery: Option<crate::runtime::runner::round_lifecycle::RoundRecoveryPolicy<'_>>,
+) -> Result<crate::runtime::runner::round_lifecycle::RoundLlmExecutionOutput, AgentError> {
+    loop {
+        if cancel_token.is_cancelled() {
+            return Err(AgentError::Cancelled);
+        }
+        refresh(session, state, config, llm).await?;
+        let result = crate::runtime::runner::round_lifecycle::execute_llm_round(
+            session,
+            config,
+            llm,
+            event_tx,
+            cancel_token,
+            &state.session_id,
+            &state.model_name,
+            tools,
+            progress,
+            memory,
+            recovery,
+        )
+        .await;
+        if !matches!(result, Err(AgentError::ModelSelectionChanged)) {
+            return result;
+        }
+    }
 }
