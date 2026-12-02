@@ -565,11 +565,7 @@ impl Tool for EditTool {
         let validated_read = if let Some(session_id) = session_id.as_deref() {
             match read_tracker::read_if_fresh(session_id, file_path).await {
                 Ok(validated) => Some(validated),
-                Err(ReadState::Unread) => {
-                    return Err(ToolError::Execution(
-                        "Edit requires reading the target file first via Read".to_string(),
-                    ));
-                }
+                Err(ReadState::Unread) => return Err(read_tracker::missing_snapshot_error()),
                 Err(ReadState::Stale) => {
                     return Err(ToolError::Execution(
                         "Target file changed after last Read; call Read again before Edit"

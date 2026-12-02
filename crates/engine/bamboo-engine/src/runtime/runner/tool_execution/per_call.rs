@@ -1338,6 +1338,15 @@ async fn apply_tool_execution_outcome_inner(
     mut outcome: ToolExecutionOutcome,
     mut raw_fingerprint: Option<[u8; 32]>,
 ) -> Result<bool, AgentError> {
+    if let (Err(error), Some(tool)) = (&mut outcome.result, &outcome.portable_tool) {
+        super::read_snapshot_feedback::explain_missing_snapshot(
+            error,
+            tool.execution_name(),
+            tool.input(),
+            ctx.tools.as_ref(),
+            &ctx.session.messages,
+        );
+    }
     // Normalize before post hooks, policy accounting or any question/wait write.
     // An already checkpointed loop receipt never has a waiting result shape.
     if !bamboo_agent_core::tools::suspension_allowed()
