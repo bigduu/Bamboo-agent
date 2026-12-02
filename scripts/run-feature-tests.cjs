@@ -375,7 +375,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #3441 runs the automatic MessageSummary route and request-context regressions
 // in the default Engine owner (packages-3).
 // #3479 exercises history replay and response conversion in the default bamboo-llm packages-2 owner.
-const FEATURE_SOURCE_SHA256 = "0f190ad97ebcc9e6b9fc895cd579a6ce33a82f9b1cc5f2a32db3f7123dc9a730";
+// #3484 covers native Work result recovery in server-app-state, the actual
+// Ultra request in server-tests-1, and the shared dispatch identity in packages-3.
+const FEATURE_SOURCE_SHA256 = "e6a3c5910221f475de362bdae441ca6e23d054a63259d37a6ddbe15176593f04";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
