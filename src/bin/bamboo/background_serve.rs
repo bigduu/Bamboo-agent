@@ -26,7 +26,7 @@ struct Listening {
 
 pub(super) async fn launch(home: &Path, args: ServeArgs) -> Result<(), String> {
     let log_dir = home.join("logs");
-    let (startup, stderr_path, stderr) = tokio::task::spawn_blocking(move || {
+    let (startup, log_dir, stderr_path, stderr) = tokio::task::spawn_blocking(move || {
         let startup = tempfile::tempdir().map_err(|error| error.to_string())?;
         fs::create_dir_all(&log_dir).map_err(|error| {
             format!("Cannot create log directory {}: {error}", log_dir.display())
@@ -42,7 +42,7 @@ pub(super) async fn launch(home: &Path, args: ServeArgs) -> Result<(), String> {
         let stderr = options.open(&stderr_path).map_err(|error| {
             format!("Cannot open startup log {}: {error}", stderr_path.display())
         })?;
-        Ok::<_, String>((startup, stderr_path, stderr))
+        Ok::<_, String>((startup, log_dir, stderr_path, stderr))
     })
     .await
     .map_err(|error| error.to_string())??;
