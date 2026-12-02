@@ -287,7 +287,8 @@ pub(super) fn select_request_tool_schemas<'a>(
             // This capability requires discovery even when the current route
             // would otherwise disclose every eligible tool up front.
             && !(mode == CapabilityLoadingMode::LegacyFullCatalog
-                && name == SESSION_COORDINATION_TOOL_NAME)
+                && (name == SESSION_COORDINATION_TOOL_NAME
+                    || (name == "compact_context" && !session.compression_events.is_empty())))
             && ClassifiedToolIdentity::from_schema_name(name)
                 .is_some_and(|tool| tool.loading_class() != CapabilityLoadingClass::HostOnly)
     };

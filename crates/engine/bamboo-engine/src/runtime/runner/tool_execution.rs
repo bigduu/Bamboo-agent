@@ -11,7 +11,7 @@ use crate::runtime::task_context::TaskLoopContext;
 use bamboo_agent_core::tools::{
     ExecutingSupervisorObservation, ToolCall, ToolExecutor, ToolSchema,
 };
-use bamboo_agent_core::{AgentError, AgentEvent, Session};
+use bamboo_agent_core::{AgentError, AgentEvent, Role, Session};
 use bamboo_domain::{
     AgentHookPoint, AgentRuntimeState, CapabilityLoadingMode, ClassifiedToolSchema,
     EffectiveCallableSet,
@@ -476,56 +476,40 @@ async fn execute_and_apply_single_tool_call(
     })
 }
 
-/// Check if the most recent tool result is from `compact_context` and set
-/// the manual compression flag on the session so the next compression check
-/// forces a compression cycle regardless of threshold.
-///
-/// Detection is based on the tool call name in the assistant message, not the
-/// tool result content — this avoids fragility if the tool output text changes.
+/// Request compression only for a successful compact_context call in the
+/// current tool batch. Historical results and rejected calls cannot request it.
 fn detect_manual_compression_request(session: &mut Session) {
     if session.force_manual_compression.is_some() {
         return;
     }
 
-    // Find the most recent assistant message containing a compact_context tool call.
-    let Some((call_id, instructions)) = session
+    let Some((index, assistant)) = session
         .messages
         .iter()
+        .enumerate()
         .rev()
-        .take(6)
-        .find(|m| {
-            m.role == bamboo_agent_core::Role::Assistant
-                && m.tool_calls
-                    .as_ref()
-                    .is_some_and(|calls| calls.iter().any(|c| c.function.name == "compact_context"))
-        })
-        .and_then(|m| {
-            m.tool_calls.as_ref().and_then(|calls| {
-                let call = calls
-                    .iter()
-                    .find(|c| c.function.name == "compact_context")?;
-                let instructions =
-                    serde_json::from_str::<serde_json::Value>(&call.function.arguments)
-                        .ok()
-                        .and_then(|args| args.get("instructions").cloned())
-                        .and_then(|v| v.as_str().map(String::from));
-                Some((call.id.clone(), instructions))
-            })
-        })
+        .find(|(_, message)| matches!(message.role, Role::Assistant | Role::User))
+        .filter(|(_, message)| message.role == Role::Assistant && !message.compressed)
     else {
         return;
     };
-
-    // Verify the corresponding tool result exists (call completed, not in-flight).
-    let result_exists = session.messages.iter().rev().take(4).any(|m| {
-        m.role == bamboo_agent_core::Role::Tool
-            && m.tool_call_id.as_deref() == Some(call_id.as_str())
-    });
-
-    if result_exists {
-        tracing::info!("detected compact_context tool call, flagging for manual compression");
-        session.force_manual_compression = Some(instructions.unwrap_or_default());
-    }
+    let results = &session.messages[index + 1..];
+    let Some(call) = assistant.tool_calls.iter().flatten().find(|call| {
+        call.function.name == "compact_context"
+            && results.iter().any(|result| {
+                result.role == Role::Tool
+                    && !result.compressed
+                    && result.tool_success == Some(true)
+                    && result.tool_call_id.as_deref() == Some(call.id.as_str())
+            })
+    }) else {
+        return;
+    };
+    let instructions = serde_json::from_str::<serde_json::Value>(&call.function.arguments)
+        .ok()
+        .and_then(|args| args["instructions"].as_str().map(str::to_owned));
+    tracing::info!("detected compact_context tool call, flagging for manual compression");
+    session.force_manual_compression = Some(instructions.unwrap_or_default());
 }
 
 /// Best-effort mid-turn context compression, run after a single tool result.
@@ -2948,6 +2932,48 @@ mod tests {
         tool_result.id = "msg-2".to_string();
         session.messages.push(tool_result);
 
+        detect_manual_compression_request(&mut session);
+        assert!(session.force_manual_compression.is_none());
+    }
+
+    #[test]
+    fn detect_manual_compression_request_ignores_rejected_and_historical_calls() {
+        use super::detect_manual_compression_request;
+        use bamboo_agent_core::{tools::FunctionCall, Message};
+
+        let mut session = Session::new("compact-history", "model");
+        session.add_message(Message::assistant(
+            "",
+            Some(vec![ToolCall {
+                id: "compact".into(),
+                tool_type: "function".into(),
+                function: FunctionCall {
+                    name: "compact_context".into(),
+                    arguments: "{}".into(),
+                },
+            }]),
+        ));
+        session.add_message(Message::tool_result_with_status(
+            "compact",
+            "Tool was not loaded",
+            false,
+        ));
+        detect_manual_compression_request(&mut session);
+        assert!(session.force_manual_compression.is_none());
+
+        session.messages[1] = Message::tool_result("compact", "Compression was requested");
+        session.add_message(Message::assistant(
+            "",
+            Some(vec![ToolCall {
+                id: "read".into(),
+                tool_type: "function".into(),
+                function: FunctionCall {
+                    name: "Read".into(),
+                    arguments: "{}".into(),
+                },
+            }]),
+        ));
+        session.add_message(Message::tool_result("read", "File contents"));
         detect_manual_compression_request(&mut session);
         assert!(session.force_manual_compression.is_none());
     }

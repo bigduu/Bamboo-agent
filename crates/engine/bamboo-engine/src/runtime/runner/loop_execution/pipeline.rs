@@ -556,7 +556,22 @@ fn legacy_scoped_gateway(name: &str) -> bool {
     matches!(name, "load_skill" | "workflow_run")
 }
 
+fn sticky_definition_is_current(session: &Session, result: &Message, name: &str) -> bool {
+    // Compaction already resets native discovery replay. Use the saved event
+    // to give compact_context the same boundary for sticky discovery.
+    name != "compact_context"
+        || session
+            .compression_events
+            .last()
+            .map(|event| event.id.as_str())
+            == result
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata["context_compression_event_id"].as_str())
+}
+
 fn latest_sticky_fallback_definitions<'a>(
+    session: &Session,
     results: &'a [(&Message, Vec<serde_json::Value>)],
 ) -> BTreeMap<&'a str, &'a serde_json::Value> {
     let mut loaded = BTreeMap::new();
@@ -572,6 +587,9 @@ fn latest_sticky_fallback_definitions<'a>(
             let Some(name) = sticky_definition_name(definition) else {
                 continue;
             };
+            if !sticky_definition_is_current(session, message, name) {
+                continue;
+            }
             // V1 records only mark first admission. A later successful
             // discovery can refresh that name without writing another marker.
             if loaded.contains_key(name)
@@ -589,7 +607,7 @@ pub(in crate::runtime::runner) fn validated_sticky_fallback_loaded_tool_names(
     eligible: &[bamboo_agent_core::tools::ToolSchema],
 ) -> Vec<String> {
     let history = validated_sticky_fallback_results(session);
-    let latest = latest_sticky_fallback_definitions(&history);
+    let latest = latest_sticky_fallback_definitions(session, &history);
     eligible
         .iter()
         .filter_map(|schema| {
@@ -616,7 +634,7 @@ pub(in crate::runtime::runner) fn projected_sticky_fallback_results(
     if history.is_empty() {
         return BTreeMap::new();
     }
-    let latest = latest_sticky_fallback_definitions(&history);
+    let latest = latest_sticky_fallback_definitions(session, &history);
     let eligible_definitions = eligible
         .iter()
         .filter(|tool| {
@@ -664,6 +682,9 @@ pub(in crate::runtime::runner) fn projected_sticky_fallback_results(
                     let Some(name) = sticky_definition_name(definition) else {
                         return false;
                     };
+                    if !sticky_definition_is_current(session, message, name) {
+                        return false;
+                    }
                     let Some(current) = eligible_definitions.get(name) else {
                         return false;
                     };
@@ -716,7 +737,7 @@ fn sticky_fallback_definition_delta(
     schemas: &[bamboo_agent_core::tools::ToolSchema],
 ) -> Result<Vec<serde_json::Value>, serde_json::Error> {
     let history = validated_sticky_fallback_results(session);
-    let latest = latest_sticky_fallback_definitions(&history);
+    let latest = latest_sticky_fallback_definitions(session, &history);
     let mut definitions = schemas
         .iter()
         .map(serde_json::to_value)
@@ -852,7 +873,7 @@ async fn commit_sticky_fallback_discovery_round(
         let (content, success, new_names) = match definitions {
             Ok(definitions) => {
                 let history = validated_sticky_fallback_results(session);
-                let already_loaded = latest_sticky_fallback_definitions(&history);
+                let already_loaded = latest_sticky_fallback_definitions(session, &history);
                 let mut canonical_new_names = Vec::new();
                 for name in definitions.iter().filter_map(sticky_definition_name) {
                     if !already_loaded.contains_key(name)
@@ -894,9 +915,13 @@ async fn commit_sticky_fallback_discovery_round(
                     content.as_bytes(),
                 )
             });
-        session.add_message(sticky_fallback_tool_result(
-            &call.id, content, success, &new_names,
-        ));
+        let mut result = sticky_fallback_tool_result(&call.id, content, success, &new_names);
+        if let (Some(event), Some(metadata)) =
+            (session.compression_events.last(), result.metadata.as_mut())
+        {
+            metadata["context_compression_event_id"] = serde_json::json!(event.id);
+        }
+        session.add_message(result);
     }
 
     if let Some(persistence) = config.persistence.as_ref() {
@@ -7806,6 +7831,114 @@ mod tests {
         assert_eq!(
             validated_sticky_fallback_loaded_tool_names(&resumed, &tools),
             vec!["ReadArchive"]
+        );
+    }
+
+    #[tokio::test]
+    async fn sticky_compression_tool_requires_discovery_after_compaction() {
+        use super::projected_sticky_fallback_results;
+        use crate::runtime::runner::round_lifecycle::{
+            request_tool_schemas_for_loading_mode, select_request_tool_schemas,
+        };
+        use bamboo_compression::compression_tooling::{
+            apply_compression_plan, build_message_summary_candidate_plan_with_fixed_tokens,
+            finalize_compression_candidate_plan,
+        };
+        use bamboo_domain::CompressionTriggerType;
+        use bamboo_llm::provider::RequestToolSelection;
+
+        let tools = [
+            loading_test_schema_with_description(
+                "compact_context",
+                "Compress conversation context",
+            ),
+            loading_test_schema_with_description("Glob", "Match repository paths"),
+        ];
+        let mode = CapabilityLoadingMode::StickyFallback;
+        let config = AgentLoopConfig::default();
+        let model = "chat-model";
+        let mut session = Session::new("compact-discovery", model);
+        session.add_message(Message::user("Earlier request to review the code."));
+        session.add_message(Message::assistant("The tests passed.", None));
+        session.add_message(Message::user("Continue with the next step."));
+        for (call_id, arguments) in [
+            ("load-compact", r#"{"query":"compact_context","limit":1}"#),
+            ("load-glob", r#"{"query":"Glob","limit":1}"#),
+        ] {
+            commit_sticky_fallback_discovery_round(
+                stream_output_with_tool_call(activation_call(
+                    call_id,
+                    bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME,
+                    arguments,
+                )),
+                &mut session,
+                &config,
+                &tools,
+            )
+            .await
+            .unwrap();
+        }
+        let original_discovery = session.messages[4].clone();
+        assert!(effective_callable_set_for_round(&session, &tools, mode)
+            .contains_execution_name("compact_context"));
+
+        let candidate = build_message_summary_candidate_plan_with_fixed_tokens(
+            &session,
+            model,
+            None,
+            0.20,
+            CompressionTriggerType::Manual,
+            0,
+        )
+        .unwrap();
+        let plan = finalize_compression_candidate_plan(&session, candidate, "Tests passed.".into())
+            .unwrap();
+        assert!(apply_compression_plan(&mut session, plan) > 0);
+        let mut session: Session =
+            serde_json::from_value(serde_json::to_value(&session).unwrap()).unwrap();
+        let callable = effective_callable_set_for_round(&session, &tools, mode);
+        assert!(callable.contains_execution_name("Glob"));
+        assert_eq!(callable.resolve_callable_reference("compact_context"), None);
+
+        let wire = request_tool_schemas_for_loading_mode(&session, &tools, mode, true);
+        assert!(wire.iter().any(|schema| schema.function.name == "Glob"));
+        assert!(!wire
+            .iter()
+            .any(|schema| schema.function.name == "compact_context"));
+        let projected = projected_sticky_fallback_results(&session, &tools, &wire, mode);
+        let (original, replacement) = &projected[&original_discovery.id];
+        assert_eq!(original, &original_discovery.content);
+        assert!(!replacement.contains("compact_context"));
+        assert_eq!(session.messages[4].content, original_discovery.content);
+
+        let legacy = select_request_tool_schemas(
+            &session,
+            &tools,
+            &RequestToolSelection::Automatic,
+            CapabilityLoadingMode::LegacyFullCatalog,
+        )
+        .unwrap();
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0].function.name, "Glob");
+
+        commit_sticky_fallback_discovery_round(
+            stream_output_with_tool_call(activation_call(
+                "reload-compact",
+                bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME,
+                r#"{"query":"compact_context","limit":1}"#,
+            )),
+            &mut session,
+            &config,
+            &tools,
+        )
+        .await
+        .unwrap();
+        assert!(effective_callable_set_for_round(&session, &tools, mode)
+            .contains_execution_name("compact_context"));
+        assert!(
+            request_tool_schemas_for_loading_mode(&session, &tools, mode, true)
+                .iter()
+                .any(|schema| schema.function.name == "compact_context")
         );
     }
 
