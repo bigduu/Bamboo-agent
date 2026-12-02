@@ -942,10 +942,7 @@ pub async fn patch_session(
                     .map_err(|error| ConfigPatchError::InvalidModel(error.to_string()))?;
                 }
                 if session.model != prev_model || session.provider_name() != prev_provider {
-                    session.metadata.remove("responses.previous_response_id");
-                    if let Some(runtime) = session.agent_runtime_state.as_mut() {
-                        runtime.llm.responses_previous_id = None;
-                    }
+                    session.clear_responses_continuation();
                 }
             }
             let reasoning_changed = session.reasoning_effort != prev_reasoning;

@@ -181,6 +181,14 @@ impl Session {
         Some(revision)
     }
 
+    /// A Responses continuation belongs to the provider and model that issued it.
+    pub fn clear_responses_continuation(&mut self) {
+        self.metadata.remove("responses.previous_response_id");
+        if let Some(runtime) = self.agent_runtime_state.as_mut() {
+            runtime.llm.responses_previous_id = None;
+        }
+    }
+
     /// Runtime snapshots own the transcript. Only an explicit selection may
     /// supersede a saved selection for the same session lifetime.
     pub fn adopt_model_selection(&mut self, latest: &Self) {
@@ -196,10 +204,14 @@ impl Session {
         {
             return;
         }
+        let selected_provider = latest.provider_name();
+        if self.model != latest.model || self.provider_name() != selected_provider {
+            self.clear_responses_continuation();
+        }
         self.model.clone_from(&latest.model);
         self.model_ref.clone_from(&latest.model_ref);
         self.reasoning_effort = latest.reasoning_effort;
-        match latest.provider_name() {
+        match selected_provider {
             Some(provider) => self.set_provider_name(provider),
             None => {
                 self.metadata.remove(keys::PROVIDER_NAME);

@@ -13511,7 +13511,17 @@ mod tests {
         root.add_message(Message::user("original history"));
         store.save_session(&root).await?;
         let other = SessionStoreV2::new(home.path().to_path_buf()).await?;
-        let stale = other.load_session(&root.id).await?.unwrap();
+        let mut stale = other.load_session(&root.id).await?.unwrap();
+        // The old in-flight response completes after the Host changes provider.
+        stale.metadata.insert(
+            "responses.previous_response_id".into(),
+            "response-from-first".into(),
+        );
+        stale
+            .agent_runtime_state
+            .get_or_insert_with(Default::default)
+            .llm
+            .responses_previous_id = Some("response-from-first".into());
         let (selected, _) = store
             .update_session_execution_profile(&root, |session| {
                 session.model = "after".into();
@@ -13526,10 +13536,26 @@ mod tests {
         assert_eq!(saved.model, selected.model);
         assert_eq!(saved.reasoning_effort, selected.reasoning_effort);
         assert_eq!(saved.model_selection_revision(), Some(1));
+        assert!(!saved
+            .metadata
+            .contains_key("responses.previous_response_id"));
+        assert!(saved
+            .agent_runtime_state
+            .as_ref()
+            .and_then(|r| r.llm.responses_previous_id.as_ref())
+            .is_none());
         other.save_session(&stale).await?;
         let saved = store.load_session(&root.id).await?.unwrap();
         assert_eq!(saved.provider_name(), selected.provider_name());
         assert_eq!(saved.model_selection_revision(), Some(1));
+        assert!(!saved
+            .metadata
+            .contains_key("responses.previous_response_id"));
+        assert!(saved
+            .agent_runtime_state
+            .as_ref()
+            .and_then(|r| r.llm.responses_previous_id.as_ref())
+            .is_none());
         assert_eq!(saved.messages[0].content, "original history");
         Ok(())
     }

@@ -336,7 +336,7 @@ pub(super) async fn initialize_loop_state(
         session.invalidate_provider_transcript(
             bamboo_domain::ProviderTranscriptResetReason::ProviderSwitch,
         );
-        session.metadata.remove("responses.previous_response_id");
+        session.clear_responses_continuation();
     }
     if let Some(previous) = session.agent_runtime_state.as_ref() {
         runtime_state.checkpoints = previous.checkpoints.clone();

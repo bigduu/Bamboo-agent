@@ -370,7 +370,7 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // registered Skill preview coverage in server-handlers. Additive cases are unchanged.
 // #3451 covers the live model route in default server-execute and stale writes in
 // default Storage and Engine. The additive feature cases keep their existing owners.
-const FEATURE_SOURCE_SHA256 = "dc71432d22edde160b537513aceb8dd58bd9c961873c201ed966fb896cf57c76";
+const FEATURE_SOURCE_SHA256 = "bc40f257508d35984e0daef92d3210a0e0c655d865f2f14743c4e833c8e510ff";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
