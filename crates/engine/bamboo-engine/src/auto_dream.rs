@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::RwLock;
+use tokio_util::sync::CancellationToken;
 
 use bamboo_agent_core::{Message, Role, Session, SessionKind};
 use bamboo_domain::ledger::{LedgerRecord, LedgerScope, RecordActor, RecordKind};
@@ -3526,21 +3527,49 @@ async fn run_project_auto_dream_once_with_store(
 
 /// Admission of the three Host-owned periodic memory workers.
 #[derive(Clone)]
-pub struct MemoryMaintenanceAdmission(Arc<tokio::sync::Semaphore>);
+pub struct MemoryMaintenanceAdmission {
+    permits: Arc<tokio::sync::Semaphore>,
+    shutdown: CancellationToken,
+}
 
 impl Default for MemoryMaintenanceAdmission {
     fn default() -> Self {
-        Self(Arc::new(tokio::sync::Semaphore::new(3)))
+        Self::new(CancellationToken::new())
     }
 }
 
 impl MemoryMaintenanceAdmission {
+    fn new(shutdown: CancellationToken) -> Self {
+        Self {
+            permits: Arc::new(tokio::sync::Semaphore::new(3)),
+            shutdown,
+        }
+    }
+
+    /// A committed update can retire these workers without cancelling the Host.
+    pub fn for_host(shutdown: &CancellationToken) -> Self {
+        Self::new(shutdown.child_token())
+    }
+
+    // Race only pre-admission waits. A pass holding a permit finishes normally.
+    pub(crate) async fn while_running<F: std::future::Future>(&self, wait: F) -> Option<F::Output> {
+        tokio::select! {
+            biased;
+            _ = self.shutdown.cancelled() => None,
+            ready = wait => (!self.shutdown.is_cancelled()).then_some(ready),
+        }
+    }
+
     pub(crate) async fn enter(&self) -> Option<tokio::sync::SemaphorePermit<'_>> {
-        self.0.acquire().await.ok()
+        self.while_running(self.permits.acquire()).await?.ok()
     }
 
     pub fn try_hold_for_update(&self) -> std::io::Result<Option<MemoryMaintenanceUpdateHold>> {
-        match self.0.clone().try_acquire_many_owned(3) {
+        let hold = self.permits.clone().try_acquire_many_owned(3);
+        if self.shutdown.is_cancelled() {
+            return Err(std::io::Error::other("Memory maintenance is shutting down"));
+        }
+        match hold {
             Ok(permit) => Ok(Some(MemoryMaintenanceUpdateHold {
                 admission: self.clone(),
                 _permit: permit,
@@ -3560,19 +3589,24 @@ pub struct MemoryMaintenanceUpdateHold {
 
 impl MemoryMaintenanceUpdateHold {
     pub fn close(self) {
-        self.admission.0.close();
+        self.admission.permits.close();
+        self.admission.shutdown.cancel();
     }
 }
 
 pub fn spawn_auto_dream_task(ctx: AutoDreamContext) {
-    spawn_auto_dream_task_inner(ctx, None, None);
+    spawn_auto_dream_task_inner(ctx, None, MemoryMaintenanceAdmission::default());
 }
 
 pub fn spawn_auto_dream_task_with_project_resolver(
     ctx: AutoDreamContext,
     project_resolver: ProjectContextResolver,
 ) {
-    spawn_auto_dream_task_inner(ctx, Some(project_resolver), None);
+    spawn_auto_dream_task_inner(
+        ctx,
+        Some(project_resolver),
+        MemoryMaintenanceAdmission::default(),
+    );
 }
 
 pub fn spawn_guarded_auto_dream_task(
@@ -3580,35 +3614,30 @@ pub fn spawn_guarded_auto_dream_task(
     project_resolver: ProjectContextResolver,
     admission: MemoryMaintenanceAdmission,
 ) {
-    spawn_auto_dream_task_inner(ctx, Some(project_resolver), Some(admission));
+    spawn_auto_dream_task_inner(ctx, Some(project_resolver), admission);
 }
 
 fn spawn_auto_dream_task_inner(
     ctx: AutoDreamContext,
     project_resolver: Option<ProjectContextResolver>,
-    admission: Option<MemoryMaintenanceAdmission>,
+    admission: MemoryMaintenanceAdmission,
 ) {
     tokio::spawn(async move {
-        let interval_secs = ctx
-            .config
-            .read()
-            .await
-            .memory()
-            .as_ref()
-            .map(|memory| memory.auto_dream_interval_secs)
-            .filter(|secs| *secs > 0)
-            // Fall back to the config default (single source of truth for the
-            // 30-minute cadence) when memory config is absent or set to 0.
-            .unwrap_or_else(|| bamboo_config::MemoryConfig::default().auto_dream_interval_secs);
+        let interval_secs = {
+            let Some(config) = admission.while_running(ctx.config.read()).await else {
+                return;
+            };
+            config
+                .memory()
+                .as_ref()
+                .map(|memory| memory.auto_dream_interval_secs)
+                .filter(|secs| *secs > 0)
+                .unwrap_or_else(|| bamboo_config::MemoryConfig::default().auto_dream_interval_secs)
+        };
         let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
-        loop {
-            ticker.tick().await;
-            let _permit = match &admission {
-                Some(admission) => match admission.enter().await {
-                    Some(permit) => Some(permit),
-                    None => break,
-                },
-                None => None,
+        while admission.while_running(ticker.tick()).await.is_some() {
+            let Some(_permit) = admission.enter().await else {
+                break;
             };
             let result = match project_resolver.as_ref() {
                 Some(resolver) => run_auto_dream_once_with_project_resolver(&ctx, resolver).await,
@@ -3658,6 +3687,139 @@ mod tests {
         > {
             Ok((&self.0.id == project_id).then(|| self.0.clone()))
         }
+    }
+
+    #[tokio::test]
+    async fn memory_worker_shutdown_wakes_timer_and_queued_admission_but_keeps_active_permits() {
+        let host = CancellationToken::new();
+        let admission = MemoryMaintenanceAdmission::for_host(&host);
+        let active = [
+            admission.enter().await.unwrap(),
+            admission.enter().await.unwrap(),
+            admission.enter().await.unwrap(),
+        ];
+        assert!(admission.try_hold_for_update().unwrap().is_none());
+        let day = Duration::from_secs(86_400);
+        let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + day, day);
+        let mut sleeping = std::pin::pin!(admission.while_running(timer.tick()));
+        let mut queued = std::pin::pin!(admission.enter());
+        assert!(futures::poll!(&mut sleeping).is_pending());
+        assert!(futures::poll!(&mut queued).is_pending());
+
+        host.cancel();
+
+        assert!(matches!(
+            futures::poll!(&mut sleeping),
+            std::task::Poll::Ready(None)
+        ));
+        assert!(matches!(
+            futures::poll!(&mut queued),
+            std::task::Poll::Ready(None)
+        ));
+        assert!(admission.try_hold_for_update().is_err());
+        assert_eq!(admission.permits.available_permits(), 0);
+        drop(active);
+        assert_eq!(admission.permits.available_permits(), 3);
+        assert!(admission.enter().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn memory_worker_shutdown_during_acquisition_releases_the_new_permit() {
+        let host = CancellationToken::new();
+        let admission = MemoryMaintenanceAdmission::for_host(&host);
+        let result = admission
+            .while_running(async {
+                host.cancel();
+                admission.permits.acquire().await.unwrap()
+            })
+            .await;
+        assert!(result.is_none());
+        assert_eq!(admission.permits.available_permits(), 3);
+    }
+
+    #[tokio::test]
+    async fn memory_worker_update_hold_reopens_on_drop_and_only_closes_its_own_workers_on_commit() {
+        let host = CancellationToken::new();
+        let admission = MemoryMaintenanceAdmission::for_host(&host);
+        let hold = admission.try_hold_for_update().unwrap().unwrap();
+        {
+            let mut waiting = std::pin::pin!(admission.enter());
+            assert!(futures::poll!(&mut waiting).is_pending());
+            drop(hold);
+            assert!(matches!(
+                futures::poll!(&mut waiting),
+                std::task::Poll::Ready(Some(_))
+            ));
+        }
+        let hold = admission.try_hold_for_update().unwrap().unwrap();
+        let mut waiting = std::pin::pin!(admission.enter());
+        assert!(futures::poll!(&mut waiting).is_pending());
+        hold.close();
+        assert!(matches!(
+            futures::poll!(&mut waiting),
+            std::task::Poll::Ready(None)
+        ));
+        assert!(admission.try_hold_for_update().is_err());
+        assert!(!host.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn memory_workers_release_their_real_session_store_while_startup_config_is_held() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(SessionStoreV2::new(home.path().to_owned()).await.unwrap());
+        let observed_store = Arc::downgrade(&store);
+        let config = Arc::new(RwLock::new(Config::default()));
+        let held_config = config.write().await;
+        let ctx = AutoDreamContext {
+            storage: store.clone(),
+            session_store: store,
+            memory: MemoryStore::new(home.path()),
+            provider: Arc::new(SequenceProvider::new(vec![])),
+            config: config.clone(),
+            provider_registry: test_registry(),
+        };
+        let project_id = ProjectId::parse("memory-shutdown").unwrap();
+        let resolver = ProjectContextResolver::new(Arc::new(StaticProjectSource(
+            crate::project_context::ProjectDescriptor {
+                id: project_id.clone(),
+                name: "Memory shutdown".into(),
+                project_path: None,
+                home: home.path().to_owned(),
+                workspace_bindings: Vec::new(),
+                resources: ProjectResourceSummary {
+                    project_id,
+                    resource_revision: 1,
+                    resources: Vec::new(),
+                },
+            },
+        )));
+        let host = CancellationToken::new();
+        let admission = MemoryMaintenanceAdmission::for_host(&host);
+        spawn_guarded_auto_dream_task(ctx.clone(), resolver.clone(), admission.clone());
+        crate::gardener::spawn_guarded_gardener_task(
+            ctx.clone(),
+            Arc::new(resolver),
+            admission.clone(),
+        );
+        crate::ledger_gardener::spawn_guarded_ledger_gardener_task(
+            crate::ledger_gardener::LedgerGardenerContext {
+                dream: ctx,
+                schedule_bridge: None,
+            },
+            admission,
+        );
+        tokio::task::yield_now().await;
+        assert!(observed_store.upgrade().is_some());
+
+        host.cancel();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while observed_store.upgrade().is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("idle workers retained the Session store after Host shutdown");
+        drop(held_config);
     }
 
     fn config_with_memory(memory: bamboo_config::MemoryConfig) -> Config {
@@ -4266,6 +4428,66 @@ mod tests {
         .await;
         assert_eq!(scoped.len(), 1);
         assert_eq!(scoped[0].0.id, session.id);
+    }
+
+    #[tokio::test]
+    async fn memory_worker_shutdown_finishes_an_admitted_dream_before_releasing_its_storage() {
+        use crate::app_context::model_routing_test_support::{Failure, RoutingContext};
+
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+        let session = RoutingContext::session();
+        store.save_session(&session).await.unwrap();
+        let paused = Arc::new(PausedCandidateStorage {
+            inner: store.clone(),
+            loads: AtomicUsize::new(0),
+            reached: tokio::sync::Barrier::new(2),
+            release: tokio::sync::Barrier::new(2),
+        });
+        let observed = Arc::downgrade(&paused);
+        let memory = MemoryStore::new(home.path().join("jiandu"));
+        memory
+            .write_session_topic(&session.id, "default", "Synthetic context")
+            .await
+            .unwrap();
+        let routes = RoutingContext::new(None);
+        routes
+            .config
+            .write()
+            .await
+            .memory_mut()
+            .get_or_insert_with(Default::default)
+            .auto_dream_enabled = true;
+        *routes.providers["memory-c"].failure.lock().unwrap() = Some(Failure::Auth);
+        let ctx = AutoDreamContext {
+            session_store: store,
+            storage: paused.clone(),
+            memory,
+            provider: routes.providers["chat-a"].clone(),
+            config: routes.config.clone(),
+            provider_registry: routes.registry.clone(),
+        };
+        let host = CancellationToken::new();
+        let admission = MemoryMaintenanceAdmission::for_host(&host);
+        spawn_auto_dream_task_inner(ctx, None, admission.clone());
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            paused.reached.wait().await;
+            assert!(admission.try_hold_for_update().unwrap().is_none());
+            host.cancel();
+            routes.assert_no_requests();
+            paused.release.wait().await;
+            drop(paused);
+            while observed.upgrade().is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("admitted Dream must resume, finish and release its storage");
+        assert_eq!(
+            routes.providers["memory-c"].requests.lock().unwrap().len(),
+            1
+        );
     }
 
     #[tokio::test]

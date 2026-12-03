@@ -25,7 +25,7 @@ use bamboo_domain::ledger::{LedgerRecord, LedgerScope, RecordStatus};
 use bamboo_memory::ledger_store::{LedgerScheduleBridge, LedgerStore, RecordFilter};
 use bamboo_memory::memory_store::{DurableMemoryType, MemoryStore};
 
-use crate::auto_dream::AutoDreamContext;
+use crate::auto_dream::{AutoDreamContext, MemoryMaintenanceAdmission};
 use crate::gardener::{collect_model_json, resolve_background_model};
 
 const LEDGER_GARDENER_TRACING_TARGET: &str = "bamboo.ledger_gardener";
@@ -432,23 +432,25 @@ async fn run_distillation_pass(
 /// Spawn the recurring ledger gardener loop: one run at startup, then on the
 /// configured interval. Disabled config makes each run return immediately.
 pub fn spawn_ledger_gardener_task(ctx: LedgerGardenerContext) {
-    spawn_ledger_gardener_task_inner(ctx, None);
+    spawn_ledger_gardener_task_inner(ctx, MemoryMaintenanceAdmission::default());
 }
 
 pub fn spawn_guarded_ledger_gardener_task(
     ctx: LedgerGardenerContext,
-    admission: crate::auto_dream::MemoryMaintenanceAdmission,
+    admission: MemoryMaintenanceAdmission,
 ) {
-    spawn_ledger_gardener_task_inner(ctx, Some(admission));
+    spawn_ledger_gardener_task_inner(ctx, admission);
 }
 
 fn spawn_ledger_gardener_task_inner(
     ctx: LedgerGardenerContext,
-    admission: Option<crate::auto_dream::MemoryMaintenanceAdmission>,
+    admission: MemoryMaintenanceAdmission,
 ) {
     tokio::spawn(async move {
         let interval_secs = {
-            let guard = ctx.dream.config.read().await;
+            let Some(guard) = admission.while_running(ctx.dream.config.read()).await else {
+                return;
+            };
             guard
                 .memory()
                 .as_ref()
@@ -464,20 +466,15 @@ fn spawn_ledger_gardener_task_inner(
         let mut ticker = tokio::time::interval(Duration::from_secs(poll_secs));
         let mut last_run: Option<Instant> = None;
 
-        loop {
-            ticker.tick().await;
+        while admission.while_running(ticker.tick()).await.is_some() {
             let due = last_run
                 .map(|at| at.elapsed().as_secs() >= interval_secs)
                 .unwrap_or(true);
             if !due {
                 continue;
             }
-            let _permit = match &admission {
-                Some(admission) => match admission.enter().await {
-                    Some(permit) => Some(permit),
-                    None => break,
-                },
-                None => None,
+            let Some(_permit) = admission.enter().await else {
+                break;
             };
             if let Err(error) = run_ledger_gardener_once(&ctx).await {
                 tracing::warn!(

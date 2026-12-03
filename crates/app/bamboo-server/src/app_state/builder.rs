@@ -952,8 +952,9 @@ impl AppState {
 
         // Initialize sub-session spawn scheduler (async background jobs).
         let config_snapshot = config.read().await.clone();
+        let mcp_proxy_shutdown = tokio_util::sync::CancellationToken::new();
         let memory_maintenance_admission =
-            bamboo_engine::auto_dream::MemoryMaintenanceAdmission::default();
+            bamboo_engine::auto_dream::MemoryMaintenanceAdmission::for_host(&mcp_proxy_shutdown);
         let managed_update_runtime = managed_lifecycle_hooks.map(|lifecycle_hooks| {
             super::planned_update::ManagedUpdateRuntime {
                 boot_refusal: super::planned_update::unsupported_host_routes(
@@ -975,7 +976,6 @@ impl AppState {
         // real MCP servers (single MCP host). The supervisor restarts the proxy
         // with bounded backoff after a transient WebSocket drop instead of
         // permanently disabling proxied tools for the worker's lifetime.
-        let mcp_proxy_shutdown = tokio_util::sync::CancellationToken::new();
         if let Some(broker) = config_snapshot.subagents().broker.clone() {
             if !broker.endpoint.trim().is_empty() {
                 let backend: std::sync::Arc<dyn bamboo_agent_core::tools::ToolExecutor> =
