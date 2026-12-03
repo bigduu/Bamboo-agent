@@ -25,22 +25,28 @@ struct Listening {
 }
 
 pub(super) async fn launch(home: &Path, args: ServeArgs) -> Result<(), String> {
-    let startup = tempfile::tempdir().map_err(|error| error.to_string())?;
-    let ready_file = startup.path().join("listening.json");
     let log_dir = home.join("logs");
-    fs::create_dir_all(&log_dir)
-        .map_err(|error| format!("Cannot create log directory {}: {error}", log_dir.display()))?;
-    let stderr_path = log_dir.join("background-stderr.log");
-    let mut stderr_options = OpenOptions::new();
-    stderr_options.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        stderr_options.mode(0o600);
-    }
-    let stderr = stderr_options
-        .open(&stderr_path)
-        .map_err(|error| format!("Cannot open startup log {}: {error}", stderr_path.display()))?;
+    let (startup, log_dir, stderr_path, stderr) = tokio::task::spawn_blocking(move || {
+        let startup = tempfile::tempdir().map_err(|error| error.to_string())?;
+        fs::create_dir_all(&log_dir).map_err(|error| {
+            format!("Cannot create log directory {}: {error}", log_dir.display())
+        })?;
+        let stderr_path = log_dir.join("background-stderr.log");
+        let mut options = OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let stderr = options.open(&stderr_path).map_err(|error| {
+            format!("Cannot open startup log {}: {error}", stderr_path.display())
+        })?;
+        Ok::<_, String>((startup, log_dir, stderr_path, stderr))
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    let ready_file = startup.path().join("listening.json");
 
     let mut command = Command::new(std::env::current_exe().map_err(|error| error.to_string())?);
     command
@@ -119,7 +125,7 @@ async fn wait_until_listening(child: &mut Child, path: &Path) -> io::Result<List
         if let Some(status) = child.try_wait()? {
             return Err(io::Error::other(format!("Bamboo exited with {status}")));
         }
-        match fs::read(path) {
+        match tokio::fs::read(path).await {
             Ok(contents) => {
                 let ready: Listening = serde_json::from_slice(&contents)?;
                 if child.id() == Some(ready.pid) && !ready.addresses.is_empty() {

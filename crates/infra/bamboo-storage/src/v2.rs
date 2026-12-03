@@ -102,6 +102,7 @@ mod cold_main;
 mod compact_main;
 #[cfg(test)]
 mod compact_main_tests;
+mod control_main;
 mod conversation_task_undo;
 mod default_actor_context;
 mod host_registry;
@@ -113,6 +114,7 @@ use provider_transcript_metrics::{
 pub use provider_transcript_metrics::{
     ProviderTranscriptMetricDistribution, ProviderTranscriptPersistenceMetricsSnapshot,
 };
+mod history_pages;
 mod recent_history;
 mod root_actor_input;
 #[cfg(test)]
@@ -784,12 +786,11 @@ impl<'de> Deserialize<'de> for SessionControlPlane {
     }
 }
 
-/// Build the sidecar snapshot: the full session minus its `messages` history.
-/// Every field except `messages` is authoritative in the sidecar; on load the
-/// message history is taken back from `session.json`.
+/// Build the runtime sidecar from control state. Main owns the transcripts
+/// and the receipts that commit with them.
 pub(crate) fn runtime_sidecar_snapshot(session: &Session) -> Session {
-    let mut snapshot = session.clone();
-    snapshot.messages.clear();
+    // Native transcript groups and their anchors share the Main boundary.
+    let mut snapshot = session.clone_without_transcript();
     snapshot.metadata.remove(SIDE_CHAT_CLEAR_EPOCH_KEY);
     // The handoff's acknowledgement shares the response's Main boundary.
     // Runtime-only writes cannot publish or consume it.
@@ -803,10 +804,6 @@ pub(crate) fn runtime_sidecar_snapshot(session: &Session) -> Session {
     snapshot
         .metadata
         .remove(bamboo_domain::session::PACED_LOOP_OUTCOME_METADATA_KEY);
-    // Native transcript groups are committed atomically with the ordinary
-    // message that anchors them. Never let runtime.json expose a load/search
-    // item without the corresponding session.json history boundary.
-    snapshot.provider_transcript = Default::default();
     if let Some(metadata) = snapshot.runtime_metadata.as_mut() {
         // Admission ids must be committed atomically with their transcript
         // messages in session.json. Duplicating them into runtime.json would
@@ -2656,16 +2653,26 @@ impl SessionStoreV2 {
         expected_root_id: &str,
         control_only: bool,
     ) -> io::Result<Option<Session>> {
-        let raw = match cold_main::read_text(abs_dir.join("session.json")).await {
-            Ok(raw) => raw,
+        let path = abs_dir.join("session.json");
+        let source = if control_only {
+            control_main::read(&path).await
+        } else {
+            cold_main::read(&path).await.and_then(|bytes| {
+                compact_main::validate_full_main(&bytes)?;
+                Ok(Arc::new(bytes))
+            })
+        };
+        let bytes = match source {
+            Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
-        compact_main::validate_full_main(raw.as_bytes())?;
+        let raw = std::str::from_utf8(&bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         let mut main = if control_only {
-            serde_json::from_str::<SessionControlPlane>(&raw).map(|value| value.session)
+            serde_json::from_str::<SessionControlPlane>(raw).map(|value| value.session)
         } else {
-            serde_json::from_str::<Session>(&raw)
+            serde_json::from_str::<Session>(raw)
         }
         .map_err(|error| {
             io::Error::new(
@@ -2741,7 +2748,7 @@ impl SessionStoreV2 {
                 crate::session_merge::main_may_have_uncommitted_response_control(&main, side)
             })
         {
-            let transcript: Session = serde_json::from_str(&raw)?;
+            let transcript: Session = serde_json::from_str(raw)?;
             main.messages = transcript.messages;
         }
         let mut session = overlay_runtime_sidecar(main, sidecar);
@@ -8860,10 +8867,11 @@ impl SessionStoreV2 {
                 )
             })?;
             let (mut outcomes, workspace_binding) = if let Some(input) = guards.input.clone() {
+                let root_actor = root_actor.clone();
                 let durable = durable.clone();
                 let runtime = previous_sidecar.clone();
                 Self::default_writer_job(guards, move || {
-                    input.outcomes_after_input(&durable, runtime.as_ref())
+                    input.outcomes_after_input(&root_actor, &durable, runtime.as_ref())
                 })
                 .await?
             } else {
@@ -10084,6 +10092,15 @@ impl Storage for SessionStoreV2 {
         session_id: &str,
     ) -> io::Result<Option<bamboo_domain::session::history::SessionHistoryWindow>> {
         self.read_recent_history(session_id).await
+    }
+
+    async fn load_session_history_before(
+        &self,
+        session_id: &str,
+        end: usize,
+        limit: usize,
+    ) -> io::Result<Option<bamboo_domain::session::history::SessionHistoryBefore>> {
+        self.read_history_before(session_id, end, limit).await
     }
 
     async fn load_execution_admission_snapshot(

@@ -4185,8 +4185,10 @@ impl FileSessionInbox {
                     }
                 }
             }
-            let decoded = (|| {
-                let bytes = std::fs::read(&cur_path).map_err(|error| error.to_string())?;
+            let decoded = async {
+                let bytes = tokio::fs::read(&cur_path)
+                    .await
+                    .map_err(|error| error.to_string())?;
                 let wrapper = serde_json::from_slice::<InboxMessage>(&bytes)
                     .map_err(|error| error.to_string())?;
                 if wrapper.kind != InboxKind::SessionEnvelope {
@@ -4209,7 +4211,8 @@ impl FileSessionInbox {
                     activation_policy,
                     claim_id,
                 })
-            })();
+            }
+            .await;
             match decoded {
                 Ok(claim) => claims.push(claim),
                 Err(reason) => {

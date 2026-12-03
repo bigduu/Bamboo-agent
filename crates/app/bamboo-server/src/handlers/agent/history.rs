@@ -227,7 +227,7 @@ pub async fn handler(
         query.limit = Some(RECENT_HISTORY_MESSAGE_LIMIT);
     }
     match query.page() {
-        Ok(Some(page)) => return read_history_page(&state, &session_id, &query, page).await,
+        Ok(Some(page)) => return read_history_page(&state, &session_id, page).await,
         Ok(None) => {}
         Err(error) => return error.response(&session_id),
     }
@@ -361,15 +361,29 @@ fn history_response(body: serde_json::Value) -> HttpResponse {
 async fn read_history_page(
     state: &AppState,
     session_id: &str,
-    query: &HistoryQuery,
     page: HistoryPageRequest<'_>,
 ) -> HttpResponse {
-    let result = if page.before.is_some() {
+    let result = if let Some(cursor) = page.before {
+        // Zero can never be a continuation boundary. Still resolve the Session
+        // so a malformed cursor preserves NotFound and authority error precedence.
+        let end = history_cursor_index(cursor).unwrap_or(0);
         state
             .storage
-            .load_session(session_id)
+            .load_session_history_before(session_id, end, page.limit)
             .await
-            .map(|session| session.map(|session| render_history(session_id, session, query)))
+            .map(|found| {
+                found.map(|page| {
+                    let boundary = page
+                        .boundary
+                        .as_ref()
+                        .ok_or(HistoryPageError::StaleCursor)?;
+                    if history_cursor(session_id, page.window.scope, end, boundary) != cursor {
+                        return Err(HistoryPageError::StaleCursor);
+                    }
+                    let start = end - page.window.messages.len();
+                    Ok(render_history_page(session_id, page.window, start))
+                })
+            })
     } else {
         state
             .storage
@@ -563,13 +577,17 @@ fn hash_history_field(witness: &mut Sha256, value: &str) {
     witness.update(value.as_bytes());
 }
 
+fn history_cursor_index(cursor: &str) -> Option<usize> {
+    cursor.split_once('.')?.0.parse().ok()
+}
+
 fn history_cursor_position(
     session_id: &str,
     scope: HistoryScope,
     messages: &[Message],
     cursor: &str,
 ) -> Option<usize> {
-    let index: usize = cursor.split_once('.')?.0.parse().ok()?;
+    let index = history_cursor_index(cursor)?;
     let message = messages.get(index)?;
     (index > 0
         && history_page_start(messages, index + 1, 1) == index

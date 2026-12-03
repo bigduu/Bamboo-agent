@@ -1033,7 +1033,7 @@ impl TicketApplication {
             // Also guard a previously published pending intent when operator
             // placement changes before its admission/retry.
             self.preflight_ticket_starts(vec![None]).await?;
-            std::fs::create_dir_all(&self.workspace)?;
+            tokio::fs::create_dir_all(&self.workspace).await?;
         }
         let adapter = self.adapter.get().ok_or_else(|| {
             Error::AuthorityUnavailable("existing Child adapter not ready".into())

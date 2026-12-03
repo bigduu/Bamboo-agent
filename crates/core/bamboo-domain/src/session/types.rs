@@ -775,7 +775,7 @@ pub struct PromptSnapshot {
 }
 
 /// A complete conversation session with state management.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Session {
     pub id: String,
     /// Behavior contract selected at creation. Missing is supported legacy data,
@@ -917,6 +917,12 @@ pub struct Session {
     pub workspace: Option<String>,
 }
 
+impl Clone for Session {
+    fn clone(&self) -> Self {
+        self.clone_with_transcript(self.messages.clone(), self.provider_transcript.clone())
+    }
+}
+
 /// Session type marker for spawn-session support.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -927,6 +933,63 @@ pub enum SessionKind {
 }
 
 impl Session {
+    /// Copy the control state without allocating copies of either transcript.
+    pub fn clone_without_transcript(&self) -> Self {
+        self.clone_with_transcript(Vec::new(), Default::default())
+    }
+
+    fn clone_with_transcript(
+        &self,
+        messages: Vec<Message>,
+        provider_transcript: crate::session::provider_transcript::ProviderTranscriptState,
+    ) -> Self {
+        Self {
+            id: self.id.clone(),
+            session_version: self.session_version,
+            observed_runtime_session_version: self.observed_runtime_session_version,
+            title: self.title.clone(),
+            pinned: self.pinned,
+            title_version: self.title_version,
+            title_generated: self.title_generated,
+            metadata_version: self.metadata_version,
+            root_orchestration_only: self.root_orchestration_only,
+            root_tool_authority_revision: self.root_tool_authority_revision,
+            root_mode_transition_epoch: self.root_mode_transition_epoch,
+            root_mode_operations: self.root_mode_operations.clone(),
+            kind: self.kind,
+            authority_identity: self.authority_identity.clone(),
+            supervisor_management: self.supervisor_management.clone(),
+            conversation_reset: self.conversation_reset.clone(),
+            parent_session_id: self.parent_session_id.clone(),
+            parent_created_at: self.parent_created_at,
+            root_session_id: self.root_session_id.clone(),
+            spawn_depth: self.spawn_depth,
+            messages,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            task_list: self.task_list.clone(),
+            pending_question: self.pending_question.clone(),
+            model: self.model.clone(),
+            model_ref: self.model_ref.clone(),
+            reasoning_effort: self.reasoning_effort,
+            metadata: self.metadata.clone(),
+            token_budget: self.token_budget.clone(),
+            resolved_token_budget: self.resolved_token_budget.clone(),
+            token_usage: self.token_usage.clone(),
+            conversation_summary: self.conversation_summary.clone(),
+            prompt_snapshot: self.prompt_snapshot.clone(),
+            compression_events: self.compression_events.clone(),
+            model_context_state: self.model_context_state.clone(),
+            provider_transcript,
+            compression_instructions: self.compression_instructions.clone(),
+            agent_runtime_state: self.agent_runtime_state.clone(),
+            runtime_metadata: self.runtime_metadata.clone(),
+            force_manual_compression: self.force_manual_compression.clone(),
+            root_final_message_candidate: self.root_final_message_candidate.clone(),
+            workspace: self.workspace.clone(),
+        }
+    }
+
     pub fn category(&self) -> Option<&str> {
         if self.kind != SessionKind::Root {
             return None;

@@ -10,6 +10,9 @@ use bamboo_domain::{
     MAX_MODEL_CONTEXT_EVENTS, MAX_MODEL_CONTEXT_RENDERED_BYTES, MODEL_CONTEXT_SCHEMA_VERSION,
 };
 
+mod message_digests;
+pub(crate) use message_digests::MessageDigests;
+
 const ANCHOR_DOMAIN: &[u8] = b"bamboo/model-context-anchor/v1\0";
 
 #[derive(Debug)]
@@ -21,9 +24,8 @@ pub(super) struct ContextLedgerOutcome {
     pub reset_reason: Option<ModelContextResetReason>,
 }
 
-/// Reconcile current typed blocks and project the durable events into one model
-/// transcript.  Event identity and anchors are derived only from semantic
-/// content/order; random `Message.id` values never participate.
+// Direct callers in unit fixtures use an independent run cache.
+#[cfg(test)]
 pub(super) fn reconcile_model_context(
     session: &mut Session,
     current_blocks: Vec<ContextBlock>,
@@ -31,10 +33,26 @@ pub(super) fn reconcile_model_context(
     cache_scope_sha256: String,
     hard_truncation: bool,
 ) -> ContextLedgerOutcome {
-    let current_item_sha256 = real_transcript
-        .iter()
-        .map(model_message_sha256)
-        .collect::<Vec<_>>();
+    reconcile_with_digests(
+        &MessageDigests::default(),
+        session,
+        current_blocks,
+        real_transcript,
+        cache_scope_sha256,
+        hard_truncation,
+    )
+}
+
+/// Event identity and anchors depend only on semantic content/order.
+pub(super) fn reconcile_with_digests(
+    digests: &MessageDigests,
+    session: &mut Session,
+    current_blocks: Vec<ContextBlock>,
+    real_transcript: &[Message],
+    cache_scope_sha256: String,
+    hard_truncation: bool,
+) -> ContextLedgerOutcome {
+    let current_item_sha256 = digests.transcript(real_transcript);
     let had_state = session.model_context_state.is_some();
     let mut state = session.model_context_state.take().unwrap_or_default();
     let original_state = state.clone();
@@ -86,9 +104,9 @@ pub(super) fn reconcile_model_context(
     let anchor_message_id = if seeding_epoch {
         None
     } else {
-        real_transcript
+        current_item_sha256
             .last()
-            .map(|message| deterministic_anchor(real_transcript.len().saturating_sub(1), message))
+            .map(|digest| digests.anchor(current_item_sha256.len() - 1, digest))
     };
 
     let current = current_blocks
@@ -123,7 +141,12 @@ pub(super) fn reconcile_model_context(
     if state != original_state && state.state_revision == original_revision {
         state.advance_state_revision();
     }
-    let transcript = interleave_transcript(real_transcript, &state.events);
+    let transcript = interleave_transcript(
+        digests,
+        real_transcript,
+        &state.transcript_item_sha256,
+        &state.events,
+    );
     let changed = state != original_state;
     let prefix_epoch = state.prefix_epoch;
     // `last_reset_reason` remains durable history, but it is observable on the
@@ -276,7 +299,9 @@ fn append_reconciliation_events(
 }
 
 fn interleave_transcript(
+    digests: &MessageDigests,
     real_transcript: &[Message],
+    message_digests: &[String],
     events: &[ModelContextEvent],
 ) -> Vec<Message> {
     let mut transcript = events
@@ -284,21 +309,32 @@ fn interleave_transcript(
         .filter(|event| event.anchor_message_id.is_none())
         .map(ModelContextEvent::render_message)
         .collect::<Vec<_>>();
+    if events.iter().all(|event| event.anchor_message_id.is_none()) {
+        transcript.extend_from_slice(real_transcript);
+        return transcript;
+    }
     let mut emitted = events
         .iter()
         .filter(|event| event.anchor_message_id.is_none())
         .map(|event| event.id.as_str())
         .collect::<BTreeSet<_>>();
 
+    let mut anchored = BTreeMap::<&str, Vec<&ModelContextEvent>>::new();
+    for event in events {
+        if let Some(anchor) = event.anchor_message_id.as_deref() {
+            anchored.entry(anchor).or_default().push(event);
+        }
+    }
     for (index, message) in real_transcript.iter().enumerate() {
         transcript.push(message.clone());
-        let anchor = deterministic_anchor(index, message);
-        for event in events
-            .iter()
-            .filter(|event| event.anchor_message_id.as_deref() == Some(anchor.as_str()))
-        {
-            transcript.push(event.render_message());
-            emitted.insert(event.id.as_str());
+        if !anchored.is_empty() {
+            let anchor = digests.anchor(index, &message_digests[index]);
+            if let Some(matched) = anchored.remove(anchor.as_str()) {
+                for event in matched {
+                    transcript.push(event.render_message());
+                    emitted.insert(event.id.as_str());
+                }
+            }
         }
     }
 
@@ -314,17 +350,17 @@ fn interleave_transcript(
     transcript
 }
 
-fn deterministic_anchor(index: usize, message: &Message) -> String {
+fn deterministic_anchor(index: usize, digest: &str) -> String {
     let mut bytes = Vec::with_capacity(ANCHOR_DOMAIN.len() + 8 + 64);
     bytes.extend_from_slice(ANCHOR_DOMAIN);
     bytes.extend_from_slice(&(index as u64).to_be_bytes());
-    bytes.extend_from_slice(model_message_sha256(message).as_bytes());
+    bytes.extend_from_slice(digest.as_bytes());
     format!("anchor_{}", sha256_hex(&bytes))
 }
 
 /// Hash only fields that can affect provider rendering. Random ids, timestamps,
 /// compression bookkeeping, and UI metadata are intentionally excluded.
-fn model_message_sha256(message: &Message) -> String {
+fn model_message_preimage(message: &Message) -> Vec<u8> {
     let value = serde_json::json!({
         "role": message.role,
         "content": message.content,
@@ -336,7 +372,7 @@ fn model_message_sha256(message: &Message) -> String {
         "tool_call_id": message.tool_call_id,
         "tool_success": message.tool_success,
     });
-    sha256_hex(&serde_json::to_vec(&value).expect("message semantic JSON is serializable"))
+    serde_json::to_vec(&value).expect("message semantic JSON is serializable")
 }
 
 #[cfg(test)]

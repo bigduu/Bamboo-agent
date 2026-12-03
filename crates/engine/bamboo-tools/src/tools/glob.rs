@@ -3,6 +3,7 @@ use bamboo_agent_core::{Tool, ToolClass, ToolCtx, ToolError, ToolOutcome, ToolRe
 use globset::{GlobBuilder, GlobSetBuilder};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
+use tokio_util::sync::CancellationToken;
 
 use super::{parameter_schema, search_traversal, workspace_state};
 
@@ -46,6 +47,121 @@ impl GlobTool {
             normalized.as_str(),
             "*" | "**" | "**/*" | "**/**" | "./**/*" | ".//**/*"
         )
+    }
+}
+
+impl GlobTool {
+    fn scan(
+        parsed: GlobArgs,
+        session_id: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<ToolOutcome, ToolError> {
+        let default_root = workspace_state::workspace_or_process_cwd(session_id);
+        let root = parsed
+            .path
+            .as_ref()
+            .map(|value| {
+                let path = PathBuf::from(value);
+                if path.is_absolute() {
+                    path
+                } else {
+                    default_root.join(path)
+                }
+            })
+            .unwrap_or(default_root);
+
+        if !root.is_dir() {
+            return Err(ToolError::Execution(format!(
+                "Search path is not a directory: {}",
+                root.display()
+            )));
+        }
+
+        let limit = parsed
+            .limit
+            .unwrap_or(DEFAULT_GLOB_MATCHES)
+            .clamp(1, MAX_GLOB_MATCHES);
+
+        let mut glob_builder = GlobSetBuilder::new();
+        let glob = GlobBuilder::new(parsed.pattern.trim())
+            .literal_separator(false)
+            .build()
+            .map_err(|e| ToolError::InvalidArguments(format!("Invalid glob pattern: {}", e)))?;
+        glob_builder.add(glob);
+        let glob_set = glob_builder
+            .build()
+            .map_err(|e| ToolError::Execution(format!("Failed to compile glob: {}", e)))?;
+
+        let mut matches: Vec<(String, u64)> = Vec::new();
+        let mut total_matches = 0usize;
+        let mut scanned_files = 0usize;
+        let mut scan_truncated = false;
+
+        for entry in search_traversal::walk(&root, parsed.include_ignored) {
+            if cancel.is_cancelled() {
+                return Err(ToolError::Execution("Glob cancelled".into()));
+            }
+            let Ok(entry) = entry else { continue };
+            if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+                continue;
+            }
+
+            scanned_files += 1;
+            if scanned_files > MAX_GLOB_SCANNED_FILES {
+                scan_truncated = true;
+                break;
+            }
+
+            let path = entry.path();
+            let relative = path.strip_prefix(&root).unwrap_or(path);
+            if !glob_set.is_match(relative) && !glob_set.is_match(path) {
+                continue;
+            }
+
+            total_matches += 1;
+            let modified = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_secs())
+                .unwrap_or(0);
+            matches.push((
+                bamboo_config::paths::path_to_display_string(Path::new(path)),
+                modified,
+            ));
+        }
+
+        if cancel.is_cancelled() {
+            return Err(ToolError::Execution("Glob cancelled".into()));
+        }
+        matches.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let mut result_lines: Vec<String> = matches
+            .into_iter()
+            .take(limit)
+            .map(|(path, _)| path)
+            .collect();
+
+        if total_matches > limit {
+            result_lines.push(format!(
+                "[TRUNCATED] Showing first {limit} matches (matched {total_matches}). Refine pattern/path and retry."
+            ));
+        }
+
+        if scan_truncated {
+            result_lines.push(format!(
+                "[PARTIAL] Stopped after scanning {} files. Narrow path/pattern to improve results.",
+                MAX_GLOB_SCANNED_FILES
+            ));
+        }
+
+        Ok(ToolOutcome::Completed(ToolResult {
+            success: true,
+            result: result_lines.join("\n"),
+            display_preference: Some("Collapsible".to_string()),
+            images: Vec::new(),
+        }))
     }
 }
 
@@ -93,107 +209,16 @@ impl Tool for GlobTool {
             ));
         }
 
-        let default_root = workspace_state::workspace_or_process_cwd(ctx.session_id());
-        let root = parsed
-            .path
-            .as_ref()
-            .map(|value| {
-                let path = PathBuf::from(value);
-                if path.is_absolute() {
-                    path
-                } else {
-                    default_root.join(path)
-                }
-            })
-            .unwrap_or(default_root);
-
-        if !root.exists() || !root.is_dir() {
-            return Err(ToolError::Execution(format!(
-                "Search path is not a directory: {}",
-                root.display()
-            )));
-        }
-
-        let limit = parsed
-            .limit
-            .unwrap_or(DEFAULT_GLOB_MATCHES)
-            .clamp(1, MAX_GLOB_MATCHES);
-
-        let mut glob_builder = GlobSetBuilder::new();
-        let glob = GlobBuilder::new(parsed.pattern.trim())
-            .literal_separator(false)
-            .build()
-            .map_err(|e| ToolError::InvalidArguments(format!("Invalid glob pattern: {}", e)))?;
-        glob_builder.add(glob);
-        let glob_set = glob_builder
-            .build()
-            .map_err(|e| ToolError::Execution(format!("Failed to compile glob: {}", e)))?;
-
-        let mut matches: Vec<(String, u64)> = Vec::new();
-        let mut total_matches = 0usize;
-        let mut scanned_files = 0usize;
-        let mut scan_truncated = false;
-
-        for entry in
-            search_traversal::walk(&root, parsed.include_ignored).filter_map(|entry| entry.ok())
-        {
-            if !entry.file_type().is_some_and(|kind| kind.is_file()) {
-                continue;
-            }
-
-            scanned_files += 1;
-            if scanned_files > MAX_GLOB_SCANNED_FILES {
-                scan_truncated = true;
-                break;
-            }
-
-            let path = entry.path();
-            let relative = path.strip_prefix(&root).unwrap_or(path);
-            if !glob_set.is_match(relative) && !glob_set.is_match(path) {
-                continue;
-            }
-
-            total_matches += 1;
-            let modified = entry
-                .metadata()
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|duration| duration.as_secs())
-                .unwrap_or(0);
-            matches.push((
-                bamboo_config::paths::path_to_display_string(Path::new(path)),
-                modified,
-            ));
-        }
-
-        matches.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-        let mut result_lines: Vec<String> = matches
-            .into_iter()
-            .take(limit)
-            .map(|(path, _)| path)
-            .collect();
-
-        if total_matches > limit {
-            result_lines.push(format!(
-                "[TRUNCATED] Showing first {limit} matches (matched {total_matches}). Refine pattern/path and retry."
-            ));
-        }
-
-        if scan_truncated {
-            result_lines.push(format!(
-                "[PARTIAL] Stopped after scanning {} files. Narrow path/pattern to improve results.",
-                MAX_GLOB_SCANNED_FILES
-            ));
-        }
-
-        Ok(ToolOutcome::Completed(ToolResult {
-            success: true,
-            result: result_lines.join("\n"),
-            display_preference: Some("Collapsible".to_string()),
-            images: Vec::new(),
-        }))
+        let session_id = ctx.session_id().map(str::to_owned);
+        let permit = search_traversal::SearchPermit::directory().await;
+        let cancel = CancellationToken::new();
+        let _cancel_on_drop = cancel.clone().drop_guard();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            Self::scan(parsed, session_id.as_deref(), &cancel)
+        })
+        .await
+        .map_err(|error| ToolError::Execution(format!("Glob worker failed: {error}")))?
     }
 }
 
@@ -253,6 +278,23 @@ mod tests {
             .lines()
             .filter(|line| !line.is_empty())
             .collect()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn glob_keeps_the_runtime_responsive_and_can_cancel_a_blocked_walk() {
+        use super::search_traversal::discovery_test::pause_next_discovery;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (started, release) = pause_next_discovery(dir.path());
+        let args = json!({"pattern": "*.rs", "path": dir.path()});
+        let search =
+            tokio::spawn(async move { GlobTool::new().invoke(args, ToolCtx::none("t")).await });
+        started.await.unwrap();
+        tokio::task::yield_now().await;
+        assert!(!search.is_finished());
+        search.abort();
+        assert!(search.await.unwrap_err().is_cancelled());
+        release.send(()).unwrap();
     }
 
     #[tokio::test]

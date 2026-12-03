@@ -8,13 +8,15 @@ use crate::app_state::{AgentStatus, AppState};
 use bamboo_agent_core::agent::events::TokenUsage;
 use bamboo_agent_core::agent::Role;
 use bamboo_agent_core::{AgentEvent, Session, SessionKind};
+use bamboo_domain::session::runtime_metadata_access::PENDING_TURN_ID_KEY;
 use bamboo_domain::AgentStatusState;
+#[cfg(test)]
+use bamboo_engine::session_app::execute::mark_startup_handoff;
 use bamboo_engine::session_app::execute::{
     clear_startup_handoff, consume_pending_clarification_resume, has_pending_clarification_resume,
-    has_pending_retry_resume, mark_startup_handoff, startup_handoff_at,
+    has_pending_retry_resume, startup_handoff_at,
 };
 
-const PENDING_TURN_ID_KEY: &str = "execute.pending_turn_message_id";
 const PENDING_TURN_GRACE_SECS: i64 = 60;
 const STARTUP_FAILURE_PREFIX: &str = "Agent startup failed: ";
 const EXPIRED_STARTUP_RECHECK: Duration = Duration::from_millis(250);
@@ -99,14 +101,7 @@ pub(crate) fn mark_pending_turn(session: &mut Session) {
         // cannot close this work. Repeating the same pending handoff is a no-op.
         let _ = session.advance_child_launch_generation();
     }
-    if let Some(message) = session.messages.last() {
-        session
-            .metadata
-            .insert(PENDING_TURN_ID_KEY.to_string(), message.id.clone());
-    }
-    session.set_last_run_status("pending");
-    session.clear_last_run_error();
-    mark_startup_handoff(session);
+    session.mark_turn_pending_at(chrono::Utc::now());
 }
 
 pub(crate) fn clear_pending_turn(session: &mut Session) {

@@ -334,10 +334,12 @@ impl SessionStoreV2 {
     async fn check_host_scope_lineage(
         &self,
         observation: &HostScopeSessionObservation,
-        mut current: Session,
+        session: &Session,
         control_only: bool,
     ) -> io::Result<()> {
         let root = &observation.identity.root_session_id;
+        let mut ancestor;
+        let mut current = session;
         for expected in &observation.ancestors {
             let parent_id = current
                 .parent_session_id
@@ -361,7 +363,8 @@ impl SessionStoreV2 {
             {
                 return Err(denied("host_session_scope_ancestry_changed"));
             }
-            current = parent;
+            ancestor = parent;
+            current = &ancestor;
         }
         if current.id != *root
             || current.kind != SessionKind::Root
@@ -379,26 +382,43 @@ impl SessionStoreV2 {
         scope: Option<HostSessionScopeUse>,
         extra_root_ids: &[String],
     ) -> io::Result<HostScopedSessionGuards> {
-        self.lock_host_scope_observations_view(
-            observations,
-            scope,
-            extra_root_ids,
-            false,
-            super::SessionLockWait::Wait,
-        )
-        .await
+        let guards = self
+            .acquire_host_scope_observation_guards(
+                observations,
+                scope,
+                extra_root_ids,
+                false,
+                super::SessionLockWait::Wait,
+            )
+            .await?;
+        for observation in observations {
+            self.checked_host_scope_session(&guards, observation, false)
+                .await?;
+        }
+        Ok(guards)
     }
 
     pub(super) async fn lock_host_scope_control_observations(
         &self,
-        observations: &[HostScopeSessionObservation],
+        observations: &[HostScopeSessionObservation; 2],
         wait: super::SessionLockWait,
-    ) -> io::Result<HostScopedSessionGuards> {
-        self.lock_host_scope_observations_view(observations, None, &[], true, wait)
-            .await
+    ) -> io::Result<(HostScopedSessionGuards, [Session; 2])> {
+        let guards = self
+            .acquire_host_scope_observation_guards(observations, None, &[], true, wait)
+            .await?;
+        let [caller, target] = observations;
+        let caller = self
+            .checked_host_scope_session(&guards, caller, true)
+            .await?;
+        let target = self
+            .checked_host_scope_session(&guards, target, true)
+            .await?;
+        Ok((guards, [caller, target]))
     }
 
-    async fn lock_host_scope_observations_view(
+    // Preflight selects lock locations. Each caller must validate its observations
+    // again with checked_host_scope_session while these physical guards are held.
+    async fn acquire_host_scope_observation_guards(
         &self,
         observations: &[HostScopeSessionObservation],
         scope: Option<HostSessionScopeUse>,
@@ -474,33 +494,39 @@ impl SessionStoreV2 {
             );
             tree_roots.insert(root);
         }
-        let guards = HostScopedSessionGuards {
+        Ok(HostScopedSessionGuards {
             trees,
             tree_roots,
             sessions,
             _task: task,
             _lifecycle: lifecycle,
             _scope: scope,
-        };
-        for observation in observations {
-            let expected = &observation.identity;
-            let current = self
-                .peer_delivery_session_view(
-                    &expected.session_id,
-                    &expected.root_session_id,
-                    control_only,
-                )
-                .await?;
-            observation
-                .check_session(&current)
-                .map_err(|error| denied(error.to_string()))?;
-            current
-                .check_execution_compatibility()
-                .map_err(|error| denied(error.to_string()))?;
-            self.check_host_scope_lineage(observation, current, control_only)
-                .await?;
-        }
-        Ok(guards)
+        })
+    }
+
+    async fn checked_host_scope_session(
+        &self,
+        _guards: &HostScopedSessionGuards,
+        observation: &HostScopeSessionObservation,
+        control_only: bool,
+    ) -> io::Result<Session> {
+        let expected = &observation.identity;
+        let current = self
+            .peer_delivery_session_view(
+                &expected.session_id,
+                &expected.root_session_id,
+                control_only,
+            )
+            .await?;
+        observation
+            .check_session(&current)
+            .map_err(|error| denied(error.to_string()))?;
+        current
+            .check_execution_compatibility()
+            .map_err(|error| denied(error.to_string()))?;
+        self.check_host_scope_lineage(observation, &current, control_only)
+            .await?;
+        Ok(current)
     }
 
     pub(super) async fn list_host_scoped_targets_impl(

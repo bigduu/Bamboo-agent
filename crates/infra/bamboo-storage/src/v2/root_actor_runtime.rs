@@ -226,7 +226,7 @@ impl RootActorWriteProof {
     pub(super) fn validate_inbox_cleanup(
         &self,
         validate_input: impl FnOnce(&Session) -> io::Result<()>,
-    ) -> io::Result<()> {
+    ) -> io::Result<DateTime<Utc>> {
         let (durable, lease_expires_at) = self.validate_with_lease_expiry()?;
         validate_input(&durable)?;
         drop(durable);
@@ -235,13 +235,17 @@ impl RootActorWriteProof {
         if lease_expires_at <= Utc::now() {
             return Err(conflict("Root lease expired before Inbox cleanup"));
         }
-        Ok(())
+        Ok(lease_expires_at)
     }
 
     pub(super) fn validate_candidate(&self, incoming: &Session) -> io::Result<()> {
         let durable = self.validate()?;
+        Self::validate_candidate_against(incoming, &durable)
+    }
+
+    fn validate_candidate_against(incoming: &Session, durable: &Session) -> io::Result<()> {
         incoming
-            .check_conversation_generation(&durable)
+            .check_conversation_generation(durable)
             .map_err(conflict)?;
         if incoming.id != durable.id
             || incoming.kind != SessionKind::Root
@@ -259,6 +263,22 @@ impl RootActorWriteProof {
 
     pub(super) fn validate_deadline(&self, deadline: DateTime<Utc>) -> io::Result<()> {
         let (_, current_deadline) = self.validate_with_lease_expiry()?;
+        SessionStoreV2::validate_root_inbox_deadline(current_deadline, deadline)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum RootBoundStartup<'a> {
+    Execution,
+    Interrupted,
+    Approval(&'a SupervisorApprovalCommit),
+}
+
+impl SessionStoreV2 {
+    pub(crate) fn validate_root_inbox_deadline(
+        current_deadline: DateTime<Utc>,
+        deadline: DateTime<Utc>,
+    ) -> io::Result<()> {
         let now = Utc::now();
         if current_deadline <= now {
             return Err(conflict("Root lease expired before Inbox write"));
@@ -274,16 +294,137 @@ impl RootActorWriteProof {
         }
         Ok(())
     }
-}
 
-#[derive(Clone, Copy)]
-pub(super) enum RootBoundStartup<'a> {
-    Execution,
-    Interrupted,
-    Approval(&'a SupervisorApprovalCommit),
-}
+    /// Publish the pending turn for a User input already committed by this
+    /// Root. The canonical transcript and its Inbox receipt remain in Main.
+    pub async fn checkpoint_root_user_handoff(
+        &self,
+        owner: &RootActorRuntimeWrite,
+        input: &SessionMessageEnvelope,
+        should_mark: impl FnOnce(&Session) -> bool + Send,
+        publish: impl FnOnce(&Session) + Send,
+    ) -> io::Result<bool> {
+        use bamboo_domain::{SessionMessageKind, SessionMessageSource};
 
-impl SessionStoreV2 {
+        let started = Instant::now();
+        let id = &owner.fence.actor_id;
+        validate_session_id(id)?;
+        if input.target_session_id != *id
+            || input.source != SessionMessageSource::User
+            || input.kind != SessionMessageKind::UserInput
+        {
+            return Err(conflict("pending turn requires an exact Root User input"));
+        }
+        let rel = Self::root_rel_path(id);
+        let directory = self.abs_path_from_rel(&rel);
+        let lifecycle = self.lock_default_writer_lifecycle().await?;
+        let task = self.lock_runtime_task_sidecar_shared().await?;
+        let writer = self
+            .acquire_session_write_lock(id, SaveKind::Runtime)
+            .await?;
+        let guards = DefaultWriterGuards::shared_with_root_actor(
+            lifecycle,
+            task,
+            writer,
+            Some(RootActorWriteProof::new(directory.clone(), owner.clone())),
+        );
+        let Some(mut current) = self
+            .load_session_from_dir_strict(&directory, id, SessionKind::Root, id)
+            .await?
+        else {
+            return Ok(false);
+        };
+        reject_incompatible_session_write(&current)?;
+        owner
+            .conversation_generation
+            .check_canonical(&current)
+            .map_err(conflict)?;
+        if current.created_at != owner.created_at
+            || current.host_run_id().is_some()
+            || !Self::root_runtime_matches_activation(&current, &owner.fence)?
+            || current
+                .metadata
+                .contains_key(bamboo_domain::SCOPED_LOOP_UNCERTAIN_KEY)
+        {
+            return Err(conflict("pending turn belongs to a different Root runtime"));
+        }
+        if !current
+            .messages
+            .last()
+            .is_some_and(|message| is_matching_session_message(message, input))
+            || !current
+                .session_inbox_admission()
+                .is_some_and(|cursor| cursor.contains(&input.id))
+        {
+            return Ok(false);
+        }
+        if !should_mark(&current) {
+            return Ok(true);
+        }
+        if current
+            .metadata
+            .contains_key(bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY)
+        {
+            return Err(conflict(
+                "pending permission response must resume before the User handoff",
+            ));
+        }
+        crate::session_merge::reject_stale_permission_response(&current, &current, true, None)?;
+
+        // Build the mutation from the canonical snapshot under the physical
+        // lock. A concurrent writer's unrelated state is retained.
+        current.mark_turn_pending_at(Utc::now());
+        let mut stages = SaveStageDurations::default();
+        let serialization = Instant::now();
+        let bytes = serde_json::to_vec_pretty(&runtime_sidecar_snapshot(&current))?;
+        let serialized_bytes = bytes.len();
+        stages.serialization = serialization.elapsed();
+        let filesystem = Instant::now();
+        let lease_expires_at = self
+            .write_default_bytes_with_root_lease(
+                &directory.join(RUNTIME_SIDECAR_FILE),
+                bytes,
+                &guards,
+            )
+            .await?
+            .ok_or_else(|| conflict("Root User handoff has no bound owner"))?;
+        stages.filesystem_commit = filesystem.elapsed();
+        let index = Instant::now();
+        self.upsert_index_from_session_inner(&current, rel, false, None, Some(guards.clone()))
+            .await?;
+        stages.index_publication = index.elapsed();
+        let index_entry_count = self.index.read().await.sessions.len();
+        let total = started.elapsed();
+        self.persistence_metrics.record_save(
+            SaveKind::Runtime,
+            total,
+            stages,
+            serialized_bytes,
+            current.messages.len(),
+            index_entry_count,
+        );
+        tracing::debug!(
+            target: "bamboo.session_persistence",
+            session_id = %id,
+            save_type = "runtime",
+            phase = "durable_commit",
+            operation = "root_user_handoff",
+            serialized_bytes,
+            message_count = current.messages.len(),
+            total_ms = total.as_millis() as u64,
+            "Root User handoff committed"
+        );
+        // The writer guards still pin this actor, but its lease clock continued
+        // through the durable replacement and index publication.
+        if lease_expires_at <= Utc::now() {
+            return Err(conflict(
+                "Root lease expired before User handoff publication",
+            ));
+        }
+        publish(&current);
+        Ok(true)
+    }
+
     pub(super) async fn claim_once_response_handoff_impl(
         &self,
         expected: &Session,
@@ -468,13 +609,19 @@ impl SessionStoreV2 {
             Self::default_writer_job(guards, move || proof.validate_candidate(&incoming, full))
                 .await
         } else if let Some(proof) = guards.root_actor.as_ref() {
-            let incoming = incoming.clone();
-            let proof = proof.clone();
             let input = guards.input.clone();
+            let incoming = if input.is_some() {
+                incoming.clone()
+            } else {
+                incoming.clone_without_transcript()
+            };
+            let proof = proof.clone();
             Self::default_writer_job(guards, move || {
-                proof.validate_candidate(&incoming)?;
+                let (durable, lease_expires_at) = proof.validate_with_lease_expiry()?;
+                RootActorWriteProof::validate_candidate_against(&incoming, &durable)?;
+                drop(durable);
                 if let Some(input) = input {
-                    input.validate(false)?;
+                    input.validate_locked_claim(lease_expires_at, false)?;
                     input.validate_transcript(&incoming)?;
                 }
                 Ok(())
@@ -518,9 +665,9 @@ impl SessionStoreV2 {
             .ok_or_else(|| conflict("cache publication has no bound owner"))?;
         let input = guards.input.clone();
         Self::default_writer_job(guards, move || {
-            let committed = proof.validate()?;
+            let (committed, lease_expires_at) = proof.validate_with_lease_expiry()?;
             if let Some(input) = input {
-                input.validate(false)?;
+                input.validate_locked_claim(lease_expires_at, false)?;
                 input.validate_transcript(&committed)?;
             }
             publish(&committed);
