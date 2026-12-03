@@ -787,6 +787,17 @@ impl SessionStoreV2 {
         bytes: Vec<u8>,
         guards: &Arc<DefaultWriterGuards>,
     ) -> io::Result<()> {
+        self.write_default_bytes_with_root_lease(path, bytes, guards)
+            .await
+            .map(|_| ())
+    }
+
+    pub(super) async fn write_default_bytes_with_root_lease(
+        &self,
+        path: &Path,
+        bytes: Vec<u8>,
+        guards: &Arc<DefaultWriterGuards>,
+    ) -> io::Result<Option<chrono::DateTime<chrono::Utc>>> {
         let path = path.to_path_buf();
         let root_mode_context = guards.root_mode_context.clone();
         let root_actor = guards.root_actor.clone();
@@ -800,6 +811,7 @@ impl SessionStoreV2 {
         #[cfg(test)]
         let hook = self.default_write_hook.lock().unwrap().clone();
         Self::default_writer_runtime_job(guards, move |runtime| {
+            let mut root_lease_expires_at = None;
             durable_atomic_write_blocking(&path, &bytes, |phase| {
                 #[cfg(test)]
                 if let Some(hook) = &hook {
@@ -818,7 +830,7 @@ impl SessionStoreV2 {
                     if let Some(proof) = &root_mode_context {
                         proof.validate_actor_witnesses()?;
                     }
-                    let root_lease_expires_at = root_actor
+                    root_lease_expires_at = root_actor
                         .as_ref()
                         .map(|proof| proof.validate_with_lease_expiry().map(|(_, expiry)| expiry))
                         .transpose()?;
@@ -845,7 +857,8 @@ impl SessionStoreV2 {
                 }
                 let _ = phase;
                 Ok(())
-            })
+            })?;
+            Ok(root_lease_expires_at)
         })
         .await
     }

@@ -224,17 +224,21 @@ async fn owned_user_handoff_writes_only_runtime_for_the_exact_committed_input() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn owned_user_handoff_rechecks_root_expiry_before_runtime_replace() {
+    assert_expired_user_handoff(DurableWritePhase::BeforeReplace).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owned_user_handoff_keeps_durable_runtime_but_refuses_expired_cache_publication() {
+    assert_expired_user_handoff(DurableWritePhase::AfterReplace).await;
+}
+
+async fn assert_expired_user_handoff(phase: DurableWritePhase) {
     let f = Arc::new(Fixture::new(LeaseDuration::seconds(5)).await);
     let claim = f.claim(LeaseDuration::seconds(4)).await;
     f.checkpoint(&claim).await.unwrap();
     let path = f.directory().join(RUNTIME_SIDECAR_FILE);
     let before = fs::read(&path).await.unwrap();
-    let hook = DefaultWriteHook::install(
-        &f.a,
-        RUNTIME_SIDECAR_FILE,
-        DurableWritePhase::BeforeReplace,
-        false,
-    );
+    let hook = DefaultWriteHook::install(&f.a, RUNTIME_SIDECAR_FILE, phase, false);
     let _release = Release(hook.clone());
     let writer = f.clone();
     let job = tokio::spawn(async move {
@@ -252,7 +256,17 @@ async fn owned_user_handoff_rechecks_root_expiry_before_runtime_replace() {
     expire(f.root_expires_at).await;
     hook.release();
     assert!(job.await.unwrap().is_err());
-    assert_eq!(fs::read(path).await.unwrap(), before);
+    let after = fs::read(path).await.unwrap();
+    if matches!(phase, DurableWritePhase::BeforeReplace) {
+        assert_eq!(after, before);
+    } else {
+        let saved: Session = serde_json::from_slice(&after).unwrap();
+        assert_eq!(saved.last_run_status().as_deref(), Some("pending"));
+        assert_eq!(
+            saved.metadata[bamboo_domain::session::runtime_metadata_access::PENDING_TURN_ID_KEY],
+            f.input.id.as_str()
+        );
+    }
     assert!(f.raw.was_admitted(ROOT, &f.input.id).await.unwrap());
 }
 

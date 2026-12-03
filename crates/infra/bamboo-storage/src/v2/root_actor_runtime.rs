@@ -380,8 +380,14 @@ impl SessionStoreV2 {
         let serialized_bytes = bytes.len();
         stages.serialization = serialization.elapsed();
         let filesystem = Instant::now();
-        self.write_default_bytes(&directory.join(RUNTIME_SIDECAR_FILE), bytes, &guards)
-            .await?;
+        let lease_expires_at = self
+            .write_default_bytes_with_root_lease(
+                &directory.join(RUNTIME_SIDECAR_FILE),
+                bytes,
+                &guards,
+            )
+            .await?
+            .ok_or_else(|| conflict("Root User handoff has no bound owner"))?;
         stages.filesystem_commit = filesystem.elapsed();
         let index = Instant::now();
         self.upsert_index_from_session_inner(&current, rel, false, None, Some(guards.clone()))
@@ -408,6 +414,13 @@ impl SessionStoreV2 {
             total_ms = total.as_millis() as u64,
             "Root User handoff committed"
         );
+        // The writer guards still pin this actor, but its lease clock continued
+        // through the durable replacement and index publication.
+        if lease_expires_at <= Utc::now() {
+            return Err(conflict(
+                "Root lease expired before User handoff publication",
+            ));
+        }
         publish(&current);
         Ok(true)
     }
