@@ -35,7 +35,7 @@ fn explicit_runtime_models_from_extra(
     Ok(Some(models.into_iter().collect()))
 }
 
-// A borrowed view of the fields that affect admission. In particular, do not
+// A borrowed view of account model selection and admission. In particular, do not
 // synthesize whole legacy instances here: that copies every legacy API key on
 // each call, including keys unrelated to this provider.
 #[derive(Clone, Copy)]
@@ -44,6 +44,7 @@ struct ModelInputs<'a> {
     model: Option<&'a str>,
     fast_model: Option<&'a str>,
     vision_model: Option<&'a str>,
+    reasoning_effort: Option<bamboo_domain::ReasoningEffort>,
     extra: &'a BTreeMap<String, serde_json::Value>,
 }
 
@@ -53,13 +54,12 @@ fn instance_model_inputs(instance: &ProviderInstanceConfig) -> ModelInputs<'_> {
         model: instance.model.as_deref(),
         fast_model: instance.fast_model.as_deref(),
         vision_model: instance.vision_model.as_deref(),
+        reasoning_effort: instance.reasoning_effort,
         extra: &instance.extra,
     }
 }
 
-// Keep this projection aligned with synthesize_legacy_instances. The only
-// legacy fields relevant to admission are enabled, model selections, and the
-// runtime_models extra field.
+// Keep the borrowed account selections aligned with synthesize_legacy_instances.
 fn legacy_model_inputs<'a>(config: &'a Config, id: &str) -> Option<ModelInputs<'a>> {
     if config.is_retired_provider_alias(id) {
         return None;
@@ -71,6 +71,7 @@ fn legacy_model_inputs<'a>(config: &'a Config, id: &str) -> Option<ModelInputs<'
             model: entry.model.as_deref(),
             fast_model: entry.fast_model.as_deref(),
             vision_model: entry.vision_model.as_deref(),
+            reasoning_effort: entry.reasoning_effort,
             extra: &entry.extra,
         }),
         "anthropic" => providers.anthropic.as_ref().map(|entry| ModelInputs {
@@ -78,6 +79,7 @@ fn legacy_model_inputs<'a>(config: &'a Config, id: &str) -> Option<ModelInputs<'
             model: entry.model.as_deref(),
             fast_model: entry.fast_model.as_deref(),
             vision_model: entry.vision_model.as_deref(),
+            reasoning_effort: entry.reasoning_effort,
             extra: &entry.extra,
         }),
         "gemini" => providers.gemini.as_ref().map(|entry| ModelInputs {
@@ -85,6 +87,7 @@ fn legacy_model_inputs<'a>(config: &'a Config, id: &str) -> Option<ModelInputs<'
             model: entry.model.as_deref(),
             fast_model: entry.fast_model.as_deref(),
             vision_model: entry.vision_model.as_deref(),
+            reasoning_effort: entry.reasoning_effort,
             extra: &entry.extra,
         }),
         "bodhi" => providers.bodhi.as_ref().map(|entry| ModelInputs {
@@ -92,10 +95,32 @@ fn legacy_model_inputs<'a>(config: &'a Config, id: &str) -> Option<ModelInputs<'
             model: None,
             fast_model: None,
             vision_model: None,
+            reasoning_effort: entry.reasoning_effort,
             extra: &entry.extra,
         }),
         _ => None,
     }
+}
+
+fn model_inputs_for_provider_key<'a>(
+    config: &'a Config,
+    provider: &str,
+) -> Option<ModelInputs<'a>> {
+    config
+        .provider_instances
+        .get(provider)
+        .map(instance_model_inputs)
+        .or_else(|| legacy_model_inputs(config, provider))
+}
+
+/// Vision selection used by an enabled account when the global role is absent.
+pub fn account_vision_selection<'a>(
+    config: &'a Config,
+    provider: &str,
+) -> Option<(&'a str, Option<bamboo_domain::ReasoningEffort>)> {
+    let inputs = model_inputs_for_provider_key(config, provider)?;
+    let model = inputs.vision_model?.trim();
+    (inputs.enabled && !model.is_empty()).then_some((model, inputs.reasoning_effort))
 }
 
 /// Whether this exact configured provider key has no explicit runtime list.
@@ -105,11 +130,7 @@ pub fn has_implicit_runtime_models_for_provider_key(
     config: &Config,
     provider: &str,
 ) -> Result<bool, String> {
-    let inputs = config
-        .provider_instances
-        .get(provider)
-        .map(instance_model_inputs)
-        .or_else(|| legacy_model_inputs(config, provider));
+    let inputs = model_inputs_for_provider_key(config, provider);
     let Some(inputs) = inputs else {
         return Ok(false);
     };
@@ -124,11 +145,7 @@ pub fn explicit_runtime_models_for_provider_key(
     config: &Config,
     provider: &str,
 ) -> Result<Option<Vec<String>>, String> {
-    let inputs = config
-        .provider_instances
-        .get(provider)
-        .map(instance_model_inputs)
-        .or_else(|| legacy_model_inputs(config, provider));
+    let inputs = model_inputs_for_provider_key(config, provider);
     let Some(inputs) = inputs else {
         return Ok(None);
     };
@@ -285,11 +302,7 @@ fn configured_models_from_inputs(
 /// selections; no upstream catalog or hardcoded model is consulted.
 pub fn provider_runtime_models(config: &Config, provider: &str) -> Result<Vec<String>, String> {
     let id = configured_provider_routing_key(config, provider);
-    let inputs = config
-        .provider_instances
-        .get(&id)
-        .map(instance_model_inputs)
-        .or_else(|| legacy_model_inputs(config, &id));
+    let inputs = model_inputs_for_provider_key(config, &id);
     let Some(inputs) = inputs else {
         return Ok(Vec::new());
     };
