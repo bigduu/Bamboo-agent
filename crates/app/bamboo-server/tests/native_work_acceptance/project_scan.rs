@@ -167,7 +167,10 @@ fn create_work(
 }
 
 macro_rules! read_scan {
-    ($app:ident, $route:ident) => {{
+    ($app:ident, $route:ident) => {
+        read_scan!($app, $route, StatusCode::OK)
+    };
+    ($app:ident, $route:ident, $status:expr) => {{
         let response = test::call_service(
             &$app,
             test::TestRequest::get()
@@ -176,9 +179,74 @@ macro_rules! read_scan {
                 .to_request(),
         )
         .await;
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), $status);
         test::read_body_json::<Value, _>(response).await
     }};
+}
+
+#[actix_web::test]
+async fn status_reads_the_committed_scan_while_another_writer_holds_the_lock() {
+    use fs2::FileExt;
+    use std::fs::{self, OpenOptions};
+
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().canonicalize().unwrap();
+    let server = MockServer::start().await;
+    let state = web::Data::new(Box::pin(host_for_scan(&root, &server.uri())).await);
+    let project = state.project_store.create("Scan status", None).unwrap();
+    let route = format!("/api/v1/projects/{}/scan", project.id);
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .configure(bamboo_server::configure_routes),
+    )
+    .await;
+    let directory = root.join("orchestration");
+    fs::create_dir_all(&directory).unwrap();
+    let hold_writer = || {
+        let lock_path = directory.join("project-scan-v1.lock");
+        tokio::task::spawn_blocking(move || {
+            let writer = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(lock_path)
+                .unwrap();
+            FileExt::lock_exclusive(&writer).unwrap();
+            writer
+        })
+    };
+    let target = directory.join("project-scan-v1.json");
+
+    let writer = hold_writer().await.unwrap();
+    assert_eq!(read_scan!(app, route)["mode"], "off");
+    assert!(!target.exists());
+    drop(writer);
+
+    owner_post!(app, &route, &json!({"action":"enable"}), StatusCode::OK);
+    let paused = owner_post!(app, &route, &json!({"action":"pause"}), StatusCode::OK);
+    assert_eq!(paused["mode"], "paused");
+    let writer = hold_writer().await.unwrap();
+    assert_eq!(read_scan!(app, route), paused);
+    let conflict = owner_post!(
+        app,
+        &route,
+        &json!({"action":"disable"}),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(conflict["error"]["message"], "revision_conflict");
+    assert_eq!(read_scan!(app, route), paused);
+    drop(writer);
+
+    let off = owner_post!(app, &route, &json!({"action":"disable"}), StatusCode::OK);
+    assert_eq!(off["mode"], "off");
+    assert_eq!(read_scan!(app, route), off);
+    for invalid in ["{", r#"{"version":2,"projects":{}}"#] {
+        fs::write(&target, invalid).unwrap();
+        read_scan!(app, route, StatusCode::SERVICE_UNAVAILABLE);
+    }
+    drop(app);
+    state.shutdown().await;
 }
 
 async fn wait_for_request(server: &MockServer, predicate: impl Fn(&Value) -> bool) -> Value {
