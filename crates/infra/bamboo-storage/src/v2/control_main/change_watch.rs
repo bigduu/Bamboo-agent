@@ -5,10 +5,10 @@ use std::os::fd::AsRawFd;
 
 use kqueue::{EventFilter, FilterFlag, Watcher};
 
-pub(super) struct ChangeWatch(Watcher);
+pub(in crate::v2) struct ChangeWatch(Watcher);
 
 impl ChangeWatch {
-    pub(super) fn start(file: &File) -> Option<Self> {
+    pub(in crate::v2) fn start(file: &File) -> Option<Self> {
         let mut watcher = Watcher::new().ok()?;
         // SAFETY: the queue owns this live descriptor. Keep it out of tool execs.
         if unsafe { libc::fcntl(watcher.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
@@ -32,7 +32,7 @@ impl ChangeWatch {
         Some(Self(watcher))
     }
 
-    pub(super) fn unchanged(&self) -> bool {
+    pub(in crate::v2) fn unchanged(&self) -> bool {
         let mut poll = libc::pollfd {
             fd: self.0.as_raw_fd(),
             events: libc::POLLIN,

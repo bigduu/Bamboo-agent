@@ -41,6 +41,8 @@ impl Entry {
 
 #[cfg(target_os = "macos")]
 mod change_watch;
+#[cfg(target_os = "macos")]
+pub(super) use change_watch::ChangeWatch;
 
 #[derive(Clone)]
 struct EntryWeight;
@@ -117,10 +119,8 @@ pub(super) async fn read(path: &Path) -> io::Result<Arc<Vec<u8>>> {
     let path = path.to_owned();
     tokio::task::spawn_blocking(move || {
         let mut file = File::open(&path)?;
-        let version = opened_file_version(&file).filter(|v| {
-            v.len <= cold_main::MAX_ARCHIVE_MAIN_BYTES as u64
-                && (cfg!(target_os = "macos") || v.settled_for_control_cache())
-        });
+        let version = opened_file_version(&file)
+            .filter(|v| v.len <= cold_main::MAX_ARCHIVE_MAIN_BYTES as u64 && v.can_cache_main());
         let Some(version) = version else {
             return validated(&mut file).map(Arc::new);
         };

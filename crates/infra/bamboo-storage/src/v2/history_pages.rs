@@ -21,6 +21,7 @@ use super::recent_history::{file_version, opened_file_version, BoundedBytes, Fil
 use super::{cold_main, compact_main, validate_session_id, SessionStoreV2};
 
 const INDEX_BUDGET: usize = 8 * 1024 * 1024;
+const PINNED_MAIN_BUDGET: u64 = 256 * 1024 * 1024;
 const MAX_INDEX_BYTES: usize = 1024 * 1024;
 const PAGE_BUDGET: usize = 4 * 1024 * 1024;
 const MAX_CACHED_PAGE: usize = 256 * 1024;
@@ -41,6 +42,8 @@ impl Record {
 struct HistoryIndex {
     // An unlinked inode cannot be recycled while an index for it is cached.
     _generation: File,
+    #[cfg(target_os = "macos")]
+    watch: super::control_main::ChangeWatch,
     cache_id: Uuid,
     control: Box<[u8]>,
     visible: Box<[Record]>,
@@ -49,12 +52,14 @@ struct HistoryIndex {
 #[derive(Clone)]
 struct IndexWeight;
 impl Weighter<(PathBuf, FileVersion), Option<Arc<HistoryIndex>>> for IndexWeight {
-    fn weight(&self, _: &(PathBuf, FileVersion), value: &Option<Arc<HistoryIndex>>) -> u64 {
+    fn weight(&self, key: &(PathBuf, FileVersion), value: &Option<Arc<HistoryIndex>>) -> u64 {
         let bytes = value.as_ref().map_or(0, |entry| {
-            entry.control.len() + size_of_val(entry.visible.as_ref())
+            let heap = (entry.control.len() + size_of_val(entry.visible.as_ref())) as u64;
+            // A replaced Main still occupies disk while its descriptor is retained.
+            heap.max(key.1.len.div_ceil(PINNED_MAIN_BUDGET / INDEX_BUDGET as u64))
         });
         // Also bound the number of retained file descriptors and negative entries.
-        bytes.max(INDEX_BUDGET / 64) as u64
+        bytes.max((INDEX_BUDGET / 64) as u64)
     }
 }
 #[derive(Clone)]
@@ -118,10 +123,28 @@ impl<'de> Visitor<'de> for VisibleRecords {
 }
 
 impl HistoryIndex {
+    fn is_current(&self, observed: Option<FileVersion>, expected: FileVersion) -> bool {
+        if observed != Some(expected) {
+            return false;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.watch.unchanged()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            true
+        }
+    }
+
     fn build(file: &mut File, version: FileVersion) -> io::Result<Option<Arc<Self>>> {
         if version.len > cold_main::MAX_ARCHIVE_MAIN_BYTES as u64 {
             return Ok(None);
         }
+        let generation = file.try_clone()?;
+        #[cfg(target_os = "macos")]
+        let watch = super::control_main::ChangeWatch::start(&generation)
+            .ok_or(io::ErrorKind::Interrupted)?;
         let mut bytes = Vec::with_capacity(version.len as usize);
         file.take(version.len + 1).read_to_end(&mut bytes)?;
         if bytes.len() as u64 != version.len || opened_file_version(file) != Some(version) {
@@ -170,7 +193,9 @@ impl HistoryIndex {
         tracing::debug!(target: "bamboo.history_io", phase = "index_build",
             main_bytes = bytes.len(), visible_rows = visible.len(), "indexed committed session history");
         Ok(Some(Arc::new(Self {
-            _generation: file.try_clone()?,
+            _generation: generation,
+            #[cfg(target_os = "macos")]
+            watch,
             cache_id: Uuid::new_v4(),
             control,
             visible: visible.into_boxed_slice(),
@@ -188,7 +213,7 @@ impl HistoryIndex {
         &self.visible[start..=end]
     }
 
-    fn read(&self, file: &mut File, end: usize, limit: usize) -> io::Result<Selected> {
+    fn read(self: &Arc<Self>, file: &mut File, end: usize, limit: usize) -> io::Result<Selected> {
         let rows = self.records(end, limit);
         let mut messages = Vec::with_capacity(rows.len());
         if let (Some(first), Some(last)) = (rows.first(), rows.last()) {
@@ -219,6 +244,7 @@ impl HistoryIndex {
             }
         }
         Ok(Selected {
+            index: Arc::clone(self),
             control: serde_json::from_slice(&self.control).map_err(io::Error::other)?,
             total: self.visible.len(),
             messages,
@@ -246,6 +272,7 @@ fn read_at(file: &mut File, offset: usize, bytes: &mut [u8]) -> io::Result<()> {
 }
 
 struct Selected {
+    index: Arc<HistoryIndex>,
     control: Session,
     total: usize,
     // Includes the first occurrence outside the requested page to verify the cursor.
@@ -275,10 +302,17 @@ fn select(
         return Ok(None);
     }
     let key = (path.to_owned(), version);
-    let index = INDEX.get_or_insert_with(&key, || HistoryIndex::build(&mut file, version))?;
-    index
-        .map(|index| index.read(&mut file, end, limit))
-        .transpose()
+    let Some(index) = INDEX.get_or_insert_with(&key, || HistoryIndex::build(&mut file, version))?
+    else {
+        return Ok(None);
+    };
+    if !index.is_current(opened_file_version(&file), version) {
+        INDEX.remove_if(&key, |entry| {
+            entry.as_ref().is_some_and(|e| Arc::ptr_eq(e, &index))
+        });
+        return Ok(None);
+    }
+    index.read(&mut file, end, limit).map(Some)
 }
 
 impl SessionStoreV2 {
@@ -289,16 +323,21 @@ impl SessionStoreV2 {
         limit: usize,
     ) -> io::Result<Option<SessionHistoryBefore>> {
         validate_session_id(id)?;
-        let staged = if let Some(path) = self.session_json_path(id).await? {
-            stage_page(path, end, limit).await?
+        // Windows uses the canonical loader without opening/pinning an extra Main.
+        let path = if cfg!(unix) {
+            self.session_json_path(id).await?
         } else {
             None
+        };
+        let staged = match path {
+            Some(path) => stage_page(path, end, limit).await?,
+            None => None,
         };
         let _gate = self.lock_runtime_task_sidecar_shared().await?;
         if let Some((path, version, page)) = staged {
             if self.session_json_path(id).await?.as_ref() == Some(&path) {
                 let current = self.finish_session_read(id, page.control).await;
-                if file_version(&path).await == Some(version) {
+                if page.index.is_current(file_version(&path).await, version) {
                     return current.map(|session| {
                         session.map(|session| {
                             SessionHistoryBefore::from_records(session, page.total, page.messages)
@@ -322,7 +361,10 @@ async fn stage_page(
     end: usize,
     limit: usize,
 ) -> io::Result<Option<(PathBuf, FileVersion, Selected)>> {
-    let Some(version) = file_version(&path).await else {
+    let Some(version) = file_version(&path)
+        .await
+        .filter(FileVersion::can_cache_main)
+    else {
         return Ok(None);
     };
     Ok(tokio::task::spawn_blocking(move || {

@@ -67,6 +67,8 @@ async fn indexed_pages_match_visible_ordinals_and_only_cache_the_selected_bytes(
     store.save_session(&source).await?;
     let id = &source.id;
     let canonical = store.load_session(id).await?.unwrap();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    tokio::time::sleep(std::time::Duration::from_millis(2050)).await;
     for (end, limit) in [
         (0, 10),
         (usize::MAX, 10),
@@ -86,6 +88,10 @@ async fn indexed_pages_match_visible_ordinals_and_only_cache_the_selected_bytes(
     }
     let path = store.session_json_path(id).await?.unwrap();
     let version = file_version(&path).await.unwrap();
+    if !version.can_cache_main() {
+        assert!(INDEX.get(&(path, version)).is_none());
+        return Ok(());
+    }
     let index = INDEX
         .get(&(path, version))
         .flatten()
@@ -96,6 +102,61 @@ async fn indexed_pages_match_visible_ordinals_and_only_cache_the_selected_bytes(
     assert!(bytes.len() < 8_192);
     // The tool group spans a 350 KB hidden message and takes the sparse read path.
     assert!(PAGES.get(&(index.cache_id, 30, 33)).is_none());
+    Ok(())
+}
+
+#[test]
+fn index_capacity_accounts_for_unlinked_main_bytes_only_while_pinned() -> io::Result<()> {
+    // Charge a small index against the size of the largest supported Main.
+    let home = tempfile::tempdir()?;
+    let path = home.path().join("session.json");
+    std::fs::write(&path, compact_main::serialize_main(&fixture())?)?;
+    let mut file = File::open(&path)?;
+    let mut version = opened_file_version(&file).unwrap();
+    let index = HistoryIndex::build(&mut file, version)?.unwrap();
+    version.len = cold_main::MAX_ARCHIVE_MAIN_BYTES as u64;
+    let key = (path, version);
+    let weight = IndexWeight.weight(&key, &Some(index));
+    assert_eq!(
+        INDEX_BUDGET as u64 / weight,
+        PINNED_MAIN_BUDGET / version.len
+    );
+    assert_eq!(IndexWeight.weight(&key, &None), (INDEX_BUDGET / 64) as u64);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn staged_page_rejects_an_in_place_change_even_with_an_identical_file_stamp() -> io::Result<()>
+{
+    let home = tempfile::tempdir()?;
+    let store = SessionStoreV2::new(home.path().to_owned()).await?;
+    let source = fixture();
+    store.save_session(&source).await?;
+    let path = store.session_json_path(&source.id).await?.unwrap();
+    let (_, version, staged) = stage_page(path.clone(), 20, 5).await?.unwrap();
+    let (_, _, peer) = stage_page(path.clone(), 20, 5).await?.unwrap();
+    assert!(Arc::ptr_eq(&staged.index, &peer.index));
+    assert!(staged.index.is_current(Some(version), version));
+
+    // Corrupt a typed record outside the cached page using a same-length in-place write.
+    let old = std::fs::read_to_string(&path)?;
+    let broken = old.replacen("\"role\": \"user\"", "\"role\": \"xxxx\"", 1);
+    assert_ne!(old, broken);
+    assert_eq!(old.len(), broken.len());
+    let mtime = std::fs::metadata(&path)?.modified()?;
+    std::fs::write(&path, broken)?;
+    File::options()
+        .write(true)
+        .open(&path)?
+        .set_modified(mtime)?;
+    // Both the original reader and later readers must detect the edit even on a coarse clock.
+    assert!(!staged.index.is_current(Some(version), version));
+    assert!(!peer.index.is_current(Some(version), version));
+    assert!(store
+        .load_session_history_before(&source.id, 20, 5)
+        .await
+        .is_err());
     Ok(())
 }
 

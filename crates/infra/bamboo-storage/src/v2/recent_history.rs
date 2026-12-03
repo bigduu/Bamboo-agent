@@ -32,6 +32,11 @@ pub(super) struct FileVersion {
 }
 
 impl FileVersion {
+    // macOS readers register a sticky vnode watch before validating Main.
+    pub(super) fn can_cache_main(&self) -> bool {
+        cfg!(target_os = "macos") || self.settled_for_control_cache()
+    }
+
     // An in-place edit can share the previous timestamp within a filesystem
     // clock tick. Only retain authority input after that tick has passed.
     pub(super) fn settled_for_control_cache(&self) -> bool {
@@ -424,6 +429,21 @@ mod tests {
     use bamboo_domain::storage::Storage;
 
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn main_cache_requires_a_watch_or_a_settled_fine_grained_change_time() -> io::Result<()> {
+        let file = tempfile::tempfile()?;
+        let mut version = opened_file_version(&file).unwrap();
+        let old = chrono::Utc::now().timestamp() - 10;
+        version.changed = (old, 0);
+        assert_eq!(version.can_cache_main(), cfg!(target_os = "macos"));
+        version.changed = (old + 3600, 1);
+        assert_eq!(version.can_cache_main(), cfg!(target_os = "macos"));
+        version.changed = (old, 1);
+        assert!(version.can_cache_main());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn recent_history_leaves_profile_gate_free_while_waiting_for_a_session() -> io::Result<()>
