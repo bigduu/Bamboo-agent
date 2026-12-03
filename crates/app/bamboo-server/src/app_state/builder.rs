@@ -946,8 +946,9 @@ impl AppState {
             .with_root_account_sink(account_sink.clone())
             .with_ticket_draft_publisher(tickets.clone()),
         );
+        let host_spawner = Arc::downgrade(&child_completion_coordinator);
         session_activation_router
-            .set_spawner(child_completion_coordinator.clone())
+            .set_host_spawner(host_spawner)
             .await;
 
         // Initialize sub-session spawn scheduler (async background jobs).
@@ -976,6 +977,7 @@ impl AppState {
         // with bounded backoff after a transient WebSocket drop instead of
         // permanently disabling proxied tools for the worker's lifetime.
         let mcp_proxy_shutdown = tokio_util::sync::CancellationToken::new();
+        let shutdown_on_drop = mcp_proxy_shutdown.clone().drop_guard();
         if let Some(broker) = config_snapshot.subagents().broker.clone() {
             if !broker.endpoint.trim().is_empty() {
                 let backend: std::sync::Arc<dyn bamboo_agent_core::tools::ToolExecutor> =
@@ -1586,7 +1588,9 @@ impl AppState {
             storage: storage.clone(),
             persistence: persistence.clone(),
             session_messenger: Some(session_messenger.clone()),
-            scheduler: spawn_scheduler.clone(),
+            scheduler: crate::tools::child_session_adapter::SchedulerBinding::Host(Arc::downgrade(
+                &spawn_scheduler,
+            )),
             sessions_cache: sessions.clone(),
             agent_runners: agent_runners.clone(),
             session_event_senders: session_event_senders.clone(),
@@ -1637,7 +1641,7 @@ impl AppState {
         // backstops every lost child→parent wake (panicked child task, dead
         // spawn scheduler, clobbered resume, expired wait lease, ...). Spawned
         // AFTER `set_root_tools` above so a boot-time parent resume can spawn.
-        child_completion_coordinator.spawn_child_wait_watchdog();
+        child_completion_coordinator.spawn_child_wait_watchdog_until(mcp_proxy_shutdown.clone());
 
         // `ServiceManager` (issue #479 / epic #477 prereq): supervises
         // long-running "service" plugins. Always constructed — fully inert
@@ -1753,6 +1757,7 @@ impl AppState {
             session_watchers,
             cancel_tokens: Arc::new(RwLock::new(HashMap::new())),
             mcp_proxy_shutdown,
+            _shutdown_on_drop: shutdown_on_drop,
             skill_manager,
             workflow_runs,
             mcp_manager,

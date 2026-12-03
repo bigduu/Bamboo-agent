@@ -54,7 +54,9 @@ fn adapter(state: &AppState) -> crate::tools::ChildSessionAdapter {
         storage: state.storage.clone(),
         persistence: state.persistence.clone(),
         session_messenger: Some(state.session_messenger.clone()),
-        scheduler: state.spawn_scheduler.clone(),
+        scheduler: crate::tools::child_session_adapter::SchedulerBinding::Host(Arc::downgrade(
+            &state.spawn_scheduler,
+        )),
         sessions_cache: state.sessions.clone(),
         agent_runners: state.agent_runners.clone(),
         session_event_senders: state.session_event_senders.clone(),
