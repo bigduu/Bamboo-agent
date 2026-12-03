@@ -6,7 +6,7 @@ fn anthropic_body() -> Value {
     json!({"model":"bamboo-agent","messages":[]})
 }
 async fn anthropic_state(home: &Path, provider: Arc<dyn LLMProvider>) -> web::Data<AppState> {
-    let mut config = bamboo_llm::Config::from_data_dir(Some(home.into()));
+    let mut config = foreground_model_config(home);
     config.provider = "anthropic".into();
     config.providers_mut().anthropic = Some(bamboo_config::AnthropicConfig {
         model: Some("test-model".into()),
@@ -422,10 +422,11 @@ async fn anthropic_activation_real_coordinator_409_output_410_and_stale_cancel_n
         StatusCode::OK
     );
     provider.release.notify_one();
-    assert!(!matches!(
-        done(&state, id).await,
-        AgentStatus::Pending | AgentStatus::Running
-    ));
+    let status = done(&state, id).await;
+    assert!(
+        matches!(status, AgentStatus::Cancelled | AgentStatus::Completed),
+        "{status:?}"
+    );
     assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
 }
 
@@ -436,6 +437,7 @@ async fn anthropic_activation_native_request_body_headers_and_owner_ceiling_fail
     let home = tempfile::tempdir().unwrap();
     let provider = OutputProvider::new(false);
     let state = anthropic_state(home.path(), provider.clone()).await;
+    defer_root_activation(&state).await;
     let id = "anthropic-validation";
     seed(&state, id).await;
     let input = chat(&state, id, "ANTHROPIC_KEEP_PENDING").await;
@@ -590,6 +592,7 @@ async fn anthropic_activation_plain_messages_sse_remains_stateless_and_activatio
     let home = tempfile::tempdir().unwrap();
     let provider = OutputProvider::new(false);
     let state = anthropic_state(home.path(), provider.clone()).await;
+    defer_root_activation(&state).await;
     let id = "anthropic-original-sse";
     seed(&state, id).await;
     let input = chat(&state, id, "SSE_MUST_NOT_CONSUME_PENDING").await;
