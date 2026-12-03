@@ -193,6 +193,25 @@ struct Saved {
     projects: BTreeMap<ProjectId, Entry>,
 }
 
+impl Saved {
+    fn load(path: &Path) -> Result<Self> {
+        let saved = match fs::read(path) {
+            Ok(bytes) => serde_json::from_slice::<Self>(&bytes)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Self {
+                version: 1,
+                projects: BTreeMap::new(),
+            },
+            Err(error) => return Err(error.into()),
+        };
+        if saved.version != 1 {
+            return Err(Error::AuthorityUnavailable(
+                "Unknown Project scan state version".into(),
+            ));
+        }
+        Ok(saved)
+    }
+}
+
 pub(super) struct ScanFile {
     target: PathBuf,
     _lock: File,
@@ -220,19 +239,7 @@ impl ScanFile {
                 error.into()
             }
         })?;
-        let saved = match fs::read(&target) {
-            Ok(bytes) => serde_json::from_slice::<Saved>(&bytes)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Saved {
-                version: 1,
-                projects: BTreeMap::new(),
-            },
-            Err(error) => return Err(error.into()),
-        };
-        if saved.version != 1 {
-            return Err(Error::AuthorityUnavailable(
-                "Unknown Project scan state version".into(),
-            ));
-        }
+        let saved = Saved::load(&target)?;
         Ok(Self {
             target,
             _lock: lock,
@@ -495,19 +502,27 @@ impl TicketApplication {
             )
             .await?;
         }
-        let _guard = self.project_scan_lock.lock().await;
+        let _writer = if action.is_some() {
+            Some(self.project_scan_lock.lock().await)
+        } else {
+            None
+        };
         project_manager::active_project(&host.creator.projects, project_id)?;
-        let mut file = ScanFile::open(&self.root)?;
-        if let Some(action) = action {
+        let saved = if let Some(action) = action {
+            let mut file = ScanFile::open(&self.root)?;
             file.saved
                 .projects
                 .entry(project_id.clone())
                 .or_default()
                 .controls(action)?;
             file.save()?;
-        }
+            file.saved
+        } else {
+            // Writers publish a complete file with an atomic rename.
+            Saved::load(&ScanFile::path(&self.root))?
+        };
         let absent = Entry::default();
-        let entry = file.saved.projects.get(project_id).unwrap_or(&absent);
+        let entry = saved.projects.get(project_id).unwrap_or(&absent);
         Ok(json!({
             "project_id": project_id, "model": model, "available": enabled,
             "mode": entry.mode, "last_result": entry.outcome, "next_at": entry.next_at,
