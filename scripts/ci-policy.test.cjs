@@ -501,10 +501,11 @@ test("Observer API-only Clippy has one owner for the union of both runtime paths
 })
 
 function assertLinuxTestOwnership(definitions) {
+  const shellFixture = "scripts/project-shell-sandbox/verify-linux-feature.sh"
   const registered = {
     "ci.yml": {
-      "feature-shards": "The canonical isolated-default and explicit-feature test shards",
-      "arm64-feature": "Native Linux/Windows ARM64 embedded frontend acceptance",
+      "feature-shards": "Canonical test shards and the change-scoped x86_64 shell sandbox case",
+      "arm64-feature": "Native embedded frontend and the change-scoped Linux ARM64 shell sandbox case",
       "quick-checks": "Small synthetic workflow/controller policy fixtures",
       test: "Pinned legacy release policy fixtures; feature mode is admission only",
       "test-crates": "Pinned legacy release Unit acceptance until source cutover",
@@ -565,13 +566,24 @@ function assertLinuxTestOwnership(definitions) {
         assert.equal([...block.matchAll(/run: node scripts\/run-feature-tests\.cjs$/gmu)].length, 1)
         assert.doesNotMatch(block, /cargo test/u)
         const paths = [...block.matchAll(/\bscripts\/[a-zA-Z0-9_./-]+\.(?:cjs|mjs|js|py|sh)/gu)].map(match => match[0])
-        assert.ok(paths.every(name => ["scripts/run-feature-tests.cjs", "scripts/frontend-package.cjs"].includes(name)))
+        assert.ok(paths.every(name => ["scripts/run-feature-tests.cjs", "scripts/frontend-package.cjs", shellFixture].includes(name)))
+      }
+      if (file === "ci.yml" && ["feature-shards", "arm64-feature"].includes(id)) {
+        const arch = id === "feature-shards" ? "x86_64" : "ARM64"
+        const shellStep = block.split(`      - name: Verify native Linux ${arch} project shell\n`)[1]?.split("\n      - ")[0]
+        assert.ok(shellStep?.includes("needs.validation-source.outputs.shell_sandbox == 'true'"))
+        assert.ok(shellStep.includes(shellFixture))
+        assert.equal(block.split(shellFixture).length, 2)
       }
       if (file === "ci.yml" && id === "tool-event-recorder-e2e") {
         assert.match(block, /^    if: needs.validation-source.outputs.full == 'true'$/mu)
       }
     }
   }
+  const shell = readFileSync(shellFixture, "utf8")
+  assert.match(shell, /-p bamboo-tools --test project_shell -- --ignored --exact/u)
+  assert.match(shell, /grep -Fx "test \$case_name \.\.\. ok"/u)
+  assert.match(shell, /python3 scripts\/project-shell-sandbox\/verify-server\.py "\$binary"/u)
 }
 
 test("all agents share canonical feature tests instead of adding ordinary Linux PR producers", () => {

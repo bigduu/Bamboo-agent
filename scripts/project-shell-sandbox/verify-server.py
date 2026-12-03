@@ -13,9 +13,18 @@ import urllib.request
 from pathlib import Path
 
 
-def tool_call(name, args):
-    return {"role": "assistant", "tool_calls": [{"index": 0, "id": "sandbox-fixture",
+BOUNDARY_MESSAGE = "Run the local shell boundary fixture."
+INTERACTIVE_MESSAGE = "Run the local interactive shell fixture."
+
+
+def tool_call(name, args, call_id):
+    return {"role": "assistant", "tool_calls": [{"index": 0, "id": call_id,
             "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}]}
+
+
+def find_tool(messages, call_id):
+    return next((m for m in messages if m.get("role") == "tool" and
+                 m.get("tool_call_id") == call_id), None)
 
 
 class Provider(http.server.BaseHTTPRequestHandler):
@@ -29,21 +38,36 @@ class Provider(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        has_tool = any(row.get("role") == "tool" and row.get("tool_call_id") == "sandbox-fixture"
-                       for row in body.get("messages", []))
+        messages = body.get("messages", [])
         names = {tool.get("function", {}).get("name") for tool in body.get("tools", [])}
-        if not has_tool and "exec_command" in names:
+        interactive = any(row.get("role") == "user" and row.get("content") == INTERACTIVE_MESSAGE
+                          for row in messages)
+        initial = find_tool(messages, "sandbox-fixture")
+        if interactive and not initial and "exec_command" in names:
+            delta = tool_call("exec_command", {
+                "cmd": "printf ready-; /bin/cat; printf /EOF; exit 9",
+                "interactive": True, "yield_time_ms": 250,
+            }, "sandbox-fixture")
+            reason = "tool_calls"
+        elif interactive and initial and not find_tool(messages, "sandbox-eof") and "write_stdin" in names:
+            started = json.loads(initial["content"])
+            delta = tool_call("write_stdin", {
+                "session_id": started["session_id"], "chars": "two words",
+                "eof": True, "yield_time_ms": 3000,
+            }, "sandbox-eof")
+            reason = "tool_calls"
+        elif not interactive and not initial and "exec_command" in names:
             cmd = """set -eu
 test "$(/bin/cat input)" = project-input
 printf from-shell > output
 printf from-scratch > "$TMPDIR/check"
 test "$(/bin/cat "$TMPDIR/check")" = from-scratch
 test -z "${BAMBOO_TEST_HOST_ONLY_MARKER+x}"
-if /bin/cat ../private >/dev/null 2>&1; then exit 41; fi
-if (echo changed > ../private) 2>/dev/null; then exit 42; fi
+if /bin/cat ../private/marker >/dev/null 2>&1; then exit 41; fi
+if (echo changed > ../private/marker) 2>/dev/null; then exit 42; fi
 printf project-boundary-verified
 exit 7"""
-            delta, reason = tool_call("exec_command", {"cmd": cmd}), "tool_calls"
+            delta, reason = tool_call("exec_command", {"cmd": cmd}, "sandbox-fixture"), "tool_calls"
         else:
             delta, reason = {"role": "assistant", "content": "Fixture finished."}, "stop"
         self.send_response(200)
@@ -54,7 +78,7 @@ exit 7"""
         self.wfile.write(("data: " + json.dumps(chunk) + "\n\ndata: [DONE]\n\n").encode())
 
 
-def run(binary, helper):
+def run(binary, helper, expect_unavailable):
     with tempfile.TemporaryDirectory() as temp, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider) as provider:
         threading.Thread(target=provider.serve_forever, daemon=True).start()
         root = Path(temp).resolve()
@@ -64,7 +88,9 @@ def run(binary, helper):
         # Exercise the HTTP API with an explicit static root. A fresh Host would
         # otherwise spend its readiness deadline extracting the embedded frontend.
         (static / "index.html").write_text("<!doctype html><title>Fixture</title>")
-        (root / "private").write_text("host-only")
+        private = root / "private" / "marker"
+        private.parent.mkdir()
+        private.write_text("host-only")
         (project / "input").write_text("project-input")
         config = {"provider": "openai", "features": {"provider_model_ref": True},
                   "providers": {"openai": {"api_key": "local-fixture", "model": "fixture",
@@ -105,16 +131,19 @@ def run(binary, helper):
                             raise RuntimeError("Fixture Host did not become ready")
                         time.sleep(.1)
                 receipts = {}
-                for session, workspace in (("sandbox-allowed", project), ("sandbox-denied", foreign)):
-                    api("chat", {"session_id": session, "message": "Run the local shell boundary fixture.",
+                cases = [("sandbox-allowed", project, BOUNDARY_MESSAGE, "sandbox-fixture"),
+                         ("sandbox-denied", foreign, BOUNDARY_MESSAGE, "sandbox-fixture")]
+                if not expect_unavailable:
+                    cases.append(("sandbox-interactive", project, INTERACTIVE_MESSAGE, "sandbox-eof"))
+                for session, workspace, message, call_id in cases:
+                    api("chat", {"session_id": session, "message": message,
                             "model_ref": {"provider": "openai", "model": "fixture"}, "provider": "openai",
                             "model": "fixture", "permission_mode": "bypass", "workspace_path": str(workspace)})
                     api("execute/" + session, {})
                     deadline = time.monotonic() + 60
                     while time.monotonic() < deadline:
                         messages = api("sessions/" + session + "/history")["messages"]
-                        tool = next((m for m in messages if m.get("role") == "tool" and
-                                     m.get("tool_call_id") == "sandbox-fixture"), None)
+                        tool = find_tool(messages, call_id)
                         final = any(m.get("role") == "assistant" and m.get("content") == "Fixture finished."
                                     for m in messages)
                         if tool and final and not api("sessions/" + session)["session"]["is_running"]:
@@ -122,19 +151,26 @@ def run(binary, helper):
                         time.sleep(.12)
                     else:
                         raise RuntimeError(f"No completed fixture conversation for {session}")
-                    if workspace == project:
+                    if workspace == foreign:
+                        assert "outside the canonical BAMBOO_SHELL_PROJECT_ROOT grant" in tool["content"], tool
+                        assert not (foreign / "output").exists()
+                        receipts[session] = tool["content"]
+                    elif expect_unavailable:
+                        assert "failed its isolation preflight" in tool["content"], tool
+                        assert not (project / "output").exists()
+                        receipts[session] = tool["content"]
+                    else:
                         try:
                             receipt = json.loads(tool["content"])
                         except json.JSONDecodeError as error:
                             raise AssertionError(f'Unexpected native tool response: {tool["content"][:1000]}') from error
-                        assert receipt["exit_code"] == 7 and receipt["output"] == "project-boundary-verified", receipt
-                        assert (project / "output").read_text() == "from-shell"
+                        if session == "sandbox-interactive":
+                            assert receipt["exit_code"] == 9 and "two words/EOF" in receipt["output"], receipt
+                        else:
+                            assert receipt["exit_code"] == 7 and receipt["output"] == "project-boundary-verified", receipt
+                            assert (project / "output").read_text() == "from-shell"
                         receipts[session] = receipt
-                    else:
-                        assert "outside the canonical BAMBOO_SHELL_PROJECT_ROOT grant" in tool["content"], tool
-                        assert not (foreign / "output").exists()
-                        receipts[session] = tool["content"]
-                    assert (root / "private").read_text() == "host-only"
+                    assert private.read_text() == "host-only"
                 print(json.dumps(receipts))
             except Exception:
                 log.flush()
@@ -154,5 +190,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bamboo", type=Path)
     parser.add_argument("policy_helper", type=Path)
+    parser.add_argument("--expect-unavailable", action="store_true",
+                        help="Require sandbox startup to refuse execution for the authorized project")
     arguments = parser.parse_args()
-    run(arguments.bamboo.resolve(strict=True), arguments.policy_helper.resolve(strict=True))
+    run(arguments.bamboo.resolve(strict=True), arguments.policy_helper.resolve(strict=True),
+        arguments.expect_unavailable)

@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { spawnSync } = require("node:child_process");
+const { execFileSync, spawnSync } = require("node:child_process");
 const { test } = require("node:test");
 const { runInNewContext } = require("node:vm");
 const read = file => fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n");
@@ -117,6 +117,58 @@ test("ARM64 frontend failure retains both output streams and fails the job", t =
   assert.equal(result.status, 17, result.stderr);
   assert.equal(fs.readFileSync(path.join(directory, "bamboo-arm64-frontend.log"), "utf8"),
     "frontend test output\nbounded Host failure evidence\n");
+});
+
+test("Linux project shell verification reuses the two required feature jobs", () => {
+  const shards = job(ci, "feature-shards");
+  const amd64 = shards.split("      - name: Verify native Linux x86_64 project shell\n")[1];
+  assert.match(amd64, /^        if: matrix\.shard == 'agent-tests-3' && needs\.validation-source\.outputs\.shell_sandbox == 'true'/);
+  assert.ok(script(amd64).includes('"$CARGO_TARGET_DIR/debug/bamboo" "$RUNNER_TEMP"'));
+  const arm64 = job(ci, "arm64-feature").split("      - name: Verify native Linux ARM64 project shell\n")[1];
+  assert.match(arm64, /^        if: runner\.os == 'Linux' && needs\.validation-source\.outputs\.shell_sandbox == 'true'/);
+  assert.ok(script(arm64).includes('"$CARGO_TARGET_DIR/$BAMBOO_TEST_TARGET/debug/bamboo"'));
+});
+
+test("a single shell dispatch or process owner change selects Linux sandbox verification", t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "bamboo-shell-routing-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const git = (...args) => execFileSync("git", args, { cwd: directory, encoding: "utf8" }).trim();
+  const output = path.join(directory, "result.env");
+  const scope = job(ci, "validation-source").split("      - name: Classify the tested changes\n")[1];
+  git("init", "-q");
+  git("config", "user.name", "Fixture");
+  git("config", "user.email", "fixture@example.invalid");
+  fs.mkdirSync(path.join(directory, "scripts"));
+  fs.copyFileSync("scripts/ci-change-scope.cjs", path.join(directory, "scripts/ci-change-scope.cjs"));
+  git("add", "scripts/ci-change-scope.cjs");
+  git("commit", "-qm", "base");
+  const base = git("rev-parse", "HEAD");
+  const changedFiles = [
+    "crates/engine/bamboo-engine/src/runtime/runner/tool_execution.rs",
+    "crates/engine/bamboo-tools/src/executor.rs",
+    "crates/engine/bamboo-tools/src/local_task_resources.rs",
+    "crates/engine/bamboo-tools/src/local_task_resources/initial.rs",
+    "crates/engine/bamboo-tools/src/tools/project_shell.rs",
+    "crates/engine/bamboo-tools/src/tools/exec_command.rs",
+    "crates/engine/bamboo-tools/src/tools/write_stdin.rs",
+    "crates/engine/bamboo-tools/src/tools/read.rs",
+  ];
+  for (const changed of changedFiles) {
+    git("checkout", "-q", "--detach", base);
+    const file = path.join(directory, changed);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, changed);
+    git("add", changed);
+    git("commit", "-qm", "feature");
+    const merge = git("commit-tree", "HEAD^{tree}", "-p", base, "-p", "HEAD", "-m", "merge");
+    fs.writeFileSync(output, "");
+    const result = spawnSync("bash", ["-c", script(scope)], {
+      cwd: directory, encoding: "utf8",
+      env: { ...process.env, GITHUB_EVENT_NAME: "pull_request", GITHUB_SHA: merge, BASE_SHA: base, GITHUB_OUTPUT: output },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(fs.readFileSync(output, "utf8").includes(`shell_sandbox=${!changed.endsWith("/read.rs")}\n`), changed);
+  }
 });
 
 test("browser matrix executes a complete disjoint file selection and preserves child isolation", () => {

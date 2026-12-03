@@ -30,8 +30,8 @@ const LLM_RETRY_CASES = [
   "dns_explicit_transient_error_remains_retryable",
   "plain_tcp_reset_before_headers_remains_retryable",
 ].map(name => LLM_RETRY_TLS + name).concat(LLM_RETRY_BODY);
-const PROJECT_SHELL_CASES = ["configuration_errors_block_model_commands", "macos_project_shell_uses_real_policy_and_owned_processes"];
-const PROJECT_SHELL_HTTP = ["macos_shell_enforces_the_project_in_real_http_sessions"];
+const PROJECT_SHELL_CASES = ["configuration_errors_block_model_commands", "project_shell_uses_real_policy_and_owned_processes"];
+const PROJECT_SHELL_HTTP = ["shell_enforces_the_project_in_real_http_sessions"];
 const ENGINE_RETRY_PREFIX = "runtime::runner::round_lifecycle::stream_execution::tests::";
 const ENGINE_RETRY_CASES = [
   "body_error_with_overflow_words_must_not_be_recovered_as_model_overflow",
