@@ -1,6 +1,7 @@
 //! Failure-only evidence for the legacy Worker handoff in `ticket_runtime_files`.
 
 use super::Fixture;
+use bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID;
 use bamboo_engine::ticket_runtime::ticket_child_id;
 use serde_json::{json, Value};
 use std::{
@@ -102,25 +103,70 @@ fn operation_evidence(receipt: &Value) -> Value {
     )
 }
 
+fn newest_tool_rows(messages: &[Value]) -> Vec<Value> {
+    messages
+        .iter()
+        .rev()
+        .take(8)
+        .map(|message| {
+            let mut entry = fields(message, &["id", "role", "tool_call_id", "tool_success"]);
+            if let Some(success) = message["metadata"]["success"].as_bool() {
+                entry["lifecycle_success"] = json!(success);
+            }
+            if let Some(calls) = message["tool_calls"].as_array() {
+                entry["tool_calls"] = json!({"count": calls.len(), "sample": calls.iter().take(8).map(|call| {
+                    json!({"id": call["id"], "name": call["function"]["name"]})
+                }).collect::<Vec<_>>()});
+            }
+            if message["role"] == "assistant" && message["content"] == "TICKET_CODE_DONE" {
+                entry["fixture_done_marker"] = json!(true);
+            }
+            entry
+        })
+        .collect()
+}
+
 fn tool_history(history: &Value) -> Value {
     let Some(messages) = history["messages"].as_array() else {
         return unavailable("Session history response contains no message list");
     };
-    let observed = messages.iter().rev().take(8).map(|message| {
-        let mut entry = fields(message, &["id", "role", "tool_call_id", "tool_success"]);
-        if let Some(calls) = message["tool_calls"].as_array() {
-            entry["tool_calls"] = json!({"count": calls.len(), "sample": calls.iter().take(8).map(|call| {
-                json!({"id": call["id"], "name": call["function"]["name"]})
-            }).collect::<Vec<_>>()});
-        }
-        if message["role"] == "assistant" && message["content"] == "TICKET_CODE_DONE" {
-            entry["fixture_done_marker"] = json!(true);
-        }
-        entry
-    }).collect::<Vec<_>>();
     json!({"session_id": history["session_id"], "page_count": messages.len(),
         "total_message_count": history["total_message_count"], "page_truncated": history["truncated"],
-        "newest_first": observed})
+        "newest_first": newest_tool_rows(messages)})
+}
+
+fn worker_tool_history(data: &Path, session_id: &str) -> io::Result<Value> {
+    const WORKER_SESSION_BUDGET: u64 = 256 * 1024;
+    // The fixture selects the built-in process Worker. Its replica can contain
+    // tool exchanges that the Host could not commit.
+    let path = data
+        .join("subagents/bamboo-runtime-logical-v1/sessions")
+        .join(DEFAULT_SUPERVISOR_SESSION_ID)
+        .join("children")
+        .join(session_id)
+        .join("session.json");
+    let mut bytes = Vec::new();
+    File::open(&path)?
+        .take(WORKER_SESSION_BUDGET + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > WORKER_SESSION_BUDGET {
+        return Err(io::Error::other(
+            "Worker Session exceeded the diagnostic budget",
+        ));
+    }
+    let session: Value = serde_json::from_slice(&bytes)?;
+    if session["id"] != session_id || session["parent_session_id"] != DEFAULT_SUPERVISOR_SESSION_ID
+    {
+        return Err(io::Error::other("Worker Session does not match Work B"));
+    }
+    let messages = session["messages"]
+        .as_array()
+        .ok_or_else(|| io::Error::other("Worker Session has no message list"))?;
+    Ok(json!({
+        "session_id": session_id,
+        "message_count": messages.len(),
+        "newest_first": newest_tool_rows(messages),
+    }))
 }
 
 fn bounded(text: &str, limit: usize) -> String {
@@ -301,6 +347,13 @@ pub(super) async fn timeout_evidence(
     let history = history
         .map(|value| tool_history(&value))
         .unwrap_or_else(unavailable);
+    let worker_history = session_id.as_deref().map_or_else(
+        || unavailable("B dispatch key absent"),
+        |id| {
+            worker_tool_history(&fixture.data, id)
+                .unwrap_or_else(|error| unavailable(error.to_string()))
+        },
+    );
     [
         report_line(
             "B dispatch response",
@@ -331,8 +384,57 @@ pub(super) async fn timeout_evidence(
             "B Session persisted tool history queried after deadline",
             &history,
         ),
+        report_line(
+            "B Worker replica tool history read after deadline",
+            &worker_history,
+        ),
     ]
     .join("\n")
+}
+
+#[test]
+fn timeout_history_reads_only_the_matching_worker_replica() {
+    let data = tempfile::tempdir().unwrap();
+    let session_id = ticket_child_id("fixture-work-b");
+    let directory = data
+        .path()
+        .join("subagents/bamboo-runtime-logical-v1/sessions")
+        .join(DEFAULT_SUPERVISOR_SESSION_ID)
+        .join("children")
+        .join(&session_id);
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("session.json");
+    let mut replica = json!({
+        "id": session_id,
+        "parent_session_id": DEFAULT_SUPERVISOR_SESSION_ID,
+        "messages": [
+            {"role": "user", "content": "fixture prompt"},
+            {"role": "tool", "tool_call_id": "code-write", "tool_success": false,
+                "metadata": {"success": true}, "content": "fixture tool payload"}
+        ],
+    });
+    std::fs::write(&path, serde_json::to_vec(&replica).unwrap()).unwrap();
+    let observed = worker_tool_history(data.path(), &session_id).unwrap();
+    assert_eq!(observed["message_count"], 2);
+    assert_eq!(observed["newest_first"][0]["tool_call_id"], "code-write");
+    assert_eq!(observed["newest_first"][0]["tool_success"], false);
+    assert_eq!(observed["newest_first"][0]["lifecycle_success"], true);
+    assert!(!observed.to_string().contains("fixture prompt"));
+    assert!(!observed.to_string().contains("fixture tool payload"));
+
+    replica["id"] = json!("other-work");
+    std::fs::write(&path, serde_json::to_vec(&replica).unwrap()).unwrap();
+    assert!(worker_tool_history(data.path(), &session_id)
+        .unwrap_err()
+        .to_string()
+        .contains("does not match"));
+
+    let file = File::create(path).unwrap();
+    file.set_len(256 * 1024 + 1).unwrap();
+    assert!(worker_tool_history(data.path(), &session_id)
+        .unwrap_err()
+        .to_string()
+        .contains("diagnostic budget"));
 }
 
 #[test]
