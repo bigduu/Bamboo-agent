@@ -13,9 +13,9 @@ mod model_routing_tests;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock as StdRwLock};
+use std::sync::{Arc, OnceLock, RwLock as StdRwLock};
 use std::time::Duration;
-use tokio::sync::{broadcast, RwLock};
+use tokio::sync::{broadcast, mpsc, RwLock};
 
 use serde_json::json;
 use uuid::Uuid;
@@ -417,6 +417,7 @@ impl ToolExecutor for NoopToolExecutor {
 #[derive(Default)]
 struct RecordingActivation {
     calls: AtomicUsize,
+    target_observer: OnceLock<mpsc::UnboundedSender<String>>,
     failures_remaining: AtomicUsize,
     delegate: StdRwLock<Option<Arc<dyn SessionActivationPort>>>,
     forced_disposition: StdRwLock<Option<SessionActivationDisposition>>,
@@ -447,6 +448,9 @@ impl SessionActivationPort for RecordingActivation {
         inbox_generation: u64,
     ) -> Result<SessionActivationDisposition, SessionActivationError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(observer) = self.target_observer.get() {
+            let _ = observer.send(target_session_id.to_owned());
+        }
         if self.pause_next.swap(false, Ordering::SeqCst) {
             self.activation_entered.notify_one();
             self.release_activation.notified().await;
@@ -6241,6 +6245,12 @@ async fn child_steering_cannot_publish_to_a_successor_generation() {
     use super::child_session_adapter::ChildSteeringTestBoundary;
 
     let harness = build_running_child_harness().await;
+    let (record_target, mut activation_targets) = mpsc::unbounded_channel();
+    harness
+        .activation
+        .target_observer
+        .set(record_target)
+        .unwrap();
     let stop = install_interruptible_child(&harness).await;
     let (entered, release) = harness
         .adapter
@@ -6257,6 +6267,7 @@ async fn child_steering_cannot_publish_to_a_successor_generation() {
         .await
         .unwrap();
     stop.await.unwrap();
+    let stopped_generation = harness.child().await.child_launch_generation();
     // Use the normal tool path to admit a newer generation while the old
     // operation has a durable stop but has never published to the Inbox.
     invoke_completed(
@@ -6264,12 +6275,31 @@ async fn child_steering_cannot_publish_to_a_successor_generation() {
         json!({"action":"run", "child_session_id":harness.child_session_id, "reset_to_last_user":false}),
         subagent_test_ctx(&harness.parent_session_id, "independent-run"),
     ).await.unwrap();
+    // Let the successor's legitimate Parent notification reach the shared
+    // activation port while the old steering is still paused.
+    let first_target =
+        tokio::time::timeout(Duration::from_secs(10), activation_targets.recv()).await;
     release.notify_one();
+    assert_eq!(
+        first_target
+            .expect("the successor must notify its parent on completion")
+            .as_deref(),
+        Some(harness.parent_session_id.as_str())
+    );
+    assert_eq!(
+        harness.child().await.child_launch_generation(),
+        stopped_generation + 1
+    );
     let result = owner.await.unwrap().unwrap();
     assert_eq!(result["status"], "steering_failed");
     assert_eq!(result["reason"], "target_changed");
     assert_eq!(harness.inbox_generation().await, 0);
-    assert_eq!(harness.activation.calls.load(Ordering::SeqCst), 0);
+    while let Ok(target) = activation_targets.try_recv() {
+        assert_ne!(
+            target, harness.child_session_id,
+            "stale steering activated the Child"
+        );
+    }
 }
 
 #[tokio::test]
