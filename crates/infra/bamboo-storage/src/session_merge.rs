@@ -2041,7 +2041,7 @@ impl LockedSessionStore {
             return Ok((latest, 0));
         }
         let count = pending.len();
-        register_pending(&mut latest, pending, policy)?;
+        register_pending(&mut latest, pending, policy, check_terminal)?;
         self.save_runtime_state_rebasing_task_conflicts(&mut latest)
             .await?;
         publish(&latest);
