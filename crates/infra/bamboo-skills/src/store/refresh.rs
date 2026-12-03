@@ -31,6 +31,9 @@ impl Observation {
         self.roots == roots
     }
     pub async fn start(roots: Vec<PathBuf>, plugins: PathBuf) -> Option<Arc<Self>> {
+        if !cfg!(unix) {
+            return None;
+        }
         tokio::task::spawn_blocking(move || {
             let inputs = Inputs::capture(&roots, &plugins)?;
             #[cfg(target_os = "macos")]
@@ -381,11 +384,12 @@ mod tests {
         assert_eq!(store.get_skill("gamma").await.unwrap().description, "third");
     }
     #[tokio::test]
-    async fn an_edit_during_partial_refresh_forces_a_fresh_publication() {
+    async fn a_rewrite_and_removal_during_partial_refresh_publish_the_surviving_skills() {
         let temp = tempdir().unwrap();
         let root = temp.path().join("skills");
         write(&root, "alpha", "first");
         write(&root, "beta", "other");
+        write(&root, "gamma", "removed");
         let store = SkillStore::new(SkillStoreConfig {
             skills_dir: root.clone(),
             ..Default::default()
@@ -397,8 +401,13 @@ mod tests {
         #[cfg(not(target_os = "macos"))]
         tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
         let source = root.clone();
-        store.set_source_snapshot_hook(move || write(&source, "beta", "newer"));
+        store.set_source_snapshot_hook(move || {
+            write(&source, "beta", "newer");
+            fs::remove_file(source.join("gamma/SKILL.md")).unwrap();
+        });
         store.refresh_current().await.unwrap();
+        assert_eq!(store.get_skill("alpha").await.unwrap().description, "later");
         assert_eq!(store.get_skill("beta").await.unwrap().description, "newer");
+        assert!(store.get_skill("gamma").await.is_err());
     }
 }

@@ -289,6 +289,8 @@ struct ProgressiveSources {
     packages: HashMap<SkillId, (SourceBinding, SkillResourceSnapshot)>,
     budget: Arc<RetainedResourceBudget>,
     limit: usize,
+    // Drop the retained resource maps before releasing their publication charge.
+    _publication: tokio::sync::OwnedRwLockReadGuard<PublicationLease>,
 }
 
 static SKILL_PROBE_WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
@@ -349,6 +351,17 @@ struct RetainedResourceBudget {
     scoped_admission: Arc<RwLock<()>>,
     publication_revision: AtomicU64,
     instruction_revisions: Mutex<HashMap<[u8; 32], Weak<u64>>>,
+}
+
+struct PublicationLease {
+    budget: Arc<RetainedResourceBudget>,
+    store_token: u64,
+}
+
+impl Drop for PublicationLease {
+    fn drop(&mut self) {
+        self.budget.release_publication(self.store_token);
+    }
 }
 
 impl RetainedResourceBudget {
@@ -845,11 +858,11 @@ async fn snapshot_skill_resources(
             .contains(root)
             .then(|| previous.bundle(entry, root))
             .flatten()
-            .filter(|(old, _, _)| old.status == WorkflowStatus::Valid);
-        let captured = if let Some((_, definition, resources)) = unchanged {
-            let header_bytes = tokio::fs::metadata(root.join("SKILL.md")).await?.len() as usize;
+            .filter(|(old, _, _)| old.status == WorkflowStatus::Valid)
+            .zip(captures.get(&skill_id));
+        let captured = if let Some(((_, definition, resources), capture)) = unchanged {
             let bytes = definition_bytes(Some(definition))
-                .saturating_add(header_bytes)
+                .saturating_add(capture.main_bytes)
                 .saturating_add(resources.values().map(|v| v.len()).sum());
             Some(Ok((resources.clone(), bytes)))
         } else if entry.status == WorkflowStatus::Valid {
@@ -1413,7 +1426,7 @@ fn sync_catalog_watch_registrations<W: notify::Watcher>(
 pub struct SkillStore {
     store_token: u64,
     /// Serializes publication and observation of the correlated snapshot maps below.
-    snapshot_publish_lock: Arc<RwLock<()>>,
+    snapshot_publish_lock: Arc<RwLock<PublicationLease>>,
     /// In-memory cache of loaded skills, keyed by skill ID.
     skills: RwLock<HashMap<SkillId, SkillDefinition>>,
     /// Root directory of each loaded skill (keyed by skill ID).
@@ -1699,9 +1712,13 @@ impl SkillStore {
         let (processed_watcher_batches, _) = tokio::sync::broadcast::channel(128);
         #[cfg(test)]
         let (watcher_test_state, _) = tokio::sync::watch::channel(SkillWatcherTestState::default());
+        let store_token = NEXT_SKILL_STORE_TOKEN.fetch_add(1, Ordering::Relaxed);
         Self {
-            store_token: NEXT_SKILL_STORE_TOKEN.fetch_add(1, Ordering::Relaxed),
-            snapshot_publish_lock: Arc::new(RwLock::new(())),
+            store_token,
+            snapshot_publish_lock: Arc::new(RwLock::new(PublicationLease {
+                budget: retained_budget.clone(),
+                store_token,
+            })),
             skills: RwLock::new(HashMap::new()),
             skill_roots: RwLock::new(HashMap::new()),
             skill_resources: RwLock::new(HashMap::new()),
@@ -2161,25 +2178,27 @@ impl SkillStore {
         }
         // Retain only previously admitted captures. Policy byte Arcs belong to the
         // same publication. The bound limits extra metadata held by this shortcut.
-        let mut remaining = 512usize * 1024;
-        for (id, capture) in &winner_captures {
-            if winners.len() >= 128 {
-                break;
-            }
-            if resolved_sources.contains_key(id) {
-                let weight = definition_bytes(resolved_skills.get(id))
-                    + capture
-                        .policies
-                        .values()
-                        .map(|bytes| bytes.len())
-                        .sum::<usize>()
-                    + 256;
-                if let Some(rest) = remaining.checked_sub(weight) {
-                    winners.insert(
-                        capture.binding.candidate_key(),
-                        (id.clone(), capture.clone()),
-                    );
-                    remaining = rest;
+        if observed.is_some() {
+            let mut remaining = 512usize * 1024;
+            for (id, capture) in &winner_captures {
+                if winners.len() >= 128 {
+                    break;
+                }
+                if resolved_sources.contains_key(id) {
+                    let weight = definition_bytes(resolved_skills.get(id))
+                        + capture
+                            .policies
+                            .values()
+                            .map(|bytes| bytes.len())
+                            .sum::<usize>()
+                        + 256;
+                    if let Some(rest) = remaining.checked_sub(weight) {
+                        winners.insert(
+                            capture.binding.candidate_key(),
+                            (id.clone(), capture.clone()),
+                        );
+                        remaining = rest;
+                    }
                 }
             }
         }
@@ -2753,6 +2772,7 @@ impl SkillStore {
             packages: probes,
             budget: store.retained_budget.clone(),
             limit: store.snapshot_limits.max_file_bytes,
+            _publication: publication,
         };
         let token = store.store_token;
         let revision = catalog.revision;
@@ -2764,7 +2784,6 @@ impl SkillStore {
         // Cancellation of the async caller cannot release its authority or charges early.
         tokio::task::spawn_blocking(move || {
             let _worker = worker;
-            let _publication = publication;
             for entry in &metadata {
                 let (binding, auxiliary) = &sources.packages[&entry.package];
                 binding
@@ -5129,12 +5148,6 @@ impl SkillStore {
         }
 
         Ok(chunks.join("\n\n"))
-    }
-}
-
-impl Drop for SkillStore {
-    fn drop(&mut self) {
-        self.retained_budget.release_publication(self.store_token);
     }
 }
 
@@ -8449,6 +8462,120 @@ Use this skill for testing.
                 .prompt,
             "prompt N+1"
         );
+    }
+
+    #[tokio::test]
+    async fn publication_without_a_cache_observation_keeps_no_reuse_candidates() {
+        let dir = tempfile::tempdir().unwrap();
+        let skills = dir.path().join("skills");
+        write_skill(&skills, "available", "available", "Body")
+            .await
+            .unwrap();
+        let store = SkillStore::new(SkillStoreConfig {
+            skills_dir: skills,
+            ..Default::default()
+        });
+        let mut winners = super::refresh::Winners::new();
+        let _reload = store.reload_lock.lock().await;
+        assert_eq!(
+            store
+                .prepare_publication(
+                    Some(&store),
+                    &super::refresh::Reusable::new(),
+                    None,
+                    &mut winners
+                )
+                .await
+                .unwrap(),
+            Some(1)
+        );
+        assert!(winners.is_empty());
+        assert!(store.get_skill("available").await.is_ok());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn reclaimed_scope_keeps_its_publication_charge_while_a_cancelled_probe_finishes() {
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let global = dir.path().join("skills");
+        let skill = write_skill(
+            &workspace.join(".bamboo/skills"),
+            "reading",
+            "Reading",
+            "Body",
+        )
+        .await
+        .unwrap();
+        fs::write(skill.join("data.bin"), vec![b'x'; 4096])
+            .await
+            .unwrap();
+        let mut manager = SkillStore::new(SkillStoreConfig {
+            skills_dir: global.clone(),
+            ..Default::default()
+        });
+        // Install the real scoped publication without a native watcher racing reclamation.
+        let scoped = manager.new_scoped_store(
+            SkillStoreConfig {
+                skills_dir: global.clone(),
+                project_dir: Some(workspace.clone()),
+                active_mode: None,
+            },
+            None,
+            Some(workspace.clone()),
+        );
+        {
+            let _admission = manager.retained_budget.scoped_admission.write().await;
+            manager.load_scoped_store(&scoped).await.unwrap();
+            manager
+                .scoped_stores
+                .write()
+                .await
+                .workspaces
+                .insert(workspace, scoped.clone());
+        }
+        let weak = Arc::downgrade(&scoped);
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        scoped.set_projection_hook(move || {
+            ready.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        let reader = tokio::spawn(async move {
+            let access = crate::progressive::SkillCatalogEligibility {
+                ceiling: None,
+                explicit: Default::default(),
+                disabled: Default::default(),
+                deny_all: false,
+            };
+            scoped.progressive_catalog_for_mode(None, &access).await
+        });
+        started.await.unwrap();
+        let charged = manager.retained_budget.retained_bytes();
+        assert!(charged >= 4096);
+        reader.abort();
+        assert!(reader.await.unwrap_err().is_cancelled());
+        assert!(manager.reclaim_one_scoped_store().await);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(manager.retained_budget.retained_bytes(), charged);
+        manager.snapshot_limits.max_retained_bytes = charged;
+        write_skill(&global, "other", "Other", "Body")
+            .await
+            .unwrap();
+        assert!(matches!(
+            manager.reload().await,
+            Err(crate::SkillError::PublicationBudgetExceeded { .. })
+        ));
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while manager.retained_budget.retained_bytes() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(manager.reload().await.unwrap(), 1);
     }
 
     #[tokio::test]

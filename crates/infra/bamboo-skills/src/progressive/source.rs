@@ -476,6 +476,7 @@ impl SourcePool {
             })
             .collect();
         Ok(CapturedSkill {
+            main_bytes: main.len(),
             main,
             metadata,
             policies,
@@ -805,6 +806,8 @@ impl SourceBinding {
 
 #[derive(Debug)]
 pub(crate) struct CapturedSkill {
+    /// Raw header length survives moving the validated header into the parser.
+    pub main_bytes: usize,
     pub main: String,
     pub metadata: BundleMetadata,
     pub policies: HashMap<String, Arc<Vec<u8>>>,
