@@ -288,6 +288,47 @@ printf passed; printf stderr >&2; exit 7"#,
     assert!(eof["output"].as_str().unwrap().contains("two words/EOF"));
     assert!(!scratch.parent().unwrap().exists());
 
+    // The Host temporarily replaces this fixture's scratch directory with a
+    // regular file so that removing the directory deterministically fails.
+    let cleanup_scope = bamboo_tools::LocalTaskResources::new_for_ordinary_root(
+        OWNER,
+        "scratch-error",
+        chrono::Utc::now(),
+    );
+    let pending = cleanup_scope
+        .scope(call(
+            &exec,
+            OWNER,
+            "exec_command",
+            json!({"cmd": r#"printf '%s' "$TMPDIR" > cleanup-scratch; /bin/cat"#,
+               "interactive": true, "yield_time_ms": 250}),
+        ))
+        .await
+        .unwrap();
+    let id = pending["session_id"].as_str().unwrap();
+    let scratch = PathBuf::from(fs::read_to_string(root.join("cleanup-scratch")).unwrap());
+    let task_dir = scratch.parent().unwrap();
+    let retained = root.parent().unwrap().join("retained-scratch");
+    fs::rename(task_dir, &retained).unwrap();
+    fs::write(task_dir, "host fixture").unwrap();
+    let outcome = stop_owned_background_exec(OWNER, id).await;
+    fs::remove_file(task_dir).unwrap();
+    assert_eq!(outcome, BackgroundExecStopOutcome::Unconfirmed);
+    let terminal = call(&exec, OWNER, "write_stdin", json!({"session_id":id}))
+        .await
+        .unwrap();
+    assert_eq!(terminal["status"], "error", "{terminal}");
+    assert!(terminal["error"]
+        .as_str()
+        .unwrap()
+        .contains("Shell scratch cleanup failed"));
+    assert!(cleanup_scope
+        .close_and_drain()
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("Shell scratch cleanup failed"));
+
     async fn wait_for(check: impl Fn() -> bool) {
         tokio::time::timeout(Duration::from_secs(10), async {
             while !check() {

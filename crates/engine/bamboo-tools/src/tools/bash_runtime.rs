@@ -603,9 +603,11 @@ fn spawn_completion_poll(
             }
             Ok(status)
         });
-        let waited = wait_result.is_ok();
-        let wait_error = wait_result.as_ref().err().map(ToString::to_string);
-        let (status_str, exit_code_value) = match wait_result {
+        let mut cleanup_error = wait_result
+            .as_ref()
+            .err()
+            .map(|error| format!("Shell wait failed: {error}"));
+        let (mut status_str, exit_code_value) = match wait_result {
             Ok(status) => {
                 let code = status.code();
                 // `code.is_none()` ⇒ terminated by signal (our SIGKILL, or an
@@ -622,18 +624,34 @@ fn spawn_completion_poll(
             Err(_) => ("error", None),
         };
         if let Some((state, stdin)) = &polled {
-            if let Some(error) = wait_error {
-                state
-                    .record_cleanup_error(format!("Shell wait failed: {error}"))
-                    .await;
-            }
             // Publish terminal status only after both streams reach EOF. The
             // model must not receive a final marker before the last output.
             // A legacy shell may exit while a descendant still holds its pipes
             // open. Stop capture cooperatively after a bounded grace period,
             // then join the same futures so no pump is detached or abandoned.
             drain_polled_capture(&mut pump_handles, state).await;
-            drop(project_resources);
+            if let Some((scratch, private_owner)) = project_resources {
+                // Removing a command's scratch tree is blocking filesystem IO.
+                // Retain its process owner until this last cleanup is observed.
+                let closed = tokio::task::spawn_blocking(move || scratch.close())
+                    .await
+                    .map_err(std::io::Error::other)
+                    .flatten();
+                if let Err(error) = closed {
+                    let message = format!("Shell scratch cleanup failed: {error}");
+                    if let Some(owner) = private_owner.or_else(LocalTaskResources::current) {
+                        owner.record_unconfirmed(message.clone());
+                    }
+                    cleanup_error = Some(match cleanup_error {
+                        Some(previous) => format!("{previous}. {message}"),
+                        None => message,
+                    });
+                }
+            }
+            if let Some(error) = cleanup_error {
+                status_str = "error";
+                state.record_cleanup_error(error).await;
+            }
             state.finish(status_str, exit_code_value).await;
             stdin.lock().await.take();
         }
@@ -700,7 +718,7 @@ fn spawn_completion_poll(
 
         if polled.is_some() {
             let cancelled = initial_cancelled.load(Ordering::Acquire);
-            if cancelled && waited {
+            if cancelled && status_str != "error" {
                 // Notification is not proof; discard only after real cleanup.
                 let _ = remove_shell(&session_id_for_gc);
             } else {

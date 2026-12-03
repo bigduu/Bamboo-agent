@@ -912,9 +912,11 @@ SDKs, Homebrew tools and shared caches need their own verified access policy.
 Bamboo checks sandbox enforcement before executing command text. An invalid
 setting, missing binding or helper, unsupported platform, or failed preflight
 returns a tool error. Interactive input, EOF, output retention and stop use the
-existing per-session command handle. File tools, plugins, browsers and external
-agent executors have their own permission boundaries. This source integration
-requires a separately built helper. [Pinned Codex policy source](https://github.com/openai/codex/tree/a956835d020762cb2b570053af06f643a11c0ecc/codex-rs/sandboxing).
+existing per-session command handle. A stop confirms cleanup after process-group
+reaping and private directory removal. A removal failure is reported in the
+terminal tool result and leaves cleanup unconfirmed. File tools, plugins,
+browsers and external agent executors have their own permission boundaries.
+This source integration requires a separately built helper. [Pinned Codex policy source](https://github.com/openai/codex/tree/a956835d020762cb2b570053af06f643a11c0ecc/codex-rs/sandboxing).
 
 To exercise a real Host, a loopback provider and persisted tool history, run
 `python3 scripts/macos-shell-sandbox/verify-server.py /path/to/bamboo /path/to/bamboo-shell-policy`.
