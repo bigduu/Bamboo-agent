@@ -72,13 +72,18 @@ pub(crate) fn register_pending(
     latest: &mut Session,
     pending: Vec<(String, Option<String>)>,
     policy: ChildWaitPolicy,
+    explicit_wait: bool,
 ) -> io::Result<()> {
     let mut state = runtime(latest);
     let mut wait = state
         .waiting_for_children
         .take()
         .unwrap_or_else(|| WaitingForChildrenState::for_children(Vec::new(), policy, Utc::now()));
-    wait.wait_for = policy;
+    // Pre-launch arms add children to the live wait. Only an explicit wait
+    // chooses a new release condition for a group that already exists.
+    if explicit_wait {
+        wait.wait_for = policy;
+    }
     for (id, tag) in pending {
         wait.child_session_ids.push(id);
         if wait.registered_by_tool_call_id.is_none() {
@@ -465,7 +470,7 @@ impl SessionStoreV2 {
             return Ok((latest, 0));
         }
         let count = pending.len();
-        register_pending(&mut latest, pending, policy)?;
+        register_pending(&mut latest, pending, policy, check_terminal)?;
         let rel = Self::default_writer_rel_path(&latest)?;
         self.save_runtime_state_after_lock(&latest, &rel, started, &guards, None, None)
             .await?;

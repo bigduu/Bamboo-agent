@@ -1088,9 +1088,128 @@ async fn explicit_terminal_wait_completes_but_a_new_launch_still_arms() {
             "a new launch must arm before enqueue despite its predecessor's terminal status",
         );
         assert_eq!(wait.child_session_ids, vec![child.id]);
+        assert_eq!(wait.wait_for, ChildWaitPolicy::All);
         assert_eq!(
             wait.registered_by_tool_call_id.as_deref(),
             Some("new-launch-arm")
         );
+    }
+}
+
+#[tokio::test]
+async fn send_message_retry_preserves_explicit_any_wait_until_first_child_finishes() {
+    let h = build_test_harness_with_storage(None, None, true).await;
+    seed_pending_children(&h).await;
+    let registered = invoke_completed(
+        &h.tool,
+        json!({
+            "action": "wait",
+            "child_session_ids": [h.child_session_id, "proof-child-b"],
+            "wait_for": "any",
+        }),
+        subagent_test_ctx(&h.parent_session_id, "wait-on-either"),
+    )
+    .await
+    .unwrap();
+    let registered: serde_json::Value = serde_json::from_str(&registered.result).unwrap();
+    assert_eq!(registered["status"], "waiting");
+    let parent = settled_views(&h, "explicit wait for either child").await;
+    let original = waiting(&parent).unwrap();
+    assert_eq!(original.wait_for, ChildWaitPolicy::Any);
+    assert_eq!(original.child_session_ids.len(), 2);
+    assert_eq!(
+        original.registered_by_tool_call_id.as_deref(),
+        Some("wait-on-either")
+    );
+
+    let args = json!({
+        "action": "send_message",
+        "child_session_id": h.child_session_id,
+        "message": "Continue the draft",
+    });
+    let send_ctx = || subagent_test_ctx(&h.parent_session_id, "send-follow-up");
+    h.activation.fail_next();
+    let first = invoke_completed(&h.tool, args.clone(), send_ctx())
+        .await
+        .unwrap();
+    let first: serde_json::Value = serde_json::from_str(&first.result).unwrap();
+    assert_eq!(first["status"], "activation_pending");
+    assert!(first["message_id"].is_string());
+    assert_eq!(first["inbox_generation"], 1);
+    let pending_parent = settled_views(&h, "pending child activation").await;
+
+    h.activation
+        .force_disposition(SessionActivationDisposition::ActivationReserved);
+    let retry = invoke_completed(&h.tool, args, send_ctx()).await.unwrap();
+    let retry: serde_json::Value = serde_json::from_str(&retry.result).unwrap();
+    assert_eq!(retry["status"], "queued");
+    assert_eq!(retry["message_id"], first["message_id"]);
+    assert_eq!(retry["inbox_generation"], 1);
+    let queued_parent = settled_views(&h, "exact child delivery retry").await;
+
+    let coordinator =
+        coordinator_with_storage(&h, h.storage.clone(), h.adapter.persistence.clone()).await;
+    coordinator
+        .on_child_completed(sealed_completion(&h).await)
+        .await;
+    let completed_parent = settled_views(&h, "first of two children finished").await;
+    assert!(
+        waiting(&completed_parent).is_none(),
+        "the first completion must release an explicit Any wait"
+    );
+    assert_eq!(waiting(&pending_parent), Some(original));
+    assert_eq!(waiting(&queued_parent), Some(original));
+}
+
+#[tokio::test]
+async fn prelaunch_adds_sibling_without_replacing_policy_and_explicit_wait_can_change_it() {
+    for use_v2 in [false, true] {
+        let h = build_test_harness_with_storage(None, None, use_v2).await;
+        seed_pending_children(&h).await;
+        let a = std::slice::from_ref(&h.child_session_id);
+        register(
+            &h.adapter,
+            &h.parent_session_id,
+            a,
+            ChildWaitPolicy::FirstError,
+            "wait-first-error",
+        )
+        .await;
+        h.adapter
+            .register_parent_wait_for_child(&h.parent_session_id, "proof-child-b", Some("launch-b"))
+            .await
+            .unwrap();
+        let parent = h
+            .storage
+            .load_session(&h.parent_session_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let wait = waiting(&parent).unwrap();
+        assert_eq!(wait.wait_for, ChildWaitPolicy::FirstError);
+        assert_eq!(
+            wait.child_session_ids,
+            [h.child_session_id.as_str(), "proof-child-b"]
+        );
+        assert_eq!(
+            wait.registered_by_tool_call_id.as_deref(),
+            Some("wait-first-error")
+        );
+
+        register(
+            &h.adapter,
+            &h.parent_session_id,
+            &wait.child_session_ids,
+            ChildWaitPolicy::All,
+            "wait-for-all",
+        )
+        .await;
+        let parent = h
+            .storage
+            .load_session(&h.parent_session_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(waiting(&parent).unwrap().wait_for, ChildWaitPolicy::All);
     }
 }
