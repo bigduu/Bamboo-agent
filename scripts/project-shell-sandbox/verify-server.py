@@ -63,8 +63,8 @@ printf from-shell > output
 printf from-scratch > "$TMPDIR/check"
 test "$(/bin/cat "$TMPDIR/check")" = from-scratch
 test -z "${BAMBOO_TEST_HOST_ONLY_MARKER+x}"
-if /bin/cat ../private >/dev/null 2>&1; then exit 41; fi
-if (echo changed > ../private) 2>/dev/null; then exit 42; fi
+if /bin/cat ../private/marker >/dev/null 2>&1; then exit 41; fi
+if (echo changed > ../private/marker) 2>/dev/null; then exit 42; fi
 printf project-boundary-verified
 exit 7"""
             delta, reason = tool_call("exec_command", {"cmd": cmd}, "sandbox-fixture"), "tool_calls"
@@ -88,7 +88,9 @@ def run(binary, helper, expect_unavailable):
         # Exercise the HTTP API with an explicit static root. A fresh Host would
         # otherwise spend its readiness deadline extracting the embedded frontend.
         (static / "index.html").write_text("<!doctype html><title>Fixture</title>")
-        (root / "private").write_text("host-only")
+        private = root / "private" / "marker"
+        private.parent.mkdir()
+        private.write_text("host-only")
         (project / "input").write_text("project-input")
         config = {"provider": "openai", "features": {"provider_model_ref": True},
                   "providers": {"openai": {"api_key": "local-fixture", "model": "fixture",
@@ -168,7 +170,7 @@ def run(binary, helper, expect_unavailable):
                             assert receipt["exit_code"] == 7 and receipt["output"] == "project-boundary-verified", receipt
                             assert (project / "output").read_text() == "from-shell"
                         receipts[session] = receipt
-                    assert (root / "private").read_text() == "host-only"
+                    assert private.read_text() == "host-only"
                 print(json.dumps(receipts))
             except Exception:
                 log.flush()
