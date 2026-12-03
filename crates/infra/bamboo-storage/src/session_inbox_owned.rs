@@ -15,10 +15,12 @@ const DEAD_LETTER_DIR: &str = "dead";
 const MAX_EXPLICIT_FAILURES: u32 = 3;
 const ROOT_INPUT_LEASE: chrono::Duration = chrono::Duration::seconds(5);
 
-#[derive(Clone, Copy)]
 pub(super) enum LeaseTiming<'a> {
     Absolute(&'a SessionInboxLeaseRequest),
-    RootInput(&'a SessionInboxConsumerId),
+    RootInput {
+        consumer: &'a SessionInboxConsumerId,
+        selected: &'a mut Option<SessionInboxReceipt>,
+    },
 }
 
 pub(super) fn lease_job_error(
@@ -1439,9 +1441,9 @@ impl FileSessionInbox {
                 "Child Inbox run differs from its execution capability",
             ));
         }
-        let absolute = match timing {
-            LeaseTiming::Absolute(request) => Some((request, request.expires_at()?)),
-            LeaseTiming::RootInput(_) => None,
+        let absolute = match &timing {
+            LeaseTiming::Absolute(request) => Some((*request, request.expires_at()?)),
+            LeaseTiming::RootInput { .. } => None,
         };
         #[cfg(test)]
         let _scope_drop = ScopeDrop(self.owned_scope_drop.clone());
@@ -1478,13 +1480,16 @@ impl FileSessionInbox {
         if entries.is_empty() {
             return Ok(Vec::new());
         }
-        let request = match timing {
-            LeaseTiming::Absolute(_) => absolute_request.expect("validated absolute lease"),
-            LeaseTiming::RootInput(consumer) => {
+        let (request, mut selected) = match timing {
+            LeaseTiming::Absolute(_) => (absolute_request.expect("validated absolute lease"), None),
+            LeaseTiming::RootInput { consumer, selected } => {
                 // All canonical writer and Inbox guards, including the
                 // cross-process lock, are held before the lease clock starts.
-                self.root_input_lease_request(&dir, &filesystem, consumer)
-                    .await?
+                (
+                    self.root_input_lease_request(&dir, &filesystem, consumer)
+                        .await?,
+                    receipt.is_none().then_some(selected),
+                )
             }
         };
         let expires_at = request.expires_at()?;
@@ -1667,6 +1672,12 @@ impl FileSessionInbox {
             };
             let name = Self::owned_name(generation, &lease.token);
             let canonical = dir.join("cur").join(&name);
+            if let Some(selected) = selected.as_deref_mut() {
+                *selected = Some(SessionInboxReceipt {
+                    id: envelope.id,
+                    generation,
+                });
+            }
             let lease_filesystem =
                 self.root_lease_filesystem(filesystem.clone(), lease.token.expires_at)?;
             // The unknown kind first fences an old already-held ACK at the
@@ -1678,6 +1689,12 @@ impl FileSessionInbox {
                 return Err(invalid("injected Inbox lease rename failure"));
             }
             if path != canonical {
+                #[cfg(feature = "test-utils")]
+                self.wait_for_root_lease_expiry_for_testing(
+                    Some(&lease),
+                    RootLeasePhase::ClaimMove,
+                )
+                .await;
                 if tokio::fs::try_exists(&canonical)
                     .await
                     .map_err(|error| SessionInboxError::Storage(error.to_string()))?

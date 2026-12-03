@@ -661,6 +661,105 @@ async fn ordinary_root_input_lease_starts_after_waiting_for_the_writer() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordinary_root_recovers_selected_input_when_its_initial_transport_lease_expires() {
+    check_initial_claim_after_expiry(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordinary_root_keeps_a_missing_selected_input_unresolved_with_a_neighbor_pending() {
+    check_initial_claim_after_expiry(true).await;
+}
+
+async fn check_initial_claim_after_expiry(remove_selected_before_retry: bool) {
+    let f = Fixture::new(LeaseDuration::seconds(60)).await;
+    let neighbor = SessionMessageEnvelope::user_input(ROOT, "next ordinary input");
+    let next = f
+        .raw
+        .deliver_with_activation_intent(
+            &neighbor,
+            SessionActivationPolicy::InterruptSpecificWait,
+            None,
+        )
+        .await
+        .unwrap();
+    let observed = Arc::new(StdMutex::new(None::<(PathBuf, DateTime<Utc>)>));
+    let expired = observed.clone();
+    let unavailable = f._temp.path().join("unavailable-transport");
+    let parked = unavailable.clone();
+    let inbox = f
+        .raw
+        .with_owned_filesystem_hook_for_test(Arc::new(move |operation, path| {
+            if remove_selected_before_retry && operation == "acquire" {
+                if let Some((selected, _)) = expired.lock().unwrap().as_ref() {
+                    // Model the originally selected transport disappearing between
+                    // guarded attempts. The neighboring queue entry stays intact.
+                    std::fs::rename(selected, &parked)?;
+                }
+            }
+            if operation == "rotate"
+                && path
+                    .parent()
+                    .and_then(Path::file_name)
+                    .is_some_and(|name| name == "new")
+                && expired.lock().unwrap().is_none()
+            {
+                let wrapper: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+                let deadline: DateTime<Utc> = serde_json::from_value(
+                    wrapper["session_inbox_lease"]["token"]["expires_at"].clone(),
+                )?;
+                *expired.lock().unwrap() = Some((path.to_owned(), deadline));
+                tokio::runtime::Handle::current().block_on(expire(deadline));
+            }
+            Ok(())
+        }));
+    let bound =
+        f.a.bind_root_actor_inbox(&f.owner, Arc::new(inbox))
+            .unwrap();
+    let consumer = SessionInboxConsumerId::new();
+    let result = bound.claim_root_input(ROOT, "run-a", None, &consumer).await;
+    let deadline = observed
+        .lock()
+        .unwrap()
+        .as_ref()
+        .expect("the first durable lease reached the move")
+        .1;
+    if remove_selected_before_retry {
+        assert!(
+            unavailable.is_file(),
+            "the second claim reacquired the guards"
+        );
+        assert!(matches!(result, Err(SessionInboxError::OwnedLeaseExpired)));
+        f.assert_unadmitted().await;
+    } else {
+        let claim = result
+            .unwrap()
+            .expect("the original input remains available");
+        assert_eq!(claim.claim.envelope.id, f.input.id);
+        assert_eq!(claim.lease.epoch, 2);
+        assert!(claim.lease.expires_at > deadline);
+        f.checkpoint(&claim).await.unwrap();
+        let saved = f.b.load_session(ROOT).await.unwrap().unwrap();
+        assert_eq!(
+            saved
+                .messages
+                .iter()
+                .filter(|m| m.id == f.input.id.as_str())
+                .count(),
+            1
+        );
+        assert!(f.raw.was_admitted(ROOT, &f.input.id).await.unwrap());
+    }
+    assert!(!f.raw.was_admitted(ROOT, &neighbor.id).await.unwrap());
+    let next_claim = f
+        .bound
+        .claim_root_input(ROOT, "run-a", Some(&next), &consumer)
+        .await
+        .unwrap()
+        .expect("neighbor remains independently claimable");
+    assert_eq!(next_claim.claim.envelope.id, neighbor.id);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ordinary_root_receipt_can_recover_expired_ack_without_appending_twice() {
     let f = Fixture::new(LeaseDuration::seconds(30)).await;
     let claim = f.claim(LeaseDuration::seconds(3)).await;
