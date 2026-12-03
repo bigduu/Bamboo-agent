@@ -8217,11 +8217,14 @@ impl SessionStoreV2 {
             self.ensure_no_unindexed_root(session_id).await?;
             return Ok(None);
         };
-        if !path.exists() {
-            self.ensure_no_unindexed_root(session_id).await?;
-            return Ok(None);
-        }
-        let (session, _) = Self::load_session_main_at(&path).await?;
+        let session = match Self::load_session_main_at(&path).await {
+            Ok((session, _)) => session,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.ensure_no_unindexed_root(session_id).await?;
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
         self.finish_session_read(session_id, session).await
     }
 
@@ -10396,6 +10399,42 @@ mod tests {
     use std::io;
     use std::sync::Arc;
     use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn canonical_child_main_read_preserves_filesystem_errors() -> io::Result<()> {
+        let directory = TempDir::new()?;
+        let store = SessionStoreV2::new(directory.path().to_path_buf()).await?;
+        let parent = Session::new("canonical-read-parent", "model");
+        let child = Session::new_child("canonical-read-child", &parent.id, "model", "Child");
+        store.save_session(&parent).await?;
+        store.save_session(&child).await?;
+        assert_eq!(store.load_session(&child.id).await?.unwrap().id, child.id);
+
+        let main = store.session_json_path(&child.id).await?.unwrap();
+        fs::remove_file(&main).await?;
+        assert!(store.load_session(&child.id).await?.is_none());
+        fs::create_dir(&main).await?;
+        let directory_error = fs::read(&main).await.unwrap_err();
+        assert_eq!(
+            store.load_session(&child.id).await.unwrap_err().kind(),
+            directory_error.kind()
+        );
+        fs::remove_dir(&main).await?;
+
+        let child_directory = main.parent().unwrap();
+        fs::rename(child_directory, directory.path().join("previous-child")).await?;
+        fs::write(child_directory, b"occupied").await?;
+        let read_error = fs::read(&main).await.unwrap_err();
+        let loaded = store.load_session(&child.id).await;
+        if read_error.kind() == io::ErrorKind::NotFound {
+            // Some platforms report a missing path when a parent is now a file.
+            assert!(loaded?.is_none());
+        } else {
+            let error = loaded.expect_err("a non-missing Main read error must reach the caller");
+            assert_eq!(error.kind(), read_error.kind());
+        }
+        Ok(())
+    }
 
     #[test]
     fn supervised_input_rebase_preserves_admitted_order_and_rejects_wrong_root() {
