@@ -903,8 +903,11 @@ using the Codex minimal platform reads, the project write grant and a private
 temporary directory. Codex protects repository metadata including `.git`.
 TCP connections are restricted. Commands start with `/bin/sh`, a system-only
 `PATH`, and a private `HOME` and `TMPDIR`. Login-shell configuration and
-Host environment credentials stay outside the child environment. Projects that
-depend on Homebrew tools, external SDKs or shared caches need separate grants.
+Host environment credentials stay outside the child environment. On macOS
+installations where Xcode supplies Git, `/usr/bin/git status` can stop at
+`xcode-select` because the developer tools are outside the minimal read grant.
+Linked worktrees can also use Git metadata outside the project. Git, external
+SDKs, Homebrew tools and shared caches need their own verified access policy.
 
 Bamboo checks sandbox enforcement before executing command text. An invalid
 setting, missing binding or helper, unsupported platform, or failed preflight
