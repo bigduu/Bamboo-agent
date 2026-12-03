@@ -40,6 +40,7 @@ impl PreparedRuntimeFacts {
             adapter
                 .upgrade()?
                 .scheduler
+                .acquire()?
                 .native_task_liveness(&sample.session_id, &sample.run_id, sample.child_birth)
                 .filter(|live| &live.start == sample)
         });
@@ -265,9 +266,11 @@ async fn prepare_inner(
     let adapter = app.adapter.get();
     let native_start = || {
         adapter.and_then(|adapter| {
-            adapter
-                .scheduler
-                .native_task_start(&child.id, &receipt.run_id, child.created_at)
+            adapter.scheduler.acquire()?.native_task_start(
+                &child.id,
+                &receipt.run_id,
+                child.created_at,
+            )
         })
     };
     let started = native_start();
