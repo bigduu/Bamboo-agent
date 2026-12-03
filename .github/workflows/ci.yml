@@ -397,7 +397,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: swatinem/rust-cache@v2
         with:
-          shared-key: bamboo-feature-configurations-${{ runner.os }}-${{ startsWith(matrix.shard, 'agent-') && 'agent' || startsWith(matrix.shard, 'server-') && 'server' || matrix.shard }}
+          shared-key: bamboo-feature-configurations-${{ runner.os }}-${{ startsWith(matrix.shard, 'agent-') && 'agent' || startsWith(matrix.shard, 'server-') && 'server' || matrix.shard }}${{ matrix.shard == 'agent-tests-3' && needs.validation-source.outputs.shell_sandbox == 'true' && '-jammy' || '' }}
           workspaces: . -> target/feature-tests
           save-if: ${{ (github.event_name == 'pull_request' && github.base_ref == 'dev') && env.BAMBOO_RELEASE_CACHE_WRITE_ALLOWED == 'true' }}
       - name: Require exact feature source and committed frontend
