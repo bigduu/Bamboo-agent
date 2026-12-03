@@ -10,7 +10,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use bamboo_agent_core::AgentEvent;
+use bamboo_agent_core::{agent::events::USER_CANCELLATION_MESSAGE, AgentEvent};
 
 use crate::preferences::NotificationPreferences;
 
@@ -262,7 +262,8 @@ pub fn classify(
         }
 
         AgentEvent::Error { message } => {
-            if !prefs.on_run_failed {
+            // Native cancellation retains its historical Error frame for stream clients.
+            if message == USER_CANCELLATION_MESSAGE || !prefs.on_run_failed {
                 return None;
             }
             Some(ClassifiedNotification {
@@ -644,6 +645,17 @@ mod tests {
             ..NotificationPreferences::default()
         };
         assert!(classify("sess", &complete(10), &prefs).is_none());
+    }
+
+    #[test]
+    fn native_user_cancellation_does_not_publish_a_failure_notification() {
+        let prefs = NotificationPreferences::default();
+        assert!(classify("sess", &error(USER_CANCELLATION_MESSAGE), &prefs).is_none());
+        let failure = error(&format!("LLM error: {USER_CANCELLATION_MESSAGE}"));
+        assert_eq!(
+            classify("sess", &failure, &prefs).unwrap().category,
+            NotificationCategory::RunFailed
+        );
     }
 
     #[test]

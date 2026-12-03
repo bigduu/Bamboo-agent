@@ -1230,7 +1230,16 @@ async fn run_schedule_job_with_owners(
     let on_complete: SessionCompletionHook = Box::new(move |outcome, session| {
         Box::pin(async move {
             let _ordinary_run = ordinary_run;
-            let terminal_status = if outcome.success {
+            let terminal_status = if outcome.cancelled {
+                session.add_message(Message::assistant("Scheduled run cancelled.", None));
+                tracing::info!(
+                    "[schedule:{}][run:{}][session:{}] scheduled run cancelled",
+                    schedule_id_for_state,
+                    run_id_for_state,
+                    log_session_id
+                );
+                ScheduleRunStatus::Cancelled
+            } else if outcome.success {
                 tracing::info!(
                     "[schedule:{}][run:{}][session:{}] scheduled run completed",
                     schedule_id_for_state,
@@ -1253,39 +1262,37 @@ async fn run_schedule_job_with_owners(
                     log_session_id,
                     detail
                 );
-                if outcome.cancelled {
-                    ScheduleRunStatus::Cancelled
-                } else {
-                    ScheduleRunStatus::Failed
-                }
+                ScheduleRunStatus::Failed
             };
 
-            // Owner notification, enriched with the schedule's name and the
-            // final assistant message (see `notify_schedule_run_outcome`'s
-            // doc comment for why this can never double-fire alongside the
-            // always-on relay's generic classification of the same run's
-            // raw `AgentEvent::Complete`/`Error`). Placed AFTER the failure
-            // marker above is appended to `session.messages`, so a failed
-            // run's body is that marker's text via `final_assistant_excerpt`.
-            let notify_title = schedule_run_title(&schedule_name_for_notify, outcome.success);
-            let notify_body = final_assistant_excerpt(&session.messages).unwrap_or_else(|| {
-                if outcome.success {
-                    "Run completed.".to_string()
-                } else {
-                    format!(
-                        "Run failed: {}",
-                        outcome.error.as_deref().unwrap_or("unknown error")
-                    )
-                }
-            });
-            notify_schedule_run_outcome(
-                &notification_relay_for_hook,
-                &log_session_id,
-                outcome.success,
-                notify_title,
-                notify_body,
-            )
-            .await;
+            if !outcome.cancelled {
+                // Owner notification, enriched with the schedule's name and the
+                // final assistant message (see `notify_schedule_run_outcome`'s
+                // doc comment for why this can never double-fire alongside the
+                // always-on relay's generic classification of the same run's
+                // raw `AgentEvent::Complete`/`Error`). Placed AFTER the failure
+                // marker above is appended to `session.messages`, so a failed
+                // run's body is that marker's text via `final_assistant_excerpt`.
+                let notify_title = schedule_run_title(&schedule_name_for_notify, outcome.success);
+                let notify_body = final_assistant_excerpt(&session.messages).unwrap_or_else(|| {
+                    if outcome.success {
+                        "Run completed.".to_string()
+                    } else {
+                        format!(
+                            "Run failed: {}",
+                            outcome.error.as_deref().unwrap_or("unknown error")
+                        )
+                    }
+                });
+                notify_schedule_run_outcome(
+                    &notification_relay_for_hook,
+                    &log_session_id,
+                    outcome.success,
+                    notify_title,
+                    notify_body,
+                )
+                .await;
+            }
 
             if let Err(error) = schedule_store
                 .mark_run_terminal(
