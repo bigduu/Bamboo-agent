@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bamboo_agent_core::Session;
+use bamboo_domain::project::WorkContextWorkspace;
 use bamboo_domain::{ProjectId, ProjectResourceKind, ProjectResourceSummary, WorkspaceBinding};
 use serde::{Deserialize, Serialize};
 
@@ -298,22 +299,16 @@ impl ProjectContextResolver {
             .ok_or_else(|| ProjectContextError::ProjectUnavailable {
                 project_id: context.project_id.clone(),
             })?;
-        let binding = facts
-            .workspace_bindings
-            .iter()
-            .find(|binding| binding.path == context.workspace_binding.path);
-        let adopted = binding.map_or_else(
-            || {
-                facts.project_path.as_deref() == Some(context.workspace_binding.path.as_str())
-                    && context.workspace_binding.label.is_none()
-                    && context.workspace_binding.git_common_dir.is_none()
-            },
-            |binding| binding == &context.workspace_binding,
-        );
+        let adopted = context
+            .workspace_binding
+            .match_work_context(facts.project_path.as_deref(), &facts.workspace_bindings);
         if facts.project_id != context.project_id
             || facts.status != bamboo_domain::ProjectStatus::Active
             || facts.resource_revision != context.resource_revision
-            || !adopted
+            || adopted.is_none()
+            || (adopted == Some(WorkContextWorkspace::Descendant)
+                && (facts.owner.as_ref() != Some(&context.project_id)
+                    || workspace != Path::new(&context.workspace_binding.path)))
             || facts
                 .owner
                 .as_ref()

@@ -1,9 +1,11 @@
 //! User worktree management, separate from ephemeral runtime-child cleanup.
+mod dispatch;
 mod forge;
 mod git;
 mod merge_state;
 
-pub(crate) use git::committed_file_presence;
+pub(crate) use dispatch::dispatch_worktrees;
+pub(crate) use git::{committed_file_presence, Worktree};
 
 use crate::app_state::{AppState, ConfigUpdateEffects};
 use crate::error::AppError;
@@ -15,10 +17,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 type Response = Result<HttpResponse, AppError>;
-
-pub(crate) fn list_git_worktrees(repo: &Path) -> Result<Vec<git::Worktree>, String> {
-    git::list_until(repo, std::time::Instant::now() + git::inventory_budget())
-}
 
 fn project(state: &AppState, id: &str) -> Result<ProjectManifest, AppError> {
     let id = ProjectId::parse(id).map_err(|e| AppError::BadRequest(e.to_string()))?;

@@ -145,6 +145,47 @@ pub struct WorkspaceBinding {
     pub git_common_dir: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkContextWorkspace {
+    Registered,
+    Descendant,
+}
+
+impl WorkspaceBinding {
+    /// Match the declared Project scope of an adopted Work workspace. A
+    /// descendant has no registry metadata of its own. The Host must verify
+    /// its canonical ownership and checkout identity before dispatch.
+    pub fn match_work_context(
+        &self,
+        project_path: Option<&str>,
+        bindings: &[Self],
+    ) -> Option<WorkContextWorkspace> {
+        if let Some(binding) = bindings.iter().find(|binding| binding.path == self.path) {
+            return (binding == self).then_some(WorkContextWorkspace::Registered);
+        }
+        if self.label.is_some() || self.git_common_dir.is_some() {
+            return None;
+        }
+        if project_path == Some(self.path.as_str()) {
+            return Some(WorkContextWorkspace::Registered);
+        }
+        let path = std::path::Path::new(&self.path);
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|component| component == std::path::Component::ParentDir)
+        {
+            return None;
+        }
+        project_path
+            .into_iter()
+            .chain(bindings.iter().map(|binding| binding.path.as_str()))
+            .map(std::path::Path::new)
+            .any(|root| root.is_absolute() && path.starts_with(root))
+            .then_some(WorkContextWorkspace::Descendant)
+    }
+}
+
 /// Ordered, user-created sidebar bucket. The ID is stable across renames.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectSidebarSection {
@@ -304,6 +345,11 @@ impl ProjectManifest {
                 .iter()
                 .map(|binding| binding.path.as_str()),
         )
+    }
+
+    /// Test a canonical path against this Project's declared workspace roots.
+    pub fn contains_workspace_path(&self, path: &std::path::Path) -> bool {
+        self.workspace_roots().any(|root| path.starts_with(root))
     }
 
     pub fn workspace_count(&self) -> usize {

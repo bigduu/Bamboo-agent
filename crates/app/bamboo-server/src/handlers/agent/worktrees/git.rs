@@ -346,6 +346,17 @@ pub(super) fn is_primary_checkout_until(repo: &Path, common: &Path, deadline_at:
         .is_ok_and(|path| path == common)
 }
 
+pub(super) fn is_linked_checkout_until(
+    path: &Path,
+    common: &Path,
+    deadline_at: Instant,
+) -> Result<bool, String> {
+    let registry = common.join("worktrees");
+    let git_dir = git_path_by(path, &["rev-parse", "--absolute-git-dir"], deadline_at)?;
+    let git_dir = fs::canonicalize(git_dir).map_err(|error| error.to_string())?;
+    Ok(git_dir.parent() == Some(registry.as_path()))
+}
+
 fn repository_by(repo: &Path, deadline_at: Instant) -> Result<PathBuf, String> {
     let value = git_path_by(
         repo,
@@ -1079,6 +1090,14 @@ fn inspect_checkout(checkout: &Path, common: &Path, deadline: Instant) -> Inspec
 }
 
 pub fn list_until(repo: &Path, overall_deadline: Instant) -> Result<Vec<Worktree>, String> {
+    list_matching_until(repo, overall_deadline, |_| true)
+}
+
+pub(super) fn list_matching_until(
+    repo: &Path,
+    overall_deadline: Instant,
+    include: impl Fn(&Path) -> bool,
+) -> Result<Vec<Worktree>, String> {
     let deadline = overall_deadline.min(Instant::now() + list_inspect_budget());
     let common = repository_by(repo, deadline)?;
     let listing = git_bytes_by(repo, &["worktree", "list", "--porcelain", "-z"], deadline)?;
@@ -1114,6 +1133,7 @@ pub fn list_until(repo: &Path, overall_deadline: Instant) -> Result<Vec<Worktree
     if let Some(previous) = entry {
         result.push(previous);
     }
+    result.retain(|tree| include(&tree.path));
     // Phase 1 (serial, no per-entry Git): drop entries that cannot be inspected,
     // resolve a separate-metadata main checkout to its real path, and collect
     // the checkouts that still need Git.
