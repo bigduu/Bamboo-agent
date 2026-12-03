@@ -639,6 +639,24 @@ pub trait Storage: Send + Sync {
         ))
     }
 
+    fn supports_atomic_child_delivery_wait(&self) -> bool {
+        false
+    }
+
+    /// Arm one identified Inbox delivery under the same physical wait writer.
+    async fn register_child_delivery_wait_control_plane(
+        &self,
+        _expected: &Session,
+        _child_id: &str,
+        _attempt: &crate::ChildDeliveryWaitAttempt,
+        _publish: RootActorRuntimePublisher,
+    ) -> std::io::Result<(Session, usize)> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "atomic Child Inbox wait registration is unsupported",
+        ))
+    }
+
     /// Commit a child completion only if the full observed wait and Session
     /// incarnation still match. A conflict performs no write or publication.
     async fn compare_exchange_child_wait_control_plane(

@@ -14279,6 +14279,7 @@ mod tests {
             wait_for: super::ChildWaitPolicy::All,
             registered_at: chrono::Utc::now() - chrono::Duration::minutes(5),
             timeout_at: None,
+            provisional_deliveries: Default::default(),
             registered_by_tool_call_id: None,
         };
         runtime_state.waiting_for_children = Some(wait.clone());
@@ -14677,6 +14678,7 @@ mod tests {
                         Some(registered_at + chrono::Duration::minutes(10))
                     }
                 },
+                provisional_deliveries: Default::default(),
                 registered_by_tool_call_id: tagged.then(|| "original-subagent-call".into()),
             };
             let mut durable_runtime = AgentRuntimeState::new("original-parent-run");

@@ -49,6 +49,23 @@ pub(crate) fn validate_incarnation(expected: &Session, latest: &Session) -> io::
     Ok(())
 }
 
+pub(crate) fn validate_delivery_child(
+    parent: &Session,
+    child: Option<&Session>,
+    attempt: &bamboo_domain::ChildDeliveryWaitAttempt,
+) -> io::Result<()> {
+    if child.is_some_and(|child| {
+        child.parent_session_id.as_deref() == Some(parent.id.as_str())
+            && child.created_at == attempt.child_created_at
+    }) {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "Child Inbox wait target changed",
+    ))
+}
+
 pub(crate) fn terminal(status: &str) -> bool {
     matches!(
         status,
@@ -73,6 +90,7 @@ pub(crate) fn register_pending(
     pending: Vec<(String, Option<String>)>,
     policy: ChildWaitPolicy,
     explicit_wait: bool,
+    delivery: Option<&bamboo_domain::ChildDeliveryWaitAttempt>,
 ) -> io::Result<()> {
     let mut state = runtime(latest);
     let mut wait = state
@@ -85,10 +103,7 @@ pub(crate) fn register_pending(
         wait.wait_for = policy;
     }
     for (id, tag) in pending {
-        wait.child_session_ids.push(id);
-        if wait.registered_by_tool_call_id.is_none() {
-            wait.registered_by_tool_call_id = tag;
-        }
+        wait.register_child(id, tag, delivery);
     }
     wait.child_session_ids.sort();
     wait.child_session_ids.dedup();
@@ -417,6 +432,26 @@ impl SessionStoreV2 {
         check_terminal: bool,
         publish: RootActorRuntimePublisher,
     ) -> io::Result<(Session, usize)> {
+        self.register_child_wait_with_delivery(
+            expected,
+            batch,
+            policy,
+            check_terminal,
+            None,
+            publish,
+        )
+        .await
+    }
+
+    pub(super) async fn register_child_wait_with_delivery(
+        &self,
+        expected: &Session,
+        batch: &[(String, Option<String>)],
+        policy: ChildWaitPolicy,
+        check_terminal: bool,
+        delivery: Option<&bamboo_domain::ChildDeliveryWaitAttempt>,
+        publish: RootActorRuntimePublisher,
+    ) -> io::Result<(Session, usize)> {
         let started = Instant::now();
         let guards = self.child_wait_guards(&expected.id).await?;
         let mut latest = self
@@ -429,6 +464,12 @@ impl SessionStoreV2 {
         let mut pending = Vec::new();
         let mut satisfied = false;
         for entry in batch {
+            if let Some(attempt) = delivery {
+                let child = self
+                    .load_child_wait_session(&latest, &entry.0, false)
+                    .await?;
+                validate_delivery_child(&latest, child.as_ref(), attempt)?;
+            }
             if let Some(state) = latest.supervisor_management.as_ref() {
                 if let Some(child) = self
                     .load_child_wait_session(&latest, &entry.0, false)
@@ -470,7 +511,7 @@ impl SessionStoreV2 {
             return Ok((latest, 0));
         }
         let count = pending.len();
-        register_pending(&mut latest, pending, policy, check_terminal)?;
+        register_pending(&mut latest, pending, policy, check_terminal, delivery)?;
         let rel = Self::default_writer_rel_path(&latest)?;
         self.save_runtime_state_after_lock(&latest, &rel, started, &guards, None, None)
             .await?;

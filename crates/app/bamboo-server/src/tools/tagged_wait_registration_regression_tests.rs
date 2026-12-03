@@ -84,6 +84,22 @@ impl Storage for ReadBarrierStorage {
             .compare_exchange_child_wait_control_plane(expected, updated, runtime_only, publish)
             .await
     }
+    fn supports_atomic_child_delivery_wait(&self) -> bool {
+        self.inner.supports_atomic_child_delivery_wait()
+    }
+
+    async fn register_child_delivery_wait_control_plane(
+        &self,
+        expected: &Session,
+        child_id: &str,
+        attempt: &bamboo_domain::ChildDeliveryWaitAttempt,
+        publish: bamboo_domain::RootActorRuntimePublisher,
+    ) -> std::io::Result<(Session, usize)> {
+        self.inner
+            .register_child_delivery_wait_control_plane(expected, child_id, attempt, publish)
+            .await
+    }
+
     async fn register_child_wait_control_plane(
         &self,
         expected: &Session,
@@ -1212,4 +1228,428 @@ async fn prelaunch_adds_sibling_without_replacing_policy_and_explicit_wait_can_c
             .unwrap();
         assert_eq!(waiting(&parent).unwrap().wait_for, ChildWaitPolicy::All);
     }
+}
+
+#[tokio::test]
+async fn activation_pending_keeps_the_replacement_wait_for_the_same_child() {
+    assert_pending_delivery_preserves_explicit_wait(true).await;
+}
+
+#[tokio::test]
+async fn activation_pending_keeps_an_explicit_wait_overlapping_its_original_group() {
+    assert_pending_delivery_preserves_explicit_wait(false).await;
+}
+
+async fn assert_pending_delivery_preserves_explicit_wait(replace_group: bool) {
+    let h = build_test_harness_with_storage(None, None, true).await;
+    seed_pending_children(&h).await;
+    h.activation.pause_next.store(true, Ordering::SeqCst);
+    h.activation.fail_next();
+    let tool = SubAgentTool::new(h.adapter.clone(), h.adapter.clone());
+    let parent_id = h.parent_session_id.clone();
+    let child_id = h.child_session_id.clone();
+    let send = tokio::spawn(async move {
+        invoke_completed(
+            &tool,
+            json!({"action":"send_message", "child_session_id":child_id, "message":"Continue the existing assignment"}),
+            subagent_test_ctx(&parent_id, "older-delivery"),
+        ).await
+    });
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        h.activation.activation_entered.notified(),
+    )
+    .await
+    .expect("message must reach activation after durable Inbox admission");
+    let before = settled_views(&h, "original automatic wait").await;
+    assert_eq!(
+        waiting(&before)
+            .unwrap()
+            .registered_by_tool_call_id
+            .as_deref(),
+        Some("older-delivery")
+    );
+    assert_eq!(
+        h.session_inbox
+            .inspect(&h.child_session_id)
+            .await
+            .unwrap()
+            .generation,
+        1
+    );
+
+    if replace_group {
+        h.adapter
+            .rollback_parent_wait_for_child(&h.parent_session_id, &h.child_session_id)
+            .await
+            .unwrap();
+    }
+    register(
+        &h.adapter,
+        &h.parent_session_id,
+        &[h.child_session_id.clone(), "proof-child-b".into()],
+        ChildWaitPolicy::Any,
+        "later-explicit-wait",
+    )
+    .await;
+    let replacement = settled_views(&h, "newer explicit wait includes both children").await;
+    let expected = waiting(&replacement).unwrap();
+    assert_eq!(
+        expected.registered_by_tool_call_id.as_deref(),
+        Some(if replace_group {
+            "later-explicit-wait"
+        } else {
+            "older-delivery"
+        })
+    );
+    assert_eq!(expected.child_session_ids.len(), 2);
+    h.activation.release_activation.notify_one();
+    let response = tokio::time::timeout(Duration::from_secs(10), send)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let payload: serde_json::Value = serde_json::from_str(&response.result).unwrap();
+    assert_eq!(payload["status"], "activation_pending");
+    assert_eq!(payload["inbox_generation"], 1);
+    assert!(payload["message_id"].is_string());
+    let after = settled_views(&h, "older activation returned pending").await;
+    assert_eq!(
+        waiting(&after),
+        Some(expected),
+        "older delivery must preserve the complete later wait"
+    );
+}
+
+async fn reopen_delivery_host(
+    h: &TestHarness,
+    activation: Arc<RecordingActivation>,
+) -> (
+    Arc<ChildSessionAdapter>,
+    Arc<SessionStoreV2>,
+    Arc<bamboo_storage::FileSessionInbox>,
+) {
+    let store = Arc::new(
+        SessionStoreV2::new(h.workspace_path.parent().unwrap().into())
+            .await
+            .unwrap(),
+    );
+    let inbox = Arc::new(bamboo_storage::FileSessionInbox::new(
+        store.clone(),
+        Default::default(),
+    ));
+    let mut cold = adapter_with_storage(
+        h,
+        store.clone(),
+        store.clone(),
+        Arc::new(LockedSessionStore::new(store.clone())),
+    );
+    let adapter = Arc::get_mut(&mut cold).unwrap();
+    adapter.sessions_cache = Arc::default();
+    adapter.agent_runners = Arc::default();
+    adapter.session_messenger = Some(Arc::new(bamboo_engine::SessionMessenger::new(
+        store.clone(),
+        inbox.clone(),
+        activation,
+    )));
+    (cold, store, inbox)
+}
+
+#[tokio::test]
+async fn exact_retry_settles_only_its_wait_after_reopening_the_host_stores() {
+    const CALL: &str = "cold-retry";
+    let h = build_test_harness_with_storage(None, None, true).await;
+    let wrapper = Arc::new(WaitOrderPort::new(h.adapter.clone(), h.storage.clone()));
+    wrapper.fail_wait_rollback.store(true, Ordering::SeqCst);
+    h.activation.fail_next();
+    let first_tool = SubAgentTool::new(wrapper, h.adapter.clone());
+    let arguments = json!({
+        "action":"send_message", "child_session_id":h.child_session_id,
+        "message":"Continue the existing assignment"
+    });
+    let context = || subagent_test_ctx(&h.parent_session_id, CALL);
+    let first = invoke_completed(&first_tool, arguments.clone(), context())
+        .await
+        .unwrap();
+    let first: serde_json::Value = serde_json::from_str(&first.result).unwrap();
+    assert_eq!(first["status"], "activation_pending");
+    assert_eq!(first["parent_wait_cleanup"]["status"], "unconfirmed");
+    assert!(first["message_id"].is_string());
+    assert_eq!(first["inbox_generation"], 1);
+    drop(first_tool);
+
+    let activation = Arc::new(RecordingActivation::default());
+    activation.fail_next();
+    let (cold, store, inbox) = reopen_delivery_host(&h, activation).await;
+    let parent = store
+        .load_session(&h.parent_session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let persisted = waiting(&parent).unwrap();
+    assert!(persisted.provisional_deliveries[&h.child_session_id]
+        .iter()
+        .any(|item| item.attempt.tool_call_id == CALL && item.cleanup_pending));
+    cold.register_parent_wait_for_child(&h.parent_session_id, "other-child", None)
+        .await
+        .unwrap();
+
+    let tool = SubAgentTool::new(cold.clone(), cold);
+    let retry = invoke_completed(&tool, arguments, context()).await.unwrap();
+    let retry: serde_json::Value = serde_json::from_str(&retry.result).unwrap();
+    assert_eq!(retry["status"], "activation_pending");
+    assert_eq!(retry["message_id"], first["message_id"]);
+    assert_eq!(retry["inbox_generation"], first["inbox_generation"]);
+    assert!(retry.get("parent_wait_cleanup").is_none());
+    let backlog = inbox.inspect(&h.child_session_id).await.unwrap();
+    assert_eq!(backlog.generation, 1);
+    assert_eq!(backlog.pending + backlog.claimed, 1);
+    let final_parent = store
+        .load_session(&h.parent_session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let remaining = waiting(&final_parent).unwrap();
+    assert_eq!(remaining.child_session_ids, ["other-child"]);
+    assert!(remaining.provisional_deliveries.is_empty());
+    assert_eq!(remaining.registered_at, persisted.registered_at);
+    assert_eq!(remaining.timeout_at, persisted.timeout_at);
+}
+
+#[tokio::test]
+async fn concurrent_same_key_pending_cannot_remove_the_other_attempts_reserved_wait() {
+    let h = build_test_harness_with_storage(None, None, true).await;
+    let held = Arc::new(WaitOrderPort::new(h.adapter.clone(), h.storage.clone()));
+    held.hold_wait_after_persist.store(true, Ordering::SeqCst);
+    let second_tool = SubAgentTool::new(held.clone(), h.adapter.clone());
+    const KEY: &str = "concurrent-delivery";
+    let args = json!({"action":"send_message", "child_session_id":h.child_session_id, "message":"Run this assignment once"});
+    let parent_id = h.parent_session_id.clone();
+    let second_args = args.clone();
+    let second = tokio::spawn(async move {
+        invoke_completed(
+            &second_tool,
+            second_args,
+            subagent_test_ctx(&parent_id, KEY),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(10), held.wait_persisted.notified())
+        .await
+        .unwrap();
+    h.activation.fail_next();
+    let first = invoke_completed(&h.tool, args, subagent_test_ctx(&h.parent_session_id, KEY))
+        .await
+        .unwrap();
+    let first: serde_json::Value = serde_json::from_str(&first.result).unwrap();
+    assert_eq!(first["status"], "activation_pending");
+    assert_eq!(
+        first["parent_wait_cleanup"]["code"],
+        "previous_delivery_wait_unconfirmed"
+    );
+    let pending = settled_views(&h, "second attempt is still armed").await;
+    let attempts = &waiting(&pending).unwrap().provisional_deliveries[&h.child_session_id];
+    assert_eq!(attempts.len(), 1);
+    assert!(!attempts[0].cleanup_pending);
+    h.activation
+        .force_disposition(SessionActivationDisposition::ActivationReserved);
+    held.release_wait.notify_one();
+    let second = tokio::time::timeout(Duration::from_secs(10), second)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let second: serde_json::Value = serde_json::from_str(&second.result).unwrap();
+    assert_eq!(second["status"], "queued");
+    assert_eq!(second["message_id"], first["message_id"]);
+    assert_eq!(second["inbox_generation"], 1);
+    assert!(second.get("parent_wait_cleanup").is_none());
+    let reserved = settled_views(&h, "actual reservation keeps the wait").await;
+    let wait = waiting(&reserved).unwrap();
+    assert_eq!(wait.child_session_ids, [h.child_session_id]);
+    assert!(wait.provisional_deliveries.is_empty());
+}
+
+#[tokio::test]
+async fn failed_second_arm_releases_its_own_interest_before_inbox_admission() {
+    let h = build_test_harness_with_storage(None, None, true).await;
+    h.activation.pause_next.store(true, Ordering::SeqCst);
+    h.activation.fail_next();
+    let first_tool = SubAgentTool::new(h.adapter.clone(), h.adapter.clone());
+    let args = json!({"action":"send_message", "child_session_id":h.child_session_id, "message":"Deliver only once"});
+    let first_args = args.clone();
+    let parent = h.parent_session_id.clone();
+    let first = tokio::spawn(async move {
+        invoke_completed(
+            &first_tool,
+            first_args,
+            subagent_test_ctx(&parent, "first-delivery"),
+        )
+        .await
+    });
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        h.activation.activation_entered.notified(),
+    )
+    .await
+    .unwrap();
+    let failed = Arc::new(WaitOrderPort::new(h.adapter.clone(), h.storage.clone()));
+    failed.fail_wait_after_persist.store(true, Ordering::SeqCst);
+    let other = SubAgentTool::new(failed, h.adapter.clone());
+    let err = invoke_completed(
+        &other,
+        args,
+        subagent_test_ctx(&h.parent_session_id, "failed-before-inbox"),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("acknowledgement failure"));
+    let parent = settled_views(&h, "only the admitted delivery remains").await;
+    let interests = &waiting(&parent).unwrap().provisional_deliveries[&h.child_session_id];
+    assert_eq!(interests.len(), 1);
+    assert_eq!(interests[0].attempt.tool_call_id, "first-delivery");
+    h.activation.release_activation.notify_one();
+    let first = tokio::time::timeout(Duration::from_secs(10), first)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let first: serde_json::Value = serde_json::from_str(&first.result).unwrap();
+    assert_eq!(first["status"], "activation_pending");
+    assert!(first.get("parent_wait_cleanup").is_none());
+    assert!(waiting(&settled_views(&h, "both attempts finished").await).is_none());
+    assert_eq!(
+        h.session_inbox
+            .inspect(&h.child_session_id)
+            .await
+            .unwrap()
+            .generation,
+        1
+    );
+}
+
+#[tokio::test]
+async fn cold_coalesced_retry_reports_an_unconfirmed_earlier_reservation_and_keeps_its_wait() {
+    const KEY: &str = "uncertain-reservation";
+    const MESSAGE: &str = "Continue the same assignment";
+    let h = build_test_harness_with_storage(None, None, true).await;
+    let wrapper = Arc::new(WaitOrderPort::new(h.adapter.clone(), h.storage.clone()));
+    wrapper.fail_wait_confirmation.store(true, Ordering::SeqCst);
+    h.activation
+        .force_disposition(SessionActivationDisposition::ActivationReserved);
+    let tool = SubAgentTool::new(wrapper, h.adapter.clone());
+    let context = || subagent_test_ctx(&h.parent_session_id, KEY);
+    let first = invoke_completed(
+        &tool,
+        json!({"action":"send_message", "child_session_id":h.child_session_id, "message":MESSAGE}),
+        context(),
+    )
+    .await
+    .unwrap();
+    let first: serde_json::Value = serde_json::from_str(&first.result).unwrap();
+    assert_eq!(first["status"], "queued");
+    assert_eq!(
+        first["parent_wait_cleanup"]["code"],
+        "parent_wait_confirmation_failed"
+    );
+    assert!(first.get("runtime_control").is_none());
+    assert_eq!(first["inbox_generation"], 1);
+    drop(tool);
+
+    let activation = Arc::new(RecordingActivation::default());
+    activation.force_disposition(SessionActivationDisposition::ActivationCoalesced);
+    let (cold, store, inbox) = reopen_delivery_host(&h, activation).await;
+    let tool = SubAgentTool::new(cold.clone(), cold);
+    let retry = invoke_completed(
+        &tool,
+        json!({"intent":"chat","target":h.child_session_id,"message":MESSAGE}),
+        context(),
+    )
+    .await
+    .unwrap();
+    let retry: serde_json::Value = serde_json::from_str(&retry.result).unwrap();
+    assert_eq!(retry["observed_status"], "message_queued");
+    assert_eq!(retry["inbox_generation"], 1);
+    assert_eq!(retry["delivery_message_id"], first["message_id"]);
+    assert_eq!(
+        retry["parent_wait_cleanup"]["code"],
+        "previous_delivery_wait_unconfirmed"
+    );
+    assert_eq!(
+        inbox.inspect(&h.child_session_id).await.unwrap().generation,
+        1
+    );
+    let parent = store
+        .load_session(&h.parent_session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let previous = &waiting(&parent).unwrap().provisional_deliveries[&h.child_session_id];
+    assert_eq!(previous.len(), 1);
+    assert!(!previous[0].cleanup_pending);
+}
+
+#[tokio::test]
+async fn queued_delivery_cannot_report_suspension_against_another_provisional_wait() {
+    let h = build_test_harness_with_storage(None, None, true).await;
+    let start_held = |call: &'static str| {
+        let port = Arc::new(WaitOrderPort::new(h.adapter.clone(), h.storage.clone()));
+        port.hold_wait_after_persist.store(true, Ordering::SeqCst);
+        let tool = SubAgentTool::new(port.clone(), h.adapter.clone());
+        let parent = h.parent_session_id.clone();
+        let child = h.child_session_id.clone();
+        let worker = tokio::spawn(async move {
+            invoke_completed(
+                &tool,
+                json!({"action":"send_message","child_session_id":child,"message":call}),
+                subagent_test_ctx(&parent, call),
+            )
+            .await
+        });
+        (port, worker)
+    };
+    let (older, old_result) = start_held("removed-before-reservation");
+    tokio::time::timeout(Duration::from_secs(10), older.wait_persisted.notified())
+        .await
+        .unwrap();
+    h.adapter
+        .rollback_parent_wait_for_child(&h.parent_session_id, &h.child_session_id)
+        .await
+        .unwrap();
+    let (newer, new_result) = start_held("later-provisional-only");
+    tokio::time::timeout(Duration::from_secs(10), newer.wait_persisted.notified())
+        .await
+        .unwrap();
+
+    h.activation
+        .force_disposition(SessionActivationDisposition::ActivationReserved);
+    older.release_wait.notify_one();
+    let old = tokio::time::timeout(Duration::from_secs(10), old_result)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let old: serde_json::Value = serde_json::from_str(&old.result).unwrap();
+    assert_eq!(old["status"], "queued");
+    assert_eq!(
+        old["parent_wait_cleanup"]["code"],
+        "previous_delivery_wait_unconfirmed"
+    );
+    assert!(old.get("runtime_control").is_none());
+    let active = settled_views(&h, "the newer provisional wait remains").await;
+    let only = &waiting(&active).unwrap().provisional_deliveries[&h.child_session_id];
+    assert_eq!(only.len(), 1);
+    assert_eq!(only[0].attempt.tool_call_id, "later-provisional-only");
+
+    h.activation.fail_next();
+    newer.release_wait.notify_one();
+    let new = tokio::time::timeout(Duration::from_secs(10), new_result)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let new: serde_json::Value = serde_json::from_str(&new.result).unwrap();
+    assert_eq!(new["status"], "activation_pending");
+    assert!(new.get("parent_wait_cleanup").is_none());
+    assert!(waiting(&settled_views(&h, "the newer attempt released its own wait").await).is_none());
 }

@@ -487,7 +487,11 @@ fn project(projection: Projection, input: &Value) -> Value {
                     if let (
                         Some(generation),
                         Some("unconfirmed"),
-                        Some("parent_wait_rollback_failed"),
+                        Some(
+                            code @ ("parent_wait_rollback_failed"
+                            | "parent_wait_confirmation_failed"
+                            | "previous_delivery_wait_unconfirmed"),
+                        ),
                     ) = (
                         input["inbox_generation"].as_u64(),
                         cleanup["status"].as_str(),
@@ -496,7 +500,7 @@ fn project(projection: Projection, input: &Value) -> Value {
                         output["inbox_generation"] = json!(generation);
                         output["parent_wait_cleanup"] = json!({
                             "status": "unconfirmed",
-                            "code": "parent_wait_rollback_failed",
+                            "code": code,
                         });
                     }
                 }

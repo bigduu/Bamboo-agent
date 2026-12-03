@@ -1706,7 +1706,7 @@ impl SubAgentTool {
                                 false
                             } else {
                                 match delivery.get("status").and_then(|status| status.as_str()) {
-                                    Some("queued") => true,
+                                    Some("queued") => delivery["parent_wait_registered"].as_bool() != Some(false),
                                     Some("message_queued") => self
                                         .sessions
                                         .load_parent_session(&parent.id)
@@ -2246,6 +2246,8 @@ impl SubAgentTool {
                 .await
                 .map_err(tool_error_from_child_session)?;
                 let queued = should_auto_run
+                    && result.get("parent_wait_cleanup").is_none()
+                    && result["parent_wait_registered"].as_bool() != Some(false)
                     && result
                         .get("status")
                         .and_then(|value| value.as_str())
