@@ -7283,6 +7283,9 @@ Use this skill for testing.
             .skill_store_for_workspace(&two)
             .await
             .expect("second store");
+        // Each watcher finishes its initial catch-up before the edit under observation.
+        first_store.wait_for_initial_catalog_watch().await;
+        second_store.wait_for_initial_catalog_watch().await;
         let first = first_store.skill_catalog_snapshot().await;
         let second = second_store.skill_catalog_snapshot().await;
         assert!(first.entries.iter().any(|entry| entry.id == "only-one"));

@@ -382,7 +382,8 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // the registered delivery and completion regressions in server-other.
 // #3499 exercises missing, readable and replaced Session Main paths in default Storage (packages-0).
 // #3498 exercises cancellable cold inventory and activation resources in default Skills (packages-1).
-const FEATURE_SOURCE_SHA256 = "df872e11967ccdd421ba830e3a3d03404a66012f5f7640cea3760b9511797d50";
+// #3502 exercises workspace catalog edits after native watcher startup in default Skills (packages-1).
+const FEATURE_SOURCE_SHA256 = "b27afd2a107cafcf46502da0a2adebbce910c99d1ed10b11682e8b66c6e4e4a3";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
