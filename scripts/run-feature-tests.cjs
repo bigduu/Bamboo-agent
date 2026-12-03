@@ -389,7 +389,8 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #3505 keeps native shell dispatch in the default engine/tools targets and verifies Seatbelt on macOS.
 // #3511 exercises Project worktree selection and Work replay in server-tests-1.
 // Worktree inventory and patrol evidence use server-handlers and packages-3.
-const FEATURE_SOURCE_SHA256 = "68251544f0b7c12baae64682fed74ce0b275eb775b41adf752133b310cd67491";
+// #3521 covers the persisted Root claim in packages-0 and its HTTP Execute in server-execute.
+const FEATURE_SOURCE_SHA256 = "6361ef0ab0eb52634db5bb50c869de1c73e51504a5ae164d5c4332e9c68fab5b";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

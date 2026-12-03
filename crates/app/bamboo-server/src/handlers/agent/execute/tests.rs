@@ -4874,6 +4874,97 @@ mod execution_input_http {
     }
 
     #[actix_web::test]
+    async fn initial_root_execute_recovers_a_real_expired_claim_in_one_provider_call() {
+        let provider = Arc::new(OwnedRootProvider::default());
+        let (_home, state, _) = state_with_provider(None, provider.clone()).await;
+        state
+            .session_activation_router
+            .set_spawner(Arc::new(ManualHttpOnly))
+            .await;
+        let id = "initial-root-expired-claim";
+        let session = owned_http_session(&state, id);
+        state.storage.save_session(&session).await.unwrap();
+        queue_owned_root(&state, id).await;
+        let mut events = state.get_session_event_sender(id).await.subscribe();
+        let inbox = state
+            .session_inbox
+            .as_any()
+            .unwrap()
+            .downcast_ref::<bamboo_storage::FileSessionInbox>()
+            .unwrap();
+        let expired = inbox.expire_next_root_claim_move_for_testing();
+
+        let shared = state.clone();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = actix_web::HttpServer::new(move || {
+            actix_web::App::new()
+                .app_data(shared.clone())
+                .configure(crate::configure_routes)
+        })
+        .workers(1)
+        .listen(listener)
+        .unwrap()
+        .run();
+        let handle = server.handle();
+        actix_web::rt::spawn(server);
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(20))
+            .build()
+            .unwrap()
+            .post(format!("http://{address}/api/v1/execute/{id}"))
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(status.as_u16(), 202, "{body}");
+        tokio::time::timeout(std::time::Duration::from_secs(1), expired.notified())
+            .await
+            .expect("the persisted transport lease actually expired");
+        let run = body["run_id"].as_str().unwrap();
+        wait_for_owned_terminal(&state, id, run, &mut events).await;
+
+        let stored = state.storage.load_session(id).await.unwrap().unwrap();
+        let mut users = stored
+            .messages
+            .iter()
+            .filter(|m| m.role == bamboo_agent_core::Role::User);
+        let input = users.next().unwrap();
+        assert!(users.next().is_none());
+        assert_eq!(input.content, "one owned Root input");
+        let input_id = SessionMessageId::parse(&input.id).unwrap();
+        assert!(stored
+            .session_inbox_admission()
+            .unwrap()
+            .contains(&input_id));
+        assert!(inbox.was_admitted(id, &input_id).await.unwrap());
+        let owner =
+            bamboo_domain::ActorDirectoryPort::inspect_actor(state.session_store.as_ref(), id)
+                .await
+                .unwrap()
+                .activation
+                .unwrap();
+        assert_eq!(owner.run_id, run);
+        assert_eq!(owner.attempt, 1);
+        {
+            let calls = provider.messages.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(
+                calls[0]
+                    .iter()
+                    .filter(|message| message.id == input.id)
+                    .count(),
+                1
+            );
+        }
+        handle.stop(false).await;
+        state.shutdown().await;
+    }
+
+    #[actix_web::test]
     async fn owned_root_http_existing_reservation_keeps_input_pending() {
         let provider = Arc::new(OwnedRootProvider::default());
         let (_home, state, _) = state_with_provider(None, provider.clone()).await;

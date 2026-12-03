@@ -753,8 +753,16 @@ type ManagedNoticePresentation = fn(
 ) -> Option<bamboo_domain::SessionProviderMessage>;
 
 #[cfg(feature = "test-utils")]
-struct RootAckExpiry {
-    before_receipt: bool,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RootLeasePhase {
+    ClaimMove,
+    AckReceipt,
+    AckCleanup,
+}
+
+#[cfg(feature = "test-utils")]
+struct RootLeaseExpiry {
+    phase: RootLeasePhase,
     expired: Arc<tokio::sync::Notify>,
 }
 
@@ -776,7 +784,7 @@ pub struct FileSessionInbox {
     #[cfg(any(test, feature = "test-utils"))]
     observer_fault_failure: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(feature = "test-utils")]
-    root_ack_expiry: Arc<Mutex<Option<RootAckExpiry>>>,
+    root_lease_expiry: Arc<Mutex<Option<RootLeaseExpiry>>>,
     /// Runtime-owned path registry. Clones of this adapter share it, while
     /// independent AppState/SDK runtimes remain fully isolated.
     operation_locks: Arc<Mutex<HashMap<PathBuf, Weak<AsyncMutex<()>>>>>,
@@ -828,7 +836,7 @@ impl FileSessionInbox {
             #[cfg(any(test, feature = "test-utils"))]
             observer_fault_failure: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(feature = "test-utils")]
-            root_ack_expiry: Arc::default(),
+            root_lease_expiry: Arc::default(),
             operation_locks: Arc::new(Mutex::new(HashMap::new())),
             scoped_runtime: Arc::new(Mutex::new(None)),
             #[cfg(test)]
@@ -2129,47 +2137,57 @@ impl FileSessionInbox {
         self.observer_cursor_pause = Some((reached, resume));
     }
 
+    /// Expire the persisted transport lease before its initial move into cur.
+    #[cfg(feature = "test-utils")]
+    pub fn expire_next_root_claim_move_for_testing(&self) -> Arc<tokio::sync::Notify> {
+        self.expire_next_root_lease_for_testing(RootLeasePhase::ClaimMove)
+    }
+
     /// Cross the Inbox lease boundary after the next owned Root receipt commits.
     #[cfg(feature = "test-utils")]
     pub fn expire_next_root_ack_cleanup_for_testing(&self) -> Arc<tokio::sync::Notify> {
-        self.expire_next_root_ack_for_testing(false)
+        self.expire_next_root_lease_for_testing(RootLeasePhase::AckCleanup)
     }
 
     /// Checkpoint Main, then expire before writing the permanent Root receipt.
     #[cfg(feature = "test-utils")]
     pub fn expire_next_root_ack_receipt_for_testing(&self) -> Arc<tokio::sync::Notify> {
-        self.expire_next_root_ack_for_testing(true)
+        self.expire_next_root_lease_for_testing(RootLeasePhase::AckReceipt)
     }
 
     #[cfg(feature = "test-utils")]
-    fn expire_next_root_ack_for_testing(&self, before_receipt: bool) -> Arc<tokio::sync::Notify> {
+    fn expire_next_root_lease_for_testing(
+        &self,
+        phase: RootLeasePhase,
+    ) -> Arc<tokio::sync::Notify> {
         let expired = Arc::new(tokio::sync::Notify::new());
-        let previous = self.root_ack_expiry.lock().unwrap().replace(RootAckExpiry {
-            before_receipt,
-            expired: expired.clone(),
-        });
+        let previous = self
+            .root_lease_expiry
+            .lock()
+            .unwrap()
+            .replace(RootLeaseExpiry {
+                phase,
+                expired: expired.clone(),
+            });
         assert!(
             previous.is_none(),
-            "a Root ACK expiry fixture is already armed"
+            "a Root lease expiry fixture is already armed"
         );
         expired
     }
 
     #[cfg(feature = "test-utils")]
-    async fn wait_for_root_ack_expiry_for_testing(
+    async fn wait_for_root_lease_expiry_for_testing(
         &self,
         lease: Option<&StoredLease>,
-        before_receipt: bool,
+        phase: RootLeasePhase,
     ) {
         let Some(lease) = lease.filter(|_| self.root_owner.is_some()) else {
             return;
         };
         let expired = {
-            let mut armed = self.root_ack_expiry.lock().unwrap();
-            if armed
-                .as_ref()
-                .is_some_and(|pause| pause.before_receipt == before_receipt)
-            {
+            let mut armed = self.root_lease_expiry.lock().unwrap();
+            if armed.as_ref().is_some_and(|pause| pause.phase == phase) {
                 armed.take().map(|pause| pause.expired)
             } else {
                 None
@@ -3984,7 +4002,7 @@ impl FileSessionInbox {
             })
         })?;
         #[cfg(feature = "test-utils")]
-        self.wait_for_root_ack_expiry_for_testing(expected_lease, true)
+        self.wait_for_root_lease_expiry_for_testing(expected_lease, RootLeasePhase::AckReceipt)
             .await;
         authority
             .write(&admitted_path, &receipt)
@@ -4001,7 +4019,7 @@ impl FileSessionInbox {
         }
 
         #[cfg(feature = "test-utils")]
-        self.wait_for_root_ack_expiry_for_testing(expected_lease, false)
+        self.wait_for_root_lease_expiry_for_testing(expected_lease, RootLeasePhase::AckCleanup)
             .await;
 
         match authority.remove_committed_claim(&cur_path).await {
@@ -4757,17 +4775,35 @@ impl SessionInboxPort for FileSessionInbox {
         let receipt = receipt.cloned();
         let consumer = consumer.clone();
         owned::complete_owned(async move {
-            inbox
-                .claim_owned_impl(
-                    &target,
-                    1,
-                    Some(&run),
-                    owned::LeaseTiming::RootInput(&consumer),
-                    receipt.as_ref(),
-                    false,
-                )
-                .await
-                .map(|mut claims| claims.pop())
+            let claim = async |receipt: Option<&SessionInboxReceipt>| {
+                let mut selected = None;
+                let result = inbox
+                    .claim_owned_impl(
+                        &target,
+                        1,
+                        Some(&run),
+                        owned::LeaseTiming::RootInput {
+                            consumer: &consumer,
+                            selected: &mut selected,
+                        },
+                        receipt,
+                        false,
+                    )
+                    .await
+                    .map(|mut claims| claims.pop());
+                (result, selected)
+            };
+            match claim(receipt.as_ref()).await {
+                (Err(SessionInboxError::OwnedLeaseExpired), Some(receipt)) => {
+                    // Reacquire the writer and Inbox guards for the same input. A
+                    // missing receipt cannot turn a selected input into an empty run.
+                    let (recovered, _) = claim(Some(&receipt)).await;
+                    Ok(Some(
+                        recovered?.ok_or(SessionInboxError::OwnedLeaseExpired)?,
+                    ))
+                }
+                (result, _) => result,
+            }
         })
         .await
     }
