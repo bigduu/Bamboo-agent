@@ -30,6 +30,8 @@ const LLM_RETRY_CASES = [
   "dns_explicit_transient_error_remains_retryable",
   "plain_tcp_reset_before_headers_remains_retryable",
 ].map(name => LLM_RETRY_TLS + name).concat(LLM_RETRY_BODY);
+const PROJECT_SHELL_CASES = ["configuration_errors_block_model_commands", "macos_project_shell_uses_real_policy_and_owned_processes"];
+const PROJECT_SHELL_HTTP = ["macos_shell_enforces_the_project_in_real_http_sessions"];
 const ENGINE_RETRY_PREFIX = "runtime::runner::round_lifecycle::stream_execution::tests::";
 const ENGINE_RETRY_CASES = [
   "body_error_with_overflow_words_must_not_be_recovered_as_model_overflow",
@@ -54,6 +56,10 @@ function recipes(platform) {
       exact: true, requiredCases: LLM_RETRY_CASES, count: 12 },
     { id: "engine-retry-native", package: "bamboo-engine", targets: ["--lib"], filters: ENGINE_RETRY_CASES,
       exact: true, requiredCases: ENGINE_RETRY_CASES, count: 3 },
+    ...(windows ? [] : [{ id: "project-shell", package: "bamboo-tools", targets: ["--test", "project_shell"],
+      filters: PROJECT_SHELL_CASES, exact: true, requiredCases: PROJECT_SHELL_CASES, count: 2, projectShell: true },
+      { id: "project-shell-host", package: "bamboo-agent", targets: ["--test", "project_shell_server"],
+        filters: PROJECT_SHELL_HTTP, exact: true, requiredCases: PROJECT_SHELL_HTTP, count: 1, projectShell: true }]),
   ].map(recipe => ({ toolchain: "stable", frontend: "embedded", profile: recipe.unwind ? "dev" : "test", ...recipe }));
 }
 
@@ -119,7 +125,7 @@ function assertRuntime(log, names, recipe) {
 function cargoArguments(recipe) {
   return ["test", "--locked", "--no-fail-fast", "--message-format=json-render-diagnostics", "-p", recipe.package,
     ...(recipe.unwind ? ["--profile", "dev", "--all-features"] : []), ...recipe.targets,
-    "--", ...recipe.filters, ...(recipe.exact ? ["--exact"] : []), "--nocapture", "--test-threads=1", "--color=never"];
+    "--", ...recipe.filters, ...(recipe.projectShell ? ["--include-ignored"] : []), ...(recipe.exact ? ["--exact"] : []), "--nocapture", "--test-threads=1", "--color=never"];
 }
 
 function observeArtifacts(units, context, seen, serverId) {
@@ -198,6 +204,7 @@ function runNativeOwner({ root = process.cwd(), environment = process.env, platf
   const serverId = metadata.packages.find(owner => owner.name === "bamboo-server")?.id;
   assert.ok(serverId, "Missing native server package");
   const source = { revision, tree };
+  let shellPolicy;
   for (const recipe of recipes(platform)) {
     const env = childEnvironment(environment, target, recipe);
     const context = { ...recipe, source, targetDirectory: target, status: 1 };
@@ -225,6 +232,17 @@ function runNativeOwner({ root = process.cwd(), environment = process.env, platf
       const owner = metadata.packages.find(owner => owner.name === recipe.package);
       assert.ok(owner, "Missing native package: " + recipe.package);
       if (recipe.recorder) assert.equal(Object.keys(owner.features).length, 0, "Recorder feature changes require explicit native ownership review");
+      if (recipe.projectShell) {
+        const policyDirectory = path.join(target, "project-shell-policy");
+        if (recipe.id === "project-shell") {
+          run("bash", ["scripts/build-macos-shell-policy.sh", policyDirectory], { ...env, BAMBOO_POLICY_BUILD_PROFILE: "dev" }, root, recipe.id + "-policy");
+          shellPolicy = fileIdentity(path.join(policyDirectory, "bamboo-shell-policy"), target);
+        }
+        assert.ok(shellPolicy, "Shell Host acceptance requires the policy helper from this native run");
+        assert.deepEqual(fileIdentity(shellPolicy.path, target), shellPolicy);
+        env.BAMBOO_TEST_SHELL_POLICY_HELPER = shellPolicy.path;
+        context.policyHelper = shellPolicy;
+      }
       const args = cargoArguments(recipe);
       const log = run("cargo", args, env, root, recipe.id + "-run");
       if (recipe.unwind) assert.ok(!log.includes("__eh_frame section too large"), "macOS native lib-test emitted oversized unwind diagnostics");
