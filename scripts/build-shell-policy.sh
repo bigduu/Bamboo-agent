@@ -44,7 +44,16 @@ PY
 mkdir -p "$crate/src/bin"
 cp "$here/project-shell-sandbox/policy.rs" "$crate/src/bin/bamboo-shell-policy.rs"
 export BAMBOO_CODEX_COMMIT="$commit"
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$build_root/target}"
+if [[ "$platform" == Linux ]]; then
+  # Share intermediate compiler work when requested. Each installation reads
+  # its finished bwrap and helper from a private final-output directory.
+  if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+    export CARGO_BUILD_BUILD_DIR="${CARGO_BUILD_BUILD_DIR:-$CARGO_TARGET_DIR}"
+  fi
+  export CARGO_TARGET_DIR="$build_root/target"
+else
+  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$build_root/target}"
+fi
 profile="${BAMBOO_POLICY_BUILD_PROFILE:-release}"
 case "$profile" in
   release) artifact=release ;;

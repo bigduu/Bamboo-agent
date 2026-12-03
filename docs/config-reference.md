@@ -912,7 +912,8 @@ in the system PATH takes precedence. The builder also supplies Codex's pinned
 bubblewrap and embeds its checksum in the helper. Keep the installed
 `bamboo-shell-policy` symlink with its complete bundle. The Linux runtime must
 permit unprivileged user namespaces and the operations bubblewrap needs.
-Containers that block those operations receive a preflight error.
+Containers that block those operations receive a preflight error. Linux
+minimal platform reads include system trees such as `/usr` and `/etc`.
 [Pinned Linux sandbox source](https://github.com/openai/codex/tree/a956835d020762cb2b570053af06f643a11c0ecc/codex-rs/linux-sandbox)
 · [Bundled bubblewrap source](https://github.com/openai/codex/tree/a956835d020762cb2b570053af06f643a11c0ecc/codex-rs/vendor/bubblewrap).
 

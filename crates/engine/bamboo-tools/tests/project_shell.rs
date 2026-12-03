@@ -343,7 +343,7 @@ printf passed; printf stderr >&2; exit 7"#,
         .to_string()
         .contains("Shell scratch cleanup failed"));
 
-    async fn wait_for(check: impl Fn() -> bool) {
+    async fn wait_for(mut check: impl FnMut() -> bool) {
         tokio::time::timeout(Duration::from_secs(10), async {
             while !check() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -412,8 +412,13 @@ printf passed; printf stderr >&2; exit 7"#,
         let pids = {
             // The shell's printed PIDs belong to its namespace. Resolve the
             // harmless fixture processes from the test runner's own /proc.
-            wait_for(|| host_fixture_pids(&marker).len() >= 3).await;
-            host_fixture_pids(&marker)
+            let mut pids = Vec::new();
+            wait_for(|| {
+                pids = host_fixture_pids(&marker);
+                pids.len() >= 3
+            })
+            .await;
+            pids
         };
         if action == "cancel-initial" {
             job.abort();

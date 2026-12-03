@@ -98,8 +98,14 @@ jobs:
             docs_only="$(node scripts/ci-change-scope.cjs "$BASE_SHA" "$GITHUB_SHA")"
             changed="$(git diff --name-only "$BASE_SHA" "$GITHUB_SHA" -- \
               .github/workflows/ci.yml scripts/build-shell-policy.sh scripts/project-shell-sandbox \
+              crates/engine/bamboo-engine/src/runtime/runner/tool_execution.rs \
+              crates/engine/bamboo-tools/src/executor.rs \
+              crates/engine/bamboo-tools/src/local_task_resources.rs \
+              crates/engine/bamboo-tools/src/local_task_resources \
               crates/engine/bamboo-tools/src/tools/project_shell.rs \
               crates/engine/bamboo-tools/src/tools/bash_runtime.rs \
+              crates/engine/bamboo-tools/src/tools/exec_command.rs \
+              crates/engine/bamboo-tools/src/tools/write_stdin.rs \
               crates/engine/bamboo-tools/tests/project_shell.rs tests/project_shell_server.rs)"
             if [[ -n "$changed" ]]; then shell_sandbox=true; fi
           elif [[ "$NATIVE_DIAGNOSTICS" == true ]]; then

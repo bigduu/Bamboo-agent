@@ -196,9 +196,13 @@ impl ProjectShell {
             .tempdir_in(temp_base)
             .map_err(|e| format!("Cannot allocate private shell directory: {e}"))?;
         let scratch = task.path().join("work");
+        // Bubblewrap can create sandbox-local ancestors for the scratch mount.
+        // Put the denied canary inside its own unmapped sibling directory.
+        let private = task.path().join("private");
         let readable = scratch.join("sandbox-check");
-        let denied = task.path().join("sandbox-check");
+        let denied = private.join("sandbox-check");
         std::fs::create_dir(&scratch)
+            .and_then(|_| std::fs::create_dir(&private))
             .and_then(|_| std::fs::write(&readable, b"check"))
             .and_then(|_| std::fs::write(&denied, b"check"))
             .map_err(|e| format!("Cannot prepare shell sandbox preflight: {e}"))?;
