@@ -235,7 +235,7 @@ pub(super) struct ToolExecutionOutcome {
 }
 
 impl ToolExecutionOutcome {
-    fn rejected_before_dispatch(error: String) -> Self {
+    pub(super) fn rejected_before_dispatch(error: String) -> Self {
         Self {
             output_cap: None,
             permission_replay_origin: None,
@@ -341,12 +341,15 @@ pub(super) async fn execute_model_requested_tool_call_only(
         effective_callable_set,
         &ctx.tool_call.function.name,
     ) else {
-        let message = retired_shell_call_error(effective_callable_set, &ctx).unwrap_or_else(|| {
-            format!(
-                "Tool '{}' is not callable at the current conversation position",
-                ctx.tool_call.function.name
-            )
-        });
+        let tool_name = &ctx.tool_call.function.name;
+        let message = if let Some(recovery) = retired_shell_call_error(effective_callable_set, &ctx)
+        {
+            recovery
+        } else if effective_callable_set.is_malformed_model_reference(tool_name) {
+            super::INVALID_TOOL_NAME_MESSAGE.to_owned()
+        } else {
+            format!("Tool '{tool_name}' is not callable at the current conversation position")
+        };
         tracing::warn!(
             "[{}][round:{}] Tool call rejected by capability loading before ToolStart: tool_call_id={}, tool_name={}",
             ctx.session_id,
@@ -3954,6 +3957,63 @@ mod hook_tests {
             event,
             AgentEvent::ToolStart { .. } | AgentEvent::HookLifecycle { .. }
         )));
+    }
+
+    #[tokio::test]
+    async fn malformed_model_tool_names_get_actionable_feedback_and_keep_valid_siblings() {
+        let executor = Arc::new(NameRecordingExecutor::new(&[
+            "daily report",
+            "monthly report",
+        ]));
+        let tools: Arc<dyn ToolExecutor> = executor.clone();
+        let callable = effective_callable_set(
+            &["daily report", "monthly report"],
+            CapabilityLoadingMode::Progressive,
+            &["daily report"],
+        );
+        let (events, mut received) = mpsc::channel(16);
+        let mut batch = bamboo_agent_core::tools::ToolCallAccumulator::new();
+        let names = [
+            "report</arg_value>",
+            "mcp__ordinary_fragment",
+            "monthly report",
+            "daily report",
+        ];
+        for (index, name) in names.iter().enumerate() {
+            let mut call = probe_call(name);
+            call.id = format!("call-{index}");
+            batch.update(call);
+        }
+
+        let calls = batch.finalize();
+        assert_eq!(calls.len(), names.len());
+        let mut outcomes = Vec::new();
+        for (index, call) in calls.iter().enumerate() {
+            assert_eq!(call.id, format!("call-{index}"));
+            assert_eq!(call.function.name, names[index]);
+            outcomes.push(execute_without_hooks(&callable, &tools, call, &events).await);
+        }
+        let invalid = outcomes[0].result.as_ref().unwrap_err();
+        assert!(invalid.contains("Invalid tool name"), "{invalid}");
+        assert!(invalid.contains("arguments"), "{invalid}");
+        assert!(!invalid.contains(names[0]));
+        assert!(!outcomes[0].post_tool_hook_eligible);
+        for unavailable in &outcomes[1..3] {
+            assert!(unavailable
+                .result
+                .as_ref()
+                .unwrap_err()
+                .contains("not callable at the current conversation position"));
+        }
+        assert!(outcomes[3].result.is_ok());
+        assert_eq!(executor.entered(), ["daily report"]);
+        let starts: Vec<_> = std::iter::from_fn(|| received.try_recv().ok())
+            .filter_map(|event| match event {
+                AgentEvent::ToolStart { tool_call_id, .. } => Some(tool_call_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(starts, ["call-3"]);
     }
 
     #[tokio::test]

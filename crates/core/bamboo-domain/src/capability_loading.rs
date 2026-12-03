@@ -461,12 +461,28 @@ impl EffectiveCallableSet {
         self.callable_execution_names.contains(execution_name)
     }
 
+    fn resolve_registered_reference(&self, reference: &str) -> Option<String> {
+        resolve_tool_reference_name(reference, |name| {
+            self.catalog_execution_names.contains(name)
+        })
+    }
+
+    /// Recognize malformed model input while preserving registered SDK names
+    /// and their aliases, including tools that have not been loaded yet.
+    pub fn is_malformed_model_reference(&self, reference: &str) -> bool {
+        let name = reference.trim();
+        name.is_empty()
+            || (name
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '<' | '>'))
+                && self.resolve_registered_reference(name).is_none()
+                && crate::tool_names::retired_shell_tool_replacement(name).is_none())
+    }
+
     /// Resolve a model reference exact-first against the complete catalog, then
     /// admit it only when that exact identity belongs to the callable subset.
     pub fn resolve_callable_reference(&self, reference: &str) -> Option<String> {
-        let execution_name = resolve_tool_reference_name(reference, |name| {
-            self.catalog_execution_names.contains(name)
-        })?;
+        let execution_name = self.resolve_registered_reference(reference)?;
         self.callable_execution_names
             .contains(&execution_name)
             .then_some(execution_name)
@@ -980,6 +996,45 @@ mod tests {
         assert_eq!(
             with_custom.resolve_callable_reference("applyPatch"),
             Some("apply_patch".to_string())
+        );
+    }
+
+    #[test]
+    fn model_tool_name_syntax_preserves_registered_references_and_aliases() {
+        let catalog = classified_catalog(&["daily report", "Read"]);
+        let callable = EffectiveCallableSet::from_catalog(
+            &catalog,
+            CapabilityLoadingMode::Progressive,
+            std::iter::empty::<&str>(),
+        );
+        for name in [
+            "",
+            "  ",
+            "report unknown",
+            "next<tool_call>report",
+            "report</value>",
+            "rep\u{0000}ort",
+            "未知\u{3000}报告",
+        ] {
+            assert!(callable.is_malformed_model_reference(name), "{name:?}");
+        }
+        for name in [
+            "daily report",
+            "plugin::daily report",
+            " Default:: Bash ",
+            "  Read  ",
+            "legacy:: read",
+            "mcp__ordinary_fragment",
+            "example.v2/report-ok",
+        ] {
+            assert!(!callable.is_malformed_model_reference(name), "{name:?}");
+        }
+        assert_eq!(callable.resolve_callable_reference("daily report"), None);
+        assert_eq!(
+            callable
+                .resolve_callable_reference("legacy:: read")
+                .as_deref(),
+            Some("Read")
         );
     }
 
