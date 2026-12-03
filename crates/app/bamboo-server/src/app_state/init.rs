@@ -589,6 +589,7 @@ pub fn build_schedule_manager(
         project_store,
         workspace_resolver,
         workflow_runs,
+        None,
         tokio_util::sync::CancellationToken::new(),
     )
 }
@@ -612,6 +613,9 @@ pub(crate) fn build_schedule_manager_with_shutdown(
     project_store: Arc<bamboo_projects::ProjectStore>,
     workspace_resolver: bamboo_agent_core::workspace_state::WorkspaceResolver,
     workflow_runs: crate::workflow::WorkflowRunAccess,
+    shell_coordinator: Option<
+        Arc<bamboo_engine::session_app::child_completion_coordinator::ChildCompletionCoordinator>,
+    >,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> Arc<ScheduleManager> {
     let base_ctx = ScheduleContext {
@@ -634,8 +638,9 @@ pub(crate) fn build_schedule_manager_with_shutdown(
         resolve_run_config: Arc::new(|_| unimplemented!("replaced by build_schedule_context")),
     };
     Arc::new(ScheduleManager::new_with_shutdown(
-        build_schedule_context(base_ctx, config, provider_registry),
+        build_schedule_context(base_ctx, config.clone(), provider_registry.clone()),
         shutdown,
+        shell_coordinator.map(|coordinator| (coordinator, config, provider_registry)),
     ))
 }
 

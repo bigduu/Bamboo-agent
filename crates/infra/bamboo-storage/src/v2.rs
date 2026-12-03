@@ -786,6 +786,22 @@ impl<'de> Deserialize<'de> for SessionControlPlane {
     }
 }
 
+const MAIN_RUN_CHECKPOINT_KEYS: &[&str] = &[
+    bamboo_domain::session::PACED_LOOP_OUTCOME_METADATA_KEY,
+    bamboo_domain::session::SCHEDULE_NATIVE_CHECKPOINT_METADATA_KEY,
+];
+
+fn retain_main_run_checkpoint(main: &Session, target: &mut Session, key: &str) {
+    match main.metadata.get(key) {
+        Some(checkpoint) => {
+            target.metadata.insert(key.into(), checkpoint.clone());
+        }
+        None => {
+            target.metadata.remove(key);
+        }
+    }
+}
+
 /// Build the runtime sidecar from control state. Main owns the transcripts
 /// and the receipts that commit with them.
 pub(crate) fn runtime_sidecar_snapshot(session: &Session) -> Session {
@@ -800,10 +816,9 @@ pub(crate) fn runtime_sidecar_snapshot(session: &Session) -> Session {
     snapshot
         .metadata
         .remove(bamboo_domain::PENDING_PERMISSION_CONTINUATION_KEY);
-    // A paced outcome must commit with its final transcript in Main.
-    snapshot
-        .metadata
-        .remove(bamboo_domain::session::PACED_LOOP_OUTCOME_METADATA_KEY);
+    for key in MAIN_RUN_CHECKPOINT_KEYS {
+        snapshot.metadata.remove(*key);
+    }
     if let Some(metadata) = snapshot.runtime_metadata.as_mut() {
         // Admission ids must be committed atomically with their transcript
         // messages in session.json. Duplicating them into runtime.json would
@@ -843,15 +858,8 @@ fn overlay_runtime_sidecar(main: Session, sidecar: Option<Session>) -> Session {
         Some(mut side) => {
             side.observe_main_session_version(main.session_version);
             crate::session_merge::retain_pending_permission_until_main(&main, &mut side);
-            let paced_outcome_key = bamboo_domain::session::PACED_LOOP_OUTCOME_METADATA_KEY;
-            match main.metadata.get(paced_outcome_key) {
-                Some(outcome) => {
-                    side.metadata
-                        .insert(paced_outcome_key.into(), outcome.clone());
-                }
-                None => {
-                    side.metadata.remove(paced_outcome_key);
-                }
+            for key in MAIN_RUN_CHECKPOINT_KEYS {
+                retain_main_run_checkpoint(&main, &mut side, key);
             }
             retain_side_chat_clear_epoch(&main, &mut side);
             root_actor_input::retain_managed_workspace_bindings(&mut side, Some(&main));
@@ -2001,6 +2009,8 @@ const COPY_TRANSIENT_METADATA_KEYS: &[&str] = &[
     bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY,
     bamboo_domain::session::PACED_LOOP_METADATA_KEY,
     bamboo_domain::session::PACED_LOOP_OUTCOME_METADATA_KEY,
+    bamboo_domain::session::SCHEDULE_NATIVE_POLICY_METADATA_KEY,
+    bamboo_domain::session::SCHEDULE_NATIVE_CHECKPOINT_METADATA_KEY,
     "runtime.host_run_id",
     "runtime.root_writer_observation_v1",
     "runtime.host_launch_generation",
@@ -7329,6 +7339,12 @@ impl SessionStoreV2 {
         session
             .metadata
             .remove(bamboo_domain::session::PACED_LOOP_OUTCOME_METADATA_KEY);
+        session
+            .metadata
+            .remove(bamboo_domain::session::SCHEDULE_NATIVE_POLICY_METADATA_KEY);
+        session
+            .metadata
+            .remove(bamboo_domain::session::SCHEDULE_NATIVE_CHECKPOINT_METADATA_KEY);
         session.updated_at = Utc::now();
 
         // Commit the epoch with Main so a first-question retry cannot cross
@@ -8774,25 +8790,24 @@ impl SessionStoreV2 {
         if let Some(previous) = previous_main.as_ref() {
             normalized.adopt_model_selection(previous);
             retain_side_chat_clear_epoch(previous, &mut normalized);
-            let key = bamboo_domain::session::PACED_LOOP_OUTCOME_METADATA_KEY;
-            let owns_paced_outcome = guards.root_outcome_finalized
-                && guards.root_actor.as_ref().is_some_and(|actor| {
-                    normalized
-                        .metadata
-                        .get(key)
+            let final_owner = guards
+                .root_actor
+                .as_ref()
+                .filter(|_| guards.root_outcome_finalized);
+            for &key in MAIN_RUN_CHECKPOINT_KEYS {
+                let owns_checkpoint = final_owner.is_some_and(|actor| {
+                    normalized.metadata.get(key)
                         .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-                        .is_some_and(|outcome| {
-                            outcome["run_id"].as_str() == Some(actor.owner().fence.run_id.as_str())
+                        .is_some_and(|checkpoint| {
+                            checkpoint["run_id"].as_str() == Some(actor.owner().fence.run_id.as_str())
+                                && (key != bamboo_domain::session::SCHEDULE_NATIVE_CHECKPOINT_METADATA_KEY
+                                    || previous.metadata.get("schedule_run_id").is_some_and(|run| {
+                                        checkpoint["schedule_run_id"].as_str() == Some(run.as_str())
+                                    }))
                         })
                 });
-            if !owns_paced_outcome {
-                match previous.metadata.get(key) {
-                    Some(outcome) => {
-                        normalized.metadata.insert(key.into(), outcome.clone());
-                    }
-                    None => {
-                        normalized.metadata.remove(key);
-                    }
+                if !owns_checkpoint {
+                    retain_main_run_checkpoint(previous, &mut normalized, key);
                 }
             }
         }
@@ -13743,6 +13758,48 @@ mod tests {
         .await?;
         let after_main = storage.load_session(&root.id).await?.unwrap();
         assert_eq!(after_main.metadata[OUTCOME], completed.to_string());
+        assert_eq!(after_main.messages[1].content, "scheduled result");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn native_schedule_checkpoint_cannot_lead_the_main_transcript() -> io::Result<()> {
+        use bamboo_domain::session::SCHEDULE_NATIVE_CHECKPOINT_METADATA_KEY as CHECKPOINT;
+
+        let (storage, _temp_dir) = create_temp_storage().await?;
+        let mut session = Session::new("native-schedule-main-checkpoint", "test-model");
+        session.add_message(Message::user("original schedule prompt"));
+        storage.save_session(&session).await?;
+        session.add_message(Message::assistant("scheduled result", None));
+        session.metadata.insert(CHECKPOINT.into(), serde_json::json!({
+            "run_id": "final-execution", "schedule_run_id": "original-occurrence", "status": "success"
+        }).to_string());
+        session.set_last_run_status("completed");
+        storage.save_runtime_state(&session).await?;
+
+        let directory = storage.sessions_dir.join(&session.id);
+        let sidecar = SessionStoreV2::read_runtime_sidecar_at(
+            &directory.join(RUNTIME_SIDECAR_FILE),
+            &session.id,
+        )
+        .await?
+        .unwrap();
+        assert!(!sidecar.metadata.contains_key(CHECKPOINT));
+        let before_main = storage.load_session(&session.id).await?.unwrap();
+        assert_eq!(before_main.last_run_status().as_deref(), Some("completed"));
+        assert!(!before_main.metadata.contains_key(CHECKPOINT));
+        assert_eq!(before_main.messages.len(), 1);
+
+        fs::write(
+            directory.join("session.json"),
+            compact_main::serialize_main(&session)?,
+        )
+        .await?;
+        let after_main = storage.load_session(&session.id).await?.unwrap();
+        assert_eq!(
+            after_main.metadata[CHECKPOINT],
+            session.metadata[CHECKPOINT]
+        );
         assert_eq!(after_main.messages[1].content, "scheduled result");
         Ok(())
     }

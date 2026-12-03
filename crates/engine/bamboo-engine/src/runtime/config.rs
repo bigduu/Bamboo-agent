@@ -284,9 +284,20 @@ pub trait BashResumeHook: Send + Sync {
     /// durably suspended waiting on the background shells in `bash_ids`.
     fn arrange_bash_self_resume(&self, session_id: String, bash_ids: Vec<String>);
 
+    /// Whether this caller can hand the legacy Bash catalog to a resume hook.
+    fn supports_legacy_bash(&self) -> bool {
+        true
+    }
+
     /// Older hosts remain pull-only unless they explicitly implement the
     /// owner-checked exec handoff and durable completion delivery below.
     fn supports_background_exec(&self) -> bool {
+        false
+    }
+
+    /// The Host has bound this unattended execution to a durable continuation
+    /// whose owner will be reconstructed when the command completes.
+    fn supports_unattended_background_exec(&self) -> bool {
         false
     }
 

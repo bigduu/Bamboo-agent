@@ -172,11 +172,7 @@ impl BackgroundExecConversation {
 impl BackgroundExecStopReceipt {
     /// Read the physical Stop confirmation for one original managed Run.
     /// The Host validates the command handle when creating this receipt.
-    pub(super) fn confirms_run(
-        session: &Session,
-        run_id: &str,
-        run_reset_sha256: Option<&str>,
-    ) -> bool {
+    pub fn confirms_run(session: &Session, run_id: &str, run_reset_sha256: Option<&str>) -> bool {
         let Ok(conversation) = BackgroundExecConversation::capture(session) else {
             return false;
         };
