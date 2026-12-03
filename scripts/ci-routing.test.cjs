@@ -119,6 +119,19 @@ test("ARM64 frontend failure retains both output streams and fails the job", t =
     "frontend test output\nbounded Host failure evidence\n");
 });
 
+test("Linux project shell verification reuses the two required feature jobs", () => {
+  const scope = job(ci, "validation-source");
+  assert.match(scope, /git diff --name-only "\$BASE_SHA" "\$GITHUB_SHA" --/);
+  assert.match(scope, /crates\/engine\/bamboo-tools\/src\/tools\/project_shell\.rs/);
+  const shards = job(ci, "feature-shards");
+  const amd64 = shards.split("      - name: Verify native Linux x86_64 project shell\n")[1];
+  assert.match(amd64, /^        if: matrix\.shard == 'agent-tests-3' && needs\.validation-source\.outputs\.shell_sandbox == 'true'/);
+  assert.ok(script(amd64).includes('"$CARGO_TARGET_DIR/debug/bamboo" "$RUNNER_TEMP"'));
+  const arm64 = job(ci, "arm64-feature").split("      - name: Verify native Linux ARM64 project shell\n")[1];
+  assert.match(arm64, /^        if: runner\.os == 'Linux' && needs\.validation-source\.outputs\.shell_sandbox == 'true'/);
+  assert.ok(script(arm64).includes('"$CARGO_TARGET_DIR/$BAMBOO_TEST_TARGET/debug/bamboo"'));
+});
+
 test("browser matrix executes a complete disjoint file selection and preserves child isolation", () => {
   const inventory = fs.readdirSync("browser-runtime").filter(file => file.endsWith(".test.cjs")).sort();
   const run = (shard, { source = ci, files = inventory, status = 0 } = {}) => {

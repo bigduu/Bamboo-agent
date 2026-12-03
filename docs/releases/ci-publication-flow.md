@@ -44,10 +44,15 @@ The macOS native Rust owner also builds the pinned Codex shell policy helper,
 records its hash, and runs both `bamboo-tools --test project_shell` cases with
 the native fixture enabled. This covers configuration failure, real Seatbelt
 confinement, process ownership, and stdin/EOF on the compiled tool dispatcher.
-It reuses the same helper with the Cargo-built Bamboo CLI and checks two completed
-HTTP sessions against a loopback provider, including the persisted refusal for
-a second project. The configuration-error test also runs in the ordinary Cargo
-package catalog.
+It reuses the same helper with the Cargo-built Bamboo CLI and checks the authorized,
+interactive and refused HTTP sessions against a loopback provider. The
+configuration-error test also runs in the ordinary Cargo package catalog.
+
+Shell sandbox changes run the Linux native and Host cases in the existing
+`agent-tests-3` and Linux ARM64 frontend jobs. The shell runs reuse each job's
+compiled Bamboo CLI and build the pinned Linux helper with its bubblewrap.
+Both captures include the exact native case result and the persisted Host tool
+outcomes. Unrelated changes use the ordinary feature catalog.
 
 For Windows Project read-only proof, dispatch the existing Ticket Platform
 Adapter workflow with the candidate branch and exact source SHA. Its Windows

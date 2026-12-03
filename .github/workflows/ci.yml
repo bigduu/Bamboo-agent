@@ -52,6 +52,7 @@ jobs:
       full: ${{ steps.source.outputs.full }}
       feature: ${{ steps.source.outputs.feature }}
       docs_only: ${{ steps.scope.outputs.docs_only }}
+      shell_sandbox: ${{ steps.scope.outputs.shell_sandbox }}
     steps:
       - name: Select the event source
         id: source
@@ -87,14 +88,24 @@ jobs:
         id: scope
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          NATIVE_DIAGNOSTICS: ${{ inputs.native_diagnostics }}
         shell: bash
         run: |
           set -euo pipefail
           docs_only=false
+          shell_sandbox=false
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             docs_only="$(node scripts/ci-change-scope.cjs "$BASE_SHA" "$GITHUB_SHA")"
+            changed="$(git diff --name-only "$BASE_SHA" "$GITHUB_SHA" -- \
+              .github/workflows/ci.yml scripts/build-shell-policy.sh scripts/project-shell-sandbox \
+              crates/engine/bamboo-tools/src/tools/project_shell.rs \
+              crates/engine/bamboo-tools/src/tools/bash_runtime.rs \
+              crates/engine/bamboo-tools/tests/project_shell.rs tests/project_shell_server.rs)"
+            if [[ -n "$changed" ]]; then shell_sandbox=true; fi
+          elif [[ "$NATIVE_DIAGNOSTICS" == true ]]; then
+            shell_sandbox=true
           fi
-          printf 'docs_only=%s\n' "$docs_only" >> "$GITHUB_OUTPUT"
+          printf 'docs_only=%s\nshell_sandbox=%s\n' "$docs_only" "$shell_sandbox" >> "$GITHUB_OUTPUT"
 
   quick-checks:
     name: Quick Checks
@@ -362,7 +373,7 @@ jobs:
           - packages-2
           - packages-3
           - packages-4
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.shard == 'agent-tests-3' && needs.validation-source.outputs.shell_sandbox == 'true' && 'ubuntu-22.04' || 'ubuntu-latest' }}
     timeout-minutes: 90
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target/feature-tests
@@ -402,6 +413,13 @@ jobs:
           } | tee "$RUNNER_TEMP/bamboo-feature-profile.log"
       - name: Run default and additive Unit/E2E with shared outputs
         run: node scripts/run-feature-tests.cjs
+      - name: Verify native Linux x86_64 project shell
+        if: matrix.shard == 'agent-tests-3' && needs.validation-source.outputs.shell_sandbox == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          scripts/project-shell-sandbox/verify-linux-feature.sh "$CARGO_TARGET_DIR/debug/bamboo" "$RUNNER_TEMP"
       - name: Record final feature disk usage
         if: always()
         shell: bash
@@ -426,6 +444,7 @@ jobs:
           path: |
             ${{ runner.temp }}/bamboo-feature-tests-*/*
             ${{ runner.temp }}/bamboo-feature-profile.log
+            ${{ runner.temp }}/bamboo-linux-shell-*
           if-no-files-found: ignore
           retention-days: 7
 
@@ -500,12 +519,28 @@ jobs:
           NODE
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test -z "$(git status --porcelain --untracked-files=all)"
+      - name: Verify native Linux ARM64 project shell
+        if: runner.os == 'Linux' && needs.validation-source.outputs.shell_sandbox == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          scripts/project-shell-sandbox/verify-linux-feature.sh \
+            "$CARGO_TARGET_DIR/$BAMBOO_TEST_TARGET/debug/bamboo" "$RUNNER_TEMP" "$BAMBOO_TEST_TARGET"
       - name: Preserve failed ARM64 frontend evidence
         if: failure()
         uses: actions/upload-artifact@v7
         with:
           name: arm64-embedded-frontend-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/bamboo-arm64-frontend.log
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Preserve ARM64 shell sandbox evidence
+        if: always() && runner.os == 'Linux' && needs.validation-source.outputs.shell_sandbox == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: arm64-project-shell-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bamboo-linux-shell-*
           if-no-files-found: ignore
           retention-days: 7
 

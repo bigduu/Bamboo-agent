@@ -93,10 +93,11 @@ impl ProjectShell {
         match std::env::var_os("BAMBOO_SHELL_SANDBOX").as_deref() {
             None => return Ok(None),
             Some(value) if value == "off" => return Ok(None),
-            Some(value) if value == "project" && cfg!(target_os = "macos") => {}
+            Some(value)
+                if value == "project" && cfg!(any(target_os = "macos", target_os = "linux")) => {}
             Some(value) if value == "project" => {
                 return Err(ToolError::Execution(
-                    "Project shell sandbox requires macOS".into(),
+                    "Project shell sandbox requires macOS or Linux".into(),
                 ));
             }
             Some(_) => {
@@ -117,14 +118,15 @@ impl ProjectShell {
         })?;
         // Accept the two standard macOS system aliases, never a project-supplied
         // symlink or a relative path that could change the Host grant.
-        let system_alias = ["/tmp", "/var"].iter().any(|alias| {
-            root.strip_prefix(alias).is_ok_and(|tail| {
-                Path::new("/private")
-                    .join(alias.trim_start_matches('/'))
-                    .join(tail)
-                    == canonical
-            })
-        });
+        let system_alias = cfg!(target_os = "macos")
+            && ["/tmp", "/var"].iter().any(|alias| {
+                root.strip_prefix(alias).is_ok_and(|tail| {
+                    Path::new("/private")
+                        .join(alias.trim_start_matches('/'))
+                        .join(tail)
+                        == canonical
+                })
+            });
         if !canonical.is_dir()
             || canonical.parent().is_none()
             || (canonical != root && !system_alias)
@@ -173,7 +175,12 @@ impl ProjectShell {
         cwd: &Path,
         text: &str,
     ) -> Result<(Command, TempDir), String> {
-        let temp_base = [std::env::temp_dir(), PathBuf::from("/private/tmp")]
+        let platform_tmp = if cfg!(target_os = "macos") {
+            "/private/tmp"
+        } else {
+            "/var/tmp"
+        };
+        let temp_base = [std::env::temp_dir(), PathBuf::from(platform_tmp)]
             .into_iter()
             .filter_map(|p| p.canonicalize().ok())
             .find(|p| p.is_dir() && !p.starts_with(&self.root))
@@ -197,7 +204,7 @@ impl ProjectShell {
             .map_err(|e| format!("Cannot prepare shell sandbox preflight: {e}"))?;
 
         let policy = self.compile_policy(&scratch).await?;
-        let mut probe = policy.command(cwd, &scratch);
+        let mut probe = policy.command(self, cwd, &scratch);
         probe
             .arg("-c")
             .arg(r#"/bin/cat "$1" >/dev/null && printf ok > "$1" && ! /bin/cat "$2" >/dev/null 2>&1 && ! (printf x > "$2") 2>/dev/null"#)
@@ -210,19 +217,22 @@ impl ProjectShell {
         let status = tokio::time::timeout(START_TIMEOUT, probe.status())
             .await
             .map_err(|_| "Shell sandbox preflight timed out".to_string())?
-            .map_err(|e| format!("Cannot start macOS shell sandbox: {e}"))?;
+            .map_err(|e| format!("Cannot start project shell sandbox: {e}"))?;
         if !status.success() {
-            return Err("macOS shell sandbox failed its isolation preflight".into());
+            return Err("Project shell sandbox failed its isolation preflight".into());
         }
         std::fs::remove_file(readable)
             .map_err(|e| format!("Cannot finalize private shell directory: {e}"))?;
-        let mut command = policy.command(cwd, &scratch);
+        let mut command = policy.command(self, cwd, &scratch);
         command.arg("-c").arg(text);
         Ok((command, task))
     }
     async fn compile_policy(&self, scratch: &Path) -> Result<Policy, String> {
         const MAX_BYTES: u64 = 512 * 1024;
-        let mut child = Command::new(&self.helper)
+        let mut compiler = Command::new(&self.helper);
+        #[cfg(target_os = "linux")]
+        compiler.arg("compile");
+        let mut child = compiler
             .arg(&self.root)
             .arg(scratch)
             .current_dir("/")
@@ -251,10 +261,7 @@ impl ProjectShell {
         .map_err(|e| format!("Shell policy compiler failed: {e}"))?;
         let policy: Policy = serde_json::from_slice(&bytes)
             .map_err(|e| format!("Invalid shell policy compiler response: {e}"))?;
-        if policy.codex_commit != CODEX_COMMIT
-            || policy.profile.is_empty()
-            || !policy.definitions.iter().all(|d| d.starts_with("-D"))
-        {
+        if policy.codex_commit != CODEX_COMMIT || !policy.valid_launch() {
             return Err("Incompatible shell policy compiler response".into());
         }
         Ok(policy)
@@ -265,17 +272,47 @@ impl ProjectShell {
 #[serde(deny_unknown_fields)]
 struct Policy {
     codex_commit: String,
+    #[cfg(target_os = "linux")]
+    permission_profile: String,
+    #[cfg(not(target_os = "linux"))]
     profile: String,
+    #[cfg(not(target_os = "linux"))]
     definitions: Vec<String>,
 }
 
 impl Policy {
-    fn command(&self, cwd: &Path, scratch: &Path) -> Command {
+    #[cfg(not(target_os = "linux"))]
+    fn valid_launch(&self) -> bool {
+        !self.profile.is_empty() && self.definitions.iter().all(|d| d.starts_with("-D"))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn valid_launch(&self) -> bool {
+        !self.permission_profile.is_empty()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn launcher(&self, _project: &ProjectShell, _cwd: &Path) -> Command {
         let mut cmd = Command::new("/usr/bin/sandbox-exec");
-        cmd.arg("-p")
-            .arg(&self.profile)
-            .args(&self.definitions)
-            .args(["--", "/bin/sh"])
+        cmd.arg("-p").arg(&self.profile).args(&self.definitions);
+        cmd
+    }
+
+    #[cfg(target_os = "linux")]
+    fn launcher(&self, project: &ProjectShell, cwd: &Path) -> Command {
+        let mut cmd = Command::new(&project.helper);
+        cmd.arg("--sandbox-policy-cwd")
+            .arg(&project.root)
+            .arg("--command-cwd")
+            .arg(cwd)
+            .arg("--permission-profile")
+            .arg(&self.permission_profile);
+        cmd
+    }
+
+    fn command(&self, project: &ProjectShell, cwd: &Path, scratch: &Path) -> Command {
+        let mut cmd = self.launcher(project, cwd);
+        cmd.args(["--", "/bin/sh"])
             .current_dir(cwd)
             .env_clear()
             .env("HOME", scratch)
