@@ -47,6 +47,14 @@ impl ShellWorkspace {
         })
     }
 
+    /// Read the native shell's bound default directory without resolving a
+    /// process cwd fallback. The round's captured binding takes precedence.
+    pub fn bound_default_directory(session_id: &str) -> Option<PathBuf> {
+        EXECUTING_SHELL_WORKSPACE
+            .try_with(|binding| binding.root_for(Some(session_id)).map(PathBuf::from))
+            .unwrap_or_else(|_| bamboo_agent_core::workspace_state::peek_workspace(session_id))
+    }
+
     pub(crate) fn for_dispatch(
         session_id: Option<&str>,
         registered: impl FnOnce() -> Option<String>,

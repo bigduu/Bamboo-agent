@@ -11,8 +11,11 @@ use tokio_util::sync::CancellationToken;
 use super::config::AgentLoopConfig;
 
 mod task_list_stop;
+mod test_command_stop;
 mod workspace_file_stop;
 pub use task_list_stop::{TaskListStop, TaskListStopObservation, TaskListStopOutcome};
+pub(crate) use test_command_stop::TestShellReceipt;
+pub use test_command_stop::{TestCommandStop, TestCommandStopObservation, TestCommandStopOutcome};
 pub use workspace_file_stop::{
     WorkspaceFileStop, WorkspaceFileStopObservation, WorkspaceFileStopOutcome,
 };
@@ -43,12 +46,14 @@ pub struct CountedLoopConfig {
 enum StopPredicate {
     TaskListComplete,
     WorkspaceFileExists(String),
+    TestCommand(Option<String>),
 }
 
 #[derive(Clone)]
 struct CountedLoopOwner {
     run: crate::session_activation::SessionRunOwnership,
     session_birth: chrono::DateTime<chrono::Utc>,
+    test_command: Option<std::sync::Arc<test_command_stop::TestCommandTracker>>,
 }
 
 impl std::fmt::Debug for CountedLoopConfig {
@@ -88,6 +93,16 @@ impl CountedLoopConfig {
         self
     }
 
+    /// Finish early after the latest matching native shell command exits
+    /// successfully in the current iteration's default Workspace. The
+    /// predicate observes explicit tool calls at the iteration boundary.
+    pub fn until_test_command_succeeds(mut self, command: impl AsRef<str>) -> Self {
+        self.stop_predicate = Some(StopPredicate::TestCommand(
+            test_command_stop::command_sha256(command.as_ref()),
+        ));
+        self
+    }
+
     /// Bind only the request value after consuming its real execution lease.
     /// Earlier stop/config clones remain unbound and convey no ownership.
     pub(crate) fn bind_owner(
@@ -98,6 +113,8 @@ impl CountedLoopConfig {
         self.owner = Some(CountedLoopOwner {
             run,
             session_birth: session.created_at,
+            test_command: matches!(self.stop_predicate, Some(StopPredicate::TestCommand(_)))
+                .then(std::sync::Arc::default),
         });
     }
 
@@ -177,6 +194,8 @@ pub struct LoopState {
     pub task_list_stop: Option<TaskListStop>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_file_stop: Option<WorkspaceFileStop>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_command_stop: Option<TestCommandStop>,
 }
 
 fn invalid(reason: &str) -> AgentError {
@@ -202,13 +221,14 @@ impl LoopState {
             self.control.as_ref(),
             self.task_list_stop,
             self.workspace_file_stop.as_ref(),
+            self.test_command_stop.as_ref(),
         ) {
-            (1, None, None, None) => self.objective_revision == 1,
-            (2, Some(control), None, None) => {
+            (1, None, None, None, None) => self.objective_revision == 1,
+            (2, Some(control), None, None, None) => {
                 control.validate(self)?;
                 self.objective_revision > 0 && self.objective_revision < u64::MAX
             }
-            (3, None, Some(stop), None) => {
+            (3, None, Some(stop), None, None) => {
                 self.objective_revision == 1
                     && stop.last_observation.is_none_or(|observation| {
                         self.valid_stop_observation(
@@ -218,7 +238,7 @@ impl LoopState {
                         )
                     })
             }
-            (4, None, None, Some(stop)) => {
+            (4, None, None, Some(stop), None) => {
                 self.objective_revision == 1
                     && workspace_file_stop::valid_relative_path(&stop.relative_path)
                     && stop.last_observation.as_ref().is_none_or(|observation| {
@@ -228,6 +248,16 @@ impl LoopState {
                                 observation.outcome == WorkspaceFileStopOutcome::Missing,
                                 observation.outcome.failure().is_some(),
                             )
+                    })
+            }
+            (5, None, None, None, Some(stop)) => {
+                self.objective_revision == 1
+                    && test_command_stop::valid_digest(&stop.command_sha256)
+                    && stop.last_observation.is_none_or(|observation| {
+                        (1..=self.iterations_completed).contains(&observation.iteration)
+                            && (!observation.outcome.passed()
+                                || (observation.iteration == self.iterations_completed
+                                    && self.iterations_started == self.iterations_completed))
                     })
             }
             _ => false,
@@ -276,6 +306,12 @@ impl LoopState {
                 .as_ref()
                 .and_then(|stop| stop.last_observation.as_ref())
                 .is_some_and(|observation| observation.outcome == WorkspaceFileStopOutcome::Present)
+            || (self.rounds_started < self.max_total_rounds
+                && self
+                    .test_command_stop
+                    .as_ref()
+                    .and_then(|stop| stop.last_observation)
+                    .is_some_and(|observation| observation.outcome.passed()))
     }
 
     fn live(&self) -> bool {
@@ -307,6 +343,22 @@ impl LoopState {
             let failure = observation.outcome.failure();
             stop.last_observation = Some(observation);
             return Ok(failure);
+        }
+        if let Some(stop) = self.test_command_stop.as_mut() {
+            let workspace = session
+                .workspace_path_meta()
+                .filter(|path| test_command_stop::workspace(path));
+            let outcome = config
+                .effective_counted_loop()
+                .and_then(|counted| counted.owner.as_ref())
+                .and_then(|owner| owner.test_command.as_ref())
+                .map_or(TestCommandStopOutcome::Unavailable, |tracker| {
+                    tracker.observe(self.iterations_completed, workspace.as_deref())
+                });
+            stop.last_observation = Some(TestCommandStopObservation {
+                iteration: self.iterations_completed,
+                outcome,
+            });
         }
         Ok(None)
     }
@@ -664,6 +716,16 @@ pub(crate) async fn preflight(
                     "the Workspace file condition requires Session storage",
                 ));
             }
+            Some(StopPredicate::TestCommand(None)) => {
+                return Err(invalid(
+                    "the test command must be nonempty, at most 4096 bytes and contain no NUL",
+                ));
+            }
+            Some(StopPredicate::TestCommand(_)) if config.persistence.is_none() => {
+                return Err(invalid(
+                    "the test command condition requires Session storage",
+                ));
+            }
             _ => {}
         }
         if config.skip_initial_user_message
@@ -705,18 +767,30 @@ pub(crate) async fn begin(
         prompt,
     )?;
     let generation = uuid::Uuid::new_v4().to_string();
-    let (schema_version, task_list_stop, workspace_file_stop) = match &counted.stop_predicate {
-        Some(StopPredicate::TaskListComplete) => (3, Some(TaskListStop::default()), None),
-        Some(StopPredicate::WorkspaceFileExists(relative_path)) => (
-            4,
-            None,
-            Some(WorkspaceFileStop {
-                relative_path: relative_path.clone(),
-                last_observation: None,
-            }),
-        ),
-        None => (1, None, None),
-    };
+    let (schema_version, task_list_stop, workspace_file_stop, test_command_stop) =
+        match &counted.stop_predicate {
+            Some(StopPredicate::TaskListComplete) => (3, Some(TaskListStop::default()), None, None),
+            Some(StopPredicate::WorkspaceFileExists(relative_path)) => (
+                4,
+                None,
+                Some(WorkspaceFileStop {
+                    relative_path: relative_path.clone(),
+                    last_observation: None,
+                }),
+                None,
+            ),
+            Some(StopPredicate::TestCommand(Some(digest))) => (
+                5,
+                None,
+                None,
+                Some(TestCommandStop {
+                    command_sha256: digest.clone(),
+                    last_observation: None,
+                }),
+            ),
+            Some(StopPredicate::TestCommand(None)) => return Err(invalid("invalid test command")),
+            None => (1, None, None, None),
+        };
     let state = LoopState {
         schema_version,
         generation: generation.clone(),
@@ -733,6 +807,7 @@ pub(crate) async fn begin(
         control: None,
         task_list_stop,
         workspace_file_stop,
+        test_command_stop,
     };
     if let Err(error) = checkpoint(session, config, state).await {
         // The generation exists in memory before its first save returns. Keep
@@ -745,6 +820,47 @@ pub(crate) async fn begin(
         return failure.map(|()| Some(generation));
     }
     Ok(Some(generation))
+}
+
+pub(crate) fn capture_test_shell_receipt(
+    config: &AgentLoopConfig,
+    session_id: &str,
+    name: &str,
+    input: &serde_json::Value,
+    tools: &dyn bamboo_agent_core::tools::ToolExecutor,
+    result: Option<&bamboo_agent_core::ToolResult>,
+) -> Option<TestShellReceipt> {
+    let counted = config.effective_counted_loop()?;
+    let Some(StopPredicate::TestCommand(Some(digest))) = &counted.stop_predicate else {
+        return None;
+    };
+    test_command_stop::capture(digest, session_id, name, input, tools, result)
+}
+
+pub(crate) fn record_test_shell_receipt(
+    session: &Session,
+    config: &AgentLoopConfig,
+    receipt: TestShellReceipt,
+) -> Result<(), AgentError> {
+    let Some(tracker) = config
+        .effective_counted_loop()
+        .and_then(|counted| counted.owner.as_ref())
+        .filter(|owner| owner.session_birth == session.created_at)
+        .and_then(|owner| owner.test_command.as_ref())
+    else {
+        return Ok(());
+    };
+    if let Some(state) = read_loop_state(session)?.filter(|state| {
+        state.test_command_stop.is_some()
+            && state.status == LoopStatus::Running
+            && state.iterations_started == state.iterations_completed + 1
+    }) {
+        let workspace = session
+            .workspace_path_meta()
+            .filter(|path| test_command_stop::workspace(path));
+        tracker.record(state.iterations_started, workspace.as_deref(), receipt);
+    }
+    Ok(())
 }
 
 fn active_state(
@@ -914,11 +1030,14 @@ pub(crate) async fn terminal(
     let counted = config
         .effective_counted_loop()
         .expect("active state requires counted config");
-    let has_stop_predicate = state.task_list_stop.is_some() || state.workspace_file_stop.is_some();
+    let has_test_command = state.test_command_stop.is_some();
+    let has_stop_predicate =
+        state.task_list_stop.is_some() || state.workspace_file_stop.is_some() || has_test_command;
     let can_observe = state.task_list_stop.is_some()
+        || has_test_command
         || (state.workspace_file_stop.is_some() && state.rounds_started < state.max_total_rounds);
     let predicate_failure = if can_observe
-        && state.iterations_completed < state.max_iterations
+        && (state.iterations_completed < state.max_iterations || has_test_command)
         && !counted.stop.is_cancelled()
     {
         tokio::select! {
