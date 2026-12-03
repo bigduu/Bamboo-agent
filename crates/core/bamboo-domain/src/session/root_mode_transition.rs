@@ -70,6 +70,33 @@ pub struct RootModeOperationReceipt {
     pub outcome: RootModeOperationOutcome,
 }
 
+/// Exact Root mode a caller observed before preparing a chat message.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RootChatModePrecondition {
+    pub birth_token: String,
+    pub epoch: u64,
+    pub tool_authority_revision: u64,
+}
+
+impl RootChatModePrecondition {
+    pub fn is_valid(&self) -> bool {
+        self.birth_token.len() == 64
+            && self
+                .birth_token
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+    }
+
+    pub fn matches_session(&self, session: &Session) -> bool {
+        session.kind == super::SessionKind::Root
+            && session.parent_session_id.is_none()
+            && session.root_mode_transition_epoch == self.epoch
+            && session.root_tool_authority_revision == self.tool_authority_revision
+            && session.root_mode_birth_token() == self.birth_token
+    }
+}
+
 impl Session {
     /// Opaque lifetime token, so a deleted Root ID cannot reuse an old CAS.
     pub fn root_mode_birth_token(&self) -> String {

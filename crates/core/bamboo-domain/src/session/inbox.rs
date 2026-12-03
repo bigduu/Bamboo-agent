@@ -1313,6 +1313,8 @@ pub struct SessionInboxActivationIntent {
     /// is never a grant; storage validates the original guards before publish.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     supervised_root_origin: Option<super::SupervisedRootOutcomeInputOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    root_chat_mode: Option<super::RootChatModePrecondition>,
 }
 
 impl SessionInboxActivationIntent {
@@ -1323,6 +1325,7 @@ impl SessionInboxActivationIntent {
             delivery: None,
             expected_run_id: None,
             supervised_root_origin: None,
+            root_chat_mode: None,
         }
     }
 
@@ -1335,6 +1338,7 @@ impl SessionInboxActivationIntent {
             delivery: Some(delivery),
             expected_run_id: None,
             supervised_root_origin: None,
+            root_chat_mode: None,
         }
     }
 
@@ -1351,7 +1355,26 @@ impl SessionInboxActivationIntent {
             delivery: Some(SessionMessageDeliveryIntent::QueueOnly),
             expected_run_id: Some(expected_run_id.into()),
             supervised_root_origin: None,
+            root_chat_mode: None,
         })
+    }
+
+    /// v5 records the exact mode checked by the Root chat publisher.
+    pub fn for_root_chat_mode(
+        policy: SessionActivationPolicy,
+        mode: &super::RootChatModePrecondition,
+    ) -> Result<Self, SessionInboxError> {
+        let intent = Self {
+            version: 5,
+            root_chat_mode: Some(mode.clone()),
+            ..Self::new(policy)
+        };
+        intent.policy()?;
+        Ok(intent)
+    }
+
+    pub fn root_chat_mode(&self) -> Option<&super::RootChatModePrecondition> {
+        self.root_chat_mode.as_ref()
     }
 
     /// Preserve the existing scheduling choice while retaining historical
@@ -1404,17 +1427,20 @@ impl SessionInboxActivationIntent {
             self.policy,
             self.expected_run_id.as_deref(),
             self.supervised_root_origin.as_ref(),
+            self.root_chat_mode.as_ref(),
         ) {
-            (1, None, _, None, None)
-            | (2, Some(_), SessionActivationPolicy::RespectSpecificWait, None, None) => true,
+            (1, None, _, None, None, None)
+            | (2, Some(_), SessionActivationPolicy::RespectSpecificWait, None, None, None) => true,
             (
                 3,
                 Some(SessionMessageDeliveryIntent::QueueOnly),
                 SessionActivationPolicy::RespectSpecificWait,
                 Some(run_id),
                 None,
+                None,
             ) => valid_session_run_id(run_id),
-            (4, _, SessionActivationPolicy::RespectSpecificWait, None, Some(_)) => true,
+            (4, _, SessionActivationPolicy::RespectSpecificWait, None, Some(_), None) => true,
+            (5, None, _, None, None, Some(mode)) => mode.is_valid(),
             _ => false,
         };
         if !supported {
@@ -1702,6 +1728,8 @@ pub enum SessionInboxError {
     AdmissionCancelled,
     #[error(transparent)]
     ExpectedRunConflict(#[from] SessionRunConflict),
+    #[error("the Root mode changed before chat admission")]
+    RootChatModeConflict,
     #[error("session inbox target not found: {0}")]
     TargetNotFound(String),
     #[error("session inbox payload is {actual} bytes, limit is {limit}")]
@@ -2033,6 +2061,19 @@ pub trait SessionInboxPort: Send + Sync {
     ) -> Result<SessionInboxReceipt, SessionInboxError> {
         Err(SessionInboxError::Storage(
             "immediate SessionInbox activation intent is unsupported".into(),
+        ))
+    }
+
+    /// Publish one user's chat input while the same physical writer excludes
+    /// a Root mode selection or a change of lifetime.
+    async fn deliver_with_root_chat_mode(
+        &self,
+        _envelope: &SessionMessageEnvelope,
+        _policy: SessionActivationPolicy,
+        _mode: &super::RootChatModePrecondition,
+    ) -> Result<SessionInboxReceipt, SessionInboxError> {
+        Err(SessionInboxError::Storage(
+            "mode-checked Root chat admission is unsupported".into(),
         ))
     }
 

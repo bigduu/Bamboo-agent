@@ -4,16 +4,106 @@ use crate::error::ResponseResult;
 use super::{ChatRequest, SessionCreateOperationRecord};
 use crate::{app_state::AppState, handlers::agent::tickets};
 use actix_web::{http::StatusCode, HttpRequest, HttpResponse, ResponseError};
-use bamboo_domain::{Session, SessionInboxReceipt, SessionMessageEnvelope, SessionMessageId};
+use bamboo_domain::{
+    RootChatModePrecondition, Session, SessionActivationPolicy, SessionInboxError,
+    SessionInboxReceipt, SessionMessageEnvelope, SessionMessageId,
+};
 use bamboo_engine::execution::{
     reserve_session_execution, SessionExecutionReservation, SessionExecutionReserveOutcome,
 };
 use bamboo_engine::ticket_worker_plan::tickets::{
     HumanIngressRecord, Principal, VerifiedUserIngress,
 };
+use bamboo_engine::{SessionMessengerAdmission, SessionMessengerError};
 
 fn error(status: StatusCode, reason: impl ToString) -> HttpResponse {
     crate::error::json_error(status, reason.to_string())
+}
+
+pub(super) fn root_chat_mode_conflict(session_id: &str) -> HttpResponse {
+    HttpResponse::Conflict().json(serde_json::json!({
+        "error": {
+            "type": "api_error",
+            "code": "root_chat_mode_conflict",
+            "message": "The Root mode or lifetime changed before chat admission",
+        },
+        "session_id": session_id,
+    }))
+}
+
+pub(super) enum ChatInputCommitError {
+    RootChatModeConflict,
+    Other(String),
+}
+
+impl ChatInputCommitError {
+    pub(super) fn response(self, id: &str, default_status: StatusCode) -> HttpResponse {
+        match self {
+            Self::RootChatModeConflict => root_chat_mode_conflict(id),
+            Self::Other(reason) => error(default_status, reason),
+        }
+    }
+}
+
+pub(super) async fn admit_chat_input(
+    state: &AppState,
+    envelope: SessionMessageEnvelope,
+    policy: SessionActivationPolicy,
+    mode: Option<&RootChatModePrecondition>,
+) -> Result<SessionMessengerAdmission, ChatInputCommitError> {
+    let result = match mode {
+        Some(mode) => {
+            state
+                .session_messenger
+                .admit_with_root_chat_mode(envelope, policy, mode)
+                .await
+        }
+        None => {
+            state
+                .session_messenger
+                .admit_with_activation_intent(envelope, policy, None)
+                .await
+        }
+    };
+    result.map_err(|error| match error {
+        SessionMessengerError::Inbox(SessionInboxError::RootChatModeConflict) => {
+            ChatInputCommitError::RootChatModeConflict
+        }
+        other => ChatInputCommitError::Other(other.to_string()),
+    })
+}
+
+pub(super) async fn root_chat_mode_changed(
+    state: &AppState,
+    id: &str,
+    expected: Option<&RootChatModePrecondition>,
+) -> bool {
+    let Some(expected) = expected else {
+        return false;
+    };
+    state
+        .storage
+        .load_root_authority(id)
+        .await
+        .is_ok_and(|current| {
+            current
+                .as_ref()
+                .is_none_or(|session| !expected.matches_session(session))
+        })
+}
+
+pub(super) async fn persist_before_chat_input(
+    state: &AppState,
+    session: &Session,
+    mode: Option<&RootChatModePrecondition>,
+) -> Result<(), ChatInputCommitError> {
+    if let Err(error) = super::persist_and_cache_session_locked(state, session).await {
+        if root_chat_mode_changed(state, &session.id, mode).await {
+            return Err(ChatInputCommitError::RootChatModeConflict);
+        }
+        return Err(ChatInputCommitError::Other(error.to_string()));
+    }
+    Ok(())
 }
 
 pub(super) fn validate_skill_request(request: &ChatRequest) -> ResponseResult<()> {
@@ -146,13 +236,20 @@ pub(super) async fn queue(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "Canonical Supervisor authority unavailable",
                 )
-            })?
-            .ok_or_else(|| {
-                error(
-                    StatusCode::CONFLICT,
-                    "Supervisor disappeared before chat admission",
-                )
             })?;
+        if request.expected_root_mode.as_ref().is_some_and(|mode| {
+            current
+                .as_ref()
+                .is_none_or(|root| !mode.matches_session(root))
+        }) {
+            return Err(root_chat_mode_conflict(&session.id).into());
+        }
+        let current = current.ok_or_else(|| {
+            error(
+                StatusCode::CONFLICT,
+                "Supervisor disappeared before chat admission",
+            )
+        })?;
         if let Some(response) =
             crate::handlers::agent::sessions::SessionSummary::execution_conflict(&current)
         {
@@ -176,6 +273,13 @@ pub(super) async fn queue(
         false
     };
     let ticket = bound_work_scope && !plain_standard;
+    if ticket && request.expected_root_mode.is_some() {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "Expected Root mode is supported for ordinary chat input",
+        )
+        .into());
+    }
     if !ticket
         && !plain_standard
         && [
@@ -226,13 +330,14 @@ pub(super) async fn queue(
     // A new ordinary session needs a canonical address before delivery. This
     // contains no User turn or live workflow pin; the final chat checkpoint
     // remains responsible for those. A failed delivery can retry the same ID.
-    if state
-        .persistence
-        .storage()
-        .load_session(&session.id)
-        .await
-        .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e))?
-        .is_none()
+    if request.expected_root_mode.is_none()
+        && state
+            .persistence
+            .storage()
+            .load_session(&session.id)
+            .await
+            .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e))?
+            .is_none()
     {
         state
             .persistence
@@ -289,20 +394,19 @@ pub(super) async fn queue(
             .register_user_ingress(&authority, &ingress)
             .map_err(|e| tickets::TicketHttpError::from(e).error_response())?;
     }
-    let receipt = state
-        .session_messenger
-        .admit_with_activation_intent(
-            envelope,
-            if plain_standard {
-                bamboo_domain::SessionActivationPolicy::RespectSpecificWait
-            } else {
-                bamboo_domain::SessionActivationPolicy::InterruptSpecificWait
-            },
-            None,
-        )
+    let policy = if plain_standard {
+        SessionActivationPolicy::RespectSpecificWait
+    } else {
+        SessionActivationPolicy::InterruptSpecificWait
+    };
+    let receipt = admit_chat_input(state, envelope, policy, request.expected_root_mode.as_ref())
         .await
-        .map_err(|e| error(StatusCode::SERVICE_UNAVAILABLE, e))?
+        .map_err(|e| e.response(&session.id, StatusCode::SERVICE_UNAVAILABLE))?
         .delivery;
+    #[cfg(test)]
+    if request.expected_root_mode.is_some() {
+        wait_native_post_save(&session.id).await;
+    }
     // The existing SDK admits this exact durable envelope at its safe boundary
     // and emits MessageAppended. Do not append a second HTTP-owned User turn.
     Ok(Some(receipt))
@@ -850,6 +954,7 @@ pub(super) async fn commit_native_input(
     mut staging: Option<super::legacy_selection::StagedWorkflowActivation>,
     workflow_changed: bool,
     envelope: SessionMessageEnvelope,
+    mode: Option<RootChatModePrecondition>,
     persistence_guard: bamboo_storage::session_merge::SessionLockGuard,
     workflow_guard: Option<
         tokio::sync::OwnedRwLockReadGuard<
@@ -857,24 +962,21 @@ pub(super) async fn commit_native_input(
         >,
     >,
 ) -> ResponseResult<SessionInboxReceipt> {
+    let id = session.id.clone();
     let commit = tokio::spawn(async move {
         let host_guard = persistence_guard;
         if let Some(staging) = staging.as_ref() {
             staging.apply(&mut session.metadata);
         }
         let result = async {
-            super::persist_and_cache_session_locked(&state, &session)
-                .await
-                .map_err(|e| e.to_string())?;
-            state
-                .session_messenger
-                .admit_with_activation_intent(
-                    envelope,
-                    bamboo_domain::SessionActivationPolicy::RespectSpecificWait,
-                    None,
-                )
-                .await
-                .map_err(|e| e.to_string())
+            persist_before_chat_input(&state, &session, mode.as_ref()).await?;
+            admit_chat_input(
+                &state,
+                envelope,
+                SessionActivationPolicy::RespectSpecificWait,
+                mode.as_ref(),
+            )
+            .await
         }
         .await;
         if result.is_ok() {
@@ -900,7 +1002,7 @@ pub(super) async fn commit_native_input(
     commit
         .await
         .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e))?
-        .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e).into())
+        .map_err(|e| e.response(&id, StatusCode::INTERNAL_SERVER_ERROR).into())
 }
 
 #[cfg(test)]

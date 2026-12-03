@@ -226,11 +226,13 @@ pub struct SessionSummary {
     /// Detail-only projection from durable Root authority, not the list index.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking_mode: Option<RootThinkingMode>,
-    /// The Root-mode CAS epoch and opaque lifetime token are detail-only.
+    /// The Root-mode CAS epoch, lifetime token and tool revision are detail-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_mode_transition_epoch: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_mode_birth_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_tool_authority_revision: Option<u64>,
     /// Number of child sessions currently running under this session.
     /// Computed dynamically at query time by scanning running sessions.
     #[serde(default)]
@@ -364,6 +366,7 @@ impl SessionSummary {
             thinking_mode: None,
             root_mode_transition_epoch: None,
             root_mode_birth_token: None,
+            root_tool_authority_revision: None,
             running_child_count: 0,
             // Derived from the fields just moved in; callers that add their own
             // `running_child_count` call `refresh_activity()` afterwards.
@@ -958,6 +961,7 @@ mod tests {
             thinking_mode: None,
             root_mode_transition_epoch: None,
             root_mode_birth_token: None,
+            root_tool_authority_revision: None,
             running_child_count: 0,
             activity: SessionActivity::Idle,
             wait_for_children: false,
@@ -1024,6 +1028,7 @@ mod tests {
             thinking_mode: None,
             root_mode_transition_epoch: None,
             root_mode_birth_token: None,
+            root_tool_authority_revision: None,
             running_child_count: 0,
             activity: SessionActivity::Idle,
             wait_for_children: false,
@@ -1177,6 +1182,7 @@ mod tests {
             thinking_mode: None,
             root_mode_transition_epoch: None,
             root_mode_birth_token: None,
+            root_tool_authority_revision: None,
             running_child_count: 0,
             activity: SessionActivity::Idle,
             wait_for_children: false,

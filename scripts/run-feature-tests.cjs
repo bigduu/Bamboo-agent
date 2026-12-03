@@ -394,7 +394,8 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #3544 stages the invalid mode Workflow edit in the default Skills packages-1 test.
 // #1331 exercises the default Storage journal and the server-other Child
 // steering recovery cases. Existing additive feature owners remain unchanged.
-const FEATURE_SOURCE_SHA256 = "a4502299d9259c0461a7e1634438387213057dba8c9e19f90e6c2ec85ded1185";
+// #3551 exercises guarded Root chat publication in Storage/packages-0 and server-chat.
+const FEATURE_SOURCE_SHA256 = "448f96edbb754e7de053ef74c930648ec22747fc7c3ba7643dc0929c38ed3fc8";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

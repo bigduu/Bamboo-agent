@@ -1577,7 +1577,8 @@ impl SessionMessenger {
                 self.metrics.unauthorized.fetch_add(1, Ordering::Relaxed);
             }
             SessionMessengerError::Inbox(SessionInboxError::AdmissionCancelled)
-            | SessionMessengerError::Inbox(SessionInboxError::ExpectedRunConflict(_)) => {}
+            | SessionMessengerError::Inbox(SessionInboxError::ExpectedRunConflict(_))
+            | SessionMessengerError::Inbox(SessionInboxError::RootChatModeConflict) => {}
             SessionMessengerError::Inbox(SessionInboxError::PayloadTooLarge { .. }) => {
                 self.metrics
                     .payload_too_large
@@ -1635,7 +1636,8 @@ impl SessionMessenger {
         envelope: SessionMessageEnvelope,
         gate: Option<&bamboo_domain::AdmissionGate>,
     ) -> Result<SessionMessengerAdmission, SessionMessengerError> {
-        self.admit_with_delivery_intent(envelope, gate, None).await
+        self.admit_with_delivery_intent(envelope, gate, None, None)
+            .await
     }
 
     /// Commit this specific message's immediate permission together with the
@@ -1646,7 +1648,17 @@ impl SessionMessenger {
         policy: SessionActivationPolicy,
         gate: Option<&bamboo_domain::AdmissionGate>,
     ) -> Result<SessionMessengerAdmission, SessionMessengerError> {
-        self.admit_with_delivery_intent(envelope, gate, Some(policy))
+        self.admit_with_delivery_intent(envelope, gate, Some(policy), None)
+            .await
+    }
+
+    pub async fn admit_with_root_chat_mode(
+        &self,
+        envelope: SessionMessageEnvelope,
+        policy: SessionActivationPolicy,
+        mode: &bamboo_domain::RootChatModePrecondition,
+    ) -> Result<SessionMessengerAdmission, SessionMessengerError> {
+        self.admit_with_delivery_intent(envelope, None, Some(policy), Some(mode))
             .await
     }
 
@@ -1655,9 +1667,13 @@ impl SessionMessenger {
         envelope: SessionMessageEnvelope,
         gate: Option<&bamboo_domain::AdmissionGate>,
         policy: Option<SessionActivationPolicy>,
+        mode: Option<&bamboo_domain::RootChatModePrecondition>,
     ) -> Result<SessionMessengerAdmission, SessionMessengerError> {
         let started = Instant::now();
         if let Err(error) = self.validate_relationship(&envelope).await {
+            if mode.is_some() && matches!(error, SessionMessengerError::TargetNotFound(_)) {
+                return Err(SessionInboxError::RootChatModeConflict.into());
+            }
             self.record_rejection(&error);
             tracing::warn!(
                 message_id = %envelope.id,
@@ -1668,14 +1684,20 @@ impl SessionMessenger {
             return Err(error);
         }
 
-        let delivery = match (policy, gate) {
-            (Some(policy), gate) => {
+        let delivery = match (policy, gate, mode) {
+            (Some(policy), _, Some(mode)) => {
+                self.inbox
+                    .deliver_with_root_chat_mode(&envelope, policy, mode)
+                    .await
+            }
+            (Some(policy), gate, None) => {
                 self.inbox
                     .deliver_with_activation_intent(&envelope, policy, gate)
                     .await
             }
-            (None, Some(gate)) => self.inbox.deliver_with_gate(&envelope, gate).await,
-            (None, None) => self.inbox.deliver(&envelope).await,
+            (None, Some(gate), None) => self.inbox.deliver_with_gate(&envelope, gate).await,
+            (None, None, None) => self.inbox.deliver(&envelope).await,
+            (None, _, Some(_)) => unreachable!("Root chat mode requires activation policy"),
         };
         let delivery = match delivery {
             Ok(receipt) => receipt,
