@@ -2258,7 +2258,7 @@ pub fn terminal_error_event_for_result(result: &Result<(), AgentError>) -> Optio
     match result {
         Ok(_) => None,
         Err(error) if error.is_cancelled() => Some(AgentEvent::Error {
-            message: "Agent execution cancelled by user".to_string(),
+            message: bamboo_agent_core::agent::events::USER_CANCELLATION_MESSAGE.to_string(),
         }),
         Err(error) => Some(AgentEvent::Error {
             message: error.to_string(),

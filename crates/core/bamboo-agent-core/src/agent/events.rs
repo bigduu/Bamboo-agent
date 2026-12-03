@@ -46,6 +46,9 @@ fn default_title_generated() -> bool {
     true
 }
 
+/// Message carried by the native cancellation event on the legacy Error wire shape.
+pub const USER_CANCELLATION_MESSAGE: &str = "Agent execution cancelled by user";
+
 /// Represents events emitted during agent execution.
 ///
 /// These events are streamed to clients via SSE to provide real-time

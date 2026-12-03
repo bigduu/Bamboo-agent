@@ -521,6 +521,10 @@ async fn cancelling_a_live_occurrence_preserves_other_runs_and_the_schedule() {
             .request_ordinary_run_cancel(&schedule.id, &cancelled, &peer_session)
             .await
     );
+    let mut cancelled_events = state
+        .get_session_event_sender(&cancelled_session)
+        .await
+        .subscribe();
     let cancel_request = |run_id: &str| {
         test::TestRequest::post()
             .uri(&format!(
@@ -572,6 +576,40 @@ async fn cancelling_a_live_occurrence_preserves_other_runs_and_the_schedule() {
     assert_eq!(
         cancelled_record.session_id.as_deref(),
         Some(cancelled_session.as_str())
+    );
+    let persisted = state
+        .persistence
+        .storage()
+        .load_session(&cancelled_session)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(persisted.last_run_status().as_deref(), Some("cancelled"));
+    let mut terminal_events = Vec::new();
+    let mut failed_notice = false;
+    while let Ok(event) = cancelled_events.try_recv() {
+        match event {
+            AgentEvent::Cancelled { .. } => terminal_events.push("cancelled"),
+            AgentEvent::Error { message }
+                if message == bamboo_agent_core::agent::events::USER_CANCELLATION_MESSAGE =>
+            {
+                terminal_events.push("native cancellation");
+            }
+            AgentEvent::Error { .. } => terminal_events.push("error"),
+            AgentEvent::Complete { .. } => terminal_events.push("complete"),
+            AgentEvent::Notification { category, .. } => failed_notice |= category == "run_failed",
+            _ => {}
+        }
+    }
+    let text = persisted.messages.last().unwrap().content.as_str();
+    assert_eq!(
+        (text, terminal_events.as_slice(), failed_notice),
+        (
+            "Scheduled run cancelled.",
+            ["native cancellation"].as_slice(),
+            false
+        ),
+        "the stopped occurrence's persisted transcript and events agree with its schedule record"
     );
     let peer_record = state.schedule_store.get_run_record(&peer).await.unwrap();
     assert_eq!(peer_record.status, ScheduleRunStatus::Success);
