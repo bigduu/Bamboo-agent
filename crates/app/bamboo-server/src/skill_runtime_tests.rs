@@ -257,8 +257,20 @@ async fn state(home: &Path, provider: Arc<dyn LLMProvider>) -> web::Data<AppStat
     web::Data::new(app_state(home, provider).await)
 }
 
-async fn app_state(home: &Path, provider: Arc<dyn LLMProvider>) -> AppState {
+// The scripted provider belongs to the foreground HTTP request. Background
+// memory passes must not consume its recorded calls or release notifications.
+fn foreground_model_config(home: &Path) -> bamboo_llm::Config {
     let mut config = bamboo_llm::Config::from_data_dir(Some(home.into()));
+    let memory = config.memory_mut().get_or_insert_with(Default::default);
+    memory.auto_dream_enabled = false;
+    memory.gardener_enabled = false;
+    memory.dedup_gardener_enabled = false;
+    memory.ledger_distillation_enabled = false;
+    config
+}
+
+async fn app_state(home: &Path, provider: Arc<dyn LLMProvider>) -> AppState {
+    let mut config = foreground_model_config(home);
     config.provider = "openai".into();
     config.providers_mut().openai = Some(bamboo_config::OpenAIConfig {
         model: Some("test-model".into()),
