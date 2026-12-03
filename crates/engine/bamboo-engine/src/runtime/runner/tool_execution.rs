@@ -23,6 +23,8 @@ use bamboo_metrics::{MetricsCollector, RoundStatus as MetricsRoundStatus};
 pub(crate) use no_progress::quiet_poll_guard_active;
 pub(crate) use policy::{discovery_tool_fingerprint, ToolPolicyGuard};
 
+const INVALID_TOOL_NAME_MESSAGE: &str = "Invalid tool name. Use the exact function name from the tool definitions and put its parameters in arguments.";
+
 /// The per-call runner treats a repair that yields an empty object as
 /// irrecoverable. An explicitly empty input or object remains valid.
 pub(super) fn executable_arguments(arguments: &str) -> Option<(serde_json::Value, Option<String>)> {
@@ -216,16 +218,14 @@ async fn execute_and_apply_single_tool_call(
                 tool_call.id,
                 tool_name
             );
-            let outcome = per_call::ToolExecutionOutcome {
-                output_cap: None,
-                permission_replay_origin: None,
-                needs_human: None,
-                portable_tool: None,
-                post_tool_hook_eligible: false,
-                managed_running_violation: false,
-                result: Err(format!("Plan mode: {} operation blocked", tool_name)),
-                tool_duration: std::time::Duration::ZERO,
+            let error = if admitted_execution_name.is_none()
+                && effective_callable_set.is_malformed_model_reference(tool_name)
+            {
+                INVALID_TOOL_NAME_MESSAGE.to_owned()
+            } else {
+                format!("Plan mode: {tool_name} operation blocked")
             };
+            let outcome = per_call::ToolExecutionOutcome::rejected_before_dispatch(error);
             let task_hint = build_task_compression_hint(task_context);
             let outcome = output_compressor::maybe_compress(
                 &tool_call.function.name,
@@ -2535,6 +2535,72 @@ mod tests {
                 "{name} should be read-only (allowed in plan mode)"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn malformed_model_tool_names_keep_plan_and_retired_guidance_on_the_original_calls() {
+        let mut session = Session::new("model-name-plan", "model");
+        let mut runtime = AgentRuntimeState::new("model-name-plan");
+        let (events, mut received) = mpsc::channel(32);
+        let tools = builtin_tools();
+        let config = crate::runtime::config::AgentLoopConfig {
+            permission_mode: Some(bamboo_config::PermissionMode::Plan),
+            ..Default::default()
+        };
+        let callable = legacy_effective_callable_set(&[]);
+        let mut state = super::loop_state::RoundExecutionState::default();
+        let mut policy = super::policy::ToolPolicyGuard::default();
+        for call in [
+            named_call("markup", "report</arg_value>"),
+            named_call("legacy", " Default:: Bash "),
+            named_call("unknown", "mcp__ordinary_fragment"),
+        ] {
+            let control = super::execute_and_apply_single_tool_call(
+                true,
+                &call,
+                &events,
+                None,
+                "model-name-plan",
+                "round",
+                0,
+                &mut session,
+                &tools,
+                &config,
+                &callable,
+                &[],
+                &mut runtime,
+                &mut None,
+                &mut state,
+                &mut policy,
+                0,
+            )
+            .await
+            .unwrap();
+            assert!(!control.should_break && !control.stop_round);
+        }
+        assert!(std::iter::from_fn(|| received.try_recv().ok())
+            .all(|event| !matches!(event, AgentEvent::ToolStart { .. })));
+        let response = |id: &str| {
+            session
+                .messages
+                .iter()
+                .find(|message| message.tool_call_id.as_deref() == Some(id))
+                .expect("each original call has a result")
+                .content
+                .as_str()
+        };
+        let (markup, legacy, unknown) =
+            (response("markup"), response("legacy"), response("unknown"));
+        assert!(
+            markup.contains("Invalid tool name")
+                && legacy.contains("has been retired")
+                && legacy.contains("read-only Plan mode"),
+            "markup={markup}; legacy={legacy}"
+        );
+        assert!(
+            unknown.contains("Plan mode: mcp__ordinary_fragment operation blocked"),
+            "{unknown}"
+        );
     }
 
     #[tokio::test]
