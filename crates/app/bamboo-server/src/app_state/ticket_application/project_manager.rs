@@ -499,7 +499,7 @@ impl TicketApplication {
     }
 }
 
-fn selected_workspace(
+pub(super) fn selected_workspace(
     projects: &ProjectStore,
     project: &ProjectManifest,
     requested: Option<&str>,
