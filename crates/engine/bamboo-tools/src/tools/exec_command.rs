@@ -10,7 +10,8 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::{watch, Mutex, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{timeout_at, Duration, Instant};
 
-use super::{bash_runtime, workspace_state};
+pub use super::project_shell::ShellWorkspace;
+use super::{bash_runtime, project_shell::ProjectShell, workspace_state};
 
 const MAX_EXEC_SESSIONS: usize = 64;
 const MAX_OUTPUT_LOGS: usize = 32;
@@ -920,7 +921,13 @@ struct ExecCommandArgs {
 }
 
 fn resolve_cwd(owner: &str, workdir: Option<&str>) -> Result<PathBuf, ToolError> {
-    let workspace = workspace_state::workspace_or_process_cwd(Some(owner));
+    resolve_workspace_cwd(
+        &workspace_state::workspace_or_process_cwd(Some(owner)),
+        workdir,
+    )
+}
+
+fn resolve_workspace_cwd(workspace: &Path, workdir: Option<&str>) -> Result<PathBuf, ToolError> {
     let workspace = workspace.canonicalize().map_err(|error| {
         ToolError::InvalidArguments(format!(
             "Invalid session workspace '{}': {error}",
@@ -1000,6 +1007,7 @@ impl Tool for ExecCommandTool {
         args: serde_json::Value,
         ctx: ToolCtx,
     ) -> Result<ToolOutcome, ToolError> {
+        let policy = ProjectShell::from_host(ctx.session_id())?;
         let parsed: ExecCommandArgs = serde_json::from_value(args).map_err(|error| {
             ToolError::InvalidArguments(format!("Invalid exec_command args: {error}"))
         })?;
@@ -1009,7 +1017,10 @@ impl Tool for ExecCommandTool {
                 "cmd must be nonempty and at most 65536 bytes".into(),
             ));
         }
-        let cwd = resolve_cwd(owner, parsed.workdir.as_deref())?;
+        let cwd = match &policy {
+            Some(policy) => resolve_workspace_cwd(&policy.root, parsed.workdir.as_deref())?,
+            None => resolve_cwd(owner, parsed.workdir.as_deref())?,
+        };
         let state = PolledShellState::with_retained_output(parsed.retain_output)?;
         let shell = bash_runtime::spawn_polled(
             &parsed.cmd,
@@ -1018,6 +1029,7 @@ impl Tool for ExecCommandTool {
             owner.to_owned(),
             parsed.interactive,
             state,
+            policy,
         )
         .await
         .map_err(ToolError::Execution)?;

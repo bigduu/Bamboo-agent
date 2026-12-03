@@ -386,9 +386,10 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #3495 exercises search admission, skill refresh and session persistence in
 // their default owners. Windows OCR keeps its existing native coverage.
 // #3508 verifies Host callback retirement in server-app-state and live activation in packages-3.
+// #3505 keeps native shell dispatch in the default engine/tools targets and verifies Seatbelt on macOS.
 // #3511 exercises Project worktree selection and Work replay in server-tests-1.
 // Worktree inventory and patrol evidence use server-handlers and packages-3.
-const FEATURE_SOURCE_SHA256 = "53da5ab538d4ecfdddb2a7ccd3928040455a5b3ec2850db46861d94a06b89f57";
+const FEATURE_SOURCE_SHA256 = "93e32f3249d7ca92654f9d0531a639c28ddde840a921d2f2726e1a5eb5b118c2";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

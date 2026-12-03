@@ -13,6 +13,7 @@ pub mod grep;
 pub mod loop_control;
 pub mod memory;
 mod parameter_schema;
+pub(crate) mod project_shell;
 pub mod read;
 pub mod read_tracker;
 pub mod registry;
