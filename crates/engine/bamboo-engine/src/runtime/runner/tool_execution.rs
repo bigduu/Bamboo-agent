@@ -641,6 +641,8 @@ pub(super) async fn execute_checkpointed_tool_calls(
         None
     };
     let session_id = execution.session.id.clone();
+    let shell_workspace =
+        bamboo_tools::tools::exec_command::ShellWorkspace::capture(execution.session);
     let reader = super::image_fallback::round_needs_image_references(
         execution.tool_calls,
         execution.effective_callable_set,
@@ -673,6 +675,8 @@ pub(super) async fn execute_checkpointed_tool_calls(
             }
         }),
     );
+    let dispatch =
+        bamboo_tools::tools::exec_command::ShellWorkspace::scope(shell_workspace, dispatch);
     if let Some(control) = control {
         let (result, observation) =
             bamboo_agent_core::tools::observe_tool_suspension(false, dispatch).await;

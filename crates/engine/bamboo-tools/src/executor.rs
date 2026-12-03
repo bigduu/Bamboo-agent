@@ -576,6 +576,18 @@ impl BuiltinToolExecutor {
                 || (execution_name == "Read" && resources.is_ordinary_root_update_scope()))
                 && self.is_framework_builtin_instance(execution_name, &tool)
         });
+        let shell_workspace = if execution_name == "exec_command"
+            && self.is_framework_builtin_instance(execution_name, &tool)
+        {
+            crate::tools::exec_command::ShellWorkspace::for_dispatch(ctx.session_id, || {
+                self.permission_checker
+                    .as_ref()?
+                    .permission_config()?
+                    .session_workspace(ctx.session_id?)
+            })
+        } else {
+            None
+        };
         let outcome = if let Some(resources) = owned_resources {
             let tool_ctx = ctx.to_tool_ctx();
             let output_cap = bamboo_agent_core::tools::observed_tool_output_cap(&tool_ctx);
@@ -588,6 +600,8 @@ impl BuiltinToolExecutor {
             let invoke = async move {
                 let invoke = async move {
                     let future = tool.invoke(args, tool_ctx);
+                    let future =
+                        crate::tools::exec_command::ShellWorkspace::scope(shell_workspace, future);
                     let future = crate::with_approval_proxy(approval, future);
                     let future =
                         crate::with_hook_permission_override(permission_override, &call_id, future);
@@ -633,7 +647,11 @@ impl BuiltinToolExecutor {
                 )
             })?
         } else {
-            tool.invoke(args, ctx.to_tool_ctx()).await
+            crate::tools::exec_command::ShellWorkspace::scope(
+                shell_workspace,
+                tool.invoke(args, ctx.to_tool_ctx()),
+            )
+            .await
         };
         // Inline/custom tools also normalize here. An already normalized
         // Completed outcome is idempotent and never requests a second kill.

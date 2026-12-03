@@ -40,6 +40,15 @@ todo cases. A renamed, missing or duplicated case fails the job. Platform-free
 protocol, manifest/hash and release-selection policies stay in Ubuntu Quick;
 the existing native Rust acceptance still runs separately.
 
+The macOS native Rust owner also builds the pinned Codex shell policy helper,
+records its hash, and runs both `bamboo-tools --test project_shell` cases with
+the native fixture enabled. This covers configuration failure, real Seatbelt
+confinement, process ownership, and stdin/EOF on the compiled tool dispatcher.
+It reuses the same helper with the Cargo-built Bamboo CLI and checks two completed
+HTTP sessions against a loopback provider, including the persisted refusal for
+a second project. The configuration-error test also runs in the ordinary Cargo
+package catalog.
+
 For Windows Project read-only proof, dispatch the existing Ticket Platform
 Adapter workflow with the candidate branch and exact source SHA. Its Windows
 job checks the current Project proof, writer contention and unsafe replacement

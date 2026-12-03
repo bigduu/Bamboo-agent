@@ -18,7 +18,7 @@ const digest = file => createHash("sha256").update(fs.readFileSync(file)).digest
 // native owner separately lists and hashes the Cargo-built test executable.
 function tokioTests(relative) {
   const source = fs.readFileSync(path.join(__dirname, "..", relative), "utf8");
-  return [...source.matchAll(/#\[tokio::test(?:\([^\]]*\))?\]\s*async\s+fn\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(/gu)].map(match => match[1]);
+  return [...source.matchAll(/#\[tokio::test(?:\([^\]]*\))?\]\s*(?:#\[[^\n]+\]\s*)*async\s+fn\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(/gu)].map(match => match[1]);
 }
 const llmTlsSource = "crates/infra/bamboo-llm/src/retry/tls_terminal_tests.rs";
 const llmContinuousSource = "crates/infra/bamboo-llm/src/retry/continuous_tests.rs";
@@ -29,6 +29,8 @@ const engineNames = ["body_error_with_overflow_words_must_not_be_recovered_as_mo
 const enginePrefix = "runtime::runner::round_lifecycle::stream_execution::tests::";
 
 function cases(recipe) {
+  if (recipe.id === "project-shell") return tokioTests("crates/engine/bamboo-tools/tests/project_shell.rs");
+  if (recipe.id === "project-shell-host") return tokioTests("tests/project_shell_server.rs");
   if (recipe.id === "llm-retry-native") return [
     ...tokioTests(llmTlsSource).map(name => "retry::tls_terminal_tests::" + name),
     ...tokioTests(llmContinuousSource).filter(name => name === llmBodyName).map(name => "retry::continuous_tests::" + name),
@@ -196,6 +198,9 @@ function fixture(t, platform, fault) {
           revision, tree, packages: records, scopes: actorScopes }));
       }
       if (args.includes("-ExecuteAcceptance") && fault !== "actor-runtime") fs.writeFileSync(path.join(evidence, "verified-counts.txt"), actorScopes.map(scope => `${scope.filter} : ${scope.names.length} passed; zero failed/ignored`).join("\n"));
+    } else if (program === "bash" && args[0] === "scripts/build-macos-shell-policy.sh") {
+      fs.mkdirSync(args[1], { recursive: true });
+      fs.writeFileSync(path.join(args[1], "bamboo-shell-policy"), "fixture-policy");
     } else if (program === "cargo") {
       const recipe = recipes(platform).find(recipe => recipe.package === args[args.indexOf("-p") + 1] && Boolean(recipe.unwind) === args.includes("--profile"));
       const owner = packages.find(owner => owner.name === recipe.package), selected = cases(recipe);
@@ -217,7 +222,7 @@ function fixture(t, platform, fault) {
   return { root, target, temporary, revision, tree, calls, execute };
 }
 
-for (const [platform, expected] of [["win32", 160], ["darwin", 122]]) test(`fixed ${platform} owner proves ${expected} named cases in one target with real freshness bindings`, t => {
+for (const [platform, expected] of [["win32", 160], ["darwin", 125]]) test(`fixed ${platform} owner proves ${expected} named cases in one target with real freshness bindings`, t => {
   const f = fixture(t, platform);
   const result = runNativeOwner({ root: f.root, platform, execute: f.execute, environment: { RUNNER_TEMP: f.temporary, GITHUB_SHA: f.revision,
     GITHUB_TOKEN: "private", BAMBOO_RELEASE_SIGNING_KEY: "private", HTTP_PROXY: "private" } });
