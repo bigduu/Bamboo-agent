@@ -257,7 +257,7 @@ async fn a_manual_run_handoff_survives_its_caller_only_after_admission() {
         )
         .await
         .unwrap();
-    let (manager, mut rx) = manual_queue(schedule_store);
+    let (manager, queue_owner, mut rx) = manual_queue(schedule_store);
     let submit =
         || Box::pin(manager.submit_run_now(schedule.id.clone(), schedule.run_config.clone()));
     let try_update = || {
@@ -269,7 +269,7 @@ async fn a_manual_run_handoff_survives_its_caller_only_after_admission() {
     let mut waiting = submit();
     assert!(futures::poll!(&mut waiting).is_pending());
     drop(waiting);
-    assert_eq!(manager.tx.capacity(), 1);
+    assert_eq!(queue_owner.capacity(), 1);
     drop(admission_hold);
 
     // This test runs on the current-thread runtime. The first poll acquires
@@ -299,10 +299,17 @@ async fn a_manual_run_handoff_survives_its_caller_only_after_admission() {
     ));
 }
 
-fn manual_queue(store: Arc<ScheduleStore>) -> (ScheduleManager, mpsc::Receiver<QueuedScheduleRun>) {
+fn manual_queue(
+    store: Arc<ScheduleStore>,
+) -> (
+    ScheduleManager,
+    mpsc::Sender<QueuedScheduleRun>,
+    mpsc::Receiver<QueuedScheduleRun>,
+) {
     let (tx, rx) = mpsc::channel(1);
     let manager = ScheduleManager {
-        tx,
+        tx: tx.downgrade(),
+        shutdown: Default::default(),
         schedule_store: store,
         update_admission: Default::default(),
         scheduled_workflows: Default::default(),
@@ -310,7 +317,7 @@ fn manual_queue(store: Arc<ScheduleStore>) -> (ScheduleManager, mpsc::Receiver<Q
         agent_runners: Default::default(),
         guard_progress: Default::default(),
     };
-    (manager, rx)
+    (manager, tx, rx)
 }
 
 #[tokio::test]
@@ -336,7 +343,32 @@ async fn a_lost_scheduled_workflow_handoff_remains_unconfirmed_for_update() {
         )
         .await
         .unwrap();
-    let (manager, mut rx) = manual_queue(store);
+    // A caller may already have persisted its Workflow claim when the worker
+    // closes. This handoff still counts as unconfirmed for a managed update.
+    for host_stopped in [false, true] {
+        let (closed, _sender, worker) = manual_queue(store.clone());
+        let claim = store
+            .create_run_now_if_config(&schedule.id, &schedule.run_config)
+            .await
+            .unwrap()
+            .unwrap();
+        if host_stopped {
+            closed.shutdown.cancel();
+        } else {
+            drop(worker);
+        }
+        assert!(closed.enqueue_run_now(claim.into()).await.is_err());
+        assert_eq!(
+            closed
+                .try_hold_for_planned_update()
+                .err()
+                .expect("a lost preclaimed Workflow must block the planned update")
+                .kind(),
+            std::io::ErrorKind::Unsupported,
+        );
+    }
+
+    let (manager, _queue_owner, mut rx) = manual_queue(store);
     let run = manager
         .submit_run_now(schedule.id, schedule.run_config)
         .await
@@ -393,7 +425,7 @@ async fn closed_worker_queue_discards_only_the_unsubmitted_manual_occurrence() {
             .await
             .unwrap(),
     );
-    let (manager, rx) = manual_queue(schedule_store);
+    let (manager, _queue_owner, rx) = manual_queue(schedule_store);
     let mut request =
         Box::pin(manager.submit_run_now(saved_key.into(), schedule.run_config.clone()));
     assert!(futures::poll!(&mut request).is_pending());
@@ -603,7 +635,8 @@ async fn old_occurrence_cancellation_never_signals_a_replacement_generation() {
             OrdinaryRunRegistration::new(&owner_table, &job, "same-session", &runner.run_id)
                 .unwrap();
         let manager = ScheduleManager {
-            tx,
+            tx: tx.downgrade(),
+            shutdown: Default::default(),
             schedule_store: schedule_store.clone(),
             update_admission: Default::default(),
             scheduled_workflows: Default::default(),

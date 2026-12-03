@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use tokio::sync::{broadcast, mpsc, RwLock};
+use tokio_util::sync::CancellationToken;
 
 use bamboo_agent_core::tools::ToolExecutor;
 use bamboo_agent_core::{AgentEvent, Message, Role};
@@ -181,7 +182,8 @@ impl QueuedScheduleRun {
 
 #[derive(Clone)]
 pub struct ScheduleManager {
-    tx: mpsc::Sender<QueuedScheduleRun>,
+    tx: mpsc::WeakSender<QueuedScheduleRun>,
+    shutdown: CancellationToken,
     schedule_store: Arc<ScheduleStore>,
     update_admission: UntrackedUpdateAdmission,
     scheduled_workflows: Arc<Mutex<ScheduledWorkflowActivity>>,
@@ -372,6 +374,10 @@ fn guard_progress_for_received_job(
 
 impl ScheduleManager {
     pub fn new(ctx: ScheduleContext) -> Self {
+        Self::new_with_shutdown(ctx, CancellationToken::new())
+    }
+
+    pub(crate) fn new_with_shutdown(ctx: ScheduleContext, shutdown: CancellationToken) -> Self {
         let (tx, mut rx) = mpsc::channel::<QueuedScheduleRun>(128);
         let update_admission = UntrackedUpdateAdmission::default();
         let scheduled_workflows = Arc::new(Mutex::new(ScheduledWorkflowActivity::default()));
@@ -490,7 +496,8 @@ impl ScheduleManager {
         });
 
         let manager = Self {
-            tx,
+            tx: tx.downgrade(),
+            shutdown,
             schedule_store: ctx.schedule_store,
             update_admission,
             scheduled_workflows,
@@ -502,9 +509,16 @@ impl ScheduleManager {
         let ticker_manager = manager.clone();
         let trigger_engine = ctx.trigger_engine;
         tokio::spawn(async move {
+            // Only the ticker keeps an idle queue open. A producer owns a
+            // sender from admission through handoff, so the worker drains it.
+            let _queue_owner = tx;
             let mut ticker = tokio::time::interval(Duration::from_secs(15));
             loop {
-                ticker.tick().await;
+                tokio::select! {
+                    biased;
+                    _ = ticker_manager.shutdown.cancelled() => break,
+                    _ = ticker.tick() => {}
+                }
                 ticker_manager
                     .enqueue_due_runs_at(Utc::now(), trigger_engine.as_ref())
                     .await;
@@ -513,7 +527,15 @@ impl ScheduleManager {
         manager
     }
 
+    fn queue_sender(&self) -> Option<mpsc::Sender<QueuedScheduleRun>> {
+        let tx = self.tx.upgrade()?;
+        (!self.shutdown.is_cancelled() && !tx.is_closed()).then_some(tx)
+    }
+
     async fn enqueue_due_runs_at(&self, now: DateTime<Utc>, trigger_engine: &dyn TriggerEngine) {
+        let Some(tx) = self.queue_sender() else {
+            return;
+        };
         let Some(mut admission) = self.update_admission.try_enter() else {
             return;
         };
@@ -540,7 +562,7 @@ impl ScheduleManager {
         drop(admission);
 
         for run in queued {
-            if let Err(mpsc::error::SendError(rejected)) = self.tx.send(run).await {
+            if let Err(mpsc::error::SendError(rejected)) = tx.send(run).await {
                 let reason = Some("schedule manager is not running".to_string());
                 let publication = if rejected.workflow_work.is_some() {
                     self.schedule_store
@@ -632,15 +654,14 @@ impl ScheduleManager {
         schedule_id: String,
         validated_config: ScheduleRunConfig,
     ) -> Result<Option<ScheduleSubmission>, ScheduleSubmissionError> {
-        let mut admission = self
-            .update_admission
-            .enter()
-            .await
-            .map_err(|_| ScheduleSubmissionError::UpdatePaused)?;
-        let tx = self.tx.clone();
-        if tx.is_closed() {
-            return Err(ScheduleSubmissionError::QueueClosed);
-        }
+        let mut admission = tokio::select! {
+            biased;
+            _ = self.shutdown.cancelled() => return Err(ScheduleSubmissionError::QueueClosed),
+            admission = self.update_admission.enter() => admission.map_err(|_| ScheduleSubmissionError::UpdatePaused)?,
+        };
+        let tx = self
+            .queue_sender()
+            .ok_or(ScheduleSubmissionError::QueueClosed)?;
         let store = self.schedule_store.clone();
         let scheduled_workflows = self.scheduled_workflows.clone();
         // Once admitted, own the durable claim and worker handoff even if
@@ -681,6 +702,9 @@ impl ScheduleManager {
             .enter()
             .await
             .map_err(|error| error.to_string())?;
+        // Retain a live sender through handoff. A preclaimed occurrence still
+        // needs its dispatch bookkeeping if the worker has already closed.
+        let tx = self.queue_sender();
         #[cfg(test)]
         let progress = guard_progress_for_job(&self.guard_progress, &job);
         let queued = QueuedScheduleRun::new(job, &self.scheduled_workflows);
@@ -688,8 +712,8 @@ impl ScheduleManager {
             admission.record_dispatch();
         }
         drop(admission);
-        let result = self
-            .tx
+        let result = tx
+            .ok_or_else(|| "schedule manager is not running".to_owned())?
             .send(queued)
             .await
             .map_err(|_| "schedule manager is not running".to_string());
@@ -2512,7 +2536,10 @@ budgets:
                 state.workspace_resolver.clone(),
             );
             schedule.workflow_runs = Some(state.workflow_runs.clone());
-            state.schedule_manager = Arc::new(ScheduleManager::new(schedule));
+            state.schedule_manager = Arc::new(ScheduleManager::new_with_shutdown(
+                schedule,
+                state.mcp_proxy_shutdown.clone(),
+            ));
         }
         (dir, web::Data::new(state), provider, tools)
     }
@@ -3036,6 +3063,80 @@ budgets:
             )
             .await
             .unwrap()
+    }
+
+    #[actix_web::test]
+    async fn final_host_owner_retires_schedule_queue_with_a_retained_manager() {
+        for graceful in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let host = web::Data::new(
+                crate::AppState::new(dir.path().to_path_buf())
+                    .await
+                    .unwrap(),
+            );
+            let client = host.clone();
+            let manager = host.schedule_manager.clone();
+            drop(host);
+            assert!(manager.queue_sender().is_some());
+            if graceful {
+                client.shutdown().await;
+                assert!(manager.queue_sender().is_none());
+            }
+            drop(client);
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while manager.tx.upgrade().is_some() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the retired Host retained its idle schedule producer");
+        }
+    }
+
+    #[actix_web::test]
+    async fn schedule_worker_finishes_admitted_workflow_after_final_host_drop() {
+        let (dir, host, provider, tools) = fixture_for_host(true).await;
+        host.wait_for_boot_reconcile_services().await;
+        let at = Utc::now() + chrono::Duration::hours(1);
+        let schedule = managed_read_schedule(&dir, &host, at).await;
+        let manager = host.schedule_manager.clone();
+        let store = host.schedule_store.clone();
+        let job = manager
+            .submit_run_now(schedule.id.clone(), schedule.run_config.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let guard = WorkflowGuard::new(&manager, &job.run_id, &provider, &tools, 0);
+        held_workflow_occurrence(&store, &job.run_id, &guard).await;
+        let worker_tools = Arc::downgrade(&tools);
+        drop(host);
+        assert!(matches!(
+            manager
+                .submit_run_now(schedule.id.clone(), schedule.run_config)
+                .await,
+            Err(ScheduleSubmissionError::QueueClosed)
+        ));
+        tools.release.add_permits(1);
+        let done = terminal(&store, &job.run_id, &guard).await;
+        assert_eq!(done.status, ScheduleRunStatus::Success);
+        assert_eq!(
+            store
+                .list_run_records_for_schedule(&schedule.id)
+                .await
+                .len(),
+            1
+        );
+        assert_eq!(tools.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+        drop(guard);
+        drop(tools);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while worker_tools.strong_count() != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the drained worker retained its execution context");
     }
 
     #[actix_web::test]

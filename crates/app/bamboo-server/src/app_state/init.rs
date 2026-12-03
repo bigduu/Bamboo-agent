@@ -571,6 +571,49 @@ pub fn build_schedule_manager(
     workspace_resolver: bamboo_agent_core::workspace_state::WorkspaceResolver,
     workflow_runs: crate::workflow::WorkflowRunAccess,
 ) -> Arc<ScheduleManager> {
+    build_schedule_manager_with_shutdown(
+        schedule_store,
+        agent,
+        tools_for_schedules,
+        permission_config,
+        sessions,
+        agent_runners,
+        session_event_senders,
+        persistence,
+        config,
+        provider_registry,
+        app_data_dir,
+        account_feed_inbox,
+        root_account_sink,
+        notification_relay,
+        project_store,
+        workspace_resolver,
+        workflow_runs,
+        tokio_util::sync::CancellationToken::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_schedule_manager_with_shutdown(
+    schedule_store: Arc<ScheduleStore>,
+    agent: Arc<Agent>,
+    tools_for_schedules: Arc<dyn bamboo_agent_core::tools::ToolExecutor>,
+    permission_config: Option<Arc<bamboo_tools::permission::PermissionConfig>>,
+    sessions: bamboo_engine::SessionCache,
+    agent_runners: Arc<RwLock<HashMap<String, AgentRunner>>>,
+    session_event_senders: Arc<RwLock<HashMap<String, broadcast::Sender<AgentEvent>>>>,
+    persistence: Arc<LockedSessionStore>,
+    config: Arc<RwLock<Config>>,
+    provider_registry: Arc<bamboo_llm::ProviderRegistry>,
+    app_data_dir: Option<std::path::PathBuf>,
+    account_feed_inbox: Option<bamboo_engine::execution::AccountFeedInbox>,
+    root_account_sink: Option<Arc<bamboo_engine::events::AccountEventSink>>,
+    notification_relay: crate::app_state::session_events::NotificationRelayDeps,
+    project_store: Arc<bamboo_projects::ProjectStore>,
+    workspace_resolver: bamboo_agent_core::workspace_state::WorkspaceResolver,
+    workflow_runs: crate::workflow::WorkflowRunAccess,
+    shutdown: tokio_util::sync::CancellationToken,
+) -> Arc<ScheduleManager> {
     let base_ctx = ScheduleContext {
         schedule_store,
         workflow_runs: Some(workflow_runs),
@@ -590,11 +633,10 @@ pub fn build_schedule_manager(
         notification_relay,
         resolve_run_config: Arc::new(|_| unimplemented!("replaced by build_schedule_context")),
     };
-    Arc::new(ScheduleManager::new(build_schedule_context(
-        base_ctx,
-        config,
-        provider_registry,
-    )))
+    Arc::new(ScheduleManager::new_with_shutdown(
+        build_schedule_context(base_ctx, config, provider_registry),
+        shutdown,
+    ))
 }
 
 /// Build (and start) the bamboo-connect manager (#452 / epic #447).
