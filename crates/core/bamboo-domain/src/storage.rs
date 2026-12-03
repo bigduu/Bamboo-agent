@@ -1089,6 +1089,21 @@ pub trait Storage: Send + Sync {
         }))
     }
 
+    /// Read a page preceding a visible ordinal, with its boundary occurrence
+    /// taken from the same committed snapshot. Other adapters retain full-load semantics.
+    async fn load_session_history_before(
+        &self,
+        session_id: &str,
+        end: usize,
+        limit: usize,
+    ) -> std::io::Result<Option<crate::session::history::SessionHistoryBefore>> {
+        use crate::session::history::SessionHistoryBefore;
+        Ok(self
+            .load_session(session_id)
+            .await?
+            .map(|session| SessionHistoryBefore::from_session(session, end, limit)))
+    }
+
     /// Read a full durable Session for execution admission without repairing an
     /// index or granting execution/write authority. Canonical backends retain
     /// their strict identity and lifetime checks, including the complete main

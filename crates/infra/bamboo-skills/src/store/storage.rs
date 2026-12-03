@@ -478,6 +478,27 @@ pub(crate) async fn load_captured_records(
     crate::progressive::source::CapturedSources,
     AuthoredHeaders,
 )> {
+    load_publication_records(
+        discovery_dirs,
+        max_skill_file_bytes,
+        max_skill_candidates,
+        pool,
+        &super::refresh::Reusable::new(),
+    )
+    .await
+}
+
+pub(crate) async fn load_publication_records(
+    discovery_dirs: &[SkillDiscoveryDir],
+    max_skill_file_bytes: usize,
+    max_skill_candidates: usize,
+    pool: Option<std::sync::Arc<crate::progressive::source::SourcePool>>,
+    reuse: &super::refresh::Reusable,
+) -> SkillResult<(
+    SkillLoadReport,
+    crate::progressive::source::CapturedSources,
+    AuthoredHeaders,
+)> {
     use crate::progressive::source::CandidateKey;
     let mut report = SkillLoadReport::default();
     let mut captures = crate::progressive::source::CapturedSources::new();
@@ -543,6 +564,13 @@ pub(crate) async fn load_captured_records(
                     mode: discovery.mode.clone(),
                     error: "Workflow clone publication is incomplete".to_string(),
                 });
+                continue;
+            }
+            let key =
+                CandidateKey::new(skill_file.clone(), discovery.source, discovery.mode.clone());
+            if let Some((record, capture)) = reuse.get(&key) {
+                report.loaded.push(record.clone());
+                captures.insert(key, capture.clone());
                 continue;
             }
             // The existing deterministic Workflow adapter is not a progressive

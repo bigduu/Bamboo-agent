@@ -578,7 +578,7 @@ impl AppState {
                     ..Default::default()
                 })));
             }
-            recover_user_handoff(self, &session).await?;
+            recover_user_handoff(self, &session, None).await?;
             if reservation.is_some() {
                 runner_allows_chat_admission(&*self.agent_runners.read().await, id, reservation)?;
             }
@@ -673,12 +673,21 @@ impl AppState {
                     .await
                     .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
             }
-        } else if !recover_user_handoff(self, &session).await? {
-            return Err(error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "User handoff changed during admission; retry execute",
-            )
-            .into());
+        } else {
+            let owner = reservation
+                .filter(|_| {
+                    session.messages.last().is_some_and(|tail| {
+                        refreshed.committed_messages.iter().any(|m| m.id == tail.id)
+                    })
+                })
+                .and_then(SessionExecutionReservation::root_actor_writer);
+            if !recover_user_handoff(self, &session, owner.as_ref()).await? {
+                return Err(error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "User handoff changed during admission; retry execute",
+                )
+                .into());
+            }
         }
         if reservation.is_some() {
             // A stop or replacement can run during the durable checkpoint.
@@ -748,13 +757,17 @@ fn runner_allows_chat_admission(
 
 // Typed identity is used for scheduling effects only. History never creates IE/Q.
 fn checked_user(id: &str, message: &bamboo_agent_core::Message) -> bool {
-    let Some(proof) = message
+    checked_user_envelope(id, message).is_some()
+}
+
+fn checked_user_envelope(
+    id: &str,
+    message: &bamboo_agent_core::Message,
+) -> Option<SessionMessageEnvelope> {
+    let proof = message
         .metadata
         .as_ref()
-        .and_then(|m| m.get("session_message"))
-    else {
-        return false;
-    };
+        .and_then(|m| m.get("session_message"))?;
     if proof
         .get("source")
         .and_then(|s| s.get("type"))
@@ -763,23 +776,49 @@ fn checked_user(id: &str, message: &bamboo_agent_core::Message) -> bool {
         || proof.get("kind").and_then(|s| s.as_str()) != Some("user_input")
         || proof.get("target_session_id").and_then(|s| s.as_str()) != Some(id)
     {
-        return false;
+        return None;
     }
-    let Ok(envelope) = <SessionMessageEnvelope as serde::Deserialize>::deserialize(proof) else {
-        return false;
-    };
-    bamboo_domain::is_matching_session_message(message, &envelope)
+    let envelope = <SessionMessageEnvelope as serde::Deserialize>::deserialize(proof).ok()?;
+    bamboo_domain::is_matching_session_message(message, &envelope).then_some(envelope)
 }
 
-async fn recover_user_handoff(state: &AppState, observed: &Session) -> ResponseResult<bool> {
+fn needs_user_handoff(session: &Session) -> bool {
+    crate::handlers::agent::events::startup_work_id(session).is_none()
+        && bamboo_engine::session_app::execute::has_pending_user_message(session)
+        && session.last_run_status().as_deref() != Some("running")
+}
+
+async fn recover_user_handoff(
+    state: &AppState,
+    observed: &Session,
+    owner: Option<&bamboo_domain::RootActorRuntimeWrite>,
+) -> ResponseResult<bool> {
     let Some(user) = observed
         .messages
         .last()
-        .filter(|m| checked_user(&observed.id, m))
+        .and_then(|message| checked_user_envelope(&observed.id, message))
     else {
         return Ok(true);
     };
     let _guard = state.persistence.acquire_lock(&observed.id).await;
+    let v2: std::sync::Arc<dyn bamboo_domain::Storage> = state.session_store.clone();
+    if let Some(owner) = owner.filter(|_| {
+        observed.host_run_id().is_none() && std::sync::Arc::ptr_eq(state.persistence.storage(), &v2)
+    }) {
+        return Box::pin(state.session_store.checkpoint_root_user_handoff(
+            owner,
+            &user,
+            needs_user_handoff,
+            |saved| {
+                state.sessions.insert(
+                    saved.id.clone(),
+                    std::sync::Arc::new(bamboo_engine::SessionSnapshot::new(saved.clone())),
+                );
+            },
+        ))
+        .await
+        .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e).into());
+    }
     let mut latest = state
         .persistence
         .storage()
@@ -790,14 +829,11 @@ async fn recover_user_handoff(state: &AppState, observed: &Session) -> ResponseR
     if !latest
         .messages
         .last()
-        .is_some_and(|m| m.id == user.id && checked_user(&latest.id, m))
+        .is_some_and(|m| m.id == user.id.as_str() && checked_user(&latest.id, m))
     {
         return Ok(false);
     }
-    if crate::handlers::agent::events::startup_work_id(&latest).is_none()
-        && bamboo_engine::session_app::execute::has_pending_user_message(&latest)
-        && latest.last_run_status().as_deref() != Some("running")
-    {
+    if needs_user_handoff(&latest) {
         // Preserve a running turn while repairing an ACKed handoff token.
         // Repair only its old scheduling token; no New seal, data or title is minted.
         crate::handlers::agent::events::mark_pending_turn(&mut latest);

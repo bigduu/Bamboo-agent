@@ -383,8 +383,10 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #3499 exercises missing, readable and replaced Session Main paths in default Storage (packages-0).
 // #3498 exercises cancellable cold inventory and activation resources in default Skills (packages-1).
 // #3502 exercises workspace catalog edits after native watcher startup in default Skills (packages-1).
+// #3495 exercises search admission, skill refresh and session persistence in
+// their default owners. Windows OCR keeps its existing native coverage.
 // #3505 keeps native shell dispatch in the default engine/tools targets and verifies Seatbelt on macOS.
-const FEATURE_SOURCE_SHA256 = "3eb9fb2bba27c39a47b388ba2dc45a4867e06200bda870d9539f7a71febc18a8";
+const FEATURE_SOURCE_SHA256 = "f7a074049bc56acd15ecafe28c80a549d2211c2254e7c4c5913e3b6ba6718248";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

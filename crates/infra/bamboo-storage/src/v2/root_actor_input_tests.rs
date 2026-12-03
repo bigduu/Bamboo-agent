@@ -172,6 +172,104 @@ async fn expire(deadline: DateTime<Utc>) {
     .expect("lease expires in actual wall time");
 }
 
+#[tokio::test]
+async fn owned_user_handoff_writes_only_runtime_for_the_exact_committed_input() {
+    use bamboo_domain::session::runtime_metadata_access::{
+        PENDING_TURN_ID_KEY, STARTUP_HANDOFF_AT_KEY,
+    };
+
+    let f = Fixture::new(LeaseDuration::seconds(30)).await;
+    let claim = f.claim(LeaseDuration::seconds(5)).await;
+    f.checkpoint(&claim).await.unwrap();
+    assert!(f.raw.was_admitted(ROOT, &f.input.id).await.unwrap());
+    f.publications.lock().unwrap().clear();
+    let main = f.directory().join("session.json");
+    let search = f.directory().join(SEARCH_INDEX_REVISION_FILE);
+    let before = fs::read(&main).await.unwrap();
+    let search_before = fs::read(&search).await.unwrap();
+    let wrong_input = SessionMessageEnvelope::user_input(ROOT, "different User input");
+    assert!(!f
+        .a
+        .checkpoint_root_user_handoff(&f.owner, &wrong_input, |_| true, |_| panic!("wrong input"))
+        .await
+        .unwrap());
+    let publish = f.publisher();
+    assert!(f
+        .a
+        .checkpoint_root_user_handoff(&f.owner, &f.input, |_| true, |session| publish(session))
+        .await
+        .unwrap());
+
+    assert_eq!(fs::read(&main).await.unwrap(), before);
+    assert_eq!(fs::read(&search).await.unwrap(), search_before);
+    let durable = f.b.load_session(ROOT).await.unwrap().unwrap();
+    assert_eq!(durable.last_run_status().as_deref(), Some("pending"));
+    assert_eq!(durable.metadata[PENDING_TURN_ID_KEY], f.input.id.as_str());
+    assert!(durable.metadata.contains_key(STARTUP_HANDOFF_AT_KEY));
+    assert!(durable
+        .session_inbox_admission()
+        .unwrap()
+        .contains(&f.input.id));
+    assert_eq!(durable.messages.last().unwrap().id, f.input.id.as_str());
+    let index = f.a.get_index_entry(ROOT).await.unwrap();
+    assert_eq!(index.last_run_status.as_deref(), Some("pending"));
+    assert_eq!(index.message_count, durable.messages.len());
+    let publications = f.publications.lock().unwrap();
+    assert_eq!(publications.len(), 1);
+    assert_eq!(
+        publications[0].last_run_status().as_deref(),
+        Some("pending")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owned_user_handoff_rechecks_root_expiry_before_runtime_replace() {
+    assert_expired_user_handoff(DurableWritePhase::BeforeReplace).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owned_user_handoff_keeps_durable_runtime_but_refuses_expired_cache_publication() {
+    assert_expired_user_handoff(DurableWritePhase::AfterReplace).await;
+}
+
+async fn assert_expired_user_handoff(phase: DurableWritePhase) {
+    let f = Arc::new(Fixture::new(LeaseDuration::seconds(5)).await);
+    let claim = f.claim(LeaseDuration::seconds(4)).await;
+    f.checkpoint(&claim).await.unwrap();
+    let path = f.directory().join(RUNTIME_SIDECAR_FILE);
+    let before = fs::read(&path).await.unwrap();
+    let hook = DefaultWriteHook::install(&f.a, RUNTIME_SIDECAR_FILE, phase, false);
+    let _release = Release(hook.clone());
+    let writer = f.clone();
+    let job = tokio::spawn(async move {
+        writer
+            .a
+            .checkpoint_root_user_handoff(
+                &writer.owner,
+                &writer.input,
+                |_| true,
+                |_| panic!("expired"),
+            )
+            .await
+    });
+    hook.wait();
+    expire(f.root_expires_at).await;
+    hook.release();
+    assert!(job.await.unwrap().is_err());
+    let after = fs::read(path).await.unwrap();
+    if matches!(phase, DurableWritePhase::BeforeReplace) {
+        assert_eq!(after, before);
+    } else {
+        let saved: Session = serde_json::from_slice(&after).unwrap();
+        assert_eq!(saved.last_run_status().as_deref(), Some("pending"));
+        assert_eq!(
+            saved.metadata[bamboo_domain::session::runtime_metadata_access::PENDING_TURN_ID_KEY],
+            f.input.id.as_str()
+        );
+    }
+    assert!(f.raw.was_admitted(ROOT, &f.input.id).await.unwrap());
+}
+
 fn held(f: &Fixture) {
     for path in [
         f.a.bamboo_home_dir.join(SESSION_LIFECYCLE_LOCK_FILE),

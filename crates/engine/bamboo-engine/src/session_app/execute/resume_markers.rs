@@ -1,13 +1,12 @@
 //! Pending user-work / resume-marker helpers.
 
 use bamboo_agent_core::{Message, Role};
+use bamboo_domain::session::runtime_metadata_access::STARTUP_HANDOFF_AT_KEY;
 use bamboo_domain::{
     Session, CLARIFICATION_RESUME_PENDING_KEY, CONCLUSION_WITH_OPTIONS_RESUME_PENDING_KEY,
     PENDING_PERMISSION_CONTINUATION_KEY,
 };
-use chrono::{DateTime, SecondsFormat, Utc};
-
-const STARTUP_HANDOFF_AT_KEY: &str = "execute.startup_handoff_at";
+use chrono::{DateTime, Utc};
 
 /// Persist the start of a chat-to-execute or resume-to-run handoff.
 ///
@@ -15,10 +14,7 @@ const STARTUP_HANDOFF_AT_KEY: &str = "execute.startup_handoff_at";
 /// time is not a safe grace-period origin. This marker records when the user
 /// actually requested the new handoff.
 pub fn mark_startup_handoff(session: &mut Session) {
-    session.metadata.insert(
-        STARTUP_HANDOFF_AT_KEY.to_string(),
-        Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
-    );
+    session.mark_startup_handoff_at(Utc::now());
 }
 
 pub fn clear_startup_handoff(session: &mut Session) {

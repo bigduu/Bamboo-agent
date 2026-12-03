@@ -26,6 +26,7 @@ use bamboo_metrics::TokenUsage as MetricsTokenUsage;
 use token_estimation::estimate_completion_tokens;
 
 mod context_ledger;
+pub(crate) use context_ledger::MessageDigests;
 mod context_preparation;
 mod prefix_drift;
 mod stream_execution;

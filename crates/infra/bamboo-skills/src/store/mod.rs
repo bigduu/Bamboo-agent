@@ -51,6 +51,7 @@ pub mod builtin;
 mod catalog_watcher;
 pub mod parser;
 mod quality;
+mod refresh;
 pub mod storage;
 
 pub use quality::SkillQuality;
@@ -80,9 +81,8 @@ use crate::progressive::source::{
 use crate::store::builtin::{archive_exact_legacy_materialization, load_builtin_skill_bundles};
 use crate::store::parser::render_skill_markdown;
 use crate::store::storage::{
-    discover_plugin_skill_dirs, ensure_skills_dir, load_captured_records, read_skill_file_bounded,
-    write_skill_file, FailedSkillRecord, LoadedSkillRecord, SkillDirectorySource,
-    SkillDiscoveryDir,
+    discover_plugin_skill_dirs, ensure_skills_dir, read_skill_file_bounded, write_skill_file,
+    FailedSkillRecord, LoadedSkillRecord, SkillDirectorySource, SkillDiscoveryDir,
 };
 use crate::types::{
     SkillDefinition, SkillError, SkillFilter, SkillId, SkillResult, SkillStoreConfig,
@@ -285,6 +285,16 @@ impl PreparedSkillInputStore {
     }
 }
 
+struct ProgressiveSources {
+    packages: HashMap<SkillId, (SourceBinding, SkillResourceSnapshot)>,
+    budget: Arc<RetainedResourceBudget>,
+    limit: usize,
+    // Drop the retained resource maps before releasing their publication charge.
+    _publication: tokio::sync::OwnedRwLockReadGuard<PublicationLease>,
+}
+
+static SKILL_PROBE_WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
 const MAX_PINNED_SKILL_ACTIVATIONS: usize = 256;
 const MAX_WORKFLOW_FILE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_WORKFLOW_SKILL_BYTES: usize = 32 * 1024 * 1024;
@@ -341,6 +351,17 @@ struct RetainedResourceBudget {
     scoped_admission: Arc<RwLock<()>>,
     publication_revision: AtomicU64,
     instruction_revisions: Mutex<HashMap<[u8; 32], Weak<u64>>>,
+}
+
+struct PublicationLease {
+    budget: Arc<RetainedResourceBudget>,
+    store_token: u64,
+}
+
+impl Drop for PublicationLease {
+    fn drop(&mut self) {
+        self.budget.release_publication(self.store_token);
+    }
 }
 
 impl RetainedResourceBudget {
@@ -822,6 +843,7 @@ async fn snapshot_skill_resources(
     limits: SkillSnapshotLimits,
     captures: &HashMap<SkillId, Arc<CapturedSkill>>,
     authored_headers: &storage::AuthoredHeaders,
+    reusable_roots: &HashSet<PathBuf>,
 ) -> SkillResult<(HashMap<SkillId, SkillResourceSnapshot>, HashSet<SkillId>)> {
     let mut snapshots = HashMap::with_capacity(roots.len());
     let mut legacy_resource_fallbacks = HashSet::new();
@@ -832,7 +854,18 @@ async fn snapshot_skill_resources(
         let Some(root) = roots.get(&skill_id) else {
             continue;
         };
-        let captured = if entry.status == WorkflowStatus::Valid {
+        let unchanged = reusable_roots
+            .contains(root)
+            .then(|| previous.bundle(entry, root))
+            .flatten()
+            .filter(|(old, _, _)| old.status == WorkflowStatus::Valid)
+            .zip(captures.get(&skill_id));
+        let captured = if let Some(((_, definition, resources), capture)) = unchanged {
+            let bytes = definition_bytes(Some(definition))
+                .saturating_add(capture.main_bytes)
+                .saturating_add(resources.values().map(|v| v.len()).sum());
+            Some(Ok((resources.clone(), bytes)))
+        } else if entry.status == WorkflowStatus::Valid {
             Some(
                 snapshot_bundle_resources(
                     root,
@@ -1394,7 +1427,7 @@ fn sync_catalog_watch_registrations<W: notify::Watcher>(
 pub struct SkillStore {
     store_token: u64,
     /// Serializes publication and observation of the correlated snapshot maps below.
-    snapshot_publish_lock: RwLock<()>,
+    snapshot_publish_lock: Arc<RwLock<PublicationLease>>,
     /// In-memory cache of loaded skills, keyed by skill ID.
     skills: RwLock<HashMap<SkillId, SkillDefinition>>,
     /// Root directory of each loaded skill (keyed by skill ID).
@@ -1407,7 +1440,7 @@ pub struct SkillStore {
     /// Current valid Instruction source bindings, committed with the catalog.
     instruction_sources: RwLock<HashMap<SkillId, SourceBinding>>,
     #[cfg(test)]
-    projection_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    projection_hook: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
     #[cfg(test)]
     source_snapshot_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Workflow definitions are published independently from Skills so equal
@@ -1431,6 +1464,7 @@ pub struct SkillStore {
     watcher_registration_hook: Mutex<Option<CatalogWatchRegistrationHook>>,
     catalog_events: tokio::sync::broadcast::Sender<WorkflowCatalogEvent>,
     reload_lock: tokio::sync::Mutex<()>,
+    refresh_cache: Mutex<Option<refresh::Publication>>,
     scoped_stores: SharedScopedSkillStores,
     root_scoped_stores: Option<Weak<RwLock<ScopedSkillStores>>>,
     retained_budget: Arc<RetainedResourceBudget>,
@@ -1597,7 +1631,7 @@ impl SkillStore {
     ) -> SkillResult<(HashMap<SkillId, SkillDefinition>, HashMap<SkillId, PathBuf>)> {
         let mode_store = self.skill_store_for_mode(mode_override).await?;
         let store = mode_store.as_deref().unwrap_or(self);
-        store.reload().await?;
+        store.refresh_current().await?;
         let _snapshot_guard = store.snapshot_publish_lock.read().await;
         let skills = store.skills.read().await.clone();
         let roots = store.skill_roots.read().await.clone();
@@ -1679,16 +1713,20 @@ impl SkillStore {
         let (processed_watcher_batches, _) = tokio::sync::broadcast::channel(128);
         #[cfg(test)]
         let (watcher_test_state, _) = tokio::sync::watch::channel(SkillWatcherTestState::default());
+        let store_token = NEXT_SKILL_STORE_TOKEN.fetch_add(1, Ordering::Relaxed);
         Self {
-            store_token: NEXT_SKILL_STORE_TOKEN.fetch_add(1, Ordering::Relaxed),
-            snapshot_publish_lock: RwLock::new(()),
+            store_token,
+            snapshot_publish_lock: Arc::new(RwLock::new(PublicationLease {
+                budget: retained_budget.clone(),
+                store_token,
+            })),
             skills: RwLock::new(HashMap::new()),
             skill_roots: RwLock::new(HashMap::new()),
             skill_resources: RwLock::new(HashMap::new()),
             skill_catalog: RwLock::new(SkillCatalogPublication::default()),
             instruction_sources: RwLock::new(HashMap::new()),
             #[cfg(test)]
-            projection_hook: Mutex::new(None),
+            projection_hook: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             source_snapshot_hook: Mutex::new(None),
             workflow_definitions: RwLock::new(HashMap::new()),
@@ -1707,6 +1745,7 @@ impl SkillStore {
             watcher_registration_hook: Mutex::new(None),
             catalog_events,
             reload_lock: tokio::sync::Mutex::new(()),
+            refresh_cache: Mutex::default(),
             scoped_stores: Arc::default(),
             root_scoped_stores: None,
             retained_budget,
@@ -1794,11 +1833,97 @@ impl SkillStore {
         self.load_locked(None).await
     }
 
+    fn input_roots(&self) -> Vec<PathBuf> {
+        let mut roots = self
+            .discovery_dirs_for_mode(None)
+            .into_iter()
+            .map(|s| s.dir)
+            .collect::<BTreeSet<_>>();
+        roots.insert(Self::plugins_root_dir(&self.config.skills_dir));
+        if let Some(parent) = self.config.skills_dir.parent() {
+            roots.insert(parent.join("workflows"));
+        }
+        if let Some(workspace) = &self.workspace_overlay_dir {
+            roots.insert(workspace.join(".bamboo/workflows"));
+        }
+        roots.into_iter().collect()
+    }
+
     async fn load_locked(&self, scope_owner: Option<&SkillStore>) -> SkillResult<usize> {
-        let result = self.prepare_publication(scope_owner).await;
-        if result.is_err() {
-            // Management retains its old publication on refresh failure. It
-            // cannot authorize progressive readers of newly observed files.
+        self.load_observed(scope_owner, false, false).await
+    }
+
+    // All callers hold reload_lock, including concurrent readers arriving during a refresh.
+    async fn load_observed(
+        &self,
+        scope_owner: Option<&SkillStore>,
+        conditional: bool,
+        migrate: bool,
+    ) -> SkillResult<usize> {
+        let previous = self
+            .refresh_cache
+            .lock()
+            .expect("skill refresh cache")
+            .take();
+        if let Some(old) = &previous {
+            if conditional
+                && old.migrated
+                && old.observed.roots_match(&self.input_roots())
+                && old.observed.verify().await
+            {
+                let count = old.count;
+                *self.refresh_cache.lock().expect("skill refresh cache") = previous;
+                tracing::debug!(target: "bamboo.request_preparation", phase="skills_unchanged", "reused current skill publication");
+                return Ok(count);
+            }
+        }
+        if migrate {
+            self.migrate_before_reload().await;
+        }
+        let observed = refresh::Observation::start(
+            self.input_roots(),
+            Self::plugins_root_dir(&self.config.skills_dir),
+        )
+        .await;
+        let mut reuse = refresh::Reusable::new();
+        if conditional {
+            if let Some((old, current)) = previous.as_ref().zip(observed.as_ref()) {
+                let definitions = self.skills.read().await;
+                for (key, (id, capture)) in &old.winners {
+                    if let Some(record) =
+                        key.reusable_record(&definitions, id, &old.observed.inputs, &current.inputs)
+                    {
+                        reuse.insert(key.clone(), (record, capture.clone()));
+                    }
+                }
+            }
+        }
+        drop(previous);
+        let mut winners = refresh::Winners::new();
+        let mut result = self
+            .prepare_publication(scope_owner, &reuse, observed.as_ref(), &mut winners)
+            .await;
+        if matches!(result, Ok(None)) {
+            // A concurrent edit crossed the incremental build. Discard all provisional
+            // data and use the original reader for this operation.
+            reuse.clear();
+            winners.clear();
+            result = self
+                .prepare_publication(scope_owner, &reuse, None, &mut winners)
+                .await;
+        }
+        let result = result.map(|count| count.expect("unconditional skill publication"));
+        if let (Ok(count), Some(observed)) = (&result, observed) {
+            if observed.verify().await {
+                *self.refresh_cache.lock().expect("skill refresh cache") =
+                    Some(refresh::Publication {
+                        observed,
+                        migrated: migrate,
+                        winners,
+                        count: *count,
+                    });
+            }
+        } else if result.is_err() {
             let _guard = self.snapshot_publish_lock.write().await;
             self.instruction_sources.write().await.clear();
         }
@@ -1806,17 +1931,25 @@ impl SkillStore {
         result
     }
 
-    async fn prepare_publication(&self, scope_owner: Option<&SkillStore>) -> SkillResult<usize> {
+    async fn prepare_publication(
+        &self,
+        scope_owner: Option<&SkillStore>,
+        reuse: &refresh::Reusable,
+        observed: Option<&Arc<refresh::Observation>>,
+        winners: &mut refresh::Winners,
+    ) -> SkillResult<Option<usize>> {
+        info!("Reloading skills from disk...");
         self.retained_budget.sources.prune();
         let dirs = self.discovery_dirs_for_mode(None);
         let mut dirs = dirs;
         let plugins_root = Self::plugins_root_dir(&self.config.skills_dir);
         dirs.extend(discover_plugin_skill_dirs(&plugins_root).await);
-        let (mut report, captures, authored_headers) = load_captured_records(
+        let (mut report, captures, authored_headers) = storage::load_publication_records(
             &dirs,
             self.snapshot_limits.max_file_bytes,
             MAX_WORKFLOWS_PER_PUBLICATION,
             Some(self.retained_budget.sources.clone()),
+            reuse,
         )
         .await?;
         let mut legacy_dirs =
@@ -1925,6 +2058,16 @@ impl SkillStore {
         if let Some(hook) = self.source_snapshot_hook.lock().unwrap().take() {
             hook();
         }
+        let reusable_roots: HashSet<_> = reuse
+            .values()
+            .filter(|(record, capture)| {
+                winner_captures
+                    .get(&record.skill.id)
+                    .is_some_and(|winner| Arc::ptr_eq(winner, capture))
+            })
+            .map(|(record, _)| record.skill_root.clone())
+            .collect();
+        tracing::debug!(target: "bamboo.request_preparation", phase = "skills_refreshed", reused_bundles = reusable_roots.len(), discovered_bundles = captures.len(), "refreshed skill publication");
         let (mut resolved_resources, legacy_resource_fallbacks) = snapshot_skill_resources(
             &mut resolved_roots,
             &mut resolved_skills,
@@ -1939,6 +2082,7 @@ impl SkillStore {
             self.snapshot_limits,
             &winner_captures,
             &authored_headers,
+            &reusable_roots,
         )
         .await?;
         let (resolved_workflow_resources, _) = snapshot_skill_resources(
@@ -1955,6 +2099,7 @@ impl SkillStore {
             self.snapshot_limits,
             &HashMap::new(),
             &authored_headers,
+            &HashSet::new(),
         )
         .await?;
         let mut resolved_sources = HashMap::new();
@@ -1968,6 +2113,13 @@ impl SkillStore {
             let Some(auxiliary) = resolved_resources.get(&entry.id) else {
                 continue;
             };
+            if resolved_roots
+                .get(&entry.id)
+                .is_some_and(|root| reusable_roots.contains(root))
+            {
+                resolved_sources.insert(entry.id.clone(), captured.binding.clone());
+                continue;
+            }
             let binding = captured.binding.clone();
             let pool = self.retained_budget.sources.clone();
             let auxiliary = auxiliary.clone();
@@ -2015,6 +2167,39 @@ impl SkillStore {
                     }
                     entry.status = WorkflowStatus::Invalid;
                     entry.last_error = Some(public_error.into());
+                }
+            }
+        }
+        if !reusable_roots.is_empty() {
+            if let Some(observed) = observed {
+                if !observed.verify().await {
+                    return Ok(None);
+                }
+            }
+        }
+        // Retain only previously admitted captures. Policy byte Arcs belong to the
+        // same publication. The bound limits extra metadata held by this shortcut.
+        if observed.is_some() {
+            let mut remaining = 512usize * 1024;
+            for (id, capture) in &winner_captures {
+                if winners.len() >= 128 {
+                    break;
+                }
+                if resolved_sources.contains_key(id) {
+                    let weight = definition_bytes(resolved_skills.get(id))
+                        + capture
+                            .policies
+                            .values()
+                            .map(|bytes| bytes.len())
+                            .sum::<usize>()
+                        + 256;
+                    if let Some(rest) = remaining.checked_sub(weight) {
+                        winners.insert(
+                            capture.binding.candidate_key(),
+                            (id.clone(), capture.clone()),
+                        );
+                        remaining = rest;
+                    }
                 }
             }
         }
@@ -2092,7 +2277,7 @@ impl SkillStore {
             && resolved_workflow_resources == previous_workflow_resources
             && next_catalog == comparable_previous
         {
-            return Ok(count);
+            return Ok(Some(count));
         }
         let skill_quality = next_skill_catalog
             .entries
@@ -2218,7 +2403,7 @@ impl SkillStore {
             &workflow_definition_changed,
         );
 
-        Ok(count)
+        Ok(Some(count))
     }
 
     async fn resolve_catalog(
@@ -2472,7 +2657,7 @@ impl SkillStore {
         mode: Option<&str>,
     ) -> SkillResult<PreparedSkillInputStore> {
         let store = self.retain_mode_store(mode).await?;
-        store.reload().await?;
+        store.refresh_current().await?;
         Ok(PreparedSkillInputStore {
             store,
             mode: mode.map(str::to_owned),
@@ -2495,7 +2680,7 @@ impl SkillStore {
         mode: Option<&str>,
         access: &crate::progressive::SkillCatalogEligibility,
     ) -> SkillResult<crate::progressive::SkillCatalogSnapshot> {
-        self.progressive_projection(mode, access, |_, snapshot, _, _, _| Ok(snapshot.clone()))
+        self.progressive_projection(mode, access, |snapshot, _, _| Ok(snapshot.clone()))
             .await
     }
 
@@ -2511,11 +2696,12 @@ impl SkillStore {
         Vec<crate::progressive::SkillCatalogMetadata>,
         crate::capability_discovery::AutomaticSkillOutcome,
     )> {
-        self.progressive_projection(mode, access, |_, snapshot, _, _, published| {
+        let query = query.to_owned();
+        self.progressive_projection(mode, access, move |snapshot, published, _| {
             let (candidates, outcome) = crate::progressive::automatic_skill_prompt_candidates(
                 published,
                 &snapshot.entries,
-                query,
+                &query,
             );
             Ok((
                 snapshot.clone(),
@@ -2526,28 +2712,33 @@ impl SkillStore {
         .await
     }
 
-    async fn progressive_projection<T>(
+    async fn progressive_projection<T: Send + 'static>(
         &self,
         mode: Option<&str>,
         access: &crate::progressive::SkillCatalogEligibility,
         project: impl FnOnce(
-            &Self,
-            &crate::progressive::SkillCatalogSnapshot,
-            &HashMap<SkillId, SourceBinding>,
-            &HashMap<SkillId, SkillResourceSnapshot>,
-            &[crate::progressive::SkillCatalogMetadata],
-        ) -> SkillResult<T>,
+                &crate::progressive::SkillCatalogSnapshot,
+                &[crate::progressive::SkillCatalogMetadata],
+                &ProgressiveSources,
+            ) -> SkillResult<T>
+            + Send
+            + 'static,
     ) -> SkillResult<T> {
         let mode_store = self.skill_store_for_mode(mode).await?;
         let store = mode_store.as_deref().unwrap_or(self);
-        store.reload().await?;
-        let _publication = store.snapshot_publish_lock.read().await;
+        store.refresh_current().await?;
+        let worker = SKILL_PROBE_WORKERS
+            .acquire()
+            .await
+            .expect("static Skill probe semaphore");
+        let publication = store.snapshot_publish_lock.clone().read_owned().await;
         let skill_catalog = store.skill_catalog.read().await;
         let catalog = &skill_catalog.snapshot;
         let definitions = store.skills.read().await;
         let bindings = store.instruction_sources.read().await;
         let resources = store.skill_resources.read().await;
         let mut metadata = Vec::new();
+        let mut probes = HashMap::new();
         for entry in &catalog.entries {
             if !entry.winner
                 || entry.kind != WorkflowKind::Instruction
@@ -2563,16 +2754,7 @@ impl SkillStore {
             ) else {
                 continue;
             };
-            binding
-                .validate_charged(
-                    &store.retained_budget.sources,
-                    auxiliary,
-                    store.snapshot_limits.max_file_bytes,
-                    &store.retained_budget.selected,
-                )
-                .map_err(|error| {
-                    SkillError::Validation(format!("Skill source is unavailable: {error}"))
-                })?;
+            probes.insert(entry.id.clone(), (binding.clone(), auxiliary.clone()));
             metadata.push(crate::progressive::SkillCatalogMetadata {
                 package: entry.id.clone(),
                 name: entry.name.clone(),
@@ -2587,17 +2769,45 @@ impl SkillStore {
                 automatic: entry.invocation_policy["automatic"].as_bool() == Some(true),
             });
         }
+        let sources = ProgressiveSources {
+            packages: probes,
+            budget: store.retained_budget.clone(),
+            limit: store.snapshot_limits.max_file_bytes,
+            _publication: publication,
+        };
+        let token = store.store_token;
+        let revision = catalog.revision;
+        let access = access.clone();
         #[cfg(test)]
-        if let Some(hook) = store.projection_hook.lock().unwrap().take() {
-            hook();
-        }
-        let entries = crate::progressive::eligible_metadata(&metadata, access)?;
-        let snapshot = crate::progressive::SkillCatalogSnapshot::new(
-            store.store_token,
-            catalog.revision,
-            entries,
-        )?;
-        project(store, &snapshot, &bindings, &resources, &metadata)
+        let hook = store.projection_hook.clone();
+        drop((definitions, bindings, resources, skill_catalog));
+        // The blocking job owns the same publication through the last raw probe.
+        // Cancellation of the async caller cannot release its authority or charges early.
+        tokio::task::spawn_blocking(move || {
+            let _worker = worker;
+            for entry in &metadata {
+                let (binding, auxiliary) = &sources.packages[&entry.package];
+                binding
+                    .validate_charged(
+                        &sources.budget.sources,
+                        auxiliary,
+                        sources.limit,
+                        &sources.budget.selected,
+                    )
+                    .map_err(|error| {
+                        SkillError::Validation(format!("Skill source is unavailable: {error}"))
+                    })?;
+            }
+            #[cfg(test)]
+            if let Some(hook) = hook.lock().unwrap().take() {
+                hook();
+            }
+            let entries = crate::progressive::eligible_metadata(&metadata, &access)?;
+            let snapshot = crate::progressive::SkillCatalogSnapshot::new(token, revision, entries)?;
+            project(&snapshot, &metadata, &sources)
+        })
+        .await
+        .map_err(|error| SkillError::Storage(error.to_string()))?
     }
 
     /// Trusted-host foundation: current eligibility/publication must agree with
@@ -2653,9 +2863,14 @@ impl SkillStore {
                 "selected resource must be a normal relative path".into(),
             ));
         }
-        let _operation = self.retained_budget.selected.operation()?;
-        self.progressive_projection(mode, access, |store, catalog, bindings, resources, _| {
-            if expected.identity != catalog.identity {
+        let operation = self.retained_budget.selected.operation()?;
+        let expected_identity = expected.identity.clone();
+        let package = package.to_owned();
+        let resource = resource.to_owned();
+        self.progressive_projection(mode, access, move |catalog, _, sources| {
+            let _operation = operation;
+            let relative = Path::new(&resource);
+            if expected_identity != catalog.identity {
                 return Err(SkillError::Validation(
                     "selected catalog generation changed".into(),
                 ));
@@ -2667,16 +2882,16 @@ impl SkillStore {
                 .ok_or_else(|| {
                     SkillError::Validation("selected Skill is not currently eligible".into())
                 })?;
-            let binding = bindings.get(package).expect("projected source binding");
-            let auxiliary = resources
-                .get(package)
-                .expect("projected auxiliary snapshot");
+            let (binding, auxiliary) = sources
+                .packages
+                .get(&package)
+                .expect("projected source binding");
             let published = if resource == "SKILL.md" {
                 None
             } else {
                 Some(
                     auxiliary
-                        .get(resource)
+                        .get(&resource)
                         .ok_or_else(|| {
                             SkillError::Validation("selected resource is not published".into())
                         })?
@@ -2686,11 +2901,11 @@ impl SkillStore {
             let read = || {
                 binding
                     .selected(
-                        &store.retained_budget.sources,
+                        &sources.budget.sources,
                         relative,
                         published,
-                        store.snapshot_limits.max_file_bytes,
-                        &store.retained_budget.selected,
+                        sources.limit,
+                        &sources.budget.selected,
                         materialize,
                     )
                     .map_err(|error| SkillError::Validation(error.to_string()))
@@ -2698,19 +2913,19 @@ impl SkillStore {
             let (identity, buffer) = read()?;
             binding
                 .validate_charged(
-                    &store.retained_budget.sources,
+                    &sources.budget.sources,
                     auxiliary,
-                    store.snapshot_limits.max_file_bytes,
-                    &store.retained_budget.selected,
+                    sources.limit,
+                    &sources.budget.selected,
                 )
                 .map_err(|error| SkillError::Validation(error.to_string()))?;
             let (current, _) = binding
                 .selected(
-                    &store.retained_budget.sources,
+                    &sources.budget.sources,
                     relative,
                     published,
-                    store.snapshot_limits.max_file_bytes,
-                    &store.retained_budget.selected,
+                    sources.limit,
+                    &sources.budget.selected,
                     false,
                 )
                 .map_err(|error| SkillError::Validation(error.to_string()))?;
@@ -2856,7 +3071,7 @@ impl SkillStore {
         root_id: &str,
         root_revision: u64,
     ) -> SkillResult<bamboo_domain::WorkflowDefinitionBundle> {
-        if let Err(error) = self.reload().await {
+        if let Err(error) = self.refresh_current().await {
             tracing::warn!(
                 "Failed to reload workflows before bundle pin; using LKG publication: {error}"
             );
@@ -2947,7 +3162,7 @@ impl SkillStore {
     )> {
         let mode_store = self.skill_store_for_mode(mode_override).await?;
         let store = mode_store.as_deref().unwrap_or(self);
-        if let Err(error) = store.reload().await {
+        if let Err(error) = store.refresh_current().await {
             tracing::warn!(
                 "Failed to reload skills before policy-aware selection; using the last validated snapshot: {}",
                 error
@@ -4118,13 +4333,14 @@ impl SkillStore {
         store: &Weak<Self>,
         admission: &RwLock<()>,
         exclusive: bool,
+        conditional: bool,
     ) {
         // An idle scope must remain reclaimable while a watcher waits for
         // admission. Registration catch-up also excludes concurrent budget
         // reclamation while it holds a scoped store.
         let reload = async {
             if let Some(store) = store.upgrade() {
-                store.report_watcher_reload(store.reload_with_admission().await);
+                store.report_watcher_reload(store.reload_with_admission(conditional).await);
             }
         };
         if exclusive {
@@ -4218,7 +4434,7 @@ impl SkillStore {
                     .send_modify(|state| state.phase = SkillWatcherTestPhase::Reconciling);
                 // Reconcile edits since the startup snapshot, including changes
                 // made while the OS was still registering the watch.
-                Self::reload_from_catalog_watch(&weak, &admission, scoped).await;
+                Self::reload_from_catalog_watch(&weak, &admission, scoped, false).await;
                 #[cfg(test)]
                 if weak.strong_count() != 0 {
                     publish_watcher_test_state(
@@ -4238,7 +4454,7 @@ impl SkillStore {
                         // Existing roots can publish edits independently of this
                         // reply. Catch up any changes in newly attached roots.
                         if readiness.changed {
-                            Self::reload_from_catalog_watch(&weak, &admission, scoped).await;
+                            Self::reload_from_catalog_watch(&weak, &admission, scoped, false).await;
                         }
                         #[cfg(test)]
                         publish_watcher_test_state(
@@ -4278,6 +4494,7 @@ impl SkillStore {
                             .fetch_add(batch.len().saturating_sub(1) as u64, Ordering::Relaxed);
                         let overflowed = overflow_dirty.swap(false, Ordering::AcqRel);
                         let mut relevant = overflowed;
+                        let mut force = overflowed;
                         let mut rejected = 0u64;
                         #[cfg(test)]
                         let mut observed_paths = Vec::new();
@@ -4298,6 +4515,7 @@ impl SkillStore {
                                     // A backend error can mean the native watcher lost
                                     // events or a registration. Reconcile registrations
                                     // and publish one conservative full snapshot.
+                                    force = true;
                                     relevant = true;
                                     tracing::warn!("Skill catalog watcher error: {error}");
                                 }
@@ -4314,7 +4532,7 @@ impl SkillStore {
 
                         if relevant {
                             request_rebind.send_replace(());
-                            Self::reload_from_catalog_watch(&weak, &admission, false).await;
+                            Self::reload_from_catalog_watch(&weak, &admission, false, !force).await;
                         }
                         #[cfg(test)]
                         let _ = processed_watcher_batches.send(processed_batch);
@@ -4430,13 +4648,24 @@ impl SkillStore {
     /// println!("Loaded {} skills", count);
     /// ```
     pub async fn reload(&self) -> SkillResult<usize> {
-        let _admission = self.retained_budget.scoped_admission.read().await;
-        self.reload_with_admission().await
+        self.reload_from_disk(false).await
     }
 
-    async fn reload_with_admission(&self) -> SkillResult<usize> {
-        info!("Reloading skills from disk...");
+    async fn refresh_current(&self) -> SkillResult<usize> {
+        self.reload_from_disk(true).await
+    }
+
+    async fn reload_from_disk(&self, conditional: bool) -> SkillResult<usize> {
+        let _admission = self.retained_budget.scoped_admission.read().await;
+        self.reload_with_admission(conditional).await
+    }
+
+    async fn reload_with_admission(&self, conditional: bool) -> SkillResult<usize> {
         let _reload_guard = self.reload_lock.lock().await;
+        self.load_observed(Some(self), conditional, true).await
+    }
+
+    async fn migrate_before_reload(&self) {
         let workflows_dir = self
             .config
             .skills_dir
@@ -4451,7 +4680,6 @@ impl SkillStore {
                 tracing::warn!("Legacy YAML migration: {}", diagnostic.message);
             }
         }
-        self.load_locked(Some(self)).await
     }
 
     /// Remove a legacy workflow source and, when present, only the historical
@@ -4538,7 +4766,7 @@ impl SkillStore {
     ) {
         // Optionally reload from disk to pick up new/updated skills
         if refresh {
-            if let Err(e) = self.reload().await {
+            if let Err(e) = self.refresh_current().await {
                 tracing::warn!("Failed to reload skills: {}", e);
             }
         }
@@ -4921,12 +5149,6 @@ impl SkillStore {
         }
 
         Ok(chunks.join("\n\n"))
-    }
-}
-
-impl Drop for SkillStore {
-    fn drop(&mut self) {
-        self.retained_budget.release_publication(self.store_token);
     }
 }
 
@@ -8318,6 +8540,120 @@ Use this skill for testing.
                 .prompt,
             "prompt N+1"
         );
+    }
+
+    #[tokio::test]
+    async fn publication_without_a_cache_observation_keeps_no_reuse_candidates() {
+        let dir = tempfile::tempdir().unwrap();
+        let skills = dir.path().join("skills");
+        write_skill(&skills, "available", "available", "Body")
+            .await
+            .unwrap();
+        let store = SkillStore::new(SkillStoreConfig {
+            skills_dir: skills,
+            ..Default::default()
+        });
+        let mut winners = super::refresh::Winners::new();
+        let _reload = store.reload_lock.lock().await;
+        assert_eq!(
+            store
+                .prepare_publication(
+                    Some(&store),
+                    &super::refresh::Reusable::new(),
+                    None,
+                    &mut winners
+                )
+                .await
+                .unwrap(),
+            Some(1)
+        );
+        assert!(winners.is_empty());
+        assert!(store.get_skill("available").await.is_ok());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn reclaimed_scope_keeps_its_publication_charge_while_a_cancelled_probe_finishes() {
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let global = dir.path().join("skills");
+        let skill = write_skill(
+            &workspace.join(".bamboo/skills"),
+            "reading",
+            "Reading",
+            "Body",
+        )
+        .await
+        .unwrap();
+        fs::write(skill.join("data.bin"), vec![b'x'; 4096])
+            .await
+            .unwrap();
+        let mut manager = SkillStore::new(SkillStoreConfig {
+            skills_dir: global.clone(),
+            ..Default::default()
+        });
+        // Install the real scoped publication without a native watcher racing reclamation.
+        let scoped = manager.new_scoped_store(
+            SkillStoreConfig {
+                skills_dir: global.clone(),
+                project_dir: Some(workspace.clone()),
+                active_mode: None,
+            },
+            None,
+            Some(workspace.clone()),
+        );
+        {
+            let _admission = manager.retained_budget.scoped_admission.write().await;
+            manager.load_scoped_store(&scoped).await.unwrap();
+            manager
+                .scoped_stores
+                .write()
+                .await
+                .workspaces
+                .insert(workspace, scoped.clone());
+        }
+        let weak = Arc::downgrade(&scoped);
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        scoped.set_projection_hook(move || {
+            ready.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        let reader = tokio::spawn(async move {
+            let access = crate::progressive::SkillCatalogEligibility {
+                ceiling: None,
+                explicit: Default::default(),
+                disabled: Default::default(),
+                deny_all: false,
+            };
+            scoped.progressive_catalog_for_mode(None, &access).await
+        });
+        started.await.unwrap();
+        let charged = manager.retained_budget.retained_bytes();
+        assert!(charged >= 4096);
+        reader.abort();
+        assert!(reader.await.unwrap_err().is_cancelled());
+        assert!(manager.reclaim_one_scoped_store().await);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(manager.retained_budget.retained_bytes(), charged);
+        manager.snapshot_limits.max_retained_bytes = charged;
+        write_skill(&global, "other", "Other", "Body")
+            .await
+            .unwrap();
+        assert!(matches!(
+            manager.reload().await,
+            Err(crate::SkillError::PublicationBudgetExceeded { .. })
+        ));
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while manager.retained_budget.retained_bytes() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(manager.reload().await.unwrap(), 1);
     }
 
     #[tokio::test]

@@ -1,0 +1,167 @@
+use std::fs;
+
+use bamboo_domain::{Message, Session, Storage, SupervisorReference};
+
+use super::*;
+use crate::v2::SessionStoreV2;
+
+#[test]
+fn projection_changes_only_payload_values_and_keeps_ambiguous_input_whole() {
+    // Preserve field order, escaped keys, duplicate control fields, and bytes
+    // that happen to look like transcript keys inside another object.
+    let raw = br#"{"provider_transcript":{"large":true},"extra":{"messages":[3]},"id":"x","id":"y","m\u0065ssages":[{"text":"private"}]}"#;
+    assert_eq!(
+        projection(raw).unwrap(),
+        br#"{"provider_transcript":[],"extra":{"messages":[3]},"id":"x","id":"y","m\u0065ssages":[]}"#
+    );
+    assert!(projection(br#"{"messages":[],"messages":[1]}"#).is_none());
+    assert!(projection(br#"{"messages":[1],"pending_question":{"id":"one"}}"#).is_none());
+    assert!(projection(br#"{"messages":[1],"pending_question":null}"#).is_some());
+    let oversized = serde_json::json!({"metadata":{"large":"x".repeat(MAX_CONTROL_BYTES)}});
+    assert!(projection(&serde_json::to_vec(&oversized).unwrap()).is_none());
+}
+
+#[tokio::test]
+async fn readers_share_a_validated_generation_and_reject_same_size_corruption() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("session.json");
+    let mut main = Session::new("shared", "model");
+    main.add_message(Message::user("private transcript".repeat(1000)));
+    let original = compact_main::serialize_main(&main)?;
+    fs::write(&path, &original)?;
+    #[cfg(all(unix, not(target_os = "macos")))]
+    tokio::time::sleep(std::time::Duration::from_millis(2050)).await;
+    let (a, b, c) = tokio::try_join!(read(&path), read(&path), read(&path))?;
+    if cfg!(target_os = "macos")
+        || opened_file_version(&File::open(&path)?).is_some_and(|v| v.settled_for_control_cache())
+    {
+        assert!(Arc::ptr_eq(&a, &b) && Arc::ptr_eq(&b, &c));
+        assert!(a.len() < original.len());
+    }
+
+    let mut broken = original.clone();
+    *broken.last_mut().unwrap() = b']';
+    let mtime = fs::metadata(&path)?.modified()?;
+    fs::write(&path, &broken)?;
+    File::options()
+        .write(true)
+        .open(&path)?
+        .set_modified(mtime)?;
+    assert_eq!(
+        read(&path).await.unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    fs::write(&path, &original)?;
+    #[cfg(all(unix, not(target_os = "macos")))]
+    tokio::time::sleep(std::time::Duration::from_millis(2050)).await;
+    read(&path).await?;
+
+    let next = temp.path().join("replacement");
+    fs::write(&next, &broken)?;
+    File::options()
+        .write(true)
+        .open(&next)?
+        .set_modified(mtime)?;
+    fs::rename(&next, &path)?;
+    assert_eq!(
+        read(&path).await.unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn warmed_supervisor_queries_recheck_sidecars_recreation_and_full_history() -> io::Result<()>
+{
+    let temp = tempfile::tempdir()?;
+    let store = SessionStoreV2::new(temp.path().to_owned()).await?;
+    let caller = SupervisorReference::from(&store.get_or_create_default_supervisor("model").await?);
+    let mut target = Session::new("target", "model");
+    target.add_message(Message::user("original full history"));
+    store.save_session(&target).await?;
+    #[cfg(all(unix, not(target_os = "macos")))]
+    tokio::time::sleep(std::time::Duration::from_millis(2050)).await;
+    let old = store
+        .inspect_supervisor_current_user_target(&caller, &target.id)
+        .await?;
+    assert!(
+        store
+            .inspect_supervisor_link(&caller, &target.id)
+            .await?
+            .authorized
+    );
+    let (history, _) = store
+        .load_supervisor_current_user_bound_history(&caller, &old)
+        .await?;
+    assert_eq!(history.messages[0].content, "original full history");
+
+    let sidecar = temp.path().join("sessions/target/runtime.json");
+    let original = fs::read(&sidecar)?;
+    let mut side: Session = serde_json::from_slice(&original)?;
+    side.id = "different-target".into();
+    fs::write(&sidecar, serde_json::to_vec(&side)?)?;
+    assert!(store
+        .inspect_supervisor_link(&caller, &target.id)
+        .await
+        .is_err());
+    fs::write(sidecar, original)?;
+    assert!(
+        store
+            .inspect_supervisor_link(&caller, &target.id)
+            .await?
+            .authorized
+    );
+
+    assert!(store.delete_session(&target.id).await?);
+    assert!(store
+        .inspect_supervisor_link(&caller, &target.id)
+        .await
+        .is_err());
+    let new_target = store.recreate_root_session(&target.id, "model").await?;
+    assert_ne!(target.created_at, new_target.created_at);
+    assert!(store
+        .load_supervisor_current_user_bound_history(&caller, &old)
+        .await
+        .is_err());
+    assert!(
+        store
+            .inspect_supervisor_link(&caller, &target.id)
+            .await?
+            .authorized
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_vnode_change_stays_visible_to_every_reader() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("main");
+    fs::write(&path, b"one")?;
+    let file = File::open(&path)?;
+    let watch = change_watch::ChangeWatch::start(&file).expect("installed file watch");
+    assert!(watch.unchanged());
+    fs::write(&path, b"two")?;
+    assert!(!watch.unchanged());
+    assert!(!watch.unchanged());
+    Ok(())
+}
+
+#[tokio::test]
+async fn archived_generations_verify_the_original_checksum() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("session.json");
+    let mut main = Session::new("archived", "model");
+    main.add_message(Message::user("private".repeat(1024)));
+    let plain = compact_main::serialize_main(&main)?;
+    let mut archived = cold_main::encode(&plain)?;
+    fs::write(&path, &archived)?;
+    let control: super::super::SessionControlPlane = serde_json::from_slice(&read(&path).await?)?;
+    assert_eq!(control.session.id, main.id);
+    assert!(control.session.messages.is_empty());
+    let end = archived.len() - 1;
+    archived[end] ^= 0x40;
+    fs::write(&path, &archived)?;
+    assert!(read(&path).await.is_err());
+    Ok(())
+}

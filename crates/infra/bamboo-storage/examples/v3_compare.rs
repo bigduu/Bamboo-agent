@@ -110,6 +110,31 @@ fn main() -> Result<(), Box<dyn Error>> {
     assert_eq!(serde_json::to_value(&saved_v3.session.messages)?, messages);
     assert_eq!(saved_v3.revision, revision);
 
+    // Exercise the append-only port after reopening the database. Keep the
+    // control state and proof identical to the captured snapshot.
+    let observation = v3.load_runtime(&session.id)?.ok_or("missing V3 runtime")?;
+    let additions: Vec<_> = (0..32)
+        .map(|i| Message::user(format!("batch {i}")))
+        .collect();
+    let started = Instant::now();
+    let appended = v3.append_message_batch(&observation, &additions)?;
+    let first_batch_us = started.elapsed().as_micros() as u64;
+    let page = v3.message_page(
+        &session.id,
+        session.messages.len() as u64,
+        additions.len(),
+        appended.history,
+    )?;
+    assert_eq!(
+        serde_json::to_value(page)?,
+        serde_json::to_value(&additions)?
+    );
+    assert_eq!(appended.runtime, observation.revision.runtime);
+    let mut expected = saved_v3.session;
+    expected.messages.extend(additions);
+    drop(v3);
+    assert!(SessionStoreV3::open(&db)?.verify_shadow(&expected)?);
+
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
@@ -122,6 +147,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             "v2_main_p95_bytes": p95(main_bytes),
             "v3_wal_p95_bytes": p95(wal_bytes),
             "reopen_messages_verified": session.messages.len(),
+            "append_batch_messages": 32,
+            "first_batch_including_index_build_us": first_batch_us,
         }))?
     );
     Ok(())

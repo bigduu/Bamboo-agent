@@ -1280,9 +1280,10 @@ impl BrowserSession {
         let temp_dir = { self.temp_dir.lock().unwrap().take() };
         if let Some(temp_dir) = temp_dir {
             let path = temp_dir.path().to_path_buf();
-            let close_error = match temp_dir.close() {
-                Ok(()) => return,
-                Err(error) => error,
+            let close_error = match tokio::task::spawn_blocking(move || temp_dir.close()).await {
+                Ok(Ok(())) => return,
+                Ok(Err(error)) => error,
+                Err(error) => std::io::Error::other(error),
             };
             let mut retry_error = close_error.to_string();
             let mut retry_kind = close_error.kind();
@@ -1290,7 +1291,7 @@ impl BrowserSession {
             // parent is reaped. Retry the owned directory, never another TMPDIR.
             for _ in 0..10 {
                 tokio::time::sleep(Duration::from_millis(25)).await;
-                match std::fs::remove_dir_all(&path) {
+                match tokio::fs::remove_dir_all(&path).await {
                     Ok(()) => return,
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
                     Err(error) => {

@@ -116,6 +116,36 @@ impl SessionStoreV3 {
         Ok(revision)
     }
 
+    /// Commit an append-only group at the specified history and runtime revisions.
+    /// This changes only messages and the history revision. Updates that also
+    /// change control state, the provider transcript or Inbox proof use `put`.
+    pub fn append_message_batch(
+        &self,
+        observed: &V3Snapshot,
+        messages: &[Message],
+    ) -> Result<V3Revision> {
+        validate_message_ids(messages)?;
+        let mut connection = self.connection()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let id = &observed.session.id;
+        let stored = runtime_header(&tx, id)?.ok_or(V3Error::NotFound)?;
+        if stored.revision != observed.revision {
+            return Err(V3Error::Conflict);
+        }
+        check_identity(&observed.session, &stored)?;
+        let mut revision = stored.revision;
+        if !messages.is_empty() {
+            revision.history = next_revision(revision.history)?;
+            append_rows(&tx, id, messages)?;
+            tx.execute(
+                "UPDATE sessions SET history_rev=?2 WHERE session_id=?1",
+                params![id, revision.history],
+            )?;
+        }
+        tx.commit()?;
+        Ok(revision)
+    }
+
     /// Replace control state without loading or writing messages or history proof.
     /// Pass the message-free snapshot returned by `load_runtime`. A runtime CAS
     /// and immutable root/creation identity protect against stale updates.
@@ -379,11 +409,46 @@ fn validate_session(session: &Session) -> Result<()> {
     {
         return Err(V3Error::Invalid("invalid root identity".into()));
     }
+    validate_message_ids(&session.messages)
+}
+
+fn validate_message_ids(messages: &[Message]) -> Result<()> {
     let mut ids = HashSet::new();
-    for message in &session.messages {
+    for message in messages {
         if message.id.is_empty() || !ids.insert(&message.id) {
             return Err(V3Error::Invalid("empty or duplicate message id".into()));
         }
+    }
+    Ok(())
+}
+
+fn append_rows(tx: &Transaction<'_>, id: &str, messages: &[Message]) -> Result<()> {
+    // Built once on first append, including for existing V3 databases. A
+    // non-unique index permits a full-snapshot put to reorder two valid IDs.
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS messages_by_id
+        ON messages(session_id, json_extract(CAST(payload AS TEXT), '$.id'))",
+    )?;
+    let mut existing = tx.prepare_cached(
+        "SELECT 1 FROM messages WHERE session_id=?1
+        AND json_extract(CAST(payload AS TEXT), '$.id')=?2 LIMIT 1",
+    )?;
+    let mut insert =
+        tx.prepare_cached("INSERT INTO messages(session_id,ordinal,payload) VALUES(?1,?2,?3)")?;
+    let mut ordinal: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(ordinal), -1) FROM messages WHERE session_id=?1",
+        [id],
+        |row| row.get(0),
+    )?;
+    let mut payload = Vec::new();
+    for message in messages {
+        if existing.exists(params![id, message.id])? {
+            return Err(V3Error::Invalid("duplicate message id".into()));
+        }
+        ordinal = ordinal.checked_add(1).ok_or(V3Error::Conflict)?;
+        payload.clear();
+        write_canonical(message, &mut payload)?;
+        insert.execute(params![id, ordinal, payload])?;
     }
     Ok(())
 }

@@ -12,7 +12,6 @@ use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 use super::{parameter_schema, search_traversal, workspace_state};
@@ -24,7 +23,6 @@ const MAX_RESULT_BYTES: usize = 256 * 1024;
 const MAX_MATCHES: usize = 2_000;
 const MAX_SCANNED_FILES: usize = 50_000;
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
-static GREP_WORKERS: Semaphore = Semaphore::const_new(4);
 const SEARCH_SCOPE_TOO_BROAD_ERROR: &str =
     "Search scope too broad. Add path/glob/type or reduce pattern.";
 const MULTILINE_REQUIRES_NARROWED_PATH_ERROR: &str = "Multiline grep requires narrowed path.";
@@ -42,6 +40,13 @@ struct SearchMetrics {
     performance: GrepPerformance,
     record_resources: bool,
     read_buffer_peak_capacity_bytes: usize,
+}
+
+struct SearchRoot {
+    path: PathBuf,
+    // A file selected during admission cannot turn into a walk if it is
+    // replaced by a directory before the blocking worker starts.
+    single_file: bool,
 }
 
 #[derive(Default)]
@@ -202,9 +207,6 @@ impl GrepTool {
         scan_limit: usize,
         coverage: &mut SearchCoverage,
     ) -> Vec<PathBuf> {
-        #[cfg(test)]
-        tests::pause_directory_discovery(base);
-
         let ext_map = Self::extension_map();
         let allowed_ext = type_filter.and_then(|name| ext_map.get(name).copied());
 
@@ -394,18 +396,13 @@ impl GrepTool {
         }
     }
 
-    fn validate_scope(
-        args: &GrepArgs,
-        output_mode: OutputMode,
-        multiline: bool,
-        cwd: &Path,
-    ) -> Result<(), ToolError> {
+    fn validate_arguments(args: &GrepArgs) -> Result<(), ToolError> {
         if args.include_ignored && args.path.is_none() {
             return Err(ToolError::InvalidArguments(
                 "include_ignored requires an explicit path.".to_string(),
             ));
         }
-        if matches!(output_mode, OutputMode::Content)
+        if matches!(args.output_mode, Some(OutputMode::Content))
             && args.path.is_none()
             && args.glob.is_none()
             && args.r#type.is_none()
@@ -415,23 +412,21 @@ impl GrepTool {
             ));
         }
 
-        if multiline {
-            let Some(path) = args.path.as_deref() else {
-                return Err(ToolError::InvalidArguments(
-                    MULTILINE_REQUIRES_NARROWED_PATH_ERROR.to_string(),
-                ));
-            };
+        if args.multiline == Some(true) && args.path.is_none() {
+            return Err(ToolError::InvalidArguments(
+                MULTILINE_REQUIRES_NARROWED_PATH_ERROR.to_string(),
+            ));
+        }
+        Ok(())
+    }
 
-            let resolved = Self::resolve_search_root(Some(path), cwd);
-            if resolved.is_dir() {
-                if let (Ok(resolved_canonical), Ok(cwd_canonical)) =
-                    (resolved.canonicalize(), cwd.canonicalize())
-                {
-                    if resolved_canonical == cwd_canonical {
-                        return Err(ToolError::InvalidArguments(
-                            MULTILINE_REQUIRES_NARROWED_PATH_ERROR.to_string(),
-                        ));
-                    }
+    fn validate_multiline_directory(root: &Path, cwd: &Path) -> Result<(), ToolError> {
+        if root.is_dir() {
+            if let (Ok(resolved), Ok(workspace)) = (root.canonicalize(), cwd.canonicalize()) {
+                if resolved == workspace {
+                    return Err(ToolError::InvalidArguments(
+                        MULTILINE_REQUIRES_NARROWED_PATH_ERROR.to_string(),
+                    ));
                 }
             }
         }
@@ -471,23 +466,19 @@ impl Tool for GrepTool {
     ) -> Result<ToolOutcome, ToolError> {
         let parsed: GrepArgs = serde_json::from_value(args)
             .map_err(|e| ToolError::InvalidArguments(format!("Invalid Grep args: {}", e)))?;
-
-        let cwd = workspace_state::workspace_or_process_cwd(ctx.session_id());
-        let root = Self::resolve_search_root(parsed.path.as_deref(), &cwd);
-
-        let multiline = parsed.multiline.unwrap_or(false);
-        let case_insensitive = parsed.case_insensitive.unwrap_or(false);
-        Self::validate_scope(
-            &parsed,
-            parsed.output_mode.unwrap_or_default(),
-            multiline,
-            &cwd,
-        )?;
-        let regex = Self::compile_regex(&parsed.pattern, case_insensitive, multiline)?;
-        let glob_filter = Self::compile_glob(parsed.glob.as_deref())?;
-
+        Self::validate_arguments(&parsed)?;
+        let session_id = ctx.session_id().map(str::to_owned);
         let queued_at = Instant::now();
-        let permit = GREP_WORKERS.acquire().await.expect("static Grep semaphore");
+        let probe = search_traversal::SearchPermit::for_grep(parsed.path.is_some()).await;
+        let (parsed, cwd, root, probe) = tokio::task::spawn_blocking(move || {
+            let cwd = workspace_state::workspace_or_process_cwd(session_id.as_deref());
+            let path = Self::resolve_search_root(parsed.path.as_deref(), &cwd);
+            let single_file = parsed.path.is_some() && path.is_file();
+            (parsed, cwd, SearchRoot { path, single_file }, probe)
+        })
+        .await
+        .map_err(|error| ToolError::Execution(format!("Grep worker failed: {error}")))?;
+        let permit = probe.after_probe(root.single_file).await;
         let record_resources = is_current_span_recording();
         let cancel = CancellationToken::new();
         let _cancel_on_drop = cancel.clone().drop_guard();
@@ -495,10 +486,19 @@ impl Tool for GrepTool {
         // search uses one worker and reuses its read buffer between files.
         let (result, metrics, scan_cpu_time) = tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            let queue_time = queued_at.elapsed();
+
+            let multiline = parsed.multiline.unwrap_or(false);
+            let case_insensitive = parsed.case_insensitive.unwrap_or(false);
+            if multiline {
+                Self::validate_multiline_directory(&root.path, &cwd)?;
+            }
+            let regex = Self::compile_regex(&parsed.pattern, case_insensitive, multiline)?;
+            let glob_filter = Self::compile_glob(parsed.glob.as_deref())?;
             let started_at = Instant::now();
             let mut metrics = SearchMetrics {
                 performance: GrepPerformance {
-                    queue_time: started_at.duration_since(queued_at),
+                    queue_time,
                     ..GrepPerformance::default()
                 },
                 record_resources,
@@ -517,10 +517,10 @@ impl Tool for GrepTool {
             let scan_cpu_time =
                 cpu_started_at.and_then(|start| thread_cpu::time()?.checked_sub(start));
             metrics.performance.scan_time = started_at.elapsed();
-            (result, metrics, scan_cpu_time)
+            Ok::<_, ToolError>((result, metrics, scan_cpu_time))
         })
         .await
-        .map_err(|error| ToolError::Execution(format!("Grep worker failed: {error}")))?;
+        .map_err(|error| ToolError::Execution(format!("Grep worker failed: {error}")))??;
         record_grep_performance(&metrics.performance);
         if record_resources {
             record_grep_resources(scan_cpu_time, metrics.read_buffer_peak_capacity_bytes);
@@ -532,7 +532,7 @@ impl Tool for GrepTool {
 impl GrepTool {
     fn search(
         parsed: &GrepArgs,
-        root: &Path,
+        target: &SearchRoot,
         regex: &Regex,
         glob_filter: Option<&GlobSet>,
         cancel: &CancellationToken,
@@ -558,7 +558,8 @@ impl GrepTool {
             .map(|_| SearcherBuilder::new().bom_sniffing(false).build());
 
         let mut coverage = SearchCoverage::default();
-        let exact_file = root.is_file();
+        let root = target.path.as_path();
+        let exact_file = target.single_file || root.is_file();
         let files = if exact_file {
             vec![root.to_path_buf()]
         } else if root.is_dir() {
@@ -737,51 +738,10 @@ impl GrepTool {
 
 #[cfg(test)]
 mod tests {
+    use super::search_traversal::discovery_test::pause_next_discovery;
     use super::*;
     use serde_json::json;
-    use std::sync::{mpsc, Mutex, OnceLock};
     use std::time::Duration;
-    use tokio::sync::oneshot;
-
-    struct DiscoveryPause {
-        started: oneshot::Sender<()>,
-        release: mpsc::Receiver<()>,
-    }
-
-    fn discovery_pauses() -> &'static Mutex<HashMap<PathBuf, DiscoveryPause>> {
-        static PAUSES: OnceLock<Mutex<HashMap<PathBuf, DiscoveryPause>>> = OnceLock::new();
-        PAUSES.get_or_init(Mutex::default)
-    }
-
-    pub(super) fn pause_directory_discovery(path: &Path) {
-        let pause = discovery_pauses().lock().unwrap().remove(path);
-        if let Some(pause) = pause {
-            pause.started.send(()).unwrap();
-            // A watchdog makes a regression fail instead of deadlocking the
-            // current-thread test runtime; this is not a traversal benchmark.
-            pause
-                .release
-                .recv_timeout(Duration::from_secs(5))
-                .expect("directory discovery blocked the async runtime");
-        }
-    }
-
-    fn pause_next_discovery(path: &Path) -> (oneshot::Receiver<()>, mpsc::Sender<()>) {
-        let (started, observed) = oneshot::channel();
-        let (release, wait) = mpsc::channel();
-        assert!(discovery_pauses()
-            .lock()
-            .unwrap()
-            .insert(
-                path.to_owned(),
-                DiscoveryPause {
-                    started,
-                    release: wait,
-                },
-            )
-            .is_none());
-        (observed, release)
-    }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn grep_directory_discovery_keeps_async_heartbeat_running() {
@@ -820,6 +780,89 @@ mod tests {
         let cancelled = search.await.unwrap_err().is_cancelled();
         release.send(()).unwrap();
         assert!(cancelled);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn single_file_grep_completes_while_three_directory_searches_are_blocked() {
+        use crate::tools::GlobTool;
+        let root = tempfile::tempdir().unwrap();
+        let mut releases = Vec::new();
+        let mut searches = Vec::new();
+        for i in 0..3 {
+            let dir = root.path().join(format!("directory-{i}.rs"));
+            tokio::fs::create_dir(&dir).await.unwrap();
+            let (started, release) = pause_next_discovery(&dir);
+            releases.push(release);
+            searches.push(tokio::spawn(async move {
+                if i == 0 {
+                    GlobTool::new()
+                        .invoke(json!({"path":dir,"pattern":"*.rs"}), ToolCtx::none("t"))
+                        .await
+                } else {
+                    GrepTool::new()
+                        .invoke(json!({"path":dir,"pattern":"needle"}), ToolCtx::none("t"))
+                        .await
+                }
+            }));
+            started.await.unwrap();
+        }
+        let (mut fourth_started, release_fourth) = pause_next_discovery(root.path());
+        let fourth_args = json!({"path":root.path(),"pattern":"needle"});
+        let fourth = tokio::spawn(async move { run(&GrepTool::new(), fourth_args).await });
+        let file = root.path().join("README");
+        tokio::fs::write(&file, "needle").await.unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            run(&GrepTool::new(), json!({"path":file,"pattern":"needle"})),
+        )
+        .await
+        .expect("a single file can use the reserved worker")
+        .unwrap();
+        assert!(result.result.ends_with("README"));
+        assert!(matches!(
+            fourth_started.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+
+        for release in releases {
+            release.send(()).unwrap();
+        }
+        fourth_started.await.unwrap();
+        release_fourth.send(()).unwrap();
+        assert!(fourth.await.unwrap().unwrap().result.ends_with("README"));
+        for search in searches {
+            search.await.unwrap().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_path_admitted_as_one_file_never_walks_a_replacement_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("changing");
+        std::fs::write(&path, "old").unwrap();
+        let target = SearchRoot {
+            single_file: path.is_file(),
+            path,
+        };
+        assert!(target.single_file);
+        std::fs::remove_file(&target.path).unwrap();
+        std::fs::create_dir(&target.path).unwrap();
+        std::fs::write(target.path.join("nested.txt"), "needle").unwrap();
+        let args = serde_json::from_value(json!({"path":target.path,"pattern":"needle"})).unwrap();
+        let ToolOutcome::Completed(result) = GrepTool::search(
+            &args,
+            &target,
+            &Regex::new("needle").unwrap(),
+            None,
+            &CancellationToken::new(),
+            &mut SearchMetrics::default(),
+            MAX_SCANNED_FILES,
+        )
+        .unwrap() else {
+            panic!("expected Completed")
+        };
+        assert!(result.result.contains("[PARTIAL]"));
+        assert!(!result.result.contains("nested.txt"));
     }
 
     #[tokio::test]
@@ -1095,7 +1138,10 @@ mod tests {
         let search = |scan_limit| {
             let ToolOutcome::Completed(result) = GrepTool::search(
                 &args,
-                dir.path(),
+                &SearchRoot {
+                    path: dir.path().to_path_buf(),
+                    single_file: false,
+                },
                 &regex,
                 None,
                 &CancellationToken::new(),

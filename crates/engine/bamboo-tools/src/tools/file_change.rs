@@ -84,20 +84,23 @@ pub(crate) async fn atomic_write_text_with_expectation(
         ));
     }
 
-    ensure_no_symlink_components(path)?;
-
-    let parent = path.parent().ok_or_else(|| {
-        ToolError::Execution(format!(
-            "Target path has no parent directory: {}",
-            bamboo_config::paths::path_to_display_string(path)
-        ))
-    })?;
-
-    tokio::fs::create_dir_all(parent).await.map_err(|error| {
-        ToolError::Execution(format!("Failed to create parent directory: {error}"))
-    })?;
-
-    ensure_no_symlink_components(path)?;
+    let target = path.to_owned();
+    let parent = tokio::task::spawn_blocking(move || {
+        ensure_no_symlink_components(&target)?;
+        let parent = target.parent().ok_or_else(|| {
+            ToolError::Execution(format!(
+                "Target path has no parent directory: {}",
+                bamboo_config::paths::path_to_display_string(&target)
+            ))
+        })?;
+        std::fs::create_dir_all(parent).map_err(|error| {
+            ToolError::Execution(format!("Failed to create parent directory: {error}"))
+        })?;
+        ensure_no_symlink_components(&target)?;
+        Ok::<_, ToolError>(parent.to_owned())
+    })
+    .await
+    .map_err(|error| ToolError::Execution(format!("File preparation worker failed: {error}")))??;
 
     let tmp_path = parent.join(format!(
         ".{}.tmp-{}",
@@ -189,7 +192,7 @@ pub(crate) async fn atomic_write_text_with_expectation(
         match tokio::fs::rename(&tmp_path, path).await {
             Ok(()) => Ok(()),
             #[cfg(windows)]
-            Err(error) if std::fs::metadata(path).is_ok() => {
+            Err(error) if tokio::fs::metadata(path).await.is_ok() => {
                 // This inherited remove+rename fallback is not atomic and has
                 // the same check -> replacement race described above.
                 tokio::fs::remove_file(path).await.map_err(|remove_error| {

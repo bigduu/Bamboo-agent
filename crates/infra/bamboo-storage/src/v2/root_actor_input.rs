@@ -109,15 +109,21 @@ pub(super) fn retain_managed_workspace_bindings(
 
 #[derive(Clone)]
 pub(super) struct RootActorInputProof {
-    root: RootActorWriteProof,
     inbox: FileSessionInbox,
     directory: PathBuf,
     claim: SessionInboxOwnedClaim,
 }
 
 impl RootActorInputProof {
-    pub(super) fn validate(&self, allow_terminal: bool) -> io::Result<()> {
-        self.root.validate_deadline(self.claim.lease.expires_at)?;
+    pub(super) fn validate_locked_claim(
+        &self,
+        root_lease_expires_at: DateTime<Utc>,
+        allow_terminal: bool,
+    ) -> io::Result<()> {
+        SessionStoreV2::validate_root_inbox_deadline(
+            root_lease_expires_at,
+            self.claim.lease.expires_at,
+        )?;
         self.inbox
             .locked_owned_claim(
                 &self.directory,
@@ -149,13 +155,14 @@ impl RootActorInputProof {
     /// checkpoint marker; its original intent comes from the locked transport.
     pub(super) fn outcomes_after_input(
         &self,
+        root: &RootActorWriteProof,
         durable: &Session,
         runtime: Option<&Session>,
     ) -> io::Result<(
         Option<bamboo_domain::SupervisedRootOutcomes>,
         Option<String>,
     )> {
-        self.root.validate_deadline(self.claim.lease.expires_at)?;
+        root.validate_deadline(self.claim.lease.expires_at)?;
         let (envelope, intent, message_policy) = self
             .inbox
             .locked_owned_claim_with_message_policy(
@@ -210,7 +217,7 @@ impl RootActorInputProof {
         if previous.is_none() && origin.is_none() {
             return Ok((None, None));
         }
-        let owner = self.root.owner();
+        let owner = root.owner();
         let mut outcomes = match previous {
             Some(outcomes) => outcomes,
             None => bamboo_domain::SupervisedRootOutcomes::new(&durable.id, durable.created_at)
@@ -377,28 +384,10 @@ impl SessionStoreV2 {
             .map_err(conflict)?;
         Ok((
             directory,
-            filesystem.with_check(Arc::new(move || proof.validate().map(|_| ()))),
+            filesystem.with_root_lease_proof(move || {
+                proof.validate_with_lease_expiry().map(|(_, expiry)| expiry)
+            }),
         ))
-    }
-
-    /// Read only while the Inbox operation retains the canonical Root writer.
-    pub(crate) fn root_inbox_live_deadline(
-        &self,
-        owner: &RootActorRuntimeWrite,
-    ) -> io::Result<DateTime<Utc>> {
-        RootActorWriteProof::new(self.sessions_dir.join(&owner.fence.actor_id), owner.clone())
-            .validate_with_lease_expiry()
-            .map(|(_, deadline)| deadline)
-    }
-
-    pub(crate) fn root_inbox_lease_check(
-        &self,
-        owner: &RootActorRuntimeWrite,
-        deadline: DateTime<Utc>,
-    ) -> Arc<dyn Fn() -> io::Result<()> + Send + Sync> {
-        let proof =
-            RootActorWriteProof::new(self.sessions_dir.join(&owner.fence.actor_id), owner.clone());
-        Arc::new(move || proof.validate_deadline(deadline))
     }
 
     pub(crate) fn root_inbox_terminal_check(
@@ -652,7 +641,6 @@ impl SessionStoreV2 {
             .await
             .map_err(conflict)?;
         let input = RootActorInputProof {
-            root: root_proof.clone(),
             inbox: inbox.clone(),
             directory: directory.clone(),
             claim: claim.clone(),
@@ -661,12 +649,12 @@ impl SessionStoreV2 {
         let cleanup_input = ack_input.clone();
         // The committed receipt fixes the exact claim under these same guards.
         // Its cleanup still requires the live Root and the canonical checkpoint.
-        let cleanup = filesystem.with_check(Arc::new(move || {
+        let cleanup = filesystem.with_root_lease_proof(move || {
             root_proof.validate_inbox_cleanup(|durable| cleanup_input.validate_transcript(durable))
-        }));
-        let filesystem = cleanup
-            .clone()
-            .with_check(Arc::new(move || ack_input.validate(true)));
+        });
+        let filesystem = cleanup.clone().with_verified_root_lease(move |deadline| {
+            ack_input.validate_locked_claim(deadline, true)
+        });
         let mutable = Arc::get_mut(&mut guards).expect("new Root writer has no borrowers");
         mutable.input = Some(input);
         mutable._input_filesystem = Some(filesystem.clone());

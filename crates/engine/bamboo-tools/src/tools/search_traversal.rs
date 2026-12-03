@@ -1,5 +1,52 @@
 use ignore::{Walk, WalkBuilder};
 use std::path::Path;
+use tokio::sync::{Semaphore, SemaphorePermit};
+
+const SEARCH_WORKERS: usize = 4;
+static WORKERS: Semaphore = Semaphore::const_new(SEARCH_WORKERS);
+static DIRECTORY_WALKS: Semaphore = Semaphore::const_new(SEARCH_WORKERS - 1);
+
+pub(super) struct SearchPermit {
+    _worker: SemaphorePermit<'static>,
+    directory: Option<SemaphorePermit<'static>>,
+}
+
+impl SearchPermit {
+    async fn worker() -> SemaphorePermit<'static> {
+        WORKERS.acquire().await.expect("static search semaphore")
+    }
+
+    pub(super) async fn directory() -> Self {
+        // Only three walks can queue for or occupy a worker. A waiting walk
+        // must never keep the fourth worker from serving an explicit file.
+        let directory = DIRECTORY_WALKS
+            .acquire()
+            .await
+            .expect("static walk semaphore");
+        Self {
+            _worker: Self::worker().await,
+            directory: Some(directory),
+        }
+    }
+
+    pub(super) async fn for_grep(explicit_path: bool) -> Self {
+        if !explicit_path {
+            return Self::directory().await;
+        }
+        Self {
+            _worker: Self::worker().await,
+            directory: None,
+        }
+    }
+
+    pub(super) async fn after_probe(self, single_file: bool) -> Self {
+        if single_file || self.directory.is_some() {
+            return self;
+        }
+        drop(self);
+        Self::directory().await
+    }
+}
 
 const SKIP_DIRS: [&str; 8] = [
     ".git",
@@ -20,6 +67,8 @@ const SKIP_DIRS: [&str; 8] = [
 /// `.git/info/exclude` do not affect results. Explicit Grep files bypass this
 /// walker. Ignore matching is a discovery filter, not a permission check.
 pub(super) fn walk(base: &Path, include_ignored: bool) -> Walk {
+    #[cfg(test)]
+    discovery_test::pause_directory_discovery(base);
     let mut builder = WalkBuilder::new(base);
     // ignore exempts the explicitly supplied root from filter_entry. Keep the
     // previous fixed exclusions even when one of those directories is the root.
@@ -54,6 +103,57 @@ fn should_skip_dir(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| SKIP_DIRS.contains(&name))
+}
+
+#[cfg(test)]
+pub(super) mod discovery_test {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{mpsc, Mutex, OnceLock};
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+
+    struct DiscoveryPause {
+        started: oneshot::Sender<()>,
+        release: mpsc::Receiver<()>,
+    }
+
+    fn discovery_pauses() -> &'static Mutex<HashMap<PathBuf, DiscoveryPause>> {
+        static PAUSES: OnceLock<Mutex<HashMap<PathBuf, DiscoveryPause>>> = OnceLock::new();
+        PAUSES.get_or_init(Mutex::default)
+    }
+
+    pub(super) fn pause_directory_discovery(path: &Path) {
+        let pause = discovery_pauses().lock().unwrap().remove(path);
+        if let Some(pause) = pause {
+            pause.started.send(()).unwrap();
+            // A watchdog makes a regression fail instead of deadlocking the
+            // current-thread test runtime; this is not a traversal benchmark.
+            pause
+                .release
+                .recv_timeout(Duration::from_secs(5))
+                .expect("directory discovery blocked the async runtime");
+        }
+    }
+
+    pub(in super::super) fn pause_next_discovery(
+        path: &Path,
+    ) -> (oneshot::Receiver<()>, mpsc::Sender<()>) {
+        let (started, observed) = oneshot::channel();
+        let (release, wait) = mpsc::channel();
+        assert!(discovery_pauses()
+            .lock()
+            .unwrap()
+            .insert(
+                path.to_owned(),
+                DiscoveryPause {
+                    started,
+                    release: wait,
+                },
+            )
+            .is_none());
+        (observed, release)
+    }
 }
 
 #[cfg(test)]
