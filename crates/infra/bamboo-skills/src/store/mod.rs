@@ -947,11 +947,12 @@ async fn snapshot_bundle_resources(
             limits.max_file_bytes
         )));
     }
-    let paths = crate::resource_helpers::list_skill_resource_paths_bounded(
+    let paths = crate::resource_helpers::list_skill_resource_paths_async(
         root,
         MAX_WORKFLOW_RESOURCES_PER_SKILL,
         MAX_WORKFLOW_RESOURCE_PATH_BYTES,
-    )?;
+    )
+    .await?;
     let mut resources = HashMap::with_capacity(paths.len());
     let mut resource_bytes = 0usize;
     for relative_path in paths {
@@ -7755,6 +7756,80 @@ Use this skill for testing.
             }))
             .await
             .is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cold_bundle_walk_allows_cancellation_on_a_single_runtime_worker() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir().unwrap();
+        let skills_dir = directory.path().join("skills");
+        let id = "cold-inventory";
+        let root = write_skill(&skills_dir, id, "Cold inventory", "Instructions")
+            .await
+            .unwrap();
+        fs::write(root.join("zeta.txt"), b"zeta").await.unwrap();
+        fs::write(root.join("alpha.txt"), b"alpha").await.unwrap();
+        let store = Arc::new(SkillStore::new(SkillStoreConfig {
+            skills_dir,
+            ..Default::default()
+        }));
+
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (entered, physical_walk) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let (report, acknowledgement) = mpsc::channel();
+        crate::resource_helpers::walk_probe::on_next_walk(root.clone(), move || {
+            entered.send(()).unwrap();
+            started.send(()).unwrap();
+            blocked.recv_timeout(Duration::from_secs(15)).unwrap();
+        });
+        let watchdog = std::thread::spawn(move || {
+            physical_walk.recv_timeout(Duration::from_secs(15)).unwrap();
+            let timely_cancel = acknowledgement
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or(false);
+            let _ = release.send(());
+            timely_cancel
+        });
+
+        let loading = store.clone();
+        let inventory = tokio::spawn(async move { loading.reload().await });
+        tokio::time::timeout(Duration::from_secs(20), ready)
+            .await
+            .unwrap()
+            .unwrap();
+        inventory.abort();
+        let cancelled = inventory.await.is_err_and(|error| error.is_cancelled());
+        let _ = report.send(cancelled);
+        assert!(
+            watchdog.join().unwrap(),
+            "cold inventory blocked the single runtime worker until the walk finished"
+        );
+        store.reload().await.unwrap();
+        store
+            .pin_current_activation("reader", &[id.to_string()], None)
+            .await
+            .unwrap();
+        let (definition, _, _, paths) = store
+            .get_pinned_skill_with_root("reader", id)
+            .await
+            .unwrap();
+        assert_eq!(definition.prompt, "Instructions");
+        assert_eq!(paths, ["alpha.txt", "zeta.txt"]);
+        for (path, expected) in [("alpha.txt", &b"alpha"[..]), ("zeta.txt", &b"zeta"[..])] {
+            assert_eq!(
+                store
+                    .read_pinned_skill_resource("reader", id, Path::new(path))
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
+        fs::remove_dir_all(&root).await.unwrap();
+        store.reload().await.unwrap();
+        assert!(store.get_skill(id).await.is_err());
     }
 
     #[tokio::test]

@@ -3,7 +3,9 @@
 //! Path normalization, text truncation/paging, and file listing
 //! utilities used by the skill runtime tool implementations.
 
+use std::io;
 use std::path::{Component, Path, PathBuf};
+use tokio::sync::{oneshot, Semaphore};
 
 /// Normalize and validate a relative resource path.
 ///
@@ -100,16 +102,58 @@ pub fn list_skill_resource_paths_bounded(
     max_resources: usize,
     max_relative_path_bytes: usize,
 ) -> std::io::Result<Vec<String>> {
+    walk_skill_resources(
+        skill_root,
+        max_resources,
+        max_relative_path_bytes,
+        || Ok(()),
+    )
+}
+
+/// Enumerate cold catalog resources without tying up the async worker.
+pub(crate) async fn list_skill_resource_paths_async(
+    skill_root: &Path,
+    max_resources: usize,
+    max_relative_path_bytes: usize,
+) -> io::Result<Vec<String>> {
+    // Reloads from separate stores share the filesystem worker budget.
+    static WALK_SLOTS: Semaphore = Semaphore::const_new(4);
+    let slot = WALK_SLOTS.acquire().await.map_err(io::Error::other)?;
+    let root = skill_root.to_owned();
+    let (cancellation, caller) = oneshot::channel::<()>();
+    let result = tokio::task::spawn_blocking(move || {
+        // A cancelled caller can return while its last filesystem operation is still pending.
+        let _slot = slot;
+        walk_skill_resources(&root, max_resources, max_relative_path_bytes, || {
+            if cancellation.is_closed() {
+                Err(io::ErrorKind::Interrupted.into())
+            } else {
+                Ok(())
+            }
+        })
+    })
+    .await?;
+    drop(caller);
+    result
+}
+
+fn walk_skill_resources(
+    skill_root: &Path,
+    max_resources: usize,
+    max_relative_path_bytes: usize,
+    mut check_cancelled: impl FnMut() -> io::Result<()>,
+) -> io::Result<Vec<String>> {
+    #[cfg(test)]
+    walk_probe::enter(skill_root);
+    check_cancelled()?;
     if !skill_root.exists() {
         return Ok(Vec::new());
     }
 
     let mut resources = Vec::new();
-    for entry in walkdir::WalkDir::new(skill_root)
-        .min_depth(1)
-        .into_iter()
-        .filter_map(Result::ok)
-    {
+    for entry in walkdir::WalkDir::new(skill_root).min_depth(1) {
+        check_cancelled()?;
+        let Ok(entry) = entry else { continue };
         if !entry.file_type().is_file() {
             continue;
         }
@@ -140,6 +184,34 @@ pub fn list_skill_resource_paths_bounded(
     resources.sort();
     resources.dedup();
     Ok(resources)
+}
+
+#[cfg(test)]
+pub(crate) mod walk_probe {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    type Gate = (PathBuf, Box<dyn FnOnce() + Send>);
+    static NEXT: Mutex<Option<Gate>> = Mutex::new(None);
+
+    pub(crate) fn on_next_walk(root: PathBuf, action: impl FnOnce() + Send + 'static) {
+        let previous = NEXT.lock().unwrap().replace((root, Box::new(action)));
+        assert!(previous.is_none());
+    }
+
+    pub(super) fn enter(root: &Path) {
+        let gate = {
+            let mut slot = NEXT.lock().unwrap();
+            if slot.as_ref().is_some_and(|(target, _)| target == root) {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        if let Some((_, action)) = gate {
+            action();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -182,6 +254,23 @@ mod tests {
         assert_eq!(start, 1);
         assert_eq!(end, 2);
         assert_eq!(total, 3);
+    }
+
+    #[test]
+    fn cancelled_inventory_stops_before_consuming_the_resource_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("one.txt"), "").unwrap();
+        std::fs::write(directory.path().join("two.txt"), "").unwrap();
+        let mut checks = 0;
+        let result = walk_skill_resources(directory.path(), 1, 1024, || {
+            checks += 1;
+            if checks == 3 {
+                Err(io::ErrorKind::Interrupted.into())
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
     }
 
     #[test]

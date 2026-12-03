@@ -380,9 +380,11 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #3485 covers cold native Ticket reconciliation and its advisory diagnostics in server-app-state.
 // #3496 keeps Child wait policy merging in default Storage (packages-0) and
 // the registered delivery and completion regressions in server-other.
+// #3499 exercises missing, readable and replaced Session Main paths in default Storage (packages-0).
+// #3498 exercises cancellable cold inventory and activation resources in default Skills (packages-1).
 // #3495 exercises search admission, skill refresh and session persistence in
 // their default owners. Windows OCR keeps its existing native coverage.
-const FEATURE_SOURCE_SHA256 = "4a22e951387081c4fe5456c4067a4978f13b075b8ed8d980910a7a6fffaf1145";
+const FEATURE_SOURCE_SHA256 = "93fa10f82f341e86c58973440c121b3c087d543ffe1b5c7921c1698956267f70";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
