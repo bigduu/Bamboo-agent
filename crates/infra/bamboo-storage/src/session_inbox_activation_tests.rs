@@ -21,6 +21,140 @@ async fn reopen(temp: &TempDir) -> FileSessionInbox {
     FileSessionInbox::new(store, SessionInboxLimits::default())
 }
 
+fn root_chat_mode(root: &Session) -> bamboo_domain::RootChatModePrecondition {
+    bamboo_domain::RootChatModePrecondition {
+        birth_token: root.root_mode_birth_token(),
+        epoch: root.root_mode_transition_epoch,
+        tool_authority_revision: root.root_tool_authority_revision,
+    }
+}
+
+#[tokio::test]
+async fn root_chat_mode_receipt_replays_its_checked_version_after_reopen() {
+    let (temp, store, inbox) = fixture().await;
+    let root = store.load_session("parent").await.unwrap().unwrap();
+    let mode = root_chat_mode(&root);
+    let policy = SessionActivationPolicy::RespectSpecificWait;
+    let envelope = SessionMessageEnvelope::user_input(&root.id, "Mode checked input");
+    for stale in [
+        bamboo_domain::RootChatModePrecondition {
+            epoch: mode.epoch + 1,
+            ..mode.clone()
+        },
+        bamboo_domain::RootChatModePrecondition {
+            tool_authority_revision: mode.tool_authority_revision + 1,
+            ..mode.clone()
+        },
+    ] {
+        assert!(matches!(
+            inbox
+                .deliver_with_root_chat_mode(&envelope, policy, &stale)
+                .await,
+            Err(SessionInboxError::RootChatModeConflict)
+        ));
+    }
+    assert_eq!(inbox.inspect(&root.id).await.unwrap().generation, 0);
+    let receipt = inbox
+        .deliver_with_root_chat_mode(&envelope, policy, &mode)
+        .await
+        .unwrap();
+    let cold = reopen(&temp).await;
+    assert_eq!(
+        cold.deliver_with_root_chat_mode(&envelope, policy, &mode)
+            .await
+            .unwrap(),
+        receipt
+    );
+    let dir = cold.inbox_dir(&root.id).await.unwrap();
+    let mut queue = tokio::fs::read_dir(dir.join("new")).await.unwrap();
+    let entry = queue.next_entry().await.unwrap().unwrap();
+    let bytes = tokio::fs::read(entry.path()).await.unwrap();
+    let (stored, _) = FileSessionInbox::decode_owned_wrapper(&bytes).unwrap();
+    let intent = FileSessionInbox::activation_intent(&stored.body)
+        .unwrap()
+        .unwrap();
+    assert_eq!(intent.root_chat_mode(), Some(&mode));
+    assert_eq!(intent.policy().unwrap(), policy);
+    assert_eq!(
+        serde_json::from_value::<SessionMessageEnvelope>(stored.body).unwrap(),
+        envelope
+    );
+    assert!(queue.next_entry().await.unwrap().is_none());
+    assert_eq!(cold.inspect(&root.id).await.unwrap().pending, 1);
+}
+
+#[tokio::test]
+async fn root_chat_mode_excludes_an_independent_mode_writer_through_inbox_publication() {
+    use bamboo_domain::{
+        RootModeOperationAction, RootModeOperationDecision, RootModeOperationRequest,
+    };
+    use std::sync::{mpsc, Mutex};
+    use std::time::Duration;
+
+    let (temp, store, inbox) = fixture().await;
+    let second = Arc::new(SessionStoreV2::new(temp.path().into()).await.unwrap());
+    let root = store.load_session("parent").await.unwrap().unwrap();
+    let mode = root_chat_mode(&root);
+    let input = SessionMessageEnvelope::user_input(&root.id, "Already composed");
+    let policy = SessionActivationPolicy::RespectSpecificWait;
+    let (notice, arrived) = tokio::sync::oneshot::channel();
+    let (release, paused) = mpsc::channel();
+    let pause = Mutex::new(Some((notice, paused)));
+    let guarded = inbox.with_owned_filesystem_hook_for_test(Arc::new(move |phase, _| {
+        if phase == "maildir_replace" {
+            if let Some((notice, paused)) = pause.lock().unwrap().take() {
+                let _ = notice.send(());
+                paused
+                    .recv_timeout(Duration::from_secs(10))
+                    .map_err(std::io::Error::other)?;
+            }
+        }
+        Ok(())
+    }));
+    let expected = mode.clone();
+    let delivery = tokio::spawn(async move {
+        guarded
+            .deliver_with_root_chat_mode(&input, policy, &expected)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(10), arrived)
+        .await
+        .unwrap()
+        .unwrap();
+    let operation = RootModeOperationRequest {
+        session_id: root.id.clone(),
+        operation_id: format!("{}:{}", mode.epoch, uuid::Uuid::new_v4()),
+        birth_token: mode.birth_token.clone(),
+        expected_epoch: mode.epoch,
+        requested_enabled: true,
+        action: RootModeOperationAction::Select,
+    };
+    let mode_store = second.clone();
+    let select = tokio::spawn(async move { mode_store.root_mode_operation(&operation).await });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while second.persistence_metrics().waiting_saves == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("mode selection must contend while the Inbox publication holds the writer");
+    assert!(!select.is_finished());
+    release.send(()).unwrap();
+    assert_eq!(delivery.await.unwrap().unwrap().generation, 1);
+    assert!(matches!(
+        select.await.unwrap().unwrap(),
+        RootModeOperationDecision::Terminal(_)
+    ));
+    let late = SessionMessageEnvelope::user_input(&root.id, "Arrives after the mode change");
+    assert!(matches!(
+        inbox
+            .deliver_with_root_chat_mode(&late, policy, &mode)
+            .await,
+        Err(SessionInboxError::RootChatModeConflict)
+    ));
+    assert_eq!(inbox.inspect(&root.id).await.unwrap().generation, 1);
+}
+
 fn peer_envelope(source: &str, target: &str) -> SessionMessageEnvelope {
     let mut envelope = SessionMessageEnvelope::user_input(target, "peer feedback");
     envelope.source = SessionMessageSource::Session {

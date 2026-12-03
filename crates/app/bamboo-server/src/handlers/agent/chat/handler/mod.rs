@@ -241,6 +241,8 @@ impl RootToolAuthorityCheckpoint {
 }
 
 #[cfg(test)]
+mod root_mode_precondition_tests;
+#[cfg(test)]
 mod tests;
 
 /// Create a new chat message or update an existing session.
@@ -253,6 +255,18 @@ pub async fn handler(
     http_request: HttpRequest,
     req: web::Json<ChatRequest>,
 ) -> HttpResponse {
+    if req.expected_root_mode.as_ref().is_some_and(|mode| {
+        !mode.is_valid()
+            || req
+                .session_id
+                .as_deref()
+                .is_none_or(|id| id.trim().is_empty())
+    }) {
+        return crate::error::json_error(
+            actix_web::http::StatusCode::BAD_REQUEST,
+            "Expected Root mode requires an existing session ID and Root birth token",
+        );
+    }
     if let Some(session_id) = req.session_id.as_deref() {
         if let Err(error) = crate::handlers::agent::tickets::require_supervisor_owner(
             &state,
@@ -303,7 +317,17 @@ async fn handle_chat(
 ) -> HttpResponse {
     use crate::handlers::agent::paced_loop::{self, LoopChatInput};
 
-    let loop_prompt = match paced_loop::parse_chat_command(&req.message) {
+    let loop_command = paced_loop::parse_chat_command(&req.message);
+    if req.expected_root_mode.is_some()
+        && (matches!(loop_command, Some(LoopChatInput::Control(_)))
+            || parse_goal_command(&req.message).is_some())
+    {
+        return crate::error::json_error(
+            actix_web::http::StatusCode::BAD_REQUEST,
+            "Expected Root mode requires a chat message",
+        );
+    }
+    let loop_prompt = match loop_command {
         Some(LoopChatInput::Control(command)) => {
             return paced_loop::handle_chat_command(&state, &req, command).await;
         }
@@ -657,6 +681,14 @@ async fn handle_chat(
             );
         }
     };
+    if let Some(mode) = req.expected_root_mode.as_ref() {
+        if authoritative_session
+            .as_ref()
+            .is_none_or(|session| !mode.matches_session(session))
+        {
+            return ingress::root_chat_mode_conflict(&session_id);
+        }
+    }
     if loop_prompt {
         let Some(existing) = authoritative_session.as_ref() else {
             return HttpResponse::NotFound().json(serde_json::json!({
@@ -974,6 +1006,11 @@ async fn handle_chat(
         if let Some(staging) = staged_workflow_activation.as_mut() {
             staging.release().await;
         }
+        if ingress::root_chat_mode_changed(&state, &session_id, req.expected_root_mode.as_ref())
+            .await
+        {
+            return ingress::root_chat_mode_conflict(&session_id);
+        }
         return *response;
     }
     sync_runtime_workspace(
@@ -1126,6 +1163,13 @@ async fn handle_chat(
                 crate::handlers::agent::events::mark_pending_turn(&mut session);
             }
             Ok(true) => {}
+            Err(error) if req.expected_root_mode.is_some() => {
+                tracing::warn!(%session_id, %error, "queued chat was accepted but its admission status could not be refreshed");
+                if let Some(staging) = staged_workflow_activation.as_mut() {
+                    staging.release().await;
+                }
+                return created_chat_response(session_id, Some(receipt));
+            }
             Err(error) => {
                 return crate::error::json_error(
                     actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -1204,7 +1248,7 @@ async fn handle_chat(
         None
     };
 
-    if native_skills {
+    if native_skills && (!queued || req.expected_root_mode.is_none()) {
         // Keep the real durable checkpoint and only the permitted post-hook
         // observations in F; staged Workflow authority is committed afterwards.
         let checkpoint = match state.persistence.storage().load_session(&session_id).await {
@@ -1280,7 +1324,7 @@ async fn handle_chat(
         bamboo_engine::runner::refresh_prompt_snapshot(&mut session);
     }
 
-    if let Some(envelope) = native_input {
+    let commit = if let Some(envelope) = native_input {
         if let Err(response) = first_admission::bind_input(&state, first_chat, &envelope).await {
             if let Some(staging) = staged_workflow_activation.as_mut() {
                 staging.release().await;
@@ -1288,20 +1332,18 @@ async fn handle_chat(
             return *response;
         }
         let workflow_changed = staged_workflow_activation.is_some() || retire_workflow;
-        ingress_receipt = match ingress::commit_native_input(
+        ingress::commit_native_input(
             state.clone(),
             session,
             staged_workflow_activation,
             workflow_changed,
             envelope,
+            req.expected_root_mode.clone(),
             persistence_guard,
             workflow_commit_guard,
         )
         .await
-        {
-            Ok(receipt) => Some(receipt),
-            Err(response) => return *response,
-        };
+        .map(|receipt| ingress_receipt = Some(receipt))
     } else if staged_workflow_activation.is_some() || retire_workflow || queued_input.is_some() {
         let workflow_changed = staged_workflow_activation.is_some() || retire_workflow;
         let mut staging = staged_workflow_activation;
@@ -1348,7 +1390,7 @@ async fn handle_chat(
             // consumer publishes prompt + typed turn + cursor together.
             session.messages = original.clone();
         }
-        match legacy_selection::commit_selected_input(
+        legacy_selection::commit_selected_input(
             state.clone(),
             session,
             session_id.clone(),
@@ -1356,27 +1398,35 @@ async fn handle_chat(
             workflow_changed,
             queued_input,
             queued,
+            req.expected_root_mode.clone(),
             persistence_guard,
             workflow_commit_guard,
         )
         .await
-        {
-            Ok(Some(receipt)) => ingress_receipt = Some(receipt),
+        .map(|receipt| {
             // Referenced ingress may already own its receipt; metadata-only
             // commits must preserve it rather than fabricate or erase one.
-            Ok(None) => {}
-            Err(response) => return *response,
-        }
+            if let Some(receipt) = receipt {
+                ingress_receipt = Some(receipt);
+            }
+        })
     } else {
         // Re-save to persist image attachments (if any).
-        if let Err(response) = save_and_cache_session_locked(state.as_ref(), &session).await {
-            return *response;
-        }
+        let saved = save_and_cache_session_locked(state.as_ref(), &session).await;
         drop(workflow_commit_guard);
-        if !queued {
+        if saved.is_ok() && !queued {
             publish_committed_chat(&state, &session);
         }
         drop(persistence_guard);
+        saved
+    };
+    if let Err(response) = commit {
+        if req.expected_root_mode.is_none() || ingress_receipt.is_none() {
+            return *response;
+        }
+        // Referenced input has already crossed the Inbox admission boundary.
+        // A later metadata save cannot invalidate the durable receipt.
+        tracing::warn!(%session_id, status = %response.status(), "queued chat was accepted but its session metadata was not refreshed");
     }
 
     created_chat_response(session_id, ingress_receipt.as_ref())

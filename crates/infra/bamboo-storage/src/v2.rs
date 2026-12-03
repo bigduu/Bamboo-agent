@@ -3262,6 +3262,22 @@ impl SessionStoreV2 {
         &self.bamboo_home_dir
     }
 
+    pub(crate) async fn lock_root_chat_mode(
+        &self,
+        session_id: &str,
+        mode: &bamboo_domain::RootChatModePrecondition,
+    ) -> io::Result<Option<Arc<DefaultWriterPhysicalGuards>>> {
+        validate_session_id(session_id)?;
+        let lifecycle = self.lock_session_lifecycle_shared().await?;
+        let task = self.lock_runtime_task_sidecar_shared().await?;
+        let writer = self.acquire_session_maintenance_lock(session_id).await?;
+        let guards = DefaultWriterGuards::shared(lifecycle, task, writer);
+        let current = self.load_root_authority_unchecked(session_id).await?;
+        Ok(current
+            .filter(|current| mode.matches_session(current))
+            .map(|_| guards.physical.clone()))
+    }
+
     async fn open_session_lifecycle_file(&self, exclusive: bool) -> io::Result<std::fs::File> {
         let path = self.bamboo_home_dir.join(SESSION_LIFECYCLE_LOCK_FILE);
         tokio::task::spawn_blocking(move || {

@@ -236,6 +236,8 @@ pub async fn get_session(
                 summary.root_mode_transition_epoch =
                     Some(durable_session.root_mode_transition_epoch);
                 summary.root_mode_birth_token = Some(durable_session.root_mode_birth_token());
+                summary.root_tool_authority_revision =
+                    Some(durable_session.root_tool_authority_revision);
             }
             let selected_catalog = durable_session
                 .metadata

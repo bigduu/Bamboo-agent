@@ -255,6 +255,18 @@ message is appended. A Child cannot select or clear the mode. The authoritative
 selection is returned by `GET /api/v1/sessions/{session_id}`; clients should
 read it after reload instead of treating a local choice as persisted state.
 
+For ordinary chat on an existing Root, `expected_root_mode` can require the
+observed mode at the moment the Inbox accepts the message. Its `birth_token`
+and `epoch` correspond to `root_mode_birth_token` and
+`root_mode_transition_epoch` in Session detail. Set `tool_authority_revision`
+to `root_tool_authority_revision` from the same response. A mode or lifetime
+change before publication returns `409 root_chat_mode_conflict`. The failed
+request publishes no User input and starts no model turn. The Inbox keeps the
+accepted expectation alongside the message identity. An exact retry with the
+same `message_id` and a still-current expectation returns the existing receipt.
+An Inbox retry by `message_id` with a stale expectation returns the same `409`.
+The mode may still change between receipt and execution.
+
 **Response:** `201 Created`
 
 ```json
@@ -287,7 +299,8 @@ shows the order.
   "session": {
     "root_orchestration_only": false,
     "root_mode_transition_epoch": 0,
-    "root_mode_birth_token": "opaque-64-character-hex-token"
+    "root_mode_birth_token": "opaque-64-character-hex-token",
+    "root_tool_authority_revision": 0
   }
 }
 ```

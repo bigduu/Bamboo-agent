@@ -3,9 +3,7 @@
 
 use crate::error::ResponseResult;
 
-use super::{
-    persist_and_cache_session_locked, project_context_error_response, publish_committed_chat,
-};
+use super::{project_context_error_response, publish_committed_chat};
 use crate::app_state::AppState;
 use actix_web::{web, HttpResponse};
 
@@ -489,6 +487,7 @@ pub(super) async fn commit_selected_input(
     workflow_changed: bool,
     queued_input: Option<bamboo_domain::SessionMessageEnvelope>,
     queued: bool,
+    mode: Option<bamboo_domain::RootChatModePrecondition>,
     persistence_guard: bamboo_storage::session_merge::SessionLockGuard,
     workflow_commit_guard: Option<
         tokio::sync::OwnedRwLockReadGuard<
@@ -497,35 +496,39 @@ pub(super) async fn commit_selected_input(
     >,
 ) -> ResponseResult<Option<bamboo_domain::SessionInboxReceipt>> {
     let commit_state = state;
-    let commit_session_id = session_id;
+    let commit_session_id = session_id.clone();
     let commit = tokio::spawn(async move {
         // Keep final save -> old pin release cancellation-resistant for
         // replacement, retirement, and the first-chat Root switch.
         let _persistence_guard = persistence_guard;
         let _workflow_commit_guard = workflow_commit_guard;
-        if let Err(error) = persist_and_cache_session_locked(commit_state.as_ref(), &session).await
+        if let Err(error) = super::ingress::persist_before_chat_input(
+            commit_state.as_ref(),
+            &session,
+            mode.as_ref(),
+        )
+        .await
         {
             if let Some(staging) = staging.as_mut() {
                 staging.release().await;
             }
-            return Err(error.to_string());
+            return Err(error);
         }
         let admission = if let Some(envelope) = queued_input {
-            match commit_state
-                .session_messenger
-                .admit_with_activation_intent(
-                    envelope,
-                    bamboo_domain::SessionActivationPolicy::InterruptSpecificWait,
-                    None,
-                )
-                .await
+            match super::ingress::admit_chat_input(
+                &commit_state,
+                envelope,
+                bamboo_domain::SessionActivationPolicy::InterruptSpecificWait,
+                mode.as_ref(),
+            )
+            .await
             {
                 Ok(admission) => Some(admission),
                 Err(error) => {
                     if let Some(staging) = staging.as_mut() {
                         staging.release().await;
                     }
-                    return Err(error.to_string());
+                    return Err(error);
                 }
             }
         } else {
@@ -574,11 +577,14 @@ pub(super) async fn commit_selected_input(
         } else if !queued {
             publish_committed_chat(&commit_state, &session);
         }
-        Ok::<_, String>(receipt)
+        Ok(receipt)
     });
     let receipt = match commit.await {
         Ok(Ok(receipt)) => receipt,
-        Ok(Err(error)) => {
+        Ok(Err(super::ingress::ChatInputCommitError::RootChatModeConflict)) => {
+            return Err(super::ingress::root_chat_mode_conflict(&session_id).into());
+        }
+        Ok(Err(super::ingress::ChatInputCommitError::Other(error))) => {
             return Err(HttpResponse::InternalServerError()
                 .json(serde_json::json!({
                     "error": crate::error::error_value(format!(

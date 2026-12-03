@@ -50,6 +50,9 @@ pub struct ChatRequest {
     /// recoverable mode operation; per-call reasoning remains independent.
     #[serde(default, deserialize_with = "RootThinkingMode::deserialize_selection")]
     pub thinking_mode: Option<RootThinkingMode>,
+    /// Require this version at durable input publication for an existing Root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_root_mode: Option<bamboo_domain::RootChatModePrecondition>,
     #[serde(default)]
     pub workspace_path: Option<String>,
     #[serde(default)]
@@ -226,6 +229,7 @@ mod tests {
             root_orchestration_prompt: None,
             root_orchestration_only: None,
             thinking_mode: None,
+            expected_root_mode: None,
             workspace_path: None,
             selected_skill_ids: None,
             workflow_selection: None,

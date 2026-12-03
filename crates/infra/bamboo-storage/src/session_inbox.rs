@@ -5073,6 +5073,35 @@ impl SessionInboxPort for FileSessionInbox {
         .await
     }
 
+    async fn deliver_with_root_chat_mode(
+        &self,
+        envelope: &SessionMessageEnvelope,
+        policy: SessionActivationPolicy,
+        mode: &bamboo_domain::RootChatModePrecondition,
+    ) -> Result<SessionInboxReceipt, SessionInboxError> {
+        if !envelope.is_human_interactive_input() {
+            return Err(SessionInboxError::InvalidClaim(
+                "Root mode precondition requires a chat input".into(),
+            ));
+        }
+        let intent = SessionInboxActivationIntent::for_root_chat_mode(policy, mode)?;
+        // The mode operation and the lifetime writer cannot advance between
+        // this canonical read and the owned Inbox rename.
+        let guard = self
+            .sessions
+            .lock_root_chat_mode(&envelope.target_session_id, mode)
+            .await
+            .map_err(|error| SessionInboxError::Storage(error.to_string()))?
+            .ok_or(SessionInboxError::RootChatModeConflict)?;
+        self.deliver_with_lifecycle_held(
+            envelope,
+            InboxAuthority::Root { _guard: guard },
+            None,
+            Some(intent),
+        )
+        .await
+    }
+
     async fn deliver_supervisor_followup(
         &self,
         supervisor: &bamboo_domain::SupervisorReference,
