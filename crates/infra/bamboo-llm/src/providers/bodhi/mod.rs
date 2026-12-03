@@ -441,8 +441,8 @@ impl BodhiProvider {
         cache_plan: Option<&crate::cache::PromptCachePlan>,
     ) -> Result<LLMStream> {
         use crate::providers::anthropic::{
-            anthropic_stream_with_usage_on_error, apply_cache_ttl_header,
-            apply_required_tool_choice, build_anthropic_proxy_request, AnthropicStreamState,
+            anthropic_response_stream, apply_cache_ttl_header, apply_required_tool_choice,
+            build_anthropic_proxy_request, AnthropicStreamState,
         };
         use std::sync::{Arc, Mutex};
 
@@ -507,7 +507,7 @@ impl BodhiProvider {
 
         let mut state = AnthropicStreamState::default();
         state.completion_diagnostics = crate::provider::current_completion_diagnostics();
-        Ok(anthropic_stream_with_usage_on_error(
+        Ok(anthropic_response_stream(
             response,
             Arc::new(Mutex::new(state)),
         ))

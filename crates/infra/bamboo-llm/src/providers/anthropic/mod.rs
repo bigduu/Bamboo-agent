@@ -851,10 +851,7 @@ impl AnthropicProvider {
             completion_diagnostics,
             ..Default::default()
         }));
-        Ok(anthropic_stream_with_usage_on_error(
-            response.into_response(),
-            state,
-        ))
+        Ok(anthropic_response_stream(response.into_response(), state))
     }
 }
 
@@ -2255,7 +2252,7 @@ impl AnthropicUsageSnapshot {
     }
 }
 
-pub(super) fn anthropic_stream_with_usage_on_error(
+pub(super) fn anthropic_response_stream(
     response: reqwest::Response,
     state: Arc<Mutex<AnthropicStreamState>>,
 ) -> LLMStream {
@@ -2270,9 +2267,8 @@ pub(super) fn anthropic_stream_with_usage_on_error(
     finish_anthropic_stream(stream, state)
 }
 
-// Preserve known usage when the body errors. The message_start event can
-// already contain all three prompt components.
-// Success remains terminal-only so later fields can still invalidate a value.
+// The Messages stop event normally publishes usage. A transport error or EOF
+// can arrive first, after the provider has already reported some counters.
 fn finish_anthropic_stream(
     upstream: LLMStream,
     state: Arc<Mutex<AnthropicStreamState>>,
@@ -2280,27 +2276,25 @@ fn finish_anthropic_stream(
     use futures::StreamExt;
 
     Box::pin(futures::stream::unfold(
-        (upstream, state, None),
+        (upstream.fuse(), state, None),
         |(mut upstream, state, pending_error)| async move {
             if let Some(error) = pending_error {
                 return Some((Err(error), (upstream, state, None)));
             }
-            let item = upstream.next().await?;
-            match item {
-                Err(error) => {
-                    let snapshot = {
-                        let mut state = state
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        state.usage_snapshot.take_terminal()
-                    };
-                    if let Some(snapshot) = snapshot {
-                        Some((Ok(snapshot), (upstream, state, Some(error))))
-                    } else {
-                        Some((Err(error), (upstream, state, None)))
-                    }
-                }
-                Ok(chunk) => Some((Ok(chunk), (upstream, state, None))),
+            let error = match upstream.next().await {
+                Some(Ok(chunk)) => return Some((Ok(chunk), (upstream, state, None))),
+                Some(Err(error)) => Some(error),
+                None => None,
+            };
+            let snapshot = state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .usage_snapshot
+                .take_terminal();
+            if let Some(snapshot) = snapshot {
+                Some((Ok(snapshot), (upstream, state, error)))
+            } else {
+                error.map(|error| (Err(error), (upstream, state, None)))
             }
         },
     ))
@@ -6791,6 +6785,65 @@ mod anthropic_stream_parse {
     use crate::types::LLMChunk;
 
     #[tokio::test]
+    async fn http_eof_preserves_reported_usage_without_inventing_message_stop() {
+        use futures::StreamExt;
+        use std::sync::{Arc, Mutex};
+
+        let start = "event: message_start\ndata: {\"message\":{\"usage\":{\"input_tokens\":10,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":3,\"output_tokens\":1}}}\n\n";
+        let delta = "event: message_delta\ndata: {\"usage\":{\"output_tokens\":7}}\n\n";
+        let invalid = "event: message_delta\ndata: {\"usage\":{\"cache_read_input_tokens\":-1,\"output_tokens\":0}}\n\n";
+        let stop = "event: message_stop\ndata: {}\n\n";
+        for (body, expected, done_count) in [
+            (
+                format!("{start}{delta}"),
+                Some((Some(13), Some(7), Some(3))),
+                0,
+            ),
+            (start.to_owned(), Some((Some(13), None, Some(3))), 0),
+            (format!("{start}{invalid}"), Some((None, Some(0), None)), 0),
+            (
+                format!("{start}{delta}{stop}"),
+                Some((Some(13), Some(7), Some(3))),
+                1,
+            ),
+            (String::new(), None, 0),
+            ("event: ping\ndata: {}\n\n".into(), None, 0),
+        ] {
+            let response = reqwest::Response::from(
+                http::Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(body)
+                    .unwrap(),
+            );
+            let mut stream = super::anthropic_response_stream(
+                response,
+                Arc::new(Mutex::new(super::AnthropicStreamState::default())),
+            );
+            let mut snapshots = Vec::new();
+            let mut observed_done = 0;
+            while let Some(chunk) = stream.next().await {
+                match chunk.unwrap() {
+                    LLMChunk::ProviderUsage {
+                        input_tokens,
+                        output_tokens,
+                        cache_read_input_tokens,
+                        cache_creation_input_tokens,
+                        ..
+                    } => {
+                        assert_eq!(observed_done, 0);
+                        assert_eq!(cache_creation_input_tokens, Some(0));
+                        snapshots.push((input_tokens, output_tokens, cache_read_input_tokens));
+                    }
+                    LLMChunk::Done => observed_done += 1,
+                    _ => {}
+                }
+            }
+            assert_eq!(snapshots, expected.into_iter().collect::<Vec<_>>());
+            assert_eq!(observed_done, done_count);
+        }
+    }
+
+    #[tokio::test]
     async fn production_stream_delivers_anthropic_usage_before_done() {
         use futures::StreamExt;
         let body = concat!(
@@ -6941,7 +6994,7 @@ mod anthropic_stream_parse {
                 .unwrap(),
         );
         let state = Arc::new(Mutex::new(super::AnthropicStreamState::default()));
-        let mut stream = super::anthropic_stream_with_usage_on_error(response, state);
+        let mut stream = super::anthropic_response_stream(response, state);
         let mut usage_count = 0;
         let mut saw_error = false;
         while let Some(item) = stream.next().await {
