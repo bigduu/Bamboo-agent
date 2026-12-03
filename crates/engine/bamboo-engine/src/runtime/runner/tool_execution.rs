@@ -623,21 +623,27 @@ pub(super) async fn execute_checkpointed_tool_calls(
     // Retain observation outside the pre-Start parallel timeouts. Per-call
     // observers share this token, even if their futures are dropped.
     let control = execution.frame.config.loop_control.as_ref();
+    let resolve = |reference: &str| {
+        per_call::resolve_callable_for_session(
+            execution.session.session_version,
+            execution.effective_callable_set,
+            reference,
+        )
+    };
+    let ordinary_root = execution.session.kind == bamboo_domain::SessionKind::Root
+        && execution.session.authority_identity.is_ordinary();
     let call_batch = if execution.frame.config.persistence.is_some()
-        && execution.session.kind == bamboo_domain::SessionKind::Root
-        && execution.session.authority_identity.is_ordinary()
+        && (ordinary_root
+            || execution
+                .tool_calls
+                .iter()
+                .any(|call| resolve(&call.function.name).as_deref() == Some("SubAgent")))
     {
         bamboo_agent_core::tools::context::AssistantToolCallBatch::capture_checkpointed(
             execution.session,
             execution.tool_calls,
             &failed_arguments,
-            |reference| {
-                per_call::resolve_callable_for_session(
-                    execution.session.session_version,
-                    execution.effective_callable_set,
-                    reference,
-                )
-            },
+            resolve,
         )
     } else {
         None

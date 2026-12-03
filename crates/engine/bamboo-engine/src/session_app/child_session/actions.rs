@@ -2,7 +2,7 @@
 
 use bamboo_domain::{
     AdmissionGate, ChildDeliveryWaitAttempt, ChildDeliveryWaitOutcome, ChildDeliveryWaitUpdate,
-    IdleChildDraftCall, Session,
+    ChildSteeringInput, ChildSteeringPhase, ChildSteeringRecord, IdleChildDraftCall, Session,
 };
 use chrono::Utc;
 use serde_json::json;
@@ -901,7 +901,7 @@ pub async fn get_child_action(
         &mut truncated_fields,
     );
 
-    Ok(json!({
+    let mut result = json!({
         "child_session_id": child.id,
         "title": title,
         "model": model,
@@ -932,7 +932,11 @@ pub async fn get_child_action(
         "guidance": guidance,
         "truncated_fields": truncated_fields,
         "inspection_hint": "This overview contains metadata and bounded previews, not the child transcript. Use view=messages for paginated previews and view=result for bounded final-answer slices.",
-    }))
+    });
+    if let Some(steering) = port.child_steering_status(parent_id, &child).await {
+        result["steering"] = steering;
+    }
+    Ok(result)
 }
 
 fn bounded_overview_field(
@@ -1281,7 +1285,7 @@ pub async fn send_message_to_child_action_with_gate(
     wait_if_queued: bool,
     admission_gate: Option<&bamboo_domain::AdmissionGate>,
 ) -> Result<serde_json::Value, ChildSessionError> {
-    let mut child = port
+    let child = port
         .load_child_for_parent(&parent.id, &child_session_id)
         .await?;
 
@@ -1294,42 +1298,106 @@ pub async fn send_message_to_child_action_with_gate(
         ));
     }
 
-    port.validate_child_model(&child).await?;
-
-    let mut is_running = port.is_child_running(&child.id).await;
-    let should_interrupt = interrupt_running.unwrap_or(false);
-    let mut delivery_gate = admission_gate;
-
-    if is_running && should_interrupt {
-        // Interrupting an existing run is itself an irreversible part of this
-        // delivery. Once it starts, the owner must finish preparing the new
-        // message even if the caller disappears.
-        if let Some(gate) = admission_gate {
-            match gate.commit(|| Ok::<(), ChildSessionError>(()))? {
-                bamboo_domain::AdmissionCommit::Cancelled => {
-                    return Err(ChildSessionError::Execution(
-                        "SubAgent tool cancelled before child interruption".to_string(),
-                    ));
-                }
-                bamboo_domain::AdmissionCommit::Committed(())
-                | bamboo_domain::AdmissionCommit::AlreadyCommitted => {}
-            }
-        }
-        // The stop is the first irreversible effect, so this branch has
-        // committed its owner before that call. A second Inbox gate would see
-        // an already-committed operation rather than a message receipt.
-        delivery_gate = None;
-        port.cancel_child_run_and_wait(&child.id).await?;
-        child = port
-            .load_child_for_parent(&parent.id, &child_session_id)
-            .await?;
-        // Cancellation changes the routing decision. In particular,
-        // auto_run=false means "leave a draft" after interrupting the old run,
-        // not "wake a successor" based on the pre-cancel snapshot.
-        is_running = port.is_child_running(&child.id).await;
-    }
-
     let should_auto_run = auto_run.unwrap_or(true);
+    if interrupt_running == Some(true) {
+        let generated;
+        let tool_call_id = match idempotency_key {
+            Some(key) => key,
+            None => {
+                generated = uuid::Uuid::new_v4().to_string();
+                &generated
+            }
+        };
+        if let Some(result) = port
+            .interrupt_and_deliver_child_message(
+                parent,
+                &child,
+                ChildSteeringInput {
+                    tool_call_id,
+                    message: &message,
+                    auto_run: should_auto_run,
+                    wait_if_queued,
+                },
+                admission_gate,
+            )
+            .await?
+        {
+            return Ok(result);
+        }
+    }
+    let is_running = port.is_child_running(&child.id).await;
+    if is_running && interrupt_running == Some(true) {
+        return Err(ChildSessionError::Execution(
+            "Child started while preparing steering; retry the interruption".into(),
+        ));
+    }
+    port.validate_child_model(&child).await?;
+    deliver_child_message(
+        port,
+        parent,
+        &child,
+        &message,
+        should_auto_run,
+        is_running,
+        idempotency_key,
+        wait_if_queued,
+        admission_gate,
+        None,
+    )
+    .await
+}
+
+/// Drive the existing Inbox policy or append one exact draft from a durable
+/// stop receipt. Startup recovery and the live owner use the same entry point.
+pub async fn deliver_stopped_child_steering(
+    port: &dyn ChildSessionPort,
+    parent: &Session,
+    child: &Session,
+    record: &ChildSteeringRecord,
+) -> Result<serde_json::Value, ChildSessionError> {
+    let ChildSteeringPhase::Stopped { message } = &record.phase else {
+        return Err(ChildSessionError::Execution(
+            "Child steering stop has not been confirmed".into(),
+        ));
+    };
+    if !record.key.matches_sessions(parent, child) {
+        return Err(ChildSessionError::Execution(
+            "Child steering target changed".into(),
+        ));
+    }
+    if !record.auto_run {
+        let child = port.append_interrupted_child_draft(child, record).await?;
+        return Ok(draft_message_result(&child, message));
+    }
+    let is_running = port.is_child_running(&child.id).await;
+    deliver_child_message(
+        port,
+        parent,
+        child,
+        message,
+        true,
+        is_running,
+        Some(&record.key.tool_call_id),
+        record.wait_if_queued,
+        None,
+        Some(record),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn deliver_child_message(
+    port: &dyn ChildSessionPort,
+    parent: &Session,
+    child: &Session,
+    message: &str,
+    should_auto_run: bool,
+    is_running: bool,
+    idempotency_key: Option<&str>,
+    wait_if_queued: bool,
+    delivery_gate: Option<&AdmissionGate>,
+    steering: Option<&ChildSteeringRecord>,
+) -> Result<serde_json::Value, ChildSessionError> {
     // `interrupt_running` is meaningful only for an actually-running child.
     // On an idle child, `auto_run=false` must retain the historical draft-only
     // behavior regardless of that otherwise-inert flag.
@@ -1381,13 +1449,21 @@ pub async fn send_message_to_child_action_with_gate(
             );
             return Err(rollback_failed_delivery_wait(port, parent, &child.id, arm, error).await);
         }
-        let send = port.send_session_message_with_gate(
-            &parent.id,
-            &child.id,
-            &message,
-            delivery_key,
-            delivery_gate,
-        );
+        let send = async {
+            if let Some(record) = steering {
+                port.send_interrupted_child_message(parent, child, record)
+                    .await
+            } else {
+                port.send_session_message_with_gate(
+                    &parent.id,
+                    &child.id,
+                    message,
+                    delivery_key,
+                    delivery_gate,
+                )
+                .await
+            }
+        };
         // The detached owner must not hold a newly armed parent wait while a
         // pre-commit inbox lock or temp write remains blocked. The durable
         // rename runs synchronously under this same gate; after it commits,
@@ -1440,6 +1516,13 @@ pub async fn send_message_to_child_action_with_gate(
                 "activation_pending",
                 "Message is durable; activation is pending and will be retried from the inbox watermark.",
                 Some(error),
+            ),
+            super::ChildSessionMessageDelivery::AlreadyDelivered(delivery) => (
+                delivery,
+                None,
+                "already_delivered",
+                "The original Inbox operation already published this message.",
+                None,
             ),
             super::ChildSessionMessageDelivery::ActivationAuthorizationPending {
                 delivery,
@@ -1522,17 +1605,21 @@ pub async fn send_message_to_child_action_with_gate(
         ));
     }
     let child = port
-        .append_draft_child_message(&parent.id, &child.id, &message)
+        .append_draft_child_message(&parent.id, &child.id, message)
         .await?;
 
-    Ok(json!({
+    Ok(draft_message_result(&child, message))
+}
+
+fn draft_message_result(child: &Session, message: &str) -> serde_json::Value {
+    json!({
         "child_session_id": child.id,
         "status": "pending",
         "auto_run": false,
         "message": message,
         "message_count": child.messages.len(),
         "note": "Follow-up message appended. Use action=run to execute the child session.",
-    }))
+    })
 }
 
 async fn release_delivery_wait(

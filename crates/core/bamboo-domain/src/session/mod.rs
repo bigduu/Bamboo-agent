@@ -18,6 +18,7 @@ pub mod authority;
 mod background_exec_stop;
 pub mod budget_types;
 pub mod caller;
+mod child_steering;
 mod child_wait_expiry;
 pub mod compatibility;
 pub mod composition;
@@ -64,6 +65,7 @@ pub use budget_types::{
     BudgetStrategy, ProviderPromptUsage, TokenBudget, TokenBudgetUsage, TokenUsageBreakdown,
 };
 pub use caller::*;
+pub use child_steering::*;
 pub use child_wait_expiry::*;
 pub use compatibility::*;
 pub use composition::*;

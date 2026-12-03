@@ -1634,6 +1634,10 @@ impl AppState {
             .set_guardian_spawner(guardian_spawner.clone())
             .await;
 
+        if let Err(error) = child_adapter.reconcile_child_steering().await {
+            tracing::warn!(%error, "failed to reconcile Child steering on startup");
+        }
+
         // Recover an accepted auto-run after a crash between its durable save,
         // queue admission, and worker reservation. Draft children have no
         // launch intent, and the scheduler fences any stale generation again.

@@ -1107,7 +1107,7 @@ async fn compact_actor_default_classifier_rejects_unseen_flat_tamper_snapshot_ob
     std::fs::write(directory.join("session.json"), &damaged).unwrap();
     let before = files(&directory);
     assert!(store
-        .check_default_actor_context(&session, &directory, true)
+        .check_default_actor_context(&session, &directory, true, None)
         .await
         .is_err());
     assert!(store.check_default_actor_clear(&directory).await.is_err());

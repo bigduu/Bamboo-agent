@@ -7,7 +7,9 @@
 use async_trait::async_trait;
 use bamboo_domain::session::runtime_state::ChildWaitPolicy;
 use bamboo_domain::Session;
-use bamboo_domain::{AdmissionCommit, AdmissionGate, IdleChildDraftCall};
+use bamboo_domain::{
+    AdmissionCommit, AdmissionGate, ChildSteeringInput, ChildSteeringRecord, IdleChildDraftCall,
+};
 use std::collections::HashMap;
 
 mod actions;
@@ -27,10 +29,10 @@ mod tests;
 pub use actions::{
     apply_child_session_update, assemble_session_tree, build_session_tree_action,
     cancel_child_action, create_child_action, create_idle_child_draft_action,
-    create_shared_child_action, create_ticket_child_action, delete_child_action, get_child_action,
-    rollback_failed_wait_launch, run_child_action, send_message_to_child_action,
-    send_message_to_child_action_with_gate, update_child_action,
-    update_child_action_with_background, ChildSessionUpdate, SessionTreeNode,
+    create_shared_child_action, create_ticket_child_action, delete_child_action,
+    deliver_stopped_child_steering, get_child_action, rollback_failed_wait_launch,
+    run_child_action, send_message_to_child_action, send_message_to_child_action_with_gate,
+    update_child_action, update_child_action_with_background, ChildSessionUpdate, SessionTreeNode,
 };
 pub use depth_policy::validate_spawn_parent;
 pub use helpers::{
@@ -108,6 +110,7 @@ pub struct ChildRunnerInfo {
 #[derive(Debug)]
 pub enum ChildSessionMessageDelivery {
     Activated(crate::SessionMessengerReceipt),
+    AlreadyDelivered(bamboo_domain::SessionInboxReceipt),
     ActivationAuthorizationPending {
         delivery: bamboo_domain::SessionInboxReceipt,
         error: String,
@@ -440,6 +443,53 @@ pub trait ChildSessionPort: Send + Sync {
         Err(ChildSessionError::Execution(
             "atomic draft child message append is unavailable in this runtime".into(),
         ))
+    }
+    /// Own the durable interruption and any replay of the original call.
+    /// Only an idle target with no matching operation returns None.
+    async fn interrupt_and_deliver_child_message(
+        &self,
+        _parent: &Session,
+        child: &Session,
+        _input: ChildSteeringInput<'_>,
+        _gate: Option<&AdmissionGate>,
+    ) -> Result<Option<serde_json::Value>, ChildSessionError> {
+        if self.is_child_running(&child.id).await {
+            return Err(ChildSessionError::Execution(
+                "durable Child steering is unavailable in this runtime".into(),
+            ));
+        }
+        Ok(None)
+    }
+
+    /// Publish the exact stopped operation as one draft message.
+    async fn append_interrupted_child_draft(
+        &self,
+        _child: &Session,
+        _record: &ChildSteeringRecord,
+    ) -> Result<Session, ChildSessionError> {
+        Err(ChildSessionError::Execution(
+            "durable Child steering drafts are unavailable in this runtime".into(),
+        ))
+    }
+
+    /// Admit the exact post-stop input with the original parent and Child births.
+    async fn send_interrupted_child_message(
+        &self,
+        _parent: &Session,
+        _child: &Session,
+        _record: &ChildSteeringRecord,
+    ) -> Result<ChildSessionMessageDelivery, ChildSessionError> {
+        Err(ChildSessionError::Execution(
+            "durable Child steering delivery is unavailable in this runtime".into(),
+        ))
+    }
+
+    async fn child_steering_status(
+        &self,
+        _parent_id: &str,
+        _child: &Session,
+    ) -> Option<serde_json::Value> {
+        None
     }
     /// Save a child session whose `agent_runtime_state` posture
     /// (`permission_mode` / `no_human_approver`) the caller just set

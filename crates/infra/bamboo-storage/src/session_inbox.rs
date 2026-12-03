@@ -3621,6 +3621,11 @@ impl FileSessionInbox {
             RunDeliveryAuthority::General(authority) => Some(authority),
             RunDeliveryAuthority::PacedLoop(_) => None,
         };
+        let child_steering_admission_matches =
+            general_authority.and_then(|authority| match authority {
+                InboxAuthority::Peer { _guard } => _guard.child_steering_admission_matches,
+                _ => None,
+            });
         let supervisor_guard = general_authority.and_then(GuardedSupervisorRoot::from_authority);
         if let Some(intent) = &intent {
             intent.policy()?;
@@ -3733,7 +3738,7 @@ impl FileSessionInbox {
         } else {
             ReceiptLookupMode::Enqueue
         };
-        if let Some(receipt) = Self::lookup_receipt(
+        if let Some(mut receipt) = Self::lookup_receipt(
             &dir,
             envelope,
             intent.clone(),
@@ -3771,11 +3776,21 @@ impl FileSessionInbox {
                     .await
                     .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
             }
+            if child_steering_admission_matches == Some(false) {
+                // Report the exact historical delivery without waking a
+                // successor whose generation no longer matches the stop.
+                receipt.pending = false;
+            }
             return Ok(StoredDeliveryState {
                 receipt,
                 replayed: true,
                 active_delivery_notified: false,
             });
+        }
+        if child_steering_admission_matches == Some(false) {
+            return Err(SessionInboxError::InvalidClaim(
+                bamboo_domain::CHILD_STEERING_PREDECESSOR_CHANGED.into(),
+            ));
         }
         if expected
             .as_ref()
@@ -5364,6 +5379,30 @@ impl SessionInboxPort for FileSessionInbox {
     ) -> Result<SessionInboxDeliveryReceipt, SessionInboxError> {
         self.deliver_peer_impl(envelope, source, target, reply_to, Some(intent))
             .await
+    }
+
+    async fn deliver_stopped_child_steering(
+        &self,
+        envelope: &SessionMessageEnvelope,
+        parent: &bamboo_domain::ActorSession,
+        child: &bamboo_domain::ActorSession,
+        record: &bamboo_domain::ChildSteeringRecord,
+    ) -> Result<SessionInboxDeliveryReceipt, SessionInboxError> {
+        Self::validate_peer_route(envelope, parent, child, None)?;
+        let authority = self
+            .sessions
+            .lock_child_steering_delivery(parent, child, record)
+            .await
+            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+        self.deliver_with_lifecycle_held_state(
+            envelope,
+            InboxAuthority::Peer { _guard: authority },
+            None,
+            Some(SessionInboxActivationIntent::with_delivery(
+                SessionMessageDeliveryIntent::TriggerTurn,
+            )),
+        )
+        .await
     }
 
     async fn deliver_host_scoped_peer_message(

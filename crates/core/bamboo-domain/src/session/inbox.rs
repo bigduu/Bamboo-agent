@@ -2074,6 +2074,20 @@ pub trait SessionInboxPort: Send + Sync {
         ))
     }
 
+    /// Admit the exact Child steering message after its recorded stop. Read a
+    /// matching receipt before checking the predecessor of any new publication.
+    async fn deliver_stopped_child_steering(
+        &self,
+        _envelope: &SessionMessageEnvelope,
+        _parent: &super::ActorSession,
+        _child: &super::ActorSession,
+        _record: &super::ChildSteeringRecord,
+    ) -> Result<SessionInboxDeliveryReceipt, SessionInboxError> {
+        Err(SessionInboxError::Storage(
+            "durable Child steering Inbox admission is unsupported".into(),
+        ))
+    }
+
     /// One explicit SendPeer-authorized Host operation. The concrete backend
     /// must retain the current installation publication fence plus canonical
     /// caller/target/complete-lineage guards through the physical receipt job.
