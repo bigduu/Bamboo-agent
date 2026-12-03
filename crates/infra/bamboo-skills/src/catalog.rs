@@ -318,11 +318,12 @@ pub(crate) async fn read_openai_metadata_through_resources(
     // Named-agent descriptors are unsupported on these platforms. Reuse the
     // store's resource eligibility and no-follow file open instead.
     use tokio::io::AsyncReadExt;
-    let paths = crate::resource_helpers::list_skill_resource_paths_bounded(
+    let paths = crate::resource_helpers::list_skill_resource_paths_async(
         root,
         crate::store::MAX_WORKFLOW_RESOURCES_PER_SKILL,
         crate::store::MAX_WORKFLOW_RESOURCE_PATH_BYTES,
     )
+    .await
     .ok()?;
     if !paths.iter().any(|path| path == "agents/openai.yaml") {
         return None;

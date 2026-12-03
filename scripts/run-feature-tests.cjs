@@ -381,7 +381,8 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #3496 keeps Child wait policy merging in default Storage (packages-0) and
 // the registered delivery and completion regressions in server-other.
 // #3499 exercises missing, readable and replaced Session Main paths in default Storage (packages-0).
-const FEATURE_SOURCE_SHA256 = "405128343e05956fe2a24dfd40efde9c282430f538e82754fb97f58d335fbd88";
+// #3498 exercises cancellable cold inventory and activation resources in default Skills (packages-1).
+const FEATURE_SOURCE_SHA256 = "df872e11967ccdd421ba830e3a3d03404a66012f5f7640cea3760b9511797d50";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
