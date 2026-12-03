@@ -4,7 +4,7 @@
 //! duplicating `ChildSessionPort` implementations.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
 use chrono::Utc;
@@ -28,6 +28,23 @@ use bamboo_engine::session_app::child_session::{
 use bamboo_llm::Config;
 use bamboo_storage::{LockedSessionStore, SessionIndexEntry, SessionStoreV2};
 
+/// Standalone adapters own their scheduler. Installed Host callbacks borrow
+/// it because the scheduler routes back through those same callbacks.
+#[derive(Clone)]
+pub(crate) enum SchedulerBinding {
+    Standalone(Arc<SpawnScheduler>),
+    Host(Weak<SpawnScheduler>),
+}
+
+impl SchedulerBinding {
+    pub(crate) fn acquire(&self) -> Option<Arc<SpawnScheduler>> {
+        match self {
+            Self::Standalone(scheduler) => Some(scheduler.clone()),
+            Self::Host(scheduler) => scheduler.upgrade(),
+        }
+    }
+}
+
 /// Server-side adapter that bridges domain `ChildSessionPort` to infrastructure.
 ///
 /// Holds all shared state needed by `SubAgentTool`.
@@ -41,7 +58,7 @@ pub struct ChildSessionAdapter {
     pub(crate) browser: Option<Arc<crate::browser::BrowserManager>>,
     pub(crate) persistence: Arc<LockedSessionStore>,
     pub(crate) session_messenger: Option<Arc<bamboo_engine::SessionMessenger>>,
-    pub(crate) scheduler: Arc<SpawnScheduler>,
+    pub(crate) scheduler: SchedulerBinding,
     pub(crate) sessions_cache: bamboo_engine::SessionCache,
     pub(crate) agent_runners: Arc<RwLock<HashMap<String, AgentRunner>>>,
     pub(crate) session_event_senders: Arc<RwLock<HashMap<String, broadcast::Sender<AgentEvent>>>>,
@@ -113,6 +130,12 @@ fn write_runtime_state(session: &mut Session, runtime_state: &AgentRuntimeState)
 }
 
 impl ChildSessionAdapter {
+    fn scheduler(&self) -> Result<Arc<SpawnScheduler>, ChildSessionError> {
+        self.scheduler
+            .acquire()
+            .ok_or_else(|| ChildSessionError::Execution("Child scheduler is unavailable".into()))
+    }
+
     /// Carry a live Host check through durable launch preparation and scheduler
     /// capacity waits. The scheduler checks it inside the actual queue commit.
     pub(crate) async fn admit_child_run_checked(
@@ -140,9 +163,9 @@ impl ChildSessionAdapter {
         admission_check: Option<&bamboo_engine::execution::spawn::QueueAdmissionCheck>,
         preflight: futures::future::BoxFuture<'_, Result<(), String>>,
     ) -> Result<bamboo_domain::AdmissionCommit<()>, ChildSessionError> {
+        let scheduler = self.scheduler()?;
         let child = self.ensure_child_launch_intent(child).await?;
-        let reservation = match self
-            .scheduler
+        let reservation = match scheduler
             .reserve_queue_capacity(gate)
             .await
             .map_err(ChildSessionError::Execution)?
@@ -270,8 +293,9 @@ impl ChildSessionAdapter {
         child: &Session,
         gate: &bamboo_domain::AdmissionGate,
     ) -> Result<bamboo_domain::AdmissionCommit<()>, ChildSessionError> {
+        let scheduler = self.scheduler()?;
         self.validate_child_model(child).await?;
-        self.scheduler
+        scheduler
             .enqueue_announced_for_generation(
                 Self::child_spawn_job(parent, child)?,
                 Some(child.title.clone()),
@@ -364,7 +388,8 @@ impl ChildSessionAdapter {
         child_session_id: &str,
         admission: Option<&bamboo_domain::AdmissionGate>,
     ) -> Result<(), ChildSessionError> {
-        let launch_guard = self.scheduler.lock_child_launch(child_session_id).await;
+        let scheduler = self.scheduler()?;
+        let launch_guard = scheduler.lock_child_launch(child_session_id).await;
         let running_token = {
             let runners = self.agent_runners.read().await;
             runners
@@ -419,7 +444,7 @@ impl ChildSessionAdapter {
         }
         drop(launch_guard);
         if let Some(parent_id) = queued_parent {
-            self.scheduler
+            scheduler
                 .publish_queued_child_cancellation(&parent_id, child_session_id)
                 .await;
             return self
@@ -479,6 +504,7 @@ impl ChildSessionAdapter {
         parent_session_id: &str,
         child_id: &str,
     ) -> Result<DeleteChildResult, ChildSessionError> {
+        let scheduler = self.scheduler()?;
         let _persistence_guard = if self.browser.is_some() {
             Some(self.persistence.acquire_lock(child_id).await)
         } else {
@@ -567,7 +593,7 @@ impl ChildSessionAdapter {
             senders.remove(child_id);
         }
         if cancelled_running_child {
-            self.scheduler
+            scheduler
                 .publish_parent_replayable_event(
                     parent_session_id,
                     AgentEvent::SubAgentCompleted {
@@ -618,7 +644,7 @@ impl ChildSessionAdapter {
             browser: None,
             persistence,
             session_messenger,
-            scheduler,
+            scheduler: SchedulerBinding::Standalone(scheduler),
             sessions_cache,
             agent_runners,
             session_event_senders,
@@ -1152,6 +1178,8 @@ impl bamboo_engine::GuardianSpawner for ChildSessionAdapter {
         model: String,
         disabled_tools: Option<std::collections::BTreeSet<String>>,
     ) -> Result<String, String> {
+        // Keep the scheduler alive across validation and durable reviewer creation.
+        let _scheduler = self.scheduler().map_err(|error| error.to_string())?;
         let persisted_parent_workspace = parent_session.workspace_path_meta();
         let parent_workspace_is_project_default = parent_session
             .metadata
@@ -1326,7 +1354,7 @@ impl ChildSessionPort for ChildSessionAdapter {
         runtime_metadata: &HashMap<String, String>,
         subagent_type: &str,
     ) -> Result<(), ChildSessionError> {
-        self.scheduler
+        self.scheduler()?
             .validate_required_child_context_route(runtime_metadata, subagent_type)
             .await
             .map_err(ChildSessionError::Execution)
@@ -1745,7 +1773,8 @@ impl ChildSessionPort for ChildSessionAdapter {
         // runner reservation. Keep it until the latest-session mutation is
         // committed, so update cannot validate an idle snapshot and then race
         // an activation of that same generation.
-        let _launch_guard = self.scheduler.lock_child_launch(child_id).await;
+        let scheduler = self.scheduler()?;
+        let _launch_guard = scheduler.lock_child_launch(child_id).await;
         // Keep the runner registry read guard through the durable commit.
         // SessionInbox reservations do not use the scheduler launch lock, but
         // they must acquire this registry's write lock before activation.
@@ -1806,7 +1835,8 @@ impl ChildSessionPort for ChildSessionAdapter {
         child_id: &str,
         message: &str,
     ) -> Result<Session, ChildSessionError> {
-        let _launch_guard = self.scheduler.lock_child_launch(child_id).await;
+        let scheduler = self.scheduler()?;
+        let _launch_guard = scheduler.lock_child_launch(child_id).await;
         let runners = self.agent_runners.read().await;
         let runner_active = runners.get(child_id).is_some_and(|runner| {
             matches!(runner.status, AgentStatus::Pending | AgentStatus::Running)

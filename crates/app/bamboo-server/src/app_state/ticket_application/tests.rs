@@ -758,7 +758,8 @@ async fn non_dispatch_update_rejects_start_without_claiming_or_publishing() {
 
 #[tokio::test]
 async fn revoking_upstream_reaches_dependent_runtime_cancellation_and_stop() {
-    let (_root, app, service, authority, workspace, ids) = missing_child_fixture(false).await;
+    let (_host, _root, app, service, authority, workspace, ids) =
+        missing_child_fixture(false).await;
     let snapshot = service.published().unwrap().1;
     let runtime = Authority::from_verified_host(snapshot.binding.clone(), Principal::Runtime);
     let upstream_assignment = &snapshot.assignments[&ids["assignment"]];
@@ -892,7 +893,8 @@ async fn revoking_upstream_reaches_dependent_runtime_cancellation_and_stop() {
 
 #[tokio::test]
 async fn ticket_start_preflight_replay_cannot_admit_after_nonlocal_placement_change() {
-    let (_root, app, service, authority, _workspace, ids) = missing_child_fixture(false).await;
+    let (_host, _root, app, service, authority, _workspace, ids) =
+        missing_child_fixture(false).await;
     let receipt = service.published().unwrap().1.receipts["start-cancel-fixture"].clone();
     let command: Command = serde_json::from_str(&receipt.canonical_request).unwrap();
     {
@@ -932,6 +934,7 @@ async fn ticket_start_preflight_replay_cannot_admit_after_nonlocal_placement_cha
 async fn missing_child_fixture(
     enqueue_failure: bool,
 ) -> (
+    crate::AppState,
     tempfile::TempDir,
     TicketApplication,
     Arc<TicketService>,
@@ -1026,14 +1029,15 @@ async fn missing_child_fixture(
         .await
         .unwrap()
         .is_none());
-    (root, app, service, authority, workspace, ids)
+    // The installed adapter borrows its scheduler from this live Host.
+    (state, root, app, service, authority, workspace, ids)
 }
 
 #[tokio::test]
 async fn ticket_review_unadmitted_cancel_and_pause_release_missing_child_claims() {
     for enqueue_failure in [false, true] {
         for pause in [false, true] {
-            let (_root, app, service, authority, workspace, ids) =
+            let (_host, _root, app, service, authority, workspace, ids) =
                 missing_child_fixture(enqueue_failure).await;
             let operation = if pause {
                 Operation::Pause {
@@ -1084,7 +1088,8 @@ async fn ticket_review_unadmitted_cancel_and_pause_release_missing_child_claims(
 
 #[tokio::test]
 async fn ticket_review_admitted_missing_child_preserves_quarantine() {
-    let (_root, app, service, authority, workspace, ids) = missing_child_fixture(false).await;
+    let (_host, _root, app, service, authority, workspace, ids) =
+        missing_child_fixture(false).await;
     let snapshot = service.published().unwrap().1;
     let assignment = &snapshot.assignments[&ids["assignment"]];
     // Trusted admission fixture only; canonical absence is never physical stop proof.

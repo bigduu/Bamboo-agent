@@ -393,10 +393,11 @@ pub struct AppState {
     /// allowing graceful shutdown of long-running operations.
     pub cancel_tokens: Arc<RwLock<HashMap<String, CancellationToken>>>,
 
-    /// Cancels the supervised MCP proxy service (issue #47) on shutdown so the
-    /// reconnect/backoff supervisor stops cleanly instead of looping forever
-    /// after an intended stop. Unused when no broker is configured.
+    /// Signals Host-owned background workers, including the MCP proxy supervisor
+    /// and Child wait watchdog, on graceful shutdown or final Host drop.
     pub mcp_proxy_shutdown: CancellationToken,
+    // Background workers also retire when an embedder drops the final Host.
+    _shutdown_on_drop: tokio_util::sync::DropGuard,
 
     /// Skill manager for prompt-based skill execution
     ///

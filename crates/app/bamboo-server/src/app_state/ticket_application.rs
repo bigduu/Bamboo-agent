@@ -895,6 +895,9 @@ impl TicketApplication {
                 let mut probe = self.cancellation_probe.lock();
                 (probe.tail.take(), probe.registered.take())
             };
+            let Some(scheduler) = adapter.scheduler.acquire() else {
+                continue;
+            };
             let _task = tasks.spawn(async move {
                 let child_id = ticket_runtime::ticket_child_id(&assignment.dispatch_key);
                 // Hold the same launch fence as ensure/admission while proving
@@ -902,7 +905,7 @@ impl TicketApplication {
                 // future dispatch; no Run receipt plus no Child/active runner
                 // identifies an attempt that never received a RunSpec.
                 let missing_launch_guard = {
-                    let guard = adapter.scheduler.lock_child_launch(&child_id).await;
+                    let guard = scheduler.lock_child_launch(&child_id).await;
                     match adapter.storage.load_runtime_control_plane(&child_id).await {
                         Ok(None) => Some(guard),
                         Ok(Some(_)) => None,
