@@ -8,7 +8,7 @@ use tokio::sync::{broadcast, mpsc, RwLock};
 use tokio_util::sync::CancellationToken;
 
 use bamboo_agent_core::tools::ToolExecutor;
-use bamboo_agent_core::{AgentEvent, Message, Role};
+use bamboo_agent_core::{AgentEvent, Message, Role, Session};
 use bamboo_domain::reasoning::ReasoningEffort;
 use bamboo_engine::config::GoldConfig;
 use bamboo_engine::execution::{
@@ -180,6 +180,13 @@ impl QueuedScheduleRun {
     }
 }
 
+#[path = "native_execution.rs"]
+mod native_execution;
+use bamboo_engine::session_app::child_completion_coordinator::{
+    BackgroundExecStopOutcome, ChildCompletionCoordinator,
+};
+use native_execution::NativeScheduleExecution;
+
 #[derive(Clone)]
 pub struct ScheduleManager {
     tx: mpsc::WeakSender<QueuedScheduleRun>,
@@ -189,6 +196,7 @@ pub struct ScheduleManager {
     scheduled_workflows: Arc<Mutex<ScheduledWorkflowActivity>>,
     ordinary_run_owners: OrdinaryRunOwners,
     agent_runners: Arc<RwLock<HashMap<String, AgentRunner>>>,
+    native_execution: Option<Arc<NativeScheduleExecution>>,
     #[cfg(test)]
     guard_progress: ScheduleGuardObservers,
 }
@@ -217,35 +225,57 @@ impl OrdinaryRunRegistration {
         session_id: &str,
         execution_run_id: &str,
     ) -> Option<Self> {
+        Self::for_ids(
+            owners,
+            &job.schedule_id,
+            &job.run_id,
+            session_id,
+            execution_run_id,
+        )
+    }
+
+    fn for_ids(
+        owners: &OrdinaryRunOwners,
+        schedule_id: &str,
+        run_id: &str,
+        session_id: &str,
+        execution_run_id: &str,
+    ) -> Option<Self> {
         use std::collections::hash_map::Entry;
 
         let mut live = owners.lock().unwrap();
-        let Entry::Vacant(entry) = live.entry(job.run_id.clone()) else {
+        let Entry::Vacant(entry) = live.entry(run_id.to_owned()) else {
             return None;
         };
         entry.insert(OrdinaryRunOwner {
-            schedule_id: job.schedule_id.clone(),
+            schedule_id: schedule_id.to_owned(),
             session_id: session_id.to_owned(),
             execution_run_id: execution_run_id.to_owned(),
             cancellation_acknowledged: false,
         });
         Some(Self {
             owners: owners.clone(),
-            run_id: job.run_id.clone(),
+            run_id: run_id.to_owned(),
             execution_run_id: execution_run_id.to_owned(),
         })
     }
-}
 
-impl Drop for OrdinaryRunRegistration {
-    fn drop(&mut self) {
+    fn release(&self) -> Option<OrdinaryRunOwner> {
         let mut live = self.owners.lock().unwrap();
         if live
             .get(&self.run_id)
             .is_some_and(|current| current.execution_run_id == self.execution_run_id)
         {
-            live.remove(&self.run_id);
+            live.remove(&self.run_id)
+        } else {
+            None
         }
+    }
+}
+
+impl Drop for OrdinaryRunRegistration {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -374,14 +404,32 @@ fn guard_progress_for_received_job(
 
 impl ScheduleManager {
     pub fn new(ctx: ScheduleContext) -> Self {
-        Self::new_with_shutdown(ctx, CancellationToken::new())
+        Self::new_with_shutdown(ctx, CancellationToken::new(), None)
     }
 
-    pub(crate) fn new_with_shutdown(ctx: ScheduleContext, shutdown: CancellationToken) -> Self {
+    pub(crate) fn new_with_shutdown(
+        ctx: ScheduleContext,
+        shutdown: CancellationToken,
+        native: Option<(
+            Arc<ChildCompletionCoordinator>,
+            Arc<RwLock<bamboo_llm::Config>>,
+            Arc<bamboo_llm::ProviderRegistry>,
+        )>,
+    ) -> Self {
         let (tx, mut rx) = mpsc::channel::<QueuedScheduleRun>(128);
         let update_admission = UntrackedUpdateAdmission::default();
         let scheduled_workflows = Arc::new(Mutex::new(ScheduledWorkflowActivity::default()));
         let ordinary_run_owners = OrdinaryRunOwners::default();
+        let native_execution = native.map(|(coordinator, config, registry)| {
+            NativeScheduleExecution::new(
+                ctx.clone(),
+                &coordinator,
+                config,
+                registry,
+                ordinary_run_owners.clone(),
+                shutdown.clone(),
+            )
+        });
         #[cfg(test)]
         let guard_progress = ScheduleGuardObservers::default();
 
@@ -389,6 +437,7 @@ impl ScheduleManager {
         tokio::spawn({
             let ctx = ctx.clone();
             let ordinary_run_owners = ordinary_run_owners.clone();
+            let native_execution = native_execution.clone();
             #[cfg(test)]
             let guard_progress = guard_progress.clone();
             async move {
@@ -444,6 +493,7 @@ impl ScheduleManager {
                         ctx.clone(),
                         job,
                         &ordinary_run_owners,
+                        native_execution.as_ref(),
                         &mut workflow_work,
                         #[cfg(test)]
                         progress.clone(),
@@ -503,6 +553,7 @@ impl ScheduleManager {
             scheduled_workflows,
             ordinary_run_owners,
             agent_runners: ctx.agent_runners,
+            native_execution,
             #[cfg(test)]
             guard_progress,
         };
@@ -518,6 +569,9 @@ impl ScheduleManager {
                     biased;
                     _ = ticker_manager.shutdown.cancelled() => break,
                     _ = ticker.tick() => {}
+                }
+                if let Some(native) = &ticker_manager.native_execution {
+                    native.reconcile_finished().await;
                 }
                 ticker_manager
                     .enqueue_due_runs_at(Utc::now(), trigger_engine.as_ref())
@@ -593,6 +647,33 @@ impl ScheduleManager {
     /// Signal an exact current ordinary execution, or acknowledge its
     /// previously accepted signal while its completion hook settles.
     pub(crate) async fn request_ordinary_run_cancel(
+        &self,
+        schedule_id: &str,
+        run_id: &str,
+        session_id: &str,
+    ) -> bool {
+        if self
+            .request_live_ordinary_run_cancel(schedule_id, run_id, session_id)
+            .await
+        {
+            return true;
+        }
+        let Some(native) = &self.native_execution else {
+            return false;
+        };
+        match native
+            .cancel_suspended(schedule_id, run_id, session_id)
+            .await
+        {
+            Ok(outcome) => outcome == BackgroundExecStopOutcome::Stopped,
+            Err(error) => {
+                tracing::warn!(%run_id, %error, "native Schedule stop could not be confirmed");
+                false
+            }
+        }
+    }
+
+    async fn request_live_ordinary_run_cancel(
         &self,
         schedule_id: &str,
         run_id: &str,
@@ -824,19 +905,69 @@ async fn notify_schedule_run_outcome(
     }
 }
 
+fn stage_ordinary_schedule_outcome(
+    session: &mut Session,
+    outcome: &bamboo_engine::execution::agent_spawn::SessionExecutionOutcome,
+) -> ScheduleRunStatus {
+    if outcome.cancelled {
+        session.add_message(Message::assistant("Scheduled run cancelled.", None));
+        ScheduleRunStatus::Cancelled
+    } else if outcome.success {
+        ScheduleRunStatus::Success
+    } else {
+        let detail = outcome.error.as_deref().unwrap_or("unknown error");
+        session.add_message(Message::assistant(
+            format!("❌ Scheduled run failed: {detail}"),
+            None,
+        ));
+        ScheduleRunStatus::Failed
+    }
+}
+
+async fn notify_ordinary_schedule_outcome(
+    relay: &crate::app_state::session_events::NotificationRelayDeps,
+    schedule_name: &str,
+    session_id: &str,
+    status: ScheduleRunStatus,
+    excerpt: Option<String>,
+) {
+    if status == ScheduleRunStatus::Cancelled {
+        return;
+    }
+    let success = status == ScheduleRunStatus::Success;
+    let title = schedule_run_title(schedule_name, success);
+    let body = excerpt.unwrap_or_else(|| {
+        if success {
+            "Run completed.".into()
+        } else {
+            "Scheduled run failed.".into()
+        }
+    });
+    notify_schedule_run_outcome(relay, session_id, success, title, body).await;
+}
+
 #[cfg(test)]
 async fn run_schedule_job(
     ctx: ScheduleContext,
     job: ScheduleRunJob,
     progress: Option<Arc<ScheduleGuardProgress>>,
 ) -> Result<ScheduleRunLifecycleResult, String> {
-    run_schedule_job_with_owners(ctx, job, &OrdinaryRunOwners::default(), &mut None, progress).await
+    run_schedule_job_with_owners(
+        ctx,
+        job,
+        &OrdinaryRunOwners::default(),
+        None,
+        &mut None,
+        progress,
+    )
+    .await
 }
 
 async fn run_schedule_job_with_owners(
     ctx: ScheduleContext,
     job: ScheduleRunJob,
     ordinary_run_owners: &OrdinaryRunOwners,
+    native_execution: Option<&Arc<NativeScheduleExecution>>,
     workflow_work: &mut Option<ScheduledWorkflowWork>,
     #[cfg(test)] progress: Option<Arc<ScheduleGuardProgress>>,
 ) -> Result<ScheduleRunLifecycleResult, String> {
@@ -990,6 +1121,25 @@ async fn run_schedule_job_with_owners(
         }
     }
 
+    let native_execution = native_execution.filter(|_| {
+        job.run_config.workflow_target.is_none()
+            && ctx
+                .agent
+                .persistence()
+                .root_actor_execution_required(&session)
+            && job.run_config.auto_execute
+            && resolved.model_provider.is_some()
+            && session
+                .messages
+                .last()
+                .is_some_and(|message| message.role == Role::User)
+    });
+    if let Some(native) = native_execution {
+        native
+            .capture_policy(&mut session, &job.schedule_name, &resolved)
+            .map_err(|error| error.to_string())?;
+    }
+
     // Persist session and index entry.
     #[cfg(test)]
     progress.at("session_save_pending");
@@ -1006,6 +1156,10 @@ async fn run_schedule_job_with_owners(
         ctx.schedule_store
             .bind_workflow_occurrence_session(&job.schedule_id, &job.run_id, &session_id)
             .await
+    } else if native_execution.is_some() {
+        ctx.schedule_store
+            .bind_native_run_session(&job.schedule_id, &job.run_id, &session)
+            .await
     } else {
         ctx.schedule_store
             .bind_run_session(&job.schedule_id, &job.run_id, &session_id)
@@ -1017,6 +1171,11 @@ async fn run_schedule_job_with_owners(
             return Err(
                 "scheduled Workflow session correlation could not be persisted".to_string(),
             );
+        }
+        Err(error) if native_execution.is_some() => {
+            return Err(format!(
+                "native Schedule Session correlation failed: {error}"
+            ));
         }
         Err(error) => {
             tracing::warn!(
@@ -1227,91 +1386,52 @@ async fn run_schedule_job_with_owners(
         None
     };
 
-    let on_complete: SessionCompletionHook = Box::new(move |outcome, session| {
-        Box::pin(async move {
-            let _ordinary_run = ordinary_run;
-            let terminal_status = if outcome.cancelled {
-                session.add_message(Message::assistant("Scheduled run cancelled.", None));
-                tracing::info!(
-                    "[schedule:{}][run:{}][session:{}] scheduled run cancelled",
-                    schedule_id_for_state,
-                    run_id_for_state,
-                    log_session_id
-                );
-                ScheduleRunStatus::Cancelled
-            } else if outcome.success {
-                tracing::info!(
-                    "[schedule:{}][run:{}][session:{}] scheduled run completed",
-                    schedule_id_for_state,
-                    run_id_for_state,
-                    log_session_id
-                );
-                ScheduleRunStatus::Success
-            } else {
-                let detail = outcome.error.as_deref().unwrap_or("unknown error");
-                // Persist a visible failure marker so the user can open the
-                // scheduled session and understand why it produced no output.
-                session.add_message(Message::assistant(
-                    format!("❌ Scheduled run failed: {detail}"),
-                    None,
-                ));
-                tracing::warn!(
-                    "[schedule:{}][run:{}][session:{}] scheduled run failed: {}",
-                    schedule_id_for_state,
-                    run_id_for_state,
-                    log_session_id,
-                    detail
-                );
-                ScheduleRunStatus::Failed
-            };
-
-            if !outcome.cancelled {
-                // Owner notification, enriched with the schedule's name and the
-                // final assistant message (see `notify_schedule_run_outcome`'s
-                // doc comment for why this can never double-fire alongside the
-                // always-on relay's generic classification of the same run's
-                // raw `AgentEvent::Complete`/`Error`). Placed AFTER the failure
-                // marker above is appended to `session.messages`, so a failed
-                // run's body is that marker's text via `final_assistant_excerpt`.
-                let notify_title = schedule_run_title(&schedule_name_for_notify, outcome.success);
-                let notify_body = final_assistant_excerpt(&session.messages).unwrap_or_else(|| {
-                    if outcome.success {
-                        "Run completed.".to_string()
-                    } else {
-                        format!(
-                            "Run failed: {}",
-                            outcome.error.as_deref().unwrap_or("unknown error")
-                        )
-                    }
-                });
-                notify_schedule_run_outcome(
+    let (on_complete, bash_resume_hook): (SessionCompletionHook, _) = if let Some(native) =
+        native_execution
+    {
+        let Some(registration) = ordinary_run else {
+            execution_reservation.abandon().await;
+            return Err("native Schedule has no exact occurrence owner".into());
+        };
+        let hook = match native.hook() {
+            Ok(hook) => hook,
+            Err(error) => {
+                execution_reservation.abandon().await;
+                return Err(error.to_string());
+            }
+        };
+        let (before, after) = native.completion_hooks(registration, hook.clone(), None);
+        if let Err(error) = execution_reservation.set_history_committed_hook(after) {
+            execution_reservation.abandon().await;
+            return Err(error.to_string());
+        }
+        (before, Some(hook as Arc<dyn bamboo_engine::BashResumeHook>))
+    } else {
+        let completion: SessionCompletionHook = Box::new(move |outcome, session| {
+            Box::pin(async move {
+                let _ordinary_run = ordinary_run;
+                let status = stage_ordinary_schedule_outcome(session, &outcome);
+                notify_ordinary_schedule_outcome(
                     &notification_relay_for_hook,
-                    &log_session_id,
-                    outcome.success,
-                    notify_title,
-                    notify_body,
+                    &schedule_name_for_notify,
+                    &session.id,
+                    status,
+                    final_assistant_excerpt(&session.messages),
                 )
                 .await;
-            }
-
-            if let Err(error) = schedule_store
-                .mark_run_terminal(
-                    &schedule_id_for_state,
-                    &run_id_for_state,
-                    terminal_status,
-                    None,
-                )
-                .await
-            {
-                tracing::warn!(
-                    "failed to mark schedule run terminal state for {} / {}: {}",
-                    schedule_id_for_state,
-                    run_id_for_state,
-                    error
-                );
-            }
-        })
-    });
+                if let Err(error) = schedule_store
+                    .mark_run_terminal(&schedule_id_for_state, &run_id_for_state, status, None)
+                    .await
+                {
+                    tracing::warn!(
+                        schedule_id = %schedule_id_for_state, run_id = %run_id_for_state,
+                        session_id = %log_session_id, %error, "failed to publish schedule outcome"
+                    );
+                }
+            })
+        });
+        (completion, None)
+    };
 
     let agent = match resolved.model_gold_resolver.clone() {
         Some(policy) => Arc::new(ctx.agent.with_composed_gold_target_resolver(policy)),
@@ -1342,20 +1462,7 @@ async fn run_schedule_job_with_owners(
         // Guardian review is not wired into the schedule path for now.
         guardian_config: None,
         guardian_spawner: None,
-        // No bash self-resume hook on the schedule path: the end-of-turn bash
-        // suspend gate is therefore inert here (it requires a wired hook).
-        // Because the loop can't resume a backgrounded shell, the Bash tool's
-        // auto path detects this (can_async_resume == false, derived from
-        // hook+persistence) and stays purely synchronous — a long command on
-        // the default path blocks to its timeout rather than promoting to an
-        // orphaned background shell whose output this loop could never await
-        // (issue #84, phase 2d). An explicitly backgrounded shell
-        // (`run_in_background: true`) still runs detached and stays readable via
-        // BashOutput; no strand can occur because the gate refuses to suspend
-        // without the hook.
-        bash_resume_hook: None,
-        // Hook-less loop: no suspend/resume machinery, so stay push-free too
-        // (consistent with `can_async_resume: false` on this path).
+        bash_resume_hook,
         bash_completion_sink: None,
         app_data_dir: ctx.app_data_dir.clone(),
         // Scheduled runs have no per-request override channel; the
@@ -2546,6 +2653,7 @@ budgets:
             state.schedule_manager = Arc::new(ScheduleManager::new_with_shutdown(
                 schedule,
                 state.mcp_proxy_shutdown.clone(),
+                None,
             ));
         }
         (dir, web::Data::new(state), provider, tools)

@@ -1235,6 +1235,7 @@ impl AppState {
             project_store.clone(),
             workspace_resolver.clone(),
             workflow_runs.clone(),
+            Some(child_completion_coordinator.clone()),
             mcp_proxy_shutdown.clone(),
         );
 

@@ -817,7 +817,11 @@ async fn execute_tool_call_only_with_execution_name_inner(
         // 2d). On hook-less paths (e.g. the schedule loop) this is false, so the
         // auto path stays synchronous and never orphans a promoted shell.
         bamboo_agent_core::tools::suspension_allowed()
-            && ctx.config.bash_resume_hook.is_some()
+            && ctx
+                .config
+                .bash_resume_hook
+                .as_ref()
+                .is_some_and(|hook| hook.supports_legacy_bash())
             && ctx.config.persistence.is_some(),
         // Loop-facing background-Bash completion sink (issue #84 Phase 2b
         // follow-up). Threaded from the loop config so the Bash tool can push a

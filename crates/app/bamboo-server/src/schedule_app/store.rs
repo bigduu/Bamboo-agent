@@ -683,6 +683,7 @@ fn make_queued_run_record(
         status: ScheduleRunStatus::Queued,
         outcome_reason: None,
         session_id: None,
+        session_created_at: None,
         workflow_run_id: None,
         dispatch_lag_ms: None,
         execution_duration_ms: None,
@@ -714,6 +715,7 @@ fn make_fallback_run_record(
         status,
         outcome_reason: None,
         session_id: None,
+        session_created_at: None,
         workflow_run_id: None,
         dispatch_lag_ms: None,
         execution_duration_ms: None,
@@ -916,17 +918,17 @@ impl ScheduleStore {
         Ok(out)
     }
 
-    async fn update_index_after_persistence(
+    async fn update_index_after_persistence<T>(
         &self,
-        update: impl FnOnce(&mut SchedulesIndex) -> io::Result<()>,
-    ) -> io::Result<()> {
+        update: impl FnOnce(&mut SchedulesIndex) -> io::Result<T>,
+    ) -> io::Result<T> {
         let _guard = self.write_lock.lock().await;
         let mut index = self.index.write().await;
         let mut updated = index.clone();
-        update(&mut updated)?;
+        let result = update(&mut updated)?;
         self.persist_updated_index(&mut updated).await?;
         *index = updated;
-        Ok(())
+        Ok(result)
     }
 
     async fn persist_updated_index(&self, index: &mut SchedulesIndex) -> io::Result<()> {
@@ -2025,6 +2027,76 @@ impl ScheduleStore {
         .await
     }
 
+    pub(super) async fn bind_native_run_session(
+        &self,
+        schedule_id: &str,
+        run_id: &str,
+        session: &bamboo_domain::Session,
+    ) -> io::Result<()> {
+        self.update_index_after_persistence(|index| {
+            let record = index
+                .run_records
+                .get_mut(run_id)
+                .filter(|record| {
+                    record.schedule_id == schedule_id
+                        && record.status == ScheduleRunStatus::Running
+                        && record.session_id.is_none()
+                        && record.workflow_run_id.is_none()
+                })
+                .ok_or_else(|| {
+                    other_io_error("unbound native Schedule occurrence is unavailable")
+                })?;
+            record.session_id = Some(session.id.clone());
+            record.session_created_at = Some(session.created_at);
+            Ok(())
+        })
+        .await
+    }
+
+    pub(super) async fn list_running_native_occurrences(&self) -> Vec<ScheduleRunRecord> {
+        self.index
+            .read()
+            .await
+            .run_records
+            .values()
+            .filter(|record| {
+                record.status == ScheduleRunStatus::Running
+                    && record.session_created_at.is_some()
+                    && record.workflow_run_id.is_none()
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub(super) async fn finish_native_occurrence(
+        &self,
+        schedule_id: &str,
+        run_id: &str,
+        session: &bamboo_domain::Session,
+        status: ScheduleRunStatus,
+        outcome_reason: Option<String>,
+    ) -> io::Result<bool> {
+        self.update_index_after_persistence(|index| {
+            let Some(record) = index.run_records.get_mut(run_id).filter(|record| {
+                record.schedule_id == schedule_id
+                    && record.status == ScheduleRunStatus::Running
+                    && record.session_id.as_deref() == Some(session.id.as_str())
+                    && record.session_created_at == Some(session.created_at)
+                    && record.workflow_run_id.is_none()
+            }) else {
+                return Ok(false);
+            };
+            let now = Utc::now();
+            if let Some(entry) = index.schedules.get_mut(schedule_id) {
+                apply_terminal_run_status(entry, status, now)?;
+                entry.updated_at = now;
+            }
+            update_run_record_terminal(record, status, now, outcome_reason, None);
+            Ok(true)
+        })
+        .await
+    }
+
     pub async fn mark_run_terminal(
         &self,
         schedule_id: &str,
@@ -2191,6 +2263,7 @@ mod tests {
             status,
             outcome_reason: None,
             session_id: None,
+            session_created_at: None,
             workflow_run_id: None,
             dispatch_lag_ms: None,
             execution_duration_ms: None,

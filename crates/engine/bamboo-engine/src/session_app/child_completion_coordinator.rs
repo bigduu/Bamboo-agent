@@ -917,6 +917,27 @@ pub type ReservedRootExecutionAdapter = Arc<
         + Sync,
 >;
 
+/// Capture the Host's execution surface for one reserved Root shell continuation.
+pub struct RootShellResume {
+    pub agent: Arc<Agent>,
+    pub tools: Arc<dyn ToolExecutor>,
+    pub provider: Result<crate::model_config_helper::ResolvedPrimaryModel, String>,
+    pub gold_config: Option<crate::runtime::config::GoldConfig>,
+    pub bash_resume_hook: Arc<dyn BashResumeHook>,
+    pub on_complete: SessionCompletionHook,
+    pub on_history_committed: crate::execution::agent_spawn::SessionHistoryCommittedHook,
+}
+
+pub type RootShellResumeResolver = Arc<
+    dyn for<'a> Fn(
+            &'a Session,
+            &'a str,
+        )
+            -> futures::future::BoxFuture<'a, std::io::Result<Option<RootShellResume>>>
+        + Send
+        + Sync,
+>;
+
 /// The CLI owns this binding while its original invocation is active.
 pub struct HeadlessRunDeadlineBinding {
     session_id: String,
@@ -942,6 +963,7 @@ pub struct ChildCompletionCoordinator {
     ticket_draft_publisher:
         Option<Weak<dyn super::child_session::ticket_creator::TicketDraftPublisher>>,
     reserved_root_adapter: Arc<StdRwLock<Option<ReservedRootExecutionAdapter>>>,
+    root_shell_resume_resolver: Arc<OnceLock<RootShellResumeResolver>>,
     /// Late-bound guardian reviewer spawner, set post-construction by the server
     /// (mirrors `root_tools`). Re-injected into resumed runs so a guardian's
     /// reject→fix verdict can be re-reviewed across the suspend/resume boundary.
@@ -998,6 +1020,7 @@ impl ChildCompletionCoordinator {
             root_tools: Arc::new(RwLock::new(None)),
             ticket_draft_publisher: None,
             reserved_root_adapter: Arc::new(StdRwLock::new(None)),
+            root_shell_resume_resolver: Arc::default(),
             guardian_spawner: Arc::new(RwLock::new(None)),
             spawn_scheduler: Arc::new(RwLock::new(Weak::new())),
             headless_run_deadline: Arc::new(parking_lot::Mutex::new(Weak::new())),
@@ -1035,6 +1058,10 @@ impl ChildCompletionCoordinator {
 
     /// Register a host producer at the existing genuine reserved Root seam.
     /// This is optional; independent workers and embeddings retain None.
+    pub fn set_root_shell_resume_resolver(&self, resolver: RootShellResumeResolver) {
+        assert!(self.root_shell_resume_resolver.set(resolver).is_ok());
+    }
+
     pub fn set_reserved_root_execution_adapter(&self, adapter: ReservedRootExecutionAdapter) {
         *self
             .reserved_root_adapter
@@ -2731,6 +2758,33 @@ impl ChildCompletionCoordinator {
             )
         });
 
+        let notice = startup_message.as_ref().or_else(|| session.messages.last());
+        let shell_resume = if session.kind == SessionKind::Root
+            && from_config
+            && paced_loop_turn.is_none()
+            && execution_reservation.root_actor_writer().is_some()
+            && notice.is_some_and(|message| {
+                bamboo_domain::session::is_system_resume_message(message)
+                    && message.metadata.as_ref().is_some_and(|metadata| {
+                        metadata[RUNTIME_RESUME_MESSAGE_KIND_KEY] == BASH_COMPLETION_RESUME_KIND
+                    })
+            }) {
+            if let Some(resolve) = self.root_shell_resume_resolver.get() {
+                match resolve(&session, execution_reservation.run_id()).await {
+                    Ok(resume) => resume,
+                    Err(error) => {
+                        tracing::warn!(%session_id, %error, "reserved Root shell resume rejected");
+                        execution_reservation.abandon().await;
+                        return;
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let Some(root_tools) = self.root_tools.read().await.clone() else {
             tracing::error!(%session_id, "cannot resume parent after child completion: root tool surface is not initialized");
             return;
@@ -2741,7 +2795,9 @@ impl ChildCompletionCoordinator {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let (agent, root_tools) = if let Some(adapter) = adapter {
+        let (agent, root_tools) = if let Some(resume) = shell_resume.as_ref() {
+            (resume.agent.clone(), resume.tools.clone())
+        } else if let Some(adapter) = adapter {
             // A registered Root producer freezes its finite Source here.
             // Resolve the existing execution context first, while the exact
             // Actor reservation is held. Otherwise an initially unassigned
@@ -2779,83 +2835,118 @@ impl ChildCompletionCoordinator {
 
         let config_snapshot = self.config.read().await.clone();
         let model = session.model.clone();
-        let session_model_ref = session_effective_model_ref(&session);
-        let requested_provider = session_model_ref
-            .as_ref()
-            .map(|model_ref| model_ref.provider.as_str())
-            .unwrap_or(config.provider_name.as_str());
-        let resolved_provider_name = match resolve_provider_routing_key(
-            &config_snapshot,
-            requested_provider,
-            &self.provider_registry,
-        ) {
-            Ok(provider) => provider,
-            Err(error) => {
-                tracing::error!(
-                    session_id = %session_id,
-                    provider = requested_provider,
-                    %error,
-                    "child-completion resume provider is unavailable; refusing to fall back"
-                );
-                execution_reservation.abandon().await;
-                return;
-            }
-        };
-        let (selected_provider, managed_origin) = if let Some(mut model_ref) = session_model_ref {
-            model_ref.provider = resolved_provider_name.clone();
-            persist_model_ref(&mut session, &model_ref);
-            match self.provider_router.route_with_origin(&model_ref) {
-                Ok(selection) => selection,
-                Err(error) => {
-                    tracing::error!(
-                        session_id = %session_id,
-                        provider = %model_ref.provider,
-                        model = %model_ref.model,
-                        %error,
-                        "child-completion resume provider routing failed closed"
-                    );
-                    execution_reservation.abandon().await;
-                    return;
+        let (resolved_provider_name, selected_provider, managed_origin) = if let Some(resume) =
+            shell_resume.as_ref()
+        {
+            match resume.provider.as_ref() {
+                Ok(provider) => (
+                    provider.target.provider.clone(),
+                    Some(provider.provider.clone()),
+                    provider.managed_origin.clone(),
+                ),
+                Err(reason) => {
+                    if let Err(error) = execution_reservation.reject_startup(
+                        bamboo_agent_core::AgentError::LLMNonRetryable(reason.clone()),
+                    ) {
+                        tracing::warn!(%session_id, %error, "native Schedule startup rejection lost its Root Actor");
+                        execution_reservation.abandon().await;
+                        return;
+                    }
+                    let provider_name = session_effective_model_ref(&session)
+                        .map(|target| target.provider)
+                        .unwrap_or_else(|| config.provider_name.clone());
+                    (provider_name, None, None)
                 }
             }
         } else {
-            match self
-                .provider_registry
-                .get_with_origin(&resolved_provider_name)
-            {
-                Some(selection) => selection,
-                None => {
+            let session_model_ref = session_effective_model_ref(&session);
+            let requested_provider = session_model_ref
+                .as_ref()
+                .map(|model_ref| model_ref.provider.as_str())
+                .unwrap_or(config.provider_name.as_str());
+            let resolved_provider_name = match resolve_provider_routing_key(
+                &config_snapshot,
+                requested_provider,
+                &self.provider_registry,
+            ) {
+                Ok(provider) => provider,
+                Err(error) => {
                     tracing::error!(
                         session_id = %session_id,
-                        provider = %resolved_provider_name,
-                        "child-completion resume provider disappeared after resolution; refusing to fall back"
+                        provider = requested_provider,
+                        %error,
+                        "child-completion resume provider is unavailable; refusing to fall back"
                     );
                     execution_reservation.abandon().await;
                     return;
                 }
-            }
+            };
+            let (selected_provider, managed_origin) = if let Some(mut model_ref) = session_model_ref
+            {
+                model_ref.provider = resolved_provider_name.clone();
+                persist_model_ref(&mut session, &model_ref);
+                match self.provider_router.route_with_origin(&model_ref) {
+                    Ok(selection) => selection,
+                    Err(error) => {
+                        tracing::error!(
+                            session_id = %session_id,
+                            provider = %model_ref.provider,
+                            model = %model_ref.model,
+                            %error,
+                            "child-completion resume provider routing failed closed"
+                        );
+                        execution_reservation.abandon().await;
+                        return;
+                    }
+                }
+            } else {
+                match self
+                    .provider_registry
+                    .get_with_origin(&resolved_provider_name)
+                {
+                    Some(selection) => selection,
+                    None => {
+                        tracing::error!(
+                            session_id = %session_id,
+                            provider = %resolved_provider_name,
+                            "child-completion resume provider disappeared after resolution; refusing to fall back"
+                        );
+                        execution_reservation.abandon().await;
+                        return;
+                    }
+                }
+            };
+            (
+                resolved_provider_name,
+                Some(selected_provider),
+                managed_origin,
+            )
         };
-        let legacy_vision_provider_source =
+        let legacy_vision_provider_source = selected_provider.as_ref().and_then(|provider| {
             bamboo_llm::provider_registry::LegacyVisionProviderSource::capture(
                 &config_snapshot,
                 &resolved_provider_name,
-                selected_provider.clone(),
+                provider.clone(),
                 managed_origin.clone(),
             )
             .ok()
-            .map(Arc::new);
-        let agent = match make_child_resume_gold_resolver(
-            self.config.clone(),
-            resolved_provider_name.clone(),
-            selected_provider.clone(),
-            managed_origin,
-        ) {
-            Some(resolver) => Arc::new(
-                agent.with_child_resume_gold_target_resolver(selected_provider.clone(), resolver),
-            ),
+            .map(Arc::new)
+        });
+        let agent = match selected_provider.as_ref().and_then(|provider| {
+            make_child_resume_gold_resolver(
+                self.config.clone(),
+                resolved_provider_name.clone(),
+                provider.clone(),
+                managed_origin,
+            )
+            .map(|resolver| (provider, resolver))
+        }) {
+            Some((provider, resolver)) => {
+                Arc::new(agent.with_child_resume_gold_target_resolver(provider.clone(), resolver))
+            }
             None => agent,
         };
-        let agent = if from_config {
+        let agent = if from_config && shell_resume.is_none() {
             Arc::new(agent.with_config_derived_image_fallback())
         } else {
             agent
@@ -2879,14 +2970,19 @@ impl ChildCompletionCoordinator {
             .get("reasoning_effort_source")
             .cloned()
             .unwrap_or_default();
-        let gold_config = resolve_gold_config(
-            &config_snapshot,
-            session
-                .metadata
-                .get(GOLD_CONFIG_METADATA_KEY)
-                .map(String::as_str),
-        )
-        .or(config.gold_config.clone());
+        let gold_config = shell_resume.as_ref().map_or_else(
+            || {
+                resolve_gold_config(
+                    &config_snapshot,
+                    session
+                        .metadata
+                        .get(GOLD_CONFIG_METADATA_KEY)
+                        .map(String::as_str),
+                )
+                .or(config.gold_config.clone())
+            },
+            |resume| resume.gold_config.clone(),
+        );
 
         let (mpsc_tx, _forwarder, mut history_commit_barrier) =
             crate::execution::create_event_forwarder_with_root_actor(
@@ -2897,7 +2993,8 @@ impl ChildCompletionCoordinator {
                 self.account_feed_inbox.clone(),
                 root_publication,
             );
-        let title_context = if session.kind == SessionKind::Root
+        let title_context = if shell_resume.is_none()
+            && session.kind == SessionKind::Root
             && session.authority_identity.is_ordinary()
             && !session.title_generated
             && !crate::ticket_runtime::is_managed_work_root(&session)
@@ -2959,13 +3056,13 @@ impl ChildCompletionCoordinator {
 
         consume_pending_clarification_resume(&mut session);
         execution_reservation.set_run_deadline(self.headless_run_deadline_for(&session_id));
-        let execution = SessionExecutionArgs {
+        let mut execution = SessionExecutionArgs {
             agent,
             session_id,
             session,
             execution_reservation,
             tools_override: Some(root_tools),
-            provider_override: Some(selected_provider),
+            provider_override: selected_provider,
             model_roster,
             reasoning_effort,
             reasoning_effort_source,
@@ -3005,6 +3102,25 @@ impl ChildCompletionCoordinator {
             // in turn (issue #546).
             child_completion_handler: Some(Arc::new(self.clone())),
         };
+        if let Some(resume) = shell_resume {
+            execution.bash_resume_hook = Some(resume.bash_resume_hook);
+            execution.bash_completion_sink = None;
+            execution.disabled_tools = None;
+            execution.disabled_skill_ids = None;
+            execution.image_fallback = None;
+            execution.guardian_config = None;
+            execution.guardian_spawner = None;
+            execution.child_completion_handler = None;
+            execution.on_complete = Some(resume.on_complete);
+            if let Err(error) = execution
+                .execution_reservation
+                .set_history_committed_hook(resume.on_history_committed)
+            {
+                tracing::warn!(session_id = %execution.session_id, %error, "native Schedule finalization lost its Root Actor");
+                execution.execution_reservation.abandon().await;
+                return;
+            }
+        }
         spawn_session_execution_with_title_generation(
             execution,
             None,
