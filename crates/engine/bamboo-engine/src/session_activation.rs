@@ -522,6 +522,20 @@ impl ExpectedRunDeliveryGuard {
     }
 }
 
+enum ActivationSpawnerBinding {
+    Owned(Arc<dyn SessionActivationSpawner>),
+    Host(Weak<dyn SessionActivationSpawner>),
+}
+
+impl ActivationSpawnerBinding {
+    fn acquire(&self) -> Option<Arc<dyn SessionActivationSpawner>> {
+        match self {
+            Self::Owned(spawner) => Some(spawner.clone()),
+            Self::Host(spawner) => spawner.upgrade(),
+        }
+    }
+}
+
 /// One router per owning runtime/AppState. All keys are logical Session ids.
 #[derive(Clone, Default)]
 pub struct SessionActivationRouter {
@@ -532,7 +546,7 @@ pub struct SessionActivationRouter {
     /// Live operations for one logical target share a fence. Weak entries are
     /// pruned on access; idle/deleted targets retain no separate lock state.
     publication_fences: TargetPublicationFences,
-    spawner: Arc<RwLock<Option<Arc<dyn SessionActivationSpawner>>>>,
+    spawner: Arc<RwLock<Option<ActivationSpawnerBinding>>>,
     inbox: Arc<StdRwLock<Option<Arc<dyn SessionInboxPort>>>>,
     #[cfg(test)]
     terminal_inspection_pause: Arc<Mutex<Option<TerminalInspectionPause>>>,
@@ -1356,7 +1370,13 @@ impl SessionActivationRouter {
     /// Late-bind the real server/SDK reservation adapter after its dependency
     /// graph has been assembled.
     pub async fn set_spawner(&self, spawner: Arc<dyn SessionActivationSpawner>) {
-        *self.spawner.write().await = Some(spawner);
+        *self.spawner.write().await = Some(ActivationSpawnerBinding::Owned(spawner));
+    }
+
+    /// The Host already owns its coordinator, which in turn uses this router.
+    /// Each admitted activation holds the coordinator through its handoff.
+    pub async fn set_host_spawner(&self, spawner: Weak<dyn SessionActivationSpawner>) {
+        *self.spawner.write().await = Some(ActivationSpawnerBinding::Host(spawner));
     }
 
     /// Snapshot the current logical run, including its terminal handoff.
@@ -2342,7 +2362,13 @@ impl SessionActivationRouter {
             reservation_token,
             recover_on_drop,
         );
-        let Some(spawner) = self.spawner.read().await.clone() else {
+        let spawner = self
+            .spawner
+            .read()
+            .await
+            .as_ref()
+            .and_then(ActivationSpawnerBinding::acquire);
+        let Some(spawner) = spawner else {
             let mut states = self.states.lock().await;
             if let Some(state) = states.get_mut(target_session_id) {
                 release_activation_token(state, reservation_token);
@@ -3398,6 +3424,37 @@ mod tests {
             entered: None,
             release: None,
         })
+    }
+
+    #[tokio::test]
+    async fn host_spawner_lives_through_an_admitted_activation() {
+        let router = SessionActivationRouter::new();
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Notify::new());
+        let launches = Arc::new(AtomicUsize::new(0));
+        let host = Arc::new(RecordingSpawner {
+            reservations: AtomicUsize::new(0),
+            launches: launches.clone(),
+            entered: Some(entered.clone()),
+            release: Some(release.clone()),
+        });
+        let spawner = Arc::downgrade(&host);
+        router.set_host_spawner(spawner.clone()).await;
+        let activation = {
+            let router = router.clone();
+            tokio::spawn(async move { router.request_activation("active", 1).await })
+        };
+        entered.wait().await;
+        drop(host);
+        assert!(spawner.upgrade().is_some());
+        release.notify_one();
+        assert_eq!(
+            activation.await.unwrap().unwrap(),
+            SessionActivationDisposition::ActivationReserved
+        );
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+        assert!(spawner.upgrade().is_none());
+        assert!(router.request_activation("new", 1).await.is_err());
     }
 
     #[tokio::test]

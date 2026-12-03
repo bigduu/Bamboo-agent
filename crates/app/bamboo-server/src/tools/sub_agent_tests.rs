@@ -798,7 +798,7 @@ async fn build_test_harness_with_hook(
         storage: storage.clone(),
         persistence,
         session_messenger: Some(session_messenger),
-        scheduler,
+        scheduler: super::child_session_adapter::SchedulerBinding::Standalone(scheduler),
         sessions_cache,
         agent_runners: agent_runners.clone(),
         session_event_senders,
@@ -5411,6 +5411,8 @@ async fn queued_child_update_waits_for_launch_fence_and_rejects_assignment_chang
     let launch_guard = harness
         .adapter
         .scheduler
+        .acquire()
+        .unwrap()
         .lock_child_launch(&harness.child_session_id)
         .await;
     let mut update = Box::pin(child_session::update_child_action(
@@ -6751,7 +6753,7 @@ async fn startup_recovers_only_matching_pending_auto_run_intents() {
         reopened_store,
         reopened_storage.clone(),
         Arc::new(bamboo_storage::LockedSessionStore::new(reopened_storage)),
-        harness.adapter.scheduler.clone(),
+        harness.adapter.scheduler.acquire().unwrap(),
         harness.adapter.sessions_cache.clone(),
         harness.agent_runners.clone(),
         harness.adapter.session_event_senders.clone(),
