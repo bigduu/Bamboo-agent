@@ -106,6 +106,12 @@ pub use token_budget::WorkTokenBudgetSetup;
 mod tests;
 
 impl TicketApplication {
+    fn project_work_host(&self) -> Result<&managed_work::ManagedWorkHost> {
+        self.managed_work_host
+            .get()
+            .ok_or_else(|| Error::AuthorityUnavailable("Project Work Host is unavailable".into()))
+    }
+
     pub async fn open(root: &Path, storage: Arc<dyn Storage>, config: Arc<RwLock<Config>>) -> Self {
         let opened = Self::open_scope(root, storage.as_ref(), &config)
             .await

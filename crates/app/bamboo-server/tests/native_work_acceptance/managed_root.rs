@@ -1269,12 +1269,19 @@ async fn project_work_dispatch_after_restart(setup: ProjectWorktreeSetup) {
     let discover_worktree = setup != ProjectWorktreeSetup::Registered;
     let foreign_project = path.join("project-folder-other");
     let foreign = foreign_project.join("foreign");
+    let overlapping_project = container.join("restored-other");
+    let overlapping_worktree = overlapping_project.join("overlapping-worktree");
     let second = container.join("another-worktree");
     let detached = container.join("detached-worktree");
     if setup == ProjectWorktreeSetup::MultipleDiscovered {
         std::fs::create_dir(&foreign_project).unwrap();
+        std::fs::create_dir(&overlapping_project).unwrap();
         let repo = Path::new(&workspace.repo);
-        for (checkout, branch) in [(&second, "another"), (&foreign, "foreign")] {
+        for (checkout, branch) in [
+            (&second, "another"),
+            (&foreign, "foreign"),
+            (&overlapping_worktree, "overlapping"),
+        ] {
             native_work::git(
                 repo,
                 &["worktree", "add", "-b", branch, checkout.to_str().unwrap()],
@@ -1313,6 +1320,28 @@ async fn project_work_dispatch_after_restart(setup: ProjectWorktreeSetup) {
     let source_pins = BTreeMap::from([("installation-requirements".into(), "revision-1".into())]);
     let (project_id, manager_id, work_id) = {
         let state = web::Data::new(Box::pin(host(&path, provider.clone())).await);
+        let other = if setup == ProjectWorktreeSetup::MultipleDiscovered {
+            let other = state
+                .project_store
+                .create_with_project_path(
+                    "Other Project",
+                    None,
+                    overlapping_project.to_str().unwrap(),
+                    vec![],
+                )
+                .unwrap();
+            state
+                .project_store
+                .update_with_project_path(
+                    &other.id,
+                    other.revision,
+                    foreign_project.to_str().unwrap(),
+                    |_| Ok(()),
+                )
+                .unwrap()
+        } else {
+            state.project_store.create("Other Project", None).unwrap()
+        };
         let project = state
             .project_store
             .create_with_project_path(
@@ -1442,19 +1471,6 @@ async fn project_work_dispatch_after_restart(setup: ProjectWorktreeSetup) {
             StatusCode::OK
         );
         let manager_id = manager["session_id"].as_str().unwrap().to_owned();
-        let other = if setup == ProjectWorktreeSetup::MultipleDiscovered {
-            state
-                .project_store
-                .create_with_project_path(
-                    "Other Project",
-                    None,
-                    foreign_project.to_str().unwrap(),
-                    vec![],
-                )
-                .unwrap()
-        } else {
-            state.project_store.create("Other Project", None).unwrap()
-        };
         let manager_session = state
             .storage
             .load_root_authority(&manager_id)
@@ -1478,6 +1494,21 @@ async fn project_work_dispatch_after_restart(setup: ProjectWorktreeSetup) {
         }
         drop(app);
         state.shutdown().await;
+        if setup == ProjectWorktreeSetup::MultipleDiscovered {
+            // The supported backup recovery path can restore the old nested root
+            // after another Project has registered the outer directory.
+            std::fs::write(state.project_store.paths().manifest_path(&other.id), b"{").unwrap();
+            let restored = state.project_store.get(&other.id).unwrap();
+            assert_eq!(
+                restored.project_path.as_deref(),
+                overlapping_project.to_str()
+            );
+            let error = state
+                .project_store
+                .find_workspace_owner_for_path(overlapping_worktree.to_str().unwrap())
+                .unwrap_err();
+            assert!(error.to_string().contains("multiple project bindings"));
+        }
         (project.id, manager_id, work_id)
     };
     let state = web::Data::new(Box::pin(host(&path, provider.clone())).await);
@@ -1548,6 +1579,7 @@ async fn project_work_dispatch_after_restart(setup: ProjectWorktreeSetup) {
             json!(project_path),
             json!(workspace.repo),
             json!(foreign),
+            json!(overlapping_worktree),
             json!(detached),
         ];
         #[cfg(unix)]

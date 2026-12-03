@@ -9,6 +9,7 @@ use bamboo_domain::{
 use bamboo_engine::session_app::session_create::{
     build_new_session, CreateSessionConfig, CreateSessionInput,
 };
+use bamboo_projects::ProjectStore;
 use serde::{Deserialize, Serialize};
 
 mod sessions;
@@ -255,9 +256,7 @@ impl TicketApplication {
         caller: &SessionCallerReference,
         request: SupervisorProjectRequest,
     ) -> Result<Value> {
-        let host = self.managed_work_host.get().ok_or_else(|| {
-            Error::AuthorityUnavailable("Project Work Host is unavailable".into())
-        })?;
+        let host = self.project_work_host()?;
         let current = host
             .creator
             .check_original_caller(caller)
@@ -426,8 +425,10 @@ impl TicketApplication {
                 }))
             }
             ManagerRequest::ListWorktrees { offset, limit } => {
+                let projects = Arc::clone(&self.project_work_host()?.creator.projects);
                 tokio::task::spawn_blocking(move || {
-                    let candidates = dispatch_worktrees(&project, None);
+                    let candidates = dispatch_worktrees(&projects, &project, None)
+                        .map_err(|error| Error::AuthorityUnavailable(error.to_string()))?;
                     let offset = offset.unwrap_or_default();
                     let limit = limit.unwrap_or(20).clamp(1, 20);
                     let next_offset = offset.saturating_add(limit);
@@ -446,14 +447,14 @@ impl TicketApplication {
                             })
                         })
                         .collect::<Vec<_>>();
-                    json!({
+                    Ok(json!({
                         "worktrees": worktrees,
                         "next_offset": (next_offset < total).then_some(next_offset),
                         "inventory_incomplete": candidates.incomplete,
-                    })
+                    }))
                 })
                 .await
-                .map_err(|error| Error::AuthorityUnavailable(error.to_string()))
+                .map_err(|error| Error::AuthorityUnavailable(error.to_string()))?
             }
             ManagerRequest::ListSessions {
                 query,
@@ -498,11 +499,13 @@ impl TicketApplication {
     }
 }
 
-pub(super) fn selected_workspace(
+fn selected_workspace(
+    projects: &ProjectStore,
     project: &ProjectManifest,
     requested: Option<&str>,
 ) -> Result<(WorkspaceBinding, ExecutionWorkspace)> {
-    let candidates = dispatch_worktrees(project, requested);
+    let candidates = dispatch_worktrees(projects, project, requested)
+        .map_err(|error| Error::AuthorityUnavailable(error.to_string()))?;
     let count = candidates.worktrees.len();
     let mut worktrees = candidates.worktrees.into_iter();
     if let Some(tree) = worktrees.next() {
@@ -656,10 +659,11 @@ impl TicketApplication {
             _ => {}
         }
 
+        let projects = Arc::clone(&self.project_work_host()?.creator.projects);
         let workspace_project = project.clone();
         let selection = requested_worktree.map(str::to_owned);
         let (binding, workspace) = tokio::task::spawn_blocking(move || {
-            selected_workspace(&workspace_project, selection.as_deref())
+            selected_workspace(&projects, &workspace_project, selection.as_deref())
         })
         .await
         .map_err(|error| Error::AuthorityUnavailable(error.to_string()))??;

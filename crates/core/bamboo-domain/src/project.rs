@@ -347,6 +347,11 @@ impl ProjectManifest {
         )
     }
 
+    /// Test a canonical path against this Project's declared workspace roots.
+    pub fn contains_workspace_path(&self, path: &std::path::Path) -> bool {
+        self.workspace_roots().any(|root| path.starts_with(root))
+    }
+
     pub fn workspace_count(&self) -> usize {
         usize::from(self.project_path.is_some()) + self.workspace_bindings.len()
     }

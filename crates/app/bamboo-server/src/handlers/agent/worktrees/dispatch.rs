@@ -1,5 +1,6 @@
 use super::git;
-use bamboo_domain::ProjectManifest;
+use bamboo_domain::{ProjectManifest, ProjectStatus};
+use bamboo_projects::{ProjectStore, ProjectStoreResult};
 use std::{
     collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
@@ -14,27 +15,42 @@ pub(crate) struct DispatchWorktrees {
 /// Use the same bounded Git discovery as worktree management. When an exact
 /// path is requested, probe just that repository and verify its native entry.
 pub(crate) fn dispatch_worktrees(
+    projects: &ProjectStore,
     project: &ProjectManifest,
     requested: Option<&str>,
-) -> DispatchWorktrees {
+) -> ProjectStoreResult<DispatchWorktrees> {
+    let registry = projects.list()?;
+    let is_owned = |path: &Path| {
+        let mut owners = registry
+            .iter()
+            .filter(|project| project.contains_workspace_path(path));
+        owners
+            .next()
+            .is_some_and(|owner| owner.id == project.id && owner.status == ProjectStatus::Active)
+            && owners.next().is_none()
+    };
+    let eligible_checkout =
+        |path: &Path| owned_checkout(path, project, requested).filter(|path| is_owned(path));
     let deadline = Instant::now() + git::inventory_budget();
-    let roots = project.workspace_roots().map(Path::new).collect::<Vec<_>>();
     let mut incomplete = false;
     let sources = if let Some(requested) = requested {
         let path = Path::new(requested);
-        if roots.iter().any(|root| path.starts_with(root)) {
-            owned_checkout(path, &roots, Some(requested))
-                .into_iter()
-                .collect()
+        if project.contains_workspace_path(path) {
+            eligible_checkout(path).into_iter().collect()
         } else {
             Vec::new()
         }
     } else {
         let mut sources = Vec::new();
-        for root in &roots {
-            let discovery = git::discover_until(root, deadline);
+        for root in project.workspace_roots() {
+            let discovery = git::discover_until(Path::new(root), deadline);
             incomplete |= !discovery.diagnostics.is_empty();
-            sources.extend(discovery.repositories);
+            sources.extend(
+                discovery
+                    .repositories
+                    .into_iter()
+                    .filter(|path| is_owned(path)),
+            );
         }
         sources
     };
@@ -51,9 +67,9 @@ pub(crate) fn dispatch_worktrees(
         }
         // The native registry can include checkouts in other Projects. Limit
         // Git identity and status probes to the selected Project's paths.
-        let Ok(entries) = git::list_matching_until(&source, deadline, |path| {
-            owned_checkout(path, &roots, requested).is_some()
-        }) else {
+        let Ok(entries) =
+            git::list_matching_until(&source, deadline, |path| eligible_checkout(path).is_some())
+        else {
             incomplete = true;
             continue;
         };
@@ -61,7 +77,7 @@ pub(crate) fn dispatch_worktrees(
             if entry.prunable || entry.branch.is_none() {
                 continue;
             }
-            let Some(path) = owned_checkout(&entry.path, &roots, requested) else {
+            let Some(path) = eligible_checkout(&entry.path) else {
                 continue;
             };
             if !entry.openable {
@@ -78,19 +94,23 @@ pub(crate) fn dispatch_worktrees(
             }
         }
     }
-    DispatchWorktrees {
+    Ok(DispatchWorktrees {
         worktrees: worktrees.into_values().collect(),
         incomplete: incomplete || Instant::now() >= deadline,
-    }
+    })
 }
 
-fn owned_checkout(path: &Path, roots: &[&Path], requested: Option<&str>) -> Option<PathBuf> {
+fn owned_checkout(
+    path: &Path,
+    project: &ProjectManifest,
+    requested: Option<&str>,
+) -> Option<PathBuf> {
     if !path.is_absolute() {
         return None;
     }
     let path = path.canonicalize().ok()?;
     (requested.is_none_or(|selected| path.as_os_str() == selected)
-        && roots.iter().any(|root| path.starts_with(root))
+        && project.contains_workspace_path(&path)
         && path.to_str().is_some()
         && std::fs::symlink_metadata(path.join(".git")).is_ok_and(|entry| entry.is_file()))
     .then_some(path)
