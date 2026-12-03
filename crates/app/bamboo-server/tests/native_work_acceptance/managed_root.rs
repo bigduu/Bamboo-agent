@@ -14,6 +14,7 @@ use bamboo_engine::session_activation::{
 use bamboo_llm::{LLMError, LLMProvider, LLMRequestOptions, LLMStream};
 use bamboo_server::{tools::ToolSurface, AppState};
 use bamboo_tickets::{AssignmentState, Authority, Command, ExecutionWorkspace, TicketService};
+use std::path::Path;
 
 async fn dispatch(state: &AppState, caller: &Session, command: &Command, success: bool) -> Value {
     let args = json!({
@@ -1235,13 +1236,73 @@ async fn project_manager_reads_old_project_sessions_with_an_empty_work_board() {
 
 #[actix_web::test]
 async fn existing_project_work_survives_restart_and_dispatches_into_section() {
+    project_work_dispatch_after_restart(ProjectWorktreeSetup::Registered).await;
+}
+
+#[actix_web::test]
+async fn project_work_dispatches_to_a_git_worktree_discovered_under_its_folder() {
+    project_work_dispatch_after_restart(ProjectWorktreeSetup::SingleDiscovered).await;
+}
+
+#[actix_web::test]
+async fn project_manager_lists_choices_and_rejects_out_of_scope_checkouts() {
+    project_work_dispatch_after_restart(ProjectWorktreeSetup::MultipleDiscovered).await;
+}
+
+#[derive(PartialEq, Eq)]
+enum ProjectWorktreeSetup {
+    Registered,
+    SingleDiscovered,
+    MultipleDiscovered,
+}
+
+async fn project_work_dispatch_after_restart(setup: ProjectWorktreeSetup) {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_test_writer()
         .try_init();
     let home = tempfile::tempdir().unwrap();
     let path = home.path().canonicalize().unwrap();
-    let workspace = execution_workspace(&path);
+    let container = path.join("project-folder");
+    std::fs::create_dir(&container).unwrap();
+    let workspace = execution_workspace(&container);
+    let discover_worktree = setup != ProjectWorktreeSetup::Registered;
+    let foreign_project = path.join("project-folder-other");
+    let foreign = foreign_project.join("foreign");
+    let second = container.join("another-worktree");
+    let detached = container.join("detached-worktree");
+    if setup == ProjectWorktreeSetup::MultipleDiscovered {
+        std::fs::create_dir(&foreign_project).unwrap();
+        let repo = Path::new(&workspace.repo);
+        for (checkout, branch) in [(&second, "another"), (&foreign, "foreign")] {
+            native_work::git(
+                repo,
+                &["worktree", "add", "-b", branch, checkout.to_str().unwrap()],
+            );
+        }
+        native_work::git(
+            repo,
+            &["worktree", "add", "--detach", detached.to_str().unwrap()],
+        );
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&foreign, container.join("foreign-alias")).unwrap();
+    }
+    let project_path = if discover_worktree {
+        assert!(!container.join(".git").exists());
+        container.to_str().unwrap().to_owned()
+    } else {
+        workspace.repo.clone()
+    };
+    let worktree_binding = WorkspaceBinding {
+        path: workspace.worktree.clone(),
+        label: None,
+        git_common_dir: None,
+    };
+    let bindings = if discover_worktree {
+        Vec::new()
+    } else {
+        vec![worktree_binding]
+    };
     let (send, mut requests) = mpsc::unbounded_channel();
     let provider = Arc::new(LocalProvider {
         requests: send,
@@ -1257,12 +1318,8 @@ async fn existing_project_work_survives_restart_and_dispatches_into_section() {
             .create_with_project_path(
                 "Project Manager acceptance",
                 Some("Project description fixture for the installation project".into()),
-                workspace.repo.clone(),
-                vec![WorkspaceBinding {
-                    path: workspace.worktree.clone(),
-                    label: None,
-                    git_common_dir: None,
-                }],
+                project_path.clone(),
+                bindings,
             )
             .unwrap();
         state
@@ -1332,7 +1389,15 @@ async fn existing_project_work_survives_restart_and_dispatches_into_section() {
                         project_id: project.id.clone(),
                         project_revision: current_project.revision,
                         resource_revision: current_project.resource_revision,
-                        workspace_binding: current_project.workspace_bindings[0].clone(),
+                        workspace_binding: current_project
+                            .workspace_bindings
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| WorkspaceBinding {
+                                path: project_path.clone(),
+                                label: None,
+                                git_common_dir: None,
+                            }),
                         contract_revision: work.contract_revision,
                         contract: work.contract,
                         sources: source_pins.clone(),
@@ -1377,7 +1442,19 @@ async fn existing_project_work_survives_restart_and_dispatches_into_section() {
             StatusCode::OK
         );
         let manager_id = manager["session_id"].as_str().unwrap().to_owned();
-        let other = state.project_store.create("Other Project", None).unwrap();
+        let other = if setup == ProjectWorktreeSetup::MultipleDiscovered {
+            state
+                .project_store
+                .create_with_project_path(
+                    "Other Project",
+                    None,
+                    foreign_project.to_str().unwrap(),
+                    vec![],
+                )
+                .unwrap()
+        } else {
+            state.project_store.create("Other Project", None).unwrap()
+        };
         let manager_session = state
             .storage
             .load_root_authority(&manager_id)
@@ -1436,12 +1513,56 @@ async fn existing_project_work_survives_restart_and_dispatches_into_section() {
     .await;
     assert_eq!(view["board"]["data"]["rows"][0]["ticket"]["id"], work_id);
     assert_eq!(view["sections"][1]["id"], section);
-    let start = json!({
+    let mut start = json!({
         "action": "start",
         "operation_id": uuid::Uuid::new_v4(),
         "work_id": work_id,
         "section_id": section,
     });
+    if setup == ProjectWorktreeSetup::MultipleDiscovered {
+        let page = project_tool(
+            &state,
+            &manager,
+            "project_manager_work",
+            json!({"action":"list_worktrees", "limit":1}),
+            true,
+        )
+        .await;
+        assert_eq!(page["worktrees"].as_array().unwrap().len(), 1);
+        assert_eq!(page["worktrees"][0]["path"], json!(second));
+        let page = project_tool(
+            &state,
+            &manager,
+            "project_manager_work",
+            json!({"action":"list_worktrees", "offset":page["next_offset"]}),
+            true,
+        )
+        .await;
+        assert_eq!(page["worktrees"].as_array().unwrap().len(), 1);
+        assert_eq!(page["worktrees"][0]["path"], workspace.worktree);
+        assert!(page["next_offset"].is_null());
+        assert_eq!(page["inventory_incomplete"], false);
+
+        let mut invalid_choices = vec![
+            Value::Null,
+            json!(project_path),
+            json!(workspace.repo),
+            json!(foreign),
+            json!(detached),
+        ];
+        #[cfg(unix)]
+        invalid_choices.push(json!(container.join("foreign-alias")));
+        for invalid in invalid_choices {
+            let mut request = start.clone();
+            request["worktree"] = invalid;
+            let refused =
+                project_tool(&state, &manager, "project_manager_work", request, false).await;
+            let error = refused["error"].as_str().unwrap();
+            assert!(error.contains("resource_blocked"), "{error}");
+            assert!(error.contains("list_worktrees"), "{error}");
+        }
+        start["worktree"] = json!(workspace.worktree);
+    }
     let mut outside = start.clone();
     outside["work_id"] = json!("another-project-ticket");
     project_tool(&state, &manager, "project_manager_work", outside, false).await;
@@ -1511,6 +1632,14 @@ async fn existing_project_work_survives_restart_and_dispatches_into_section() {
         .await
         .expect("first dispatch model request")
         .unwrap();
+    if first
+        .messages
+        .iter()
+        .any(|message| message.tool_call_id.as_deref() == Some("start-project-ticket"))
+    {
+        let result = model_tool_result(&first, "start-project-ticket");
+        assert_eq!(result["errors"], json!([]), "{result}");
+    }
     let second = tokio::time::timeout(WAIT, requests.recv())
         .await
         .expect("second dispatch model request")
@@ -1577,6 +1706,7 @@ async fn existing_project_work_survives_restart_and_dispatches_into_section() {
     assert_eq!(snapshot.assignments.len(), 1);
     let adopted = &snapshot.project.contexts[&snapshot.project.assignment_contexts[assignment_id]];
     assert_eq!(adopted.sources, source_pins);
+    assert_eq!(adopted.workspace_binding.path, workspace.worktree);
     let receipt = snapshot.assignments[assignment_id]
         .runtime
         .as_ref()
@@ -1589,10 +1719,21 @@ async fn existing_project_work_survives_restart_and_dispatches_into_section() {
         .unwrap();
     assert_eq!(session.kind, SessionKind::Root);
     assert_eq!(
+        session.workspace_path_meta().as_deref(),
+        Some(workspace.worktree.as_str())
+    );
+    assert_eq!(
         session.project_id_meta().as_deref(),
         Some(project_id.as_str())
     );
     let manifest = state.project_store.get(&project_id).unwrap();
+    if discover_worktree {
+        assert!(manifest.workspace_bindings.is_empty());
+        assert_eq!(
+            manifest.project_path.as_deref(),
+            Some(project_path.as_str())
+        );
+    }
     assert_eq!(
         manifest.sidebar.unwrap().session_sections[&session.id].as_deref(),
         Some(section.as_str())

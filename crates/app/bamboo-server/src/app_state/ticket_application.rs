@@ -663,7 +663,9 @@ impl TicketApplication {
                 Operation::SetProjectContext { context, .. } => {
                     (&context.project_id, Some(context), true)
                 }
-                Operation::Start { work_id, .. } => {
+                Operation::Start {
+                    work_id, workspace, ..
+                } => {
                     let Some(project_id) = links.get(work_id) else {
                         continue;
                     };
@@ -676,7 +678,12 @@ impl TicketApplication {
                         .ok_or_else(|| {
                             Error::InvalidTransition("Project context is required".into())
                         })?;
-                    (project_id, Some(context), false)
+                    self.validate_project_execution_workspace(
+                        project_id,
+                        context,
+                        workspace.as_ref(),
+                    )?;
+                    continue;
                 }
                 _ => continue,
             };

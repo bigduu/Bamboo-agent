@@ -1,6 +1,7 @@
 //! Project-local scheduling, durable Inbox delivery and optional scan summaries.
 
 use super::*;
+use crate::handlers::agent::worktrees::dispatch_worktrees;
 use actix_web::{web, HttpRequest, HttpResponse};
 use bamboo_domain::{
     ProjectId, ProjectManifest, ProviderModelRef, Role, Session, SessionActivationPolicy,
@@ -304,7 +305,7 @@ async fn select_work<'a>(
         let blocker = match policy::blocker(snapshot, work) {
             Some(blocker) => Some(blocker),
             None => {
-                // Only inspect registered worktrees when a card has passed the
+                // Only discover worktrees when a card has passed the
                 // ledger checks. Reuse the result for the rest of this poll.
                 let workspaces = match &workspaces {
                     Some(workspaces) => workspaces,
@@ -324,9 +325,10 @@ async fn select_work<'a>(
 
 async fn scan_workspaces(project: ProjectManifest) -> Result<Vec<ExecutionWorkspace>> {
     tokio::task::spawn_blocking(move || {
-        project
-            .workspace_roots()
-            .filter_map(|root| project_manager::selected_workspace(&project, Some(root)).ok())
+        dispatch_worktrees(&project, None)
+            .worktrees
+            .into_iter()
+            .filter_map(|tree| project_manager::execution_workspace(&project, tree))
             .map(|(_, workspace)| workspace)
             .collect()
     })

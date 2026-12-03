@@ -322,7 +322,11 @@ impl TicketApplication {
                     "canonical Work token budget exhausted".into(),
                 ));
             }
-            self.validate_project_context(&policy.project_id, Some(context), false)?;
+            self.validate_project_execution_workspace(
+                &policy.project_id,
+                context,
+                Some(&grant.workspace),
+            )?;
             workspaces.push(Some(grant.workspace.clone()));
         }
         self.preflight_ticket_starts(workspaces).await?;
