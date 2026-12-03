@@ -47,6 +47,34 @@ impl ShellWorkspace {
         })
     }
 
+    pub(crate) fn for_dispatch(
+        session_id: Option<&str>,
+        registered: impl FnOnce() -> Option<String>,
+    ) -> Option<Self> {
+        if std::env::var_os("BAMBOO_SHELL_SANDBOX").as_deref()
+            != Some(std::ffi::OsStr::new("project"))
+        {
+            return None;
+        }
+        let session_id = session_id?;
+        // An executing snapshot, including an unbound or different Session,
+        // masks any older SDK permission-registry entry.
+        let root = EXECUTING_SHELL_WORKSPACE
+            .try_with(|binding| binding.root_for(Some(session_id)))
+            .unwrap_or_else(|_| registered());
+        Some(Self {
+            session_id: session_id.to_owned(),
+            root,
+        })
+    }
+
+    fn root_for(&self, session_id: Option<&str>) -> Option<String> {
+        self.root
+            .as_ref()
+            .filter(|_| Some(self.session_id.as_str()) == session_id)
+            .cloned()
+    }
+
     pub async fn scope<F: std::future::Future>(binding: Option<Self>, dispatch: F) -> F::Output {
         match binding {
             Some(binding) => EXECUTING_SHELL_WORKSPACE.scope(binding, dispatch).await,
@@ -61,10 +89,7 @@ pub(crate) struct ProjectShell {
 }
 
 impl ProjectShell {
-    pub(crate) fn from_host(
-        session_id: Option<&str>,
-        registered_workspace: impl FnOnce() -> Option<String>,
-    ) -> Result<Option<Self>, ToolError> {
+    pub(crate) fn from_host(session_id: Option<&str>) -> Result<Option<Self>, ToolError> {
         match std::env::var_os("BAMBOO_SHELL_SANDBOX").as_deref() {
             None => return Ok(None),
             Some(value) if value == "off" => return Ok(None),
@@ -80,17 +105,10 @@ impl ProjectShell {
                 ))
             }
         }
-        // An executing session with no binding must mask any older registry entry.
-        // Direct SDK Hosts can supply a session binding in their permission registry.
         let bound = EXECUTING_SHELL_WORKSPACE
-            .try_with(|binding| {
-                binding
-                    .root
-                    .as_ref()
-                    .filter(|_| Some(binding.session_id.as_str()) == session_id)
-                    .cloned()
-            })
-            .unwrap_or_else(|_| registered_workspace());
+            .try_with(|binding| binding.root_for(session_id))
+            .ok()
+            .flatten();
         let root = bound.map(PathBuf::from).ok_or_else(|| {
             ToolError::Execution("Project shell requires a Host-bound session workspace".into())
         })?;

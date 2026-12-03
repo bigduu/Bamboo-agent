@@ -1007,17 +1007,7 @@ impl Tool for ExecCommandTool {
         args: serde_json::Value,
         ctx: ToolCtx,
     ) -> Result<ToolOutcome, ToolError> {
-        let policy = ProjectShell::from_host(ctx.session_id(), || None)?;
-        Self::invoke_with_policy(args, ctx, policy).await
-    }
-}
-
-impl ExecCommandTool {
-    pub(crate) async fn invoke_with_policy(
-        args: serde_json::Value,
-        ctx: ToolCtx,
-        policy: Option<ProjectShell>,
-    ) -> Result<ToolOutcome, ToolError> {
+        let policy = ProjectShell::from_host(ctx.session_id())?;
         let parsed: ExecCommandArgs = serde_json::from_value(args).map_err(|error| {
             ToolError::InvalidArguments(format!("Invalid exec_command args: {error}"))
         })?;

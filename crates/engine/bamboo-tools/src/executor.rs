@@ -576,29 +576,21 @@ impl BuiltinToolExecutor {
                 || (execution_name == "Read" && resources.is_ordinary_root_update_scope()))
                 && self.is_framework_builtin_instance(execution_name, &tool)
         });
-        let project_shell = if execution_name == "exec_command"
+        let shell_workspace = if execution_name == "exec_command"
             && self.is_framework_builtin_instance(execution_name, &tool)
         {
-            crate::tools::project_shell::ProjectShell::from_host(ctx.session_id, || {
+            crate::tools::exec_command::ShellWorkspace::for_dispatch(ctx.session_id, || {
                 self.permission_checker
                     .as_ref()?
                     .permission_config()?
                     .session_workspace(ctx.session_id?)
-            })?
+            })
         } else {
             None
         };
-        let tool_ctx = ctx.to_tool_ctx();
-        let output_cap = bamboo_agent_core::tools::observed_tool_output_cap(&tool_ctx);
-        let dispatch = async move {
-            match project_shell {
-                Some(policy) => {
-                    ExecCommandTool::invoke_with_policy(args, tool_ctx, Some(policy)).await
-                }
-                None => tool.invoke(args, tool_ctx).await,
-            }
-        };
         let outcome = if let Some(resources) = owned_resources {
+            let tool_ctx = ctx.to_tool_ctx();
+            let output_cap = bamboo_agent_core::tools::observed_tool_output_cap(&tool_ctx);
             let approval = crate::current_approval_proxy();
             let permission_override = crate::current_hook_permission_override(&call.id);
             let root_writer = bamboo_agent_core::tools::context::root_actor_tool_writer();
@@ -607,7 +599,10 @@ impl BuiltinToolExecutor {
             let suspension = bamboo_agent_core::tools::capture_suspension_restriction();
             let invoke = async move {
                 let invoke = async move {
-                    let future = crate::with_approval_proxy(approval, dispatch);
+                    let future = tool.invoke(args, tool_ctx);
+                    let future =
+                        crate::tools::exec_command::ShellWorkspace::scope(shell_workspace, future);
+                    let future = crate::with_approval_proxy(approval, future);
                     let future =
                         crate::with_hook_permission_override(permission_override, &call_id, future);
                     let future = bamboo_agent_core::tools::scope_tool_output_cap(
@@ -652,7 +647,11 @@ impl BuiltinToolExecutor {
                 )
             })?
         } else {
-            dispatch.await
+            crate::tools::exec_command::ShellWorkspace::scope(
+                shell_workspace,
+                tool.invoke(args, ctx.to_tool_ctx()),
+            )
+            .await
         };
         // Inline/custom tools also normalize here. An already normalized
         // Completed outcome is idempotent and never requests a second kill.
