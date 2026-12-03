@@ -65,21 +65,55 @@ async fn managed_schedule(
 }
 
 async fn prepare_managed_update(state: &crate::AppState) -> HostUpdatePreparation {
-    let mut preparation = state.begin_update(true).await.unwrap();
     tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            if matches!(
-                preparation.observe().await.unwrap(),
-                HostUpdateReadiness::Ready
-            ) {
-                break;
+        let mut preparation = loop {
+            match state.begin_update(true).await {
+                Ok(preparation) => break preparation,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => panic!("could not begin managed update: {error}"),
             }
+        };
+        while !matches!(
+            preparation.observe().await.unwrap(),
+            HostUpdateReadiness::Ready
+        ) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        preparation
     })
     .await
-    .expect("an idle managed Host can prepare for an update");
-    preparation
+    .expect("an idle managed Host can prepare for an update")
+}
+
+#[tokio::test]
+async fn managed_update_fixture_waits_for_schedule_admission() {
+    let directory = tempfile::tempdir().unwrap();
+    let (state, _) = managed_schedule(&directory).await;
+    let dispatch = state
+        .schedule_manager
+        .update_admission()
+        .enter()
+        .await
+        .unwrap();
+    let busy = state
+        .begin_update(true)
+        .await
+        .err()
+        .expect("a held Schedule admission prevents preparation");
+    assert_eq!(busy.kind(), std::io::ErrorKind::WouldBlock);
+
+    let mut preparing = Box::pin(prepare_managed_update(&state));
+    assert!(futures::poll!(&mut preparing).is_pending());
+    drop(dispatch);
+    let mut prepared = preparing.await;
+    assert!(matches!(
+        prepared.observe().await.unwrap(),
+        HostUpdateReadiness::Ready
+    ));
+    drop(prepared);
+    state.shutdown().await;
 }
 
 #[tokio::test]
