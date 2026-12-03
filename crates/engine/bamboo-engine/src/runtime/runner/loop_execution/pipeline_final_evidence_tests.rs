@@ -110,6 +110,7 @@ impl LLMProvider for FinalProvider {
                         "decision": "blocked",
                         "confidence": "high",
                         "reasoning": "The required verification dependency is unavailable.",
+                        "missing_information": ["the artifact store must be restored by its owner"],
                     })
                     .to_string(),
                 },

@@ -62,9 +62,9 @@ impl Tool for UpdateGoalTool {
     }
 
     fn description(&self) -> &str {
-        "Update the active session goal. Use this ONLY to mark the goal `complete` or `blocked`.\n\
-         Set status to `complete` only when the objective has actually been achieved and no required work remains — not because the budget is nearly exhausted or because you are stopping. Completion is reverified against the current state before the run ends, so do not claim it on weak, indirect, or unverified evidence.\n\
-         Set status to `blocked` only when the same blocking condition has repeated for at least three consecutive goal turns (counting the original turn and any automatic continuations) and you genuinely cannot make progress without user input or an external-state change. Never use `blocked` merely because work is hard, slow, uncertain, or incomplete."
+        "Report the active session goal's status for an independent review.\n\
+         Set `complete` only when current evidence proves the full objective is achieved and no required work remains. The runtime verifies completion before ending the run.\n\
+         Set `blocked` only when a specific missing input or external change prevents all useful independent progress. Explain the prerequisite and the evidence for it. Continue whenever a useful independent step remains."
     }
 
     /// Treated as read-only for approval/scheduling purposes: it touches no
@@ -81,7 +81,7 @@ impl Tool for UpdateGoalTool {
                 "status": {
                     "type": "string",
                     "enum": ["complete", "blocked"],
-                    "description": "`complete` when the full objective is achieved and verified; `blocked` only after the strict blocked audit (same blocker ≥3 consecutive goal turns)."
+                    "description": "Use `complete` for verified achievement of the full objective. Use `blocked` when all useful work depends on a specific missing input or external change."
                 }
             },
             "required": ["status"],
@@ -104,7 +104,7 @@ impl Tool for UpdateGoalTool {
                  asked to keep working."
             }
             // Only "complete" | "blocked" reach here (validated above).
-            _ => "Recorded goal status: blocked.",
+            _ => "Recorded the reported status as blocked. The runtime will check whether useful work can continue.",
         };
 
         Ok(ToolOutcome::Completed(ToolResult::text(true, message)))
