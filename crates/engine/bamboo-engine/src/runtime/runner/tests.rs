@@ -3161,6 +3161,9 @@ async fn synthetic_anthropic_and_gemini_streams_reach_usage_hook_and_local_span(
         "event: message_delta\ndata: {\"usage\":{\"output_tokens\":7}}\n\n",
         "event: message_stop\ndata: {}\n\n",
     );
+    let anthropic_without_stop = anthropic
+        .strip_suffix("event: message_stop\ndata: {}\n\n")
+        .unwrap();
     let gemini = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"synthetic answer\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":100,\"cachedContentTokenCount\":25,\"candidatesTokenCount\":20,\"thoughtsTokenCount\":3,\"totalTokenCount\":123}}\n\n";
     for (
         family,
@@ -3172,6 +3175,8 @@ async fn synthetic_anthropic_and_gemini_streams_reach_usage_hook_and_local_span(
         expected_reasoning,
     ) in [
         ("anthropic", anthropic, 15, 7, 3, Some(2), None),
+        ("anthropic", anthropic_without_stop, 15, 7, 3, Some(2), None),
+        ("bodhi", anthropic_without_stop, 15, 7, 3, Some(2), None),
         ("gemini", gemini, 100, 23, 25, None, Some(3)),
     ] {
         let server = MockServer::start().await;
@@ -3189,6 +3194,20 @@ async fn synthetic_anthropic_and_gemini_streams_reach_usage_hook_and_local_span(
                     .with_max_tokens(8_000)
                     .with_base_url(server.uri()),
             ),
+            "bodhi" => {
+                Mock::given(method("GET"))
+                    .and(wiremock::matchers::path("/proxy/anthropic/v1/models"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "data": [{"id": "synthetic-model", "max_tokens": 8_000}]
+                    })))
+                    .mount(&server)
+                    .await;
+                Arc::new(
+                    bamboo_llm::providers::bodhi::BodhiProvider::new("synthetic-key")
+                        .with_target_provider("anthropic")
+                        .with_base_url(server.uri()),
+                )
+            }
             _ => Arc::new(
                 bamboo_llm::providers::gemini::GeminiProvider::new("synthetic-key")
                     .with_base_url(server.uri()),
