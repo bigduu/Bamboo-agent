@@ -94,6 +94,50 @@ async fn no_running(state: &web::Data<AppState>, id: &str) {
         );
     }
 }
+// Explicit execute can select only an input that a background consumer has
+// not already admitted. Exercise that legitimate availability condition by
+// injecting failure at the existing optional activation port; all HTTP input,
+// real Root reservation, Inbox claim/ACK and output publication stay intact.
+#[derive(Default)]
+struct DeferredRootActivation {
+    requests: std::sync::Mutex<Vec<(String, u64)>>,
+}
+#[async_trait]
+impl bamboo_engine::session_activation::SessionActivationSpawner for DeferredRootActivation {
+    async fn reserve_activation(
+        &self,
+        target: &str,
+        generation: u64,
+    ) -> Result<
+        bamboo_engine::session_activation::SessionActivationReserveOutcome,
+        bamboo_domain::SessionActivationError,
+    > {
+        self.requests
+            .lock()
+            .unwrap()
+            .push((target.to_owned(), generation));
+        Err(bamboo_domain::SessionActivationError::Internal(
+            "synthetic optional activation unavailable; explicit execute remains available".into(),
+        ))
+    }
+}
+async fn defer_root_activation(state: &web::Data<AppState>) -> Arc<DeferredRootActivation> {
+    let deferred = Arc::new(DeferredRootActivation::default());
+    state
+        .session_activation_router
+        .set_spawner(deferred.clone())
+        .await;
+    deferred
+}
+
+async fn wait_for_provider_release(release: &tokio::sync::Notify) -> Result<(), LLMError> {
+    tokio::time::timeout(std::time::Duration::from_secs(60), release.notified())
+        .await
+        .map_err(|_| {
+            LLMError::RequestFailed("fixture provider timed out waiting for release".into())
+        })
+}
+
 struct ReceiptGate {
     inner: Arc<SkillsProvider>,
     entered: tokio::sync::Notify,
@@ -111,7 +155,7 @@ impl LLMProvider for ReceiptGate {
     ) -> Result<LLMStream, LLMError> {
         if !self.first.swap(true, Ordering::SeqCst) {
             self.entered.notify_one();
-            self.release.notified().await;
+            wait_for_provider_release(&self.release).await?;
         }
         Ok(Box::pin(futures::stream::iter(
             self.inner.next(messages, tools).into_iter().map(Ok),
@@ -342,6 +386,7 @@ async fn receipt_run_adding_selector_to_an_ordinary_execute_key_conflicts_before
     let home = tempfile::tempdir().unwrap();
     let provider = provider(home.path(), 4096, false);
     let state = state(home.path(), provider.clone()).await;
+    defer_root_activation(&state).await;
     let id = "receipt-run-ordinary-key";
     seed(&state, id).await;
     let body = json!({"provider":"missing-provider"});
@@ -379,6 +424,7 @@ async fn receipt_run_header_and_idempotency_validation_happen_before_admission()
     let home = tempfile::tempdir().unwrap();
     let provider = provider(home.path(), 4096, false);
     let state = state(home.path(), provider.clone()).await;
+    defer_root_activation(&state).await;
     let id = "receipt-run-headers";
     seed(&state, id).await;
     let receipt = chat(&state, id, "pending input").await;
@@ -420,6 +466,7 @@ async fn receipt_run_wrong_generation_staged_and_foreign_selector_never_consume_
     let home = tempfile::tempdir().unwrap();
     let provider = provider(home.path(), 4096, false);
     let state = state(home.path(), provider.clone()).await;
+    defer_root_activation(&state).await;
     let id = "receipt-run-wrong";
     seed(&state, id).await;
     let staged = state
@@ -664,6 +711,7 @@ async fn receipt_run_specific_wait_and_legacy_ingress_are_rejected_without_admis
     let home = tempfile::tempdir().unwrap();
     let provider = provider(home.path(), 4096, false);
     let state = state(home.path(), provider.clone()).await;
+    defer_root_activation(&state).await;
     for mode in ["wait", "legacy"] {
         let id = format!("receipt-run-excluded-{mode}");
         seed(&state, &id).await;
@@ -709,6 +757,7 @@ async fn receipt_run_old_lifetime_cannot_select_recreated_roots_reused_id_and_ge
     let home = tempfile::tempdir().unwrap();
     let provider = provider(home.path(), 4096, false);
     let state = state(home.path(), provider.clone()).await;
+    defer_root_activation(&state).await;
     let id = "receipt-run-recreated";
     seed(&state, id).await;
     let old = chat(&state, id, "old accepted input").await;

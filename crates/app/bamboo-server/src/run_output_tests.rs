@@ -2,6 +2,8 @@
 use super::*;
 use futures::StreamExt;
 
+const SYNTHETIC_PROVIDER_ERROR: &str = "synthetic nonretryable provider failure";
+
 struct OutputProvider {
     entered: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
@@ -46,53 +48,15 @@ impl LLMProvider for OutputProvider {
             ])
             .chain(futures::stream::once(async move {
                 entered.notify_one();
-                release.notified().await;
+                wait_for_provider_release(&release).await?;
                 if fail {
-                    Err(LLMError::Auth(
-                        "synthetic nonretryable provider failure".into(),
-                    ))
+                    Err(LLMError::Auth(SYNTHETIC_PROVIDER_ERROR.into()))
                 } else {
                     Ok(LLMChunk::Done)
                 }
             })),
         ))
     }
-}
-
-// Explicit execute can select only an input that a background consumer has
-// not already admitted. Exercise that legitimate availability condition by
-// injecting failure at the existing optional activation port; all HTTP input,
-// real Root reservation, Inbox claim/ACK and output publication stay intact.
-#[derive(Default)]
-struct DeferredRootActivation {
-    requests: std::sync::Mutex<Vec<(String, u64)>>,
-}
-#[async_trait]
-impl bamboo_engine::session_activation::SessionActivationSpawner for DeferredRootActivation {
-    async fn reserve_activation(
-        &self,
-        target: &str,
-        generation: u64,
-    ) -> Result<
-        bamboo_engine::session_activation::SessionActivationReserveOutcome,
-        bamboo_domain::SessionActivationError,
-    > {
-        self.requests
-            .lock()
-            .unwrap()
-            .push((target.to_owned(), generation));
-        Err(bamboo_domain::SessionActivationError::Internal(
-            "synthetic optional activation unavailable; explicit execute remains available".into(),
-        ))
-    }
-}
-async fn defer_root_activation(state: &web::Data<AppState>) -> Arc<DeferredRootActivation> {
-    let deferred = Arc::new(DeferredRootActivation::default());
-    state
-        .session_activation_router
-        .set_spawner(deferred.clone())
-        .await;
-    deferred
 }
 
 async fn output(
@@ -322,7 +286,7 @@ async fn run_output_real_cancel_and_error_keep_exact_visible_prefix() {
         let final_status = done(&state, id).await;
         assert!(
             if fail {
-                matches!(final_status, AgentStatus::Error(_))
+                matches!(&final_status, AgentStatus::Error(message) if message.contains(SYNTHETIC_PROVIDER_ERROR))
             } else {
                 matches!(final_status, AgentStatus::Cancelled)
             },
@@ -771,10 +735,10 @@ async fn root_chat_receipt_real_coordinator_can_consume_before_execute_without_o
         .is_cancelled());
     provider.release.notify_one();
     let terminal = done(&state, id).await;
-    assert!(!matches!(
-        terminal,
-        AgentStatus::Pending | AgentStatus::Running
-    ));
+    assert!(
+        matches!(terminal, AgentStatus::Cancelled | AgentStatus::Completed),
+        "{terminal:?}"
+    );
     assert_eq!(state.agent_runners.read().await[id].run_id, actual_run);
     assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
     eprintln!("actual coordinator accepted receipt{}, explicit execute409, background selected-output410, terminal={terminal:?}",raw["message_id"]);
