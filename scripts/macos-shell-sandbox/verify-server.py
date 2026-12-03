@@ -58,9 +58,12 @@ def run(binary, helper):
     with tempfile.TemporaryDirectory() as temp, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider) as provider:
         threading.Thread(target=provider.serve_forever, daemon=True).start()
         root = Path(temp).resolve()
-        project, data, home = (root / name for name in ("project", "data", "home"))
-        for directory in (project, data, home):
+        project, data, home, static = (root / name for name in ("project", "data", "home", "static"))
+        for directory in (project, data, home, static):
             directory.mkdir()
+        # Exercise the HTTP API with an explicit static root. A fresh Host would
+        # otherwise spend its readiness deadline extracting the embedded frontend.
+        (static / "index.html").write_text("<!doctype html><title>Fixture</title>")
         (root / "private").write_text("host-only")
         (project / "input").write_text("project-input")
         config = {"provider": "openai", "features": {"provider_model_ref": True},
@@ -89,7 +92,8 @@ def run(binary, helper):
         (foreign / "input").write_text("project-input")
         with (root / "host.log").open("w") as log:
             host = subprocess.Popen([str(binary), "serve", "--bind", "127.0.0.1", "--port", str(port),
-                                     "--data-dir", str(data)], cwd=data, env=env, stdout=log, stderr=log)
+                                     "--data-dir", str(data), "--static-dir", str(static)],
+                                    cwd=data, env=env, stdout=log, stderr=log)
             try:
                 start = time.monotonic()
                 while True:
