@@ -98,6 +98,7 @@ mod child_actor_runtime_tests;
 #[cfg(test)]
 mod child_deletion_tests;
 mod child_project;
+pub mod child_steering;
 mod cold_main;
 mod compact_main;
 #[cfg(test)]
@@ -604,6 +605,7 @@ impl Drop for SessionLifecycleReadGuard {
 /// Existing authority locks retained by one peer Inbox admission.
 pub(crate) struct PeerDeliveryGuard {
     pub(crate) inbox_dir: PathBuf,
+    pub(crate) child_steering_admission_matches: Option<bool>,
     tree: Option<ActorTreeWriteGuard>,
     sessions: Vec<SessionWriteGuard>,
     _task: RuntimeTaskTransactionReadGuard,
@@ -3393,6 +3395,7 @@ impl SessionStoreV2 {
                     Self::child_rel_path(&target.root_actor_id, &target.actor_id)
                 })
                 .join("inbox"),
+            child_steering_admission_matches: None,
             tree: Some(tree),
             sessions,
             _task: task,
@@ -3446,6 +3449,42 @@ impl SessionStoreV2 {
                 return Err(other_io_error("peer reply proof changed before admission"));
             }
         }
+        Ok(guard)
+    }
+
+    pub(crate) async fn lock_child_steering_delivery(
+        &self,
+        parent: &bamboo_domain::ActorSession,
+        child: &bamboo_domain::ActorSession,
+        record: &bamboo_domain::ChildSteeringRecord,
+    ) -> io::Result<PeerDeliveryGuard> {
+        let mut guard = self.lock_peer_delivery(parent, child, None).await?;
+        let current_parent = self
+            .peer_delivery_control_session(&parent.actor_id, &parent.root_actor_id)
+            .await?;
+        let current_child = self
+            .peer_delivery_control_session(&child.actor_id, &child.root_actor_id)
+            .await?;
+        if !record.key.matches_sessions(&current_parent, &current_child) {
+            return Err(other_io_error("Child steering delivery lifetime changed"));
+        }
+        let stopped = current_child
+            .last_run_status()
+            .as_deref()
+            .is_some_and(|status| {
+                matches!(
+                    status,
+                    "completed" | "error" | "timeout" | "cancelled" | "skipped"
+                )
+            });
+        guard.child_steering_admission_matches = Some(
+            current_child.child_launch_generation() == record.predecessor_generation
+                && stopped
+                && self
+                    .steering_actor_still_stopped(&current_child, record)
+                    .await
+                    .unwrap_or(false),
+        );
         Ok(guard)
     }
 

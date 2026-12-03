@@ -10,6 +10,7 @@ pub(super) struct DefaultWriterGuards {
     pub(super) root_actor: Option<super::root_actor_runtime::RootActorWriteProof>,
     pub(super) child_actor: Option<super::child_actor_runtime::ChildActorWriteProof>,
     pub(super) child_input: Option<super::child_actor_runtime::ChildActorInputProof>,
+    pub(super) child_steering_draft: Option<Message>,
     pub(super) root_origin: Option<super::root_actor_runtime::RootActorWriteProof>,
     pub(super) parent_question_answer:
         Option<super::parent_question_answer_proof::ParentQuestionAnswerProof>,
@@ -113,6 +114,7 @@ impl DefaultWriterGuards {
             root_actor,
             child_actor: None,
             child_input: None,
+            child_steering_draft: None,
             root_origin: None,
             parent_question_answer: None,
             input: None,
@@ -161,6 +163,7 @@ impl DefaultWriterGuards {
             root_actor: None,
             child_actor: None,
             child_input: None,
+            child_steering_draft: None,
             root_origin: None,
             parent_question_answer: None,
             input: None,
@@ -191,6 +194,7 @@ impl DefaultWriterGuards {
             root_actor,
             child_actor: None,
             child_input: None,
+            child_steering_draft: None,
             root_origin: None,
             parent_question_answer: None,
             input: None,
@@ -250,6 +254,7 @@ impl DefaultWriterGuards {
             root_actor,
             child_actor: None,
             child_input: None,
+            child_steering_draft: None,
             root_origin: None,
             parent_question_answer: None,
             input: None,
@@ -400,9 +405,9 @@ fn runtime_context(session: &Session) -> io::Result<serde_json::Value> {
     .map_err(|error| other_io_error(error.to_string()))
 }
 
-fn main_context(session: &Session) -> io::Result<serde_json::Value> {
+fn main_context(session: &Session, messages: &[Message]) -> io::Result<serde_json::Value> {
     serde_json::to_value((
-        &session.messages,
+        messages,
         &session.provider_transcript,
         session
             .runtime_metadata
@@ -511,7 +516,7 @@ impl SessionStoreV2 {
         .await?;
 
         // Check the canonical writer before the Host commits its ledger intent.
-        self.check_default_actor_context(&root, &root_dir, true)
+        self.check_default_actor_context(&root, &root_dir, true, None)
             .await?;
         reject_incompatible_session_write(&root)?;
         let (dispatch, result) = prepare(&root, prior_activation)?;
@@ -670,6 +675,7 @@ impl SessionStoreV2 {
         incoming: &Session,
         directory: &Path,
         full: bool,
+        child_steering_draft: Option<&Message>,
     ) -> io::Result<()> {
         let (record, marker) = self.default_actor_observation(directory).await;
         if permits_unfenced_context(&record, &marker, None) {
@@ -689,6 +695,21 @@ impl SessionStoreV2 {
         let (Some(main), Some(side)) = (main, side) else {
             return Err(context_conflict());
         };
+        // Only the locked, stopped-Child transaction can authorize relaxing
+        // the Main equality check by one exact trailing draft message.
+        let mut original_messages = incoming.messages.as_slice();
+        if let Some(draft) = child_steering_draft {
+            let (appended, original) = original_messages
+                .split_last()
+                .ok_or_else(context_conflict)?;
+            if !full
+                || incoming.kind != SessionKind::Child
+                || serde_json::to_value(appended)? != serde_json::to_value(draft)?
+            {
+                return Err(context_conflict());
+            }
+            original_messages = original;
+        }
         if side.is_initializing_planned_update_resume() {
             let ObservedFile::Bytes(record) = &record else {
                 return Err(context_conflict());
@@ -715,7 +736,9 @@ impl SessionStoreV2 {
             || side.spawn_depth != main.spawn_depth
             || side.authority_identity != main.authority_identity
             || runtime_context(incoming)? != runtime_context(&side)?
-            || (full && main_context(incoming)? != main_context(&main)?)
+            || (full
+                && main_context(incoming, original_messages)?
+                    != main_context(&main, &main.messages)?)
         {
             return Err(context_conflict());
         }

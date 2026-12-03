@@ -127,6 +127,24 @@ effects still require their own idempotency or explicit reconciliation.
 | `send_message` with `interrupt_running=false` | It can deliver to the active owner without physical cancellation. Current `SessionMessenger::send_with_gate` uses `InterruptSpecificWait`; this path supplies no guarantee that every wait is preserved. |
 | `continue_resident` v1 | It keeps the active owner and its waits, and activates only after an independently proven idle claim. Existing callers must use the new action explicitly. |
 
+### Interrupted Child follow-ups
+
+`send_message(interrupt_running=true)` on a running Child records the exact
+direct-parent tool call, Child lifetime, and predecessor run before stopping.
+The accepted record owns delivery after the caller disconnects. The Host
+reconciles outstanding operations at startup. It uses a confirmed stop to
+resume delivery or records an actionable failure when the predecessor or
+delivery cannot be confirmed.
+
+With `auto_run=true`, the follow-up uses the existing turn-triggering Inbox
+path. It resolves an existing receipt before admitting any new delivery, which
+requires the same stopped Child generation. With `auto_run=false`, it appends
+one draft tied to the original Assistant call. The physical Child writer
+checks the preceding generation and Actor before appending. If the runtime
+sidecar was saved before Main, only the operation that wrote that sidecar can
+finish the draft at that generation. The direct parent's `SubAgent.get`
+overview reports steering status and guidance for failures.
+
 Keep `resident_reuse_caller_cancel_after_stop_still_queues_replacement_task`
 and the reset/accumulate and ordinary Inbox regression cases. Any future change
 to legacy reuse needs its own migration and compatibility tests. The Worker

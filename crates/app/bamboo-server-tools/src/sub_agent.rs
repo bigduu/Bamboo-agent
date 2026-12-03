@@ -745,6 +745,40 @@ impl Tool for SubAgentTool {
         let normalized = facade::normalize(args)?;
         let args = normalized.args;
         let projection = normalized.projection;
+        let wants_interrupt = args["action"] == "send_message" && args["interrupt_running"] == true;
+        // Provider call IDs can repeat on different Assistant messages. Bind
+        // the operation before detaching or forwarding to the canonical Host.
+        let steering_call_id = wants_interrupt
+            .then(|| {
+                let session_id = ctx.session_id()?;
+                let (assistant_id, _) =
+                    bamboo_agent_core::tools::context::assistant_tool_call_for_dispatch(
+                        session_id,
+                        &ctx.tool_call_id,
+                        self.name(),
+                    )?;
+                Some(
+                    bamboo_domain::SessionMessageId::stable(
+                        "child_steering_call",
+                        &json!({
+                            "assistant_message_id": assistant_id.as_ref(),
+                            "tool_call_id": ctx.tool_call_id.as_ref(),
+                        }),
+                    )
+                    .to_string(),
+                )
+            })
+            .flatten();
+        if wants_interrupt
+            && steering_call_id.is_none()
+            && ctx
+                .session_id()
+                .is_some_and(|id| ctx.executing_caller_for(id).is_some())
+        {
+            return Err(ToolError::Execution(
+                "Child interruption requires its original Assistant tool call".into(),
+            ));
+        }
         let original_draft = if self.sessions.supports_idle_child_draft() {
             ctx.session_id()
                 .filter(|id| {
@@ -856,7 +890,10 @@ impl Tool for SubAgentTool {
                 ));
             }
             let result = bridge
-                .subagent_call(host_args, ctx.tool_call_id.as_ref())
+                .subagent_call(
+                    host_args,
+                    steering_call_id.as_deref().unwrap_or(&ctx.tool_call_id),
+                )
                 .await
                 .map_err(ToolError::Execution)?;
             let result: ToolResult = serde_json::from_value(result).map_err(|_| {
@@ -1000,6 +1037,10 @@ impl Tool for SubAgentTool {
                 armed: true,
             };
             let result = tokio::spawn(async move {
+                let mut ctx = ctx;
+                if let Some(id) = steering_call_id {
+                    ctx.tool_call_id = Arc::from(id);
+                }
                 owner
                     .invoke_inner(
                         args,

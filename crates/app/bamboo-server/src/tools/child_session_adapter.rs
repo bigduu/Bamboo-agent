@@ -17,16 +17,21 @@ use bamboo_agent_core::storage::Storage;
 use bamboo_agent_core::{AgentEvent, Session, SessionKind};
 use bamboo_domain::session::runtime_state::{AgentRuntimeState, ChildWaitPolicy};
 use bamboo_domain::{
-    ActorSnapshotLimits, ActorSnapshotPort, ActorSnapshotPrincipal,
-    SessionInboxAdministrationPrincipal, SessionInboxLimits, SessionInboxPort,
+    ActorSnapshotLimits, ActorSnapshotPort, ActorSnapshotPrincipal, ChildSteeringInput,
+    ChildSteeringRecord, SessionInboxAdministrationPrincipal, SessionInboxLimits, SessionInboxPort,
 };
 use bamboo_engine::execution::spawn::{SpawnJob, SpawnScheduler};
 use bamboo_engine::session_app::child_session::{
     apply_child_session_update, ChildRunnerInfo, ChildSessionEntry, ChildSessionError,
-    ChildSessionPort, ChildSessionUpdate, DeleteChildResult, SubagentResolutionPort,
+    ChildSessionMessageDelivery, ChildSessionPort, ChildSessionUpdate, DeleteChildResult,
+    SubagentResolutionPort,
 };
 use bamboo_llm::Config;
 use bamboo_storage::{LockedSessionStore, SessionIndexEntry, SessionStoreV2};
+
+mod steering;
+#[cfg(test)]
+pub(crate) use steering::ChildSteeringTestBoundary;
 
 /// Standalone adapters own their scheduler. Installed Host callbacks borrow
 /// it because the scheduler routes back through those same callbacks.
@@ -379,7 +384,7 @@ impl ChildSessionAdapter {
         admission: &bamboo_domain::AdmissionGate,
     ) -> Result<(), ChildSessionError> {
         admission.cancel_if_pending();
-        self.cancel_child_run_and_wait_inner(id, Some(admission))
+        self.cancel_child_run_and_wait_inner(id, Some(admission), None)
             .await
     }
 
@@ -387,16 +392,41 @@ impl ChildSessionAdapter {
         &self,
         child_session_id: &str,
         admission: Option<&bamboo_domain::AdmissionGate>,
+        steering: Option<&ChildSteeringRecord>,
     ) -> Result<(), ChildSessionError> {
         let scheduler = self.scheduler()?;
         let launch_guard = scheduler.lock_child_launch(child_session_id).await;
+        if let Some(expected) = steering.and_then(|record| record.predecessor_actor.as_ref()) {
+            let compatible = bamboo_domain::ActorDirectoryPort::inspect_actor(
+                self.session_store.as_ref(),
+                child_session_id,
+            )
+            .await
+            .ok()
+            .and_then(|entry| entry.activation)
+            .is_some_and(|activation| activation.matches_fence(expected));
+            if !compatible {
+                return Err(ChildSessionError::Execution(
+                    "Child steering predecessor Actor attempt changed".into(),
+                ));
+            }
+        }
         let running_token = {
             let runners = self.agent_runners.read().await;
-            runners
+            let runner = runners
                 .get(child_session_id)
-                .filter(|runner| matches!(runner.status, AgentStatus::Running))
-                .map(|runner| runner.cancel_token.clone())
+                .filter(|runner| matches!(runner.status, AgentStatus::Running));
+            if steering.is_some_and(|record| {
+                runner.map(|runner| runner.run_id.as_str())
+                    != Some(record.predecessor_run_id.as_str())
+            }) {
+                return Err(ChildSessionError::Execution(
+                    "Child steering predecessor is no longer the live run".into(),
+                ));
+            }
+            runner.map(|runner| runner.cancel_token.clone())
         };
+        let mut changed = false;
         let mut already_terminal = false;
         let mut queued_parent = None;
         let saved = self
@@ -404,6 +434,18 @@ impl ChildSessionAdapter {
             .update_runtime_config_and_publish(
                 child_session_id,
                 |child| {
+                    if steering.is_some_and(|record| {
+                        child.created_at != record.key.child_created_at
+                            || child.child_launch_generation() != record.predecessor_generation
+                            || child.parent_session_id.as_deref()
+                                != Some(record.key.parent_id.as_str())
+                            || child
+                                .parent_created_at
+                                .is_some_and(|birth| birth != record.key.parent_created_at)
+                    }) {
+                        changed = true;
+                        return;
+                    }
                     if child
                         .last_run_status()
                         .as_deref()
@@ -429,6 +471,11 @@ impl ChildSessionAdapter {
             )
             .await
             .map_err(|error| ChildSessionError::Execution(error.to_string()))?;
+        if changed {
+            return Err(ChildSessionError::Execution(
+                "Child steering predecessor generation changed".into(),
+            ));
+        }
         if saved.is_none() {
             return Err(ChildSessionError::Execution(
                 "child session disappeared during cancellation".into(),
@@ -462,9 +509,10 @@ impl ChildSessionAdapter {
         loop {
             let still_running = {
                 let runners = self.agent_runners.read().await;
-                runners
-                    .get(child_session_id)
-                    .is_some_and(|runner| matches!(runner.status, AgentStatus::Running))
+                runners.get(child_session_id).is_some_and(|runner| {
+                    matches!(runner.status, AgentStatus::Running)
+                        && steering.is_none_or(|record| runner.run_id == record.predecessor_run_id)
+                })
             };
             if !still_running {
                 return self
@@ -1839,63 +1887,43 @@ impl ChildSessionPort for ChildSessionAdapter {
         child_id: &str,
         message: &str,
     ) -> Result<Session, ChildSessionError> {
-        let scheduler = self.scheduler()?;
-        let _launch_guard = scheduler.lock_child_launch(child_id).await;
-        let runners = self.agent_runners.read().await;
-        let runner_active = runners.get(child_id).is_some_and(|runner| {
-            matches!(runner.status, AgentStatus::Pending | AgentStatus::Running)
-        });
-        let saved = self
-            .persistence
-            .mutate_runtime_session_and_publish(
-                child_id,
-                || None,
-                |latest| {
-                    if latest.kind != SessionKind::Child {
-                        return Err(ChildSessionError::NotChildSession(child_id.to_string()));
-                    }
-                    if latest.parent_session_id.as_deref() != Some(parent_id) {
-                        return Err(ChildSessionError::NotChildOfParent {
-                            child_id: child_id.to_string(),
-                            parent_id: parent_id.to_string(),
-                        });
-                    }
-                    if runner_active
-                        || latest.recoverable_child_launch_generation().is_some()
-                        || matches!(
-                            latest.last_run_status().as_deref(),
-                            Some("running" | "suspended")
-                        )
-                    {
-                        return Err(ChildSessionError::InvalidArguments(
-                            "child generation is active; use send_message for live correction"
-                                .into(),
-                        ));
-                    }
-                    latest.add_message(bamboo_agent_core::Message::user(message.to_string()));
-                    latest.set_last_run_status("pending");
-                    latest.advance_child_launch_generation().ok_or_else(|| {
-                        ChildSessionError::Execution("child launch generation exhausted".into())
-                    })?;
-                    latest.clear_last_run_error();
-                    latest.updated_at = Utc::now();
-                    Ok(())
-                },
-                |saved| {
-                    self.sessions_cache.insert(
-                        saved.id.clone(),
-                        Arc::new(bamboo_engine::SessionSnapshot::new(saved.clone())),
-                    );
-                },
-            )
+        self.append_child_draft(parent_id, child_id, message).await
+    }
+
+    async fn append_interrupted_child_draft(
+        &self,
+        child: &Session,
+        record: &ChildSteeringRecord,
+    ) -> Result<Session, ChildSessionError> {
+        self.commit_child_steering_draft(child, record).await
+    }
+
+    async fn interrupt_and_deliver_child_message(
+        &self,
+        parent: &Session,
+        child: &Session,
+        input: ChildSteeringInput<'_>,
+        gate: Option<&bamboo_domain::AdmissionGate>,
+    ) -> Result<Option<serde_json::Value>, ChildSessionError> {
+        self.run_child_steering(parent, child, input, gate).await
+    }
+
+    async fn send_interrupted_child_message(
+        &self,
+        parent: &Session,
+        child: &Session,
+        record: &ChildSteeringRecord,
+    ) -> Result<ChildSessionMessageDelivery, ChildSessionError> {
+        self.deliver_child_steering_inbox(parent, child, record)
             .await
-            .map_err(|error| {
-                ChildSessionError::Execution(format!(
-                    "failed to append draft child message: {error}"
-                ))
-            })??;
-        drop(runners);
-        saved.ok_or_else(|| ChildSessionError::NotFound(child_id.to_string()))
+    }
+
+    async fn child_steering_status(
+        &self,
+        parent_id: &str,
+        child: &Session,
+    ) -> Option<serde_json::Value> {
+        self.inspect_child_steering(parent_id, child).await
     }
 
     async fn save_child_session_authoritative_flags(
@@ -2158,7 +2186,7 @@ impl ChildSessionPort for ChildSessionAdapter {
         &self,
         child_session_id: &str,
     ) -> Result<(), ChildSessionError> {
-        self.cancel_child_run_and_wait_inner(child_session_id, None)
+        self.cancel_child_run_and_wait_inner(child_session_id, None, None)
             .await
     }
 

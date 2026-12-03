@@ -1900,6 +1900,60 @@ impl SessionMessenger {
             .await?;
         self.activate_prepared(&admission).await
     }
+
+    /// Dispatch an admitted Child steering message against the same parent and
+    /// Child lifetimes through the existing peer Inbox transaction.
+    pub async fn send_child_steering(
+        &self,
+        parent: &Session,
+        child: &Session,
+        record: &bamboo_domain::ChildSteeringRecord,
+    ) -> Result<SessionPeerDeliveryReceipt, SessionMessengerError> {
+        use bamboo_domain::ChildSteeringPhase;
+
+        let ChildSteeringPhase::Stopped { message } = &record.phase else {
+            return Err(SessionMessengerError::InvalidEnvelope(
+                "Child steering stop is unconfirmed".into(),
+            ));
+        };
+        if !record.auto_run || !record.key.matches_sessions(parent, child) {
+            return Err(SessionMessengerError::Unauthorized {
+                source_session_id: parent.id.clone(),
+                target: child.id.clone(),
+            });
+        }
+        let operation = record.key.operation_id();
+        let envelope = Self::peer_envelope_for_ids(
+            &parent.id,
+            &child.id,
+            &operation,
+            message,
+            Self::peer_message_id(parent, child, &operation),
+            None,
+            None,
+        );
+        let started = Instant::now();
+        let source = ActorSession::from_session(parent)
+            .map_err(|error| SessionMessengerError::InvalidEnvelope(error.to_string()))?;
+        let target = ActorSession::from_session(child)
+            .map_err(|error| SessionMessengerError::InvalidEnvelope(error.to_string()))?;
+        let delivery = self
+            .inbox
+            .deliver_stopped_child_steering(&envelope, &source, &target, record)
+            .await
+            .map_err(|error| {
+                let failure = SessionMessengerError::Inbox(error);
+                self.record_rejection(&failure);
+                failure
+            })?;
+        self.finish_peer_delivery(
+            envelope,
+            delivery,
+            started,
+            Some(SessionMessageDeliveryIntent::TriggerTurn),
+        )
+        .await
+    }
 }
 
 #[cfg(test)]

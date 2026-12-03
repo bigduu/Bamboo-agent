@@ -646,8 +646,13 @@ impl SessionStoreV2 {
             Self::default_writer_job(guards, move || proof.validate_candidate(&incoming, full))
                 .await
         } else {
-            self.check_default_actor_context(incoming, directory, full)
-                .await
+            self.check_default_actor_context(
+                incoming,
+                directory,
+                full,
+                guards.child_steering_draft.as_ref(),
+            )
+            .await
         }
     }
 

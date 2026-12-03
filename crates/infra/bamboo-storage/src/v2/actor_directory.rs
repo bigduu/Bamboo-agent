@@ -40,6 +40,48 @@ struct ActorAuthorityGuards {
 const ACTOR_AUTHORITY_FILE: &str = "actor-authority.json";
 const ACTOR_INITIALIZED_FILE: &str = "actor-authority.initialized.json";
 
+impl SessionStoreV2 {
+    /// The caller retains lifecycle and the exact Child physical writer.
+    pub(super) async fn steering_actor_still_stopped(
+        &self,
+        child: &Session,
+        steering: &bamboo_domain::ChildSteeringRecord,
+    ) -> io::Result<bool> {
+        let directory =
+            self.abs_path_from_rel(&Self::child_rel_path(&child.root_session_id, &child.id));
+        let raw = fs::read(directory.join(ACTOR_AUTHORITY_FILE)).await;
+        let marker = fs::read(directory.join(ACTOR_INITIALIZED_FILE)).await;
+        if raw
+            .as_ref()
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+            && marker
+                .as_ref()
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        {
+            return Ok(steering.predecessor_actor.is_none());
+        }
+        let raw = raw?;
+        let project = child
+            .project_id_meta()
+            .map(|value| value.parse::<ProjectId>().map_err(io::Error::other))
+            .transpose()?;
+        validate_census_witnesses(&raw, &marker?, child, project.as_ref())?;
+        let actor: ActorDirectoryEntry = serde_json::from_slice(&raw)?;
+        Ok(
+            match (actor.activation, steering.predecessor_actor.as_ref()) {
+                (Some(active), Some(expected)) => {
+                    !active.status.is_live() && active.matches_fence(expected)
+                }
+                (Some(active), None) => {
+                    !active.status.is_live() && active.run_id == steering.predecessor_run_id
+                }
+                (None, None) => true,
+                (None, Some(_)) => false,
+            },
+        )
+    }
+}
+
 /// Independent evidence that an authority record was fully initialized before
 /// the first claim. Losing the mutable sidecar must never restart attempt 0.
 #[derive(Debug, Serialize, Deserialize)]
