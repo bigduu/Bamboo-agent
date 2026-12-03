@@ -10269,6 +10269,29 @@ impl Storage for SessionStoreV2 {
             .await
     }
 
+    fn supports_atomic_child_delivery_wait(&self) -> bool {
+        true
+    }
+
+    async fn register_child_delivery_wait_control_plane(
+        &self,
+        expected: &Session,
+        child_id: &str,
+        attempt: &bamboo_domain::ChildDeliveryWaitAttempt,
+        publish: bamboo_domain::RootActorRuntimePublisher,
+    ) -> io::Result<(Session, usize)> {
+        let batch = [(child_id.to_owned(), Some(attempt.tool_call_id.clone()))];
+        self.register_child_wait_with_delivery(
+            expected,
+            &batch,
+            bamboo_domain::ChildWaitPolicy::All,
+            false,
+            Some(attempt),
+            publish,
+        )
+        .await
+    }
+
     async fn compare_exchange_child_wait_control_plane(
         &self,
         expected: &Session,

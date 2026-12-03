@@ -5,6 +5,8 @@
 //! captures the structured lifecycle state of an agent execution: current phase,
 //! round progress, suspension info, child session tracking, and hook checkpoints.
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -156,12 +158,72 @@ impl ChildWaitPolicy {
     }
 }
 
+/// Stable Inbox operations can have multiple overlapping attempts at activation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChildDeliveryWaitAttempt {
+    pub tool_call_id: String,
+    pub child_created_at: DateTime<Utc>,
+    pub attempt_id: uuid::Uuid,
+}
+
+impl ChildDeliveryWaitAttempt {
+    pub fn new(tool_call_id: &str, child_created_at: DateTime<Utc>) -> Self {
+        Self {
+            tool_call_id: tool_call_id.to_owned(),
+            child_created_at,
+            attempt_id: uuid::Uuid::new_v4(),
+        }
+    }
+
+    fn same_operation(&self, other: &Self) -> bool {
+        self.child_created_at == other.child_created_at && self.tool_call_id == other.tool_call_id
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingChildDeliveryWait {
+    pub attempt: ChildDeliveryWaitAttempt,
+    /// Only a recorded negative activation authorizes a later retry to remove this attempt.
+    pub cleanup_pending: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChildDeliveryWaitUpdate {
+    ActivationReserved,
+    MarkUnreserved,
+    ReleaseUnreserved,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChildDeliveryWaitOutcome {
+    Settled,
+    PreviousAttemptUnconfirmed,
+    NoWait,
+}
+
+impl ChildDeliveryWaitOutcome {
+    /// Older backends can observe a wait, but cannot prove who owns its removal.
+    pub fn for_untracked_wait(waiting: bool, update: ChildDeliveryWaitUpdate) -> Self {
+        if !waiting {
+            Self::NoWait
+        } else if update == ChildDeliveryWaitUpdate::ReleaseUnreserved {
+            Self::PreviousAttemptUnconfirmed
+        } else {
+            Self::Settled
+        }
+    }
+}
+
 /// Durable parent-side wait state for event-driven child-session orchestration.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WaitingForChildrenState {
     /// Child sessions this parent is currently waiting on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub child_session_ids: Vec<String>,
+    /// Child Inbox sends that armed a wait before activation. A child
+    /// without an entry has an independent wait, including records from older Hosts.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provisional_deliveries: BTreeMap<String, Vec<PendingChildDeliveryWait>>,
     /// Wait completion policy.
     #[serde(default)]
     pub wait_for: ChildWaitPolicy,
@@ -177,6 +239,82 @@ pub struct WaitingForChildrenState {
 }
 
 impl WaitingForChildrenState {
+    pub fn register_child(
+        &mut self,
+        child: String,
+        tool_call: Option<String>,
+        delivery: Option<&ChildDeliveryWaitAttempt>,
+    ) {
+        let existing = self.child_session_ids.contains(&child);
+        if let Some(attempt) = delivery {
+            if !existing || self.provisional_deliveries.contains_key(&child) {
+                let attempts = self
+                    .provisional_deliveries
+                    .entry(child.clone())
+                    .or_default();
+                if !attempts.iter().any(|entry| entry.attempt == *attempt) {
+                    attempts.push(PendingChildDeliveryWait {
+                        attempt: attempt.clone(),
+                        cleanup_pending: false,
+                    });
+                }
+            }
+        } else {
+            // An ordinary launch or explicit wait establishes its own obligation.
+            self.provisional_deliveries.remove(&child);
+        }
+        if !existing {
+            self.child_session_ids.push(child);
+        }
+        if self.registered_by_tool_call_id.is_none() {
+            self.registered_by_tool_call_id = tool_call;
+        }
+    }
+
+    /// A retry may recover a proven negative outcome for the same delivery.
+    /// An older attempt with an unknown outcome still owns its membership.
+    pub fn update_delivery(
+        &mut self,
+        child: &str,
+        attempt: &ChildDeliveryWaitAttempt,
+        update: ChildDeliveryWaitUpdate,
+    ) -> ChildDeliveryWaitOutcome {
+        if !self.child_session_ids.iter().any(|id| id == child) {
+            return ChildDeliveryWaitOutcome::NoWait;
+        }
+        let Some(attempts) = self.provisional_deliveries.get_mut(child) else {
+            return ChildDeliveryWaitOutcome::Settled;
+        };
+        match update {
+            ChildDeliveryWaitUpdate::ActivationReserved => {
+                if !attempts.iter().any(|entry| entry.attempt == *attempt) {
+                    return ChildDeliveryWaitOutcome::PreviousAttemptUnconfirmed;
+                }
+                self.provisional_deliveries.remove(child);
+            }
+            ChildDeliveryWaitUpdate::MarkUnreserved => {
+                if let Some(entry) = attempts.iter_mut().find(|entry| entry.attempt == *attempt) {
+                    entry.cleanup_pending = true;
+                }
+            }
+            ChildDeliveryWaitUpdate::ReleaseUnreserved => {
+                attempts.retain(|entry| {
+                    !(entry.cleanup_pending && entry.attempt.same_operation(attempt))
+                });
+                if attempts.is_empty() {
+                    self.provisional_deliveries.remove(child);
+                    self.child_session_ids.retain(|id| id != child);
+                } else if attempts
+                    .iter()
+                    .any(|entry| entry.attempt.same_operation(attempt))
+                {
+                    return ChildDeliveryWaitOutcome::PreviousAttemptUnconfirmed;
+                }
+            }
+        }
+        ChildDeliveryWaitOutcome::Settled
+    }
+
     /// Construct a parent wait over `child_session_ids` with the default
     /// 6-hour wait lease (`timeout_at = now + 6h`) and no registering tool
     /// call. Callers needing a specific lease or originating tool-call id set
@@ -192,6 +330,7 @@ impl WaitingForChildrenState {
     ) -> Self {
         Self {
             child_session_ids,
+            provisional_deliveries: BTreeMap::new(),
             wait_for,
             registered_at: now,
             timeout_at: Some(now + chrono::Duration::hours(6)),
@@ -746,6 +885,7 @@ mod tests {
             wait_for: ChildWaitPolicy::All,
             registered_at: Utc::now(),
             timeout_at: None,
+            provisional_deliveries: Default::default(),
             registered_by_tool_call_id: Some("tool-1".to_string()),
         });
 
@@ -759,6 +899,45 @@ mod tests {
         assert_eq!(wait.child_session_ids.len(), 2);
         assert_eq!(wait.wait_for, ChildWaitPolicy::All);
         assert_eq!(wait.registered_by_tool_call_id.as_deref(), Some("tool-1"));
+    }
+
+    #[test]
+    fn old_waits_and_ordinary_launches_keep_their_membership_after_an_inbox_retry() {
+        let now = Utc::now();
+        let attempt = ChildDeliveryWaitAttempt::new("same-tool-call", now);
+        let legacy = serde_json::json!({
+            "child_session_ids": ["child"], "wait_for": "all", "registered_at": now,
+            "registered_by_tool_call_id": "same-tool-call"
+        });
+        let mut old: WaitingForChildrenState = serde_json::from_value(legacy.clone()).unwrap();
+        old.register_child(
+            "child".into(),
+            Some(attempt.tool_call_id.clone()),
+            Some(&attempt),
+        );
+        old.update_delivery("child", &attempt, ChildDeliveryWaitUpdate::MarkUnreserved);
+        old.update_delivery(
+            "child",
+            &attempt,
+            ChildDeliveryWaitUpdate::ReleaseUnreserved,
+        );
+        assert_eq!(serde_json::to_value(old).unwrap(), legacy);
+
+        let mut live = WaitingForChildrenState::for_children(Vec::new(), ChildWaitPolicy::All, now);
+        live.register_child(
+            "child".into(),
+            Some(attempt.tool_call_id.clone()),
+            Some(&attempt),
+        );
+        live.register_child("child".into(), Some("ordinary-create".into()), None);
+        live.update_delivery("child", &attempt, ChildDeliveryWaitUpdate::MarkUnreserved);
+        live.update_delivery(
+            "child",
+            &attempt,
+            ChildDeliveryWaitUpdate::ReleaseUnreserved,
+        );
+        assert_eq!(live.child_session_ids, ["child"]);
+        assert!(live.provisional_deliveries.is_empty());
     }
 
     #[test]

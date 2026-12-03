@@ -609,6 +609,39 @@ pub trait ChildSessionPort: Send + Sync {
         ))
     }
 
+    /// Arm an identified Inbox attempt. The caller can reconcile an uncertain
+    /// acknowledgement using the same attempt without deleting an independent wait.
+    async fn arm_parent_delivery_wait(
+        &self,
+        parent: &Session,
+        child_id: &str,
+        attempt: &bamboo_domain::ChildDeliveryWaitAttempt,
+    ) -> Result<(), ChildSessionError> {
+        self.register_parent_wait_for_child(&parent.id, child_id, Some(&attempt.tool_call_id))
+            .await
+    }
+
+    async fn update_parent_delivery_wait(
+        &self,
+        parent: &Session,
+        child_id: &str,
+        _attempt: &bamboo_domain::ChildDeliveryWaitAttempt,
+        update: bamboo_domain::ChildDeliveryWaitUpdate,
+    ) -> Result<bamboo_domain::ChildDeliveryWaitOutcome, ChildSessionError> {
+        // Older ports can still deliver and keep an existing wait. They cannot
+        // safely remove a later registration using only the child ID.
+        let current = self.load_parent_session(&parent.id).await?;
+        let waiting = current.created_at == parent.created_at
+            && current
+                .agent_runtime_state
+                .as_ref()
+                .and_then(|state| state.waiting_for_children.as_ref())
+                .is_some_and(|wait| wait.child_session_ids.iter().any(|id| id == child_id));
+        Ok(bamboo_domain::ChildDeliveryWaitOutcome::for_untracked_wait(
+            waiting, update,
+        ))
+    }
+
     /// Register a durable parent wait over an explicit set of children with a
     /// chosen policy (the `SubAgent.wait` action). Returns the number of
     /// children the wait now covers (0 = nothing to wait on).

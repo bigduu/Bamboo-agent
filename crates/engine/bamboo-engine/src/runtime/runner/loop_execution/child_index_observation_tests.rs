@@ -76,6 +76,7 @@ async fn orphan_child_index_failure_preserves_history_and_existing_wait_exactly(
                     wait_for: policy,
                     registered_at,
                     timeout_at: Some(registered_at + chrono::Duration::minutes(10)),
+                    provisional_deliveries: Default::default(),
                     registered_by_tool_call_id: Some("original-wait-call".into()),
                 });
                 session.metadata.insert(

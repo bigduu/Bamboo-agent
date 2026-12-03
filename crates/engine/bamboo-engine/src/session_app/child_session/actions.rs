@@ -1,6 +1,9 @@
 //! Application-layer action functions for child session management.
 
-use bamboo_domain::{AdmissionGate, IdleChildDraftCall, Session};
+use bamboo_domain::{
+    AdmissionGate, ChildDeliveryWaitAttempt, ChildDeliveryWaitOutcome, ChildDeliveryWaitUpdate,
+    IdleChildDraftCall, Session,
+};
 use chrono::Utc;
 use serde_json::json;
 use std::{future::Future, pin::Pin};
@@ -1336,43 +1339,53 @@ pub async fn send_message_to_child_action_with_gate(
         // first, then remove it if delivery did not actually queue a new run.
         // Live messages intentionally retain their non-suspending semantics.
         let armed_wait = wait_if_queued && !is_running;
-        let had_wait = if armed_wait {
-            port.load_parent_session(&parent.id)
-                .await?
-                .agent_runtime_state
-                .as_ref()
-                .and_then(|state| state.waiting_for_children.as_ref())
-                .is_some_and(|wait| wait.child_session_ids.iter().any(|id| id == &child.id))
-        } else {
-            false
-        };
-        if armed_wait {
+        let generated_key =
+            (armed_wait && idempotency_key.is_none()).then(|| uuid::Uuid::new_v4().to_string());
+        let delivery_key = idempotency_key.or(generated_key.as_deref());
+        let attempt = delivery_key
+            .filter(|key| {
+                armed_wait
+                    || (wait_if_queued
+                        && parent
+                            .agent_runtime_state
+                            .as_ref()
+                            .and_then(|rt| rt.waiting_for_children.as_ref())
+                            .and_then(|wait| wait.provisional_deliveries.get(&child.id))
+                            .is_some_and(|items| {
+                                items.iter().any(|item| {
+                                    item.attempt.tool_call_id == *key
+                                        && item.attempt.child_created_at == child.created_at
+                                })
+                            }))
+            })
+            .map(|key| ChildDeliveryWaitAttempt::new(key, child.created_at));
+        let arm = attempt.as_ref().filter(|_| armed_wait);
+        if let Some(attempt) = arm {
             if let Err(error) = port
-                .register_parent_wait_for_child(&parent.id, &child.id, idempotency_key)
+                .arm_parent_delivery_wait(parent, &child.id, attempt)
                 .await
             {
-                return Err(if had_wait {
-                    error
-                } else {
-                    rollback_failed_wait_launch(port, &parent.id, &child.id, error).await
-                });
+                return Err(rollback_failed_delivery_wait(
+                    port,
+                    parent,
+                    &child.id,
+                    Some(attempt),
+                    error,
+                )
+                .await);
             }
         }
         if delivery_gate.is_some_and(bamboo_domain::AdmissionGate::is_cancelled) {
             let error = ChildSessionError::Execution(
-                "SubAgent tool cancelled before child delivery".to_string(),
+                "SubAgent tool cancelled before child delivery".into(),
             );
-            return Err(if armed_wait && !had_wait {
-                rollback_failed_wait_launch(port, &parent.id, &child.id, error).await
-            } else {
-                error
-            });
+            return Err(rollback_failed_delivery_wait(port, parent, &child.id, arm, error).await);
         }
         let send = port.send_session_message_with_gate(
             &parent.id,
             &child.id,
             &message,
-            idempotency_key,
+            delivery_key,
             delivery_gate,
         );
         // The detached owner must not hold a newly armed parent wait while a
@@ -1391,10 +1404,11 @@ pub async fn send_message_to_child_action_with_gate(
         };
         let delivery = match delivery {
             Ok(delivery) => delivery,
-            Err(error) if armed_wait && !had_wait => {
-                return Err(rollback_failed_wait_launch(port, &parent.id, &child.id, error).await);
+            Err(error) => {
+                return Err(
+                    rollback_failed_delivery_wait(port, parent, &child.id, arm, error).await,
+                )
             }
-            Err(error) => return Err(error),
         };
         let (delivery, activation, status, note, activation_error) = match delivery {
             super::ChildSessionMessageDelivery::Activated(receipt) => {
@@ -1438,12 +1452,22 @@ pub async fn send_message_to_child_action_with_gate(
                 Some(error),
             ),
         };
-        let cleanup_error = if armed_wait && !had_wait && status != "queued" {
-            port.rollback_parent_wait_for_child(&parent.id, &child.id)
+        let reserved =
+            activation == Some(bamboo_domain::SessionActivationDisposition::ActivationReserved);
+        let wait_result = match attempt.as_ref() {
+            Some(attempt) if reserved => {
+                port.update_parent_delivery_wait(
+                    parent,
+                    &child.id,
+                    attempt,
+                    ChildDeliveryWaitUpdate::ActivationReserved,
+                )
                 .await
-                .err()
-        } else {
-            None
+            }
+            Some(attempt) => {
+                release_delivery_wait(port, parent, &child.id, attempt, armed_wait).await
+            }
+            None => Ok(ChildDeliveryWaitOutcome::NoWait),
         };
         let mut result = json!({
             "child_session_id": child.id,
@@ -1459,18 +1483,30 @@ pub async fn send_message_to_child_action_with_gate(
             "message_count": child.messages.len(),
             "note": note,
         });
-        if let Some(error) = cleanup_error {
-            tracing::warn!(
-                parent_session_id = %parent.id,
-                child_session_id = %child.id,
-                message_id = %delivery.id,
-                %error,
-                "Could not confirm parent wait rollback after Child Inbox delivery"
-            );
-            result["parent_wait_cleanup"] = json!({
-                "status": "unconfirmed",
-                "code": "parent_wait_rollback_failed",
-            });
+        let cleanup_code = match wait_result {
+            Ok(ChildDeliveryWaitOutcome::PreviousAttemptUnconfirmed) => {
+                Some("previous_delivery_wait_unconfirmed")
+            }
+            Ok(ChildDeliveryWaitOutcome::NoWait) if reserved && wait_if_queued => {
+                result["parent_wait_registered"] = json!(false);
+                None
+            }
+            Ok(_) => None,
+            Err(error) => {
+                tracing::warn!(parent_session_id = %parent.id, child_session_id = %child.id,
+                    message_id = %delivery.id, %error, "Could not confirm the parent wait after Child Inbox delivery");
+                Some(if reserved {
+                    "parent_wait_confirmation_failed"
+                } else {
+                    "parent_wait_rollback_failed"
+                })
+            }
+        };
+        if let Some(code) = cleanup_code {
+            result["parent_wait_cleanup"] = json!({"status":"unconfirmed", "code":code});
+            if let Some(key) = generated_key {
+                result["parent_wait_cleanup"]["retry_key"] = json!(key);
+            }
         }
         return Ok(result);
     }
@@ -1497,6 +1533,52 @@ pub async fn send_message_to_child_action_with_gate(
         "message_count": child.messages.len(),
         "note": "Follow-up message appended. Use action=run to execute the child session.",
     }))
+}
+
+async fn release_delivery_wait(
+    port: &dyn ChildSessionPort,
+    parent: &Session,
+    child_id: &str,
+    attempt: &ChildDeliveryWaitAttempt,
+    armed: bool,
+) -> Result<ChildDeliveryWaitOutcome, ChildSessionError> {
+    if armed {
+        // Persist the negative activation before removal. A failed removal can
+        // then be retried across a Host restart without guessing a past outcome.
+        port.update_parent_delivery_wait(
+            parent,
+            child_id,
+            attempt,
+            ChildDeliveryWaitUpdate::MarkUnreserved,
+        )
+        .await?;
+    }
+    port.update_parent_delivery_wait(
+        parent,
+        child_id,
+        attempt,
+        ChildDeliveryWaitUpdate::ReleaseUnreserved,
+    )
+    .await
+}
+
+async fn rollback_failed_delivery_wait(
+    port: &dyn ChildSessionPort,
+    parent: &Session,
+    child_id: &str,
+    attempt: Option<&ChildDeliveryWaitAttempt>,
+    error: ChildSessionError,
+) -> ChildSessionError {
+    if let Some(attempt) = attempt {
+        if let Err(rollback_error) =
+            release_delivery_wait(port, parent, child_id, attempt, true).await
+        {
+            return ChildSessionError::Execution(format!(
+                "{error}; parent-wait rollback failed: {rollback_error}"
+            ));
+        }
+    }
+    error
 }
 
 /// Undo only this child's wait entry when a launch fails after the wait was

@@ -894,6 +894,7 @@ impl ChildSessionAdapter {
                     if let Some(wait) = runtime_state.waiting_for_children.as_mut() {
                         let previous_len = wait.child_session_ids.len();
                         wait.child_session_ids.retain(|id| id != &child_session_id);
+                        wait.provisional_deliveries.remove(&child_session_id);
                         changed = wait.child_session_ids.len() != previous_len;
                         clear_wait = wait.child_session_ids.is_empty();
                     }
@@ -1048,6 +1049,56 @@ impl ChildSessionAdapter {
             .collect()
     }
 
+    fn parent_wait_publisher(&self, parent: &Session) -> bamboo_domain::RootActorRuntimePublisher {
+        let cache = self.sessions_cache.clone();
+        let history = parent.clone();
+        Arc::new(move |saved| {
+            if let Some(cached) = cache.get(&saved.id) {
+                cached.update(|current| {
+                    if current.created_at != saved.created_at {
+                        *current = saved.clone();
+                        current.messages = history.messages.clone();
+                        current.provider_transcript = history.provider_transcript.clone();
+                        current
+                            .runtime_metadata
+                            .get_or_insert_with(Default::default)
+                            .session_inbox_admission = history.session_inbox_admission().cloned();
+                        return;
+                    }
+
+                    let messages = current.messages.clone();
+                    let transcript = current.provider_transcript.clone();
+                    let admission = current
+                        .runtime_metadata
+                        .as_ref()
+                        .and_then(|metadata| metadata.session_inbox_admission.clone());
+                    *current = saved.clone();
+                    current
+                        .runtime_metadata
+                        .get_or_insert_with(Default::default)
+                        .session_inbox_admission = admission;
+                    current.messages = messages;
+                    current.provider_transcript = transcript;
+                });
+            } else {
+                let mut snapshot = saved.clone();
+                snapshot.messages = history.messages.clone();
+                snapshot.provider_transcript = history.provider_transcript.clone();
+                snapshot
+                    .runtime_metadata
+                    .get_or_insert_with(Default::default)
+                    .session_inbox_admission = history
+                    .runtime_metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.session_inbox_admission.clone());
+                cache.insert(
+                    snapshot.id.clone(),
+                    Arc::new(bamboo_engine::SessionSnapshot::new(snapshot)),
+                );
+            }
+        })
+    }
+
     /// Persist a batch of parent-wait registrations in one runtime-only save.
     async fn flush_parent_waits(
         &self,
@@ -1069,8 +1120,6 @@ impl ChildSessionAdapter {
             return Err(ChildSessionError::NotFound(parent_session_id.to_string()));
         };
 
-        let cache = self.sessions_cache.clone();
-        let history = parent.clone();
         let (_, count) = self
             .persistence
             .register_child_wait_and_publish(
@@ -1078,52 +1127,7 @@ impl ChildSessionAdapter {
                 batch,
                 policy,
                 check_terminal,
-                Arc::new(move |saved| {
-                    if let Some(cached) = cache.get(&saved.id) {
-                        cached.update(|current| {
-                            if current.created_at != saved.created_at {
-                                *current = saved.clone();
-                                current.messages = history.messages.clone();
-                                current.provider_transcript = history.provider_transcript.clone();
-                                current
-                                    .runtime_metadata
-                                    .get_or_insert_with(Default::default)
-                                    .session_inbox_admission =
-                                    history.session_inbox_admission().cloned();
-                                return;
-                            }
-
-                            let messages = current.messages.clone();
-                            let transcript = current.provider_transcript.clone();
-                            let admission = current
-                                .runtime_metadata
-                                .as_ref()
-                                .and_then(|metadata| metadata.session_inbox_admission.clone());
-                            *current = saved.clone();
-                            current
-                                .runtime_metadata
-                                .get_or_insert_with(Default::default)
-                                .session_inbox_admission = admission;
-                            current.messages = messages;
-                            current.provider_transcript = transcript;
-                        });
-                    } else {
-                        let mut snapshot = saved.clone();
-                        snapshot.messages = history.messages.clone();
-                        snapshot.provider_transcript = history.provider_transcript.clone();
-                        snapshot
-                            .runtime_metadata
-                            .get_or_insert_with(Default::default)
-                            .session_inbox_admission = history
-                            .runtime_metadata
-                            .as_ref()
-                            .and_then(|metadata| metadata.session_inbox_admission.clone());
-                        cache.insert(
-                            snapshot.id.clone(),
-                            Arc::new(bamboo_engine::SessionSnapshot::new(snapshot)),
-                        );
-                    }
-                }),
+                self.parent_wait_publisher(&parent),
             )
             .await
             .map_err(|error| {
@@ -2203,6 +2207,50 @@ impl ChildSessionPort for ChildSessionAdapter {
             tool_call_id,
         )
         .await
+    }
+
+    async fn arm_parent_delivery_wait(
+        &self,
+        parent: &Session,
+        child_id: &str,
+        attempt: &bamboo_domain::ChildDeliveryWaitAttempt,
+    ) -> Result<(), ChildSessionError> {
+        self.persistence
+            .register_child_delivery_wait_and_publish(
+                parent,
+                child_id,
+                attempt,
+                self.parent_wait_publisher(parent),
+            )
+            .await
+            .map_err(|error| {
+                ChildSessionError::Execution(format!(
+                    "failed to register parent delivery wait: {error}"
+                ))
+            })
+    }
+
+    async fn update_parent_delivery_wait(
+        &self,
+        parent: &Session,
+        child_id: &str,
+        attempt: &bamboo_domain::ChildDeliveryWaitAttempt,
+        update: bamboo_domain::ChildDeliveryWaitUpdate,
+    ) -> Result<bamboo_domain::ChildDeliveryWaitOutcome, ChildSessionError> {
+        self.persistence
+            .settle_child_delivery_wait(
+                parent,
+                child_id,
+                attempt,
+                update,
+                self.parent_wait_publisher(parent),
+            )
+            .await
+            .map_err(|error| {
+                ChildSessionError::Execution(format!(
+                    "failed to update parent delivery wait: {error}"
+                ))
+            })
     }
 
     async fn rollback_parent_wait_for_child(

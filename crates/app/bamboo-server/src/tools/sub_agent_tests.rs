@@ -849,6 +849,7 @@ struct WaitOrderPort {
     hold_wait_after_persist: AtomicBool,
     fail_wait_after_persist: AtomicBool,
     fail_wait_rollback: AtomicBool,
+    fail_wait_confirmation: AtomicBool,
     first_enqueue_entered: tokio::sync::Notify,
     release_first_enqueue: tokio::sync::Notify,
     message_delivery_entered: tokio::sync::Notify,
@@ -883,6 +884,7 @@ impl WaitOrderPort {
             hold_wait_after_persist: AtomicBool::new(false),
             fail_wait_after_persist: AtomicBool::new(false),
             fail_wait_rollback: AtomicBool::new(false),
+            fail_wait_confirmation: AtomicBool::new(false),
             first_enqueue_entered: tokio::sync::Notify::new(),
             release_first_enqueue: tokio::sync::Notify::new(),
             message_delivery_entered: tokio::sync::Notify::new(),
@@ -1182,6 +1184,54 @@ impl ChildSessionPort for WaitOrderPort {
             ));
         }
         Ok(())
+    }
+
+    async fn arm_parent_delivery_wait(
+        &self,
+        parent: &Session,
+        child_id: &str,
+        attempt: &bamboo_domain::ChildDeliveryWaitAttempt,
+    ) -> Result<(), ChildSessionError> {
+        *self.last_wait_child_id.write().unwrap() = Some(child_id.to_string());
+        self.inner
+            .arm_parent_delivery_wait(parent, child_id, attempt)
+            .await?;
+        if self.hold_wait_after_persist.swap(false, Ordering::SeqCst) {
+            self.wait_persisted.notify_one();
+            self.release_wait.notified().await;
+        }
+        if self.fail_wait_after_persist.swap(false, Ordering::SeqCst) {
+            return Err(ChildSessionError::Execution(
+                "injected parent wait acknowledgement failure".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn update_parent_delivery_wait(
+        &self,
+        parent: &Session,
+        child_id: &str,
+        attempt: &bamboo_domain::ChildDeliveryWaitAttempt,
+        update: bamboo_domain::ChildDeliveryWaitUpdate,
+    ) -> Result<bamboo_domain::ChildDeliveryWaitOutcome, ChildSessionError> {
+        if update == bamboo_domain::ChildDeliveryWaitUpdate::ActivationReserved
+            && self.fail_wait_confirmation.swap(false, Ordering::SeqCst)
+        {
+            return Err(ChildSessionError::Execution(
+                "injected wait confirmation error".into(),
+            ));
+        }
+        if update == bamboo_domain::ChildDeliveryWaitUpdate::ReleaseUnreserved
+            && self.fail_wait_rollback.swap(false, Ordering::SeqCst)
+        {
+            return Err(ChildSessionError::Execution(
+                "injected parent wait rollback failure".into(),
+            ));
+        }
+        self.inner
+            .update_parent_delivery_wait(parent, child_id, attempt, update)
+            .await
     }
 
     async fn rollback_parent_wait_for_child(

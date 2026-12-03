@@ -1993,8 +1993,58 @@ impl LockedSessionStore {
         check_terminal: bool,
         publish: bamboo_domain::RootActorRuntimePublisher,
     ) -> std::io::Result<(Session, usize)> {
+        self.register_child_wait_with_delivery(
+            expected,
+            batch,
+            policy,
+            check_terminal,
+            None,
+            publish,
+        )
+        .await
+    }
+
+    pub async fn register_child_delivery_wait_and_publish(
+        &self,
+        parent: &Session,
+        child_id: &str,
+        attempt: &bamboo_domain::ChildDeliveryWaitAttempt,
+        publish: bamboo_domain::RootActorRuntimePublisher,
+    ) -> std::io::Result<()> {
+        let batch = [(child_id.to_owned(), Some(attempt.tool_call_id.clone()))];
+        self.register_child_wait_with_delivery(
+            parent,
+            &batch,
+            bamboo_domain::ChildWaitPolicy::All,
+            false,
+            Some((child_id, attempt)),
+            publish,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn register_child_wait_with_delivery(
+        &self,
+        expected: &Session,
+        batch: &[(String, Option<String>)],
+        policy: bamboo_domain::ChildWaitPolicy,
+        check_terminal: bool,
+        delivery: Option<(&str, &bamboo_domain::ChildDeliveryWaitAttempt)>,
+        publish: bamboo_domain::RootActorRuntimePublisher,
+    ) -> std::io::Result<(Session, usize)> {
         let _guard = self.acquire_lock(&expected.id).await;
         if self.storage.supports_atomic_child_wait_control_plane() {
+            if let Some((child_id, attempt)) =
+                delivery.filter(|_| self.storage.supports_atomic_child_delivery_wait())
+            {
+                return self
+                    .storage
+                    .register_child_delivery_wait_control_plane(
+                        expected, child_id, attempt, publish,
+                    )
+                    .await;
+            }
             return self
                 .storage
                 .register_child_wait_control_plane(expected, batch, policy, check_terminal, publish)
@@ -2016,6 +2066,14 @@ impl LockedSessionStore {
                 )
             })?;
         validate_incarnation(expected, &latest)?;
+        if let Some((child_id, attempt)) = delivery {
+            let child = self.storage.load_runtime_control_plane(child_id).await?;
+            crate::v2::child_wait_control_plane::validate_delivery_child(
+                &latest,
+                child.as_ref(),
+                attempt,
+            )?;
+        }
         let mut pending = Vec::new();
         let mut satisfied = false;
         for entry in batch {
@@ -2041,11 +2099,78 @@ impl LockedSessionStore {
             return Ok((latest, 0));
         }
         let count = pending.len();
-        register_pending(&mut latest, pending, policy, check_terminal)?;
+        register_pending(
+            &mut latest,
+            pending,
+            policy,
+            check_terminal,
+            delivery.map(|(_, attempt)| attempt),
+        )?;
         self.save_runtime_state_rebasing_task_conflicts(&mut latest)
             .await?;
         publish(&latest);
         Ok((latest, count))
+    }
+
+    /// Settle only the interest of this Child Inbox delivery. Re-read and retry
+    /// when another writer changes the wait under the same physical Session lock.
+    pub async fn settle_child_delivery_wait(
+        &self,
+        origin: &Session,
+        child_id: &str,
+        attempt: &bamboo_domain::ChildDeliveryWaitAttempt,
+        update: bamboo_domain::ChildDeliveryWaitUpdate,
+        publish: bamboo_domain::RootActorRuntimePublisher,
+    ) -> std::io::Result<bamboo_domain::ChildDeliveryWaitOutcome> {
+        use crate::v2::child_wait_control_plane::{runtime, validate_incarnation, write_runtime};
+        loop {
+            let expected = self
+                .storage
+                .load_runtime_control_plane(&origin.id)
+                .await?
+                .ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::NotFound, "parent Session disappeared")
+                })?;
+            validate_incarnation(origin, &expected)?;
+            if self.storage.supports_atomic_child_wait_control_plane()
+                && !self.storage.supports_atomic_child_delivery_wait()
+            {
+                let waiting = runtime(&expected)
+                    .waiting_for_children
+                    .is_some_and(|wait| wait.child_session_ids.iter().any(|id| id == child_id));
+                return Ok(bamboo_domain::ChildDeliveryWaitOutcome::for_untracked_wait(
+                    waiting, update,
+                ));
+            }
+            let mut candidate = expected.clone();
+            let mut state = runtime(&candidate);
+            let mut outcome = bamboo_domain::ChildDeliveryWaitOutcome::NoWait;
+            if let Some(wait) = state.waiting_for_children.as_mut() {
+                outcome = wait.update_delivery(child_id, attempt, update);
+                if wait.child_session_ids.is_empty() {
+                    state.waiting_for_children = None;
+                    if candidate
+                        .metadata
+                        .get("runtime.suspend_reason")
+                        .is_some_and(|v| v == "waiting_for_children")
+                    {
+                        candidate.metadata.remove("runtime.suspend_reason");
+                    }
+                }
+                write_runtime(&mut candidate, state)?;
+            }
+            if self
+                .compare_exchange_child_wait_and_publish(
+                    &expected,
+                    &mut candidate,
+                    true,
+                    publish.clone(),
+                )
+                .await?
+            {
+                return Ok(outcome);
+            }
+        }
     }
 
     pub async fn compare_exchange_child_wait_and_publish(
