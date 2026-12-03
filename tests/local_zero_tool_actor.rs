@@ -2,6 +2,9 @@
 //! Only the provider is simulated; native Tokio fixtures never select a Worker.
 //! Explicit Ultra + a normally selected deny-all profile opts in; no manual claim.
 #![cfg(unix)]
+#[path = "support/listener_discovery.rs"]
+mod listener_discovery;
+
 use actix_web::{web, App, HttpResponse, HttpServer};
 use bamboo_agent_core::storage::Storage;
 use bamboo_domain::{
@@ -9,8 +12,10 @@ use bamboo_domain::{
     ActorSnapshotPrincipal, DISCOVERY_CONTROL_FALLBACK_TOOL_NAME,
 };
 use bamboo_storage::SessionStoreV2;
+use listener_discovery::ListenerDiscovery;
 use serde_json::{json, Value};
 use std::{
+    net::SocketAddr,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -1320,7 +1325,7 @@ async fn fixture_sessions_poll_exhausts_http_request_timeout() {
 }
 
 fn start(data: &Path, port: u16) -> Host {
-    start_with_static_dir(data, port, None)
+    start_with_static_dir(data, port, None).0
 }
 
 fn fixture_host_log_tail(data: &Path) -> String {
@@ -1353,7 +1358,7 @@ fn fixture_host_log_tail_is_bounded_and_preserves_latest_diagnostic() {
     assert!(tail.ends_with("fixture-owned startup failure\n"));
 }
 
-fn start_with_static_dir(data: &Path, port: u16, static_dir: Option<&Path>) -> Host {
+fn start_with_static_dir(data: &Path, port: u16, static_dir: Option<&Path>) -> (Host, u64) {
     let mut log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -1366,32 +1371,101 @@ fn start_with_static_dir(data: &Path, port: u16, static_dir: Option<&Path>) -> H
         chrono::Utc::now()
     )
     .unwrap();
+    let log_start = log.metadata().unwrap().len();
     let mut command = Command::new(env!("CARGO_BIN_EXE_bamboo"));
     if let Some(static_dir) = static_dir {
         command.arg("serve").arg("--static-dir").arg(static_dir);
     } else {
         command.arg("serve");
     }
-    Host(
-        command
-            .args([
-                "--bind",
-                "127.0.0.1",
-                "--port",
-                &port.to_string(),
-                "--data-dir",
-            ])
-            .arg(data)
-            .current_dir(data)
-            .env("HOME", data.join("home"))
-            .env("BAMBOO_JIANDU_DATA_DIR", data.join("jiandu"))
-            .env("RUST_LOG", "warn")
-            .stdout(Stdio::from(log.try_clone().unwrap()))
-            .stderr(Stdio::from(log))
-            .spawn()
-            .unwrap(),
-        None,
+    let child = command
+        .args([
+            "--bind",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+            "--data-dir",
+        ])
+        .arg(data)
+        .current_dir(data)
+        .env("HOME", data.join("home"))
+        .env("BAMBOO_JIANDU_DATA_DIR", data.join("jiandu"))
+        .env(
+            "RUST_LOG",
+            if port == 0 {
+                "warn,bamboo_server::server::entrypoints=info"
+            } else {
+                "warn"
+            },
+        )
+        .stdout(Stdio::from(log.try_clone().unwrap()))
+        .stderr(Stdio::from(log))
+        .spawn()
+        .unwrap();
+    (Host(child, None), log_start)
+}
+
+async fn start_initial_host(data: &Path, client: &reqwest::Client) -> (Host, SocketAddr) {
+    let log = data.join("host.log");
+    let (mut host, log_start) = start_with_static_dir(data, 0, None);
+    let mut discovery = ListenerDiscovery::new(log_start);
+    let address = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Some(status) = host.0.try_wait().unwrap() {
+                panic!(
+                    "Host exited before health ({status}): {}",
+                    fixture_host_log_tail(data)
+                );
+            }
+            if let Some(address) = discovery.read(&log).expect("read current Host listener") {
+                if client
+                    .get(format!("http://{address}/api/v1/health"))
+                    .send()
+                    .await
+                    .is_ok_and(|response| response.status().is_success())
+                {
+                    assert!(
+                        host.0.try_wait().unwrap().is_none(),
+                        "Host exited during health: {}",
+                        fixture_host_log_tail(data)
+                    );
+                    break address;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "Host startup health timeout: {}",
+            fixture_host_log_tail(data)
+        )
+    });
+    (host, address)
+}
+
+#[actix_web::test]
+async fn initial_zero_tool_host_ignores_an_older_healthy_listener() {
+    let _admission = FIXTURE_LISTENER_ADMISSION.lock().await;
+    let previous = tempfile::tempdir().unwrap();
+    let current = tempfile::tempdir().unwrap();
+    let client = fixture_http_client();
+    let (_previous_host, previous_address) = start_initial_host(previous.path(), &client).await;
+    // The old endpoint can still return healthy while the new Host starts.
+    std::fs::write(
+        current.path().join("host.log"),
+        format!("Unified server running on http://{previous_address}\n"),
     )
+    .unwrap();
+    let (_current_host, address) = start_initial_host(current.path(), &client).await;
+    assert_ne!(address, previous_address);
+    assert_eq!(
+        std::net::TcpListener::bind(address)
+            .expect_err("the current Host owns its listener")
+            .kind(),
+        std::io::ErrorKind::AddrInUse
+    );
 }
 async fn fixture(
     ultra: bool,
@@ -1481,39 +1555,9 @@ async fn fixture_with_followups(
     let handle = running.handle();
     actix_web::rt::spawn(running);
     std::fs::write(data.join("config.json"),serde_json::to_vec(&json!({"provider":"openai","features":{"provider_model_ref":true},"providers":{"openai":{"api_key":"fixture","base_url":provider_url,"model":"plain-root","runtime_models":["plain-root","plain-child"]}},"defaults":{"chat":{"provider":"openai","model":"plain-root"}},"subagents":{"runtime":"actor","executor":"bamboo_runtime","worker_bin":env!("CARGO_BIN_EXE_bamboo"),"worker_args":["subagent-worker"],"max_concurrent":1}})).unwrap()).unwrap();
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let mut host = start(&data, port);
-    let base = format!("http://127.0.0.1:{port}/api/v1");
     let client = fixture_http_client();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            assert!(
-                host.0.try_wait().unwrap().is_none(),
-                "Host exited: {}",
-                std::fs::read_to_string(data.join("host.log")).unwrap()
-            );
-            if client
-                .get(format!("{base}/health"))
-                .send()
-                .await
-                .is_ok_and(|response| response.status().is_success())
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| {
-        panic!(
-            "Host startup health timeout: {}",
-            fixture_host_log_tail(&data)
-        )
-    });
+    let (mut host, address) = start_initial_host(&data, &client).await;
+    let base = format!("http://{address}/api/v1");
     drop(listener_admission);
     let response = client.post(format!("{base}/chat")).json(&json!({"session_id":"plain-root","message":"Delegate one plain answer","model":"plain-root","provider":"openai","model_ref":{"provider":"openai","model":"plain-root"},"thinking_mode":if ultra {"ultra"} else {"standard"},"permission_mode":"bypass","workspace_path":workspace,"project_id":project.id})).send().await.unwrap();
     assert!(
@@ -1683,7 +1727,7 @@ async fn fixture_with_followups(
         probe.release.store(false, Ordering::SeqCst);
         let delay = (deadline - chrono::Utc::now()).to_std().unwrap_or_default();
         tokio::time::sleep(delay + Duration::from_millis(10)).await;
-        host = start(&data, port);
+        host = start(&data, address.port());
         tokio::time::timeout(Duration::from_secs(30), async {
             while !client
                 .get(format!("{base}/health"))
@@ -3639,7 +3683,7 @@ async fn message_only_fixture(
     if let Some(browser) = &mut browser {
         browser.host_log = Some(data.join("host.log"));
     }
-    let mut host = start_with_static_dir(
+    let (mut host, _) = start_with_static_dir(
         &data,
         port,
         browser.as_ref().map(|b| b.static_dir.as_path()),
@@ -4059,7 +4103,7 @@ async fn message_only_fixture(
         );
     }
     if let Some(browser) = &browser {
-        let mut restarted = start_with_static_dir(&data, port, Some(&browser.static_dir));
+        let (mut restarted, _) = start_with_static_dir(&data, port, Some(&browser.static_dir));
         restarted.record_cleanup(
             "restarted_host",
             Some(browser.info.with_extension("cleanup.jsonl")),
