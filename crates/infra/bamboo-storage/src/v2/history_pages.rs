@@ -124,16 +124,14 @@ impl<'de> Visitor<'de> for VisibleRecords {
 
 impl HistoryIndex {
     fn is_current(&self, observed: Option<FileVersion>, expected: FileVersion) -> bool {
-        if observed != Some(expected) {
-            return false;
-        }
+        let same_version = observed == Some(expected);
         #[cfg(target_os = "macos")]
         {
-            self.watch.unchanged()
+            same_version && self.watch.unchanged()
         }
         #[cfg(not(target_os = "macos"))]
         {
-            true
+            same_version
         }
     }
 
