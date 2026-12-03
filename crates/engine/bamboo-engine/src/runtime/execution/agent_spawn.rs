@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
+use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -91,6 +92,28 @@ impl SessionExecutionReservation {
     /// Attach the clock supplied by this execution's local caller.
     pub fn set_run_deadline(&mut self, deadline: Option<RunDeadline>) {
         self.run_deadline = deadline;
+    }
+
+    /// Observe the final persisted Session owned by this Root execution.
+    pub fn set_history_committed_hook(
+        &mut self,
+        hook: SessionHistoryCommittedHook,
+    ) -> io::Result<()> {
+        let actor = self
+            .root_actor
+            .as_mut()
+            .ok_or_else(|| io::Error::other("history callback requires a bound Root Actor"))?;
+        actor.after_history_commit = Some(hook);
+        Ok(())
+    }
+
+    pub(crate) fn reject_startup(&mut self, error: AgentError) -> io::Result<()> {
+        let actor = self
+            .root_actor
+            .as_mut()
+            .ok_or_else(|| io::Error::other("startup rejection requires a bound Root Actor"))?;
+        actor.startup_error = Some(error);
+        Ok(())
     }
 
     /// Attach the canonical birth to this existing owner before accepting an
@@ -442,6 +465,7 @@ impl SessionExecutionReservation {
             child_closure: None,
             selected_input: false,
             run_deadline: None,
+
             armed: true,
         }
     }
@@ -473,6 +497,7 @@ impl SessionExecutionReservation {
             child_closure: None,
             selected_input: false,
             run_deadline: None,
+
             armed: true,
         }
     }
@@ -864,6 +889,7 @@ async fn reserve_logical_session(
         child_closure: None,
         selected_input: false,
         run_deadline: None,
+
         armed: true,
     };
     let registration = register_reserved_activation(
@@ -1087,6 +1113,7 @@ async fn reserve_session_execution_inner(
         child_closure: None,
         selected_input,
         run_deadline: None,
+
         armed: true,
     };
     SessionExecutionReserveOutcome::Reserved(execution_reservation)
@@ -1159,6 +1186,18 @@ pub type SessionCompletionHook = Box<
         ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>
         + Send,
 >;
+
+/// Host bookkeeping driven by the durable final Session snapshot.
+pub type SessionHistoryCommittedHook = Box<
+    dyn for<'a> FnOnce(
+            &'a Session,
+        ) -> futures::future::BoxFuture<'a, Option<SessionActorRetiredHook>>
+        + Send,
+>;
+
+/// A handoff that must wait until the original Actor execution retires.
+pub type SessionActorRetiredHook =
+    Box<dyn for<'a> FnOnce(&'a Session) -> futures::future::BoxFuture<'a, ()> + Send>;
 
 /// Arguments for spawning a background agent execution.
 ///
@@ -1757,6 +1796,8 @@ pub fn spawn_session_execution_with_title_generation(
             }
             let mut root_actor = execution_reservation.root_actor.take().map(|owner| *owner);
             let root_actor_bound = root_actor.is_some();
+            let startup_error = root_actor.as_mut().and_then(|actor| actor.startup_error.take());
+            let history_committed_hook = root_actor.as_mut().and_then(|actor| actor.after_history_commit.take());
             let (_, mut activation_registration) = execution_reservation.disarm_for_execution();
 
             // Panic containment (issue #546): everything below — the terminal
@@ -1772,7 +1813,7 @@ pub fn spawn_session_execution_with_title_generation(
             let result = {
                 use futures::FutureExt;
                 let run = async {
-                    if let Some(error) = work_error {
+                    if let Some(error) = startup_error.or(work_error) {
                         return Err(error);
                     }
                     if let Some(work) = &work {
@@ -2030,6 +2071,15 @@ pub fn spawn_session_execution_with_title_generation(
                 );
             }
 
+            let after_actor_retired = if history_committed {
+                match history_committed_hook {
+                    Some(hook) => hook(&session).await,
+                    None => None,
+                }
+            } else {
+                None
+            };
+
             // Flip the runner registry to a terminal status (which makes session
             // summaries report `is_running: false`) ONLY AFTER the run status is
             // persisted above, so `is_running` and `last_run_status` become
@@ -2064,6 +2114,10 @@ pub fn spawn_session_execution_with_title_generation(
                 if let Some(outer) = &task_outer {
                     outer.actor_finished(finished);
                 }
+            }
+
+            if let Some(hook) = after_actor_retired {
+                hook(&session).await;
             }
 
             let finalization = if let Some(registration) = activation_registration.take() {
@@ -2322,6 +2376,8 @@ pub(super) struct RootActorExecution {
     renewal: Option<tokio::task::JoinHandle<()>>,
     response_events: Vec<AgentEvent>,
     planned_update_startup: Option<Box<Session>>,
+    startup_error: Option<AgentError>,
+    after_history_commit: Option<SessionHistoryCommittedHook>,
 }
 
 impl RootActorExecution {
@@ -2367,6 +2423,8 @@ impl RootActorExecution {
             renewal: Some(renewal),
             response_events: Vec::new(),
             planned_update_startup: None,
+            startup_error: None,
+            after_history_commit: None,
         }
     }
 
@@ -2719,6 +2777,7 @@ mod reservation_tests {
             child_closure: None,
             selected_input: false,
             run_deadline: None,
+
             armed: true,
         };
 
@@ -2757,6 +2816,7 @@ mod reservation_tests {
             child_closure: None,
             selected_input: false,
             run_deadline: None,
+
             armed: true,
         };
 

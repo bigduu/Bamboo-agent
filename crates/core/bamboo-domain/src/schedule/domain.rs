@@ -208,6 +208,9 @@ pub struct ScheduleRunRecord {
     pub outcome_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// Lifetime of the Session attached by the native schedule executor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_created_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

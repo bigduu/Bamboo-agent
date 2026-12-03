@@ -424,6 +424,7 @@ mod tests {
             status: ScheduleRunStatus::Queued,
             outcome_reason: Some("waiting".to_string()),
             session_id: None,
+            session_created_at: None,
             workflow_run_id: None,
             dispatch_lag_ms: Some(15),
             execution_duration_ms: None,

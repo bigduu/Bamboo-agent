@@ -315,6 +315,7 @@ fn manual_queue(
         scheduled_workflows: Default::default(),
         ordinary_run_owners: Default::default(),
         agent_runners: Default::default(),
+        native_execution: None,
         guard_progress: Default::default(),
     };
     (manager, tx, rx)
@@ -683,6 +684,7 @@ async fn old_occurrence_cancellation_never_signals_a_replacement_generation() {
                 "same-session".into(),
                 runner,
             )]))),
+            native_execution: None,
             guard_progress: Default::default(),
         };
         if acknowledged {

@@ -390,7 +390,8 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #3511 exercises Project worktree selection and Work replay in server-tests-1.
 // Worktree inventory and patrol evidence use server-handlers and packages-3.
 // #3521 covers the persisted Root claim in packages-0 and its HTTP Execute in server-execute.
-const FEATURE_SOURCE_SHA256 = "e628dcd11d789df519aec15b3363a1fc54d56b79d1efb0c8c9267b836c6ceb1e";
+// #3540 keeps native Schedule tests in server-other and checkpoint tests in packages-0.
+const FEATURE_SOURCE_SHA256 = "a0c9de0175c9cc2dc485fcd83e2f9769e366ef79d5190c1ee71065029056bce3";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

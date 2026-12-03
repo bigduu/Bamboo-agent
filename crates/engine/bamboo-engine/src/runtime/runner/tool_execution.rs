@@ -20,7 +20,7 @@ use bamboo_domain::{
 use bamboo_llm::LLMProvider;
 use bamboo_metrics::{MetricsCollector, RoundStatus as MetricsRoundStatus};
 
-pub(crate) use no_progress::quiet_poll_guard_active;
+pub(crate) use no_progress::{background_exec_handoff_active, quiet_poll_guard_active};
 pub(crate) use policy::{discovery_tool_fingerprint, ToolPolicyGuard};
 
 const INVALID_TOOL_NAME_MESSAGE: &str = "Invalid tool name. Use the exact function name from the tool definitions and put its parameters in arguments.";
@@ -269,13 +269,14 @@ async fn execute_and_apply_single_tool_call(
         }
     }
 
-    let quiet_guard_active = no_progress::quiet_poll_guard_active(session, runtime_state, config);
-    if quiet_guard_active && policy_guard.quiet_polls.pending() {
+    let quiet_tracking_active =
+        no_progress::background_exec_handoff_active(session, runtime_state, config);
+    if quiet_tracking_active && policy_guard.quiet_polls.pending() {
         policy_guard.quiet_polls.retain_owned_handles(
             &bamboo_tools::tools::bash_runtime::uncollected_polled_shells_for_session(session_id),
         );
     }
-    let suppressed = quiet_guard_active
+    let suppressed = quiet_tracking_active
         .then(|| {
             policy_guard
                 .quiet_polls
@@ -312,6 +313,7 @@ async fn execute_and_apply_single_tool_call(
                 per_call::ToolExecutionOnlyContext {
                     await_quiet_exec: state.single_tool_call
                         && runtime_state.no_human_approver
+                        && !no_progress::unattended_background_exec_enabled(config)
                         && no_progress::quiet_exec_wait_scope(session, config),
                     session_behavior_version,
                     vision_support,
@@ -420,7 +422,7 @@ async fn execute_and_apply_single_tool_call(
             .map(|tool| tool.execution_name())
             .or(admitted_execution_name.as_deref()),
     );
-    if quiet_guard_active {
+    if quiet_tracking_active {
         policy_guard
             .quiet_polls
             .observe(tool_call, &outcome, admitted_execution_name.as_deref());
@@ -768,7 +770,7 @@ async fn execute_round_tool_calls_inner(
         tool_calls
             .iter()
             .map(|tc| {
-                if no_progress::quiet_poll_guard_active(session, runtime_state, config)
+                if no_progress::background_exec_handoff_active(session, runtime_state, config)
                     && per_call::resolve_callable_for_session(
                         session.session_version,
                         effective_callable_set,

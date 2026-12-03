@@ -1649,7 +1649,10 @@ async fn maybe_suspend_for_outstanding_bash(
     // strand the session forever — the self-resume task reloads from
     // persistence, and without a wired hook no resume can ever fire.
     config.persistence.as_ref()?;
-    let hook = config.bash_resume_hook.as_ref()?;
+    let hook = config
+        .bash_resume_hook
+        .as_ref()
+        .filter(|hook| hook.supports_legacy_bash())?;
 
     let mut bash_ids = bamboo_tools::tools::bash_runtime::running_shells_for_session(&session.id);
     if bash_ids.is_empty() {
@@ -1705,7 +1708,9 @@ async fn maybe_suspend_for_background_exec(
     event_tx: &mpsc::Sender<AgentEvent>,
     handle: &str,
 ) -> std::io::Result<bool> {
-    if !crate::runtime::runner::tool_execution::quiet_poll_guard_active(session, runtime, config) {
+    if !crate::runtime::runner::tool_execution::background_exec_handoff_active(
+        session, runtime, config,
+    ) {
         return Ok(false);
     }
     if let Some(wait) = runtime.waiting_for_bash.as_ref() {
@@ -4111,7 +4116,13 @@ async fn run_pipeline_inner(
                 &state.runtime_state,
                 config,
             );
-        if quiet_poll_active {
+        if !max_rounds_summary_used
+            && crate::runtime::runner::tool_execution::background_exec_handoff_active(
+                session,
+                &state.runtime_state,
+                config,
+            )
+        {
             if let Some(handle) = tool_policy_guard.quiet_command_for_background() {
                 if maybe_suspend_for_background_exec(
                     session,
