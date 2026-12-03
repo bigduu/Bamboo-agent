@@ -27,7 +27,9 @@ pub struct TicketDispatchPolicy {
 
 impl ChildSessionAdapter {
     pub(crate) fn supports_native_ticket_budget(&self) -> bool {
-        self.scheduler.supports_native_ticket_budget()
+        self.scheduler
+            .acquire()
+            .is_some_and(|scheduler| scheduler.supports_native_ticket_budget())
     }
 
     pub async fn query_ticket_dispatch(
@@ -78,9 +80,13 @@ impl ChildSessionAdapter {
                 "Ticket dispatch requires a configured local worker and workspace".into(),
             ));
         }
-        self.scheduler.set_ticket_service(Some(service.clone()));
+        let scheduler = self
+            .scheduler
+            .acquire()
+            .ok_or_else(|| Error::AuthorityUnavailable("Child scheduler is unavailable".into()))?;
+        scheduler.set_ticket_service(Some(service.clone()));
         let child_id = ticket_runtime::ticket_child_id(key);
-        let guard = self.scheduler.lock_child_launch(&child_id).await;
+        let guard = scheduler.lock_child_launch(&child_id).await;
         if let (Some(cap), Some(child)) = (
             policy.max_rounds,
             self.storage.load_runtime_control_plane(&child_id).await?,
@@ -165,7 +171,7 @@ impl ChildSessionAdapter {
             .load_session(&child_id)
             .await?
             .ok_or_else(|| Error::AuthorityUnavailable("prepared Child missing".into()))?;
-        if self.scheduler.supports_native_child_startup(&child) {
+        if scheduler.supports_native_child_startup(&child) {
             // Check the frozen profile before reserving or enqueueing a native
             // Run. The executor still applies the live ceiling at startup.
             let profile_tools = named_profile_tool_names(&child).map_err(|_| {

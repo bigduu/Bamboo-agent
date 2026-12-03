@@ -70,6 +70,116 @@ async fn test_app_state_creation() {
 }
 
 #[tokio::test]
+async fn final_host_owner_releases_child_dispatch_while_executor_stays_live() {
+    for graceful in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let host = Arc::new(AppState::new(home.path().to_owned()).await.unwrap());
+        let client = host.clone();
+        let shutdown = host.mcp_proxy_shutdown.clone();
+        let coordinator = Arc::downgrade(&host.child_completion_coordinator);
+        let scheduler = Arc::downgrade(&host.spawn_scheduler);
+        let runner = Arc::downgrade(&host.external_child_runner);
+        drop(host);
+        assert!(!shutdown.is_cancelled());
+        assert!(Arc::ptr_eq(
+            &scheduler.upgrade().unwrap(),
+            &client.spawn_scheduler
+        ));
+
+        if graceful {
+            client.shutdown().await;
+        }
+        drop(client);
+        assert!(shutdown.is_cancelled());
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while coordinator.strong_count() != 0
+                || scheduler.strong_count() != 0
+                || runner.strong_count() != 0
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("idle Child dispatch retained its Host after the final client dropped");
+    }
+}
+
+#[tokio::test]
+async fn child_inbox_reservation_keeps_its_scheduler_across_final_host_drop() {
+    use bamboo_domain::session::runtime_state::SuspensionState;
+    use bamboo_domain::{SessionActivationPolicy, SessionMessageEnvelope};
+    use bamboo_engine::{SessionActivationReserveOutcome, SessionActivationSpawner};
+
+    for begin_before_drop in [true, false] {
+        let home = tempfile::tempdir().unwrap();
+        let host = AppState::new(home.path().to_owned()).await.unwrap();
+        let parent = Session::new("activation-parent", "model");
+        let mut child = Session::new_child_of("activation-child", &parent, "model", "Child");
+        let mut suspended = AgentRuntimeState::new("previous-run");
+        suspended.status = AgentStatusState::Suspended;
+        suspended.suspension = Some(SuspensionState {
+            reason: "paused".into(),
+            suspended_at: chrono::Utc::now(),
+            resumable: true,
+            hook_point: None,
+        });
+        child.agent_runtime_state = Some(suspended.clone());
+        child
+            .metadata
+            .insert("runtime.suspend_reason".into(), "paused".into());
+        let store = host.storage.clone();
+        store.save_session(&parent).await.unwrap();
+        store.save_session(&child).await.unwrap();
+        let guard = host.persistence.acquire_lock(&child.id).await;
+        let receipt = host
+            .session_inbox
+            .deliver_with_activation_intent(
+                &SessionMessageEnvelope::user_input(&child.id, "Continue the task"),
+                SessionActivationPolicy::RespectSpecificWait,
+                None,
+            )
+            .await
+            .unwrap();
+        let coordinator = host.child_completion_coordinator.clone();
+        let scheduler = Arc::downgrade(&host.spawn_scheduler);
+        let reservation = coordinator.reserve_activation(&child.id, receipt.generation);
+        tokio::pin!(reservation);
+        if begin_before_drop {
+            assert!(futures::poll!(&mut reservation).is_pending());
+        }
+        drop(host);
+        drop(guard);
+
+        let outcome = reservation.await;
+        let saved = store.load_session(&child.id).await.unwrap().unwrap();
+        if begin_before_drop {
+            assert!(
+                matches!(outcome, Ok(SessionActivationReserveOutcome::Reserved(_))),
+                "{outcome:?}"
+            );
+            assert!(scheduler.upgrade().is_some());
+            assert_eq!(
+                saved.agent_runtime_state.as_ref().unwrap().status,
+                AgentStatusState::Idle
+            );
+        } else {
+            assert!(outcome
+                .unwrap_err()
+                .to_string()
+                .contains("child spawn scheduler"));
+            assert_eq!(saved.agent_runtime_state.as_ref(), Some(&suspended));
+            assert_eq!(
+                saved
+                    .metadata
+                    .get("runtime.suspend_reason")
+                    .map(String::as_str),
+                Some("paused")
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn injected_tool_event_publishers_are_isolated_between_app_states() {
     let dir_a = tempfile::tempdir().unwrap();
     let dir_b = tempfile::tempdir().unwrap();

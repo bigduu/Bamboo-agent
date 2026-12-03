@@ -154,18 +154,18 @@ fn write_runtime_state(session: &mut Session, runtime_state: &AgentRuntimeState)
 /// Re-read and prepare an activation target under the same per-session
 /// persistence lock that commits the generic suspension clear.
 ///
-/// The boolean is false while a human response is pending or has its own
-/// successor, a child/Bash wait is respected, or a managed update owns resume.
+/// The boolean reports whether the durable wait permits activation. An eligible
+/// Child keeps its suspension intact if this dispatch has no live scheduler.
 async fn prepare_session_inbox_activation(
     persistence: &LockedSessionStore,
     session_id: &str,
     interrupt_specific_wait: bool,
     expected_birth: Option<chrono::DateTime<Utc>>,
+    child_scheduler_available: bool,
 ) -> std::io::Result<Option<(Session, bool)>> {
-    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let ready_for_mutation = ready.clone();
+    let mut eligible = false;
     let saved = persistence
-        .update_runtime_config(session_id, move |latest| {
+        .update_runtime_config(session_id, |latest| {
             // Inbox steering never answers a human question. Check under the
             // same final writer lock, including when an earlier user envelope
             // has already advanced the prefix's interrupt watermark.
@@ -197,6 +197,10 @@ async fn prepare_session_inbox_activation(
             if specifically_waiting && !interrupt_specific_wait {
                 return;
             }
+            eligible = true;
+            if latest.kind == SessionKind::Child && !child_scheduler_available {
+                return;
+            }
             // Explicit steering interrupts only this reasoning gate. The
             // durable child/Bash wait remains owned so later terminal events
             // still have exactly one coordinator and can authorize their
@@ -207,10 +211,9 @@ async fn prepare_session_inbox_activation(
             write_runtime_state(latest, &runtime_state);
             latest.metadata.remove("runtime.suspend_reason");
             latest.updated_at = Utc::now();
-            ready_for_mutation.store(true, std::sync::atomic::Ordering::Release);
         })
         .await?;
-    Ok(saved.map(|session| (session, ready.load(std::sync::atomic::Ordering::Acquire))))
+    Ok(saved.map(|session| (session, eligible)))
 }
 
 fn is_error_like(status: &str) -> bool {
@@ -3041,6 +3044,9 @@ impl ChildCompletionCoordinator {
         target_session_id: &str,
         runtime_startup: Option<bamboo_domain::SessionRuntimeStartup>,
     ) -> Result<SessionActivationReserveOutcome, bamboo_domain::SessionActivationError> {
+        // Keep the Child launch path alive across Inbox I/O and the session
+        // writer lock. A standalone Root can still activate without it.
+        let child_scheduler = self.spawn_scheduler.read().await.upgrade();
         let Some(inbox) = self.agent.session_inbox() else {
             return Err(bamboo_domain::SessionActivationError::Internal(
                 "agent runtime has no SessionInbox".to_string(),
@@ -3073,6 +3079,7 @@ impl ChildCompletionCoordinator {
             runtime_startup
                 .as_ref()
                 .map(|startup| startup.target_created_at),
+            child_scheduler.is_some(),
         )
         .await
         .map_err(|error| {
@@ -3134,7 +3141,7 @@ impl ChildCompletionCoordinator {
                 ))
             }
             SessionKind::Child => {
-                let scheduler = self.spawn_scheduler.read().await.upgrade().ok_or_else(|| {
+                let scheduler = child_scheduler.ok_or_else(|| {
                     bamboo_domain::SessionActivationError::Internal(
                         "child spawn scheduler is not initialized".to_string(),
                     )
@@ -4950,9 +4957,20 @@ impl ChildCompletionCoordinator {
     /// Spawn the watchdog: one boot-time reconciliation pass, then a sweep
     /// every [`CHILD_WAIT_SWEEP_INTERVAL_SECS`]. Call once at server startup.
     pub fn spawn_child_wait_watchdog(self: &Arc<Self>) {
+        self.spawn_child_wait_watchdog_until(tokio_util::sync::CancellationToken::new());
+    }
+
+    /// Finishes any reconciliation already in progress before retiring the Host watchdog.
+    pub fn spawn_child_wait_watchdog_until(
+        self: &Arc<Self>,
+        shutdown: tokio_util::sync::CancellationToken,
+    ) {
         let coordinator = Arc::clone(self);
         tokio::spawn(async move {
             use futures::FutureExt;
+            if shutdown.is_cancelled() {
+                return;
+            }
             if std::panic::AssertUnwindSafe(coordinator.reconcile_orphans_at_boot())
                 .catch_unwind()
                 .await
@@ -4968,7 +4986,11 @@ impl ChildCompletionCoordinator {
             ticker.tick().await;
             let mut wait_states = HashMap::new();
             loop {
-                ticker.tick().await;
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => break,
+                    _ = ticker.tick() => {}
+                }
                 if std::panic::AssertUnwindSafe(coordinator.sweep_child_waits(&mut wait_states))
                     .catch_unwind()
                     .await
@@ -8448,6 +8470,7 @@ mod tests {
             parent_id,
             backlog.interrupt_pending(),
             None,
+            true,
         )
         .await
         .unwrap()
@@ -10178,10 +10201,11 @@ mod tests {
             .await
             .unwrap();
 
-        let (prepared, ready) = prepare_session_inbox_activation(&locked, &session.id, false, None)
-            .await
-            .unwrap()
-            .unwrap();
+        let (prepared, ready) =
+            prepare_session_inbox_activation(&locked, &session.id, false, None, true)
+                .await
+                .unwrap()
+                .unwrap();
         assert!(!ready, "latest durable specific wait must block activation");
         let state = read_runtime_state(&prepared);
         assert!(state.waiting_for_children.is_some());

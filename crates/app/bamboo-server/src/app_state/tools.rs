@@ -417,7 +417,9 @@ pub(super) fn build_root_tools(
         storage: storage.clone(),
         persistence: persistence.clone(),
         session_messenger: Some(session_messenger.clone()),
-        scheduler: spawn_scheduler,
+        scheduler: crate::tools::child_session_adapter::SchedulerBinding::Host(Arc::downgrade(
+            &spawn_scheduler,
+        )),
         sessions_cache: sessions,
         agent_runners: agent_runners.clone(),
         session_event_senders,
