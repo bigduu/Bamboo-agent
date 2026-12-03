@@ -1,7 +1,8 @@
 use super::init::{
-    build_connect_manager, build_provider_handles_with_injected, build_schedule_manager,
-    build_spawn_scheduler, init_mcp_manager, init_metrics_service, init_schedule_store,
-    init_skill_manager, init_storage, load_permission_checker, spawn_session_map_cleanup_task,
+    build_connect_manager, build_provider_handles_with_injected,
+    build_schedule_manager_with_shutdown, build_spawn_scheduler, init_mcp_manager,
+    init_metrics_service, init_schedule_store, init_skill_manager, init_storage,
+    load_permission_checker, spawn_session_map_cleanup_task,
 };
 use super::tools::{build_base_tools, build_root_tools};
 use super::*;
@@ -953,8 +954,10 @@ impl AppState {
 
         // Initialize sub-session spawn scheduler (async background jobs).
         let config_snapshot = config.read().await.clone();
+        let mcp_proxy_shutdown = tokio_util::sync::CancellationToken::new();
+        let shutdown_on_drop = mcp_proxy_shutdown.clone().drop_guard();
         let memory_maintenance_admission =
-            bamboo_engine::auto_dream::MemoryMaintenanceAdmission::default();
+            bamboo_engine::auto_dream::MemoryMaintenanceAdmission::for_host(&mcp_proxy_shutdown);
         let managed_update_runtime = managed_lifecycle_hooks.map(|lifecycle_hooks| {
             super::planned_update::ManagedUpdateRuntime {
                 boot_refusal: super::planned_update::unsupported_host_routes(
@@ -976,8 +979,6 @@ impl AppState {
         // real MCP servers (single MCP host). The supervisor restarts the proxy
         // with bounded backoff after a transient WebSocket drop instead of
         // permanently disabling proxied tools for the worker's lifetime.
-        let mcp_proxy_shutdown = tokio_util::sync::CancellationToken::new();
-        let shutdown_on_drop = mcp_proxy_shutdown.clone().drop_guard();
         if let Some(broker) = config_snapshot.subagents().broker.clone() {
             if !broker.endpoint.trim().is_empty() {
                 let backend: std::sync::Arc<dyn bamboo_agent_core::tools::ToolExecutor> =
@@ -1216,7 +1217,7 @@ impl AppState {
             )))
             .await;
 
-        let schedule_manager = build_schedule_manager(
+        let schedule_manager = build_schedule_manager_with_shutdown(
             schedule_store.clone(),
             non_http_agent.clone(),
             tools_with_task.clone(),
@@ -1234,6 +1235,7 @@ impl AppState {
             project_store.clone(),
             workspace_resolver.clone(),
             workflow_runs.clone(),
+            mcp_proxy_shutdown.clone(),
         );
 
         bamboo_engine::auto_dream::spawn_guarded_auto_dream_task(

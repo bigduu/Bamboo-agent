@@ -32,7 +32,7 @@ use bamboo_memory::memory_store::{
     BlobScanItem, DuplicateCluster, DurableMemoryStatus, MemoryScope, MemoryStore,
 };
 
-use crate::auto_dream::AutoDreamContext;
+use crate::auto_dream::{AutoDreamContext, MemoryMaintenanceAdmission};
 
 const GARDENER_TRACING_TARGET: &str = "bamboo.gardener";
 const GARDENER_RUNTIME_SESSION_ID: &str = "__gardener__";
@@ -672,22 +672,26 @@ async fn run_gardener_passes(
 /// each pass reads config and returns immediately if its gardener is off, and the
 /// poll itself is just a cheap topic-file count.
 pub fn spawn_gardener_task(ctx: AutoDreamContext) {
-    spawn_gardener_task_inner(ctx, None, None);
+    spawn_gardener_task_inner(ctx, None, MemoryMaintenanceAdmission::default());
 }
 
 pub fn spawn_gardener_task_with_project_resolver(
     ctx: AutoDreamContext,
     project_context_resolver: std::sync::Arc<crate::project_context::ProjectContextResolver>,
 ) {
-    spawn_gardener_task_inner(ctx, Some(project_context_resolver), None);
+    spawn_gardener_task_inner(
+        ctx,
+        Some(project_context_resolver),
+        MemoryMaintenanceAdmission::default(),
+    );
 }
 
 pub fn spawn_guarded_gardener_task(
     ctx: AutoDreamContext,
     project_context_resolver: std::sync::Arc<crate::project_context::ProjectContextResolver>,
-    admission: crate::auto_dream::MemoryMaintenanceAdmission,
+    admission: MemoryMaintenanceAdmission,
 ) {
-    spawn_gardener_task_inner(ctx, Some(project_context_resolver), Some(admission));
+    spawn_gardener_task_inner(ctx, Some(project_context_resolver), admission);
 }
 
 fn spawn_gardener_task_inner(
@@ -695,11 +699,13 @@ fn spawn_gardener_task_inner(
     project_context_resolver: Option<
         std::sync::Arc<crate::project_context::ProjectContextResolver>,
     >,
-    admission: Option<crate::auto_dream::MemoryMaintenanceAdmission>,
+    admission: MemoryMaintenanceAdmission,
 ) {
     tokio::spawn(async move {
         let (interval_secs, volume_trigger) = {
-            let guard = ctx.config.read().await;
+            let Some(guard) = admission.while_running(ctx.config.read()).await else {
+                return;
+            };
             let memory = guard.memory().as_ref();
             let interval_secs = memory
                 .map(|memory| memory.gardener_interval_secs)
@@ -718,46 +724,33 @@ fn spawn_gardener_task_inner(
 
         let memory = ctx.memory.clone();
         let mut ticker = tokio::time::interval(Duration::from_secs(poll_secs));
-        let mut last_run = Instant::now();
-        let mut last_run_count =
-            count_gardener_memories(&memory, project_context_resolver.as_deref()).await;
-        // Run once on startup (the first `interval` tick fired immediately before
-        // this change), then let the time/volume conditions drive it.
-        let mut force_first = true;
-
-        loop {
-            ticker.tick().await;
-            let _permit = match &admission {
-                Some(admission) => match admission.enter().await {
-                    Some(permit) => Some(permit),
-                    None => break,
-                },
-                None => None,
+        let mut previous_run: Option<(Instant, usize)> = None;
+        while admission.while_running(ticker.tick()).await.is_some() {
+            let Some(_permit) = admission.enter().await else {
+                break;
             };
-            let current_count =
-                count_gardener_memories(&memory, project_context_resolver.as_deref()).await;
-            let elapsed_secs = last_run.elapsed().as_secs();
-            if !force_first
-                && !should_run_gardener_pass(
-                    elapsed_secs,
+            if let Some((last_run, last_count)) = previous_run {
+                let count =
+                    count_gardener_memories(&memory, project_context_resolver.as_deref()).await;
+                if !should_run_gardener_pass(
+                    last_run.elapsed().as_secs(),
                     interval_secs,
-                    current_count,
-                    last_run_count,
+                    count,
+                    last_count,
                     volume_trigger,
-                )
-            {
-                continue;
+                ) {
+                    continue;
+                }
             }
-            force_first = false;
             run_gardener_passes(&ctx, project_context_resolver.as_deref()).await;
-            last_run = Instant::now();
+            let finished = Instant::now();
             // Re-baseline the count AFTER the pass so the gardener's own file writes
             // don't re-trigger it. Superseded/archived sources are kept as tombstone
             // files, so a split or a dedup-consolidation actually GROWS the topic-file
             // count (a new canonical is written, sources retained); only a hard purge
             // shrinks it. Re-baselining absorbs all of that.
-            last_run_count =
-                count_gardener_memories(&memory, project_context_resolver.as_deref()).await;
+            let count = count_gardener_memories(&memory, project_context_resolver.as_deref()).await;
+            previous_run = Some((finished, count));
         }
     });
 }
@@ -810,6 +803,55 @@ mod tests {
             self.release.wait().await;
             Ok(Vec::new())
         }
+    }
+
+    #[tokio::test]
+    async fn memory_worker_first_gardener_tick_counts_once_after_admission() {
+        use crate::app_context::model_routing_test_support::RoutingContext;
+
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+        let observed = Arc::downgrade(&store);
+        // Only the volume baseline needs a Project enumeration in this fixture.
+        let config = config_with_memory(bamboo_config::MemoryConfig {
+            gardener_enabled: false,
+            dedup_gardener_enabled: false,
+            granularity_freshness_gardener_enabled: false,
+            memory_active_capacity: 0,
+            ..Default::default()
+        });
+        let routes = RoutingContext::new(None);
+        let ctx = AutoDreamContext {
+            storage: store.clone(),
+            session_store: store,
+            memory: MemoryStore::new(home.path()),
+            provider: routes.providers["chat-a"].clone(),
+            config: Arc::new(RwLock::new(config)),
+            provider_registry: routes.registry.clone(),
+        };
+        let projects = Arc::new(PausedProjects {
+            reached: tokio::sync::Barrier::new(2),
+            release: tokio::sync::Barrier::new(2),
+        });
+        let resolver = Arc::new(crate::project_context::ProjectContextResolver::new(
+            projects.clone(),
+        ));
+        let host = tokio_util::sync::CancellationToken::new();
+        let admission = MemoryMaintenanceAdmission::for_host(&host);
+        spawn_guarded_gardener_task(ctx, resolver, admission.clone());
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            projects.reached.wait().await;
+            assert!(admission.try_hold_for_update().unwrap().is_none());
+            host.cancel();
+            projects.release.wait().await;
+            // A second enumeration would stop on the barrier again.
+            while observed.upgrade().is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("first Gardener tick must enumerate once under its permit");
     }
 
     #[tokio::test]
