@@ -159,15 +159,7 @@ impl StreamAccumulationState {
         usage: bamboo_llm::types::ProviderUsageReplacement,
     ) {
         let previous = self.provider_usage.unwrap_or_default();
-        self.provider_usage = Some(ProviderUsageSnapshot {
-            input_tokens: usage.input_tokens,
-            output_tokens: usage.output_tokens,
-            total_tokens: usage.total_tokens,
-            reasoning_tokens: usage.reasoning_tokens,
-            cache_creation_input_tokens: usage.cache_creation_input_tokens,
-            cache_read_input_tokens: usage.cache_read_input_tokens,
-            cache_write_input_tokens: usage.cache_write_input_tokens,
-        });
+        self.provider_usage = Some(usage.into());
         if usage.invalid_fields.input_tokens
             || (previous.input_tokens.is_some() && usage.input_tokens.is_none())
         {

@@ -2781,7 +2781,10 @@ pub fn parse_anthropic_sse_event(
     state.usage_snapshot.observe(event_type, data);
     if matches!(event_type, "message_start" | "message_delta") {
         if let Some(diagnostics) = &state.completion_diagnostics {
-            diagnostics.record_pending_usage(state.usage_snapshot.usage());
+            diagnostics.record_pending_usage(
+                ProviderProtocol::AnthropicMessages2023_06_01,
+                state.usage_snapshot.usage(),
+            );
         }
     }
     match event_type {

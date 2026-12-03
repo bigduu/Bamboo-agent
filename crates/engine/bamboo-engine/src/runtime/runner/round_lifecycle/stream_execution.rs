@@ -2849,24 +2849,33 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     }
     let mut stream_output = match stream_output_result {
         Ok(output) => output,
-        Err(failure) if update.as_ref().is_some_and(StreamInterruption::committed) => {
-            let _ = usage_guard.finish(
-                usage_status(&failure.error),
-                failure.partial_output.provider_usage,
-            );
-            observation.finish(crate::runtime::runner::telemetry_error_outcome(
-                &failure.error,
-            ));
-            if let Some(identity) = failure.partial_output.visible_message.filter(|_| visible) {
-                let _ = event_tx
-                    .send(AgentEvent::VisibleMessageDiscard {
-                        message_id: identity.message_id,
-                    })
-                    .await;
-            }
-            return Err(failure.error);
-        }
         Err(mut failure) => {
+            // A user can cancel a Messages response after it reports counters but
+            // before the stream delivers a terminal usage chunk to the consumer.
+            let usage = failure
+                .partial_output
+                .provider_usage
+                .or_else(|| match &failure.error {
+                    AgentError::Cancelled => completion.pending_messages_usage().map(Into::into),
+                    _ => None,
+                });
+            if let Some(reported) = reported_token_usage(usage) {
+                observation.model_usage(&reported);
+            }
+            let _ = usage_guard.finish(usage_status(&failure.error), usage);
+            if update.as_ref().is_some_and(StreamInterruption::committed) {
+                observation.finish(crate::runtime::runner::telemetry_error_outcome(
+                    &failure.error,
+                ));
+                if let Some(identity) = failure.partial_output.visible_message.filter(|_| visible) {
+                    let _ = event_tx
+                        .send(AgentEvent::VisibleMessageDiscard {
+                            message_id: identity.message_id,
+                        })
+                        .await;
+                }
+                return Err(failure.error);
+            }
             // A generic SSE/body error is no safer to replay than a watchdog
             // expiry once text, reasoning or a tool-call delta was observed.
             let replay_unsafe = provider_manages_retry_budget
@@ -2893,13 +2902,6 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                     );
                 }
             }
-            if let Some(usage) = failure.partial_output.provider_usage {
-                observation.model_usage(&token_usage(usage));
-            }
-            let _ = usage_guard.finish(
-                usage_status(&failure.error),
-                failure.partial_output.provider_usage,
-            );
             observation.finish(crate::runtime::runner::telemetry_error_outcome(
                 &failure.error,
             ));

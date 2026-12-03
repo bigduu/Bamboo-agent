@@ -607,7 +607,10 @@ impl BodhiProvider {
                 {
                     // The legacy proxy emits usage at completion. Retain
                     // observed counts if the agent cuts the stream earlier.
-                    diagnostics.record_pending_usage(usage);
+                    diagnostics.record_pending_usage(
+                        bamboo_domain::ProviderProtocol::GeminiGenerateContentV1Beta,
+                        usage,
+                    );
                 }
                 Ok(chunks)
             },

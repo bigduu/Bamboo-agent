@@ -8,7 +8,7 @@ use crate::types::{LLMChunk, ProviderUsageReplacement};
 use async_trait::async_trait;
 use bamboo_domain::ToolSchema;
 use bamboo_domain::{CapabilityLoadingMode, ReasoningEffort};
-use bamboo_domain::{Message, ModelContextResetReason};
+use bamboo_domain::{Message, ModelContextResetReason, ProviderProtocol};
 use futures::Stream;
 use serde::Serialize;
 use std::future::Future;
@@ -344,7 +344,7 @@ struct CompletionDiagnosticState {
     responses_incomplete_with_client_items_only: bool,
     response_progress_seen: bool,
     repeated_reasoning_tokens: u64,
-    pending_usage: Option<ProviderUsageReplacement>,
+    pending_usage: Option<(ProviderProtocol, ProviderUsageReplacement)>,
     compatible_messages: bool,
     endpoint: Option<&'static str>,
     changed_protocol: bool,
@@ -535,20 +535,31 @@ impl CompletionDiagnostics {
             .response_progress_seen = true;
     }
 
-    pub(crate) fn record_pending_usage(&self, usage: ProviderUsageReplacement) {
+    pub(crate) fn record_pending_usage(
+        &self,
+        protocol: ProviderProtocol,
+        usage: ProviderUsageReplacement,
+    ) {
         self.state
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pending_usage = Some(usage);
+            .unwrap_or_else(|error| error.into_inner())
+            .pending_usage = Some((protocol, usage));
+    }
+
+    /// Counters already reported on this Messages response before cancellation.
+    pub fn pending_messages_usage(&self) -> Option<ProviderUsageReplacement> {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let (protocol, usage) = state.pending_usage?;
+        (protocol == ProviderProtocol::AnthropicMessages2023_06_01).then_some(usage)
     }
 
     pub fn take_pending_usage(&self) -> Option<LLMChunk> {
         self.state
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(|error| error.into_inner())
             .pending_usage
             .take()
-            .and_then(ProviderUsageReplacement::legacy_chunk)
+            .and_then(|(_, usage)| usage.legacy_chunk())
     }
 
     pub(crate) fn record_messages_stop(&self) {
@@ -1637,6 +1648,38 @@ mod tests {
     use futures::{stream, StreamExt};
 
     use super::*;
+
+    #[test]
+    fn pending_messages_usage_tracks_the_latest_reporting_protocol() {
+        let diagnostics = CompletionDiagnostics::default();
+        let measured = ProviderUsageReplacement {
+            input_tokens: Some(13),
+            cache_read_input_tokens: Some(3),
+            ..Default::default()
+        };
+        let revised = ProviderUsageReplacement {
+            input_tokens: None,
+            cache_read_input_tokens: Some(0),
+            ..Default::default()
+        };
+        let messages = ProviderProtocol::AnthropicMessages2023_06_01;
+        diagnostics.record_pending_usage(messages, measured);
+        assert_eq!(diagnostics.pending_messages_usage(), Some(measured));
+        diagnostics.record_pending_usage(messages, revised);
+        assert_eq!(diagnostics.pending_messages_usage(), Some(revised));
+
+        diagnostics.record_pending_usage(ProviderProtocol::GeminiGenerateContentV1Beta, measured);
+        assert_eq!(diagnostics.pending_messages_usage(), None);
+        assert!(matches!(
+            diagnostics.take_pending_usage(),
+            Some(LLMChunk::ProviderUsage {
+                input_tokens: Some(13),
+                cache_read_input_tokens: Some(3),
+                ..
+            })
+        ));
+        assert!(diagnostics.take_pending_usage().is_none());
+    }
 
     #[tokio::test]
     async fn chat_stream_ir_default_flattens_and_delegates() {
