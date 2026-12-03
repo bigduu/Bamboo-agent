@@ -380,7 +380,8 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #3485 covers cold native Ticket reconciliation and its advisory diagnostics in server-app-state.
 // #3496 keeps Child wait policy merging in default Storage (packages-0) and
 // the registered delivery and completion regressions in server-other.
-const FEATURE_SOURCE_SHA256 = "fa2533bacc072d5ef68c613e074fdde79a0fb0b6a43662ed37f641887d776626";
+// #3499 exercises missing, readable and replaced Session Main paths in default Storage (packages-0).
+const FEATURE_SOURCE_SHA256 = "405128343e05956fe2a24dfd40efde9c282430f538e82754fb97f58d335fbd88";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
