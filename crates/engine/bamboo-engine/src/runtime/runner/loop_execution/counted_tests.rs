@@ -553,6 +553,7 @@ fn interrupted_state() -> LoopState {
         control: None,
         task_list_stop: None,
         workspace_file_stop: None,
+        test_command_stop: None,
     }
 }
 

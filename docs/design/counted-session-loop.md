@@ -76,6 +76,26 @@ The version-four checkpoint keeps the relative path and the latest observation
 with its iteration, Workspace path when available and typed result. Use
 `inspect_loop` to read `workspace_file_stop` from a reopened Session.
 
+`CountedLoopConfig::new(k, rounds).until_test_command_succeeds("cargo test --locked")`
+selects the test command condition. The configured command is nonempty, at
+most 4,096 UTF-8 bytes and matched exactly. The runner observes existing
+native `exec_command` calls in the Session's default Workspace, with `workdir`
+omitted or set to `.`, and native `write_stdin` results for the matching shell
+handle in the same iteration. A retained output read leaves the observation
+alone. The shell's bound directory must match the Session Workspace when the
+result is applied and at the iteration boundary. Exit zero from the latest
+matching command advances to ordinary finalization. A nonzero exit, pending or
+unavailable result, or missing match leaves the existing limits in charge.
+The exhausted round budget retains its usual completion reason even when the
+last observation records exit zero.
+The predicate launches no commands and the existing tool permissions,
+explicit stop and Session cancellation still apply.
+
+The version-five checkpoint stores the command digest and the latest completed
+iteration's typed observation. Use `inspect_loop` to read `test_command_stop`
+from a reopened Session. The checkpoint contains no command text or live shell
+handle. Existing checkpoint versions remain readable.
+
 `runtime.counted_loop` holds the versioned `LoopState` through normal Session
 persistence. A generation has an immutable objective revision of 1, an execution
 owner, monotonically increasing state revision, iteration admissions/completions,

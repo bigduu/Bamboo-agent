@@ -4,6 +4,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 
 use crate::runtime::config::AgentLoopConfig;
+use crate::runtime::counted_loop::{self, TestShellReceipt};
 use crate::runtime::task_context::TaskLoopContext;
 use bamboo_agent_core::tools::{
     parse_tool_args_best_effort, tool_start_arguments_for_display, ExecutingSupervisorObservation,
@@ -153,6 +154,7 @@ pub(super) struct ToolExecutionApplyContext<'a> {
 pub(super) struct PortableToolExecution {
     name: String,
     input: serde_json::Value,
+    test_shell_receipt: Option<TestShellReceipt>,
 }
 
 impl PortableToolExecution {
@@ -177,6 +179,7 @@ impl PortableToolExecution {
         Self {
             name: execution_name.to_owned(),
             input,
+            test_shell_receipt: None,
         }
     }
 }
@@ -206,6 +209,7 @@ pub(super) fn portable_tool_for_admitted_call(
         PortableToolExecution {
             name,
             input: parse_tool_args_best_effort(&call.function.arguments).0,
+            test_shell_receipt: None,
         }
     })
 }
@@ -941,6 +945,19 @@ async fn execute_tool_call_only_with_execution_name_inner(
         Ok(ToolOutcome::NeedsHuman { question, result }) => (Some(question), Ok(result), false),
         Err(error) => (None, Err(error), true),
     };
+    let test_shell_receipt = needs_human
+        .is_none()
+        .then(|| {
+            counted_loop::capture_test_shell_receipt(
+                ctx.config,
+                ctx.session_id,
+                execution_name,
+                &args,
+                ctx.tools.as_ref(),
+                result.as_ref().ok(),
+            )
+        })
+        .flatten();
 
     // Keep the auxiliary request inside the existing tool timeout/cancellation
     // scope, after successful permission/file checks and before terminal events.
@@ -1009,6 +1026,7 @@ async fn execute_tool_call_only_with_execution_name_inner(
         portable_tool: Some(PortableToolExecution {
             name: execution_name.to_owned(),
             input: args,
+            test_shell_receipt,
         }),
         tool_duration,
     })
@@ -1345,7 +1363,18 @@ async fn apply_tool_execution_outcome_inner(
     mut outcome: ToolExecutionOutcome,
     mut raw_fingerprint: Option<[u8; 32]>,
 ) -> Result<bool, AgentError> {
-    if let (Err(error), Some(tool)) = (&mut outcome.result, &outcome.portable_tool) {
+    if let (Err(error), Some(tool)) = (&mut outcome.result, &mut outcome.portable_tool) {
+        // A timeout synthesized after admission has no native reply.
+        if tool.test_shell_receipt.is_none() {
+            tool.test_shell_receipt = counted_loop::capture_test_shell_receipt(
+                ctx.config,
+                ctx.session_id,
+                tool.execution_name(),
+                tool.input(),
+                ctx.tools.as_ref(),
+                None,
+            );
+        }
         super::read_snapshot_feedback::explain_missing_snapshot(
             error,
             tool.execution_name(),
@@ -1353,6 +1382,13 @@ async fn apply_tool_execution_outcome_inner(
             ctx.tools.as_ref(),
             &ctx.session.messages,
         );
+    }
+    if let Some(receipt) = outcome
+        .portable_tool
+        .as_mut()
+        .and_then(|tool| tool.test_shell_receipt.take())
+    {
+        counted_loop::record_test_shell_receipt(ctx.session, ctx.config, receipt)?;
     }
     // Normalize before post hooks, policy accounting or any question/wait write.
     // An already checkpointed loop receipt never has a waiting result shape.
@@ -1816,6 +1852,7 @@ mod task_progress_tests {
             portable_tool: Some(PortableToolExecution {
                 name: execution_name.into(),
                 input: serde_json::json!({}),
+                test_shell_receipt: None,
             }),
             permission_replay_origin: None,
             result: Ok(result),
@@ -1942,6 +1979,7 @@ mod task_progress_tests {
             portable_tool: Some(PortableToolExecution {
                 name: "write_stdin".into(),
                 input: serde_json::json!({"session_id":"log", "output_offset":0}),
+                test_shell_receipt: None,
             }),
             permission_replay_origin: None,
             result: Ok(ToolResult::text(
@@ -2671,6 +2709,7 @@ mod hook_tests {
                         portable_tool: Some(PortableToolExecution {
                             name: execution_name.into(),
                             input: serde_json::json!({}),
+                            test_shell_receipt: None,
                         }),
                         permission_replay_origin: None,
                         result: Ok(ToolResult::text(true, payload.to_string())),
@@ -4201,6 +4240,7 @@ mod hook_tests {
             portable_tool: Some(PortableToolExecution {
                 name: "Task".into(),
                 input: args.clone(),
+                test_shell_receipt: None,
             }),
             permission_replay_origin: None,
             result: Ok(result),
