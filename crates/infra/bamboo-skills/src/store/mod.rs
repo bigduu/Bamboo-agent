@@ -6220,15 +6220,20 @@ Use this skill for testing.
             "Mode prompt v1"
         );
 
-        fs::write(
-            mode_root.join("SKILL.md"),
-            "---\nname: mode-catalog\ndescription: mode v2\n---\nMode prompt v2\n",
-        )
-        .await
-        .expect("updated instructions");
-        fs::write(mode_root.join("workflow.yaml"), "version: 2\n")
+        {
+            // Stage both fixture files before the watcher can reload. The new
+            // instructions with the old, valid metadata form a valid Workflow.
+            let _reload_guard = mode_store.reload_lock.lock().await;
+            fs::write(
+                mode_root.join("SKILL.md"),
+                "---\nname: mode-catalog\ndescription: mode v2\n---\nMode prompt v2\n",
+            )
             .await
-            .expect("invalid workflow metadata");
+            .expect("updated instructions");
+            fs::write(mode_root.join("workflow.yaml"), "version: 2\n")
+                .await
+                .expect("invalid workflow metadata");
+        }
         mode_store
             .reload()
             .await
