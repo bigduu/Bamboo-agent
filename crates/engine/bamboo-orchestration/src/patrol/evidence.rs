@@ -391,22 +391,13 @@ fn resource(context: &ProjectContextSnapshot, manifest: &ProjectManifest) -> Res
     }
     if context.project_revision > manifest.revision
         || context.resource_revision != manifest.resource_revision
-        || !manifest
-            .workspace_roots()
-            .any(|path| path == context.workspace_binding.path)
-    {
-        return Err(Error::RevisionConflict);
-    }
-    if let Some(binding) = manifest
-        .workspace_bindings
-        .iter()
-        .find(|binding| binding.path == context.workspace_binding.path)
-    {
-        if binding != &context.workspace_binding {
-            return Err(Error::RevisionConflict);
-        }
-    } else if context.workspace_binding.git_common_dir.is_some()
-        || context.workspace_binding.label.is_some()
+        || context
+            .workspace_binding
+            .match_work_context(
+                manifest.project_path.as_deref(),
+                &manifest.workspace_bindings,
+            )
+            .is_none()
     {
         return Err(Error::RevisionConflict);
     }

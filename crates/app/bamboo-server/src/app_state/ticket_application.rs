@@ -106,6 +106,12 @@ pub use token_budget::WorkTokenBudgetSetup;
 mod tests;
 
 impl TicketApplication {
+    fn project_work_host(&self) -> Result<&managed_work::ManagedWorkHost> {
+        self.managed_work_host
+            .get()
+            .ok_or_else(|| Error::AuthorityUnavailable("Project Work Host is unavailable".into()))
+    }
+
     pub async fn open(root: &Path, storage: Arc<dyn Storage>, config: Arc<RwLock<Config>>) -> Self {
         let opened = Self::open_scope(root, storage.as_ref(), &config)
             .await
@@ -663,7 +669,9 @@ impl TicketApplication {
                 Operation::SetProjectContext { context, .. } => {
                     (&context.project_id, Some(context), true)
                 }
-                Operation::Start { work_id, .. } => {
+                Operation::Start {
+                    work_id, workspace, ..
+                } => {
                     let Some(project_id) = links.get(work_id) else {
                         continue;
                     };
@@ -676,7 +684,12 @@ impl TicketApplication {
                         .ok_or_else(|| {
                             Error::InvalidTransition("Project context is required".into())
                         })?;
-                    (project_id, Some(context), false)
+                    self.validate_project_execution_workspace(
+                        project_id,
+                        context,
+                        workspace.as_ref(),
+                    )?;
+                    continue;
                 }
                 _ => continue,
             };

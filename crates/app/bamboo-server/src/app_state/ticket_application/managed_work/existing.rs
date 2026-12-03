@@ -139,9 +139,14 @@ impl TicketApplication {
             ));
         }
 
+        let workspace_projects = Arc::clone(&host.creator.projects);
         let workspace_project = project.clone();
         let (binding, workspace) = tokio::task::spawn_blocking(move || {
-            project_manager::selected_workspace(&workspace_project, Some(&path))
+            project_manager::selected_workspace(
+                &workspace_projects,
+                &workspace_project,
+                Some(&path),
+            )
         })
         .await
         .map_err(|error| Error::AuthorityUnavailable(error.to_string()))??;

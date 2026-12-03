@@ -95,7 +95,7 @@ pub(crate) async fn host(root: &Path, provider: Arc<dyn LLMProvider>) -> AppStat
     state
 }
 
-fn git(repo: &Path, args: &[&str]) -> String {
+pub(crate) fn git(repo: &Path, args: &[&str]) -> String {
     let output = std::process::Command::new("git")
         .args([
             "-c",

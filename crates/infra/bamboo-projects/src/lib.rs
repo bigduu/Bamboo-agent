@@ -791,12 +791,7 @@ impl ProjectStore {
         let matches = self
             .list()?
             .into_iter()
-            .filter(|project| {
-                project.workspace_roots().any(|root| {
-                    let root = Path::new(root);
-                    candidate == root || candidate.starts_with(root)
-                })
-            })
+            .filter(|project| project.contains_workspace_path(candidate))
             .collect::<Vec<_>>();
         match matches.len() {
             0 => Ok(None),

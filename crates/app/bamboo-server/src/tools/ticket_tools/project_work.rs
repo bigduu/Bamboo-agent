@@ -60,7 +60,7 @@ impl Tool for ProjectWorkTool {
         if self.name == CONTACT {
             "Supervisor only. Find Projects by name or ID, or continue a list with next_offset. Inspect a Project's Work or send a durable instruction to its Project Manager."
         } else {
-            "Project Manager only. List or inspect this Project's Work and Sections. Pass board.next_cursor for the next Work page. Use list_sessions to find existing Project chats, including completed chats without Work. Use read_session to read their saved visible dialogue. Check sessions separately when asked about chats or past activity. Start Work only on explicit user instruction with a matching Section and registered prepared worktree."
+            "Project Manager only. List or inspect this Project's Work and Sections. Pass board.next_cursor for the next Work page. Use list_sessions to find existing Project chats, including completed chats without Work. Use read_session to read their saved visible dialogue. Check sessions separately when asked about chats or past activity. Use list_worktrees to find eligible isolated Git checkouts. Start Work only on explicit user instruction with a matching Section and the selected worktree path."
         }
     }
 
@@ -89,7 +89,7 @@ impl Tool for ProjectWorkTool {
             json!({
                 "type": "object", "additionalProperties": false,
                 "properties": {
-                    "action":{"type":"string","enum":["list","inspect","list_sessions","read_session","start"]},
+                    "action":{"type":"string","enum":["list","inspect","list_worktrees","list_sessions","read_session","start"]},
                     "cursor":cursor,
                     "fixed_commit":{"type":["string","null"],"description":"Optional fixed board snapshot for list"},
                     "query":{"type":["string","null"],"maxLength":128,"description":"Filter list_sessions by title or session ID"},
@@ -97,12 +97,12 @@ impl Tool for ProjectWorkTool {
                         "updated_at":{"type":"string","format":"date-time"},
                         "session_id":{"type":"string","minLength":1}
                     }), &["updated_at","session_id"])],"description":"Pass next_session_cursor to continue list_sessions with the same query"},
-                    "limit":{"type":["integer","null"],"minimum":1,"maximum":20,"description":"Maximum sessions for list_sessions or messages for read_session"},
+                    "limit":{"type":["integer","null"],"minimum":1,"maximum":20,"description":"Maximum entries for list_worktrees, list_sessions or read_session"},
                     "session_id":{"type":"string","minLength":1,"description":"Exact Project session ID from list_sessions for read_session"},
-                    "offset":{"type":["integer","null"],"minimum":0,"maximum":50000,"description":"Skip this many visible messages from the end for read_session"},
+                    "offset":{"type":["integer","null"],"minimum":0,"maximum":50000,"description":"For list_worktrees, pass next_offset. For read_session, skip this many visible messages from the end"},
                     "work_id":{"type":"string","description":"Exact Work ID for inspect or start"},
                     "section_id":{"type":["string","null"],"description":"Existing Section ID for start, required when this Project has sections"},
-                    "worktree":{"type":["string","null"],"description":"Registered isolated worktree for start"},
+                    "worktree":{"type":["string","null"],"description":"Exact path from list_worktrees for start. May be omitted when the Project has one eligible worktree"},
                     "operation_id":{"type":"string","format":"uuid","description":"Required for start; reuse after an uncertain result"}
                 },
                 "required":["action"]
@@ -113,7 +113,14 @@ impl Tool for ProjectWorkTool {
     fn classify(&self, args: &Value) -> ToolClass {
         if matches!(
             args["action"].as_str(),
-            Some("projects" | "list" | "inspect" | "list_sessions" | "read_session")
+            Some(
+                "projects"
+                    | "list"
+                    | "inspect"
+                    | "list_worktrees"
+                    | "list_sessions"
+                    | "read_session"
+            )
         ) {
             ToolClass::READONLY_PARALLEL
         } else {

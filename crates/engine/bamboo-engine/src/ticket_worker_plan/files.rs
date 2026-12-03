@@ -52,6 +52,13 @@ async fn verify_git_workspace(
                 .map(|s| s.trim().to_owned())
                 .map_err(|_| Error::ScopeDenied("Git workspace identity is not UTF-8".into()))
         }
+        fn common_dir(path: &str) -> Result<std::path::PathBuf> {
+            Ok(Path::new(&git(
+                path,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            )?)
+            .canonicalize()?)
+        }
         let root = Path::new(&workspace.worktree).canonicalize()?;
         let marker = std::fs::symlink_metadata(root.join(".git"))?;
         if !marker.is_file()
@@ -63,16 +70,21 @@ async fn verify_git_workspace(
             .canonicalize()?
                 != root
             || git(&workspace.worktree, &["symbolic-ref", "--short", "HEAD"])? != workspace.branch
-            || Path::new(&git(
-                &workspace.worktree,
-                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-            )?)
-            .canonicalize()?
-                != Path::new(&git(
-                    &workspace.repo,
-                    &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-                )?)
-                .canonicalize()?
+        {
+            return Err(Error::ScopeDenied(
+                "Assignment must use its exact isolated repo/base/branch/worktree".into(),
+            ));
+        }
+        let common = common_dir(&workspace.worktree)?;
+        let git_dir = Path::new(&git(
+            &workspace.worktree,
+            &["rev-parse", "--absolute-git-dir"],
+        )?)
+        .canonicalize()?;
+        // A primary checkout can also use a .git file (for example, a
+        // submodule). Require the private Git directory of a linked checkout.
+        if git_dir.parent() != Some(common.join("worktrees").as_path())
+            || common != common_dir(&workspace.repo)?
         {
             return Err(Error::ScopeDenied(
                 "Assignment must use its exact isolated repo/base/branch/worktree".into(),
