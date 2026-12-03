@@ -1,9 +1,52 @@
 use ignore::{Walk, WalkBuilder};
 use std::path::Path;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
-/// Bound simultaneous filesystem walks across both search tools.
-pub(super) static WORKERS: Semaphore = Semaphore::const_new(4);
+const SEARCH_WORKERS: usize = 4;
+static WORKERS: Semaphore = Semaphore::const_new(SEARCH_WORKERS);
+static DIRECTORY_WALKS: Semaphore = Semaphore::const_new(SEARCH_WORKERS - 1);
+
+pub(super) struct SearchPermit {
+    _worker: SemaphorePermit<'static>,
+    directory: Option<SemaphorePermit<'static>>,
+}
+
+impl SearchPermit {
+    async fn worker() -> SemaphorePermit<'static> {
+        WORKERS.acquire().await.expect("static search semaphore")
+    }
+
+    pub(super) async fn directory() -> Self {
+        // Only three walks can queue for or occupy a worker. A waiting walk
+        // must never keep the fourth worker from serving an explicit file.
+        let directory = DIRECTORY_WALKS
+            .acquire()
+            .await
+            .expect("static walk semaphore");
+        Self {
+            _worker: Self::worker().await,
+            directory: Some(directory),
+        }
+    }
+
+    pub(super) async fn for_grep(explicit_path: bool) -> Self {
+        if !explicit_path {
+            return Self::directory().await;
+        }
+        Self {
+            _worker: Self::worker().await,
+            directory: None,
+        }
+    }
+
+    pub(super) async fn after_probe(self, single_file: bool) -> Self {
+        if single_file || self.directory.is_some() {
+            return self;
+        }
+        drop(self);
+        Self::directory().await
+    }
+}
 
 const SKIP_DIRS: [&str; 8] = [
     ".git",

@@ -99,7 +99,7 @@ impl GlobTool {
 
         for entry in search_traversal::walk(&root, parsed.include_ignored) {
             if cancel.is_cancelled() {
-                break;
+                return Err(ToolError::Execution("Glob cancelled".into()));
             }
             let Ok(entry) = entry else { continue };
             if !entry.file_type().is_some_and(|kind| kind.is_file()) {
@@ -132,6 +132,9 @@ impl GlobTool {
             ));
         }
 
+        if cancel.is_cancelled() {
+            return Err(ToolError::Execution("Glob cancelled".into()));
+        }
         matches.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
         let mut result_lines: Vec<String> = matches
@@ -207,10 +210,7 @@ impl Tool for GlobTool {
         }
 
         let session_id = ctx.session_id().map(str::to_owned);
-        let permit = search_traversal::WORKERS
-            .acquire()
-            .await
-            .expect("static search semaphore");
+        let permit = search_traversal::SearchPermit::directory().await;
         let cancel = CancellationToken::new();
         let _cancel_on_drop = cancel.clone().drop_guard();
         tokio::task::spawn_blocking(move || {
