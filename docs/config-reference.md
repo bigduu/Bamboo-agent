@@ -877,6 +877,45 @@ catastrophic commands (`sudo`, `curl | sh`, `dd`, `rm -rf /`, …). The stronger
 `auto` mode emits no approval prompt, including for those forced-ask cases, but
 still enforces explicit policy and platform denials.
 
+### Native shell sandbox on macOS
+
+Set `BAMBOO_SHELL_SANDBOX=project` in the Host environment to confine native
+`exec_command` invocations. Select one canonical absolute project directory with
+`BAMBOO_SHELL_PROJECT_ROOT`. A session must also have that same Host-bound
+workspace. Its `workdir` may select a subdirectory. The default mode is `off`.
+
+Build the native policy helper on macOS and install it in an operator-controlled
+directory outside the project. The build accepts an existing Codex repository
+as its optional second argument. It uses the exact upstream commit from that
+repository when available and otherwise fetches the pinned commit from OpenAI.
+
+```sh
+scripts/build-macos-shell-policy.sh "$HOME/.local/lib/bamboo"
+export BAMBOO_SHELL_POLICY_HELPER="$HOME/.local/lib/bamboo/bamboo-shell-policy"
+export BAMBOO_SHELL_PROJECT_ROOT="$(cd /path/to/project && pwd -P)"
+export BAMBOO_SHELL_SANDBOX=project
+bamboo serve
+```
+
+The Host also looks for `bamboo-shell-policy` beside its executable when
+`BAMBOO_SHELL_POLICY_HELPER` is unset. Each command runs under macOS Seatbelt
+using the Codex minimal platform reads, the project write grant and a private
+temporary directory. Codex protects repository metadata including `.git`.
+TCP connections are restricted. Commands start with `/bin/sh`, a system-only
+`PATH`, and a private `HOME` and `TMPDIR`. Login-shell configuration and
+Host environment credentials stay outside the child environment. Projects that
+depend on Homebrew tools, external SDKs or shared caches need separate grants.
+
+Bamboo checks sandbox enforcement before executing command text. An invalid
+setting, missing binding or helper, unsupported platform, or failed preflight
+returns a tool error. Interactive input, EOF, output retention and stop use the
+existing per-session command handle. File tools, plugins, browsers and external
+agent executors have their own permission boundaries. This source integration
+requires a separately built helper. [Pinned Codex policy source](https://github.com/openai/codex/tree/a956835d020762cb2b570053af06f643a11c0ecc/codex-rs/sandboxing).
+
+To exercise a real Host, a loopback provider and persisted tool history, run
+`python3 scripts/macos-shell-sandbox/verify-server.py /path/to/bamboo /path/to/bamboo-shell-policy`.
+
 ## Model limits (`model_limits.json`)
 
 `${data_dir}/model_limits.json` supplies context and output limits for individual
