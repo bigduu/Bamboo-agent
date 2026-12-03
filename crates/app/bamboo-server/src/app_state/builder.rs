@@ -1580,6 +1580,14 @@ impl AppState {
             .await
             .map_err(|error| AppError::InternalError(anyhow::anyhow!(error)))?,
         );
+        // Connect starts from the boot platform snapshot before config watching begins.
+        config_application
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .record_applied(
+                super::config_application::ConfigConsumer::ConnectManager,
+                &boot_application_inputs,
+            );
         // Dedicated adapter shared by Guardian, Workflow and native Work.
         // Guardian passes an explicit model and registers its own terminal wait;
         // native Work uses the same saved role resolver as the Root tools.
