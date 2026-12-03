@@ -986,6 +986,11 @@ fn model_selection_input(config: &Config) -> Value {
                 && bamboo_config::has_runtime_model_inputs_for_provider_key(config, id)
         })
         .collect();
+    // Without a global Vision role, each session can select its own account.
+    let use_account_vision = config
+        .defaults
+        .as_ref()
+        .is_none_or(|roles| roles.vision.is_none());
     let routes: BTreeMap<_, _> = provider_ids
         .into_iter()
         .map(|id| {
@@ -996,6 +1001,7 @@ fn model_selection_input(config: &Config) -> Value {
                 "enabled": instance.is_none_or(|account| account.enabled),
                 "model": get_default_model_for_provider(config, id).ok(),
                 "fast": get_fast_model_for_provider(config, id),
+                "account_vision": if use_account_vision { bamboo_config::account_vision_selection(config, id) } else { None },
                 "valid_model_list": allowed.is_ok(),
                 "runtime_models": allowed.ok().flatten()
             });

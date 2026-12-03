@@ -1261,3 +1261,113 @@ fn model_readiness_tracks_legacy_fast_selection_and_enabled_accounts() {
     settings["provider_instances"]["team"]["enabled"] = json!(false);
     assert!(digest(&settings) != changed);
 }
+
+#[test]
+fn next_round_requires_publication_of_the_account_local_vision_model() {
+    with_application_runtime(async {
+        let (_dir, state) = application_state().await;
+        let provider = state
+            .config
+            .read()
+            .await
+            .effective_default_provider()
+            .to_owned();
+        let revision = application_section(&state, SectionId::Providers).revision;
+        let id = provider.clone();
+        state
+            .put_provider_settings(revision, move |_, config| {
+                config.defaults = Some(
+                    serde_json::from_value(json!({
+                        "chat":{"provider":id, "model":"chat-model"}
+                    }))
+                    .unwrap(),
+                );
+                let instance = config.provider_instances.get_mut(&id).unwrap();
+                instance.model = Some("chat-model".into());
+                instance.vision_model = Some("gpt-4o".into());
+                instance.extra.insert(
+                    bamboo_config::RUNTIME_MODELS_CONFIG_KEY.into(),
+                    json!(["chat-model", "gpt-4o", "gpt-4.1"]),
+                );
+                Ok((BTreeSet::new(), BTreeSet::new()))
+            })
+            .await
+            .unwrap();
+
+        let guard = state.config_io_lock.lock().await;
+        let facade = state.config_facade.as_ref().unwrap();
+        let mut saved = application_section(&state, SectionId::Providers);
+        saved.data["provider_instances"][&provider]["vision_model"] = json!("gpt-4.1");
+        facade
+            .registry()
+            .providers
+            .commit(saved.revision, serde_json::from_value(saved.data).unwrap())
+            .unwrap();
+        assert_eq!(
+            state.config.read().await.provider_instances[&provider]
+                .vision_model
+                .as_deref(),
+            Some("gpt-4o")
+        );
+        assert_eq!(
+            facade.effective_config().provider_instances[&provider]
+                .vision_model
+                .as_deref(),
+            Some("gpt-4.1")
+        );
+        let report =
+            serde_json::to_value(state.config_application_diagnostics_locked().await).unwrap();
+        let reader = consumer(&report, "auxiliary-models");
+        assert_eq!(
+            reader["state"], "pending_apply",
+            "a new Vision selector is still waiting for publication"
+        );
+        assert_eq!(reader["published_dependencies"], Value::Null);
+        assert_eq!(reader["applied_dependencies"], Value::Null);
+        let committed_revision = application_section(&state, SectionId::Providers).revision;
+        drop(guard);
+
+        state.reload_config_and_runtime().await.unwrap();
+        assert_eq!(
+            state.config.read().await.provider_instances[&provider]
+                .vision_model
+                .as_deref(),
+            Some("gpt-4.1")
+        );
+        let report = application_report(&state).await;
+        let reader = consumer(&report, "auxiliary-models");
+        assert_eq!(reader["state"], "ready_for_next_use");
+        assert_eq!(
+            reader["published_dependencies"]["providers"],
+            committed_revision
+        );
+        assert_eq!(reader["applied_dependencies"], Value::Null);
+        assert_eq!(reader["last_applied_at"], Value::Null);
+    });
+}
+
+#[test]
+fn vision_readiness_uses_the_legacy_account_until_a_global_role_is_selected() {
+    let mut settings = json!({
+        "provider":"openai",
+        "providers":{"openai":{"model":"chat-model","vision_model":"gpt-4o","reasoning_effort":"low"}}
+    });
+    let digest = |json: &Value| {
+        let config: Config = serde_json::from_value(json.clone()).unwrap();
+        input_digest(ConfigConsumer::AuxiliaryModels, &config)
+    };
+    let first = digest(&settings);
+    settings["providers"]["openai"]["vision_model"] = json!("gpt-4.1");
+    assert!(digest(&settings) != first);
+    let selected = digest(&settings);
+    settings["providers"]["openai"]["reasoning_effort"] = json!("high");
+    assert!(digest(&settings) != selected);
+    settings["defaults"] = json!({
+        "chat":{"provider":"openai","model":"chat-model"},
+        "vision":{"provider":"openai","model":"gpt-4o"}
+    });
+    let global = digest(&settings);
+    settings["providers"]["openai"]["vision_model"] = json!("other");
+    settings["providers"]["openai"]["reasoning_effort"] = json!("low");
+    assert!(digest(&settings) == global);
+}
