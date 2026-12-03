@@ -1346,7 +1346,12 @@ async fn versioned_spawn_uses_an_explicit_independent_checkout_and_recovers_firs
     assert_eq!(root.kind, bamboo_domain::SessionKind::Root);
     assert!(root.parent_session_id.is_none());
     assert_eq!(root.session_version, Some(2));
-    assert_eq!(root.workspace_path_meta().as_deref(), Some(f.workspace()));
+    let expected_workspace =
+        bamboo_config::paths::path_to_display_string(&worker.canonicalize().unwrap());
+    assert_eq!(
+        root.workspace_path_meta().as_deref(),
+        Some(expected_workspace.as_str())
+    );
     let after = serde_json::to_value(
         f.creator
             .store
