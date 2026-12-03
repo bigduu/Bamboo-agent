@@ -222,7 +222,7 @@ fn sanitize_identifier(value: &str) -> Option<String> {
     (!sanitized.is_empty()).then_some(sanitized)
 }
 
-/// Raw authoritative usage fields preserved from provider terminal events.
+/// Raw usage fields reported by the provider for this call.
 ///
 /// Each field remains optional so callers can distinguish an explicit
 /// provider-reported zero from an omitted value. Flat counters on
@@ -238,6 +238,20 @@ pub struct ProviderUsageSnapshot {
     /// OpenAI Responses cache-write volume. This is raw provider metadata and
     /// is not folded into the disjoint legacy prompt-cache counters.
     pub cache_write_input_tokens: Option<u64>,
+}
+
+impl From<bamboo_llm::types::ProviderUsageReplacement> for ProviderUsageSnapshot {
+    fn from(usage: bamboo_llm::types::ProviderUsageReplacement) -> Self {
+        Self {
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            total_tokens: usage.total_tokens,
+            reasoning_tokens: usage.reasoning_tokens,
+            cache_creation_input_tokens: usage.cache_creation_input_tokens,
+            cache_read_input_tokens: usage.cache_read_input_tokens,
+            cache_write_input_tokens: usage.cache_write_input_tokens,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
