@@ -512,6 +512,16 @@ fn confirm_submission_stopped(service: &TicketService, submission: &str) {
 
 fn submit(service: &TicketService, id: &str, worker: &Authority, op: &str) -> String {
     let artifact = service.store_artifact(&runtime(), b"result").unwrap();
+    submit_artifact(service, id, worker, op, artifact)
+}
+
+fn submit_artifact(
+    service: &TicketService,
+    id: &str,
+    worker: &Authority,
+    op: &str,
+    artifact: Artifact,
+) -> String {
     execute(
         service,
         worker,
@@ -525,6 +535,204 @@ fn submit(service: &TicketService, id: &str, worker: &Authority, op: &str) -> St
     )
     .ids["submission"]
         .clone()
+}
+
+#[test]
+fn artifact_check_resumes_after_restart_and_rework_keeps_exact_submission_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = TicketService::open(dir.path(), binding()).unwrap();
+    let work = create(&service, "verified result", BTreeSet::new());
+    let expected = content_hash(b"result");
+    let rule = Operation::SetArtifactVerification {
+        work_id: work.clone(),
+        expected_sha256: Some(expected.clone()),
+        required_new_files: Default::default(),
+    };
+    assert!(matches!(
+        service.execute(
+            &supervisor(),
+            &command(&service, "model-rule", vec![rule.clone()])
+        ),
+        Err(Error::ScopeDenied(_))
+    ));
+    execute(&service, &user(), "owner-rule", vec![rule]);
+
+    let (first_assignment, first_worker) = start(&service, &work, "first-start");
+    let original_packet = service
+        .child_context_packet(&first_worker, &first_assignment, 4096)
+        .unwrap();
+    let original_budget = canonical_bytes(&original_packet).unwrap().len();
+    let wrong = service.store_artifact(&runtime(), b"wrong result").unwrap();
+    let first = submit_artifact(
+        &service,
+        &first_assignment,
+        &first_worker,
+        "first-submit",
+        wrong,
+    );
+    let accept = |id: &str| Operation::Accept {
+        work_id: work.clone(),
+        submission_id: id.into(),
+        evidence: vec!["owner reviewed".into()],
+    };
+    assert!(matches!(
+        service.execute(
+            &user(),
+            &command(&service, "before-stop", vec![accept(&first)])
+        ),
+        Err(Error::ResourceBlocked(_))
+    ));
+    drop(service);
+
+    let service = TicketService::open(dir.path(), binding()).unwrap();
+    let pending = service.published().unwrap().1;
+    assert_eq!(
+        pending.tickets[&work].current_submission.as_ref(),
+        Some(&first)
+    );
+    assert_eq!(
+        pending.submissions[&first]
+            .artifact_verification
+            .as_ref()
+            .unwrap()
+            .status,
+        ArtifactVerificationStatus::Pending
+    );
+    confirm_submission_stopped(&service, &first);
+    let rejected = service.published().unwrap().1;
+    assert_eq!(rejected.tickets[&work].state, WorkState::Ready);
+    assert!(rejected.tickets[&work].current_submission.is_none());
+    assert_eq!(
+        rejected.submissions[&first]
+            .artifact_verification
+            .as_ref()
+            .unwrap()
+            .status,
+        ArtifactVerificationStatus::Failed
+    );
+
+    let (second_assignment, second_worker) = start(&service, &work, "rework-start");
+    let packet = service
+        .child_context_packet(&second_worker, &second_assignment, 4096)
+        .unwrap();
+    assert!(packet.result_contract.contains(&expected));
+    assert!(packet.rework_hint.as_deref().unwrap().contains(&first));
+    let tight_packet = service
+        .child_context_packet(&second_worker, &second_assignment, original_budget)
+        .unwrap();
+    assert_eq!(tight_packet.contract, original_packet.contract);
+    assert_eq!(
+        tight_packet.result_contract,
+        original_packet.result_contract
+    );
+    assert!(tight_packet.rework_hint.is_none());
+    let before_submit = service.published().unwrap().1;
+    let receipt = before_submit.assignments[&second_assignment]
+        .runtime
+        .clone()
+        .unwrap();
+    execute(
+        &service,
+        &runtime(),
+        "rework-stopped",
+        vec![Operation::RuntimeStopped {
+            assignment_id: second_assignment.clone(),
+            receipt,
+            completed: true,
+        }],
+    );
+    let second = submit(
+        &service,
+        &second_assignment,
+        &second_worker,
+        "rework-submit",
+    );
+    let verified = service.published().unwrap().1;
+    assert_eq!(verified.tickets[&work].state, WorkState::Submitted);
+    assert_eq!(
+        verified.tickets[&work].current_submission.as_ref(),
+        Some(&second)
+    );
+    assert_eq!(
+        verified.submissions[&second]
+            .artifact_verification
+            .as_ref()
+            .unwrap()
+            .status,
+        ArtifactVerificationStatus::Passed
+    );
+    for (principal, submission) in [(user(), &first), (supervisor(), &second)] {
+        assert!(service
+            .execute(
+                &principal,
+                &command(&service, "invalid-accept", vec![accept(submission)])
+            )
+            .is_err());
+    }
+    execute(&service, &user(), "accept-rework", vec![accept(&second)]);
+    assert_eq!(
+        service.published().unwrap().1.tickets[&work].accepted_submission,
+        Some(second)
+    );
+}
+
+#[test]
+fn unmanaged_hash_claims_fail_and_repeated_failures_stop_automatic_rework() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = TicketService::open(dir.path(), binding()).unwrap();
+    let work = create(&service, "must include a managed artifact", BTreeSet::new());
+    let claimed = Artifact {
+        uri: "artifact://unmanaged/claim".into(),
+        sha256: content_hash(b"correct bytes"),
+    };
+    execute(
+        &service,
+        &user(),
+        "require-managed-result",
+        vec![Operation::SetArtifactVerification {
+            work_id: work.clone(),
+            expected_sha256: Some(claimed.sha256.clone()),
+            required_new_files: Default::default(),
+        }],
+    );
+
+    for (attempt, expected_state) in [(1, WorkState::Ready), (2, WorkState::Blocked)] {
+        let (assignment, worker) = start(&service, &work, &format!("start-{attempt}"));
+        let id = submit_artifact(
+            &service,
+            &assignment,
+            &worker,
+            &format!("submit-{attempt}"),
+            claimed.clone(),
+        );
+        confirm_submission_stopped(&service, &id);
+        let snapshot = service.published().unwrap().1;
+        assert_eq!(snapshot.tickets[&work].state, expected_state);
+        assert_eq!(
+            snapshot.submissions[&id]
+                .artifact_verification
+                .as_ref()
+                .unwrap()
+                .status,
+            ArtifactVerificationStatus::Failed
+        );
+        assert!(snapshot.tickets[&work].accepted_submission.is_none());
+    }
+    assert!(matches!(
+        service.execute(
+            &supervisor(),
+            &command(
+                &service,
+                "third-start",
+                vec![Operation::Start {
+                    work_id: work,
+                    temp_id: "assignment".into(),
+                    workspace: None,
+                }]
+            ),
+        ),
+        Err(Error::InvalidTransition(_))
+    ));
 }
 
 #[test]

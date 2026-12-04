@@ -14,6 +14,7 @@ mod service;
 mod sprint;
 mod sprint_query;
 pub mod store;
+mod submission_verification;
 mod workspace_files;
 
 pub use claiming::*;

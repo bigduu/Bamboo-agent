@@ -185,6 +185,19 @@ impl TicketService {
         })?;
         let path = Path::new(op.path());
         let root = file_root(&store, workspace, path)?;
+        let required_new_files = &snapshot.tickets[&assignment.work_id].required_new_files;
+        if matches!(op, FileOperation::Write { .. })
+            && !required_new_files.is_empty()
+            && !path
+                .strip_prefix(&workspace.worktree)
+                .ok()
+                .and_then(Path::to_str)
+                .is_some_and(|relative| required_new_files.contains(relative))
+        {
+            return Err(Error::ScopeDenied(
+                "Write target is outside the Work's declared new files".into(),
+            ));
+        }
         if matches!(op, FileOperation::Write { .. })
             && assignment.effects.values().any(|effect| {
                 matches!(
@@ -403,6 +416,36 @@ pub(crate) fn observed_hash(
     Ok(physical::read(&dir, &name)?.map(|file| content_hash(&file.bytes)))
 }
 
+/// Read-only preflight. The physical Write still uses atomic no-replace.
+pub(crate) fn verify_new_output(
+    store: &store::FileStore,
+    workspace: &ExecutionWorkspace,
+    relative: &str,
+) -> Result<()> {
+    if !valid_relative_input(relative) {
+        return Err(Error::ScopeDenied(
+            "invalid worktree-relative output".into(),
+        ));
+    }
+    let path = Path::new(&workspace.worktree).join(relative);
+    let root = file_root(store, workspace, &path)?;
+    let (dir, name) = physical::parent(root, &path).map_err(|error| {
+        if matches!(&error, Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound) {
+            Error::ResourceBlocked(format!(
+                "Prepare the parent directory for new Work file {relative}"
+            ))
+        } else {
+            error
+        }
+    })?;
+    if physical::exists(&dir, &name)? {
+        return Err(Error::ResourceBlocked(format!(
+            "Required new Work file {relative} already exists in the assigned worktree"
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 mod physical {
     use super::*;
@@ -474,6 +517,28 @@ mod physical {
         open_bounded(dir, name, READ_SOURCE_BYTES_LIMIT)?
             .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound).into())
             .map(|_| ())
+    }
+    pub(super) fn exists(dir: &File, name: &CString) -> Result<bool> {
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // Inspect the directory entry without following a symlink or opening
+        // a potentially special file. The result is only an admission check.
+        if unsafe {
+            libc::fstatat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                stat.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } == 0
+        {
+            return Ok(true);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::NotFound {
+            Ok(false)
+        } else {
+            Err(error.into())
+        }
     }
     fn open_bounded(
         dir: &File,
@@ -629,6 +694,9 @@ mod physical {
         Err(unavailable())
     }
     pub(super) fn verify_read_source(_: &(), _: &()) -> Result<()> {
+        Err(unavailable())
+    }
+    pub(super) fn exists(_: &(), _: &()) -> Result<bool> {
         Err(unavailable())
     }
     pub fn create_absent(_: &(), _: &(), _: &[u8]) -> Result<()> {

@@ -3,7 +3,8 @@
 #![cfg(unix)]
 #[path = "support/ticket_runtime.rs"]
 mod fixture;
-use fixture::{command, get, post, Fixture};
+use bamboo_engine::ticket_worker_plan::tickets::content_hash;
+use fixture::{command, get, post, Fixture, Probe};
 use serde_json::{json, Value};
 use std::{sync::atomic::Ordering, time::Duration};
 
@@ -123,4 +124,124 @@ async fn actual_ticket_native_worker_create_plan_submit_accept_restart() {
         "accepted"
     );
     f.finish().await;
+}
+
+const VERIFIED_RESULT: &str = "verified local result";
+const REWORK_CONTEXT: &str = "The host returned previous submission";
+
+fn artifact_verification_worker(body: &Value, probe: &Probe) -> Option<(Value, &'static str)> {
+    let tools = body["tools"].as_array()?;
+    if tools.len() != 1 || tools[0]["function"]["name"] != "Task" {
+        return None;
+    }
+    let input = body["messages"].to_string();
+    assert!(input.contains(&content_hash(VERIFIED_RESULT.as_bytes())));
+    let rework = input.contains(REWORK_CONTEXT);
+    let attempt = probe.calls.fetch_add(1, Ordering::SeqCst);
+    assert_eq!(
+        rework,
+        attempt == 1,
+        "rework must receive the original Work's verification result"
+    );
+    let output = if rework {
+        VERIFIED_RESULT
+    } else {
+        "wrong local result"
+    };
+    Some((json!({"content": output}), "stop"))
+}
+
+#[actix_web::test]
+async fn actual_native_work_verifies_its_artifact_and_returns_for_rework_before_acceptance() {
+    let mut fixture = Fixture::new().await;
+    *fixture.probe.controlled_response.lock().unwrap() = Some(artifact_verification_worker);
+    let client = fixture.client.clone();
+    let base = fixture.base.clone();
+    let expected = content_hash(VERIFIED_RESULT.as_bytes());
+    let create = command(&client, &base, "create-verified", json!([
+        {"op":"create","temp_id":"work","kind":"work","parent":null,"depends_on":[],
+         "contract":{"title":"Verify local artifact","objective":"Return the exact text verified local result",
+                     "constraints":[],"acceptance":["Exact output bytes"],
+                     "user_acceptance_required":true,"allowed_tools":["Task"]}},
+        {"op":"set_artifact_verification","work_id":"work","expected_sha256":expected},
+        {"op":"ready","work_id":"work"}
+    ])).await;
+    let created = post(&client, &base, "/tickets/update", &create).await;
+    let work = created["ids"]["work"].as_str().unwrap();
+    let inspect = json!({"ids":[work],"depth":0,"budget_bytes":65536});
+    let mut accepted_candidate = None;
+
+    for (generation, state, verdict) in [(1, "ready", "failed"), (2, "submitted", "passed")] {
+        let dispatch = command(
+            &client,
+            &base,
+            &format!("verified-start-{generation}"),
+            json!([{"op":"start","work_id":work,"temp_id":"assignment","workspace":null}]),
+        )
+        .await;
+        let started = post(&client, &base, "/tickets/dispatch", &dispatch).await;
+        assert_eq!(started["status"], "accepted_for_dispatch", "{started}");
+        assert_eq!(started["errors"], json!([]), "{started}");
+        let proof = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let view = post(&client, &base, "/tickets/inspect", &inspect).await;
+                let row = &view["data"][0];
+                if row["ticket"]["state"] == state && row["ticket"]["generation"] == generation {
+                    return row.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the real Host publishes the verified Work transition");
+        let submission = proof["submissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["generation"] == generation)
+            .expect("historical or current submission retained");
+        assert_eq!(
+            submission["artifact_verification"],
+            json!({
+                "expected_sha256": expected, "status": verdict
+            })
+        );
+        assert_eq!(proof["ticket"]["accepted_submission"], Value::Null);
+        let assignment = proof["assignments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|attempt| attempt["id"] == submission["assignment_id"])
+            .expect("submission's exact Assignment");
+        assert_eq!(assignment["process_stopped"], true);
+        if state == "submitted" {
+            let hash = submission["artifacts"][0]["sha256"].as_str().unwrap();
+            let artifact = client
+                .get(format!("{base}/tickets/artifacts/{hash}"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            assert_eq!(artifact.text().await.unwrap(), VERIFIED_RESULT);
+            accepted_candidate = Some(submission["id"].clone());
+        }
+    }
+    fixture.restart().await;
+    let restored = post(&client, &base, "/tickets/inspect", &inspect).await;
+    let row = &restored["data"][0];
+    let submission = accepted_candidate.expect("verified current Submission");
+    assert_eq!(row["ticket"]["current_submission"], submission);
+    assert_eq!(row["ticket"]["state"], "submitted");
+    assert_eq!(fixture.probe.calls.load(Ordering::SeqCst), 2);
+    let accept = command(&client, &base, "accept-verified", json!([
+        {"op":"accept","work_id":work,"submission_id":submission,"evidence":["Owner reviewed the verified output"]}
+    ])).await;
+    post(&client, &base, "/tickets/update", &accept).await;
+    let accepted = post(&client, &base, "/tickets/inspect", &inspect).await;
+    assert_eq!(
+        accepted["data"][0]["ticket"]["accepted_submission"],
+        submission
+    );
+    fixture.finish().await;
 }
