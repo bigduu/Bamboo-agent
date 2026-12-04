@@ -11,6 +11,7 @@ pub(super) struct DefaultWriterGuards {
     pub(super) child_actor: Option<super::child_actor_runtime::ChildActorWriteProof>,
     pub(super) child_input: Option<super::child_actor_runtime::ChildActorInputProof>,
     pub(super) child_steering_draft: Option<Message>,
+    pub(super) resident_idle_assignment: Option<bamboo_domain::AdmissionGate>,
     pub(super) root_origin: Option<super::root_actor_runtime::RootActorWriteProof>,
     pub(super) parent_question_answer:
         Option<super::parent_question_answer_proof::ParentQuestionAnswerProof>,
@@ -115,6 +116,7 @@ impl DefaultWriterGuards {
             child_actor: None,
             child_input: None,
             child_steering_draft: None,
+            resident_idle_assignment: None,
             root_origin: None,
             parent_question_answer: None,
             input: None,
@@ -164,6 +166,7 @@ impl DefaultWriterGuards {
             child_actor: None,
             child_input: None,
             child_steering_draft: None,
+            resident_idle_assignment: None,
             root_origin: None,
             parent_question_answer: None,
             input: None,
@@ -195,6 +198,7 @@ impl DefaultWriterGuards {
             child_actor: None,
             child_input: None,
             child_steering_draft: None,
+            resident_idle_assignment: None,
             root_origin: None,
             parent_question_answer: None,
             input: None,
@@ -255,6 +259,7 @@ impl DefaultWriterGuards {
             child_actor: None,
             child_input: None,
             child_steering_draft: None,
+            resident_idle_assignment: None,
             root_origin: None,
             parent_question_answer: None,
             input: None,
@@ -670,6 +675,67 @@ impl SessionStoreV2 {
         (record, marker)
     }
 
+    /// An idle reassignment may replace the task only after the exact
+    /// preceding Child run has reached a durable Actor terminal state.
+    pub(super) async fn check_resident_idle_assignment_context(
+        &self,
+        incoming: &Session,
+        directory: &Path,
+        full: bool,
+    ) -> io::Result<()> {
+        if !full || incoming.kind != SessionKind::Child {
+            return Err(context_conflict());
+        }
+        let (record, marker) = self.default_actor_observation(directory).await;
+        if permits_unfenced_context(&record, &marker, None) {
+            return Ok(());
+        }
+        let main = parse_session(&observe_file(&directory.join("session.json")).await, true)
+            .ok_or_else(context_conflict)?;
+        if permits_unfenced_context(&record, &marker, Some(&main)) {
+            return Ok(());
+        }
+        let (ObservedFile::Bytes(record), ObservedFile::Bytes(marker)) = (record, marker) else {
+            return Err(context_conflict());
+        };
+        let project = main
+            .project_id_meta()
+            .map(|raw| raw.parse())
+            .transpose()
+            .map_err(|_| context_conflict())?;
+        super::actor_directory::validate_census_witnesses(
+            &record,
+            &marker,
+            &main,
+            project.as_ref(),
+        )
+        .map_err(|_| context_conflict())?;
+        let entry: ActorDirectoryEntry =
+            serde_json::from_slice(&record).map_err(|_| context_conflict())?;
+        let activation = entry.activation.as_ref().ok_or_else(context_conflict)?;
+        let side = Self::read_runtime_sidecar_at(&directory.join(RUNTIME_SIDECAR_FILE), &main.id)
+            .await?
+            .ok_or_else(context_conflict)?;
+        if !entry.actor.matches_session(incoming)
+            || !entry.actor.matches_session(&side)
+            || !matches!(
+                entry.actor.state,
+                ActorLogicalState::Cold | ActorLogicalState::Failed
+            )
+            || activation.status.is_live()
+            || activation.finished_at.is_none()
+            || side.host_run_id() != Some(activation.run_id.as_str())
+            || side.has_runtime_wait()
+            || incoming.host_run_id() != side.host_run_id()
+            || side.child_launch_generation().checked_add(1)
+                != Some(incoming.child_launch_generation())
+            || incoming.last_run_status().as_deref() != Some("pending")
+        {
+            return Err(context_conflict());
+        }
+        Ok(())
+    }
+
     pub(super) async fn check_default_actor_context(
         &self,
         incoming: &Session,
@@ -692,9 +758,12 @@ impl SessionStoreV2 {
             &observe_file(&directory.join(RUNTIME_SIDECAR_FILE)).await,
             false,
         );
-        let (Some(main), Some(side)) = (main, side) else {
+        let (Some(main), Some(mut side)) = (main, side) else {
             return Err(context_conflict());
         };
+        if super::resident_idle_assignment::prepared_assignment_committed(&main, &mut side) {
+            side = super::runtime_sidecar_snapshot(&main);
+        }
         // Only the locked, stopped-Child transaction can authorize relaxing
         // the Main equality check by one exact trailing draft message.
         let mut original_messages = incoming.messages.as_slice();
