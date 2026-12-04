@@ -1059,6 +1059,7 @@ suffixes. [Provider variables and account scope](#choosing-a-provider-and-model)
 | Var | Effect |
 |---|---|
 | `BAMBOO_LLM_MAX_RETRIES` / `BAMBOO_LLM_RETRY_BASE_DELAY_MS` / `BAMBOO_LLM_RETRY_MAX_DELAY_MS` | LLM HTTP request retry policy. |
+| `BAMBOO_PROVIDER_TRANSCRIPT_RETENTION` | Optional JSON limits on [historical provider-native replay data](#provider-transcript-retention). |
 | `BAMBOO_RESPONSES_DEBUG` / `BAMBOO_RESPONSES_DEBUG_FILE` | Dump raw OpenAI Responses API traffic to a file for debugging. |
 | `BAMBOO_PYTHON` | Python interpreter override. |
 
@@ -1077,6 +1078,27 @@ suffixes. [Provider variables and account scope](#choosing-a-provider-and-model)
 Everything above is read via plain `std::env::var`, so it can also be set
 through your process manager / Docker Compose / systemd unit rather than
 exported in a shell.
+
+### Provider transcript retention
+
+At startup, set `BAMBOO_PROVIDER_TRANSCRIPT_RETENTION` to a JSON object such as
+`{"historical_epochs":2,"retained_groups":128,"compact_json_bytes":262144}`.
+All three fields are required and accept nonnegative integers. Leaving the
+variable unset disables automatic pruning.
+
+Full session saves and Actor appends that add native groups evict complete
+historical epochs, oldest first. `historical_epochs` counts older epochs with
+groups. `retained_groups` and `compact_json_bytes` include the active epoch
+and the byte limit counts the stored compact JSON, including metadata and
+fields preserved by Actor appends. Bamboo keeps the active
+epoch whole even when it exceeds either total limit, with no historical groups
+retained in that case. The ordinary conversation history remains available.
+
+The session file records the retained epoch boundary across restarts and
+configuration changes. Hosts sharing the same store should use the same limits.
+`GET /api/v1/metrics/persistence` reports compact footprint samples and
+`provider_transcript.retention` counters for pruned epochs, groups, bytes,
+the triggering limits, and active-epoch overflow. These fields hold numbers only.
 
 ## Secrets and masking
 

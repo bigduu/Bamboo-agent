@@ -447,7 +447,132 @@ pub(super) fn splice(raw: &str, mut replacements: Vec<(&RawValue, String)>) -> R
     }
     Ok(output)
 }
-fn patched_main(raw: &str, request: &ActorTranscriptAppend, candidate: &Session) -> Result<String> {
+
+fn patched_native(
+    raw: &str,
+    previous: &ProviderTranscriptState,
+    candidate: &ProviderTranscriptState,
+    appended: usize,
+) -> Result<String> {
+    let old_fields = object(raw)?.0;
+    let candidate_json = encoded(candidate)?;
+    let new_fields = object(&candidate_json)?.0;
+    let all_groups = candidate.groups();
+    let suffix = &all_groups[all_groups.len() - appended..];
+    let mut replacements = Vec::new();
+    let mut additions = String::new();
+    for name in ["state_revision", "next_sequence"] {
+        let old = *old_fields
+            .get(name)
+            .ok_or(ActorTranscriptAppendError::InvalidSource)?;
+        replacements.push((old, new_fields[name].get().to_string()));
+    }
+    if let Some(groups) = old_fields.get("groups") {
+        let old_groups: Vec<&RawValue> = decode(groups.get().as_bytes())?;
+        if old_groups.len() != previous.groups().len() {
+            return Err(ActorTranscriptAppendError::InvalidSource);
+        }
+        for group in &old_groups {
+            object(group.get())?;
+        }
+        replacements.push((*groups, appended_array(groups.get(), suffix)?));
+    } else {
+        additions.push_str(&format!(",\"groups\":{}", encoded(&suffix)?));
+    }
+    let mut output = splice(raw, replacements)?;
+    output.insert_str(output.len() - 1, &additions);
+    let _: ProviderTranscriptState = decode(output.as_bytes())?;
+    Ok(output)
+}
+
+// Count compact bytes of already validated JSON while preserving lexical
+// numbers, escapes and unknown fields in the stored representation.
+fn compact_json_len(raw: &str) -> usize {
+    let mut bytes = 0;
+    let mut quoted = false;
+    let mut escaped = false;
+    for byte in raw.bytes() {
+        if escaped {
+            escaped = false;
+        } else if byte == b'"' {
+            quoted = !quoted;
+        } else if quoted && byte == b'\\' {
+            escaped = true;
+        } else if !quoted && byte.is_ascii_whitespace() {
+            continue;
+        }
+        bytes += 1;
+    }
+    bytes
+}
+
+fn retain_native_history(
+    raw: &mut String,
+    state: &mut ProviderTranscriptState,
+    retention: ProviderTranscriptRetention,
+) -> Result<ProviderTranscriptRetentionOutcome> {
+    let fields = object(raw)?.0;
+    let groups = *fields
+        .get("groups")
+        .ok_or(ActorTranscriptAppendError::InvalidSource)?;
+    let raw_groups: Vec<&RawValue> = decode(groups.get().as_bytes())?;
+    let sizes = raw_groups
+        .iter()
+        .map(|group| compact_json_len(group.get()))
+        .collect::<Vec<_>>();
+    let epochs = state
+        .groups()
+        .iter()
+        .map(|group| group.epoch())
+        .collect::<Vec<_>>();
+    let watermark = fields.get("minimum_retained_epoch").copied();
+    let outcome = state
+        .retain_history_with_compact_sizes(
+            retention,
+            compact_json_len(raw),
+            &sizes,
+            watermark.is_some(),
+        )
+        .map_err(io::Error::from)?;
+    if outcome.pruned_epochs == 0 {
+        return Ok(outcome);
+    }
+
+    let floor = state.minimum_retained_epoch();
+    let kept = raw_groups
+        .into_iter()
+        .zip(epochs)
+        .filter(|(_, epoch)| *epoch >= floor)
+        .map(|(group, _)| group.get())
+        .collect::<Vec<_>>()
+        .join(",");
+    let revision = *fields
+        .get("state_revision")
+        .ok_or(ActorTranscriptAppendError::InvalidSource)?;
+    let mut replacements = vec![
+        (groups, format!("[{kept}]")),
+        (revision, state.state_revision().to_string()),
+    ];
+    if let Some(watermark) = watermark {
+        replacements.push((watermark, floor.to_string()));
+    }
+    let mut output = splice(raw, replacements)?;
+    if watermark.is_none() {
+        output.insert_str(
+            output.len() - 1,
+            &format!(",\"minimum_retained_epoch\":{floor}"),
+        );
+    }
+    *raw = output;
+    Ok(outcome)
+}
+
+fn patched_main(
+    raw: &str,
+    request: &ActorTranscriptAppend,
+    candidate: &mut Session,
+    policy: Option<ProviderTranscriptRetention>,
+) -> Result<(String, ProviderTranscriptRetentionOutcome)> {
     let fields = object(raw)?.0;
     let messages = *fields
         .get("messages")
@@ -460,38 +585,22 @@ fn patched_main(raw: &str, request: &ActorTranscriptAppend, candidate: &Session)
         }
     }
     let mut replacements = vec![(messages, appended_array(messages.get(), &request.messages)?)];
+    let mut retention = ProviderTranscriptRetentionOutcome::default();
     if !request.native_groups.is_empty() {
         let native = *fields
             .get("provider_transcript")
             .ok_or(ActorTranscriptAppendError::InvalidSource)?;
-        let native_fields = object(native.get())?.0;
-        let candidate_fields = encoded(&candidate.provider_transcript)?;
-        let new_fields = object(&candidate_fields)?.0;
-        let all_groups = candidate.provider_transcript.groups();
-        let suffix = &all_groups[all_groups.len() - request.native_groups.len()..];
-        let mut native_replacements = Vec::new();
-        for name in ["state_revision", "next_sequence"] {
-            let old = *native_fields
-                .get(name)
-                .ok_or(ActorTranscriptAppendError::InvalidSource)?;
-            native_replacements.push((old, new_fields[name].get().to_string()));
+        let mut raw_native = patched_native(
+            native.get(),
+            &request.expected_provider_transcript,
+            &candidate.provider_transcript,
+            request.native_groups.len(),
+        )?;
+        if let Some(policy) = policy {
+            retention =
+                retain_native_history(&mut raw_native, &mut candidate.provider_transcript, policy)?;
         }
-        let mut native_raw = if let Some(groups) = native_fields.get("groups") {
-            let old_groups: Vec<&RawValue> = decode(groups.get().as_bytes())?;
-            for group in old_groups {
-                object(group.get())?;
-            }
-            native_replacements.push((*groups, appended_array(groups.get(), suffix)?));
-            splice(native.get(), native_replacements)?
-        } else {
-            let mut result = splice(native.get(), native_replacements)?;
-            result.pop();
-            result.push_str(&format!(",\"groups\":{} }}", encoded(&suffix)?));
-            result
-        };
-        // Validate the complete raw lane too; unknown keys remain verbatim.
-        let _: ProviderTranscriptState = decode(native_raw.as_bytes())?;
-        replacements.push((native, std::mem::take(&mut native_raw)));
+        replacements.push((native, raw_native));
     }
     let output = splice(raw, replacements)?;
     compact_main::validate_full_main(output.as_bytes())
@@ -502,7 +611,7 @@ fn patched_main(raw: &str, request: &ActorTranscriptAppend, candidate: &Session)
     {
         return Err(ActorTranscriptAppendError::InvalidSource);
     }
-    Ok(output)
+    Ok((output, retention))
 }
 
 impl SessionStoreV2 {
@@ -550,11 +659,16 @@ impl SessionStoreV2 {
         self.validate_root_tool_authority_overlay(&id, &source.main, Some(&source.side))
             .await?;
         actor_directory::current_live(&source.entry, &request.fence, Utc::now())?;
-        let candidate = validate_suffix(&request, &source.main)?;
-        let output = patched_main(&source.raw, &request, &candidate)?;
+        let mut candidate = validate_suffix(&request, &source.main)?;
+        let (output, retention) = patched_main(
+            &source.raw,
+            &request,
+            &mut candidate,
+            self.provider_transcript_retention,
+        )?;
         #[cfg(test)]
         let hook = self.transcript_write_hook.lock().unwrap().clone();
-        Self::default_writer_job(&guards, move || {
+        let committed = Self::default_writer_job(&guards, move || {
             let initial = (|| -> Result<()> {
                 let initial = Source::read(&directory, &id, kind, &root)?;
                 if !source.unchanged(&initial) {
@@ -632,6 +746,9 @@ impl SessionStoreV2 {
             }))
         })
         .await
-        .map_err(ActorTranscriptAppendError::OutcomeUnconfirmed)?
+        .map_err(ActorTranscriptAppendError::OutcomeUnconfirmed)??;
+        self.persistence_metrics
+            .record_provider_transcript_retention(retention);
+        Ok(committed)
     }
 }

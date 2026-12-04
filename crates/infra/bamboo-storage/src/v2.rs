@@ -37,11 +37,12 @@ use bamboo_domain::ReasoningEffort;
 use bamboo_domain::SessionPresentationMutation;
 use bamboo_domain::{
     is_matching_session_message, Message, MessagePart, ParentQuestion, ParentQuestionResolution,
-    ParentRequest, ParentResolution, ProjectId, ProviderTranscriptState, Role,
-    RootModeOperationAction, RootModeOperationDecision, RootModeOperationOutcome,
-    RootModeOperationReceipt, RootModeOperationRequest, RootToolAuthorityError, Session,
-    SessionAuthorityIdentity, SessionKind, SessionMessageEnvelope, SupervisorBootstrapReceipt,
-    TaskList, TokenBudgetUsage, DEFAULT_SUPERVISOR_SESSION_ID,
+    ParentRequest, ParentResolution, ProjectId, ProviderTranscriptRetention,
+    ProviderTranscriptRetentionOutcome, ProviderTranscriptState, Role, RootModeOperationAction,
+    RootModeOperationDecision, RootModeOperationOutcome, RootModeOperationReceipt,
+    RootModeOperationRequest, RootToolAuthorityError, Session, SessionAuthorityIdentity,
+    SessionKind, SessionMessageEnvelope, SupervisorBootstrapReceipt, TaskList, TokenBudgetUsage,
+    DEFAULT_SUPERVISOR_SESSION_ID,
 };
 
 mod actor_checkpoint_lineage;
@@ -114,6 +115,7 @@ use provider_transcript_metrics::{
 };
 pub use provider_transcript_metrics::{
     ProviderTranscriptMetricDistribution, ProviderTranscriptPersistenceMetricsSnapshot,
+    ProviderTranscriptRetentionMetrics,
 };
 mod history_pages;
 mod recent_history;
@@ -1578,6 +1580,20 @@ impl SessionPersistenceMetrics {
         }
     }
 
+    fn record_provider_transcript_retention(&self, outcome: ProviderTranscriptRetentionOutcome) {
+        if outcome.pruned_epochs == 0
+            && !outcome.active_overflow.retained_groups
+            && !outcome.active_overflow.compact_json_bytes
+        {
+            return;
+        }
+        self.state
+            .lock()
+            .expect("session persistence metrics lock")
+            .provider_transcript
+            .record_retention(outcome);
+    }
+
     fn record_index_lock_wait(&self, duration: Duration) {
         self.state
             .lock()
@@ -1943,6 +1959,7 @@ pub struct SessionStoreV2 {
     /// allowing unrelated session ids to make progress independently.
     session_write_locks: Arc<DashMap<String, Arc<Mutex<()>>>>,
     persistence_metrics: Arc<SessionPersistenceMetrics>,
+    provider_transcript_retention: Option<ProviderTranscriptRetention>,
     #[cfg(test)]
     recent_history_cold_reads: AtomicUsize,
     /// Coordinates destructive target lifecycle transitions with durable inbox
@@ -2245,6 +2262,31 @@ impl SessionStoreV2 {
     ///   [`Self::rebuild_index_from_disk`]) so a single bad byte can never make
     ///   the server refuse to boot or orphan intact sessions on disk.
     pub async fn new(bamboo_home_dir: PathBuf) -> io::Result<Self> {
+        let provider_transcript_retention =
+            match std::env::var("BAMBOO_PROVIDER_TRANSCRIPT_RETENTION") {
+                Ok(config) => Some(serde_json::from_str(&config).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "BAMBOO_PROVIDER_TRANSCRIPT_RETENTION must be a JSON object with \
+                         historical_epochs, retained_groups, and compact_json_bytes as nonnegative integers",
+                    )
+                })?),
+                Err(std::env::VarError::NotPresent) => None,
+                Err(std::env::VarError::NotUnicode(_)) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "BAMBOO_PROVIDER_TRANSCRIPT_RETENTION must be UTF-8",
+                    ));
+                }
+            };
+        Self::new_with_provider_transcript_retention(bamboo_home_dir, provider_transcript_retention)
+            .await
+    }
+
+    async fn new_with_provider_transcript_retention(
+        bamboo_home_dir: PathBuf,
+        provider_transcript_retention: Option<ProviderTranscriptRetention>,
+    ) -> io::Result<Self> {
         let sessions_dir = bamboo_home_dir.join("sessions");
         let index_path = bamboo_home_dir.join("sessions.json");
         let search_index = SessionSearchIndex::new(bamboo_home_dir.join("session_search.db"));
@@ -2273,6 +2315,7 @@ impl SessionStoreV2 {
             index,
             session_write_locks: Arc::new(DashMap::new()),
             persistence_metrics,
+            provider_transcript_retention,
             #[cfg(test)]
             recent_history_cold_reads: AtomicUsize::new(0),
             session_lifecycle_lock: std::sync::Arc::new(RwLock::new(())),
@@ -8729,6 +8772,16 @@ impl SessionStoreV2 {
         .map(|_| ())
     }
 
+    fn retain_provider_transcript_history(
+        &self,
+        transcript: &mut ProviderTranscriptState,
+    ) -> io::Result<ProviderTranscriptRetentionOutcome> {
+        match self.provider_transcript_retention {
+            Some(retention) if !transcript.is_empty() => Ok(transcript.retain_history(retention)?),
+            _ => Ok(ProviderTranscriptRetentionOutcome::default()),
+        }
+    }
+
     async fn save_session_after_lock_with_presentation_intent(
         &self,
         session: &Session,
@@ -9100,11 +9153,26 @@ impl SessionStoreV2 {
                 ),
             ));
         }
-        let session = canonicalized.as_ref().unwrap_or(session);
-        let persisted_provider_transcript = &session.provider_transcript;
-
+        let persisted = canonicalized.as_mut().unwrap_or(&mut normalized);
+        if let Some(previous) = previous_main.as_ref() {
+            persisted
+                .provider_transcript
+                .adopt_retention_floor(&previous.provider_transcript)
+                .map_err(|error| {
+                    io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        bamboo_domain::SessionAuthorityConflict(error.to_string()),
+                    )
+                })?;
+        }
+        // A presentation-only commit validates the unpruned transcript and
+        // leaves Main alone. The full-save candidate below owns any pruning.
+        let mut presentation_candidate = mutation.map(|_| persisted.clone());
         let mut stages = SaveStageDurations::default();
         let serialization_started = Instant::now();
+        let retention =
+            self.retain_provider_transcript_history(&mut persisted.provider_transcript)?;
+        let session = &*persisted;
         let session_bytes = compact_main::serialize_main(session)?;
         let mut runtime_snapshot = runtime_sidecar_snapshot(session);
         Self::adopt_managed_task_blocker(&mut runtime_snapshot, previous_sidecar.as_ref(), None);
@@ -9130,7 +9198,6 @@ impl SessionStoreV2 {
             let tree = self.acquire_actor_tree_write_guard(root_id).await?;
             guards.hold_tree(tree);
         }
-        let mut presentation_candidate = mutation.map(|_| session.clone());
         let presentation_observations = if let (Some(candidate), Some(mutation)) =
             (presentation_candidate.as_mut(), mutation)
         {
@@ -9139,6 +9206,13 @@ impl SessionStoreV2 {
         } else {
             None
         };
+        if let (None, Some(candidate)) =
+            (&presentation_observations, presentation_candidate.as_mut())
+        {
+            candidate
+                .provider_transcript
+                .clone_from(&persisted.provider_transcript);
+        }
         let session = presentation_candidate.as_ref().unwrap_or(session);
         if previous_projection.as_ref() != Some(&actor_tree_session_projection(session)) {
             let root = if session.kind == SessionKind::Root {
@@ -9227,6 +9301,8 @@ impl SessionStoreV2 {
         }
         self.write_default_bytes(&path, session_bytes, guards)
             .await?;
+        self.persistence_metrics
+            .record_provider_transcript_retention(retention);
         #[cfg(any(test, feature = "test-utils"))]
         self.maybe_pause_full_save_at_main(&session.id, true).await;
         #[cfg(feature = "test-utils")]
@@ -9275,7 +9351,7 @@ impl SessionStoreV2 {
         self.publish_recent_history(&path, session).await;
         let index_entry_count = self.index.read().await.sessions.len();
         self.persistence_metrics
-            .record_provider_transcript(persisted_provider_transcript);
+            .record_provider_transcript(&persisted.provider_transcript);
         let total = total_started.elapsed();
         self.persistence_metrics.record_save(
             SaveKind::Full,

@@ -28,7 +28,7 @@ pub use v2::{
     ActorTranscriptAppendError, ActorTranscriptGroupAppend, CleanupFailure, CleanupMode,
     CleanupResult, DurationMetricsSnapshot, ProjectSessionSummary,
     ProviderTranscriptMetricDistribution, ProviderTranscriptPersistenceMetricsSnapshot,
-    SavePersistenceMetricsSnapshot, SessionCopyProjectionGuard, SessionDeletionResult,
-    SessionForkError, SessionIndexEntry, SessionPersistenceMetricsSnapshot, SessionPlacement,
-    SessionStoreV2, SessionsIndex,
+    ProviderTranscriptRetentionMetrics, SavePersistenceMetricsSnapshot, SessionCopyProjectionGuard,
+    SessionDeletionResult, SessionForkError, SessionIndexEntry, SessionPersistenceMetricsSnapshot,
+    SessionPlacement, SessionStoreV2, SessionsIndex,
 };

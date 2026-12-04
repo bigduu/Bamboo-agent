@@ -18,6 +18,12 @@ use thiserror::Error;
 use super::Session;
 
 mod gemini;
+mod retention;
+
+pub use retention::{
+    ProviderTranscriptRetention, ProviderTranscriptRetentionOutcome,
+    ProviderTranscriptRetentionPressure,
+};
 
 pub const PROVIDER_TRANSCRIPT_SCHEMA_VERSION: u32 = 1;
 const ITEM_HASH_DOMAIN: &[u8] = b"bamboo/provider-transcript-item/v1\0";
@@ -196,6 +202,8 @@ pub enum ProviderTranscriptError {
     InvalidStateSequence,
     #[error("provider transcript state contains a group from a future epoch")]
     FutureGroupEpoch,
+    #[error("provider transcript state is older than its retained epoch boundary")]
+    InvalidRetentionBoundary,
     #[error("provider transcript state current epoch does not match its active family")]
     CurrentEpochFamilyMismatch,
     #[error("provider transcript state current epoch does not match its active protocol")]
@@ -494,14 +502,17 @@ pub struct ProviderTranscriptDiagnostics {
 }
 
 /// Durable native transcript state. Only groups in the active family and
-/// current epoch are replayable; earlier epochs remain persisted for audit and
-/// normalized fallback but can never cross a provider switch.
+/// current epoch are replayable; retained earlier epochs are audit history.
 #[derive(Clone, PartialEq, Serialize)]
 pub struct ProviderTranscriptState {
     schema_version: u32,
     state_revision: u64,
     epoch: u64,
     next_sequence: u64,
+    // Every epoch below this boundary was discarded. Older writers and merges
+    // must carry it forward even when retention is now disabled.
+    #[serde(skip_serializing_if = "retention::is_zero")]
+    minimum_retained_epoch: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     active_family: Option<ProviderFamily>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -525,6 +536,8 @@ struct ProviderTranscriptStateWire {
     #[serde(default)]
     next_sequence: u64,
     #[serde(default)]
+    minimum_retained_epoch: u64,
+    #[serde(default)]
     active_family: Option<ProviderFamily>,
     #[serde(default)]
     active_protocol: Option<ProviderProtocol>,
@@ -545,6 +558,7 @@ impl<'de> Deserialize<'de> for ProviderTranscriptState {
         let wire_is_empty = wire.state_revision == 0
             && wire.epoch == 0
             && wire.next_sequence == 0
+            && wire.minimum_retained_epoch == 0
             && wire.active_family.is_none()
             && wire.active_protocol.is_none()
             && wire.active_provider_boundary_sha256.is_none()
@@ -603,6 +617,16 @@ impl<'de> Deserialize<'de> for ProviderTranscriptState {
         if wire.groups.iter().any(|group| group.epoch > wire.epoch) {
             return Err(D::Error::custom(ProviderTranscriptError::FutureGroupEpoch));
         }
+        if wire.minimum_retained_epoch > wire.epoch
+            || wire
+                .groups
+                .iter()
+                .any(|group| group.epoch < wire.minimum_retained_epoch)
+        {
+            return Err(D::Error::custom(
+                ProviderTranscriptError::InvalidRetentionBoundary,
+            ));
+        }
         let mut current_sequences = HashSet::new();
         let mut current_max_sequence = None;
         for group in wire.groups.iter().filter(|group| group.epoch == wire.epoch) {
@@ -643,6 +667,7 @@ impl<'de> Deserialize<'de> for ProviderTranscriptState {
             state_revision: wire.state_revision,
             epoch: wire.epoch,
             next_sequence: wire.next_sequence,
+            minimum_retained_epoch: wire.minimum_retained_epoch,
             active_family: wire.active_family,
             active_protocol: wire.active_protocol,
             active_provider_boundary_sha256: wire.active_provider_boundary_sha256,
@@ -659,6 +684,7 @@ impl Default for ProviderTranscriptState {
             state_revision: 0,
             epoch: 0,
             next_sequence: 0,
+            minimum_retained_epoch: 0,
             active_family: None,
             active_protocol: None,
             active_provider_boundary_sha256: None,
@@ -676,6 +702,7 @@ impl fmt::Debug for ProviderTranscriptState {
             .field("state_revision", &self.state_revision)
             .field("epoch", &self.epoch)
             .field("next_sequence", &self.next_sequence)
+            .field("minimum_retained_epoch", &self.minimum_retained_epoch)
             .field("active_family", &self.active_family)
             .field("active_protocol", &self.active_protocol)
             .field(
@@ -693,6 +720,7 @@ impl ProviderTranscriptState {
         self.state_revision == 0
             && self.epoch == 0
             && self.next_sequence == 0
+            && self.minimum_retained_epoch == 0
             && self.active_family.is_none()
             && self.active_protocol.is_none()
             && self.active_provider_boundary_sha256.is_none()
@@ -924,6 +952,10 @@ impl ProviderTranscriptState {
         } else {
             live.clone()
         };
+        merged.advance_retention_floor(
+            live.minimum_retained_epoch
+                .max(durable.minimum_retained_epoch),
+        );
         let live_message_ids = ordered_message_ids.iter().cloned().collect::<HashSet<_>>();
         let message_order = ordered_message_ids
             .iter()
@@ -937,7 +969,9 @@ impl ProviderTranscriptState {
             .collect::<HashSet<_>>();
         let mut added = 0usize;
         for group in durable.groups.iter().chain(live.groups.iter()) {
-            if live_message_ids.contains(group.anchor_message_id()) && seen.insert(group.id.clone())
+            if group.epoch >= merged.minimum_retained_epoch
+                && live_message_ids.contains(group.anchor_message_id())
+                && seen.insert(group.id.clone())
             {
                 let group = group.clone();
                 if group.epoch == merged.epoch {
@@ -4118,6 +4152,168 @@ mod tests {
         assert_eq!(
             session.provider_transcript.last_reset_reason(),
             Some(ProviderTranscriptResetReason::Rollback)
+        );
+    }
+
+    fn add_retention_group(session: &mut Session, label: &str, items: Vec<ProviderTranscriptItem>) {
+        let mut message = Message::assistant(label, None);
+        message.id = label.into();
+        session.add_message(message);
+        session
+            .append_provider_transcript_group(label, None, items)
+            .unwrap();
+    }
+
+    #[test]
+    fn retention_prunes_oldest_whole_epochs_across_provider_switch_and_compression() {
+        let limits = ProviderTranscriptRetention {
+            historical_epochs: 1,
+            retained_groups: usize::MAX,
+            compact_json_bytes: usize::MAX,
+        };
+        let mut session = Session::new("native-retention", "model");
+        activate_openai(&mut session);
+        add_retention_group(&mut session, "openai-first", openai_output_items());
+        add_retention_group(&mut session, "openai-second", openai_output_items());
+        activate_anthropic(&mut session);
+        add_retention_group(
+            &mut session,
+            "anthropic-before-compression",
+            anthropic_items(),
+        );
+        session.reset_model_context_epoch(crate::session::ModelContextResetReason::Compression);
+        add_retention_group(&mut session, "anthropic-active", anthropic_items());
+        let expected = session.provider_transcript.groups()[2..].to_vec();
+
+        let state = &mut session.provider_transcript;
+        let result = state.retain_history(limits).unwrap();
+        assert_eq!(result.pruned_epochs, 1);
+        assert_eq!(result.pruned_groups, 2);
+        assert!(result.pressure.historical_epochs);
+        assert_eq!(state.minimum_retained_epoch(), 1);
+        assert_eq!(state.groups(), expected);
+        assert_eq!(
+            state.replayable_groups(
+                ProviderFamily::Anthropic,
+                ProviderProtocol::AnthropicMessages2023_06_01,
+                &anthropic_boundary(),
+            ),
+            vec![&expected[1]]
+        );
+        assert_eq!(
+            state.last_reset_reason(),
+            Some(ProviderTranscriptResetReason::Compression)
+        );
+
+        activate_openai(&mut session);
+        add_retention_group(&mut session, "openai-after-switch", openai_output_items());
+        let replay = replayable_openai(&session)[0].clone();
+        let result = session.provider_transcript.retain_history(limits).unwrap();
+        assert_eq!(result.pruned_epochs, 1);
+        assert_eq!(session.provider_transcript.minimum_retained_epoch(), 2);
+        assert_eq!(replayable_openai(&session), vec![&replay]);
+    }
+
+    #[test]
+    fn retention_counts_exact_compact_bytes_and_reports_whole_active_overflow() {
+        let mut session = Session::new("native-byte-budget", "model");
+        activate_openai(&mut session);
+        add_retention_group(&mut session, "old", openai_output_items());
+        session.invalidate_provider_transcript(ProviderTranscriptResetReason::CacheScopeChanged);
+        add_retention_group(&mut session, "current-雪", openai_output_items());
+        let mut original = session.provider_transcript;
+        original.state_revision = 99; // The eviction crosses a width boundary.
+        let initial_bytes = serde_json::to_vec(&original).unwrap().len();
+        let mut limits = ProviderTranscriptRetention {
+            historical_epochs: usize::MAX,
+            retained_groups: 1,
+            compact_json_bytes: usize::MAX,
+        };
+        let mut pruned = original.clone();
+        let group_result = pruned.retain_history(limits).unwrap();
+        let exact = serde_json::to_vec(&pruned).unwrap().len();
+        assert!(group_result.pressure.retained_groups);
+        assert_eq!(
+            group_result.pruned_compact_json_bytes,
+            initial_bytes - exact
+        );
+        assert_eq!(pruned.state_revision(), 100);
+        assert_eq!(pruned.groups(), &original.groups()[1..]);
+        assert_eq!(pruned.compact_json_bytes().unwrap(), exact);
+
+        limits.retained_groups = usize::MAX;
+        limits.compact_json_bytes = initial_bytes;
+        let mut actual = original.clone();
+        assert_eq!(actual.retain_history(limits).unwrap().pruned_epochs, 0);
+        assert_eq!(actual, original);
+
+        limits.compact_json_bytes = exact;
+        let result = actual.retain_history(limits).unwrap();
+        assert!(result.pressure.compact_json_bytes);
+        assert!(!result.active_overflow.compact_json_bytes);
+        assert_eq!(actual, pruned);
+
+        limits.compact_json_bytes -= 1;
+        limits.retained_groups = 0;
+        let result = original.retain_history(limits).unwrap();
+        assert!(result.active_overflow.compact_json_bytes);
+        assert!(result.active_overflow.retained_groups);
+        assert_eq!(original, pruned);
+        assert_eq!(original.retain_history(limits).unwrap().pruned_epochs, 0);
+        assert_eq!(original, pruned);
+    }
+
+    #[test]
+    fn retention_floor_survives_serde_and_stale_append_merge_after_rollback() {
+        let mut original = Session::new("native-retention-merge", "model");
+        activate_openai(&mut original);
+        add_retention_group(&mut original, "old", openai_output_items());
+        let mut stale = original.clone();
+        // This concurrent group was never seen by the writer that prunes.
+        add_retention_group(&mut stale, "concurrent-old", openai_output_items());
+        original.add_message(stale.messages.last().unwrap().clone());
+        for session in [&mut original, &mut stale] {
+            session
+                .invalidate_provider_transcript(ProviderTranscriptResetReason::CacheScopeChanged);
+        }
+        add_retention_group(&mut original, "rollback-current", openai_output_items());
+        let legacy = serde_json::to_value(&original.provider_transcript).unwrap();
+        assert!(legacy.get("minimum_retained_epoch").is_none());
+        assert_eq!(
+            serde_json::from_value::<ProviderTranscriptState>(legacy.clone()).unwrap(),
+            original.provider_transcript
+        );
+
+        let limits = ProviderTranscriptRetention {
+            historical_epochs: 0,
+            retained_groups: usize::MAX,
+            compact_json_bytes: usize::MAX,
+        };
+        original.provider_transcript.retain_history(limits).unwrap();
+        original.messages.pop();
+        original.reset_model_context_epoch(crate::session::ModelContextResetReason::Rollback);
+        assert!(original.provider_transcript.groups().is_empty());
+        let raw = serde_json::to_value(&original.provider_transcript).unwrap();
+        assert_eq!(raw["minimum_retained_epoch"], 1);
+        let retained: ProviderTranscriptState = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(retained, original.provider_transcript);
+        let mut malformed = raw;
+        malformed["minimum_retained_epoch"] = json!(2);
+        assert!(serde_json::from_value::<ProviderTranscriptState>(malformed).is_err());
+        let mut malformed = legacy;
+        malformed["minimum_retained_epoch"] = json!(1);
+        assert!(serde_json::from_value::<ProviderTranscriptState>(malformed).is_err());
+
+        // Even a newer runner epoch with an append cannot override the
+        // persisted boundary or reintroduce either group from the old epoch.
+        stale.invalidate_provider_transcript(ProviderTranscriptResetReason::CacheScopeChanged);
+        add_retention_group(&mut stale, "new-active", openai_output_items());
+        stale.merge_provider_transcript_from_durable(&original);
+        assert_eq!(stale.provider_transcript.minimum_retained_epoch(), 1);
+        assert_eq!(stale.provider_transcript.groups().len(), 1);
+        assert_eq!(
+            replayable_openai(&stale)[0].anchor_message_id(),
+            "new-active"
         );
     }
 

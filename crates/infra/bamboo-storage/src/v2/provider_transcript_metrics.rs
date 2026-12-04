@@ -1,8 +1,6 @@
-use std::collections::{HashSet, VecDeque};
-use std::io;
-
-use bamboo_domain::ProviderTranscriptState;
+use bamboo_domain::{ProviderTranscriptRetentionOutcome, ProviderTranscriptState};
 use serde::Serialize;
+use std::collections::{HashSet, VecDeque};
 
 use super::PERSISTENCE_METRIC_WINDOW;
 
@@ -32,6 +30,23 @@ pub struct ProviderTranscriptPersistenceMetricsSnapshot {
     pub retained_items: ProviderTranscriptMetricDistribution,
     /// Compact JSON byte length of the transcript state, including its metadata.
     pub compact_json_bytes: ProviderTranscriptMetricDistribution,
+    pub retention: ProviderTranscriptRetentionMetrics,
+}
+
+/// Counters for physically committed retention outcomes since process startup.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ProviderTranscriptRetentionMetrics {
+    pub pruned_saves: u64,
+    pub pruned_epochs: u64,
+    pub pruned_groups: u64,
+    pub pruned_compact_json_bytes: u64,
+    /// A single prune can be driven by multiple limits.
+    pub epoch_limit_prune_saves: u64,
+    pub group_limit_prune_saves: u64,
+    pub byte_limit_prune_saves: u64,
+    /// Saves that retained a whole active epoch despite exceeding a total limit.
+    pub active_group_limit_saves: u64,
+    pub active_byte_limit_saves: u64,
 }
 
 impl Default for ProviderTranscriptPersistenceMetricsSnapshot {
@@ -50,8 +65,7 @@ pub(super) struct ProviderTranscriptFootprint {
 
 impl ProviderTranscriptFootprint {
     pub(super) fn measure(transcript: &ProviderTranscriptState) -> Option<Self> {
-        let mut bytes = ByteCount::default();
-        serde_json::to_writer(&mut bytes, transcript).ok()?;
+        let compact_json_bytes = transcript.compact_json_bytes().ok()?;
 
         let mut historical_epochs = HashSet::new();
         let mut retained_items = 0;
@@ -65,22 +79,8 @@ impl ProviderTranscriptFootprint {
             historical_epochs: historical_epochs.len(),
             retained_groups: transcript.groups().len(),
             retained_items,
-            compact_json_bytes: bytes.0,
+            compact_json_bytes,
         })
-    }
-}
-
-#[derive(Default)]
-struct ByteCount(usize);
-
-impl io::Write for ByteCount {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0 = self.0.saturating_add(bytes.len());
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
     }
 }
 
@@ -88,6 +88,7 @@ impl io::Write for ByteCount {
 pub(super) struct ProviderTranscriptMetrics {
     sampled_full_saves: u64,
     recent: VecDeque<ProviderTranscriptFootprint>,
+    retention: ProviderTranscriptRetentionMetrics,
 }
 
 impl ProviderTranscriptMetrics {
@@ -97,6 +98,37 @@ impl ProviderTranscriptMetrics {
             self.recent.pop_front();
         }
         self.recent.push_back(footprint);
+    }
+
+    pub(super) fn record_retention(&mut self, outcome: ProviderTranscriptRetentionOutcome) {
+        let stats = &mut self.retention;
+        if outcome.pruned_epochs > 0 {
+            stats.pruned_saves = stats.pruned_saves.saturating_add(1);
+            stats.pruned_epochs = stats
+                .pruned_epochs
+                .saturating_add(outcome.pruned_epochs as u64);
+            stats.pruned_groups = stats
+                .pruned_groups
+                .saturating_add(outcome.pruned_groups as u64);
+            stats.pruned_compact_json_bytes = stats
+                .pruned_compact_json_bytes
+                .saturating_add(outcome.pruned_compact_json_bytes as u64);
+            stats.epoch_limit_prune_saves = stats
+                .epoch_limit_prune_saves
+                .saturating_add(u64::from(outcome.pressure.historical_epochs));
+            stats.group_limit_prune_saves = stats
+                .group_limit_prune_saves
+                .saturating_add(u64::from(outcome.pressure.retained_groups));
+            stats.byte_limit_prune_saves = stats
+                .byte_limit_prune_saves
+                .saturating_add(u64::from(outcome.pressure.compact_json_bytes));
+        }
+        stats.active_group_limit_saves = stats
+            .active_group_limit_saves
+            .saturating_add(u64::from(outcome.active_overflow.retained_groups));
+        stats.active_byte_limit_saves = stats
+            .active_byte_limit_saves
+            .saturating_add(u64::from(outcome.active_overflow.compact_json_bytes));
     }
 
     pub(super) fn snapshot(
@@ -127,6 +159,7 @@ impl ProviderTranscriptMetrics {
             retained_groups: distribution(|sample| sample.retained_groups),
             retained_items: distribution(|sample| sample.retained_items),
             compact_json_bytes: distribution(|sample| sample.compact_json_bytes),
+            retention: self.retention.clone(),
         }
     }
 }
@@ -138,6 +171,7 @@ mod tests {
     use bamboo_domain::{
         provider_transcript_boundary_sha256, ProviderFamily, ProviderProtocol, Session, Storage,
     };
+    use std::io;
 
     #[tokio::test]
     async fn only_eligible_full_saves_advance_transcript_sampling() -> io::Result<()> {
