@@ -25,12 +25,17 @@ impl SessionStoreV2 {
     ) -> io::Result<Option<Session>> {
         let expected = call.parent();
         let id = call.child_id();
-        let root_id = expected.session_id.as_str();
+        let parent_id = expected.session_id.as_str();
+        let root_id = match expected.kind {
+            SessionKind::Root => parent_id,
+            SessionKind::Child => expected.root_session_id.as_str(),
+        };
         validate_session_id(id)?;
+        validate_session_id(parent_id)?;
         validate_session_id(root_id)?;
-        if !expected.is_ordinary_root() || id == root_id {
+        if !IdleChildDraftCall::supports_parent(expected) || id == root_id || id == parent_id {
             return Err(other_io_error(
-                "idle Child draft requires its original ordinary Root",
+                "idle Child draft requires its original parent",
             ));
         }
         if admission.is_cancelled() {
@@ -45,20 +50,19 @@ impl SessionStoreV2 {
                 Ok(_) => {}
             }
         }
+        let root_dir = self.sessions_dir.join(root_id);
+        let parent_dir = match expected.kind {
+            SessionKind::Root => root_dir.clone(),
+            SessionKind::Child => root_dir.join("children").join(parent_id),
+        };
         let lifecycle = self.lock_default_writer_lifecycle().await?;
         let task = self.lock_runtime_task_sidecar_shared().await?;
         // Authoritative nested writes take the direct ancestor before the
         // Child and the tree. Keep those physical guards through publication.
-        let parent_writer = self.acquire_session_maintenance_lock(root_id).await?;
+        let parent_writer = self.acquire_session_maintenance_lock(parent_id).await?;
         let child_writer = self.acquire_session_maintenance_lock(id).await?;
         let parent = self
-            .load_session_from_dir_strict_view(
-                &self.sessions_dir.join(root_id),
-                root_id,
-                SessionKind::Root,
-                root_id,
-                true,
-            )
+            .load_session_from_dir_strict_view(&parent_dir, parent_id, expected.kind, root_id, true)
             .await?
             .filter(|parent| call.matches_parent(parent))
             .ok_or_else(|| other_io_error("idle Child draft parent changed"))?;
@@ -77,6 +81,11 @@ impl SessionStoreV2 {
                         "idle Child draft call conflicts with an existing child or different input",
                     ));
                 }
+                let tree = if parent.kind == SessionKind::Child {
+                    Some(self.lock_idle_child_draft_tree(&parent, root_id).await?)
+                } else {
+                    None
+                };
                 let child = self
                     .load_session_from_dir_strict(&directory, id, SessionKind::Child, root_id)
                     .await?
@@ -84,6 +93,7 @@ impl SessionStoreV2 {
                         child.parent_session_id.as_deref() == Some(parent.id.as_str())
                             && child.parent_created_at == Some(parent.created_at)
                             && child.project_id_meta() == parent.project_id_meta()
+                            && parent.spawn_depth.checked_add(1) == Some(child.spawn_depth)
                     })
                     .ok_or_else(|| {
                         other_io_error("idle Child draft receipt has no matching canonical Child")
@@ -91,6 +101,7 @@ impl SessionStoreV2 {
                 // Reconfirm the name after a previous writer's interrupted
                 // directory sync, before returning a reconciled receipt.
                 sync_parent_directory_entry(&directory).await?;
+                drop(tree);
                 self.project_idle_child_draft(&child, rel, &directory, guards)
                     .await?;
                 Ok(Some(child))
@@ -108,6 +119,7 @@ impl SessionStoreV2 {
                     || child.parent_session_id.as_deref() != Some(parent.id.as_str())
                     || child.parent_created_at != Some(parent.created_at)
                     || child.project_id_meta() != parent.project_id_meta()
+                    || parent.spawn_depth.checked_add(1) != Some(child.spawn_depth)
                 {
                     return Err(other_io_error("idle Child draft does not match its parent"));
                 }
@@ -146,9 +158,14 @@ impl SessionStoreV2 {
                     if admission.is_cancelled() {
                         return Err(cancelled());
                     }
-                    let tree = self.acquire_actor_tree_write_guard(root_id).await?;
+                    let tree = self.lock_idle_child_draft_tree(&parent, root_id).await?;
+                    let root = if parent.kind == SessionKind::Child {
+                        Some(self.canonical_actor_tree_root(root_id).await?)
+                    } else {
+                        None
+                    };
                     self.check_child_birth_budget(root_id).await?;
-                    let children = self.sessions_dir.join(root_id).join("children");
+                    let children = root_dir.join("children");
                     match fs::symlink_metadata(&children).await {
                         Ok(metadata) if metadata.is_dir() => {}
                         Ok(_) => return Err(other_io_error("Child collection is not a directory")),
@@ -161,7 +178,8 @@ impl SessionStoreV2 {
                     // Publish the revision before the visible tree change,
                     // as with the ordinary writer. A cancelled rename can
                     // leave a gap, while readers never miss a Child birth.
-                    self.bump_actor_tree_revision(&parent).await?;
+                    self.bump_actor_tree_revision(root.as_ref().unwrap_or(&parent))
+                        .await?;
                     let ownership = Arc::new((tree, guards.clone()));
                     let from = staging.clone();
                     let to = directory.clone();
@@ -202,6 +220,24 @@ impl SessionStoreV2 {
             }
             Err(error) => Err(error),
         }
+    }
+
+    async fn lock_idle_child_draft_tree(
+        &self,
+        parent: &Session,
+        root_id: &str,
+    ) -> io::Result<ActorTreeWriteGuard> {
+        let tree = self.acquire_actor_tree_write_guard(root_id).await?;
+        if parent.kind == SessionKind::Child {
+            let invalid = |error| {
+                other_io_error(format!("idle Child draft parent lineage changed ({error})"))
+            };
+            let actor = bamboo_domain::ActorSession::from_session(parent).map_err(invalid)?;
+            self.validate_actor_control_lineage(&actor)
+                .await
+                .map_err(invalid)?;
+        }
+        Ok(tree)
     }
 
     async fn project_idle_child_draft(

@@ -3,7 +3,8 @@ use std::io;
 use sha2::{Digest, Sha256};
 
 use super::{
-    model_context::sha256_hex, Session, SessionCallerReference, SIDE_CHAT_CLEAR_EPOCH_KEY,
+    model_context::sha256_hex, Session, SessionCallerReference, SessionKind,
+    SIDE_CHAT_CLEAR_EPOCH_KEY,
 };
 
 /// The source of one explicit idle Child creation. The Child ID addresses the
@@ -17,6 +18,13 @@ pub struct IdleChildDraftCall {
 }
 
 impl IdleChildDraftCall {
+    pub fn supports_parent(parent: &SessionCallerReference) -> bool {
+        match parent.kind {
+            SessionKind::Root => parent.is_ordinary_root(),
+            SessionKind::Child => parent.authority_identity.is_ordinary(),
+        }
+    }
+
     pub fn new(
         parent: &Session,
         assistant_message_id: &str,
