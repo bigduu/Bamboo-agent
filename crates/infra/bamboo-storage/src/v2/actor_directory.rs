@@ -302,7 +302,8 @@ mod root_terminal_runtime;
 #[path = "terminal_runtime.rs"]
 mod terminal_runtime;
 pub use recovery_candidates::{
-    RecoveryCandidates, TerminalRecoveryCandidate, TerminalRecoveryVersion,
+    terminal_recovery_blocked_detail, RecoveryCandidates, TerminalRecoveryCandidate,
+    TerminalRecoveryVersion,
 };
 
 impl SessionStoreV2 {

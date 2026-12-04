@@ -49,7 +49,10 @@ mod actor_checkpoint_lineage;
 #[cfg(test)]
 mod actor_checkpoint_lineage_tests;
 mod actor_directory;
-pub use actor_directory::{RecoveryCandidates, TerminalRecoveryCandidate, TerminalRecoveryVersion};
+pub use actor_directory::{
+    terminal_recovery_blocked_detail, RecoveryCandidates, TerminalRecoveryCandidate,
+    TerminalRecoveryVersion,
+};
 mod actor_input;
 pub(crate) mod child_wait_control_plane;
 // A private observation port, deliberately without an acting caller.

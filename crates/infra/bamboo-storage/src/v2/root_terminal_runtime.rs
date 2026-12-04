@@ -166,22 +166,41 @@ pub(super) fn preserve_observation(incoming: &mut Session, canonical: Option<&Se
     }
     preserve_completed_update(incoming, canonical);
 }
+fn check_root_session_identity(
+    entry: &ActorDirectoryEntry,
+    session: &Session,
+) -> Result<(), &'static str> {
+    if session.kind != SessionKind::Root
+        || !session.authority_identity.is_ordinary()
+        || !entry.actor.matches_session(session)
+    {
+        return Err("Session identity differs from the Root Actor");
+    }
+    if entry.actor.project_id.as_deref() != session.project_id_meta().as_deref() {
+        return Err("project_id differs from the Root Actor");
+    }
+    Ok(())
+}
+
+fn check_root_projection_identity(
+    entry: &ActorDirectoryEntry,
+    session: &Session,
+) -> Result<(), &'static str> {
+    check_root_session_identity(entry, session)?;
+    let delta = session
+        .metadata_version
+        .checked_sub(entry.actor.observed_metadata_version);
+    if !delta.is_some_and(|delta| delta <= 1) {
+        return Err("metadata_version is outside the Actor projection window");
+    }
+    Ok(())
+}
+
 pub(super) fn validate_projection_identity(
     entry: &ActorDirectoryEntry,
     session: &Session,
 ) -> Result<(), ActorDirectoryError> {
-    let delta = session
-        .metadata_version
-        .checked_sub(entry.actor.observed_metadata_version);
-    if session.kind != SessionKind::Root
-        || !session.authority_identity.is_ordinary()
-        || !entry.actor.matches_session(session)
-        || entry.actor.project_id.as_deref() != session.project_id_meta().as_deref()
-        || !delta.is_some_and(|delta| delta <= 1)
-    {
-        return Err(ActorDirectoryError::InvalidIdentity);
-    }
-    Ok(())
+    check_root_projection_identity(entry, session).map_err(|_| ActorDirectoryError::InvalidIdentity)
 }
 fn terminal_finish(status: ActorActivationStatus) -> Option<ActorActivationFinish> {
     match status {
@@ -395,29 +414,34 @@ impl SessionStoreV2 {
         session_metadata::overlay(&directory, &mut main)
             .await
             .map_err(storage)?;
-        if main.kind != SessionKind::Root
-            || !main.authority_identity.is_ordinary()
-            || !entry.actor.matches_session(&main)
-            || entry.actor.project_id.as_deref() != main.project_id_meta().as_deref()
-        {
-            return Err(ActorDirectoryError::InvalidIdentity);
-        }
+        check_root_session_identity(entry, &main)
+            .map_err(ActorDirectoryError::RootTerminalFactInvalid)?;
         let current = self
             .projection_target(&fence.actor_id, rel)
             .await
             .map_err(storage)?
             .ok_or(ActorDirectoryError::InvalidIdentity)?;
-        validate_projection_identity(entry, &current)?;
-        if main.project_id_meta() != current.project_id_meta()
-            || !current
-                .metadata_version
-                .checked_sub(main.metadata_version)
-                .is_some_and(|delta| delta <= 1)
-        {
-            return Err(ActorDirectoryError::InvalidIdentity);
+        check_root_projection_identity(entry, &current)
+            .map_err(ActorDirectoryError::RootTerminalFactInvalid)?;
+        if main.project_id_meta() != current.project_id_meta() {
+            return Err(ActorDirectoryError::RootTerminalFactInvalid(
+                "project_id differs between Main and the runtime projection",
+            ));
         }
-        main.check_conversation_generation(&current)
-            .map_err(|_| ActorDirectoryError::InvalidIdentity)?;
+        if !current
+            .metadata_version
+            .checked_sub(main.metadata_version)
+            .is_some_and(|delta| delta <= 1)
+        {
+            return Err(ActorDirectoryError::RootTerminalFactInvalid(
+                "metadata_version differs between Main and the runtime projection",
+            ));
+        }
+        main.check_conversation_generation(&current).map_err(|_| {
+            ActorDirectoryError::RootTerminalFactInvalid(
+                "conversation generation differs between Main and the runtime projection",
+            )
+        })?;
         let record = fs::read(self.abs_path_from_rel(rel).join(ACTOR_AUTHORITY_FILE))
             .await
             .map_err(storage)?;
@@ -848,9 +872,13 @@ impl SessionStoreV2 {
         let outcome = if let Some(mut entry) = self
             .observed_runtime_actor(&path, &latest)
             .await
-            .map_err(io::Error::other)?
+            .map_err(super::recovery_candidates::terminal_actor_observation_error)?
         {
-            validate_projection_identity(&entry, &latest).map_err(io::Error::other)?;
+            // The locked files establish this mismatch independently of a live
+            // lease. Recovery can reconsider the same Session when they change.
+            check_root_projection_identity(&entry, &latest)
+                .map_err(ActorDirectoryError::RootTerminalFactInvalid)
+                .map_err(io::Error::other)?;
             let Some(activation) = entry.activation.as_ref() else {
                 return Ok(None);
             };
