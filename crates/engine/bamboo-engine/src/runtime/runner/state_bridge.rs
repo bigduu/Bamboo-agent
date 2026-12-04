@@ -2602,7 +2602,8 @@ mod tests {
             .await
             .expect("ordinary identity at the reserved ID still needs durable proof");
         assert!(running.root_orchestration_only_enabled());
-        assert!(!running.allows_model_tool_execution("Bash"));
+        assert!(running.allows_model_tool_execution("memory"));
+        assert!(!running.allows_model_tool_execution("work_dispatch"));
     }
 
     struct TestPersistence(Arc<dyn Storage>);

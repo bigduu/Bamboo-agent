@@ -1299,12 +1299,14 @@ async fn supervisor_can_create_an_ordinary_ultra_worker_before_its_first_turn() 
             "Edit",
             "SubAgent",
             "exec_command",
+            "memory",
+            "session_control",
             "write_stdin",
         ] {
             assert!(catalog.iter().any(|tool| tool == name), "{catalog:?}");
         }
         assert!(
-            !catalog.iter().any(|tool| tool == "session_control"),
+            !catalog.iter().any(|tool| tool == "work_dispatch"),
             "{catalog:?}"
         );
         let root = f

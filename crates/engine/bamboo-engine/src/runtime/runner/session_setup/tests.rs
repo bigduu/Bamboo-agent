@@ -1576,7 +1576,7 @@ fn progressive_effective_set_intersects_final_session_eligible_catalog() {
 }
 
 #[test]
-fn selected_root_catalog_exposes_only_exact_orchestration_and_evidence_tools() {
+fn ordinary_ultra_catalog_matches_standard_for_provider_and_discovery() {
     let config = crate::runtime::config::AgentLoopConfig::default();
     let tools = StaticToolExecutor {
         schemas: [
@@ -1602,6 +1602,7 @@ fn selected_root_catalog_exposes_only_exact_orchestration_and_evidence_tools() {
             "write_stdin",
             "browser",
             "browser_eval",
+            "memory",
             "Edit",
             "Write",
             "load_skill",
@@ -1616,35 +1617,37 @@ fn selected_root_catalog_exposes_only_exact_orchestration_and_evidence_tools() {
         .map(schema)
         .collect(),
     };
-    let mut root = Session::new("orchestration-root", "model");
+    let standard = Session::new("tool-parity-root", "model");
+    let mut root = standard.clone();
     root.set_root_orchestration_only(true).unwrap();
-
     let catalog = resolve_classified_tool_catalog_for_session(&config, &tools, &root);
-    let names = catalog
-        .iter()
-        .map(|entry| entry.execution_name())
-        .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(
-        names,
-        bamboo_domain::ROOT_ORCHESTRATION_TOOLS
-            .into_iter()
-            // Static strings cannot install any concrete Session port.
-            .filter(
-                |name| bamboo_agent_core::tools::FrameworkSessionToolKind::from_execution_name(
-                    name
-                )
-                .is_none()
-            )
-            .collect()
-    );
     let provider_names = resolve_available_tool_schemas_for_session(&config, &tools, &root)
         .into_iter()
         .map(|entry| entry.function.name)
         .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(
-        provider_names,
-        names.iter().map(|name| (*name).to_string()).collect()
-    );
+    let standard_names = resolve_available_tool_schemas_for_session(&config, &tools, &standard)
+        .into_iter()
+        .map(|entry| entry.function.name)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(provider_names, standard_names);
+    for name in [
+        "memory",
+        "load_skill",
+        "workflow_run",
+        "browser_eval",
+        "mcp__external__read",
+    ] {
+        assert!(provider_names.contains(name), "{name}");
+    }
+    for name in [
+        "work_overview",
+        "work_dispatch",
+        "spawn_session",
+        "Workspace",
+        "Bash",
+    ] {
+        assert!(!provider_names.contains(name), "{name}");
+    }
     let discovery_names =
         crate::capability_discovery::project_classified_tool_capability_metadata(&catalog)
             .into_iter()
@@ -1728,9 +1731,8 @@ fn shared_work_registry_is_visible_only_to_a_trusted_supervisor() {
 #[test]
 fn supervisor_delegation_first_catalog_matches_provider_and_discovery_in_standard_and_ultra() {
     use bamboo_domain::{SessionAuthorityIdentity, DEFAULT_SUPERVISOR_SESSION_ID};
-    let names = bamboo_domain::ROOT_ORCHESTRATION_TOOLS
+    let names = bamboo_domain::SUPERVISOR_ORCHESTRATION_TOOLS
         .into_iter()
-        .chain(bamboo_domain::SUPERVISOR_ORCHESTRATION_TOOLS)
         .chain([
             "exec_command",
             "write_stdin",
@@ -1908,7 +1910,15 @@ fn supervisor_ultra_catalog_keeps_only_scoped_management_and_live_denials() {
             .iter()
             .map(|entry| entry.execution_name())
             .collect::<Vec<_>>(),
-        vec!["Read", "exec_command", "session_history", "write_stdin"]
+        vec![
+            "Read",
+            "default::session_control",
+            "exec_command",
+            "session_control",
+            "session_history",
+            "vendor::session_control",
+            "write_stdin"
+        ]
     );
 }
 
@@ -1952,11 +1962,24 @@ fn session_port_catalog_uses_concrete_host_schema_for_ordinary_ultra_supervisor_
     tools
         .proofs_enabled
         .store(false, std::sync::atomic::Ordering::SeqCst);
-    for session in [&ordinary, &supervisor, &child] {
+    for session in [&supervisor, &child] {
         assert!(
             resolve_available_tool_schemas_for_session(&config, tools.as_ref(), session).is_empty()
         );
     }
+    let ultra_catalog =
+        resolve_available_tool_schemas_for_session(&config, tools.as_ref(), &ordinary);
+    ordinary.set_root_orchestration_only(false).unwrap();
+    let standard_catalog =
+        resolve_available_tool_schemas_for_session(&config, tools.as_ref(), &ordinary);
+    assert_eq!(
+        serde_json::to_value(&ultra_catalog).unwrap(),
+        serde_json::to_value(&standard_catalog).unwrap()
+    );
+    assert!(ultra_catalog.iter().all(|tool| !matches!(
+        tool.function.name.as_str(),
+        "spawn_session" | bamboo_domain::SESSION_COORDINATION_TOOL_NAME
+    )));
     assert_eq!(tools.gates(), 0);
     assert!(tools.invocations().is_empty());
 }
@@ -2191,8 +2214,11 @@ async fn root_and_child_model_catalogs_use_subagent_without_physical_deployment_
 }
 
 #[test]
-fn progressive_loading_cannot_reintroduce_denied_root_aliases() {
-    let config = crate::runtime::config::AgentLoopConfig::default();
+fn progressive_loading_respects_disabled_tool_aliases_in_ultra() {
+    let mut config = crate::runtime::config::AgentLoopConfig::default();
+    config
+        .disabled_tools
+        .extend(["apply_patch", "read_file", "mcp__x__run"].map(str::to_owned));
     let tools = StaticToolExecutor {
         schemas: [
             "Read",
@@ -3482,21 +3508,16 @@ fn disabling_cache_freeze_keeps_descriptions_and_uses_live_custom_guide_activati
 #[tokio::test]
 async fn supervisor_delegation_first_legacy_selection_refuses_before_setup_side_effects() {
     use bamboo_domain::{SessionAuthorityIdentity, DEFAULT_SUPERVISOR_SESSION_ID};
-    for (trusted_supervisor, ultra) in [(true, false), (true, true), (false, true)] {
+    for ultra in [false, true] {
         for key in [
             bamboo_skills::ACTIVE_WORKFLOW_METADATA_KEY,
             bamboo_skills::ACTIVE_WORKFLOW_SNAPSHOT_METADATA_KEY,
             bamboo_skills::WORKFLOW_SELECTION_METADATA_KEY,
             bamboo_skills::runtime_metadata::SKILL_RUNTIME_PINNED_SNAPSHOT_KEY,
         ] {
-            let mut session = if trusted_supervisor {
-                let mut session = Session::new(DEFAULT_SUPERVISOR_SESSION_ID, "model");
-                session.authority_identity = SessionAuthorityIdentity::Supervisor {
-                    incarnation_id: uuid::Uuid::new_v4(),
-                };
-                session
-            } else {
-                Session::new("ordinary-ultra-old-activation", "model")
+            let mut session = Session::new(DEFAULT_SUPERVISOR_SESSION_ID, "model");
+            session.authority_identity = SessionAuthorityIdentity::Supervisor {
+                incarnation_id: uuid::Uuid::new_v4(),
             };
             session.set_root_orchestration_only(ultra).unwrap();
             session.metadata.insert(key.into(), "{}".into());

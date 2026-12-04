@@ -1463,76 +1463,9 @@ mod tests {
     }
 
     #[test]
-    fn root_tool_selection_rejects_workflow_and_plan_before_persistence() {
-        let mut selected = Session::new("session-enhance", "model");
-        selected.set_root_orchestration_only(true).unwrap();
-        let mut skill_request = chat_turn_input(None);
-        skill_request.selected_skill_ids = Some(vec!["review".into()]);
-        assert!(matches!(
-            prepare_chat_turn_from_authoritative_session(
-                Some(selected.clone()),
-                skill_request,
-                "",
-                "Builtin fallback"
-            ),
-            Err(ChatError::RootToolAuthority(
-                bamboo_domain::RootToolAuthorityError::WorkflowSelected
-            ))
-        ));
-
-        let selection = WorkflowSelection {
-            id: "review".into(),
-            source: bamboo_skills::WorkflowSource::Builtin,
-            revision: 1,
-            args: serde_json::json!({}),
-        };
-        let mut workflow_request = chat_turn_input(None);
-        workflow_request.workflow_selection = Some(selection.clone());
-        assert!(matches!(
-            prepare_chat_turn_from_authoritative_session(
-                Some(selected.clone()),
-                workflow_request,
-                "",
-                "Builtin fallback"
-            ),
-            Err(ChatError::RootToolAuthority(
-                bamboo_domain::RootToolAuthorityError::WorkflowSelected
-            ))
-        ));
-
-        let mut disable_and_select = chat_turn_input(None);
-        disable_and_select.root_orchestration_only = Some(false);
-        disable_and_select.workflow_selection = Some(selection);
-        let switched = prepare_chat_turn_from_authoritative_session(
-            Some(selected),
-            disable_and_select,
-            "",
-            "Builtin fallback",
-        )
-        .expect("explicit disable permits a Workflow selection");
-        assert!(!switched.root_orchestration_only_enabled());
-        assert_eq!(switched.selected_skill_ids(), Some(vec!["review".into()]));
-
-        let mut malformed = Session::new("session-enhance", "model");
-        malformed
-            .metadata
-            .insert(WORKFLOW_SELECTION_METADATA_KEY.into(), "{".into());
-        let mut enable = chat_turn_input(None);
-        enable.root_orchestration_only = Some(true);
-        assert!(matches!(
-            prepare_chat_turn_from_authoritative_session(
-                Some(malformed),
-                enable,
-                "",
-                "Builtin fallback"
-            ),
-            Err(ChatError::RootToolAuthority(
-                bamboo_domain::RootToolAuthorityError::WorkflowSelected
-            ))
-        ));
-
-        let mut legacy_plan = Session::new("session-enhance", "model");
-        legacy_plan.agent_runtime_state = Some(bamboo_domain::AgentRuntimeState {
+    fn ordinary_ultra_preserves_workflow_and_plan_selection() {
+        let mut root = Session::new("session-enhance", "model");
+        root.agent_runtime_state = Some(bamboo_domain::AgentRuntimeState {
             plan_mode: Some(bamboo_domain::PlanModeState {
                 entered_at: chrono::Utc::now(),
                 pre_permission_mode: "default".into(),
@@ -1541,19 +1474,28 @@ mod tests {
             }),
             ..bamboo_domain::AgentRuntimeState::default()
         });
-        let mut enable = chat_turn_input(None);
-        enable.root_orchestration_only = Some(true);
-        assert!(matches!(
-            prepare_chat_turn_from_authoritative_session(
-                Some(legacy_plan),
-                enable,
-                "",
-                "Builtin fallback"
-            ),
-            Err(ChatError::RootToolAuthority(
-                bamboo_domain::RootToolAuthorityError::LegacyPlanActive
-            ))
-        ));
+        let mut input = chat_turn_input(None);
+        input.root_orchestration_only = Some(true);
+        input.workflow_selection = Some(WorkflowSelection {
+            id: "review".into(),
+            source: bamboo_skills::WorkflowSource::Builtin,
+            revision: 1,
+            args: serde_json::json!({}),
+        });
+        let prepared =
+            prepare_chat_turn_from_authoritative_session(Some(root), input, "", "Builtin fallback")
+                .unwrap();
+        assert_eq!(
+            prepared.root_thinking_mode(),
+            bamboo_domain::RootThinkingMode::Ultra
+        );
+        assert_eq!(prepared.selected_skill_ids(), Some(vec!["review".into()]));
+        assert!(prepared
+            .agent_runtime_state
+            .as_ref()
+            .unwrap()
+            .plan_mode
+            .is_some());
     }
 
     #[test]

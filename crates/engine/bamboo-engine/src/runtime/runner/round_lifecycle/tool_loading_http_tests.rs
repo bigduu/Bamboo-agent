@@ -640,6 +640,7 @@ async fn roles_use_on_demand_declarations_on_every_compatibility_wire() {
             [
                 "Read",
                 "Glob",
+                "load_skill",
                 "exec_command",
                 "write_stdin",
                 "discover_capabilities"
@@ -652,9 +653,9 @@ async fn roles_use_on_demand_declarations_on_every_compatibility_wire() {
         }
         assert_eq!(tool_names(&rounds[2]), ["Read", "discover_capabilities"]);
         assert!(rounds[2].to_string().contains(CHILD_GUIDANCE_TITLE));
-        assert!(rounds
-            .iter()
-            .all(|body| !body.to_string().contains(DENIED_SCHEMA_MARKER)));
+        assert!(!rounds[0].to_string().contains(DENIED_SCHEMA_MARKER));
+        assert!(rounds[1].to_string().contains(DENIED_SCHEMA_MARKER));
+        assert!(!rounds[2].to_string().contains(DENIED_SCHEMA_MARKER));
     }
 }
 
@@ -1550,10 +1551,13 @@ async fn named_and_allowlist_choices_reach_the_wire_only_with_eligible_declarati
                 }),
             ))),
     );
-    let mut ultra = Session::new("denied-wire", MODEL);
-    ultra.set_root_orchestration_only(true).unwrap();
-    ultra.add_message(Message::user("Find a file"));
-    send(&mut ultra, &denied, &catalog).await;
+    let mut supervisor = Session::new(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID, MODEL);
+    supervisor.authority_identity = bamboo_domain::SessionAuthorityIdentity::Supervisor {
+        incarnation_id: uuid::Uuid::new_v4(),
+    };
+    supervisor.set_root_orchestration_only(true).unwrap();
+    supervisor.add_message(Message::user("Find a file"));
+    send(&mut supervisor, &denied, &catalog).await;
 
     let bodies = capture(&server).await;
     assert_eq!(

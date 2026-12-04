@@ -235,7 +235,7 @@ const ULTRA_ROOT_GUIDANCE: &str = "Ultra Root thinking mode.\n\
 Use `browser` for this chat's workbench. If a needed tool is undeclared, use available discovery to search its exact name once. \
 Verify tool access, permission, and the requested session context before any fallback or delegation. If no route fits, report the specific lookup or execution blocker.\n\
 At the start, identify useful independent slices. Discover SubAgent early for ready assignments when deferred. \
-Launch all ready SubAgent assignments that fit the available capacity and budget in parallel without waiting for a delegation request. \
+Prefer SubAgents for useful independent work. Launch ready assignments in parallel as capacity permits. \
 Advance your own independent work while children run and start newly ready slices as capacity opens. \
 Make authorized file edits directly when they are quicker or unblock the work.\n\
 Use exec_command for authorized shell commands. Prefer SubAgent intent=wait for non-interactive exit. Use write_stdin for input or unread output.\n\
@@ -410,8 +410,8 @@ fn orchestration_only_root_receives_guidance_without_prompt_only_selection() {
     for concept in [
         "At the start, identify useful independent slices",
         "Discover SubAgent early for ready assignments when deferred",
-        "Launch all ready SubAgent assignments that fit the available capacity and budget in parallel",
-        "without waiting for a delegation request",
+        "Prefer SubAgents for useful independent work",
+        "Launch ready assignments in parallel",
         "Advance your own independent work while children run and start newly ready slices as capacity opens",
         "Make authorized file edits directly",
         "Use `browser` for this chat's workbench",
@@ -1054,16 +1054,25 @@ mod tests {
         supervisor.authority_identity = bamboo_domain::SessionAuthorityIdentity::Supervisor {
             incarnation_id: uuid::Uuid::new_v4(),
         };
-        for session in [&ultra, &supervisor] {
-            assert!(build_memory_usage_context_block(
+        for session in [&session, &ultra] {
+            let guide = build_memory_usage_context_block(
                 session,
                 tools,
                 tools,
                 CapabilityLoadingMode::LegacyFullCatalog,
                 PermissionMode::Default,
             )
-            .is_none());
+            .expect("ordinary Roots can query Jiandu in both thinking modes");
+            assert!(guide.content.contains("action=query"));
         }
+        assert!(build_memory_usage_context_block(
+            &supervisor,
+            tools,
+            tools,
+            CapabilityLoadingMode::LegacyFullCatalog,
+            PermissionMode::Default,
+        )
+        .is_none());
     }
 
     #[test]

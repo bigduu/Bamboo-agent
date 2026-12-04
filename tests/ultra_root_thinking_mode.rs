@@ -301,9 +301,7 @@ async fn run_ultra_fixture() {
         let prompt = request.to_string();
         assert!(prompt.contains(REQUIRED));
         assert!(prompt.contains("At the start, identify useful independent slices"));
-        assert!(prompt.contains(
-            "Launch all ready SubAgent assignments that fit the available capacity and budget in parallel"
-        ));
+        assert!(prompt.contains("Prefer SubAgents for useful independent work"));
         assert!(prompt.contains("Advance your own independent work while children run"));
     }
     let child_requests: Vec<_> = requests
