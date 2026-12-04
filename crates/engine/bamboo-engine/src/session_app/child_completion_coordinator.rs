@@ -20,6 +20,9 @@ use bamboo_domain::{
 
 use crate::app_context::AgentSessionContext;
 use crate::execution::agent_spawn::spawn_session_execution_with_title_generation;
+use crate::execution::child_completion::{
+    CHILD_STOP_UNCONFIRMED_INSTRUCTION, CHILD_WAIT_WATCHDOG_SUBSYSTEM,
+};
 use crate::execution::{
     reserve_runner_core, reserve_session_execution, AgentRunner, AgentStatus, ChildCompletion,
     ChildCompletionHandler, ChildCompletionSource, ReserveOutcome, SessionCompletionHook,
@@ -5170,7 +5173,7 @@ impl UnconfirmedChildStop {
             self.observed_at.to_rfc3339(),
         ));
         let id = SessionMessageId::stable(
-            "child_stop_unconfirmed",
+            CHILD_STOP_UNCONFIRMED_INSTRUCTION,
             &serde_json::json!({
                 "parent_id": parent.id,
                 "parent_birth": parent.created_at,
@@ -5184,12 +5187,12 @@ impl UnconfirmedChildStop {
         Ok(SessionMessageEnvelope {
             id,
             source: SessionMessageSource::Runtime {
-                subsystem: "child_wait_watchdog".into(),
+                subsystem: CHILD_WAIT_WATCHDOG_SUBSYSTEM.into(),
             },
             target_session_id: parent.id.clone(),
             kind: SessionMessageKind::RuntimeInstruction,
             body: SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
-                instruction: "child_stop_unconfirmed".into(),
+                instruction: CHILD_STOP_UNCONFIRMED_INSTRUCTION.into(),
                 content: Some(presentation.content.clone()),
                 data: None,
                 provider_message: Some(presentation),
