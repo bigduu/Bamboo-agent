@@ -1,7 +1,7 @@
 //! Runtime types for the (rewritten) [`Tool`](crate::tools::Tool) trait: the
 //! per-call [`ToolOutcome`], the scheduling/gating [`ToolClass`], the owned
 //! [`ToolCtx`], and the detached-work ([`RunningHandle`]) + async-completion
-//! machinery. See `zenith/docs/tool-v2.md`.
+//! machinery.
 //!
 //! A tool declares its **per-call disposition as its return value**
 //! ([`ToolOutcome`]) instead of the loop inferring async/interactive intent after
