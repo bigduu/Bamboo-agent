@@ -27,12 +27,13 @@ pub mod ticket_creator;
 mod tests;
 
 pub use actions::{
-    apply_child_session_update, assemble_session_tree, build_session_tree_action,
-    cancel_child_action, create_child_action, create_idle_child_draft_action,
-    create_shared_child_action, create_ticket_child_action, delete_child_action,
-    deliver_stopped_child_steering, get_child_action, rollback_failed_wait_launch,
-    run_child_action, send_message_to_child_action, send_message_to_child_action_with_gate,
-    update_child_action, update_child_action_with_background, ChildSessionUpdate, SessionTreeNode,
+    apply_child_draft_message, apply_child_session_update, assemble_session_tree,
+    build_session_tree_action, cancel_child_action, create_child_action,
+    create_idle_child_draft_action, create_shared_child_action, create_ticket_child_action,
+    delete_child_action, deliver_stopped_child_steering, get_child_action,
+    rollback_failed_wait_launch, run_child_action, send_message_to_child_action,
+    send_message_to_child_action_with_gate, update_child_action,
+    update_child_action_with_background, ChildSessionUpdate, SessionTreeNode,
 };
 pub use depth_policy::validate_spawn_parent;
 pub use helpers::{
@@ -44,6 +45,43 @@ pub use helpers::{
 pub use inspection::{inspect_child_action, inspect_child_report_action};
 pub use result_projection::{unavailable_child_result, MAX_CHILD_RESULT_BYTES};
 pub use shared_workspace::resolve_shared_child_workspace;
+
+/// One idle assignment to an existing resident. Both the workspace and task
+/// are part of the same durable tool call.
+pub struct ResidentIdleAssignment {
+    pub workspace: String,
+    pub workspace_source: crate::project_context::WorkspaceSource,
+    pub permission_audit: bamboo_domain::PermissionAuditSeed,
+    pub no_human_approver: bool,
+    pub task: ResidentIdleTask,
+}
+
+pub enum ResidentIdleTask {
+    Reset(ChildSessionUpdate),
+    Accumulate(String),
+}
+
+impl ResidentIdleAssignment {
+    pub fn apply(self, child: &mut Session) -> Result<(), ChildSessionError> {
+        match self.task {
+            ResidentIdleTask::Reset(update) => {
+                apply_child_session_update(child, update)?;
+            }
+            ResidentIdleTask::Accumulate(message) => apply_child_draft_message(child, &message)?,
+        }
+        child.workspace = Some(self.workspace.clone());
+        child.set_workspace_path_meta(&self.workspace);
+        child.metadata.insert(
+            crate::project_context::WORKSPACE_SOURCE_METADATA_KEY.into(),
+            self.workspace_source.as_str().into(),
+        );
+        child
+            .agent_runtime_state
+            .get_or_insert_with(bamboo_domain::AgentRuntimeState::default)
+            .no_human_approver = self.no_human_approver;
+        Ok(())
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Error type
@@ -415,6 +453,29 @@ pub trait ChildSessionPort: Send + Sync {
     ) -> Result<Option<Session>, ChildSessionError> {
         Err(ChildSessionError::Execution(
             "atomic idle child drafts are unavailable in this runtime".into(),
+        ))
+    }
+
+    /// Resolve the original target without using the current name index.
+    async fn recorded_resident_idle_assignment_target(
+        &self,
+        _call: &IdleChildDraftCall,
+    ) -> Result<Option<String>, ChildSessionError> {
+        Ok(None)
+    }
+
+    /// Recover the exact published assignment, or apply the supplied task to
+    /// the idle resident. Without a task this only reconciles an exact replay.
+    async fn commit_or_read_resident_idle_assignment(
+        &self,
+        _call: &IdleChildDraftCall,
+        _admission: &AdmissionGate,
+        _resident_id: &str,
+        _resident_name: &str,
+        _assignment: Option<ResidentIdleAssignment>,
+    ) -> Result<Option<Session>, ChildSessionError> {
+        Err(ChildSessionError::Execution(
+            "atomic idle resident assignments are unavailable in this runtime".into(),
         ))
     }
     /// Atomically apply an update to the latest child snapshot. The adapter

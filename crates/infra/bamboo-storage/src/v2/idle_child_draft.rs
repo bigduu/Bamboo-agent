@@ -110,6 +110,14 @@ impl SessionStoreV2 {
                 let Some(child) = initial else {
                     return Ok(None);
                 };
+                if self
+                    .recorded_resident_idle_assignment_target(call)
+                    .await?
+                    .is_some()
+                {
+                    return Err(io::Error::new(io::ErrorKind::WouldBlock,
+                        "the original call is bound to an existing resident; retry the original call"));
+                }
                 if admission.is_cancelled() {
                     return Err(cancelled());
                 }
@@ -240,7 +248,7 @@ impl SessionStoreV2 {
         Ok(tree)
     }
 
-    async fn project_idle_child_draft(
+    pub(super) async fn project_idle_child_draft(
         &self,
         child: &Session,
         rel: String,

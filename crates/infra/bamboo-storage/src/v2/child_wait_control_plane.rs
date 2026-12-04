@@ -329,73 +329,70 @@ impl SessionStoreV2 {
         validate_session_id(&parent.id)?;
         validate_session_id(root)?;
         let directory = self.abs_path_from_rel(&Self::child_rel_path(root, id));
-        let side = Self::read_runtime_sidecar_at(&directory.join(RUNTIME_SIDECAR_FILE), id).await?;
-        let Some(side) = side else {
-            // Ordinary compatibility: legacy Child Main remains authoritative
-            // when its optional sidecar is missing or corrupt.
-            let bytes = match cold_main::read(directory.join("session.json")).await {
-                Ok(bytes) => bytes,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-                Err(error) => return Err(error),
-            };
-            compact_main::validate_full_main(&bytes)?;
-            let main: Session = serde_json::from_slice(&bytes)
-                .map_err(|error| other_io_error(error.to_string()))?;
-            supervisor::validate_identity(&main)?;
-            self.validate_root_tool_authority_overlay(id, &main, None)
-                .await?;
-            if main.id != id
-                || main.kind != SessionKind::Child
-                || main.parent_session_id.as_deref() != Some(&parent.id)
-                || main.root_session_id != *root
-                || !self.session_lifetime_is_live(&main).await?
-            {
-                return Ok(None);
+        let read_main = || async {
+            match Self::load_session_main_at(&directory.join("session.json")).await {
+                Ok((main, _)) => Ok(Some(main)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error),
             }
-            return Ok(Some(if full {
-                main
-            } else {
-                runtime_sidecar_snapshot(&main)
-            }));
         };
-        if side.id != id
-            || side.kind != SessionKind::Child
-            || side.parent_session_id.as_deref() != Some(&parent.id)
-            || side.root_session_id != *root
-            || !self.session_lifetime_is_live(&side).await?
+        let runtime = directory.join(RUNTIME_SIDECAR_FILE);
+        let (main, side) = if full {
+            // The raw sidecar is paired with this exact Main. Resolving it
+            // against a separate Main first could mix two assignments.
+            let Some(main) = read_main().await? else {
+                return Ok(None);
+            };
+            let side = Self::read_runtime_sidecar_boxed_at(&runtime, id)
+                .await?
+                .map(|side| *side);
+            (Some(main), side)
+        } else if let Some(side) = Self::read_runtime_sidecar_at(&runtime, id).await? {
+            (None, Some(side))
+        } else {
+            // Legacy Child Main remains authoritative when its optional
+            // sidecar is missing or unreadable.
+            (read_main().await?, None)
+        };
+        let Some(observed) = side.as_ref().or(main.as_ref()) else {
+            return Ok(None);
+        };
+        if observed.id != id
+            || observed.kind != SessionKind::Child
+            || observed.parent_session_id.as_deref() != Some(&parent.id)
+            || observed.root_session_id != *root
+            || !self.session_lifetime_is_live(observed).await?
         {
             return Ok(None);
         }
-        if !full {
-            return Ok(Some(side));
-        }
-        let bytes = match cold_main::read(directory.join("session.json")).await {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
+        let Some(main) = main else {
+            return Ok(side);
         };
-        compact_main::validate_full_main(&bytes)?;
-        let main: Session =
-            serde_json::from_slice(&bytes).map_err(|error| other_io_error(error.to_string()))?;
-        if main.id != side.id
-            || main.created_at != side.created_at
-            || main.parent_session_id != side.parent_session_id
-            || main.root_session_id != side.root_session_id
-            || main.kind != side.kind
-            || main.spawn_depth != side.spawn_depth
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                bamboo_domain::SessionAuthorityConflict("child wait canonical pair changed".into()),
-            ));
+        if let Some(side) = side.as_ref() {
+            if main.id != side.id
+                || main.created_at != side.created_at
+                || main.parent_session_id != side.parent_session_id
+                || main.root_session_id != side.root_session_id
+                || main.kind != side.kind
+                || main.spawn_depth != side.spawn_depth
+                || !super::resident_idle_assignment::views_match(&main, side)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    bamboo_domain::SessionAuthorityConflict(
+                        "child wait canonical pair changed".into(),
+                    ),
+                ));
+            }
         }
-        supervisor::validate_overlay(&main, Some(&side))?;
-        self.validate_root_tool_authority_overlay(id, &main, Some(&side))
+        supervisor::validate_overlay(&main, side.as_ref())?;
+        self.validate_root_tool_authority_overlay(id, &main, side.as_ref())
             .await?;
-        if !self.session_lifetime_is_live(&main).await? {
-            return Ok(None);
-        }
-        Ok(Some(overlay_runtime_sidecar(main, Some(side))))
+        Ok(Some(if full {
+            overlay_runtime_sidecar(main, side)
+        } else {
+            runtime_sidecar_snapshot(&main)
+        }))
     }
 
     async fn child_wait_terminal_status(

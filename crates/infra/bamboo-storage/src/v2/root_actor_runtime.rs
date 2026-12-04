@@ -645,6 +645,9 @@ impl SessionStoreV2 {
             let proof = proof.clone();
             Self::default_writer_job(guards, move || proof.validate_candidate(&incoming, full))
                 .await
+        } else if guards.resident_idle_assignment.is_some() {
+            self.check_resident_idle_assignment_context(incoming, directory, full)
+                .await
         } else {
             self.check_default_actor_context(
                 incoming,
