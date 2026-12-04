@@ -2878,6 +2878,30 @@ impl FileSessionInbox {
         dir.join(ADMITTED_DIR).join(format!("{encoded}.json"))
     }
 
+    /// Observe the immutable ACK while the caller owns the Root writer.
+    pub(crate) async fn has_owned_admitted_receipt(
+        session_dir: &Path,
+        id: &SessionMessageId,
+        generation: u64,
+    ) -> bool {
+        let path = Self::admitted_path(&session_dir.join(INBOX_DIR), id);
+        let mode = ReceiptLookupMode::Observe {
+            max_bytes: 64 * 1024,
+        };
+        Self::read_receipt_bytes_retaining(&path, mode, None)
+            .await
+            .ok()
+            .and_then(|bytes| {
+                let stored: AdmittedInputReceipt<'_> = serde_json::from_slice(&bytes).ok()?;
+                Some(
+                    &stored.id == id
+                        && stored.generation == generation
+                        && stored.session_inbox_lease.is_some(),
+                )
+            })
+            .unwrap_or(false)
+    }
+
     fn validate_peer_route(
         envelope: &SessionMessageEnvelope,
         source: &bamboo_domain::ActorSession,
@@ -4122,6 +4146,31 @@ impl FileSessionInbox {
                             .await
                             .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
                         if let Ok(wrapper) = serde_json::from_slice::<InboxMessage>(&bytes) {
+                            if Self::activation_intent(&wrapper.body)?
+                                .as_ref()
+                                .and_then(SessionInboxActivationIntent::root_chat_mode)
+                                .is_some()
+                            {
+                                // Old Hosts could publish V5 to the Supervisor
+                                // under their publication-only contract. Keep
+                                // that existing queue consumable. Ordinary
+                                // Roots always require the owned writer.
+                                let historical_supervisor = target_session_id
+                                    == bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID
+                                    && self
+                                        .sessions
+                                        .load_session_unlocked(target_session_id)
+                                        .await
+                                        .map_err(|error| {
+                                            SessionInboxError::Storage(error.to_string())
+                                        })?
+                                        .is_some_and(|session| {
+                                            session.supervisor_incarnation_id().is_some()
+                                        });
+                                if !historical_supervisor {
+                                    continue;
+                                }
+                            }
                             if let Ok(envelope) =
                                 serde_json::from_value::<SessionMessageEnvelope>(wrapper.body)
                             {

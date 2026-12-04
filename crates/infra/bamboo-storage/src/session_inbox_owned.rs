@@ -619,7 +619,7 @@ impl OwnedFilesystem {
     /// success. Any other existing tombstone is a foreign
     /// forensic collision and must still fail closed, or the caller would ACK a
     /// Stop whose tail was never retired.
-    pub(super) async fn cancel_if_absent(
+    pub(crate) async fn cancel_if_absent(
         &self,
         dir: &Path,
         path: &Path,
@@ -1506,6 +1506,14 @@ impl FileSessionInbox {
             }
             let (wrapper, stored) = self.read_owned_transport(&path).await?;
             let intent = Self::activation_intent(&wrapper.body)?;
+            if self.root_owner.is_none()
+                && intent
+                    .as_ref()
+                    .and_then(SessionInboxActivationIntent::root_chat_mode)
+                    .is_some()
+            {
+                continue;
+            }
             let activation = Self::message_activation_intent(&wrapper.body)?;
             if intent
                 .as_ref()

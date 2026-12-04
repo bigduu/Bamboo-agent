@@ -127,6 +127,7 @@ impl SessionRepository {
         let admits_batch = matches!(selection, RootInputSelection::Any);
         let mut outcome_budget =
             admits_batch.then(|| ChildOutcomeBudget::from_inbox(inbox.as_ref()));
+        let mut confirmed_input = false;
         let limit = if admits_batch { 128 } else { 1 };
         for _ in 0..limit {
             match self
@@ -140,16 +141,29 @@ impl SessionRepository {
                 .await
             {
                 Ok(InputAdmission::Empty) => break,
-                Ok(InputAdmission::Recovered | InputAdmission::RecoveredExecStartup(_)) => {}
+                Ok(InputAdmission::Recovered | InputAdmission::RecoveredExecStartup(_)) => {
+                    confirmed_input = true;
+                }
                 Ok(InputAdmission::New(message)) => {
                     admission.merged += 1;
                     admission.committed_messages.push(*message);
+                    confirmed_input = true;
                 }
                 Err(error) => {
+                    if let Some(rejected) = SessionInboxError::rejected_root_chat_input(&error) {
+                        tracing::debug!(session_id = %session.id, message_id = %rejected.id,
+                            generation = rejected.generation, "Retired stale Root chat input");
+                        admission.rejected_root_chat_input.get_or_insert(rejected);
+                        continue;
+                    }
                     admission.admission_error = Some(error.to_string());
                     break;
                 }
             }
+        }
+        // A retired sibling cannot revoke a durable, acknowledged input.
+        if confirmed_input || admission.admission_error.is_some() {
+            admission.rejected_root_chat_input = None;
         }
         Ok(Some(admission))
     }
@@ -372,6 +386,10 @@ impl SessionRepository {
         }
         if let Err(error) = checkpoint {
             *session = before;
+            if let Some(rejected) = SessionInboxError::rejected_root_chat_input(&error) {
+                pending.claim = None; // The exact input has been retired.
+                session.retire_queued_chat_projection(&rejected.id);
+            }
             return Err(error);
         }
         pending.claim = None; // Main and exact ACK both confirmed.

@@ -265,7 +265,20 @@ request publishes no User input and starts no model turn. The Inbox keeps the
 accepted expectation alongside the message identity. An exact retry with the
 same `message_id` and a still-current expectation returns the existing receipt.
 An Inbox retry by `message_id` with a stale expectation returns the same `409`.
-The mode may still change between receipt and execution.
+The execution owner checks the expectation again before writing the queued
+input to the transcript. If the selection is stale, the owner discards that
+input and continues with any eligible siblings. Execute returns
+`409 root_chat_mode_conflict` with the discarded `message_id` and `ingress_seq`
+when the selected input is stale or the batch has no usable input. The discarded
+input adds no transcript message and reaches no provider request. Recompose
+against the current Session detail and submit with a fresh message ID.
+
+The transcript checkpoint for a matching input pins its effective mode through
+the turn, including interruptions and durable waits. A mode operation that
+would change that mode returns `409 root_chat_mode_pinned` with the input's
+`message_id`. The execution owner's terminal checkpoint releases the pin
+after confirmed Inbox admission and with no remaining wait. If startup fails
+after admission, retry Execute for that turn in its pinned mode.
 
 **Response:** `201 Created`
 

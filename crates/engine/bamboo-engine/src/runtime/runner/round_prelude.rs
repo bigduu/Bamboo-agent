@@ -118,6 +118,7 @@ pub(crate) async fn refresh_round_boundary_with_observation(
     cancel_token: &CancellationToken,
     metrics_collector: Option<&MetricsCollector>,
     execution_id: &str,
+    continuing_run: bool,
 ) -> Result<
     (
         PromptMemoryExposureProvenance,
@@ -133,7 +134,7 @@ pub(crate) async fn refresh_round_boundary_with_observation(
         event_tx,
         cancel_token,
         metrics_collector,
-        Some(execution_id),
+        Some((execution_id, continuing_run)),
     )
     .await
 }
@@ -145,7 +146,7 @@ async fn refresh_round_boundary_inner(
     event_tx: Option<&mpsc::Sender<AgentEvent>>,
     cancel_token: &CancellationToken,
     metrics_collector: Option<&MetricsCollector>,
-    execution_id: Option<&str>,
+    observation_target: Option<(&str, bool)>,
 ) -> Result<
     (
         PromptMemoryExposureProvenance,
@@ -154,6 +155,7 @@ async fn refresh_round_boundary_inner(
     ),
     AgentError,
 > {
+    let execution_id = observation_target.map(|(execution_id, _)| execution_id);
     if let Some(notifications) = config.session_activation_notifications.as_ref() {
         let mut receiver = notifications.lock();
         if receiver.has_changed().unwrap_or(false) {
@@ -196,30 +198,35 @@ async fn refresh_round_boundary_inner(
         host.refresh_runtime_scope(session, execution_id).await?;
     }
 
-    let (turn_refresh, observation) = if let Some(execution_id) = execution_id {
-        super::state_bridge::refresh_turn_boundary_with_observation(
-            session,
-            config.storage.as_ref(),
-            config.persistence.as_ref(),
-            config.session_inbox.as_ref(),
-            config.guidance_active_run_id.as_deref(),
-            execution_id,
-            super::state_bridge::InboxAdmissionBoundary::ProviderTurn,
-        )
-        .await
-    } else {
-        (
-            super::state_bridge::refresh_turn_boundary_with_inbox_for_run(
+    let (turn_refresh, observation) =
+        if let Some((execution_id, continuing_run)) = observation_target {
+            super::state_bridge::refresh_turn_boundary_with_observation(
                 session,
                 config.storage.as_ref(),
                 config.persistence.as_ref(),
                 config.session_inbox.as_ref(),
                 config.guidance_active_run_id.as_deref(),
+                execution_id,
+                if continuing_run {
+                    super::state_bridge::InboxAdmissionBoundary::ProviderTurn
+                } else {
+                    super::state_bridge::InboxAdmissionBoundary::ProviderStartup
+                },
             )
-            .await,
-            Default::default(),
-        )
-    };
+            .await
+        } else {
+            (
+                super::state_bridge::refresh_turn_boundary_with_inbox_for_run(
+                    session,
+                    config.storage.as_ref(),
+                    config.persistence.as_ref(),
+                    config.session_inbox.as_ref(),
+                    config.guidance_active_run_id.as_deref(),
+                )
+                .await,
+                Default::default(),
+            )
+        };
     if turn_refresh.merged > 0 {
         tracing::debug!(
             session_id = %session.id,
@@ -552,7 +559,10 @@ async fn prepare_round_inner(
         None,
         cancel_token,
         metrics_collector,
-        capture.then_some(frame.execution_id),
+        capture.then_some((
+            frame.execution_id,
+            round > 0 || config.initial_untrusted_inputs().is_some(),
+        )),
     )
     .await?;
     update_task_round_state(task_context, round, max_rounds);

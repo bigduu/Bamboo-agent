@@ -430,6 +430,10 @@ pub(crate) struct ExecuteAdmission {
 enum ExecuteAdmissionCheck {
     Checked(Box<ExecuteAdmission>),
     NeedsRootReservation,
+    RootChatModeConflict {
+        session_id: String,
+        receipt: SessionInboxReceipt,
+    },
 }
 
 impl ExecuteAdmissionCheck {
@@ -441,6 +445,21 @@ impl ExecuteAdmissionCheck {
                 "Root admission requires an execution reservation; retry execute",
             )
             .into()),
+            Self::RootChatModeConflict {
+                session_id,
+                receipt,
+            } => Err(HttpResponse::Conflict()
+                .json(serde_json::json!({
+                    "error": {
+                        "type": "api_error",
+                        "code": "root_chat_mode_conflict",
+                        "message": "The Root mode changed before the queued chat entered execution",
+                    },
+                    "session_id": session_id,
+                    "message_id": receipt.id,
+                    "ingress_seq": receipt.generation,
+                }))
+                .into()),
         }
     }
 }
@@ -538,32 +557,42 @@ impl AppState {
         reservation: &mut Option<SessionExecutionReservation>,
         protect_failed_user: bool,
     ) -> ResponseResult<ExecuteAdmission> {
-        match self
-            .check_chat_for_execute_inner(id, reservation.as_ref(), true, protect_failed_user)
-            .await?
-        {
-            ExecuteAdmissionCheck::Checked(admission) => return Ok(*admission),
-            ExecuteAdmissionCheck::NeedsRootReservation => {}
+        // The admission snapshot and its storage futures are large on the
+        // HTTP worker's bounded stack.
+        let mut checked = Box::pin(self.check_chat_for_execute_inner(
+            id,
+            reservation.as_ref(),
+            true,
+            protect_failed_user,
+        ))
+        .await?;
+        if matches!(checked, ExecuteAdmissionCheck::NeedsRootReservation) {
+            #[cfg(test)]
+            self.before_http_root_reservation_retry_for_test(id).await;
+            // Reuse the existing reserve/bind protocol exactly once, retaining
+            // the acquired owner even if the second validation fails.
+            *reservation = self.reserve_root_chat_for_execute(id).await?;
+            if reservation.is_none() {
+                return Err(error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Root admission changed before ownership; retry execute",
+                )
+                .into());
+            }
+            checked = Box::pin(self.check_chat_for_execute_inner(
+                id,
+                reservation.as_ref(),
+                true,
+                protect_failed_user,
+            ))
+            .await?;
         }
-        #[cfg(test)]
-        self.before_http_root_reservation_retry_for_test(id).await;
-        // The checked reader has dropped its runner guard. Reuse the existing
-        // reserve/bind protocol exactly once, keeping the acquired owner in the
-        // caller even if the second validation or later preparation fails.
-        // A stale Some never reaches this branch and is never upgraded.
-        *reservation = self.reserve_root_chat_for_execute(id).await?;
-        if reservation.is_none() {
-            // A collision or now-empty queue did not admit anything. Do not
-            // report completed/started and strand a sole pending ChildOutcome.
-            return Err(error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Root admission changed before ownership; retry execute",
-            )
-            .into());
+        if matches!(checked, ExecuteAdmissionCheck::RootChatModeConflict { .. }) {
+            if let Some(owner) = reservation.as_mut() {
+                owner.finish_mode_rejected_root_admission().await;
+            }
         }
-        self.check_chat_for_execute_inner(id, reservation.as_ref(), true, protect_failed_user)
-            .await?
-            .into_admission()
+        checked.into_admission()
     }
 
     async fn admit_chat_for_execute_inner(
@@ -717,6 +746,12 @@ impl AppState {
                 &bamboo_agent_core::AgentEvent::message_appended(id, message),
             );
         }
+        if let Some(rejected) = refreshed.rejected_root_chat_input {
+            return Ok(ExecuteAdmissionCheck::RootChatModeConflict {
+                session_id: id.to_owned(),
+                receipt: rejected,
+            });
+        }
         if let Some(reason) = refreshed.admission_error {
             return Err(error(StatusCode::SERVICE_UNAVAILABLE, reason).into());
         }
@@ -748,6 +783,8 @@ impl AppState {
                 ..Default::default()
             })));
         }
+        let queued_id =
+            queued_id.filter(|id| session.metadata.get("chat.queued_ingress.v1") == Some(id));
         let generate_title = queued_id.is_none()
             && refreshed
                 .committed_messages

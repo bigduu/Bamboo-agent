@@ -17,6 +17,7 @@ use super::types::{Session, SessionKind};
 use chrono::{DateTime, SecondsFormat, Utc};
 
 pub const PENDING_TURN_ID_KEY: &str = "execute.pending_turn_message_id";
+pub const QUEUED_CHAT_INGRESS_KEY: &str = "chat.queued_ingress.v1";
 pub const STARTUP_HANDOFF_AT_KEY: &str = "execute.startup_handoff_at";
 
 const MODEL_SELECTION_REVISION: &str = "session.model_selection_revision";
@@ -122,6 +123,30 @@ impl Session {
         self.set_last_run_status("pending");
         self.clear_last_run_error();
         self.mark_startup_handoff_at(at);
+    }
+
+    /// Remove the legacy pending projection for this exact retired input.
+    pub fn retire_queued_chat_projection(&mut self, id: &super::SessionMessageId) -> bool {
+        if self
+            .metadata
+            .get(QUEUED_CHAT_INGRESS_KEY)
+            .map(String::as_str)
+            != Some(id.as_str())
+        {
+            return false;
+        }
+        self.metadata.remove(QUEUED_CHAT_INGRESS_KEY);
+        self.metadata.remove(PENDING_TURN_ID_KEY);
+        self.metadata.remove(STARTUP_HANDOFF_AT_KEY);
+        if self.last_run_status().as_deref() == Some("pending") {
+            let status = if self.has_runtime_wait() {
+                "suspended"
+            } else {
+                "cancelled"
+            };
+            self.set_last_run_status(status);
+        }
+        true
     }
 
     /// The queued launch identity is durable on the logical Child session,

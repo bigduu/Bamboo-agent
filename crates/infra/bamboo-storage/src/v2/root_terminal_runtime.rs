@@ -628,6 +628,7 @@ impl SessionStoreV2 {
         now: DateTime<Utc>,
         outcome: ActorActivationFinish,
         publish: Option<&bamboo_domain::storage::RootActorRuntimePublisher>,
+        rejected_admission: bool,
     ) -> Result<ActorActivation, ActorDirectoryError> {
         let fence = &owner.fence;
         let (rel, path, guards) = self.lock_actor_runtime(&fence.actor_id).await?;
@@ -680,17 +681,30 @@ impl SessionStoreV2 {
                 return Err(ActorDirectoryError::InvalidTransition);
             }
         }
+        let rejected_before_start = rejected_admission
+            && active.checkpoint_revision == 0
+            && !matches_observation(&initial, fence).map_err(storage)?;
         if matches!(
             outcome,
             ActorActivationFinish::Cancelled | ActorActivationFinish::Failed
-        ) && (Self::root_has_unstarted_planned_update_projection(&initial, active)
-            .map_err(storage)?
+        ) && (rejected_before_start
+            || Self::root_has_unstarted_planned_update_projection(&initial, active)
+                .map_err(storage)?
             || parked_update_predecessor_sha256(&initial, active)
                 .map_err(storage)?
                 .is_some())
         {
-            // This replacement never crossed the execution checkpoint. Close
-            // its Actor attempt without consuming the exact retry projection.
+            // This attempt never crossed the execution checkpoint. Close its
+            // exact fence while preserving the prior runtime projection.
+            if rejected_before_start && active.status.is_live() {
+                // Binding the Inbox marked the lease Running. The rejected
+                // startup left no execution for cold recovery to project.
+                entry
+                    .activation
+                    .as_mut()
+                    .expect("matching activation")
+                    .started_at = None;
+            }
             let (finished, ..) = self
                 .settle_root_entry(&mut entry, &rel, &path, fence, Some(outcome), now, &guards)
                 .await?;
@@ -851,6 +865,12 @@ impl SessionStoreV2 {
             }
             let fence = activation.fence();
             let attributed = matches_observation(&latest, &fence)?;
+            if activation.status == ActorActivationStatus::Cancelled
+                && activation.started_at.is_none()
+                && !attributed
+            {
+                return Ok(None);
+            }
             if (!attributed
                 && (latest.metadata.contains_key(ROOT_OBSERVATION)
                     || latest.conversation_reset.is_some()))

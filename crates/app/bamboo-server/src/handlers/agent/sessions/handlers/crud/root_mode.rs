@@ -104,6 +104,16 @@ fn operation_response(decision: RootModeOperationDecision, recovering: bool) -> 
             "root_mode_operation_conflict",
             "Operation ID was already used with a different Root mode request",
         ),
+        RootModeOperationDecision::ChatModePinned { message_id } => HttpResponse::Conflict()
+            .insert_header((actix_web::http::header::CACHE_CONTROL, "no-store"))
+            .json(serde_json::json!({
+                "error": {
+                    "type": "api_error",
+                    "code": "root_chat_mode_pinned",
+                    "message": "An unfinished chat turn is using the current Root mode",
+                },
+                "message_id": message_id,
+            })),
         RootModeOperationDecision::FutureEpoch => error(
             StatusCode::PRECONDITION_FAILED,
             "root_mode_precondition_failed",
