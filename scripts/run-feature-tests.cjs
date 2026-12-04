@@ -414,7 +414,7 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // Retiring backlinks updates the fingerprint of the same feature-sensitive Rust files.
 // #3569 exercises native Child timeouts, passive stop notices and sibling
 // completion replay in the existing bamboo-engine packages-3 owner.
-const FEATURE_SOURCE_SHA256 = "4eec66460e1708b97925bf380299790dc94e33dd2de17127603706421f9127c9";
+const FEATURE_SOURCE_SHA256 = "fe66705f070114a52e60a96b09bef54d7eb41f47bf9e3c9c260fbf49ffa0ad57";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

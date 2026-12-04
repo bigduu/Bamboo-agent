@@ -1152,8 +1152,8 @@ impl FileSessionInbox {
     ) -> Result<Vec<SessionMessageEnvelope>, SessionInboxError> {
         let (dir, filesystem) = self.owned_filesystem(target).await?;
         let (_, versioned) = Self::read_activation_watermark(&dir).await?;
-        let mut entries = Self::queue_entries(&dir, "new", Some(&filesystem), false).await?;
-        entries.extend(Self::queue_entries(&dir, "cur", Some(&filesystem), false).await?);
+        let mut entries = Self::queue_entries(&dir, "new", &filesystem, false).await?;
+        entries.extend(Self::queue_entries(&dir, "cur", &filesystem, false).await?);
         entries.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
         let mut result = Vec::new();
         for (generation, _, path) in entries {

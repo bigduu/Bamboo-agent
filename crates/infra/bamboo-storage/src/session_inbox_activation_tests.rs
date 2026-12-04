@@ -21,6 +21,13 @@ async fn reopen(temp: &TempDir) -> FileSessionInbox {
     FileSessionInbox::new(store, SessionInboxLimits::default())
 }
 
+async fn only_pending_transport(dir: &Path) -> PathBuf {
+    let mut entries = tokio::fs::read_dir(dir.join("new")).await.unwrap();
+    let path = entries.next_entry().await.unwrap().unwrap().path();
+    assert!(entries.next_entry().await.unwrap().is_none());
+    path
+}
+
 fn root_chat_mode(root: &Session) -> bamboo_domain::RootChatModePrecondition {
     bamboo_domain::RootChatModePrecondition {
         birth_token: root.root_mode_birth_token(),
@@ -624,11 +631,7 @@ async fn pending_child_lookup_skips_invalid_bodies_without_mutating_or_granting_
             let child = staged_child();
             let receipt = inbox.deliver(&child).await.unwrap();
             let dir = inbox.inbox_dir("parent").await.unwrap();
-            let good_path = FileSessionInbox::valid_queue_entries(&dir, "new")
-                .await
-                .unwrap()
-                .remove(0)
-                .2;
+            let good_path = only_pending_transport(&dir).await;
             let good_bytes = tokio::fs::read(&good_path).await.unwrap();
             let mut wrapper = FileSessionInbox::wrapper(&staged_bash(), 2, None);
             wrapper.body = body.clone();
@@ -686,11 +689,7 @@ async fn pending_child_lookup_preserves_transport_authority_and_receipt_errors()
         let child = staged_child();
         inbox.deliver(&child).await.unwrap();
         let dir = inbox.inbox_dir("parent").await.unwrap();
-        let path = FileSessionInbox::valid_queue_entries(&dir, "new")
-            .await
-            .unwrap()
-            .remove(0)
-            .2;
+        let path = only_pending_transport(&dir).await;
         let mut transport: serde_json::Value =
             serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
         match failure {
@@ -1151,11 +1150,7 @@ async fn intent_scan_bounds_actual_growth_after_stat_and_keeps_malformed_file() 
         .await
         .unwrap();
     let dir = inbox.inbox_dir("parent").await.unwrap();
-    let path = FileSessionInbox::valid_queue_entries(&dir, "new")
-        .await
-        .unwrap()[0]
-        .2
-        .clone();
+    let path = only_pending_transport(&dir).await;
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     inbox.intent_scan_pause = Some((entered.clone(), release.clone()));

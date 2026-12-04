@@ -926,7 +926,7 @@ impl FileSessionInbox {
         }
         for queue in ["new", "cur", "cancelled", "dead"] {
             for (generation, _, path) in
-                Self::queue_entries(&dir, queue, Some(&filesystem), false).await?
+                Self::queue_entries(&dir, queue, &filesystem, false).await?
             {
                 let bytes = Self::read_receipt_bytes_retaining(&path, mode, Some(&filesystem))
                     .await
@@ -2997,80 +2997,20 @@ impl FileSessionInbox {
         Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(canonical)))
     }
 
-    /// Legacy, path-resolved quarantine for malformed claims (#2421).
-    ///
-    /// Both the `create_dir_all(dir/corrupt)` and the `rename` below resolve
-    /// purely by path; this helper holds neither an `OwnedFilesystem` nor an
-    /// `InboxAnchor`, unlike the owned writer's `quarantine` used for the
-    /// same purpose in `queue_entries`.
-    ///
-    /// It stays path-based because both call sites — `valid_queue_entries`
-    /// and the malformed-claim arm of `claim_for_turn_selected` — serve the
-    /// legacy unowned Inbox path, where no `OwnedFilesystem` exists; anchoring
-    /// the move would change this signature and ripple through every caller.
-    ///
-    /// Existing mitigation: callers operate under `lock_operation`, whose
-    /// file lock is itself acquired via `anchor::InboxAnchor::acquire` and
-    /// opened relative to that handle, so only a holder of the anchored Inbox
-    /// lock can reach this code.
-    ///
-    /// Residual risk: `corrupt/` is re-resolved by path at quarantine time.
-    /// If it is replaced by a symlink, the corrupted claim is renamed outside
-    /// the expected quarantine directory.
-    async fn quarantine_claim(
-        dir: &Path,
-        claim_path: &Path,
-        reason: &str,
-    ) -> Result<(), SessionInboxError> {
-        let name = claim_path
-            .file_name()
-            .ok_or_else(|| SessionInboxError::InvalidClaim("claim has no filename".to_string()))?;
-        let corrupt_dir = dir.join("corrupt");
-        tokio::fs::create_dir_all(&corrupt_dir)
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
-        let target = corrupt_dir.join(name);
-        match tokio::fs::rename(claim_path, &target).await {
-            Ok(()) => {
-                tracing::warn!(
-                    path = %target.display(),
-                    reason,
-                    "quarantined malformed typed session inbox envelope"
-                );
-                Ok(())
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(SessionInboxError::Storage(format!(
-                "quarantine malformed claim {}: {error}",
-                claim_path.display()
-            ))),
-        }
-    }
-
-    /// Enumerate transport entries with a parseable ordered generation.
-    ///
-    /// A malformed `*.json` filename is neither a valid backlog item nor a
-    /// reason to poison every later delivery/claim. Move it to the durable
-    /// corruption quarantine while the inbox operation lock is held.
-    async fn valid_queue_entries(
-        dir: &Path,
-        queue: &str,
-    ) -> Result<Vec<(u64, String, PathBuf)>, SessionInboxError> {
-        Self::queue_entries(dir, queue, None, true).await
-    }
-
     async fn owned_queue_entries(
         dir: &Path,
         queue: &str,
         filesystem: &OwnedFilesystem,
     ) -> Result<Vec<(u64, String, PathBuf)>, SessionInboxError> {
-        Self::queue_entries(dir, queue, Some(filesystem), true).await
+        Self::queue_entries(dir, queue, filesystem, true).await
     }
 
+    /// Enumerate ordered transport entries. When quarantine is enabled, move
+    /// malformed names through the retained Inbox filesystem before continuing.
     async fn queue_entries(
         dir: &Path,
         queue: &str,
-        filesystem: Option<&OwnedFilesystem>,
+        filesystem: &OwnedFilesystem,
         quarantine_malformed: bool,
     ) -> Result<Vec<(u64, String, PathBuf)>, SessionInboxError> {
         let queue_dir = dir.join(queue);
@@ -3098,14 +3038,11 @@ impl FileSessionInbox {
             match Self::claim_generation(&name) {
                 Ok(generation) => valid.push((generation, name, entry.path())),
                 Err(error) if !quarantine_malformed => return Err(error),
-                Err(error) => match filesystem {
-                    Some(filesystem) => {
-                        filesystem
-                            .quarantine(dir, &entry.path(), &error.to_string())
-                            .await?
-                    }
-                    None => Self::quarantine_claim(dir, &entry.path(), &error.to_string()).await?,
-                },
+                Err(error) => {
+                    filesystem
+                        .quarantine(dir, &entry.path(), &error.to_string())
+                        .await?;
+                }
             }
         }
         Ok(valid)
@@ -3482,7 +3419,7 @@ impl FileSessionInbox {
                 }
                 // Observing a receipt cannot repair the queue as a side effect.
                 ReceiptLookupMode::Observe { .. } | ReceiptLookupMode::ObserverProof { .. } => {
-                    Self::queue_entries(dir, queue, Some(filesystem), false).await?
+                    Self::queue_entries(dir, queue, filesystem, false).await?
                 }
             };
             for (generation, _name, path) in entries {
@@ -3880,7 +3817,7 @@ impl FileSessionInbox {
         let mut current = 0;
         for queue in ["new", "cur"] {
             current += if expected.is_some() {
-                Self::queue_entries(&dir, queue, Some(&filesystem), false)
+                Self::queue_entries(&dir, queue, &filesystem, false)
                     .await?
                     .len()
             } else {
@@ -4127,28 +4064,20 @@ impl FileSessionInbox {
         active_run_id: Option<&str>,
         scoped_only: bool,
     ) -> Result<Vec<SessionInboxClaim>, SessionInboxError> {
-        let _lifecycle = self.lock_lifecycle().await?;
-        let dir = self.inbox_dir(target_session_id).await?;
-        let _guard = self.lock_operation(&dir).await?;
-        if Self::owned_enabled(&dir).await? {
+        let lifecycle = self.lock_lifecycle().await?;
+        let (dir, filesystem) = self
+            .filesystem_with_authority(
+                target_session_id,
+                InboxAuthority::Lifecycle { _guard: lifecycle },
+            )
+            .await?;
+        if Self::owned_enabled_retaining(&dir, Some(&filesystem)).await? {
             return Err(SessionInboxError::InvalidClaim(
                 "owned Inbox claim API required".into(),
             ));
         }
-        // Legacy Mailbox bootstrapping: `Mailbox::ensure_dirs()` creates
-        // `new/`, `cur/` and `corrupt/` with path-based `create_dir_all`.
-        // It stays path-based on purpose: `Mailbox` is the generic type in
-        // `bamboo-subagent` and is unaware of Inbox anchor handles, so
-        // anchoring it here would change the public Mailbox API for every
-        // non-Inbox consumer. The surrounding claim path already mitigates
-        // this surface: the operation lock above was acquired through
-        // `InboxAnchor::acquire`, which creates the Inbox directory itself
-        // with a no-follow open (a link at the Inbox name fails closed) and
-        // resolves the lock name relative to that retained handle. Residual
-        // risk: the queue subdirectories under the anchored Inbox are not
-        // re-verified here; if `new/`, `cur/` or `corrupt/` is replaced by
-        // a symlink after the anchor is established, `create_dir_all`
-        // follows it and later queue reads trust the link target.
+        // Legacy Mailbox bootstrap (#2422) resolves new, cur and corrupt by
+        // path. Quarantine uses the retained Inbox filesystem below.
         let mailbox = Mailbox::at(&dir);
         mailbox
             .ensure_dirs()
@@ -4165,7 +4094,9 @@ impl FileSessionInbox {
         // its own message. Recovery cannot promote an earlier staged sibling.
         let mut eligible = Vec::new();
         for queue in ["cur", "new"] {
-            for (generation, name, path) in Self::valid_queue_entries(&dir, queue).await? {
+            for (generation, name, path) in
+                Self::queue_entries(&dir, queue, &filesystem, true).await?
+            {
                 let (intent, _) = self.queue_intent(&path, versioned, None).await?;
                 if intent
                     .as_ref()
@@ -4265,28 +4196,8 @@ impl FileSessionInbox {
             if claims.len() >= limit {
                 break;
             }
-            // Legacy claim rename (`new/` -> `cur/`), documented for #2420:
-            //
-            // This performs a bare `tokio::fs::rename(new_path, cur_path)` that
-            // resolves both entries by path at call time; it does not go through
-            // an anchored filesystem handle. Converting it to the anchored
-            // `OwnedFilesystem`/`InboxAnchor` API would change this function's
-            // signature and ripple through every legacy claim call site, which
-            // is out of scope for this issue.
-            //
-            // Existing mitigations (verified in this file): the caller holds the
-            // Inbox operation lock (`.session-inbox.lock`, acquired via
-            // `lock_operation` before the scan), and that lock file itself is
-            // opened through `InboxAnchor::acquire`, so a link planted at either
-            // the Inbox directory or lock name fails closed. Additionally, when
-            // the owned Inbox mode is enabled this whole legacy path is rejected
-            // (`owned_enabled` -> `InvalidClaim("owned Inbox claim API required")`).
-            //
-            // Residual risk: a concurrent actor that ignores the advisory lock
-            // can still swap the `new/` or `cur/` path components between lock
-            // acquisition and this rename, redirecting the move outside the
-            // canonical Inbox. Cooperating Bamboo processes are serialized by
-            // the lock; only lock-skipping external writers keep this window.
+            // Legacy promotion (#2420) resolves new and cur by path.
+            // The retained Inbox lock serializes cooperating writers.
             let cur_path = dir.join("cur").join(&claim_id);
             if !already_claimed {
                 let new_path = dir.join("new").join(&claim_id);
@@ -4332,7 +4243,7 @@ impl FileSessionInbox {
             match decoded {
                 Ok(claim) => claims.push(claim),
                 Err(reason) => {
-                    Self::quarantine_claim(&dir, &cur_path, &reason).await?;
+                    filesystem.quarantine(&dir, &cur_path, &reason).await?;
                 }
             }
         }
@@ -7485,6 +7396,57 @@ mod tests {
                 .unwrap(),
             1
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn legacy_quarantine_rejects_replaced_directory_and_retries() {
+        for name in ["bad-filename.json", "1-malformed.json"] {
+            let (temp, _sessions, mut inbox) = fixture(SessionInboxLimits::default()).await;
+            let dir = inbox.inbox_dir("session-1").await.unwrap();
+            let claim = dir.join("cur").join(name);
+            let corrupt = dir.join("corrupt");
+            let retained = dir.join("corrupt-retained");
+            let unrelated = temp.path().join("unrelated");
+            tokio::fs::create_dir_all(dir.join("cur")).await.unwrap();
+            tokio::fs::create_dir(&unrelated).await.unwrap();
+            tokio::fs::write(&claim, b"{}").await.unwrap();
+            tokio::fs::write(dir.join(ACTIVATION_GENERATION_FILE), b"1")
+                .await
+                .unwrap();
+
+            inbox.owned_fs_hook = Some(Arc::new({
+                let (claim, corrupt, retained, unrelated) = (
+                    claim.clone(),
+                    corrupt.clone(),
+                    retained.clone(),
+                    unrelated.clone(),
+                );
+                move |event, path| {
+                    if event == "quarantine" && path == claim {
+                        std::fs::rename(&corrupt, &retained)?;
+                        std::os::unix::fs::symlink(&unrelated, &corrupt)?;
+                    }
+                    Ok(())
+                }
+            }));
+            assert!(matches!(
+                inbox.claim("session-1", 1).await,
+                Err(SessionInboxError::Storage(_))
+            ));
+            assert_eq!(tokio::fs::read(&claim).await.unwrap(), b"{}"[..]);
+            assert!(unrelated.read_dir().unwrap().next().is_none());
+
+            inbox.owned_fs_hook = None;
+            tokio::fs::remove_file(&corrupt).await.unwrap();
+            tokio::fs::rename(&retained, &corrupt).await.unwrap();
+            assert!(inbox.claim("session-1", 1).await.unwrap().is_empty());
+            assert!(!tokio::fs::try_exists(&claim).await.unwrap());
+            assert_eq!(
+                tokio::fs::read(corrupt.join(name)).await.unwrap(),
+                b"{}"[..]
+            );
+        }
     }
 
     #[tokio::test]
