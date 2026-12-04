@@ -330,40 +330,6 @@ async fn read_record(path: &Path, child_id: &str) -> io::Result<Option<ChildStee
     Ok(Some(record))
 }
 
-fn gated_replace(
-    path: &Path,
-    bytes: &[u8],
-    gate: &AdmissionGate,
-) -> io::Result<AdmissionCommit<()>> {
-    use std::io::Write;
-
-    let staging = path.with_extension(format!("staged.{}", Uuid::new_v4()));
-    let result = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&staging)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        match gate.commit(|| {
-            atomic_rename_blocking(&staging, path)?;
-            Ok::<_, io::Error>(sync_parent_directory_entry_blocking(path))
-        })? {
-            AdmissionCommit::Committed(sync) => {
-                sync?;
-                Ok(AdmissionCommit::Committed(()))
-            }
-            AdmissionCommit::Cancelled => Ok(AdmissionCommit::Cancelled),
-            AdmissionCommit::AlreadyCommitted => Ok(AdmissionCommit::AlreadyCommitted),
-        }
-    })();
-    if !matches!(result, Ok(AdmissionCommit::Committed(()))) {
-        let _ = std::fs::remove_file(staging);
-    }
-    result
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

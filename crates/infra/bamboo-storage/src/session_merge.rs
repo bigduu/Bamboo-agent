@@ -263,6 +263,34 @@ fn changes_permission_receipt(
         || (saved_claim != proposed_claim && !confirms_pending)
 }
 
+pub(crate) fn apply_authoritative_permission_posture(
+    latest: &mut Session,
+    seed: &PermissionAuditSeed,
+    mutate: impl FnOnce(&mut Session) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let previous_mode = latest
+        .agent_runtime_state
+        .as_ref()
+        .map(|state| state.effective_permission_mode())
+        .unwrap_or_default();
+    let previous_resolution = PermissionAuditSnapshot::from_metadata(&latest.metadata)
+        .map(|snapshot| snapshot.resolution);
+    mutate(latest)?;
+    latest
+        .agent_runtime_state
+        .get_or_insert_with(bamboo_domain::AgentRuntimeState::default)
+        .set_permission_mode(seed.resolution.requested);
+    let mode_changed = previous_mode != seed.resolution.requested;
+    let posture_changed = previous_resolution != Some(seed.resolution);
+    let transitioned_at = posture_changed.then(|| chrono::Utc::now().to_rfc3339());
+    bamboo_domain::record_permission_audit(&mut latest.metadata, seed, transitioned_at.as_deref())
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()))?;
+    if mode_changed {
+        latest.metadata_version = latest.metadata_version.saturating_add(1);
+    }
+    Ok(())
+}
+
 /// Sidecar-only reads need Main only when the response's sidecar could be ahead.
 pub(crate) fn has_uncommitted_response_marker(side: &Session) -> bool {
     side.pending_question.is_none()
@@ -3127,30 +3155,10 @@ impl LockedSessionStore {
         let Some(mut latest) = self.storage.load_session(session_id).await? else {
             return Ok(None);
         };
-        let previous_mode = latest
-            .agent_runtime_state
-            .as_ref()
-            .map(|state| state.effective_permission_mode())
-            .unwrap_or_default();
-        let previous_resolution = PermissionAuditSnapshot::from_metadata(&latest.metadata)
-            .map(|snapshot| snapshot.resolution);
-        mutate(&mut latest);
-        latest
-            .agent_runtime_state
-            .get_or_insert_with(bamboo_domain::AgentRuntimeState::default)
-            .set_permission_mode(seed.resolution.requested);
-        let mode_changed = previous_mode != seed.resolution.requested;
-        let posture_changed = previous_resolution != Some(seed.resolution);
-        let transitioned_at = posture_changed.then(|| chrono::Utc::now().to_rfc3339());
-        bamboo_domain::record_permission_audit(
-            &mut latest.metadata,
-            seed,
-            transitioned_at.as_deref(),
-        )
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()))?;
-        if mode_changed {
-            latest.metadata_version = latest.metadata_version.saturating_add(1);
-        }
+        apply_authoritative_permission_posture(&mut latest, seed, |latest| {
+            mutate(latest);
+            Ok(())
+        })?;
         self.save_session_rebasing_task_conflicts(&mut latest)
             .await?;
         publish(&latest);

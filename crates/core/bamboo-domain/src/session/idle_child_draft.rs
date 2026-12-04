@@ -9,6 +9,7 @@ use super::{
 
 /// The source of one explicit idle Child creation. The Child ID addresses the
 /// tool call; the separate request digest detects reuse with changed input.
+#[derive(Clone)]
 pub struct IdleChildDraftCall {
     parent: SessionCallerReference,
     parent_project: Option<String>,

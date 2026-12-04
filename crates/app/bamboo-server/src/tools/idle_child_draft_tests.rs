@@ -438,6 +438,540 @@ async fn resident_idle_child_draft_replay_preserves_the_later_assignment() {
 }
 
 #[tokio::test]
+async fn resident_idle_reassignment_commits_workspace_and_task_together() {
+    let fixture = DraftFixture::resident().await;
+    let tool = fixture.tool();
+    let first = invoke(tool.clone(), fixture.args.clone(), fixture.ctx.clone())
+        .await
+        .unwrap();
+    assert_eq!(first["child_session_id"], fixture.child_id);
+
+    let workspace = fixture.harness.workspace_path.join("next-assignment");
+    tokio::fs::create_dir(&workspace).await.unwrap();
+    let workspace = tokio::fs::canonicalize(workspace).await.unwrap();
+    let mut next = fixture.args.clone();
+    next["workspace"] = json!(workspace);
+    next["prompt"] = json!("Inspect the next revision");
+    let (call, _) = DraftInvocation::checkpoint(&fixture.harness, &next).await;
+
+    let writer = &fixture.harness.adapter.session_store;
+    let (_, reader) = fixture.reopen().await;
+    let (reached, release) = writer.pause_full_save_at_main_for_test(&fixture.child_id, true);
+    let caller = tokio::spawn(invoke(tool, next, call));
+    tokio::time::timeout(Duration::from_secs(15), reached.wait())
+        .await
+        .unwrap();
+    let published: Session =
+        serde_json::from_slice(&tokio::fs::read(&fixture.main).await.unwrap()).unwrap();
+    let (durable, control) = tokio::time::timeout(Duration::from_secs(15), async {
+        let durable = reader
+            .load_session(&fixture.child_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let control = reader
+            .load_runtime_control_plane(&fixture.child_id)
+            .await
+            .unwrap()
+            .unwrap();
+        (durable, control)
+    })
+    .await
+    .unwrap();
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    tokio::time::timeout(Duration::from_secs(15), release.wait())
+        .await
+        .unwrap();
+    assert_eq!(published.workspace.as_deref(), workspace.to_str());
+    assert_eq!(
+        published
+            .metadata
+            .get("assignment_prompt")
+            .map(String::as_str),
+        Some("Inspect the next revision"),
+        "the first durable write must contain both the workspace and its assignment",
+    );
+    assert_eq!(durable.workspace, published.workspace);
+    assert_eq!(
+        durable.metadata.get("assignment_prompt"),
+        published.metadata.get("assignment_prompt")
+    );
+    assert_eq!(control.workspace, published.workspace);
+    assert_eq!(
+        control.child_launch_generation(),
+        published.child_launch_generation()
+    );
+    fixture.assert_parent_did_not_wait().await;
+}
+
+#[tokio::test]
+async fn resident_idle_reassignment_cancel_before_main_preserves_previous_task() {
+    let fixture = DraftFixture::resident().await;
+    let tool = fixture.tool();
+    invoke(tool.clone(), fixture.args.clone(), fixture.ctx.clone())
+        .await
+        .unwrap();
+    let (_, reader) = fixture.reopen().await;
+    let before = reader
+        .load_session(&fixture.child_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let workspace = fixture.harness.workspace_path.join("cancelled-assignment");
+    tokio::fs::create_dir(&workspace).await.unwrap();
+    let mut next = fixture.args.clone();
+    next["workspace"] = json!(workspace);
+    next["prompt"] = json!("This assignment has not been published");
+    let (call, _) = DraftInvocation::checkpoint(&fixture.harness, &next).await;
+
+    let writer = &fixture.harness.adapter.session_store;
+    let (reached, release) = writer.pause_full_save_at_main_for_test(&fixture.child_id, false);
+    let caller = tokio::spawn(invoke(tool, next, call));
+    tokio::time::timeout(Duration::from_secs(15), reached.wait())
+        .await
+        .unwrap();
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    tokio::time::timeout(Duration::from_secs(15), release.wait())
+        .await
+        .unwrap();
+    // The assignment owner holds this lock through any durable projection.
+    drop(
+        fixture
+            .harness
+            .adapter
+            .persistence
+            .acquire_lock(&fixture.child_id)
+            .await,
+    );
+
+    let after = reader
+        .load_session(&fixture.child_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.workspace, before.workspace);
+    assert_eq!(
+        after.metadata.get("assignment_prompt"),
+        before.metadata.get("assignment_prompt")
+    );
+    assert_eq!(
+        after.child_launch_generation(),
+        before.child_launch_generation()
+    );
+    fixture.assert_parent_did_not_wait().await;
+}
+
+#[tokio::test]
+async fn resident_idle_reassignment_recovers_on_either_side_of_main() {
+    for after_main in [false, true] {
+        let fixture = DraftFixture::resident().await;
+        let tool = fixture.tool();
+        invoke(tool.clone(), fixture.args.clone(), fixture.ctx.clone())
+            .await
+            .unwrap();
+        let previous = fixture
+            .harness
+            .storage
+            .load_session(&fixture.child_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut next = fixture.args.clone();
+        next["context"] = json!("accumulate");
+        next["prompt"] = json!("Make a single durable assignment");
+        let (call, _) = DraftInvocation::checkpoint(&fixture.harness, &next).await;
+        fixture
+            .harness
+            .adapter
+            .session_store
+            .interrupt_full_save_at_main_for_test(&fixture.child_id, after_main);
+        let error = invoke(tool, next.clone(), call.clone()).await.unwrap_err();
+        assert!(
+            matches!(error, ToolError::Execution(message) if message.contains("injected full save interruption"))
+        );
+
+        let (cold_tool, store) = fixture.reopen().await;
+        let cold = store
+            .load_session(&fixture.child_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let control = store
+            .load_runtime_control_plane(&fixture.child_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let generation = previous.child_launch_generation() + u64::from(after_main);
+        assert_eq!(
+            cold.messages.len(),
+            previous.messages.len() + usize::from(after_main)
+        );
+        assert_eq!(cold.child_launch_generation(), generation);
+        assert_eq!(control.child_launch_generation(), generation);
+        let result = invoke(cold_tool, next, call).await.unwrap();
+        assert_eq!(result["child_session_id"], fixture.child_id);
+        let recovered = store
+            .load_session(&fixture.child_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(recovered.messages.len(), previous.messages.len() + 1);
+        assert_eq!(
+            recovered.child_launch_generation(),
+            previous.child_launch_generation() + 1
+        );
+        fixture.assert_parent_did_not_wait().await;
+    }
+}
+
+#[tokio::test]
+async fn resident_idle_reassignment_cold_accumulate_retry_does_not_append_twice() {
+    let fixture = DraftFixture::resident().await;
+    let tool = fixture.tool();
+    let first = invoke(tool.clone(), fixture.args.clone(), fixture.ctx.clone())
+        .await
+        .unwrap();
+    assert_eq!(first["child_session_id"], fixture.child_id);
+
+    let old_workspace = fixture.harness.workspace_path.join("previous-assignment");
+    tokio::fs::create_dir(&old_workspace).await.unwrap();
+    let mut next = fixture.args.clone();
+    next["context"] = json!("accumulate");
+    next["workspace"] = json!(old_workspace);
+    next["prompt"] = json!("Preserve earlier messages and inspect the next revision");
+    let (call, _) = DraftInvocation::checkpoint(&fixture.harness, &next).await;
+    let assigned = invoke(tool, next.clone(), call.clone()).await.unwrap();
+    assert_eq!(assigned["child_session_id"], fixture.child_id);
+    assert_eq!(assigned["reused"], true);
+
+    let (cold_tool, store) = fixture.reopen().await;
+    let before = store
+        .load_session(&fixture.child_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let replay = DraftInvocation::from_disk(
+        &store,
+        &fixture.harness.parent_session_id,
+        &call.assistant_id,
+    )
+    .await;
+    let receipt = invoke(cold_tool.clone(), next.clone(), replay)
+        .await
+        .unwrap();
+    assert_eq!(receipt["child_session_id"], fixture.child_id);
+    let after = store
+        .load_session(&fixture.child_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&after.messages).unwrap(),
+        serde_json::to_value(&before.messages).unwrap(),
+        "retry must recover the earlier assignment without another appended message",
+    );
+    assert_eq!(
+        after.child_launch_generation(),
+        before.child_launch_generation()
+    );
+
+    let mut later = fixture.args.clone();
+    later["prompt"] = json!("Reset to a later assignment");
+    let (later_call, _) = DraftInvocation::checkpoint(&fixture.harness, &later).await;
+    invoke(cold_tool.clone(), later, later_call).await.unwrap();
+    tokio::fs::remove_dir(&old_workspace).await.unwrap();
+    let latest = store
+        .load_session(&fixture.child_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let earlier = DraftInvocation::from_disk(
+        &store,
+        &fixture.harness.parent_session_id,
+        &call.assistant_id,
+    )
+    .await;
+    let receipt = invoke(cold_tool.clone(), next.clone(), earlier)
+        .await
+        .unwrap();
+    assert_eq!(receipt["child_session_id"], fixture.child_id);
+    let parent = store
+        .load_session(&fixture.harness.parent_session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut changed = next;
+    changed["prompt"] = json!("Change an already published occurrence");
+    let conflict = call.with_forwarded_args(&parent, &changed);
+    let error = invoke(cold_tool, changed, conflict).await.unwrap_err();
+    assert!(
+        matches!(error, ToolError::InvalidArguments(message) if message.contains("resident assignment conflicts with different input"))
+    );
+    let current = store
+        .load_session(&fixture.child_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        current
+            .metadata
+            .get("assignment_prompt")
+            .map(String::as_str),
+        Some("Reset to a later assignment")
+    );
+    assert_eq!(
+        current.child_launch_generation(),
+        latest.child_launch_generation()
+    );
+    assert_eq!(
+        serde_json::to_value(&current.messages).unwrap(),
+        serde_json::to_value(&latest.messages).unwrap()
+    );
+    fixture.assert_parent_did_not_wait().await;
+}
+
+#[tokio::test]
+async fn resident_idle_reassignment_retry_never_moves_to_a_replacement_resident() {
+    use bamboo_engine::session_app::child_session::ChildSessionPort;
+
+    let fixture = DraftFixture::resident().await;
+    let tool = fixture.tool();
+    invoke(tool.clone(), fixture.args.clone(), fixture.ctx.clone())
+        .await
+        .unwrap();
+    let mut next = fixture.args.clone();
+    next["prompt"] = json!("Only the original resident receives this work");
+    let (call, _) = DraftInvocation::checkpoint(&fixture.harness, &next).await;
+    invoke(tool.clone(), next.clone(), call.clone())
+        .await
+        .unwrap();
+
+    assert!(fixture
+        .harness
+        .storage
+        .delete_session(&fixture.child_id)
+        .await
+        .unwrap());
+    let mut replacement_args = fixture.args.clone();
+    replacement_args["prompt"] = json!("The replacement resident has its own work");
+    let (replacement_call, replacement_id) =
+        DraftInvocation::checkpoint(&fixture.harness, &replacement_args).await;
+    let created = invoke(tool, replacement_args, replacement_call)
+        .await
+        .unwrap();
+    assert_eq!(created["child_session_id"], replacement_id);
+    assert_ne!(replacement_id, fixture.child_id);
+    let root_id = &fixture.harness.parent_session_id;
+    assert_eq!(
+        fixture
+            .harness
+            .adapter
+            .find_resident_child(root_id, "review-worker")
+            .await
+            .as_deref(),
+        Some(replacement_id.as_str())
+    );
+
+    let (cold_tool, reader) = fixture.reopen().await;
+    let before = reader.load_session(&replacement_id).await.unwrap().unwrap();
+    let replay = DraftInvocation::from_disk(&reader, root_id, &call.assistant_id).await;
+    let error = invoke(cold_tool, next, replay).await.unwrap_err();
+    assert!(
+        matches!(error, ToolError::Execution(message) if message.contains("idle resident assignment Child changed"))
+    );
+    let untouched = reader.load_session(&replacement_id).await.unwrap().unwrap();
+    assert_eq!(
+        untouched.child_launch_generation(),
+        before.child_launch_generation()
+    );
+    assert_eq!(
+        untouched.metadata.get("assignment_prompt"),
+        before.metadata.get("assignment_prompt")
+    );
+    assert!(reader
+        .load_session(&fixture.child_id)
+        .await
+        .unwrap()
+        .is_none());
+    fixture.assert_parent_did_not_wait().await;
+}
+
+#[tokio::test]
+async fn resident_idle_reassignment_rejects_a_stale_same_generation_writer() {
+    use bamboo_engine::session_app::child_session::apply_child_draft_message;
+
+    let fixture = DraftFixture::resident().await;
+    let tool = fixture.tool();
+    invoke(tool.clone(), fixture.args.clone(), fixture.ctx.clone())
+        .await
+        .unwrap();
+    let (_, writer) = fixture.reopen().await;
+    let mut stale = writer
+        .load_session(&fixture.child_id)
+        .await
+        .unwrap()
+        .unwrap();
+    apply_child_draft_message(&mut stale, "A concurrent uncommitted append").unwrap();
+
+    let mut next = fixture.args.clone();
+    next["context"] = json!("accumulate");
+    next["prompt"] = json!("The published resident assignment");
+    let (call, _) = DraftInvocation::checkpoint(&fixture.harness, &next).await;
+    invoke(tool, next, call).await.unwrap();
+    let published = writer
+        .load_session(&fixture.child_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stale.child_launch_generation(),
+        published.child_launch_generation()
+    );
+    assert_eq!(
+        writer.save_session(&stale).await.unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert_eq!(
+        writer.save_runtime_state(&stale).await.unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    let saved = writer
+        .load_session(&fixture.child_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&saved.messages).unwrap(),
+        serde_json::to_value(&published.messages).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn resident_idle_reassignment_reuses_a_child_after_its_native_actor_finishes() {
+    use bamboo_domain::storage::{ChildActorRuntimeSave, ChildActorRuntimeWrite};
+    use bamboo_domain::{
+        ActorActivationClaim, ActorActivationFinish, ActorActivationStatus, ActorDirectoryPort,
+    };
+
+    let fixture = DraftFixture::resident().await;
+    let tool = fixture.tool();
+    invoke(tool.clone(), fixture.args.clone(), fixture.ctx.clone())
+        .await
+        .unwrap();
+    let store = &fixture.harness.adapter.session_store;
+    let initial = store
+        .load_session(&fixture.child_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let run_id = "resident-first-native-run";
+    let now = chrono::Utc::now();
+    let activation = store
+        .claim_activation(&ActorActivationClaim {
+            actor_id: initial.id.clone(),
+            run_id: run_id.into(),
+            lease_owner: "resident-test-host".into(),
+            lease_expires_at: now + chrono::Duration::minutes(2),
+            inbox_generation: 0,
+            placement_ref: None,
+            now,
+        })
+        .await
+        .unwrap();
+    let owner = ChildActorRuntimeWrite::from_session(activation.fence(), &initial).unwrap();
+    store.start_activation(&owner.fence, now).await.unwrap();
+    store.begin_host_run(&initial, run_id).await.unwrap();
+    let mut finished = store
+        .load_session(&fixture.child_id)
+        .await
+        .unwrap()
+        .unwrap();
+    finished.add_message(Message::assistant("Completed the first assignment", None));
+    finished.set_last_run_status("completed");
+    store
+        .save_child_actor_runtime(ChildActorRuntimeSave {
+            owner: &owner,
+            session: &mut finished,
+            runtime_only: false,
+            inherited: None,
+            finalized_wait: None,
+            input: None,
+            publish: Arc::new(|_| {}),
+        })
+        .await
+        .unwrap();
+    let terminal = store
+        .finish_activation(
+            &owner.fence,
+            chrono::Utc::now(),
+            ActorActivationFinish::Succeeded,
+        )
+        .await
+        .unwrap();
+    assert_eq!(terminal.status, ActorActivationStatus::Succeeded);
+
+    let mut next = fixture.args.clone();
+    next["prompt"] = json!("Inspect the next assignment after native completion");
+    let (call, _) = DraftInvocation::checkpoint(&fixture.harness, &next).await;
+    store.interrupt_full_save_at_main_for_test(&fixture.child_id, true);
+    let error = invoke(tool.clone(), next, call).await.unwrap_err();
+    assert!(
+        matches!(error, ToolError::Execution(message) if message.contains("injected full save interruption"))
+    );
+    let draft = store
+        .load_session(&fixture.child_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(draft.last_run_status().as_deref(), Some("pending"));
+    assert_eq!(
+        draft.child_launch_generation(),
+        finished.child_launch_generation() + 1
+    );
+    assert_eq!(
+        draft.metadata.get("assignment_prompt").map(String::as_str),
+        Some("Inspect the next assignment after native completion")
+    );
+    let entry = store.inspect_actor(&fixture.child_id).await.unwrap();
+    assert_eq!(entry.activation.as_ref(), Some(&terminal));
+    let parent_id = &fixture.harness.parent_session_id;
+    assert!(fixture
+        .harness
+        .adapter
+        .terminal_child_ids(parent_id, std::slice::from_ref(&fixture.child_id))
+        .await
+        .is_empty());
+    let (_, cold) = fixture.reopen().await;
+    let pending = cold
+        .load_runtime_control_plane(&fixture.child_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.last_run_status().as_deref(), Some("pending"));
+    let result = tool
+        .invoke(
+            json!({"action":"cancel","child_session_id":fixture.child_id}),
+            subagent_test_ctx(parent_id, "cancel-new-resident-draft"),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(result, ToolOutcome::Completed(result) if result.success));
+    let stopped = cold
+        .load_runtime_control_plane(&fixture.child_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stopped.last_run_status().as_deref(), Some("cancelled"));
+    assert_eq!(
+        stopped.child_launch_generation(),
+        draft.child_launch_generation()
+    );
+    fixture.assert_parent_did_not_wait().await;
+}
+
+#[tokio::test]
 async fn idle_child_draft_repeated_provider_call_id_uses_each_assistant_message() {
     let fixture = DraftFixture::new().await;
     let tool = fixture.tool();
