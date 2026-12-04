@@ -9153,7 +9153,7 @@ impl SessionStoreV2 {
                 ),
             ));
         }
-        let mut persisted = canonicalized.unwrap_or(normalized);
+        let persisted = canonicalized.as_mut().unwrap_or(&mut normalized);
         if let Some(previous) = previous_main.as_ref() {
             persisted
                 .provider_transcript
@@ -9172,7 +9172,7 @@ impl SessionStoreV2 {
         let serialization_started = Instant::now();
         let retention =
             self.retain_provider_transcript_history(&mut persisted.provider_transcript)?;
-        let session = &persisted;
+        let session = &*persisted;
         let session_bytes = compact_main::serialize_main(session)?;
         let mut runtime_snapshot = runtime_sidecar_snapshot(session);
         Self::adopt_managed_task_blocker(&mut runtime_snapshot, previous_sidecar.as_ref(), None);

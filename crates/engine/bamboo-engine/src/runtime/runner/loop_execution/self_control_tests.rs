@@ -330,7 +330,8 @@ impl Fixture {
         let tools = Arc::new(bamboo_tools::BuiltinToolExecutor::new());
         let storage = self.storage.clone();
         let config = self.config.take().expect("one activation per fixture");
-        let run = run_agent_loop_with_config(
+        // Keep the runner state off the stack of the nested joins.
+        let run = Box::pin(run_agent_loop_with_config(
             &mut self.session,
             INITIAL_PROMPT.into(),
             tx,
@@ -338,7 +339,7 @@ impl Fixture {
             tools,
             cancel,
             config,
-        );
+        ));
         Self::drive_and_observe(run, storage, rx).await
     }
 

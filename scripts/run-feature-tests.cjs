@@ -398,7 +398,8 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #1333 exercises Root chat execution in the same Storage/packages-0 and server-chat owners.
 // #3556 verifies Work outputs in Tickets and Orchestration and the existing agent-tests-0 Host cases.
 // #981 covers transcript retention in Domain/packages-2 and Storage/packages-0.
-const FEATURE_SOURCE_SHA256 = "4096b836b89a6588c28324a452073851c1738dc88015717316941a5f1d1bf4be";
+// The cancellation fixture remains in the default Engine/packages-3 suite.
+const FEATURE_SOURCE_SHA256 = "2f313f32d5399a812a4ff1ebff291f25e9bed97664dc381c6587571046bf64fa";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
