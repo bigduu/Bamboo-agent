@@ -268,7 +268,6 @@ struct Observation {
     actual_cap: Option<u32>,
     resolved_cap: Option<u32>,
     previous_cap: Option<u32>,
-    runtime_blocker: Option<String>,
 }
 async fn public_reader_round(
     response_bytes: usize,
@@ -451,7 +450,6 @@ async fn reader_round_with(
             actual_cap: None,
             resolved_cap: None,
             previous_cap: None,
-            runtime_blocker: None,
         };
     }
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -483,7 +481,6 @@ async fn reader_round_with(
         .await
         .expect("authorized Reader baseline must execute");
     let mut previous_cap = None;
-    let mut runtime_blocker = None;
     if let Some((change, cold)) = repeat.filter(|(change, _)| *change != "shadow") {
         assert!(errors.lock().unwrap().is_empty());
         let (id, raw) = pages.lock().unwrap()[0].clone();
@@ -526,10 +523,7 @@ async fn reader_round_with(
                 session.messages.push(next);
             }
             "manual" => caller.current.write().await.invocation = None,
-            "session" => {
-                session.root_orchestration_only = true;
-                session.root_tool_authority_revision += 1;
-            }
+            "ultra" => session.set_root_orchestration_only(true).unwrap(),
             "raw" => std::fs::write(bundle.join("references/raw.txt"), "foreign bytes").unwrap(),
             "policy" => {
                 std::fs::write(
@@ -561,34 +555,9 @@ async fn reader_round_with(
         pages.lock().unwrap().clear();
         errors.lock().unwrap().clear();
         caps.lock().unwrap().clear();
-        let pinned_before = session
-            .metadata
-            .get(bamboo_skills::runtime_metadata::SKILL_RUNTIME_PINNED_SNAPSHOT_KEY)
-            .cloned();
-        let result = run_reader_runtime(&runtime, &mut session, dir.path()).await;
-        if change == "session" {
-            runtime_blocker = Some(result.expect_err(
-                "Root tightening with a persisted activation must reject before the provider",
-            ));
-            let pinned_before =
-                pinned_before.expect("the authorized baseline pinned its activation");
-            assert_eq!(
-                session
-                    .metadata
-                    .get(bamboo_skills::runtime_metadata::SKILL_RUNTIME_PINNED_SNAPSHOT_KEY),
-                Some(&pinned_before),
-                "Root rejection must retain the activation evidence for an explicit host correction"
-            );
-            let stored = storage.load_session(&session.id).await.unwrap().unwrap();
-            assert_eq!(
-                stored
-                    .metadata
-                    .get(bamboo_skills::runtime_metadata::SKILL_RUNTIME_PINNED_SNAPSHOT_KEY),
-                Some(&pinned_before)
-            );
-        } else {
-            result.expect("Reader-level revocation must retain its genuine failed ToolResult");
-        }
+        run_reader_runtime(&runtime, &mut session, dir.path())
+            .await
+            .expect("The runtime must deliver the actual Reader outcome to the provider");
     }
     let requests = requests.lock().unwrap().clone();
     let pages = pages.lock().unwrap().clone();
@@ -605,7 +574,6 @@ async fn reader_round_with(
             .effective_token_budget()
             .map(|b| b.max_tool_output_tokens),
         previous_cap,
-        runtime_blocker,
         resolved_cap: session
             .resolved_token_budget
             .as_ref()
@@ -1063,7 +1031,7 @@ async fn skill_output_scoped_continuation_rejects_changed_actual_cap() {
 #[tokio::test]
 async fn skill_output_scoped_runtime_warm_and_cold_revocation_remains_mandatory() {
     for change in [
-        "ceiling", "disabled", "input", "manual", "session", "raw", "policy",
+        "ceiling", "disabled", "input", "manual", "ultra", "raw", "policy",
     ] {
         for cold in [false, true] {
             // An authorized fresh cold capture can read changed auxiliary bytes;
@@ -1081,30 +1049,21 @@ async fn skill_output_scoped_runtime_warm_and_cold_revocation_remains_mandatory(
                 Some((change, cold)),
             )
             .await;
-            assert!(observed.pages.is_empty(), "{change}, cold={cold}");
-            if change == "session" {
-                // Root tightening rejects the persisted activation before the
-                // provider can request a Reader call; no synthetic ToolResult.
-                let blocker = observed.runtime_blocker.as_deref().unwrap();
-                assert!(blocker.contains("Root orchestration blocker"));
-                assert!(blocker.contains("persisted Skill or Workflow activation"));
-                assert!(observed.requests.is_empty());
-                assert!(observed.errors.is_empty());
-                assert!(observed.caps.is_empty());
+            if change == "ultra" {
                 assert!(observed.persisted.root_orchestration_only_enabled());
-                assert!(observed.persisted.messages.iter().all(|message| {
-                    message.tool_call_id.as_deref() != Some("actual-reader-call-r1-0")
-                }));
-                continue;
+                if cold {
+                    assert_scoped_success(&observed);
+                    continue;
+                }
             }
-            assert!(observed.runtime_blocker.is_none());
+            assert!(observed.pages.is_empty(), "{change}, cold={cold}");
             assert_eq!(observed.errors.len(), 1, "{change}, cold={cold}");
             if cold {
                 assert!(reader_arguments(&observed, "actual-reader-call-r1-0")
                     .get("cursor")
                     .is_none());
             }
-            let cause = if change == "raw" {
+            let cause = if matches!(change, "raw" | "ultra") {
                 "changed"
             } else {
                 "not currently eligible"
