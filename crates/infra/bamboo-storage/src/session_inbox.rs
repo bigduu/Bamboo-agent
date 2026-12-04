@@ -17,7 +17,9 @@ use bamboo_domain::{
     SessionInboxReceipt, SessionMessageDeliveryIntent, SessionMessageEnvelope, SessionMessageId,
     SessionMessageSource,
 };
-use bamboo_subagent::{AgentRef, InboxKind, InboxMessage, Mailbox, MsgId};
+#[cfg(test)]
+use bamboo_subagent::Mailbox;
+use bamboo_subagent::{AgentRef, InboxKind, InboxMessage, MsgId};
 use base64::Engine;
 use chrono::{TimeZone, Utc};
 use fs2::FileExt;
@@ -4076,13 +4078,15 @@ impl FileSessionInbox {
                 "owned Inbox claim API required".into(),
             ));
         }
-        // Legacy Mailbox bootstrap (#2422) resolves new, cur and corrupt by
-        // path. Quarantine uses the retained Inbox filesystem below.
-        let mailbox = Mailbox::at(&dir);
-        mailbox
-            .ensure_dirs()
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+        for queue in ["new", "cur", "corrupt"] {
+            let path = dir.join(queue);
+            filesystem.create_dir(&path).await.map_err(|error| {
+                SessionInboxError::Storage(format!(
+                    "create SessionInbox mailbox directory {}: {error}",
+                    path.display()
+                ))
+            })?;
+        }
         let (activation_generation, versioned) = Self::read_activation_watermark(&dir).await?;
         let limit = limit.min(self.limits.max_claim_batch);
         if limit == 0 {
@@ -7396,6 +7400,59 @@ mod tests {
                 .unwrap(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn legacy_claim_bootstraps_empty_mailbox_with_zero_limit() {
+        let (_temp, _sessions, inbox) = fixture(SessionInboxLimits::default()).await;
+        let dir = inbox.inbox_dir("session-1").await.unwrap();
+
+        assert!(inbox.claim("session-1", 0).await.unwrap().is_empty());
+
+        for queue in ["new", "cur", "corrupt"] {
+            assert!(dir.join(queue).symlink_metadata().unwrap().is_dir());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn legacy_claim_rejects_replaced_mailbox_directory_and_retries() {
+        for queue in ["new", "cur", "corrupt"] {
+            let (temp, _sessions, inbox) = fixture(SessionInboxLimits::default()).await;
+            let dir = inbox.inbox_dir("session-1").await.unwrap();
+            let mailbox_dir = dir.join(queue);
+            let retained_dir = dir.join("retained-mailbox-directory");
+            let unrelated = temp.path().join("unrelated");
+            tokio::fs::create_dir(&unrelated).await.unwrap();
+            assert!(inbox.claim("session-1", 0).await.unwrap().is_empty());
+
+            let intercepted = inbox.with_owned_filesystem_hook_for_test(Arc::new({
+                let mailbox_dir = mailbox_dir.clone();
+                let retained_dir = retained_dir.clone();
+                let unrelated = unrelated.clone();
+                move |event, path| {
+                    if event == "mkdir" && path == mailbox_dir {
+                        std::fs::rename(path, &retained_dir)?;
+                        std::os::unix::fs::symlink(&unrelated, path)?;
+                    }
+                    Ok(())
+                }
+            }));
+            let error = intercepted.claim("session-1", 0).await.unwrap_err();
+            assert!(
+                matches!(error, SessionInboxError::Storage(ref message)
+                    if message.contains("create SessionInbox mailbox directory")),
+                "{queue}: {error}"
+            );
+            assert!(unrelated.read_dir().unwrap().next().is_none());
+
+            tokio::fs::remove_file(&mailbox_dir).await.unwrap();
+            tokio::fs::rename(&retained_dir, &mailbox_dir)
+                .await
+                .unwrap();
+            assert!(inbox.claim("session-1", 0).await.unwrap().is_empty());
+            assert!(mailbox_dir.symlink_metadata().unwrap().is_dir());
+        }
     }
 
     #[cfg(unix)]
