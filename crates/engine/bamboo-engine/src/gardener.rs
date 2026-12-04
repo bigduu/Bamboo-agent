@@ -29,7 +29,8 @@ use bamboo_memory::auto_dream::{
     build_blob_split_prompt, build_dedup_prompt, parse_dedup_decision, parse_split_pieces,
 };
 use bamboo_memory::memory_store::{
-    BlobScanItem, DuplicateCluster, DurableMemoryStatus, MemoryScope, MemoryStore,
+    BlobScanItem, DuplicateCluster, DurableMemoryStatus, DurableMemoryType, MemoryScope,
+    MemoryStore,
 };
 
 use crate::auto_dream::{AutoDreamContext, MemoryMaintenanceAdmission};
@@ -316,6 +317,25 @@ async fn run_dedup_gardener_once_with_store(
     run_dedup_gardener_once_with_store_and_resolver(ctx, memory, None).await
 }
 
+fn dedup_type_fits_scope(scope: MemoryScope, kind: DurableMemoryType) -> bool {
+    kind != DurableMemoryType::Project
+        || matches!(scope, MemoryScope::Project | MemoryScope::Section)
+}
+
+fn log_dedup_run_result(result: &DedupGardenerRunResult, skipped_unscoped: usize) {
+    tracing::info!(
+        target: GARDENER_TRACING_TARGET,
+        event = "dedup_run_complete",
+        scanned = result.scanned,
+        clustered = result.clustered,
+        consolidated = result.consolidated,
+        superseded = result.superseded,
+        failed = result.failed,
+        skipped_unscoped,
+        "[dedup-gardener] run complete"
+    );
+}
+
 async fn run_dedup_gardener_once_with_store_and_resolver(
     ctx: &AutoDreamContext,
     memory: &MemoryStore,
@@ -334,22 +354,36 @@ async fn run_dedup_gardener_once_with_store_and_resolver(
     let targets = gardener_targets(memory, project_context_resolver).await;
 
     let mut result = DedupGardenerRunResult::default();
-    let mut worklist: Vec<(MemoryStore, Option<String>, DuplicateCluster)> = Vec::new();
-    for (scope, project_key, target_store) in &targets {
-        let report = target_store
-            .scan_duplicate_clusters(
-                *scope,
-                project_key.as_deref(),
-                min_score,
-                DEDUP_MAX_MEMBERS_PER_CLUSTER,
-                max_merges,
-            )
-            .await
-            .map_err(|error| format!("dedup scan failed: {error}"))?;
+    let mut skipped_unscoped = 0;
+    let mut worklist = Vec::new();
+    for (scope, project_key, target_store) in targets {
+        let (report, skipped) = match scope {
+            MemoryScope::Global => {
+                target_store
+                    .scan_global_duplicate_clusters(
+                        min_score,
+                        DEDUP_MAX_MEMBERS_PER_CLUSTER,
+                        max_merges,
+                    )
+                    .await
+            }
+            _ => target_store
+                .scan_duplicate_clusters(
+                    scope,
+                    project_key.as_deref(),
+                    min_score,
+                    DEDUP_MAX_MEMBERS_PER_CLUSTER,
+                    max_merges,
+                )
+                .await
+                .map(|report| (report, 0)),
+        }
+        .map_err(|error| format!("dedup scan failed: {error}"))?;
         result.scanned += report.scanned;
         result.clustered += report.clusters.len();
+        skipped_unscoped += skipped;
         for cluster in report.clusters {
-            worklist.push((target_store.clone(), project_key.clone(), cluster));
+            worklist.push((target_store.clone(), project_key.clone(), cluster, scope));
         }
     }
     worklist.sort_by(|left, right| {
@@ -364,6 +398,9 @@ async fn run_dedup_gardener_once_with_store_and_resolver(
 
     // Nothing to do → return WITHOUT resolving/calling the model. Idle = free.
     if worklist.is_empty() {
+        if skipped_unscoped > 0 {
+            log_dedup_run_result(&result, skipped_unscoped);
+        }
         return Ok(Some(result));
     }
 
@@ -381,7 +418,7 @@ async fn run_dedup_gardener_once_with_store_and_resolver(
         return Ok(None);
     };
 
-    for (target_store, project_key, cluster) in worklist {
+    for (target_store, project_key, cluster, scope) in worklist {
         let project_key = project_key.as_deref();
         // Re-fetch full bodies; drop members that vanished or were superseded since
         // the scan (e.g. by the blob pass) so we never consolidate a stale set.
@@ -392,13 +429,21 @@ async fn run_dedup_gardener_once_with_store_and_resolver(
                 .await
                 .map_err(|error| format!("dedup get failed: {error}"))?
             {
-                if doc.frontmatter.status == DurableMemoryStatus::Active {
-                    members.push((
-                        doc.frontmatter.id.clone(),
-                        doc.frontmatter.title.clone(),
-                        doc.body.clone(),
-                    ));
+                if doc.frontmatter.status != DurableMemoryStatus::Active
+                    || doc.frontmatter.scope != scope
+                    || doc.frontmatter.project_key.as_deref() != project_key
+                {
+                    continue;
                 }
+                if !dedup_type_fits_scope(scope, doc.frontmatter.r#type) {
+                    skipped_unscoped += 1;
+                    continue;
+                }
+                members.push((
+                    doc.frontmatter.id.clone(),
+                    doc.frontmatter.title.clone(),
+                    doc.body.clone(),
+                ));
             }
         }
         if members.len() < 2 {
@@ -426,7 +471,7 @@ async fn run_dedup_gardener_once_with_store_and_resolver(
             }
         };
 
-        let merged = match parse_dedup_decision(&raw) {
+        let mut merged = match parse_dedup_decision(&raw) {
             // `None` = model judged them distinct facts; leave them untouched.
             Ok(Some(piece)) => piece,
             Ok(None) => continue,
@@ -437,6 +482,14 @@ async fn run_dedup_gardener_once_with_store_and_resolver(
             }
         };
 
+        // Jiandu keeps the source scope and inherits the first source type
+        // when the merged piece omits it.
+        if merged
+            .r#type
+            .is_some_and(|kind| !dedup_type_fits_scope(scope, kind))
+        {
+            merged.r#type = None;
+        }
         let ids: Vec<String> = members.iter().map(|(id, _, _)| id.clone()).collect();
         match target_store
             .consolidate_memories(
@@ -460,16 +513,7 @@ async fn run_dedup_gardener_once_with_store_and_resolver(
         }
     }
 
-    tracing::info!(
-        target: GARDENER_TRACING_TARGET,
-        event = "dedup_run_complete",
-        scanned = result.scanned,
-        clustered = result.clustered,
-        consolidated = result.consolidated,
-        superseded = result.superseded,
-        failed = result.failed,
-        "[dedup-gardener] run complete"
-    );
+    log_dedup_run_result(&result, skipped_unscoped);
     Ok(Some(result))
 }
 
@@ -768,7 +812,6 @@ mod tests {
 
     use bamboo_agent_core::storage::Storage;
     use bamboo_llm::{LLMError, LLMStream, ProviderRegistry};
-    use bamboo_memory::memory_store::DurableMemoryType;
     use bamboo_storage::SessionStoreV2;
 
     fn config_with_memory(memory: bamboo_config::MemoryConfig) -> Config {
@@ -1137,8 +1180,59 @@ mod tests {
         );
     }
 
+    struct DedupProject(crate::project_context::ProjectDescriptor);
+
+    #[async_trait]
+    impl crate::project_context::ProjectContextSource for DedupProject {
+        async fn find_project(
+            &self,
+            id: &bamboo_domain::ProjectId,
+        ) -> Result<
+            Option<crate::project_context::ProjectDescriptor>,
+            crate::project_context::ProjectContextError,
+        > {
+            Ok((&self.0.id == id).then(|| self.0.clone()))
+        }
+
+        async fn list_projects(
+            &self,
+        ) -> Result<
+            Vec<crate::project_context::ProjectDescriptor>,
+            crate::project_context::ProjectContextError,
+        > {
+            Ok(vec![self.0.clone()])
+        }
+    }
+
     #[tokio::test]
     async fn dedup_gardener_consolidates_a_near_duplicate_pair() {
+        check_dedup_gardener_consolidates_pair(None, "reference", DurableMemoryType::Reference)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn dedup_gardener_preserves_global_scope_for_a_project_type_suggestion() {
+        check_dedup_gardener_consolidates_pair(None, "project", DurableMemoryType::Reference).await;
+    }
+
+    #[tokio::test]
+    async fn dedup_gardener_accepts_a_project_type_for_a_registered_project() {
+        let project = bamboo_domain::ProjectId::parse("release-project").unwrap();
+        check_dedup_gardener_consolidates_pair(
+            Some(project),
+            "project",
+            DurableMemoryType::Project,
+        )
+        .await;
+    }
+
+    async fn check_dedup_gardener_consolidates_pair(
+        project: Option<bamboo_domain::ProjectId>,
+        suggested_type: &str,
+        expected_type: DurableMemoryType,
+    ) {
+        use tracing::instrument::WithSubscriber;
+
         let temp = tempfile::tempdir().expect("tempdir");
         bamboo_config::paths::init_bamboo_dir(temp.path().to_path_buf());
 
@@ -1148,8 +1242,18 @@ mod tests {
                 .unwrap(),
         );
         let storage: Arc<dyn Storage> = session_store.clone();
-        let provider: Arc<dyn LLMProvider> = Arc::new(CannedProvider::new(vec![
-            "{\"same_fact\":true,\"merged\":{\"title\":\"Mobile release freeze is Tuesday\",\"type\":\"reference\",\"content\":\"Mobile release freeze begins Tuesday for the release cut.\",\"tags\":[\"release\"]}}".to_string(),
+        let provider = Arc::new(CannedProvider::new(vec![
+            serde_json::json!({
+                "same_fact": true,
+                "merged": {
+                    "title": "Mobile release freeze is Tuesday",
+                    "type": suggested_type,
+                    "content": "Mobile release freeze begins Tuesday for the release cut.",
+                    "tags": ["release"]
+                }
+            })
+            .to_string(),
+            r#"{"same_fact":false}"#.to_string(),
         ]));
         let config = Arc::new(RwLock::new(config_with_memory(
             bamboo_config::MemoryConfig {
@@ -1166,13 +1270,33 @@ mod tests {
             session_store: session_store.clone(),
             storage,
             memory: MemoryStore::new(temp.path().join("jiandu")),
-            provider,
+            provider: provider.clone(),
             config,
             provider_registry,
         };
 
-        // Seed two near-duplicate memories in the same bamboo home the gardener reads.
-        let memory = MemoryStore::new(temp.path().join("jiandu"));
+        let memory = ctx.memory.clone();
+        let resolver = project.as_ref().map(|id| {
+            crate::project_context::ProjectContextResolver::new(Arc::new(DedupProject(
+                crate::project_context::ProjectDescriptor {
+                    id: id.clone(),
+                    name: "Release project".to_string(),
+                    project_path: None,
+                    home: temp.path().to_path_buf(),
+                    workspace_bindings: Vec::new(),
+                    resources: bamboo_domain::ProjectResourceSummary {
+                        project_id: id.clone(),
+                        resource_revision: 0,
+                        resources: Vec::new(),
+                    },
+                },
+            )))
+        });
+        let (scope, target_store) = match &project {
+            Some(id) => (MemoryScope::Project, memory.for_project(id)),
+            None => (MemoryScope::Global, memory.clone()),
+        };
+        let project_key = project.as_ref().map(|id| id.as_str());
         let mut ids = Vec::new();
         for (title, content) in [
             (
@@ -1184,10 +1308,10 @@ mod tests {
                 "Mobile release freeze starts Tuesday for the release cut.",
             ),
         ] {
-            let doc = memory
+            let doc = target_store
                 .write_memory(
-                    MemoryScope::Global,
-                    None,
+                    scope,
+                    project_key,
                     DurableMemoryType::Reference,
                     title,
                     content,
@@ -1202,21 +1326,67 @@ mod tests {
             ids.push(doc.frontmatter.id);
         }
 
-        let result = run_dedup_gardener_once_with_store(&ctx, &memory)
-            .await
-            .unwrap()
-            .unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_test_writer()
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let result =
+            run_dedup_gardener_once_with_store_and_resolver(&ctx, &memory, resolver.as_ref())
+                .with_subscriber(subscriber)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(result.failed, 0, "{result:?}");
         assert_eq!(result.consolidated, 1);
         assert_eq!(result.superseded, 2);
 
         // Both originals are superseded by a new canonical memory.
         for id in &ids {
-            let source = memory.get_memory(id, None).await.unwrap().unwrap();
+            let source = target_store
+                .get_memory(id, project_key)
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(
                 source.frontmatter.status,
                 bamboo_memory::memory_store::DurableMemoryStatus::Superseded
             );
         }
+
+        let active: Vec<_> = target_store
+            .list_memory_documents(scope, project_key)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|doc| doc.frontmatter.status == DurableMemoryStatus::Active)
+            .collect();
+        assert_eq!(active.len(), 1);
+        let merged = &active[0].frontmatter;
+        assert_eq!(merged.scope, scope);
+        assert_eq!(merged.project_key.as_deref(), project_key);
+        assert_eq!(merged.r#type, expected_type);
+        assert_eq!(merged.relations.supersedes.len(), ids.len());
+        assert!(ids
+            .iter()
+            .all(|id| merged.relations.supersedes.contains(id)));
+
+        if project.is_some() {
+            assert!(memory
+                .list_memory_documents(MemoryScope::Global, None)
+                .await
+                .unwrap()
+                .is_empty());
+        }
+
+        let next =
+            run_dedup_gardener_once_with_store_and_resolver(&ctx, &memory, resolver.as_ref())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(next.clustered, 0);
+        assert_eq!(next.failed, 0);
+        assert_eq!(provider.responses.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
