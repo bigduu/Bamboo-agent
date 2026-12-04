@@ -80,7 +80,7 @@ pub(crate) fn validate_migration(snapshot: &Snapshot) -> Result<()> {
         .assignments
         .values()
         .any(|a| a.effects.values().any(|e| e.artifact.is_some()));
-    if files && !(3..=crate::submission_verification::SCHEMA).contains(&snapshot.schema) {
+    if files && !(3..=crate::submission_verification::OUTPUT_SCHEMA).contains(&snapshot.schema) {
         return Err(Error::AuthorityUnavailable(
             "unsupported file effect ledger schema".into(),
         ));
@@ -105,8 +105,12 @@ pub(crate) fn validate_migration(snapshot: &Snapshot) -> Result<()> {
         (None, 6) if !snapshot.sprint.is_empty() => {}
         (None, 7) => {}
         (None, 8) if snapshot.execution_budget.is_some() => {}
-        (None, crate::submission_verification::SCHEMA) => {}
-        (Some(r), 2..=crate::submission_verification::SCHEMA) => {
+        (
+            None,
+            crate::submission_verification::ARTIFACT_SCHEMA
+                ..=crate::submission_verification::OUTPUT_SCHEMA,
+        ) => {}
+        (Some(r), 2..=crate::submission_verification::OUTPUT_SCHEMA) => {
             let activation_seq = r
                 .retired_seq
                 .checked_add(1)

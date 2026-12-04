@@ -728,13 +728,38 @@ async fn actual_native_worker_writes_only_its_git_worktree_and_submits_managed_c
     ));
     let create=command(&f.client,&f.base,"code-create",json!([
         {"op":"create","temp_id":"w","kind":"work","parent":null,"depends_on":[],"contract":{"title":"Code fixture","objective":"Create and verify own answer-created.rs, preserve answer.rs, then submit exact code evidence.","constraints":["Never write the sibling repo or TicketStore"],"acceptance":["answer returns 42"],"user_acceptance_required":true,"allowed_tools":["Task","Read","Write"]}},
+        {"op":"set_artifact_verification","work_id":"w","expected_sha256":null,"required_new_files":["answer-created.rs"]},
         {"op":"ready","work_id":"w"}])).await;
     let created = post(&f.client, &f.base, "/tickets/update", &create).await;
     let work = created["ids"]["w"].as_str().unwrap();
     let start=command(&f.client,&f.base,"code-start",json!([{"op":"start","work_id":work,"temp_id":"a","workspace":{"repo":repo.canonicalize().unwrap(),"base_commit":base,"branch":"ticket-code","worktree":workspace,"write_roots":[workspace],"claims":[format!("worktree:{}",workspace.display())]}}])).await;
+    let inspect = json!({"ids":[work],"depth":0,"sections":["assignments","submissions"],"budget_bytes":65536,"fixed_commit":null});
+    std::fs::write(&file, "existing fixture output").unwrap();
+    let response = f
+        .client
+        .post(format!("{}/tickets/dispatch", f.base))
+        .json(&start)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 423);
+    assert!(response
+        .text()
+        .await
+        .unwrap()
+        .contains("Required new Work file answer-created.rs already exists"));
+    let denied = post(&f.client, &f.base, "/tickets/inspect", &inspect).await;
+    assert_eq!(denied["data"][0]["ticket"]["state"], "ready");
+    assert_eq!(denied["data"][0]["assignments"], json!([]));
+    assert_eq!(f.probe.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "existing fixture output"
+    );
+    std::fs::remove_file(&file).unwrap();
+
     let started = post(&f.client, &f.base, "/tickets/dispatch", &start).await;
     assert_eq!(started["errors"], json!([]), "{started}");
-    let inspect = json!({"ids":[work],"depth":0,"sections":["assignments","submissions"],"budget_bytes":65536,"fixed_commit":null});
     let view = tokio::time::timeout(Duration::from_secs(90), async {
         loop {
             let view = post(&f.client, &f.base, "/tickets/inspect", &inspect).await;
@@ -781,6 +806,11 @@ async fn actual_native_worker_writes_only_its_git_worktree_and_submits_managed_c
         "code-step"
     );
     let submission = &view["data"][0]["submissions"][0];
+    assert_eq!(submission["artifact_verification"]["status"], "passed");
+    assert_eq!(
+        submission["artifact_verification"]["required_new_files"],
+        json!(["answer-created.rs"])
+    );
     assert_eq!(submission["artifacts"].as_array().unwrap().len(), 2);
     assert_eq!(submission["effects"].as_object().unwrap().len(), 1);
     let artifacts = submission["artifacts"].as_array().unwrap();
@@ -805,9 +835,11 @@ async fn actual_native_worker_writes_only_its_git_worktree_and_submits_managed_c
     let accept=command(&f.client,&f.base,"code-accept",json!([{"op":"accept","work_id":work,"submission_id":submission["id"],"evidence":["Read exact managed code; own worktree changed and sibling unchanged"]}])).await;
     post(&f.client, &f.base, "/tickets/update", &accept).await;
     f.restart().await;
+    let restored = post(&f.client, &f.base, "/tickets/inspect", &inspect).await;
+    assert_eq!(restored["data"][0]["ticket"]["state"], "accepted");
     assert_eq!(
-        post(&f.client, &f.base, "/tickets/inspect", &inspect).await["data"][0]["ticket"]["state"],
-        "accepted"
+        restored["data"][0]["submissions"][0]["artifact_verification"],
+        submission["artifact_verification"]
     );
     assert_eq!(f.probe.calls.load(Ordering::SeqCst), completed_calls);
     f.finish().await;

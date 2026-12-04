@@ -120,24 +120,36 @@ required User acceptance cannot be bypassed.
 
 An owner can include the following operation in the existing Ticket update
 request for an idle Draft or Ready Work. Compute the digest from the expected
-artifact bytes. Use an explicit JSON null to clear the rule before dispatch.
+artifact bytes and list any new files the Assignment must deliver.
 
 ```json
-{"op":"set_artifact_verification","work_id":"work-id","expected_sha256":"<64 lowercase hexadecimal digits>"}
+{"op":"set_artifact_verification","work_id":"work-id","expected_sha256":"<64 lowercase hexadecimal digits>","required_new_files":["ledger.py"]}
 ```
 
-The Host checks that the exact current Submission includes the required managed
-artifact and that the corresponding Assignment has stopped. The Ticket ledger
-verifies the managed bytes when publishing the verdict. The Work inspect
-response includes `submission.artifact_verification` with `pending`, `passed`
-or `failed` status. A passed Submission awaits its normal acceptance decision.
+Set `expected_sha256` to null for a files-only rule, omit `required_new_files`
+for a digest-only rule, or send null and an empty list to clear the rule.
+`required_new_files` accepts up to 16 worktree-relative paths. Use a native
+Worker with `Write` authorization, prepare the parent directories, and select
+a worktree where each target is absent. For managed Root Work with `Task` or
+`Read`/`Task`, the digest rule can verify the final reply artifact. Dispatch
+checks declared paths before creating an Assignment or starting a Worker.
+When the list is present, it also limits the Worker's file writes to the
+declared paths. Publication performs an atomic create so a file that appears
+after dispatch is protected.
+
+Once that Assignment stops, the ledger verifies the current Submission for the
+required managed digest and the Host-recorded creation receipt and managed
+artifact for each declared path. The Work inspect response includes
+`submission.artifact_verification` with `pending`, `passed` or `failed` status
+and any missing paths. A passed Submission awaits its normal acceptance decision.
 
 The first failure returns the same Work to Ready and carries the reason into
-the next Assignment. A second failure for the same Work contract and digest
+the next Assignment. A second failure for the same Work contract and rule
 blocks the Work for an explicit review. A new attempt still uses normal Work
-dispatch and authorization. The verdict and Work transition share the existing
-Ticket commit, so replay or restart preserves the exact result. This check
-evaluates the artifact bytes locally. It has no Git or network dependency.
+dispatch and authorization. Use a fresh Assignment worktree if a previous
+attempt already created a declared file. The verdict and Work transition share
+the existing Ticket commit, so replay or restart preserves the result. The
+verifier uses the local ledger and managed artifacts.
 
 ## Explicit remaining work
 

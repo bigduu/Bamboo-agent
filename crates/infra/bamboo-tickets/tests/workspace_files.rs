@@ -24,6 +24,336 @@ fn fixture() -> Fixture {
     fixture_with_workspace("worker", &[])
 }
 
+fn output_guard_fixture() -> (Fixture, Authority, ExecutionWorkspace, String) {
+    let f = fixture();
+    let root = f._temp.path().join("declared-outputs");
+    fs::create_dir(&root).unwrap();
+    let root = root.canonicalize().unwrap().to_string_lossy().into_owned();
+    let workspace = ExecutionWorkspace {
+        worktree: root.clone(),
+        write_roots: vec![root.clone()],
+        claims: BTreeSet::from([format!("worktree:{root}")]),
+        ..f.workspace.clone()
+    };
+    let binding = f.service.published().unwrap().1.binding;
+    let owner = Authority::from_verified_host(
+        binding,
+        Principal::User {
+            user_id: "owner".into(),
+        },
+    );
+    let requirement = serde_json::from_value(serde_json::json!({
+        "op": "set_artifact_verification",
+        "work_id": "output-work",
+        "expected_sha256": content_hash(b"verified report"),
+        "required_new_files": ["ledger.py"]
+    }))
+    .unwrap();
+    let created = execute(
+        &f.service,
+        &owner,
+        "create-guarded-work",
+        vec![
+            Operation::Create {
+                temp_id: "output-work".into(),
+                kind: TicketKind::Work,
+                parent: None,
+                depends_on: BTreeSet::new(),
+                contract: Contract {
+                    title: "Managed output".into(),
+                    objective: "Create ledger.py and report the result".into(),
+                    constraints: vec![],
+                    acceptance: vec!["Managed code and report".into()],
+                    user_acceptance_required: true,
+                    allowed_tools: BTreeSet::from(["Task".into(), "Write".into()]),
+                },
+            },
+            requirement,
+            Operation::Ready {
+                work_id: "output-work".into(),
+            },
+        ],
+    )
+    .unwrap();
+    let id = created.ids["output-work"].clone();
+    (f, owner, workspace, id)
+}
+
+#[test]
+fn declared_new_output_collision_refuses_dispatch_before_an_assignment_exists() {
+    let (f, owner, workspace, work_id) = output_guard_fixture();
+    let existing = Path::new(&workspace.worktree).join("ledger.py");
+    fs::write(&existing, "keep the existing file").unwrap();
+    let before = f.service.published().unwrap().0;
+    let response = execute(
+        &f.service,
+        &owner,
+        "preflight-collision",
+        vec![Operation::Start {
+            work_id,
+            temp_id: "assignment".into(),
+            workspace: Some(workspace),
+        }],
+    );
+    assert!(
+        matches!(response, Err(Error::ResourceBlocked(ref detail)) if detail.contains("ledger.py")),
+        "{response:?}"
+    );
+    assert_eq!(f.service.published().unwrap().0, before);
+    assert_eq!(
+        fs::read_to_string(existing).unwrap(),
+        "keep the existing file"
+    );
+}
+
+fn start_output_work(
+    f: &Fixture,
+    owner: &Authority,
+    workspace: &ExecutionWorkspace,
+    work_id: &str,
+    attempt: &str,
+) -> (Authority, Authority, String, RuntimeReceipt) {
+    let assignment = execute(
+        &f.service,
+        owner,
+        &format!("start-{attempt}"),
+        vec![Operation::Start {
+            work_id: work_id.into(),
+            temp_id: "assignment".into(),
+            workspace: Some(workspace.clone()),
+        }],
+    )
+    .unwrap()
+    .ids["assignment"]
+        .clone();
+    let snapshot = f.service.published().unwrap().1;
+    let source = &snapshot.assignments[&assignment];
+    let receipt = RuntimeReceipt {
+        dispatch_key: source.dispatch_key.clone(),
+        spec_hash: snapshot.intents[&source.dispatch_key].spec_hash.clone(),
+        run_id: format!("run-{attempt}"),
+        session_id: format!("session-{attempt}"),
+    };
+    let runtime = Authority::from_verified_host(snapshot.binding.clone(), Principal::Runtime);
+    execute(
+        &f.service,
+        &runtime,
+        &format!("admit-{attempt}"),
+        vec![
+            Operation::Admitted {
+                assignment_id: assignment.clone(),
+                receipt: receipt.clone(),
+            },
+            Operation::Running {
+                assignment_id: assignment.clone(),
+            },
+        ],
+    )
+    .unwrap();
+    let worker = Authority::from_verified_host(
+        snapshot.binding,
+        Principal::Worker {
+            assignment_id: assignment.clone(),
+            generation: source.generation,
+            run_id: receipt.run_id.clone(),
+            session_id: receipt.session_id.clone(),
+        },
+    );
+    (worker, runtime, assignment, receipt)
+}
+
+#[test]
+fn verified_report_requires_the_exact_submission_to_include_the_declared_managed_write() {
+    let (f, owner, workspace, work_id) = output_guard_fixture();
+    let (worker, runtime, assignment, receipt) =
+        start_output_work(&f, &owner, &workspace, &work_id, "report-only");
+    let report = f
+        .service
+        .store_artifact(&runtime, b"verified report")
+        .unwrap();
+    let first = execute(
+        &f.service,
+        &worker,
+        "submit-report-only",
+        vec![Operation::Submit {
+            assignment_id: assignment.clone(),
+            temp_id: "submission".into(),
+            artifacts: vec![report.clone()],
+            evidence: vec!["claimed file creation".into()],
+        }],
+    )
+    .unwrap()
+    .ids["submission"]
+        .clone();
+    execute(
+        &f.service,
+        &runtime,
+        "stop-report-only",
+        vec![Operation::RuntimeStopped {
+            assignment_id: assignment,
+            receipt,
+            completed: true,
+        }],
+    )
+    .unwrap();
+    let rejected = f.service.published().unwrap().1;
+    assert_eq!(rejected.tickets[&work_id].state, WorkState::Ready);
+    let verification = rejected.submissions[&first]
+        .artifact_verification
+        .as_ref()
+        .unwrap();
+    assert_eq!(verification.status, ArtifactVerificationStatus::Failed);
+    assert_eq!(
+        verification.missing_new_files,
+        BTreeSet::from(["ledger.py".into()])
+    );
+
+    let (worker, runtime, assignment, receipt) =
+        start_output_work(&f, &owner, &workspace, &work_id, "verified-write");
+    let task_packet = f
+        .service
+        .child_context_packet(&worker, &assignment, 8192)
+        .unwrap();
+    assert!(task_packet.result_contract.contains("ledger.py"));
+    let root = Path::new(&workspace.worktree);
+    let before = f.service.published().unwrap().0;
+    assert!(matches!(
+        f.service.workspace_file(
+            &worker,
+            "wrong-path",
+            &write(&root.join("other.py"), "ignored", None)
+        ),
+        Err(Error::ScopeDenied(_))
+    ));
+    assert_eq!(f.service.published().unwrap().0, before);
+    assert!(!root.join("other.py").exists());
+    let created = f
+        .service
+        .workspace_file(
+            &worker,
+            "declared-write",
+            &write(&root.join("ledger.py"), "managed code", None),
+        )
+        .unwrap()
+        .artifact
+        .unwrap();
+    let second = execute(
+        &f.service,
+        &worker,
+        "submit-verified-write",
+        vec![Operation::Submit {
+            assignment_id: assignment.clone(),
+            temp_id: "submission".into(),
+            artifacts: vec![report, created.clone()],
+            evidence: vec!["managed code and report".into()],
+        }],
+    )
+    .unwrap()
+    .ids["submission"]
+        .clone();
+    assert_eq!(
+        f.service.published().unwrap().1.submissions[&second]
+            .artifact_verification
+            .as_ref()
+            .unwrap()
+            .status,
+        ArtifactVerificationStatus::Pending
+    );
+    execute(
+        &f.service,
+        &runtime,
+        "stop-verified-write",
+        vec![Operation::RuntimeStopped {
+            assignment_id: assignment,
+            receipt,
+            completed: true,
+        }],
+    )
+    .unwrap();
+    let verified = f.service.published().unwrap().1;
+    assert_eq!(verified.tickets[&work_id].state, WorkState::Submitted);
+    let verification = verified.submissions[&second]
+        .artifact_verification
+        .as_ref()
+        .unwrap();
+    assert_eq!(verification.status, ArtifactVerificationStatus::Passed);
+    assert!(verification.missing_new_files.is_empty());
+    assert_eq!(
+        f.service.read_artifact(&owner, &created, 1024).unwrap(),
+        b"managed code"
+    );
+    execute(
+        &f.service,
+        &owner,
+        "accept-verified-write",
+        vec![Operation::Accept {
+            work_id,
+            submission_id: second,
+            evidence: vec!["reviewed the exact managed file".into()],
+        }],
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_file_receipt_without_the_corresponding_submission_artifact_is_insufficient() {
+    let (f, owner, workspace, work_id) = output_guard_fixture();
+    let (worker, runtime, assignment, receipt) =
+        start_output_work(&f, &owner, &workspace, &work_id, "omitted-file");
+    let root = Path::new(&workspace.worktree);
+    f.service
+        .workspace_file(
+            &worker,
+            "real-write",
+            &write(&root.join("ledger.py"), "file omitted from result", None),
+        )
+        .unwrap();
+    let report = f
+        .service
+        .store_artifact(&runtime, b"verified report")
+        .unwrap();
+    let submission = execute(
+        &f.service,
+        &worker,
+        "submit-without-file",
+        vec![Operation::Submit {
+            assignment_id: assignment.clone(),
+            temp_id: "submission".into(),
+            artifacts: vec![report],
+            evidence: vec!["only report".into()],
+        }],
+    )
+    .unwrap()
+    .ids["submission"]
+        .clone();
+    execute(
+        &f.service,
+        &runtime,
+        "stop-without-file",
+        vec![Operation::RuntimeStopped {
+            assignment_id: assignment,
+            receipt,
+            completed: true,
+        }],
+    )
+    .unwrap();
+    let snapshot = f.service.published().unwrap().1;
+    assert_eq!(snapshot.tickets[&work_id].state, WorkState::Ready);
+    let verification = snapshot.submissions[&submission]
+        .artifact_verification
+        .as_ref()
+        .unwrap();
+    assert_eq!(verification.status, ArtifactVerificationStatus::Failed);
+    assert_eq!(
+        verification.missing_new_files,
+        BTreeSet::from(["ledger.py".into()])
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("ledger.py")).unwrap(),
+        "file omitted from result"
+    );
+}
+
 #[test]
 fn required_input_preflight_uses_the_worktree_read_boundary() {
     let f = fixture();

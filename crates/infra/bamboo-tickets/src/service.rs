@@ -806,11 +806,13 @@ fn apply(
         SetArtifactVerification {
             work_id,
             expected_sha256,
+            required_new_files,
         } => crate::submission_verification::configure(
             snapshot,
             authority,
             &resolve(work_id, ids),
             expected_sha256.as_deref(),
+            required_new_files,
         )?,
         SetDraftBrief { work_id, brief } => {
             authority.supervisor()?;
@@ -887,6 +889,7 @@ fn apply(
                     contract: contract.clone(),
                     draft_brief: None,
                     expected_artifact_sha256: None,
+                    required_new_files: Default::default(),
                     priority: Default::default(),
                     expected_completion_at: None,
                     state: WorkState::Draft,
@@ -1560,16 +1563,9 @@ fn apply(
             let stale = current_attempt(snapshot, &a).is_err()
                 || work.state == WorkState::Blocked
                 || dependencies(snapshot, work).ok().as_ref() != Some(&a.dependency_inputs);
-            let artifact_verification = if stale {
-                None
-            } else {
-                work.expected_artifact_sha256.as_ref().map(|sha256| {
-                    SubmissionArtifactVerification {
-                        expected_sha256: sha256.clone(),
-                        status: ArtifactVerificationStatus::Pending,
-                    }
-                })
-            };
+            let artifact_verification = (!stale)
+                .then(|| crate::submission_verification::pending(work))
+                .flatten();
             let id = allocate(temp_id, ids)?;
             snapshot.submissions.insert(
                 id.clone(),
@@ -2055,7 +2051,7 @@ fn apply(
             }
             let id = allocate(temp_id, ids)?;
             snapshot.tickets.insert(id.clone(), Ticket { id, scope_id: snapshot.binding.scope_id.clone(), kind: TicketKind::Work,
-                parent: None, depends_on: BTreeSet::new(), record_revision: 1, contract_revision: 1, generation: 0, contract: contract.clone(), draft_brief: None, expected_artifact_sha256: None, priority: Default::default(), expected_completion_at: None,
+                parent: None, depends_on: BTreeSet::new(), record_revision: 1, contract_revision: 1, generation: 0, contract: contract.clone(), draft_brief: None, expected_artifact_sha256: None, required_new_files: Default::default(), priority: Default::default(), expected_completion_at: None,
                 state: WorkState::Blocked, blocked: Some(BlockReason { reason: "imported legacy task requires explicit review; no runtime ownership transferred".into(), resume_state: WorkState::Submitted }),
                 paused: false, archived: false, active_assignment: None, current_submission: None, accepted_submission: None, updated_seq: seq, import_source: Some(source.clone()) });
             snapshot.graph_revision += 1;
@@ -2141,6 +2137,11 @@ pub(crate) fn validate_new_assignment_contexts(
         !before.assignments.contains_key(&a.id)
             && next.tickets[&a.work_id].active_assignment.as_deref() == Some(a.id.as_str())
     }) {
+        crate::submission_verification::verify_output_paths(
+            store,
+            &next.tickets[&assignment.work_id],
+            assignment,
+        )?;
         let packet = crate::query::build_context_packet(
             next,
             assignment,

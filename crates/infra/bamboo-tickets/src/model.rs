@@ -75,6 +75,9 @@ pub struct Ticket {
     /// Explicit owner requirement for one managed artifact in each new submission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_artifact_sha256: Option<String>,
+    /// Owner-declared paths that this Assignment may create and must deliver.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub required_new_files: BTreeSet<String>,
     /// User planning metadata; medium is the legacy default, not a runtime grant.
     #[serde(default, skip_serializing_if = "crate::planning::is_default_priority")]
     pub priority: bamboo_domain::TaskPriority,
@@ -237,7 +240,12 @@ pub enum ArtifactVerificationStatus {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubmissionArtifactVerification {
-    pub expected_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub required_new_files: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub missing_new_files: BTreeSet<String>,
     pub status: ArtifactVerificationStatus,
 }
 
@@ -645,6 +653,8 @@ pub enum Operation {
     SetArtifactVerification {
         work_id: String,
         expected_sha256: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        required_new_files: BTreeSet<String>,
     },
     Create {
         temp_id: String,

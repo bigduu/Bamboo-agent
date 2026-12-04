@@ -546,6 +546,7 @@ fn artifact_check_resumes_after_restart_and_rework_keeps_exact_submission_identi
     let rule = Operation::SetArtifactVerification {
         work_id: work.clone(),
         expected_sha256: Some(expected.clone()),
+        required_new_files: Default::default(),
     };
     assert!(matches!(
         service.execute(
@@ -678,6 +679,7 @@ fn unmanaged_hash_claims_fail_and_repeated_failures_stop_automatic_rework() {
         vec![Operation::SetArtifactVerification {
             work_id: work.clone(),
             expected_sha256: Some(claimed.sha256.clone()),
+            required_new_files: Default::default(),
         }],
     );
 

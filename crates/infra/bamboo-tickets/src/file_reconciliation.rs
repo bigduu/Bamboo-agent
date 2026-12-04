@@ -57,7 +57,7 @@ fn verified_offline(store: &crate::store::FileStore) -> bool {
             if reason == "offline inspection; no runtime permission")
 }
 
-fn write_intent(assignment: &Assignment, effect_id: &str) -> Result<FileOperation> {
+pub(crate) fn write_intent(assignment: &Assignment, effect_id: &str) -> Result<FileOperation> {
     if assignment.workspace.is_none() {
         return Err(Error::InvalidTransition(
             "file intent lacks an isolated workspace".into(),
