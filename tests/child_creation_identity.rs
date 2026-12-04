@@ -118,6 +118,7 @@ async fn host_run(
             .collect(),
         activation_run_id: Some(run_id.clone()),
         execution_epoch: epoch,
+        forwarded_idle_drafts: false,
         initial_session_messages: envelope
             .into_iter()
             .map(|envelope| SessionMessageDelivery {

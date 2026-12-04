@@ -331,6 +331,7 @@ impl BrokerChildLink {
                         messages: Vec::new(),
                         activation_run_id: spec.activation_run_id.clone(),
                         execution_epoch: spec.execution_epoch,
+                        forwarded_idle_drafts: false,
                         initial_session_messages: Vec::new(),
                         secrets: Default::default(),
                     });
@@ -564,10 +565,12 @@ impl BrokerChildLink {
                     let object = msg.body.as_object().ok_or_else(|| {
                         BrokerError::Protocol("invalid canonical SubAgent request".into())
                     })?;
-                    if object
-                        .keys()
-                        .any(|key| key != "id" && key != "tool_call_id" && key != "args")
-                    {
+                    if object.keys().any(|key| {
+                        key != "id"
+                            && key != "tool_call_id"
+                            && key != "args"
+                            && key != "assistant_message_id"
+                    }) {
                         return Err(BrokerError::Protocol(
                             "invalid canonical SubAgent request".into(),
                         ));
@@ -594,10 +597,19 @@ impl BrokerChildLink {
                         .ok_or_else(|| {
                             BrokerError::Protocol("invalid canonical SubAgent request".into())
                         })?;
+                    let assistant_message_id = object
+                        .get("assistant_message_id")
+                        .cloned()
+                        .map(serde_json::from_value)
+                        .transpose()
+                        .map_err(|_| {
+                            BrokerError::Protocol("invalid canonical SubAgent assistant id".into())
+                        })?;
                     Some(ChildFrame::SubAgentRequest {
                         id,
                         tool_call_id,
                         args,
+                        assistant_message_id,
                     })
                 }
                 InboxKind::Outcome => {
@@ -1016,6 +1028,7 @@ mod tests {
             messages: vec![],
             activation_run_id: None,
             execution_epoch: 1,
+            forwarded_idle_drafts: false,
             initial_session_messages: Vec::new(),
             secrets: Default::default(),
         }))
@@ -1204,6 +1217,7 @@ mod tests {
             messages: vec![],
             activation_run_id: None,
             execution_epoch: 0,
+            forwarded_idle_drafts: false,
             initial_session_messages: Vec::new(),
             secrets: Default::default(),
         }))
@@ -1259,6 +1273,7 @@ mod tests {
             messages: vec![],
             activation_run_id: None,
             execution_epoch: 0,
+            forwarded_idle_drafts: false,
             initial_session_messages: Vec::new(),
             secrets: Default::default(),
         }))
@@ -1316,6 +1331,7 @@ mod tests {
             messages: vec![],
             activation_run_id: None,
             execution_epoch: 0,
+            forwarded_idle_drafts: false,
             initial_session_messages: Vec::new(),
             secrets: Default::default(),
         }))

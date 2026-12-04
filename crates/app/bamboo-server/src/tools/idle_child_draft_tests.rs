@@ -93,6 +93,22 @@ impl DraftInvocation {
             assistant_id: assistant_id.into(),
         }
     }
+
+    fn with_forwarded_args(mut self, parent: &Session, args: &Value) -> Self {
+        let assistant = parent
+            .messages
+            .iter()
+            .find(|message| message.id == self.assistant_id)
+            .unwrap();
+        let mut call = assistant.tool_calls.as_ref().unwrap()[0].clone();
+        call.function.arguments = args.to_string();
+        self.call_batch = AssistantToolCallBatch::from_forwarded_checkpoint(
+            parent,
+            &bamboo_domain::SessionMessageId::parse(&assistant.id).unwrap(),
+            call,
+        );
+        self
+    }
 }
 
 fn resolve_subagent(reference: &str) -> Option<String> {
@@ -110,6 +126,19 @@ impl DraftFixture {
 
     async fn resident() -> Self {
         Self::setup(false, Some("review-worker")).await
+    }
+
+    async fn forwarded() -> Self {
+        let mut fixture = Self::nested().await;
+        let parent = fixture
+            .harness
+            .storage
+            .load_session(fixture.ctx.ctx.session_id().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        fixture.ctx = fixture.ctx.with_forwarded_args(&parent, &fixture.args);
+        fixture
     }
 
     async fn setup(nested: bool, resident_name: Option<&str>) -> Self {
@@ -261,6 +290,38 @@ async fn idle_child_draft_exact_retry_reuses_durable_child() {
 #[tokio::test]
 async fn nested_idle_child_draft_exact_retry_reuses_durable_child() {
     assert_idle_child_draft_exact_retry(DraftFixture::nested().await).await;
+}
+
+#[tokio::test]
+async fn forwarded_idle_child_draft_exact_retry_reuses_durable_child() {
+    assert_idle_child_draft_exact_retry(DraftFixture::forwarded().await).await;
+}
+
+#[tokio::test]
+async fn forwarded_idle_child_draft_changed_arguments_conflict_with_durable_receipt() {
+    let fixture = DraftFixture::forwarded().await;
+    let first = invoke(fixture.tool(), fixture.args.clone(), fixture.ctx.clone())
+        .await
+        .unwrap();
+    assert_eq!(first["child_session_id"], fixture.child_id);
+    let before = tokio::fs::read(&fixture.main).await.unwrap();
+
+    let (tool, store) = fixture.reopen().await;
+    let parent = store
+        .load_session(fixture.ctx.ctx.session_id().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut changed = fixture.args.clone();
+    changed["prompt"] = json!("Replace the published draft");
+    // The Host reconstructs the batch from this forwarded payload. The
+    // published receipt must detect the mismatch on its own.
+    let changed_call = fixture.ctx.with_forwarded_args(&parent, &changed);
+    let error = invoke(tool, changed, changed_call).await.unwrap_err();
+    assert!(
+        matches!(error, ToolError::InvalidArguments(message) if message.contains("existing child or different input"))
+    );
+    assert_eq!(tokio::fs::read(&fixture.main).await.unwrap(), before);
 }
 
 #[tokio::test]
@@ -432,6 +493,11 @@ async fn nested_idle_child_draft_cancel_before_publication_discards_stage() {
 }
 
 #[tokio::test]
+async fn forwarded_idle_child_draft_cancel_before_publication_discards_stage() {
+    assert_idle_child_draft_cancel_before_publication(DraftFixture::forwarded().await).await;
+}
+
+#[tokio::test]
 async fn resident_idle_child_draft_cancel_before_publication_discards_stage() {
     assert_idle_child_draft_cancel_before_publication(DraftFixture::resident().await).await;
 }
@@ -498,6 +564,11 @@ async fn idle_child_draft_cancel_after_publication_retains_birth() {
 #[tokio::test]
 async fn nested_idle_child_draft_cancel_after_publication_retains_birth() {
     assert_idle_child_draft_cancel_after_publication(DraftFixture::nested().await).await;
+}
+
+#[tokio::test]
+async fn forwarded_idle_child_draft_cancel_after_publication_retains_birth() {
+    assert_idle_child_draft_cancel_after_publication(DraftFixture::forwarded().await).await;
 }
 
 #[tokio::test]
