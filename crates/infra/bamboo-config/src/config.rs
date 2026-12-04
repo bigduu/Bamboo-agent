@@ -828,10 +828,13 @@ pub struct SubagentsConfig {
     /// bound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_concurrent: Option<usize>,
-    /// Optional live admission cap for native Child runs in one Root tree.
-    /// Reservations include queued runs and remain held through publication.
+    /// Optional cap on live Child activation leases in one Root tree.
+    /// Reservations count from before execution starts until termination or expiry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_admitted_per_root: Option<std::num::NonZeroU32>,
+    /// Optional cap on the retained Child sessions in one Root tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_descendants_per_root: Option<std::num::NonZeroU32>,
     /// Total time limit in seconds for a local Child run. Defaults to 3600.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_total_secs: Option<std::num::NonZeroU32>,

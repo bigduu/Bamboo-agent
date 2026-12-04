@@ -737,8 +737,15 @@ impl AgentBuilder {
         };
 
         // 2/3. Storage + persistence + attachment reader.
+        let root_child_budget = {
+            let config = assembled_config.read().await;
+            bamboo_storage::RootChildBudget {
+                max_descendants: config.subagents().max_descendants_per_root,
+                max_active: config.subagents().max_admitted_per_root,
+            }
+        };
         let store = Arc::new(
-            SessionStoreV2::new(data_dir.clone())
+            SessionStoreV2::new_with_root_child_budget(data_dir.clone(), root_child_budget)
                 .await
                 .map_err(|e| SdkError::StoreInit(e.to_string()))?,
         );

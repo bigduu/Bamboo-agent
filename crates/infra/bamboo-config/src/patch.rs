@@ -2406,13 +2406,16 @@ mod tests {
     }
 
     #[test]
-    fn native_root_admission_limit_is_optional_positive_and_clearable() {
+    fn root_child_limits_are_optional_positive_and_clearable() {
         let mut current = Config::default();
         current.subagents.max_concurrent = Some(4);
         assert_eq!(current.subagents.max_admitted_per_root, None);
+        assert_eq!(current.subagents.max_descendants_per_root, None);
 
-        let configured =
-            merge_and_deserialize(&current, json!({"subagents": {"max_admitted_per_root": 2}}));
+        let configured = merge_and_deserialize(
+            &current,
+            json!({"subagents": {"max_admitted_per_root": 2, "max_descendants_per_root": 5}}),
+        );
         assert_eq!(
             configured
                 .subagents
@@ -2421,15 +2424,27 @@ mod tests {
             Some(2)
         );
         assert_eq!(configured.subagents.max_concurrent, Some(4));
+        assert_eq!(
+            configured
+                .subagents
+                .max_descendants_per_root
+                .map(|limit| limit.get()),
+            Some(5)
+        );
 
         let cleared = merge_and_deserialize(
             &configured,
-            json!({"subagents": {"max_admitted_per_root": null}}),
+            json!({"subagents": {"max_admitted_per_root": null, "max_descendants_per_root": null}}),
         );
         assert_eq!(cleared.subagents.max_admitted_per_root, None);
+        assert_eq!(cleared.subagents.max_descendants_per_root, None);
         assert_eq!(cleared.subagents.max_concurrent, Some(4));
         assert!(serde_json::from_value::<crate::SubagentsConfig>(
             json!({"max_admitted_per_root": 0})
+        )
+        .is_err());
+        assert!(serde_json::from_value::<crate::SubagentsConfig>(
+            json!({"max_descendants_per_root": 0})
         )
         .is_err());
     }
