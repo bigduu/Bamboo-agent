@@ -29,8 +29,7 @@ use bamboo_memory::auto_dream::{
     build_blob_split_prompt, build_dedup_prompt, parse_dedup_decision, parse_split_pieces,
 };
 use bamboo_memory::memory_store::{
-    BlobScanItem, DuplicateCluster, DurableMemoryStatus, DurableMemoryType, MemoryScope,
-    MemoryStore,
+    BlobScanItem, DurableMemoryStatus, DurableMemoryType, MemoryScope, MemoryStore,
 };
 
 use crate::auto_dream::{AutoDreamContext, MemoryMaintenanceAdmission};
