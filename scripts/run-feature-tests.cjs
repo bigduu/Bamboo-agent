@@ -401,7 +401,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // The cancellation fixture remains in the default Engine/packages-3 suite.
 // #1272 covers Root Child quotas in Storage/packages-0, Engine/packages-3,
 // and the existing remote broker fixture in agent-tests-2.
-const FEATURE_SOURCE_SHA256 = "35495606cea3009a6b1abd3633a11ef9f65a24243fe4b43a77b1a4ee5ba90f81";
+// #3561 exercises nested idle Child publication in server-other and Root
+// quota and retry behavior in Storage/packages-0.
+const FEATURE_SOURCE_SHA256 = "6b85a8bb19e6cf65099801c4a2464e9545defa1ff9ed3c8512069c92e22537d8";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

@@ -783,7 +783,7 @@ impl Tool for SubAgentTool {
             ctx.session_id()
                 .filter(|id| {
                     ctx.executing_caller_for(id)
-                        .is_some_and(|caller| caller.is_ordinary_root())
+                        .is_some_and(bamboo_domain::IdleChildDraftCall::supports_parent)
                 })
                 .and_then(|id| {
                     bamboo_agent_core::tools::context::assistant_tool_call_for_dispatch(

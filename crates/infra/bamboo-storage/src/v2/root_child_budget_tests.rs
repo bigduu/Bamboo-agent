@@ -44,17 +44,17 @@ async fn nested_and_draft_births_share_retained_capacity_across_independent_stor
         .await?
         .expect("the first Child can be admitted");
 
-    let nested = Session::new_child_of("nested", &parent, MODEL, "nested");
-    let call = IdleChildDraftCall::new(&root, "assistant", "draft-two", &serde_json::json!({}))?;
-    let sibling = Session::new_child_of(call.child_id(), &root, MODEL, "sibling");
+    let call = IdleChildDraftCall::new(&parent, "assistant", "draft-two", &serde_json::json!({}))?;
+    let nested = Session::new_child_of(call.child_id(), &parent, MODEL, "nested");
+    let sibling = Session::new_child_of("sibling", &root, MODEL, "sibling");
     let draft_gate = AdmissionGate::default();
     let (ordinary, draft) = tokio::join!(
-        first.save_session(&nested),
-        second.commit_or_read_idle_child_draft(&call, Some(&sibling), &draft_gate),
+        first.save_session(&sibling),
+        second.commit_or_read_idle_child_draft(&call, Some(&nested), &draft_gate),
     );
     let (winner, refused, error) = match (ordinary, draft) {
-        (Ok(()), Err(error)) => (&nested, &sibling, error),
-        (Err(error), Ok(Some(_))) => (&sibling, &nested, error),
+        (Ok(()), Err(error)) => (&sibling, &nested, error),
+        (Err(error), Ok(Some(_))) => (&nested, &sibling, error),
         other => panic!("exactly one new Child may be admitted: {other:?}"),
     };
     assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
@@ -83,13 +83,80 @@ async fn nested_and_draft_births_share_retained_capacity_across_independent_stor
         parent.created_at
     );
     let saved_winner = reopened.load_session(&winner.id).await?.unwrap();
+    if winner.id == nested.id {
+        assert_eq!(
+            reopened
+                .commit_or_read_idle_child_draft(&call, None, &AdmissionGate::default())
+                .await?
+                .unwrap()
+                .created_at,
+            saved_winner.created_at
+        );
+    }
     reopened.save_session(&saved_winner).await?;
     assert_eq!(
         reopened.save_session(refused).await.unwrap_err().kind(),
         io::ErrorKind::WouldBlock
     );
     assert!(reopened.delete_session(&winner.id).await?);
-    reopened.save_session(refused).await?;
+    if refused.id == nested.id {
+        let committed = reopened
+            .commit_or_read_idle_child_draft(&call, Some(&nested), &AdmissionGate::default())
+            .await?
+            .expect("the nested draft can use the released Root slot");
+        assert_eq!(committed.created_at, nested.created_at);
+    } else {
+        reopened.save_session(refused).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn nested_idle_child_draft_rejects_deleted_ancestor() -> io::Result<()> {
+    let home = tempfile::tempdir()?;
+    let store = SessionStoreV2::new(home.path().into()).await?;
+    let root = Session::new("tree", MODEL);
+    let middle = Session::new_child_of("middle", &root, MODEL, "middle");
+    let parent = Session::new_child_of("parent", &middle, MODEL, "parent");
+    for session in [&root, &middle, &parent] {
+        store.save_session(session).await?;
+    }
+    let existing_call =
+        IdleChildDraftCall::new(&parent, "assistant", "committed", &serde_json::json!({}))?;
+    let existing = Session::new_child_of(existing_call.child_id(), &parent, MODEL, "committed");
+    store
+        .commit_or_read_idle_child_draft(&existing_call, Some(&existing), &AdmissionGate::default())
+        .await?
+        .expect("valid ancestry can publish a nested draft");
+    let call = IdleChildDraftCall::new(&parent, "assistant", "draft", &serde_json::json!({}))?;
+    let draft = Session::new_child_of(call.child_id(), &parent, MODEL, "draft");
+
+    let peer = SessionStoreV2::new(home.path().into()).await?;
+    assert!(peer.delete_session(&middle.id).await?);
+    assert!(peer.load_session(&parent.id).await?.is_some());
+    let replay_error = store
+        .commit_or_read_idle_child_draft(&existing_call, None, &AdmissionGate::default())
+        .await
+        .unwrap_err();
+    assert!(
+        replay_error.to_string().contains("parent lineage changed"),
+        "{replay_error}"
+    );
+    assert!(peer.load_session(&existing.id).await?.is_some());
+    let error = store
+        .commit_or_read_idle_child_draft(&call, Some(&draft), &AdmissionGate::default())
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("parent lineage changed"),
+        "{error}"
+    );
+    assert!(peer.load_session(&draft.id).await?.is_none());
+    assert!(!home
+        .path()
+        .join("sessions/tree/children")
+        .join(&draft.id)
+        .exists());
     Ok(())
 }
 

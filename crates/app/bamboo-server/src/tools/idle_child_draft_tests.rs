@@ -24,11 +24,19 @@ struct DraftInvocation {
 
 impl DraftInvocation {
     async fn checkpoint(harness: &TestHarness, args: &Value) -> (Self, String) {
-        Self::checkpoint_call(harness, args, "SubAgent", args.to_string()).await
+        Self::checkpoint_call(
+            harness,
+            &harness.parent_session_id,
+            args,
+            "SubAgent",
+            args.to_string(),
+        )
+        .await
     }
 
     async fn checkpoint_call(
         harness: &TestHarness,
+        parent_id: &str,
         args: &Value,
         name: &str,
         arguments: String,
@@ -36,7 +44,7 @@ impl DraftInvocation {
         let id = "gemini_0";
         let mut parent = harness
             .storage
-            .load_session(&harness.parent_session_id)
+            .load_session(parent_id)
             .await
             .unwrap()
             .unwrap();
@@ -67,18 +75,18 @@ impl DraftInvocation {
         )
     }
 
-    async fn from_disk(store: &SessionStoreV2, root_id: &str, assistant_id: &str) -> Self {
-        let mut root = store.load_session(root_id).await.unwrap().unwrap();
-        let index = root
+    async fn from_disk(store: &SessionStoreV2, parent_id: &str, assistant_id: &str) -> Self {
+        let mut parent = store.load_session(parent_id).await.unwrap().unwrap();
+        let index = parent
             .messages
             .iter()
             .position(|message| message.id == assistant_id)
             .unwrap();
-        root.messages.truncate(index + 1);
-        let calls = root.messages[index].tool_calls.as_deref().unwrap();
-        let call_batch = AssistantToolCallBatch::capture(&root, calls, resolve_subagent).unwrap();
-        let mut ctx = subagent_test_ctx(&root.id, &calls[0].id);
-        ctx.executing_caller = Some(Arc::new((&root).into()));
+        parent.messages.truncate(index + 1);
+        let calls = parent.messages[index].tool_calls.as_deref().unwrap();
+        let call_batch = AssistantToolCallBatch::capture(&parent, calls, resolve_subagent).unwrap();
+        let mut ctx = subagent_test_ctx(&parent.id, &calls[0].id);
+        ctx.executing_caller = Some(Arc::new((&parent).into()));
         Self {
             ctx,
             call_batch,
@@ -93,7 +101,30 @@ fn resolve_subagent(reference: &str) -> Option<String> {
 
 impl DraftFixture {
     async fn new() -> Self {
+        Self::setup(false).await
+    }
+
+    async fn nested() -> Self {
+        Self::setup(true).await
+    }
+
+    async fn setup(nested: bool) -> Self {
         let harness = build_test_harness_with_storage(None, None, true).await;
+        let root_id = &harness.parent_session_id;
+        let parent_id = if nested {
+            let root = harness
+                .storage
+                .load_session(root_id)
+                .await
+                .unwrap()
+                .unwrap();
+            let parent =
+                Session::new_child_of("draft-parent", &root, &root.model, "Delegate an idle draft");
+            harness.storage.save_session(&parent).await.unwrap();
+            parent.id
+        } else {
+            root_id.clone()
+        };
         let args = json!({
             "action": "create",
             "title": "Review",
@@ -103,12 +134,19 @@ impl DraftFixture {
             "auto_run": false,
             "wait": true
         });
-        let (ctx, child_id) = DraftInvocation::checkpoint(&harness, &args).await;
+        let (ctx, child_id) = DraftInvocation::checkpoint_call(
+            &harness,
+            &parent_id,
+            &args,
+            "SubAgent",
+            args.to_string(),
+        )
+        .await;
         let main = harness
             .adapter
             .session_store
             .sessions_root_dir()
-            .join(&harness.parent_session_id)
+            .join(root_id)
             .join("children")
             .join(&child_id)
             .join("session.json");
@@ -171,10 +209,11 @@ impl DraftFixture {
     }
 
     async fn assert_parent_did_not_wait(&self) {
+        let parent_id = self.ctx.ctx.session_id().unwrap();
         let parent = self
             .harness
             .storage
-            .load_session(&self.harness.parent_session_id)
+            .load_session(parent_id)
             .await
             .unwrap()
             .unwrap();
@@ -208,7 +247,15 @@ async fn invoke(
 
 #[tokio::test]
 async fn idle_child_draft_exact_retry_reuses_durable_child() {
-    let fixture = DraftFixture::new().await;
+    assert_idle_child_draft_exact_retry(DraftFixture::new().await).await;
+}
+
+#[tokio::test]
+async fn nested_idle_child_draft_exact_retry_reuses_durable_child() {
+    assert_idle_child_draft_exact_retry(DraftFixture::nested().await).await;
+}
+
+async fn assert_idle_child_draft_exact_retry(fixture: DraftFixture) {
     let (other_tool, other_store) = fixture.reopen().await;
     let (first, concurrent) = tokio::join!(
         invoke(fixture.tool(), fixture.args.clone(), fixture.ctx.clone()),
@@ -223,8 +270,19 @@ async fn idle_child_draft_exact_retry_reuses_durable_child() {
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(
+        initial.parent_session_id.as_deref(),
+        fixture.ctx.ctx.session_id()
+    );
+    assert_eq!(initial.root_session_id, fixture.harness.parent_session_id);
     let (tool, reopened) = fixture.reopen().await;
-    let receipt = invoke(tool.clone(), fixture.args.clone(), fixture.ctx.clone())
+    let replay = DraftInvocation::from_disk(
+        &reopened,
+        fixture.ctx.ctx.session_id().unwrap(),
+        &fixture.ctx.assistant_id,
+    )
+    .await;
+    let receipt = invoke(tool.clone(), fixture.args.clone(), replay)
         .await
         .unwrap();
     assert_eq!(receipt["child_session_id"], fixture.child_id);
@@ -264,6 +322,7 @@ async fn idle_child_draft_repeated_provider_call_id_uses_each_assistant_message(
     assert_eq!(repaired_arguments.pop(), Some('}'));
     let (second_ctx, second_id) = DraftInvocation::checkpoint_call(
         &fixture.harness,
+        &fixture.harness.parent_session_id,
         &fixture.args,
         "SubSession",
         repaired_arguments,
@@ -299,7 +358,15 @@ async fn idle_child_draft_repeated_provider_call_id_uses_each_assistant_message(
 
 #[tokio::test]
 async fn idle_child_draft_cancel_before_publication_discards_stage() {
-    let fixture = DraftFixture::new().await;
+    assert_idle_child_draft_cancel_before_publication(DraftFixture::new().await).await;
+}
+
+#[tokio::test]
+async fn nested_idle_child_draft_cancel_before_publication_discards_stage() {
+    assert_idle_child_draft_cancel_before_publication(DraftFixture::nested().await).await;
+}
+
+async fn assert_idle_child_draft_cancel_before_publication(fixture: DraftFixture) {
     let store = &fixture.harness.adapter.session_store;
     let (reached, release) = store.pause_full_save_at_main_for_test(&fixture.child_id, false);
     let caller = tokio::spawn(invoke(
@@ -355,7 +422,15 @@ async fn idle_child_draft_cancel_before_publication_discards_stage() {
 
 #[tokio::test]
 async fn idle_child_draft_cancel_after_publication_retains_birth() {
-    let fixture = DraftFixture::new().await;
+    assert_idle_child_draft_cancel_after_publication(DraftFixture::new().await).await;
+}
+
+#[tokio::test]
+async fn nested_idle_child_draft_cancel_after_publication_retains_birth() {
+    assert_idle_child_draft_cancel_after_publication(DraftFixture::nested().await).await;
+}
+
+async fn assert_idle_child_draft_cancel_after_publication(fixture: DraftFixture) {
     let store = &fixture.harness.adapter.session_store;
     let (reached, release) = store.pause_full_save_at_main_for_test(&fixture.child_id, true);
     let caller = tokio::spawn(invoke(
@@ -400,7 +475,15 @@ async fn idle_child_draft_cancel_after_publication_retains_birth() {
 
 #[tokio::test]
 async fn idle_child_draft_write_interruption_retries_through_cold_store() {
-    let fixture = DraftFixture::new().await;
+    assert_idle_child_draft_write_interruption(DraftFixture::new().await).await;
+}
+
+#[tokio::test]
+async fn nested_idle_child_draft_write_interruption_retries_through_cold_store() {
+    assert_idle_child_draft_write_interruption(DraftFixture::nested().await).await;
+}
+
+async fn assert_idle_child_draft_write_interruption(fixture: DraftFixture) {
     let store = &fixture.harness.adapter.session_store;
     store.interrupt_full_save_at_main_for_test(&fixture.child_id, false);
     let error = invoke(fixture.tool(), fixture.args.clone(), fixture.ctx.clone())
