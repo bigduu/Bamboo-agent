@@ -361,6 +361,7 @@ fn sample(sequence: u64, title: &str) -> Snapshot {
                 allowed_tools: Default::default(),
             },
             draft_brief: None,
+            expected_artifact_sha256: None,
             priority: Default::default(),
             expected_completion_at: None,
             state: WorkState::Draft,

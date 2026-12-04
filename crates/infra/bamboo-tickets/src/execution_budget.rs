@@ -335,7 +335,9 @@ pub(crate) fn validate(snapshot: &Snapshot) -> Result<()> {
         return Err(invalid("invalid execution-facts revision"));
     }
     let Some(budget) = &snapshot.execution_budget else {
-        if snapshot.schema >= 8 {
+        // Schema 8 denotes a budget. Later scopes can advance for other
+        // features, but an existing accounting revision must retain its budget.
+        if snapshot.schema == 8 || snapshot.execution_facts_seq.is_some() {
             return Err(invalid("budget schema cannot erase its canonical ledger"));
         }
         return Ok(());

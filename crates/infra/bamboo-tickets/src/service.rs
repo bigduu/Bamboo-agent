@@ -638,7 +638,7 @@ fn allocate(temp_id: &str, ids: &mut BTreeMap<String, String>) -> Result<String>
     ids.insert(temp_id.into(), id.clone());
     Ok(id)
 }
-fn touch(ticket: &mut Ticket, seq: u64) {
+pub(crate) fn touch(ticket: &mut Ticket, seq: u64) {
     ticket.record_revision += 1;
     ticket.updated_seq = seq;
 }
@@ -803,6 +803,15 @@ fn apply(
             authority.supervisor()?;
             crate::project::set_context(snapshot, &resolve(work_id, ids), context)?;
         }
+        SetArtifactVerification {
+            work_id,
+            expected_sha256,
+        } => crate::submission_verification::configure(
+            snapshot,
+            authority,
+            &resolve(work_id, ids),
+            expected_sha256.as_deref(),
+        )?,
         SetDraftBrief { work_id, brief } => {
             authority.supervisor()?;
             let id = resolve(work_id, ids);
@@ -877,6 +886,7 @@ fn apply(
                     generation: 0,
                     contract: contract.clone(),
                     draft_brief: None,
+                    expected_artifact_sha256: None,
                     priority: Default::default(),
                     expected_completion_at: None,
                     state: WorkState::Draft,
@@ -1550,6 +1560,16 @@ fn apply(
             let stale = current_attempt(snapshot, &a).is_err()
                 || work.state == WorkState::Blocked
                 || dependencies(snapshot, work).ok().as_ref() != Some(&a.dependency_inputs);
+            let artifact_verification = if stale {
+                None
+            } else {
+                work.expected_artifact_sha256.as_ref().map(|sha256| {
+                    SubmissionArtifactVerification {
+                        expected_sha256: sha256.clone(),
+                        status: ArtifactVerificationStatus::Pending,
+                    }
+                })
+            };
             let id = allocate(temp_id, ids)?;
             snapshot.submissions.insert(
                 id.clone(),
@@ -1562,6 +1582,7 @@ fn apply(
                     runtime: a.runtime.clone().expect("verified Runtime"),
                     dependency_inputs: a.dependency_inputs.clone(),
                     artifacts: artifacts.clone(),
+                    artifact_verification,
                     evidence: evidence.clone(),
                     effects: a.effects.clone(),
                     stale,
@@ -1627,6 +1648,7 @@ fn apply(
                     "acceptance awaits host-confirmed process stop for the exact Assignment".into(),
                 ));
             }
+            crate::submission_verification::check_acceptance(&work, submission)?;
             let work = snapshot.tickets.get_mut(work_id).expect("work");
             work.state = WorkState::Accepted;
             work.accepted_submission = Some(submission_id.clone());
@@ -2033,7 +2055,7 @@ fn apply(
             }
             let id = allocate(temp_id, ids)?;
             snapshot.tickets.insert(id.clone(), Ticket { id, scope_id: snapshot.binding.scope_id.clone(), kind: TicketKind::Work,
-                parent: None, depends_on: BTreeSet::new(), record_revision: 1, contract_revision: 1, generation: 0, contract: contract.clone(), draft_brief: None, priority: Default::default(), expected_completion_at: None,
+                parent: None, depends_on: BTreeSet::new(), record_revision: 1, contract_revision: 1, generation: 0, contract: contract.clone(), draft_brief: None, expected_artifact_sha256: None, priority: Default::default(), expected_completion_at: None,
                 state: WorkState::Blocked, blocked: Some(BlockReason { reason: "imported legacy task requires explicit review; no runtime ownership transferred".into(), resume_state: WorkState::Submitted }),
                 paused: false, archived: false, active_assignment: None, current_submission: None, accepted_submission: None, updated_seq: seq, import_source: Some(source.clone()) });
             snapshot.graph_revision += 1;
@@ -2388,6 +2410,7 @@ pub(crate) fn validate_snapshot(snapshot: &Snapshot) -> Result<()> {
     crate::migration::validate_migration(snapshot)?;
     crate::file_reconciliation::validate_file_intents(snapshot)?;
     crate::resolution::validate_history(snapshot)?;
+    crate::submission_verification::validate(snapshot)?;
     for (id, work) in &snapshot.tickets {
         if id != &work.id {
             return Err(invalid("Ticket manifest identity mismatch"));
@@ -2515,6 +2538,7 @@ pub(crate) fn apply_operations(
             select_root,
             work_start_check,
         )?;
+        crate::submission_verification::after_operation(snapshot, operation);
     }
     Ok(ids)
 }

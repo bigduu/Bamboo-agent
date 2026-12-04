@@ -72,6 +72,9 @@ pub struct Ticket {
     pub contract: Contract,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_brief: Option<DraftBrief>,
+    /// Explicit owner requirement for one managed artifact in each new submission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_artifact_sha256: Option<String>,
     /// User planning metadata; medium is the legacy default, not a runtime grant.
     #[serde(default, skip_serializing_if = "crate::planning::is_default_priority")]
     pub priority: bamboo_domain::TaskPriority,
@@ -224,6 +227,20 @@ pub struct Artifact {
     pub sha256: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactVerificationStatus {
+    Pending,
+    Passed,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmissionArtifactVerification {
+    pub expected_sha256: String,
+    pub status: ArtifactVerificationStatus,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Submission {
     pub id: String,
@@ -234,6 +251,8 @@ pub struct Submission {
     pub runtime: RuntimeReceipt,
     pub dependency_inputs: Vec<DependencyInput>,
     pub artifacts: Vec<Artifact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_verification: Option<SubmissionArtifactVerification>,
     pub evidence: Vec<String>,
     pub effects: BTreeMap<String, Effect>,
     pub stale: bool,
@@ -622,6 +641,10 @@ pub enum Operation {
     SetDraftBrief {
         work_id: String,
         brief: DraftBrief,
+    },
+    SetArtifactVerification {
+        work_id: String,
+        expected_sha256: Option<String>,
     },
     Create {
         temp_id: String,

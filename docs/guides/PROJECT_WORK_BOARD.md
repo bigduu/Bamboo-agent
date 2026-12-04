@@ -116,6 +116,29 @@ apply a local status patch or treat a Worker completion claim as Accepted. Seman
 acceptance remains the existing exact Submission/evidence/revision command and
 required User acceptance cannot be bypassed.
 
+## Automatic artifact verification
+
+An owner can include the following operation in the existing Ticket update
+request for an idle Draft or Ready Work. Compute the digest from the expected
+artifact bytes. Use an explicit JSON null to clear the rule before dispatch.
+
+```json
+{"op":"set_artifact_verification","work_id":"work-id","expected_sha256":"<64 lowercase hexadecimal digits>"}
+```
+
+The Host checks that the exact current Submission includes the required managed
+artifact and that the corresponding Assignment has stopped. The Ticket ledger
+verifies the managed bytes when publishing the verdict. The Work inspect
+response includes `submission.artifact_verification` with `pending`, `passed`
+or `failed` status. A passed Submission awaits its normal acceptance decision.
+
+The first failure returns the same Work to Ready and carries the reason into
+the next Assignment. A second failure for the same Work contract and digest
+blocks the Work for an explicit review. A new attempt still uses normal Work
+dispatch and authorization. The verdict and Work transition share the existing
+Ticket commit, so replay or restart preserves the exact result. This check
+evaluates the artifact bytes locally. It has no Git or network dependency.
+
 ## Explicit remaining work
 
 This is not the whole #2041 checklist. Live adoption of changed inputs,
