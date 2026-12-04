@@ -455,6 +455,52 @@ async fn root_terminal_main_cancel_failure_and_suspension_override_diagnostic_on
 }
 
 #[tokio::test]
+async fn terminal_recovery_reports_a_persisted_invalid_project_id() {
+    use crate::v2::TerminalRecoveryCandidate;
+
+    let f = Fixture::new(false, 300).await;
+    let runtime = f.path("runtime.json");
+    let original = fs::read(&runtime).await.unwrap();
+    let mut invalid: Session = serde_json::from_slice(&original).unwrap();
+    invalid.set_project_id_meta("invalid project");
+    let damaged = serde_json::to_vec(&invalid).unwrap();
+    fs::write(&runtime, &damaged).await.unwrap();
+
+    let expected = f.current().await;
+    assert_eq!(
+        expected.project_id_meta().as_deref(),
+        Some("invalid project")
+    );
+    let indexed = f.store.get_index_entry(&expected.id).await.unwrap();
+    assert!(matches!(
+        f.store.recovery_candidates(&indexed).await.terminal,
+        TerminalRecoveryCandidate::Inspect(Some(_))
+    ));
+    assert_eq!(
+        f.store
+            .observed_runtime_actor(&f.path("actor-authority.json"), &expected)
+            .await
+            .unwrap_err(),
+        ActorDirectoryError::InvalidIdentity
+    );
+    let failure = f
+        .store
+        .reconcile_session_runtime(
+            &expected,
+            Utc::now(),
+            None,
+            Arc::new(|_| panic!("an invalid Actor projection must never publish")),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        crate::v2::terminal_recovery_blocked_detail(&failure),
+        Some("project_id is malformed")
+    );
+    assert_eq!(fs::read(&runtime).await.unwrap(), damaged);
+}
+
+#[tokio::test]
 async fn root_terminal_main_outcome_survives_multiple_presentation_commits() {
     let f = Fixture::new(true, 300).await;
     let mut final_save = f.current().await;

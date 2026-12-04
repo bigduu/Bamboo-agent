@@ -9,10 +9,10 @@ use std::{
     time::Duration,
 };
 
-use bamboo_domain::{ActorDirectoryError, SessionKind, Storage};
+use bamboo_domain::{SessionKind, Storage};
 use bamboo_engine::{session_activation::SessionWakeReconcileResult, SessionActivationRouter};
 use bamboo_storage::{
-    v2::{TerminalRecoveryCandidate, TerminalRecoveryVersion},
+    v2::{terminal_recovery_blocked_detail, TerminalRecoveryCandidate, TerminalRecoveryVersion},
     SessionStoreV2,
 };
 use chrono::{DateTime, Utc};
@@ -104,16 +104,12 @@ impl TerminalRecovery {
             Ok::<_, std::io::Error>(same_lifetime)
         }
         .await;
-        let fact_failure = result
+        let blocked_detail = result
             .as_ref()
             .err()
-            .and_then(|error| error.get_ref()?.downcast_ref::<ActorDirectoryError>())
-            .and_then(|error| match error {
-                ActorDirectoryError::RootTerminalFactInvalid(detail) => Some(*detail),
-                _ => None,
-            });
+            .and_then(terminal_recovery_blocked_detail);
         if let Some(version) = version.filter(|version| {
-            fact_failure.is_some() || (matches!(&result, Ok(true)) && version.is_quiescent())
+            blocked_detail.is_some() || (matches!(&result, Ok(true)) && version.is_quiescent())
         }) {
             if let Some(current) = self.store.get_index_entry(target).await {
                 // Never park work based on a mix of pre- and post-write
@@ -122,9 +118,9 @@ impl TerminalRecovery {
                     TerminalRecoveryCandidate::Inspect(Some(after)) if after == version)
                 {
                     self.settled.insert(target.into(), version);
-                    if let Some(detail) = fact_failure {
+                    if let Some(detail) = blocked_detail {
                         tracing::error!(session_id = %target, detail,
-                            "Root Main terminal reconciliation blocked until Session files change");
+                            "Session terminal reconciliation blocked until Session files change");
                         // Inbox creation can race the first terminal inspection.
                         // Let the locked readiness check observe it on this pass.
                         return true;
@@ -477,6 +473,7 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use bamboo_agent_core::storage::Storage;
+    use bamboo_domain::ActorDirectoryError;
     use bamboo_domain::{
         SessionActivationError, SessionActivationPolicy, SessionInboxConsumerId,
         SessionInboxLeaseRequest, SessionInboxLimits, SessionInboxPort, SessionMessageEnvelope,
@@ -1221,6 +1218,108 @@ mod tests {
             ActorActivationStatus::Succeeded
         );
         assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn unchanged_root_projection_revision_mismatch_stops_repeated_inspection() {
+        use bamboo_domain::{ActorActivationStatus, ActorDirectoryPort, Message};
+
+        let home = tempfile::tempdir().unwrap();
+        let (store, before) = write_root_main_before_actor_settlement(home.path()).await;
+        let directory = home.path().join("sessions").join(CRASH_ROOT_ID);
+        let main = directory.join("session.json");
+        let actor = directory.join("actor-authority.json");
+        let presentation = directory.join("metadata.json");
+        let original_main = tokio::fs::read(&main).await.unwrap();
+        let original_actor = tokio::fs::read(&actor).await.unwrap();
+        let original_presentation = tokio::fs::read(&presentation).await.unwrap();
+
+        let root = store.load_session(CRASH_ROOT_ID).await.unwrap().unwrap();
+        let mut unfenced = root.clone();
+        unfenced.add_message(Message::user("unfenced fixture input"));
+        let rejection = store.save_session(&unfenced).await.unwrap_err();
+        assert!(rejection
+            .to_string()
+            .contains("Unfenced Actor context mutation"));
+        assert_eq!(tokio::fs::read(&main).await.unwrap(), original_main);
+        assert_eq!(tokio::fs::read(&actor).await.unwrap(), original_actor);
+        assert_eq!(
+            tokio::fs::read(&presentation).await.unwrap(),
+            original_presentation
+        );
+
+        // Model a persisted presentation revision outside the Actor's
+        // accepted projection window, with otherwise valid Session evidence.
+        let mut damaged: serde_json::Value =
+            serde_json::from_slice(&original_presentation).unwrap();
+        damaged["base_metadata_version"] = root.metadata_version.into();
+        damaged["metadata_version"] = (root.metadata_version + 2).into();
+        let damaged = serde_json::to_vec(&damaged).unwrap();
+        tokio::fs::write(&presentation, &damaged).await.unwrap();
+
+        let damaged_root = store.load_session(CRASH_ROOT_ID).await.unwrap().unwrap();
+        let mut recovery = TerminalRecovery {
+            store: store.clone(),
+            cutoff: Utc::now(),
+            cache: None,
+            child_completion: None,
+            settled: HashMap::new(),
+        };
+        let failure = store
+            .reconcile_session_runtime(&damaged_root, recovery.cutoff, None, Arc::new(|_| {}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            failure
+                .get_ref()
+                .and_then(|source| source.downcast_ref::<ActorDirectoryError>()),
+            Some(&ActorDirectoryError::RootTerminalFactInvalid(
+                "metadata_version is outside the Actor projection window"
+            ))
+        );
+
+        let inbox = directory.join("inbox");
+        let retained_inbox = directory.join("inbox-before-projection-inspection");
+        tokio::fs::rename(&inbox, &retained_inbox).await.unwrap();
+        assert!(
+            recovery.inspect(CRASH_ROOT_ID).await,
+            "check Inbox on the first failure"
+        );
+        assert!(
+            !recovery.inspect(CRASH_ROOT_ID).await,
+            "the same failed projection must not be reconciled again"
+        );
+        let failed_version = recovery.settled.get(CRASH_ROOT_ID).cloned().unwrap();
+        assert_eq!(tokio::fs::read(&presentation).await.unwrap(), damaged);
+        assert_eq!(tokio::fs::read(&actor).await.unwrap(), original_actor);
+
+        tokio::fs::rename(&retained_inbox, &inbox).await.unwrap();
+        assert!(
+            recovery.inspect(CRASH_ROOT_ID).await,
+            "a new Inbox stays eligible"
+        );
+        assert_eq!(recovery.settled.get(CRASH_ROOT_ID), Some(&failed_version));
+
+        let repaired = presentation.with_extension("repaired.json");
+        tokio::fs::write(&repaired, &original_presentation)
+            .await
+            .unwrap();
+        tokio::fs::rename(&repaired, &presentation).await.unwrap();
+        let lease = before.activation.unwrap();
+        while Utc::now() <= lease.lease_expires_at {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        recovery.inspect(CRASH_ROOT_ID).await;
+        assert_ne!(recovery.settled.get(CRASH_ROOT_ID), Some(&failed_version));
+        let settled = store
+            .inspect_actor(CRASH_ROOT_ID)
+            .await
+            .unwrap()
+            .activation
+            .unwrap();
+        assert_eq!(settled.status, ActorActivationStatus::Succeeded);
+        assert_eq!(settled.fence(), lease.fence());
+        assert_eq!(tokio::fs::read(&main).await.unwrap(), original_main);
     }
 
     #[tokio::test]
