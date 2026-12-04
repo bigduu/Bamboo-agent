@@ -491,16 +491,33 @@ fn repaired_child_requires_source(child: &Session) -> bool {
     }
 }
 
-fn child_requires_completion_source(child: &Session) -> bool {
-    let cancelled_before_run = child.last_run_status().as_deref() == Some("cancelled")
+fn queued_child_launch_ended_before_run(child: &Session) -> bool {
+    // Closing an unstarted generation preserves the predecessor's Host run
+    // and seal. Its durable launch tombstone proves only this launch's status.
+    child.kind == SessionKind::Child
+        && matches!(
+            child.last_run_status().as_deref(),
+            Some("cancelled" | "error" | "skipped")
+        )
         && child
             .runtime_metadata
             .as_ref()
             .and_then(|metadata| metadata.child_cancelled_generation)
             == Some(child.child_launch_generation())
-        && (child.host_run_id().is_none() || !child.host_run_matches_launch());
+        && (child.host_run_id().is_none() || !child.host_run_matches_launch())
+}
+
+fn child_requires_completion_source(child: &Session) -> bool {
     repaired_child_requires_source(child)
-        || (ChildCompletionSource::has_source_record(child) && !cancelled_before_run)
+        || (ChildCompletionSource::has_source_record(child)
+            && !queued_child_launch_ended_before_run(child))
+}
+
+fn current_child_wait_source(child: &Session) -> Option<ChildCompletionSource> {
+    if queued_child_launch_ended_before_run(child) {
+        return None;
+    }
+    ChildCompletionSource::from_committed_session(child)
 }
 
 fn waited_child_matches_parent(child: &Session, parent: &Session) -> bool {
@@ -1810,7 +1827,7 @@ impl ChildCompletionCoordinator {
                                     .ok()
                                     .flatten();
                                 if !confirmed.as_ref().is_some_and(|full| {
-                                    ChildCompletionSource::from_committed_session(full)
+                                    current_child_wait_source(full)
                                         .is_some_and(|source| source.matches_parent(full, &parent))
                                 }) {
                                     continue;
@@ -1914,14 +1931,22 @@ impl ChildCompletionCoordinator {
 
             if completion.source.is_none()
                 && loaded_child.as_ref().is_some_and(|child| {
-                    repaired_child_requires_source(child)
-                        || (child_requires_completion_source(child)
-                            && !ChildCompletionSource::from_committed_session(child).is_some_and(
-                                |source| {
-                                    source.matches_completion(&completion)
-                                        && source.matches_parent(child, &parent)
-                                },
-                            ))
+                    if repaired_child_requires_source(child) {
+                        return true;
+                    }
+                    if queued_child_launch_ended_before_run(child) {
+                        return !waited_child_matches_parent(child, &parent)
+                            || child.last_run_status().as_deref()
+                                != Some(completion.status.as_str())
+                            || child.last_run_error() != completion.error;
+                    }
+                    ChildCompletionSource::has_source_record(child)
+                        && !ChildCompletionSource::from_committed_session(child).is_some_and(
+                            |source| {
+                                source.matches_completion(&completion)
+                                    && source.matches_parent(child, &parent)
+                            },
+                        )
                 })
             {
                 return;
@@ -1933,7 +1958,7 @@ impl ChildCompletionCoordinator {
             if let Some(source) = completion.source.as_ref() {
                 if loaded_child
                     .as_ref()
-                    .and_then(ChildCompletionSource::from_committed_session)
+                    .and_then(current_child_wait_source)
                     .as_ref()
                     != Some(source)
                     || !source.matches_completion(&completion)
@@ -2218,10 +2243,9 @@ impl ChildCompletionCoordinator {
                                 continue 'check_wait;
                             }
                         };
+                        let source = current_child_wait_source(&sibling);
                         if UnconfirmedChildStop::observe(&parent, &sibling).is_some()
-                            || (child_requires_completion_source(&sibling)
-                                && ChildCompletionSource::from_committed_session(&sibling)
-                                    .is_none())
+                            || (child_requires_completion_source(&sibling) && source.is_none())
                         {
                             unavailable_siblings.insert(child_id.clone());
                             continue 'check_wait;
@@ -2232,7 +2256,7 @@ impl ChildCompletionCoordinator {
                             status: sibling.last_run_status().expect("terminal status checked"),
                             error: sibling.last_run_error(),
                             completed_at: sibling.updated_at,
-                            source: ChildCompletionSource::from_committed_session(&sibling),
+                            source,
                         };
                         if sibling_completion
                             .source
@@ -5899,11 +5923,10 @@ impl ChildCompletionCoordinator {
                     else {
                         continue;
                     };
-                    completion.source = ChildCompletionSource::from_committed_session(&child)
-                        .filter(|source| {
-                            source.matches_completion(&completion)
-                                && source.matches_parent(&child, parent)
-                        });
+                    completion.source = current_child_wait_source(&child).filter(|source| {
+                        source.matches_completion(&completion)
+                            && source.matches_parent(&child, parent)
+                    });
                     if !waited_child_matches_parent(&child, parent)
                         || (child_requires_completion_source(&child) && completion.source.is_none())
                     {
@@ -7973,11 +7996,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelled_queued_successor_can_settle_its_wait_without_using_the_old_seal() {
-        for replay in [false, true] {
+    async fn unstarted_queued_successor_can_settle_its_wait_without_using_the_old_seal() {
+        let outcomes = [
+            ("cancelled", "Cancelled by parent before activation"),
+            ("skipped", "No pending message to execute"),
+            ("error", "Child launch failed: scheduler unavailable"),
+        ];
+        for (status, reason, replay) in outcomes
+            .into_iter()
+            .flat_map(|(status, reason)| [(status, reason, false), (status, reason, true)])
+        {
             let (_temp, store, inbox, coordinator, _, launches) = completion_inbox_fixture().await;
-            let parent_id = "queued-cancel-parent";
-            let child_id = "queued-cancel-child";
+            let parent_id = "queued-successor-parent";
+            let child_id = "queued-successor-child";
             save_waiting_test_parent(
                 &store,
                 parent_id,
@@ -8000,8 +8031,7 @@ mod tests {
             child.set_last_run_status("pending");
             store.save_session(&child).await.unwrap();
             child.cancel_child_launch_generation();
-            child.set_last_run_status("cancelled");
-            let reason = "Cancelled by parent before activation";
+            child.set_last_run_status(status);
             child.set_last_run_error(reason);
             child.synchronize_terminal_runtime_status();
             store.save_session(&child).await.unwrap();
@@ -8017,24 +8047,37 @@ mod tests {
                     )
                     .await;
             } else {
-                coordinator
-                    .on_child_completed(ChildCompletion {
-                        parent_session_id: parent_id.into(),
-                        child_session_id: child_id.into(),
-                        status: "cancelled".into(),
-                        error: Some(reason.into()),
-                        completed_at: child.updated_at,
-                        source: None,
-                    })
-                    .await;
+                let callback = ChildCompletion {
+                    parent_session_id: parent_id.into(),
+                    child_session_id: child_id.into(),
+                    status: status.into(),
+                    error: Some(reason.into()),
+                    completed_at: child.updated_at,
+                    source: None,
+                };
+                for (reported_status, reported_error) in [("completed", None), (status, None)] {
+                    coordinator
+                        .on_child_completed(ChildCompletion {
+                            status: reported_status.into(),
+                            error: reported_error,
+                            ..callback.clone()
+                        })
+                        .await;
+                    assert_eq!(launches.load(Ordering::SeqCst), 0, "{status}");
+                }
+                coordinator.on_child_completed(callback).await;
             }
 
-            assert_eq!(launches.load(Ordering::SeqCst), 1, "replay={replay}");
+            assert_eq!(
+                launches.load(Ordering::SeqCst),
+                1,
+                "{status}, replay={replay}"
+            );
             let claims = inbox.claim(parent_id, 8).await.unwrap();
             assert_eq!(claims.len(), 1);
             assert!(
                 matches!(&claims[0].envelope.body, SessionMessageBody::ChildOutcome(outcome)
-                if outcome.child_session_id == child_id && outcome.status == "cancelled" && outcome.result.is_none())
+                if outcome.child_session_id == child_id && outcome.status == status && outcome.result.is_none())
             );
             let parent = store.load_session(parent_id).await.unwrap().unwrap();
             assert!(read_runtime_state(&parent).waiting_for_children.is_none());
