@@ -1113,6 +1113,9 @@ pub struct SessionInboxAdmissionState {
     /// execution finalization uses that gap to hand work to one successor.
     #[serde(default)]
     pub last_observed_sequence: u64,
+    /// Main-owned mode of the unfinished ordinary Root turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_chat_mode_pin: Option<Box<super::RootChatModePin>>,
 }
 
 impl SessionInboxAdmissionState {
@@ -1132,6 +1135,20 @@ impl SessionInboxAdmissionState {
                 id: entry.id.clone(),
                 generation: entry.sequence,
             })
+    }
+
+    /// Checkpoint order can differ from enqueue order when a caller selects
+    /// a receipt. Start at the earliest retained entry if the input aged out.
+    pub fn admissions_since(
+        &self,
+        id: &SessionMessageId,
+    ) -> impl Iterator<Item = &AdmittedSessionMessage> {
+        let first = self
+            .admitted
+            .iter()
+            .position(|entry| &entry.id == id)
+            .unwrap_or(0);
+        self.admitted.iter().skip(first)
     }
 
     pub(super) fn contains_at_sequence(&self, id: &SessionMessageId, sequence: u64) -> bool {
@@ -1730,6 +1747,11 @@ pub enum SessionInboxError {
     ExpectedRunConflict(#[from] SessionRunConflict),
     #[error("the Root mode changed before chat admission")]
     RootChatModeConflict,
+    #[error("the Root mode changed before executing chat input {message_id}")]
+    RootChatModeExecutionConflict {
+        message_id: SessionMessageId,
+        generation: u64,
+    },
     #[error("session inbox target not found: {0}")]
     TargetNotFound(String),
     #[error("session inbox payload is {actual} bytes, limit is {limit}")]
@@ -1747,6 +1769,19 @@ pub enum SessionInboxError {
 }
 
 impl SessionInboxError {
+    pub fn rejected_root_chat_input(error: &std::io::Error) -> Option<SessionInboxReceipt> {
+        match error.get_ref()?.downcast_ref::<Self>()? {
+            Self::RootChatModeExecutionConflict {
+                message_id,
+                generation,
+            } => Some(SessionInboxReceipt {
+                id: message_id.clone(),
+                generation: *generation,
+            }),
+            _ => None,
+        }
+    }
+
     pub fn is_owned_lease_expired(error: &std::io::Error) -> bool {
         matches!(
             error

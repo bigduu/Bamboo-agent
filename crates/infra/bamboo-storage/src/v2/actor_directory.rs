@@ -1340,8 +1340,24 @@ impl ActorDirectoryPort for SessionStoreV2 {
         outcome: ActorActivationFinish,
         publish: Option<bamboo_domain::storage::RootActorRuntimePublisher>,
     ) -> Result<ActorActivation, ActorDirectoryError> {
-        self.finish_root_activation_impl(owner, now, outcome, publish.as_ref())
+        self.finish_root_activation_impl(owner, now, outcome, publish.as_ref(), false)
             .await
+    }
+
+    async fn finish_rejected_root_admission(
+        &self,
+        owner: &bamboo_domain::RootActorRuntimeWrite,
+        now: DateTime<Utc>,
+        publish: Option<bamboo_domain::storage::RootActorRuntimePublisher>,
+    ) -> Result<ActorActivation, ActorDirectoryError> {
+        self.finish_root_activation_impl(
+            owner,
+            now,
+            ActorActivationFinish::Cancelled,
+            publish.as_ref(),
+            true,
+        )
+        .await
     }
 
     async fn retire_actor(

@@ -40,6 +40,10 @@ struct Fixture {
 
 impl Fixture {
     async fn new(root_duration: LeaseDuration) -> Self {
+        Self::new_with_chat_mode(root_duration, false).await
+    }
+
+    async fn new_with_chat_mode(root_duration: LeaseDuration, condition_mode: bool) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let a = Arc::new(SessionStoreV2::new(temp.path().into()).await.unwrap());
         let mut base = Session::new(ROOT, "controlled-model");
@@ -51,13 +55,24 @@ impl Fixture {
             SessionInboxLimits::default(),
         ));
         let input = SessionMessageEnvelope::user_input(ROOT, "exact owned Root input");
-        raw.deliver_with_activation_intent(
-            &input,
-            SessionActivationPolicy::InterruptSpecificWait,
-            None,
-        )
-        .await
-        .unwrap();
+        let policy = SessionActivationPolicy::InterruptSpecificWait;
+        if condition_mode {
+            raw.deliver_with_root_chat_mode(
+                &input,
+                policy,
+                &bamboo_domain::RootChatModePrecondition {
+                    birth_token: base.root_mode_birth_token(),
+                    epoch: base.root_mode_transition_epoch,
+                    tool_authority_revision: base.root_tool_authority_revision,
+                },
+            )
+            .await
+            .unwrap();
+        } else {
+            raw.deliver_with_activation_intent(&input, policy, None)
+                .await
+                .unwrap();
+        }
         let now = Utc::now();
         let root_expires_at = now + root_duration;
         let activation = a
@@ -1123,8 +1138,8 @@ async fn aborted_root_input_job_retains_real_joint_guards_and_rejects_after_recl
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn canonical_root_input_without_ack_is_reclaimed_once_by_successor() {
-    let f = Arc::new(Fixture::new(LeaseDuration::seconds(2)).await);
+async fn canonical_mode_bound_input_without_ack_releases_after_terminal_ack_recovery() {
+    let f = Arc::new(Fixture::new_with_chat_mode(LeaseDuration::seconds(2), true).await);
     let claim = f.claim(LeaseDuration::seconds(5)).await;
     let hook =
         DefaultWriteHook::install(&f.a, "session.json", DurableWritePhase::AfterReplace, false);
@@ -1178,11 +1193,156 @@ async fn canonical_root_input_without_ack_is_reclaimed_once_by_successor() {
             .count(),
         1
     );
-    assert!(canonical
+    let cursor = canonical.session_inbox_admission().unwrap();
+    assert!(cursor.contains(&f.input.id));
+    let pin = cursor.root_chat_mode_pin.as_ref().unwrap();
+    assert_eq!(pin.message_id, f.input.id);
+    assert_eq!(pin.generation, claim.claim.generation);
+    let mode_change = RootModeOperationRequest {
+        session_id: ROOT.into(),
+        operation_id: format!("{}:{}", pin.expected.epoch, uuid::Uuid::new_v4()),
+        birth_token: pin.expected.birth_token.clone(),
+        expected_epoch: pin.expected.epoch,
+        requested_enabled: true,
+        action: RootModeOperationAction::Select,
+    };
+    assert_eq!(
+        f.b.root_mode_operation(&mode_change).await.unwrap(),
+        RootModeOperationDecision::ChatModePinned {
+            message_id: f.input.id.clone(),
+        }
+    );
+    // A selected higher-generation receipt can bypass A's expired claim.
+    // Its own ACK and terminal result cannot retire A's unresolved pin.
+    let fence = activation.fence();
+    f.b.start_activation(&fence, Utc::now()).await.unwrap();
+    let owner = RootActorRuntimeWrite {
+        fence,
+        created_at: f.base.created_at,
+        conversation_generation: f.base.conversation_generation_observation(),
+    };
+    let next = SessionMessageEnvelope::user_input(ROOT, "separately selected input");
+    let next_receipt = f
+        .raw
+        .deliver_with_activation_intent(&next, SessionActivationPolicy::InterruptSpecificWait, None)
+        .await
+        .unwrap();
+    let bound = f.b.bind_root_actor_inbox(&owner, f.raw.clone()).unwrap();
+    let selected = bound
+        .claim_root_input(
+            ROOT,
+            &owner.fence.run_id,
+            Some(&next_receipt),
+            &SessionInboxConsumerId::new(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let mut later = canonical.clone();
+    later.add_message(next.to_provider_message().unwrap());
+    later
+        .session_inbox_admission_mut()
+        .record(next.id, next_receipt.generation);
+    f.b.save_root_actor_input(&owner, &later, bound, &selected, Arc::new(|_| {}))
+        .await
+        .unwrap();
+    later.set_last_run_status("suspended");
+    later.metadata.insert(
+        "runtime.suspend_reason".into(),
+        "awaiting_clarification".into(),
+    );
+    f.b.save_finalized_root_actor_runtime(&owner, &mut later, None, Arc::new(|_| {}))
+        .await
+        .unwrap();
+    assert_eq!(
+        later
+            .session_inbox_admission()
+            .unwrap()
+            .root_chat_mode_pin
+            .as_ref(),
+        Some(pin)
+    );
+    later.metadata.remove("runtime.suspend_reason");
+    later.add_message(Message::assistant("Reply under the pinned mode", None));
+    later.set_last_run_status("completed");
+    f.b.save_finalized_root_actor_runtime(&owner, &mut later, None, Arc::new(|_| {}))
+        .await
+        .unwrap();
+    assert!(
+        later
+            .session_inbox_admission()
+            .unwrap()
+            .root_chat_mode_pin
+            .as_ref()
+            .unwrap()
+            .terminal_checkpointed
+    );
+    assert!(!f.raw.was_admitted(ROOT, &f.input.id).await.unwrap());
+    assert_eq!(
+        f.b.root_mode_operation(&mode_change).await.unwrap(),
+        RootModeOperationDecision::ChatModePinned {
+            message_id: f.input.id.clone()
+        }
+    );
+    checkpoint_successor_once(&f, &claim, &activation).await;
+    let recovered = f.b.load_session(ROOT).await.unwrap().unwrap();
+    assert_eq!(recovered.last_run_status().as_deref(), Some("completed"));
+    assert!(matches!(
+        f.a.root_mode_operation(&mode_change).await.unwrap(),
+        RootModeOperationDecision::Terminal(_)
+    ));
+    let released = f.b.load_session(ROOT).await.unwrap().unwrap();
+    assert!(released
         .session_inbox_admission()
         .unwrap()
-        .contains(&f.input.id));
-    checkpoint_successor_once(&f, &claim, &activation).await;
+        .root_chat_mode_pin
+        .is_none());
+}
+
+#[tokio::test]
+async fn historical_chat_checkpoint_without_ack_recovers_after_a_mode_change() {
+    let f = Fixture::new_with_chat_mode(LeaseDuration::seconds(30), true).await;
+    let claim = f.claim(LeaseDuration::seconds(20)).await;
+    // Recreate the earlier Host's on-disk boundary: an exact Main row and
+    // cursor, with the original owned V5 transport and no pin or ACK.
+    let old_main = compact_main::serialize_main(&f.candidate(&claim)).unwrap();
+    fs::write(f.directory().join("session.json"), old_main)
+        .await
+        .unwrap();
+    let changed =
+        f.b.root_mode_operation(&RootModeOperationRequest {
+            session_id: ROOT.into(),
+            operation_id: format!("0:{}", uuid::Uuid::new_v4()),
+            birth_token: f.base.root_mode_birth_token(),
+            expected_epoch: 0,
+            requested_enabled: true,
+            action: RootModeOperationAction::Select,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(changed, RootModeOperationDecision::Terminal(_)));
+    let current = f.b.load_session(ROOT).await.unwrap().unwrap();
+    assert!(current.root_orchestration_only_enabled());
+
+    f.a.save_root_actor_input(&f.owner, &current, f.bound.clone(), &claim, f.publisher())
+        .await
+        .unwrap();
+    let saved = f.b.load_session(ROOT).await.unwrap().unwrap();
+    assert!(f.raw.was_admitted(ROOT, &f.input.id).await.unwrap());
+    assert!(saved.root_orchestration_only_enabled());
+    assert!(saved
+        .session_inbox_admission()
+        .unwrap()
+        .root_chat_mode_pin
+        .is_none());
+    assert_eq!(
+        saved
+            .messages
+            .iter()
+            .filter(|message| bamboo_domain::is_matching_session_message(message, &f.input))
+            .count(),
+        1,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1339,9 +1499,20 @@ async fn checkpoint_successor_once(
     assert_eq!(std::fs::read(b_path).unwrap(), before);
     let published = Arc::new(AtomicUsize::new(0));
     let mark = published.clone();
+    let mut candidate = f.b.load_session(ROOT).await.unwrap().unwrap();
+    if !candidate
+        .messages
+        .iter()
+        .any(|message| bamboo_domain::is_matching_session_message(message, &b_claim.claim.envelope))
+    {
+        candidate.add_message(b_claim.claim.envelope.to_provider_message().unwrap());
+        candidate
+            .session_inbox_admission_mut()
+            .record(b_claim.claim.envelope.id.clone(), b_claim.claim.generation);
+    }
     f.b.save_root_actor_input(
         &b_owner,
-        &f.candidate(&b_claim),
+        &candidate,
         b_inbox,
         &b_claim,
         Arc::new(move |_| {

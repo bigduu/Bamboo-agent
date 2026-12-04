@@ -77,7 +77,14 @@ pub async fn handler(
         if let Some(run_id) = continuation {
             continue_live_retry(&state, &session_id, &run_id).await
         } else {
-            handle_execute_inner(state, session_id, req, selected, ExecuteOrigin::Http).await
+            Box::pin(handle_execute_inner(
+                state,
+                session_id,
+                req,
+                selected,
+                ExecuteOrigin::Http,
+            ))
+            .await
         }
     };
     match prepared {
@@ -180,7 +187,14 @@ pub async fn handle_execute(
     session_id: String,
     req: web::Json<ExecuteRequest>,
 ) -> HttpResponse {
-    handle_execute_inner(state, session_id, req, None, ExecuteOrigin::InProcess).await
+    Box::pin(handle_execute_inner(
+        state,
+        session_id,
+        req,
+        None,
+        ExecuteOrigin::InProcess,
+    ))
+    .await
 }
 
 /// Identifies the genuine execute entrypoint without relying on client posture.

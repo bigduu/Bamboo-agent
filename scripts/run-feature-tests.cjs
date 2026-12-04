@@ -395,7 +395,8 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #1331 exercises the default Storage journal and the server-other Child
 // steering recovery cases. Existing additive feature owners remain unchanged.
 // #3551 exercises guarded Root chat publication in Storage/packages-0 and server-chat.
-const FEATURE_SOURCE_SHA256 = "448f96edbb754e7de053ef74c930648ec22747fc7c3ba7643dc0929c38ed3fc8";
+// #1333 exercises Root chat execution in the same Storage/packages-0 and server-chat owners.
+const FEATURE_SOURCE_SHA256 = "d381486c1d5c64cc417c0c95d921e18a3a2d0f5cdbd301268f4622cc316a1007";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
