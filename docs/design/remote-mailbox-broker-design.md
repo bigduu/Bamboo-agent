@@ -1,7 +1,6 @@
 # Remote Mailbox Broker + `ask_agent` over the network
 
-> Supersedes the *transport* section of `ask-agent-design.md`. Builds on Change A
-> (actor-only sub-agents) and continues `remote-actor-plan.md` (remote actors).
+> The broker extends [the remote Actor plan](remote-actor-plan.md) with a durable mailbox.
 >
 > **Ratified decisions:** ask/reply transport = a **standalone network broker**
 > (`bamboo broker serve`), **WebSocket push**, durable via the existing **`Mailbox`

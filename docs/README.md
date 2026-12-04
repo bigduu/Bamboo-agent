@@ -46,24 +46,29 @@ history, not as a spec.
 <details>
 <summary>Full list</summary>
 
-- [`design/api-v2-transport.md`](design/api-v2-transport.md) — unified WS transport + in-process TLS design (API v2 transport epic).
 - [`design/architecture-overview.md`](design/architecture-overview.md) — broker-mediated remote sub-agents, hub-and-spoke topology.
-- [`design/ask-agent-design.md`](design/ask-agent-design.md) — durable mailbox request/reply to a sub-agent (`ask_agent`).
-- [`design/edit-fuzzy-matching-design.md`](design/edit-fuzzy-matching-design.md) — fuzzy matching design for the `Edit` tool.
-- [`design/ergonomic-sdk-plan.md`](design/ergonomic-sdk-plan.md) — the plan behind the current `bamboo-sdk` facade (`Agent`/`AgentBuilder`).
-- [`design/feishu-adapter-plan.md`](design/feishu-adapter-plan.md) — Feishu/Lark `bamboo-connect` adapter plan (epic #447 phase 3).
-- [`design/multi-provider-routing-refactor-plan.md`](design/multi-provider-routing-refactor-plan.md) — multi-provider/multi-model routing (session-level provider+model).
-- [`design/personal-assistant-ledger.md`](design/personal-assistant-ledger.md) — the ledger memory subsystem design.
-- [`design/prompt-cache-architecture-plan.md`](design/prompt-cache-architecture-plan.md) — prompt/message/cache reorganization for stable provider prompt-cache hits.
-- [`design/provider-model-first-class-plan.md`](design/provider-model-first-class-plan.md) — making provider+model a first-class selection unit.
 - [`design/remote-actor-plan.md`](design/remote-actor-plan.md) — remote sub-agent actor seams (P0/P1/P2).
 - [`design/remote-mailbox-broker-design.md`](design/remote-mailbox-broker-design.md) — the standalone `bamboo broker` network mailbox design.
-- [`design/subagent-actor-runtime-design.md`](design/subagent-actor-runtime-design.md) — the virtual-actor model sub-agents run on today.
-- [`design/subagent-store-mailbox-interface.md`](design/subagent-store-mailbox-interface.md) — `bamboo-subagent`'s `store/`/`mailbox/` interface spec.
-- [`design/reviews/actor-runtime-self-review-2026-06-12.md`](design/reviews/actor-runtime-self-review-2026-06-12.md) — a self-review snapshot of the actor runtime.
 
 </details>
 
 Current provider registration and live reload are defined by the [registry implementation](../crates/infra/bamboo-llm/src/provider_registry.rs) and [config application tests](../crates/app/bamboo-server/src/app_state/config_application_tests.rs). Track unfinished behavior in the owning Issue with executable acceptance criteria.
+
+## Runtime source and tests
+
+- Provider and model selection start with [ProviderModelRef](../crates/core/bamboo-domain/src/provider_model_ref.rs) and the [provider registry](../crates/infra/bamboo-llm/src/provider_registry.rs).
+- The [prompt envelope](../crates/engine/bamboo-engine/src/runtime/runner/session_setup/prompt_envelope.rs) defines stable instructions and dynamic context.
+- The [Rust agent builder](../crates/app/bamboo-sdk/src/agent/builder.rs) exposes the SDK. The [Edit tool](../crates/engine/bamboo-tools/src/tools/edit.rs) defines patch matching. The whitespace-only fallback is tracked in [#3586](https://github.com/bigduu/Bamboo-agent/issues/3586).
+- [Actor projection](../crates/infra/bamboo-storage/src/v2/actor_snapshot.rs) and [conversation-generation tests](../crates/infra/bamboo-storage/src/v2/conversation_generation_tests.rs) cover observable placement and fenced writes. Fixed remote work is tracked in [#791](https://github.com/bigduu/Bamboo-agent/issues/791).
+- [Root tool authority](../crates/core/bamboo-domain/src/session/tool_authority.rs) and [Ultra Skill tests](../crates/app/bamboo-server/src/skill_runtime_ultra_tests.rs) define ordinary Standard and Ultra eligibility.
+- [Host HTTP tests](../crates/app/bamboo-server/tests/) and [Work service tests](../crates/infra/bamboo-tickets/tests/) cover runtime admission and owner controls.
+
+- See the [WebSocket wire types](../crates/app/bamboo-server/src/handlers/agent/ws_v2/envelope.rs), [WebSocket tests](../crates/app/bamboo-server/tests/ws_v2_live.rs) and [Ledger API](../crates/app/bamboo-server/src/handlers/agent/ledger/mod.rs). TLS automation and reload are tracked in [#3578](https://github.com/bigduu/Bamboo-agent/issues/3578) and [#3581](https://github.com/bigduu/Bamboo-agent/issues/3581). Ledger change events are [#3579](https://github.com/bigduu/Bamboo-agent/issues/3579).
+- [Credential migration](../crates/infra/bamboo-config/src/credential_migration.rs) implements configuration storage transactions. The first master-key implementation slice is [#1569](https://github.com/bigduu/Bamboo-agent/issues/1569), with the full migration tracked in [#1552](https://github.com/bigduu/Bamboo-agent/issues/1552).
+- [Orchestration](../crates/engine/bamboo-orchestration/src/) and the [Ready Work scheduler integration suite](../crates/app/bamboo-server/tests/ready_work_scheduler.rs) define owner and patrol behavior.
+
+- [Browser storage admission and reset](../crates/app/bamboo-server/src/browser/storage.rs), [profile lifecycle](../crates/app/bamboo-server/src/browser/profile.rs) and [shared runtime tests](../crates/app/bamboo-server/src/browser/shared_manager_tests.rs) define persistent and clean modes. Follow-ups are [macOS full-volume recovery #3590](https://github.com/bigduu/Bamboo-agent/issues/3590), [Windows #3591](https://github.com/bigduu/Bamboo-agent/issues/3591) and [Linux #3592](https://github.com/bigduu/Bamboo-agent/issues/3592).
+- [Run output](../crates/app/bamboo-server/src/handlers/agent/run_output.rs) defines the bounded Native receipt. Protocol mapping is tracked in [#1533](https://github.com/bigduu/Bamboo-agent/issues/1533) and [#1536](https://github.com/bigduu/Bamboo-agent/issues/1536). Activated-idle conversation reset is [#2152](https://github.com/bigduu/Bamboo-agent/issues/2152).
+- [Magpie](https://github.com/bigduu/Magpie/tree/main/src/platforms/feishu) owns the standalone Feishu adapter. Its open issues track the deferred connector capabilities.
 
 [Browser project demo](demos/README.md)

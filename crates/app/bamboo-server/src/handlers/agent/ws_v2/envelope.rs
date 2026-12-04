@@ -3,7 +3,7 @@
 //! The envelope is a thin shell around the **existing** event schemas — the
 //! inner `event` is a byte-for-byte `AgentEvent` (for `agent.{sid}`) or a whole
 //! `ChangeEvent` (for `feed`). v2 only changes transport + framing, never the
-//! business event payload (see `docs/api-v2-transport.md` §5.3).
+//! business event payload.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

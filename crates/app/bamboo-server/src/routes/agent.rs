@@ -77,10 +77,8 @@ pub(crate) fn plugin_scope() -> impl HttpServiceFactory {
         .route("/{id}", web::delete().to(agent::plugin::remove_plugin))
 }
 
-/// `/api/v1/ledger` — HTTP surface over the prospective-record ledger
-/// (Phase 7 of `docs/design/personal-assistant-ledger.md`): list/upsert/
-/// patch/cancel records plus the time-bucketed agenda, so a UI can render a
-/// real todo/calendar over the same store the `ledger` agent tool uses.
+/// `/api/v1/ledger` exposes record reads, updates, cancellation and the
+/// time-bucketed agenda using the same store as the `ledger` agent tool.
 /// Registered inside `agent_routes`'s `/api/v1` scope below, so it inherits
 /// the same `enforce_access_password_middleware` wrap as every other route
 /// here. DELETE is a cancel transition — ledger records are never
