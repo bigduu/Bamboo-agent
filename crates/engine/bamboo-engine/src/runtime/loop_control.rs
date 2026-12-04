@@ -124,7 +124,6 @@ impl LoopControlConfig {
             || session.parent_session_id.is_some()
             || !session.authority_identity.is_ordinary()
             || session.supervisor_incarnation_id().is_some()
-            || session.root_orchestration_only_enabled()
             || !self.owner.has_current_owner(session).await
         {
             return Err(fatal(
@@ -148,7 +147,6 @@ impl LoopControlConfig {
             || session.parent_session_id.is_some()
             || !session.authority_identity.is_ordinary()
             || session.supervisor_incarnation_id().is_some()
-            || session.root_orchestration_only_enabled()
             || !self.owner.owns_session(router, session).await
         {
             return Err(fatal("current ordinary Root activation owner required"));

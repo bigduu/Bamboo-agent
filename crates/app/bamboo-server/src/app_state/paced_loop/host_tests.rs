@@ -194,10 +194,19 @@ impl LLMProvider for Probe {
 
 #[actix_web::test]
 async fn host_paced_loop_adaptive_uses_model_delay_and_repeats_the_fallback_after_errors() {
-    let fixture = Fixture::with_probe(Probe {
-        scripted_adaptive: true,
-        ..Probe::default()
-    })
+    for ultra in [false, true] {
+        assert_adaptive_loop_uses_model_delay_and_fallback(ultra).await;
+    }
+}
+
+async fn assert_adaptive_loop_uses_model_delay_and_fallback(ultra: bool) {
+    let fixture = Fixture::with_probe(
+        Probe {
+            scripted_adaptive: true,
+            ..Probe::default()
+        },
+        ultra,
+    )
     .await;
     fixture.human_turn(CONTEXT, true).await;
     fixture.settled(1).await;
@@ -235,6 +244,7 @@ async fn host_paced_loop_adaptive_uses_model_delay_and_repeats_the_fallback_afte
         assert_eq!(fixture.loop_state().await.iteration, index as u64);
         fixture.state.paced_loops.tick(due_at).await;
         let session = fixture.settled(requests).await;
+        assert_eq!(session.root_orchestration_only_enabled(), ultra);
         let state = PacedLoopState::read(&session).unwrap().unwrap();
         assert_eq!(state.iteration, index as u64 + 1);
         assert_eq!(state.last_run_status(&session), Some(terminal));
@@ -270,10 +280,10 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
-        Self::with_probe(Probe::default()).await
+        Self::with_probe(Probe::default(), false).await
     }
 
-    async fn with_probe(probe: Probe) -> Self {
+    async fn with_probe(probe: Probe, ultra: bool) -> Self {
         let home = tempfile::tempdir().unwrap();
         let probe = Arc::new(probe);
         let mut config = Config::from_data_dir(Some(home.path().to_path_buf()));
@@ -304,6 +314,7 @@ impl Fixture {
             .await
             .unwrap();
         let mut session = Session::new(SESSION_ID, MODEL);
+        session.set_root_orchestration_only(ultra).unwrap();
         session.title_generated = true;
         session.set_workspace_path_meta(workspace.to_string_lossy());
         session.metadata.insert("provider".into(), PROVIDER.into());
@@ -433,13 +444,23 @@ impl Fixture {
 
 #[actix_web::test]
 async fn host_paced_loop_accepts_only_the_current_natural_language_turn() {
-    let fixture = Fixture::with_probe(Probe {
-        scripted_loop: true,
-        ..Probe::default()
-    })
+    for ultra in [false, true] {
+        assert_loop_accepts_only_the_current_natural_language_turn(ultra).await;
+    }
+}
+
+async fn assert_loop_accepts_only_the_current_natural_language_turn(ultra: bool) {
+    let fixture = Fixture::with_probe(
+        Probe {
+            scripted_loop: true,
+            ..Probe::default()
+        },
+        ultra,
+    )
     .await;
     fixture.human_turn(ASK_START, true).await;
     let started = fixture.settled(2).await;
+    assert_eq!(started.root_orchestration_only_enabled(), ultra);
     let state = PacedLoopState::read(&started).unwrap().unwrap();
     assert_eq!(state.interval_seconds, 300);
     assert_eq!(state.prompt, ASK_START);
@@ -725,7 +746,13 @@ async fn host_paced_loop_recovers_after_final_save_and_actor_closure_fail() {
 
 #[actix_web::test]
 async fn host_paced_loop_restarts_paused_and_resumes_without_replaying_offline_ticks() {
-    let fixture = Fixture::new().await;
+    for ultra in [false, true] {
+        assert_loop_resumes_without_replaying_offline_ticks(ultra).await;
+    }
+}
+
+async fn assert_loop_resumes_without_replaying_offline_ticks(ultra: bool) {
+    let fixture = Fixture::with_probe(Probe::default(), ultra).await;
     let original = fixture.start().await;
     let old_service = &fixture.state.paced_loops;
     let new_service = PacedLoops::new(
