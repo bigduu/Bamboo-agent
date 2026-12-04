@@ -54,7 +54,6 @@ history, not as a spec.
 - [`design/feishu-adapter-plan.md`](design/feishu-adapter-plan.md) — Feishu/Lark `bamboo-connect` adapter plan (epic #447 phase 3).
 - [`design/multi-provider-routing-refactor-plan.md`](design/multi-provider-routing-refactor-plan.md) — multi-provider/multi-model routing (session-level provider+model).
 - [`design/personal-assistant-ledger.md`](design/personal-assistant-ledger.md) — the ledger memory subsystem design.
-- [`design/phase1-provider-registry-plan.md`](design/phase1-provider-registry-plan.md) / [`phase1-provider-registry-patches.md`](design/phase1-provider-registry-patches.md) — `ProviderRegistry` multi-instance provider runtime, plan + patch breakdown.
 - [`design/prompt-cache-architecture-plan.md`](design/prompt-cache-architecture-plan.md) — prompt/message/cache reorganization for stable provider prompt-cache hits.
 - [`design/provider-model-first-class-plan.md`](design/provider-model-first-class-plan.md) — making provider+model a first-class selection unit.
 - [`design/remote-actor-plan.md`](design/remote-actor-plan.md) — remote sub-agent actor seams (P0/P1/P2).
@@ -65,9 +64,6 @@ history, not as a spec.
 
 </details>
 
-Adding a new design doc? Put it in `design/` from the start if it's a plan/RFC
-for work not yet shipped — promote genuinely user-facing outcomes into a guide
-above once the feature lands, rather than leaving the plan doc as the only
-documentation.
+Current provider registration and live reload are defined by the [registry implementation](../crates/infra/bamboo-llm/src/provider_registry.rs) and [config application tests](../crates/app/bamboo-server/src/app_state/config_application_tests.rs). Track unfinished behavior in the owning Issue with executable acceptance criteria.
 
-[Earlier README source and media](./readme-audit.md#earlier-readme-material)
+[Browser project demo](demos/README.md)
