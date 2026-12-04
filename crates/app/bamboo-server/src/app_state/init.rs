@@ -19,8 +19,7 @@ use bamboo_llm::Config;
 use bamboo_llm::LLMProvider;
 use bamboo_mcp::manager::McpServerManager;
 use bamboo_skills::{SkillManager, SkillStoreConfig};
-use bamboo_storage::LockedSessionStore;
-use bamboo_storage::SessionStoreV2;
+use bamboo_storage::{LockedSessionStore, RootChildBudget, SessionStoreV2};
 
 use crate::error::AppError;
 use crate::schedule_app::manager::{build_schedule_context, ScheduleContext};
@@ -69,17 +68,26 @@ pub(super) fn start_session_list_refresh(
 pub async fn init_storage(
     data_dir: &Path,
 ) -> Result<(Arc<SessionStoreV2>, Arc<dyn Storage>), AppError> {
+    init_storage_with_root_child_budget(data_dir, RootChildBudget::default()).await
+}
+
+pub(super) async fn init_storage_with_root_child_budget(
+    data_dir: &Path,
+    root_child_budget: RootChildBudget,
+) -> Result<(Arc<SessionStoreV2>, Arc<dyn Storage>), AppError> {
     tracing::info!("Initializing session store V2 at: {:?}", data_dir);
-    let session_store = Arc::new(SessionStoreV2::new(data_dir.to_path_buf()).await.map_err(
-        |error| {
-            tracing::error!(
-                "Failed to initialize SessionStoreV2 at {:?}: {}",
-                data_dir,
-                error
-            );
-            AppError::StorageError(error)
-        },
-    )?);
+    let session_store = Arc::new(
+        SessionStoreV2::new_with_root_child_budget(data_dir.to_path_buf(), root_child_budget)
+            .await
+            .map_err(|error| {
+                tracing::error!(
+                    "Failed to initialize SessionStoreV2 at {:?}: {}",
+                    data_dir,
+                    error
+                );
+                AppError::StorageError(error)
+            })?,
+    );
 
     // One-shot, idempotent migration of legacy Child runtime sidecars. A Root
     // with a missing sidecar may have lost a newer Project revision, so startup

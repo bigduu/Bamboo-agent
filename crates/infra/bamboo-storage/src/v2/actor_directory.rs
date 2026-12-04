@@ -41,6 +41,60 @@ const ACTOR_AUTHORITY_FILE: &str = "actor-authority.json";
 const ACTOR_INITIALIZED_FILE: &str = "actor-authority.initialized.json";
 
 impl SessionStoreV2 {
+    /// Observe an existing Child while the caller holds its Root's tree lock.
+    /// A draft without Actor authority has no activation to count.
+    pub(super) async fn child_has_live_activation(
+        &self,
+        child_id: &str,
+        root_id: &str,
+        directory: &Path,
+        now: DateTime<Utc>,
+    ) -> Result<bool, ActorDirectoryError> {
+        let path = directory.join(ACTOR_AUTHORITY_FILE);
+        let marker = directory.join(ACTOR_INITIALIZED_FILE);
+        if !Self::regular_actor_file(&path).await? {
+            return if Self::regular_actor_file(&marker).await? {
+                Err(ActorDirectoryError::Corrupt)
+            } else {
+                Ok(false)
+            };
+        }
+        let raw = fs::read(&path).await.map_err(storage)?;
+        let record: ActorDirectoryEntry =
+            serde_json::from_slice(&raw).map_err(|_| ActorDirectoryError::Corrupt)?;
+        record.validate()?;
+        if !record.activation.as_ref().is_some_and(|activation| {
+            activation.status.is_live() && activation.lease_expires_at > now
+        }) {
+            return Ok(false);
+        }
+        let Some(child) = self
+            .load_session_from_dir_strict_view(
+                directory,
+                child_id,
+                bamboo_domain::SessionKind::Child,
+                root_id,
+                true,
+            )
+            .await
+            .map_err(storage)?
+        else {
+            return Ok(false);
+        };
+        if !Self::regular_actor_file(&marker).await? {
+            return Err(ActorDirectoryError::Corrupt);
+        }
+        let marker = fs::read(marker).await.map_err(storage)?;
+        let project = child
+            .project_id_meta()
+            .map(|value| value.parse())
+            .transpose()
+            .map_err(|_| ActorDirectoryError::InvalidIdentity)?;
+        validate_census_witnesses(&raw, &marker, &child, project.as_ref())
+            .map_err(|_| ActorDirectoryError::Corrupt)?;
+        Ok(true)
+    }
+
     /// The caller retains lifecycle and the exact Child physical writer.
     pub(super) async fn steering_actor_still_stopped(
         &self,
@@ -172,7 +226,7 @@ fn claim_entry(
     entry.actor.current_attempt = attempt;
     entry.actor.state = ActorLogicalState::Active;
     entry.activation = Some(activation.clone());
-    Ok(Mutation::changed(activation))
+    Ok(Mutation::changed(activation).admit_at(claim.now))
 }
 
 fn validate_claim(claim: &ActorActivationClaim) -> Result<(), ActorDirectoryError> {
@@ -208,6 +262,7 @@ struct Mutation<T> {
     value: T,
     changed: bool,
     terminal: bool,
+    child_admission_at: Option<DateTime<Utc>>,
 }
 
 impl<T> Mutation<T> {
@@ -216,6 +271,7 @@ impl<T> Mutation<T> {
             value,
             changed: true,
             terminal: false,
+            child_admission_at: None,
         }
     }
 
@@ -224,11 +280,17 @@ impl<T> Mutation<T> {
             value,
             changed: false,
             terminal: false,
+            child_admission_at: None,
         }
     }
 
     fn terminal(mut self) -> Self {
         self.terminal = true;
+        self
+    }
+
+    fn admit_at(mut self, now: DateTime<Utc>) -> Self {
+        self.child_admission_at = Some(now);
         self
     }
 }
@@ -724,8 +786,17 @@ impl SessionStoreV2 {
             value,
             changed,
             terminal,
+            child_admission_at,
         } = operation(&mut entry)?;
         if changed {
+            if let Some(now) = child_admission_at.filter(|_| entry.actor.spawn_depth > 0) {
+                self.check_child_activation_budget(
+                    &entry.actor.root_actor_id,
+                    actor_id,
+                    now.max(Utc::now()),
+                )
+                .await?;
+            }
             entry.revision = checked_next(entry.revision)?;
             self.write_actor_entry(&path, &entry, &guards).await?;
         }
@@ -1256,12 +1327,22 @@ impl ActorDirectoryPort for SessionStoreV2 {
             if lease_expires_at <= activation.lease_expires_at || lease_expires_at <= now {
                 return Err(ActorDirectoryError::InvalidTransition);
             }
+            // A renewal may have waited for the writer while its old lease
+            // expired and another Child claimed the free slot. Sample the
+            // clock after acquiring the tree lock before deciding to re-admit.
+            let admission_at = now.max(Utc::now());
+            let expired = activation.lease_expires_at <= admission_at;
             let activation = entry
                 .activation
                 .as_mut()
                 .ok_or(ActorDirectoryError::StaleFence)?;
             activation.lease_expires_at = lease_expires_at;
-            Ok(Mutation::changed(activation.clone()))
+            let mutation = Mutation::changed(activation.clone());
+            Ok(if expired {
+                mutation.admit_at(admission_at)
+            } else {
+                mutation
+            })
         })
         .await
     }

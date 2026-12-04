@@ -332,9 +332,15 @@ impl Harness {
         ceiling: Arc<dyn NativeToolCeilingSource>,
     ) -> Self {
         let store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(home.to_path_buf())
-                .await
-                .unwrap(),
+            bamboo_storage::SessionStoreV2::new_with_root_child_budget(
+                home.to_path_buf(),
+                bamboo_storage::RootChildBudget {
+                    max_descendants: config_value.subagents().max_descendants_per_root,
+                    max_active: config_value.subagents().max_admitted_per_root,
+                },
+            )
+            .await
+            .unwrap(),
         );
         let storage: Arc<dyn Storage> = store.clone();
         let locked = Arc::new(bamboo_storage::LockedSessionStore::new(storage.clone()));
@@ -695,6 +701,45 @@ async fn native_root_admission_groups_nested_children_and_refuses_retryably() {
     let before = harness.runner.admission.available_permits();
     let first = harness.child("one", "root A task one").await;
     let second = harness.child("two", "root A task two").await;
+    let reserved = harness.child("remote-reserved", "remote task").await;
+    let now = chrono::Utc::now();
+    let remote = harness
+        .store
+        .claim_activation(&ActorActivationClaim {
+            actor_id: reserved.id,
+            run_id: "remote-budget-run".into(),
+            lease_owner: "remote-host".into(),
+            lease_expires_at: now + chrono::Duration::minutes(1),
+            inbox_generation: 0,
+            placement_ref: Some(bamboo_domain::ActorPlacementRef {
+                class: bamboo_domain::ActorPlacementClass::Remote,
+                lease_id: "remote-budget-slot".into(),
+                slot_epoch: Some(1),
+            }),
+            now,
+        })
+        .await
+        .unwrap();
+    let error = harness.launch(&first).await.unwrap_err();
+    assert!(error.contains("has reached its native Child admission limit"));
+    harness.assert_retryable_admission_refusal(&first).await;
+    assert_eq!(
+        received_notice.try_recv().unwrap(),
+        (
+            first.id.clone(),
+            crate::execution::spawn::ROOT_CHILD_ADMISSION_LIMIT_MESSAGE,
+        )
+    );
+    harness
+        .store
+        .finish_activation_observed(
+            &remote.fence(),
+            chrono::Utc::now(),
+            bamboo_domain::ActorActivationFinish::Cancelled,
+        )
+        .await
+        .unwrap();
+
     let (active, refused, error) =
         match tokio::join!(harness.launch(&first), harness.launch(&second)) {
             (Ok(()), Err(error)) => (&first, &second, error),

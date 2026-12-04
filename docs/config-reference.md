@@ -637,7 +637,8 @@ sessions in the Host, with separate executors for the external actor backends.
 | Field | Purpose |
 |---|---|
 | `max_concurrent` | Cap on simultaneously running sub-agents (default: 200). |
-| `max_admitted_per_root` | Optional positive cap on admitted native Child runs across a Root tree. A reservation counts from launch preparation through publication, including queued runs. A full Root reports a capacity error. Restart the Host to apply a saved change. |
+| `max_admitted_per_root` | Optional positive cap on unexpired Child Actor leases in one Root tree. Native tasks, owned local Actors, and broker placements using the Host's Actor Directory share it. A reservation counts before the Child starts and releases capacity on completion, cancellation, or lease expiry. |
+| `max_descendants_per_root` | Optional positive cap on retained Child sessions in one Root tree, including nested and completed Children. Each durable Child identity counts once, and deleting the session frees its slot. |
 | `max_spawn_depth` | Maximum depth for new child sessions. Defaults to 4. A root is at depth 0, and 0 disables new children. |
 | `max_total_secs` | Total time limit for a built-in local Child run in seconds (default: 3600). |
 | `max_idle_secs` | Time without recognized activity before cancelling a built-in local Child run, in seconds (default: 900). |
@@ -662,6 +663,10 @@ sessions in the Host, with separate executors for the external actor backends.
 | `codex_allow_danger_bypass` | Second gate for disabling the OS sandbox. The live parent must also be in bypass mode; root workers always downgrade and warn. |
 | `remote_placements` / `schedulable_placements` | Where a sub-agent may run (local / a named Cluster Fabric node) and whether schedules may target it. |
 | `mcp_role_allowlist` | Restrict which MCP servers a sub-agent role may see. |
+
+Restart the Host to apply the Root Child limits. Hosts that share a Session
+store use the same configured limits. A native Child coordinator keeps its
+local Root admission slot through completion publication.
 
 When the nesting cap changes, the host applies it to later child creation.
 Existing child sessions and their history stay available. The tool set of a

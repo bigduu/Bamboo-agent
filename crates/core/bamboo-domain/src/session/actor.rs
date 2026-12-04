@@ -504,6 +504,8 @@ pub enum ActorDirectoryError {
     RootTerminalFactInvalid(&'static str),
     #[error("actor activation is already owned by another live attempt")]
     Busy,
+    #[error("root child admission limit reached")]
+    RootChildAdmissionLimit,
     #[error("actor activation fence is stale or expired")]
     StaleFence,
     #[error("actor lifecycle transition is invalid")]

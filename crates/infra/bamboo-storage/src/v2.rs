@@ -109,6 +109,8 @@ mod conversation_task_undo;
 mod default_actor_context;
 mod host_registry;
 mod idle_child_draft;
+mod root_child_budget;
+pub use root_child_budget::RootChildBudget;
 mod provider_transcript_metrics;
 use provider_transcript_metrics::{
     ProviderTranscriptFootprint, ProviderTranscriptMetrics, SAMPLE_EVERY as TRANSCRIPT_SAMPLE_EVERY,
@@ -1960,6 +1962,7 @@ pub struct SessionStoreV2 {
     session_write_locks: Arc<DashMap<String, Arc<Mutex<()>>>>,
     persistence_metrics: Arc<SessionPersistenceMetrics>,
     provider_transcript_retention: Option<ProviderTranscriptRetention>,
+    root_child_budget: RootChildBudget,
     #[cfg(test)]
     recent_history_cold_reads: AtomicUsize,
     /// Coordinates destructive target lifecycle transitions with durable inbox
@@ -2262,6 +2265,14 @@ impl SessionStoreV2 {
     ///   [`Self::rebuild_index_from_disk`]) so a single bad byte can never make
     ///   the server refuse to boot or orphan intact sessions on disk.
     pub async fn new(bamboo_home_dir: PathBuf) -> io::Result<Self> {
+        Self::new_with_root_child_budget(bamboo_home_dir, RootChildBudget::default()).await
+    }
+
+    /// Open the shared Session store with the Host's Root Child limits.
+    pub async fn new_with_root_child_budget(
+        bamboo_home_dir: PathBuf,
+        root_child_budget: RootChildBudget,
+    ) -> io::Result<Self> {
         let provider_transcript_retention =
             match std::env::var("BAMBOO_PROVIDER_TRANSCRIPT_RETENTION") {
                 Ok(config) => Some(serde_json::from_str(&config).map_err(|_| {
@@ -2279,13 +2290,31 @@ impl SessionStoreV2 {
                     ));
                 }
             };
-        Self::new_with_provider_transcript_retention(bamboo_home_dir, provider_transcript_retention)
-            .await
+        Self::open(
+            bamboo_home_dir,
+            provider_transcript_retention,
+            root_child_budget,
+        )
+        .await
     }
 
+    #[cfg(test)]
     async fn new_with_provider_transcript_retention(
         bamboo_home_dir: PathBuf,
         provider_transcript_retention: Option<ProviderTranscriptRetention>,
+    ) -> io::Result<Self> {
+        Self::open(
+            bamboo_home_dir,
+            provider_transcript_retention,
+            RootChildBudget::default(),
+        )
+        .await
+    }
+
+    async fn open(
+        bamboo_home_dir: PathBuf,
+        provider_transcript_retention: Option<ProviderTranscriptRetention>,
+        root_child_budget: RootChildBudget,
     ) -> io::Result<Self> {
         let sessions_dir = bamboo_home_dir.join("sessions");
         let index_path = bamboo_home_dir.join("sessions.json");
@@ -2316,6 +2345,7 @@ impl SessionStoreV2 {
             session_write_locks: Arc::new(DashMap::new()),
             persistence_metrics,
             provider_transcript_retention,
+            root_child_budget,
             #[cfg(test)]
             recent_history_cold_reads: AtomicUsize::new(0),
             session_lifecycle_lock: std::sync::Arc::new(RwLock::new(())),
@@ -9179,6 +9209,18 @@ impl SessionStoreV2 {
         let runtime_bytes = serde_json::to_vec_pretty(&runtime_snapshot)?;
         let serialized_bytes = runtime_bytes.len().saturating_add(session_bytes.len());
         stages.serialization = serialization_started.elapsed();
+        let root_id = if session.kind == SessionKind::Root {
+            session.id.as_str()
+        } else {
+            session.root_session_id.as_str()
+        };
+        if !guards.retains_tree_for(root_id) {
+            let tree = self.acquire_actor_tree_write_guard(root_id).await?;
+            guards.hold_tree(tree);
+        }
+        if session.kind == SessionKind::Child && previous_main.is_none() {
+            self.check_child_birth_budget(root_id).await?;
+        }
         let directory_started = Instant::now();
         let rel_path = self.ensure_default_writer_dirs(session, guards).await?;
         let abs_dir = self.abs_path_from_rel(&rel_path);
@@ -9189,15 +9231,6 @@ impl SessionStoreV2 {
             .as_ref()
             .zip(previous_sidecar.as_ref())
             .and_then(|(main, side)| actor_tree_runtime_projection(side, main));
-        let root_id = if session.kind == SessionKind::Root {
-            session.id.as_str()
-        } else {
-            session.root_session_id.as_str()
-        };
-        if !guards.retains_tree_for(root_id) {
-            let tree = self.acquire_actor_tree_write_guard(root_id).await?;
-            guards.hold_tree(tree);
-        }
         let presentation_observations = if let (Some(candidate), Some(mutation)) =
             (presentation_candidate.as_mut(), mutation)
         {

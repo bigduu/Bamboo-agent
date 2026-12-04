@@ -4,11 +4,12 @@ use actix_web::{web, App, HttpResponse, HttpServer};
 use bamboo_agent_core::storage::Storage;
 use bamboo_broker::{client_config_trusting_cert, BrokerClient};
 use bamboo_domain::{
-    ActorActivation, ActorActivationStatus, ActorDirectoryEntry, ActorDirectoryError,
-    ActorDirectoryPort, HostRegistryError, Session, WorkerSlotLease,
+    ActorActivation, ActorActivationClaim, ActorActivationFinish, ActorActivationStatus,
+    ActorDirectoryEntry, ActorDirectoryError, ActorDirectoryPort, HostRegistryError, Session,
+    WorkerSlotLease,
 };
 use bamboo_storage::v2::{BrokerTerminalReceipt, FileHostRegistry};
-use bamboo_storage::SessionStoreV2;
+use bamboo_storage::{RootChildBudget, SessionStoreV2};
 use bamboo_subagent::{
     provision::{ChildIdentity, ExecutorSpec, ModelRefSpec, ScopedCredential},
     AgentRef, BusEndpoint, ProvisionSpec,
@@ -18,6 +19,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     io::{Read, Seek, SeekFrom, Write},
+    num::NonZeroU32,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -927,6 +929,53 @@ async fn cancelled_slot_reuse(context: RemoteProofContext<'_>) {
     );
     wait_runs_settled(data).await;
 }
+
+async fn assert_remote_root_budget(
+    data: &Path,
+    parent: &Session,
+    client: &reqwest::Client,
+    base: &str,
+    probe: &Probe,
+) {
+    let store = SessionStoreV2::new_with_root_child_budget(
+        data.to_path_buf(),
+        RootChildBudget {
+            max_active: NonZeroU32::new(1),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let nested =
+        Session::new_child_of("local-budget-reservation", parent, "remote-child", "worker");
+    store.save_session(&nested).await.unwrap();
+    let now = Utc::now();
+    let local = store
+        .claim_activation(&ActorActivationClaim {
+            actor_id: nested.id,
+            run_id: "local-budget-run".into(),
+            lease_owner: "local-budget-host".into(),
+            lease_expires_at: now + ChronoDuration::minutes(2),
+            inbox_generation: 0,
+            placement_ref: None,
+            now,
+        })
+        .await
+        .unwrap();
+    let requested_at = SystemTime::now();
+    turn(client, base, probe, 1, 0).await;
+    let refused = wait_child_after(data, &parent.id, "error", requested_at).await;
+    assert!(refused
+        .last_run_error()
+        .unwrap_or_default()
+        .contains("root child admission limit reached"));
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 0);
+    store
+        .finish_activation_observed(&local.fence(), Utc::now(), ActorActivationFinish::Cancelled)
+        .await
+        .unwrap();
+}
+
 #[actix_web::test]
 async fn actual_host_pinned_remote_runs_cancels_and_explicitly_replaces_over_wss() {
     Box::pin(fixture()).await;
@@ -1198,7 +1247,7 @@ async fn fixture() {
     drop(observer); // Fixed parent identity cannot have concurrent subscribers.
     let config = json!({"provider":"openai","features":{"provider_model_ref":true},"providers":{"openai":{"api_key":"fixture-key","base_url":provider,"model":"remote-root"}},
         "defaults":{"chat":{"provider":"openai","model":"remote-root"},"subagent_models":{"worker":{"provider":"openai","model":"remote-child"}}},
-        "subagents":{"runtime":"actor","executor":"bamboo_runtime","max_concurrent":2,"remote_placements":[{"role":ROLE,"endpoint":url,
+        "subagents":{"runtime":"actor","executor":"bamboo_runtime","max_concurrent":2,"max_admitted_per_root":1,"remote_placements":[{"role":ROLE,"endpoint":url,
             "token_env":"BAMBOO_REMOTE_HOST_TOKEN","ca_cert_file":cert,"broker_peer":{"parent_mailbox":"remote-parent","parent_role":"host","worker_mailbox":"remote-worker","worker_role":"worker"},
             "placement_requirements":{"trust_zone":"trusted","workspace_label":"clean-git","network_zone":"internal","require_network_isolation":true}}]}});
     // Initialize provider/defaults once; restarts update only the selected route.
@@ -1304,6 +1353,10 @@ async fn fixture() {
         serde_json::to_value(&saved.subagents().remote_placements).unwrap(),
         config["subagents"]["remote_placements"]
     );
+    Box::pin(assert_remote_root_budget(
+        &data, &original, &client, &base, &p,
+    ))
+    .await;
     turn(&client, &base, &p, 1, 0).await;
     wait_calls(&p, 1).await;
     let completed = wait_child(&data, &child_id, "completed").await;

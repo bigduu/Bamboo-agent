@@ -23,11 +23,11 @@ use bamboo_agent_core::tools::tool_start_arguments_for_display;
 use bamboo_agent_core::{AgentError, AgentEvent, Role, Session};
 use bamboo_domain::poison::PoisonRecover;
 use bamboo_domain::{
-    ActorActivationClaim, ActorActivationFence, ActorActivationFinish, ActorDirectoryPort,
-    ActorLogicalState, ActorSnapshotLimits, ActorSnapshotPort, ActorSnapshotPrincipal, HookResult,
-    ParentQuestion, ParentQuestionCheckpointV1, SessionInboxClaim, SessionInboxConsumerId,
-    SessionInboxFailureReport, SessionInboxLeaseRequest, SessionInboxOwnedClaim, SessionInboxPort,
-    PARENT_QUESTION_CHECKPOINT_ACTION,
+    ActorActivationClaim, ActorActivationFence, ActorActivationFinish, ActorDirectoryError,
+    ActorDirectoryPort, ActorLogicalState, ActorSnapshotLimits, ActorSnapshotPort,
+    ActorSnapshotPrincipal, HookResult, ParentQuestion, ParentQuestionCheckpointV1,
+    SessionInboxClaim, SessionInboxConsumerId, SessionInboxFailureReport, SessionInboxLeaseRequest,
+    SessionInboxOwnedClaim, SessionInboxPort, PARENT_QUESTION_CHECKPOINT_ACTION,
 };
 use bamboo_domain::{HostPlacementIntent, HostPlacementRequest, WorkerSlotLease};
 use sha2::{Digest, Sha256};
@@ -731,9 +731,14 @@ impl ActivePlacementLease {
                     now: chrono::Utc::now(),
                 })
                 .await
-                .map_err(|_| {
-                    tracing::warn!(stage = "actor_claim", "remote placement admission failed");
-                    remote_broker_unavailable()
+                .map_err(|error| match error {
+                    ActorDirectoryError::RootChildAdmissionLimit => {
+                        AgentError::LLM(error.to_string())
+                    }
+                    _ => {
+                        tracing::warn!(stage = "actor_claim", "remote placement admission failed");
+                        remote_broker_unavailable()
+                    }
                 })?;
             let fence = activation.fence();
             claimed_fence = Some(fence.clone());
@@ -4776,8 +4781,24 @@ impl PlainActorActivation {
                     }),
                     now,
                 })
-                .await
-                .map_err(|error| AgentError::LLM(error.to_string()))?;
+                .await;
+            if let (Err(ActorDirectoryError::RootChildAdmissionLimit), Some(recovered)) =
+                (&claimed, &recovered)
+            {
+                // The rejected activation did not start. Keep the original
+                // input in place and let the next recovery reclaim it now.
+                input_inbox
+                    .release_owned(&session.id, recovered)
+                    .await
+                    .map_err(|error| {
+                        tracing::warn!(%error, "root child limit recovery release unconfirmed");
+                        AgentError::LLM(format!(
+                            "{}; Inbox lease release unconfirmed",
+                            ActorDirectoryError::RootChildAdmissionLimit
+                        ))
+                    })?;
+            }
+            let claimed = claimed.map_err(|error| AgentError::LLM(error.to_string()))?;
             let activation = Self {
                 store,
                 fence: claimed.fence(),
@@ -13668,9 +13689,15 @@ mod tests {
             }
             eprintln!("pre-ACK {case}: recovery expiry control at {recovery_at}");
             let second = Arc::new(
-                bamboo_storage::SessionStoreV2::new(temp.path().into())
-                    .await
-                    .unwrap(),
+                bamboo_storage::SessionStoreV2::new_with_root_child_budget(
+                    temp.path().into(),
+                    bamboo_storage::RootChildBudget {
+                        max_active: std::num::NonZeroU32::new(1),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap(),
             );
             let binding = actor_binding(
                 second.clone(),
@@ -13685,6 +13712,55 @@ mod tests {
                 .register_run(&child.id, "replacement-run")
                 .await
                 .unwrap();
+            if case == "accepted" {
+                let sibling = Session::new_child_of("budget-sibling", &parent, "model", "sibling");
+                second.save_session(&sibling).await.unwrap();
+                let now = chrono::Utc::now();
+                let held = second
+                    .claim_activation(&ActorActivationClaim {
+                        actor_id: sibling.id,
+                        run_id: "occupy-root-budget".into(),
+                        lease_owner: "other-host".into(),
+                        lease_expires_at: now + chrono::Duration::minutes(1),
+                        inbox_generation: 0,
+                        placement_ref: None,
+                        now,
+                    })
+                    .await
+                    .unwrap();
+                let refusal = PlainActorActivation::start_and_prepare(
+                    second.clone(),
+                    &mut child,
+                    &binding,
+                    Some("replacement-run"),
+                    Some(policy.clone()),
+                    true,
+                    Some("probed-new-worker"),
+                )
+                .await;
+                assert!(
+                    matches!(refusal, Err(AgentError::LLM(message)) if message == ActorDirectoryError::RootChildAdmissionLimit.to_string())
+                );
+                let leases = inbox
+                    .inspect_owned_leases(&child.id, 2, chrono::Utc::now())
+                    .await
+                    .unwrap();
+                assert_eq!(leases.len(), 1);
+                assert!(leases[0].expired, "refusal leaves the input reclaimable");
+                assert!(!inbox.was_admitted(&child.id, &envelope.id).await.unwrap());
+                assert_eq!(
+                    second.inspect_actor(&child.id).await.unwrap().activation,
+                    Some(original)
+                );
+                second
+                    .finish_activation_observed(
+                        &held.fence(),
+                        chrono::Utc::now(),
+                        ActorActivationFinish::Cancelled,
+                    )
+                    .await
+                    .unwrap();
+            }
             let prepared = PlainActorActivation::start_and_prepare(
                 second.clone(),
                 &mut child,

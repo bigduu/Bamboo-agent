@@ -1,8 +1,8 @@
 use super::init::{
     build_connect_manager, build_provider_handles_with_injected,
     build_schedule_manager_with_shutdown, build_spawn_scheduler, init_mcp_manager,
-    init_metrics_service, init_schedule_store, init_skill_manager, init_storage,
-    load_permission_checker, spawn_session_map_cleanup_task,
+    init_metrics_service, init_schedule_store, init_skill_manager,
+    init_storage_with_root_child_budget, load_permission_checker, spawn_session_map_cleanup_task,
 };
 use super::tools::{build_base_tools, build_root_tools};
 use super::*;
@@ -425,7 +425,12 @@ impl AppState {
         ));
         // Wire the configured-default-workspace resolver into agent-core. This keeps
         let data_dir = bamboo_home_dir.clone();
-        let (session_store, storage) = init_storage(&data_dir).await?;
+        let root_child_budget = bamboo_storage::RootChildBudget {
+            max_descendants: config.subagents().max_descendants_per_root,
+            max_active: config.subagents().max_admitted_per_root,
+        };
+        let (session_store, storage) =
+            init_storage_with_root_child_budget(&data_dir, root_child_budget).await?;
         let session_create_operations =
             Arc::new(super::session_create_operations::SessionCreateOperationStore::new(&data_dir));
         let mutation_idempotency =

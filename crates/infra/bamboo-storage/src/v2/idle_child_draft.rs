@@ -147,6 +147,7 @@ impl SessionStoreV2 {
                         return Err(cancelled());
                     }
                     let tree = self.acquire_actor_tree_write_guard(root_id).await?;
+                    self.check_child_birth_budget(root_id).await?;
                     let children = self.sessions_dir.join(root_id).join("children");
                     match fs::symlink_metadata(&children).await {
                         Ok(metadata) if metadata.is_dir() => {}
