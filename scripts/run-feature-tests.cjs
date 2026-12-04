@@ -412,7 +412,7 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #3582 verifies Root mode compatibility in default Storage and ordinary Ultra
 // tool and Skill eligibility in the existing Core, Engine, SDK, Server and CLI suites.
 // Retiring backlinks updates the fingerprint of the same feature-sensitive Rust files.
-const FEATURE_SOURCE_SHA256 = "1a37f09c58b43c535e99cf7337c4fad4b50156e5f3f2ef1f29e2f569a643e4dd";
+const FEATURE_SOURCE_SHA256 = "2d670a18178bb8bb2bfcd28907c31afe39fc96f15ea32ca55742542e6df799ff";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
