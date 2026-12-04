@@ -104,7 +104,6 @@ impl TicketApplication {
         if !SessionCallerReference::from(&root).is_ordinary_root()
             || root.project_id_meta().as_deref() != Some(project.id.as_str())
             || project_manager::manager_matches(&project, &root)
-            || root.root_orchestration_only_enabled()
         {
             return Err(Error::ScopeDenied(
                 "Select an ordinary Session in this Project".into(),
