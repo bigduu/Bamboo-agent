@@ -409,7 +409,8 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // the Host dispatch in packages-3, and the remote Worker in agent-tests-2.
 // #3575 covers registered idle resident reassignment, recovery and stale
 // writers in server-other. The default Storage and Engine owners are unchanged.
-const FEATURE_SOURCE_SHA256 = "c325ee4fdeb8da3e21ba38effd18ee7a7d9b359748874d99183228cab3e7a226";
+// Updated after retiring documentation referenced by feature-sensitive Rust files.
+const FEATURE_SOURCE_SHA256 = "af451ed0e474f5f90b0bf8c9caaa63adeb2a40fe8b653d65ef9d09413fc2b7b7";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

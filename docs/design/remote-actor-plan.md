@@ -1,6 +1,6 @@
 # Remote Actor 方案设计:远程拉起 sub-agent
 
-> 本文是 [《Sub-Agent 运行时设计:虚拟 Actor 模型》](./subagent-actor-runtime-design.md) 的**延续设计**。前者定义了 actor 模型本身(虚拟 actor / mailbox / 三层上下文 / 投递面 vs 上下文面);本文只回答一个问题:
+> Actor、Mailbox 和部署入口见 [SubAgent 源码](../../crates/infra/bamboo-subagent/src/lib.rs)。本文记录远端激活的演进。
 >
 > **如何让一个 actor 不在本机进程里跑,而在远程主机上拉起并运行?**
 >
@@ -322,6 +322,5 @@ broker Run、断线重启、旧 ACK/Event/Cancel fencing 和同一 ActorId 的�
 
 ## 参考
 
-- [《Sub-Agent 运行时设计:虚拟 Actor 模型》](./subagent-actor-runtime-design.md) —— 本设计的基础(actor 模型 / mailbox / 三层上下文)
 - `crates/infra/bamboo-subagent/src/` —— 当前实现源码
 - [#791 的交付记录](https://github.com/bigduu/Bamboo-agent/issues/791)

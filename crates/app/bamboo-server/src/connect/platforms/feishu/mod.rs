@@ -2,9 +2,7 @@
 //!
 //! No public IP / webhook: inbound events arrive over a WS long-connection
 //! (`ws.rs`); outbound sends and the `tenant_access_token` cache go over
-//! plain REST (`api.rs`); the wire frame shape is `pbbp2.rs`. See
-//! `docs/feishu-adapter-plan.md` §2c for the full protocol writeup this
-//! module implements.
+//! plain REST (`api.rs`); the wire frame shape is declared in `pbbp2.rs`.
 //!
 //! Module split:
 //! - `pbbp2.rs` — vendored `Frame`/`Header` proto2 wire types.
@@ -189,9 +187,7 @@ impl Platform for FeishuPlatform {
             // calls `reply()` for the initial streaming status message too,
             // and `edit()` can only PATCH a card — never a text message (the
             // text PUT has a 20-edit cap). Sending a uniform card shape for
-            // every reply means this adapter never has to guess which call
-            // site it's serving. See `docs/feishu-adapter-plan.md` §2c
-            // outbound decision 4.
+            // every reply lets the renderer edit the initial status message.
             let buttons = if index + 1 == chunk_count {
                 msg.buttons.as_deref()
             } else {
@@ -307,11 +303,8 @@ fn escape_feishu_markdown(text: &str) -> String {
 /// Builds a schema-2.0 interactive card: `config.update_multi:true`, a
 /// markdown body element (fixed `element_id:"main_text"`, escaped text), and
 /// — when present — one `column_set` element per button row (one weighted
-/// column per button), per `docs/feishu-adapter-plan.md` §2c outbound
-/// decision 2. The exact button element wrapper is this
-/// adapter's own choice: the plan pins ONLY the `behaviors`/`value.cb`
-/// shape, not the surrounding container, so this is the one place protocol
-/// shape was inferred rather than verified — flagged in the task report.
+/// column per button). Callback buttons store the response identifier in
+/// `behaviors[].value.cb`.
 fn build_card(text: &str, buttons: Option<&[Vec<Button>]>) -> serde_json::Value {
     let mut elements = vec![serde_json::json!({
         "tag": "markdown",
