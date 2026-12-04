@@ -428,6 +428,22 @@ impl SessionExecutionReservation {
         self.finish_root_actor_with_stop(outcome).await;
     }
 
+    /// A mode conflict rejected this exact HTTP admission before provider
+    /// startup. Keep the previous run's public status if no input was written.
+    pub async fn finish_mode_rejected_root_admission(&mut self) {
+        if self.cancel_token.is_cancelled() {
+            return;
+        }
+        if let Some(owner) = self.root_actor.take() {
+            if let Err(error) = owner
+                .finish_observed(bamboo_domain::ActorActivationFinish::Cancelled, true)
+                .await
+            {
+                tracing::warn!(%error, "Rejected Root admission closure unconfirmed");
+            }
+        }
+    }
+
     async fn finish_root_actor_with_stop(
         &mut self,
         outcome: bamboo_domain::ActorActivationFinish,
@@ -2107,7 +2123,7 @@ pub fn spawn_session_execution_with_title_generation(
                 } else {
                     bamboo_domain::ActorActivationFinish::Succeeded
                 };
-                let finished = owner.finish_observed(outcome).await;
+                let finished = owner.finish_observed(outcome, false).await;
                 if let Err(error) = &finished {
                     tracing::warn!(%session_id, %error, "Root Actor closure unconfirmed");
                 }
@@ -2439,7 +2455,7 @@ impl RootActorExecution {
         outcome: bamboo_domain::ActorActivationFinish,
         admission: Option<&super::root_execution_lifetime::RootRunAdmission>,
     ) -> bool {
-        match self.finish_observed(outcome).await {
+        match self.finish_observed(outcome, false).await {
             Ok(()) => {
                 outcome == bamboo_domain::ActorActivationFinish::Cancelled
                     && admission.is_some_and(|admission| admission.record_prelaunch_stop())
@@ -2454,6 +2470,7 @@ impl RootActorExecution {
     async fn finish_observed(
         mut self,
         outcome: bamboo_domain::ActorActivationFinish,
+        rejected_admission: bool,
     ) -> std::io::Result<()> {
         self.stop_renewal.cancel();
         let renewal = match self.renewal.take() {
@@ -2464,11 +2481,17 @@ impl RootActorExecution {
         let owner = self.binding.owner.clone();
         let publish = self.binding.terminal_publisher.clone();
         let finish = tokio::spawn(async move {
-            directory
-                .finish_root_activation_observed(&owner, chrono::Utc::now(), outcome, publish)
-                .await
-                .map(|_| ())
-                .map_err(std::io::Error::other)
+            let now = chrono::Utc::now();
+            let finished = if rejected_admission {
+                directory
+                    .finish_rejected_root_admission(&owner, now, publish)
+                    .await
+            } else {
+                directory
+                    .finish_root_activation_observed(&owner, now, outcome, publish)
+                    .await
+            };
+            finished.map(|_| ()).map_err(std::io::Error::other)
         });
         self.binding.disarm_abandonment();
         finish.await.map_err(std::io::Error::other)??;

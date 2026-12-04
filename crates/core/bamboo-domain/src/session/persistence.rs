@@ -68,6 +68,7 @@ pub struct RootInboxAdmission {
     pub merged: usize,
     pub committed_messages: Vec<crate::Message>,
     pub admission_error: Option<String>,
+    pub rejected_root_chat_input: Option<crate::SessionInboxReceipt>,
 }
 
 /// Merge messages from a live runner snapshot into an already-durable

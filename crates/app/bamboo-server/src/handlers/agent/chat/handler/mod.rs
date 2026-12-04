@@ -1150,31 +1150,26 @@ async fn handle_chat(
     };
     let queued = ingress_receipt.is_some();
     if queued {
-        let receipt = ingress_receipt.as_ref().expect("queued receipt");
-        match state
-            .session_inbox
-            .was_admitted(&session.id, &receipt.id)
-            .await
-        {
-            Ok(false) => {
-                session
-                    .metadata
-                    .insert("chat.queued_ingress.v1".into(), receipt.id.to_string());
-                crate::handlers::agent::events::mark_pending_turn(&mut session);
-            }
-            Ok(true) => {}
-            Err(error) if req.expected_root_mode.is_some() => {
-                tracing::warn!(%session_id, %error, "queued chat was accepted but its admission status could not be refreshed");
-                if let Some(staging) = staged_workflow_activation.as_mut() {
-                    staging.release().await;
+        if req.expected_root_mode.is_none() {
+            let receipt = ingress_receipt.as_ref().expect("queued receipt");
+            match state
+                .session_inbox
+                .was_admitted(&session.id, &receipt.id)
+                .await
+            {
+                Ok(false) => {
+                    session
+                        .metadata
+                        .insert("chat.queued_ingress.v1".into(), receipt.id.to_string());
+                    crate::handlers::agent::events::mark_pending_turn(&mut session);
                 }
-                return created_chat_response(session_id, Some(receipt));
-            }
-            Err(error) => {
-                return crate::error::json_error(
-                    actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-                    error.to_string(),
-                )
+                Ok(true) => {}
+                Err(error) => {
+                    return crate::error::json_error(
+                        actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
+                        error.to_string(),
+                    )
+                }
             }
         }
     } else if !queue_root_input {

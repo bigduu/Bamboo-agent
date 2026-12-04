@@ -9,9 +9,9 @@ use std::sync::Arc;
 
 use bamboo_agent_core::{AgentError, Message, Session};
 use bamboo_domain::{
-    AgentRuntimeState, SessionInboxPort, SessionMessageBody, SessionMessageContent,
-    SessionMessageEnvelope, SessionMessageId, SessionMessageKind, SessionMessageSource,
-    SessionRuntimeInstruction,
+    AgentRuntimeState, SessionInboxPort, SessionInboxReceipt, SessionMessageBody,
+    SessionMessageContent, SessionMessageEnvelope, SessionMessageId, SessionMessageKind,
+    SessionMessageSource, SessionRuntimeInstruction,
 };
 use bamboo_storage::ChildOutcomeBudget;
 
@@ -645,10 +645,11 @@ pub struct TurnBoundaryRefresh {
     /// boundary. Callers may publish these only after this function returns;
     /// recovery of an already-committed message is intentionally excluded.
     pub committed_messages: Vec<Message>,
-    /// An unresolved ACK stops this activation even if its transcript and
-    /// permanent receipt are already durable. Neither is proof that ACK returned
-    /// successfully; the next safe boundary can retry existing recovery.
+    /// An admission failure stops this activation before provider reasoning.
+    /// In particular, a durable transcript does not confirm that ACK completed.
     pub admission_error: Option<String>,
+    /// Exact stale mode-bound input retired before entering the transcript.
+    pub rejected_root_chat_input: Option<SessionInboxReceipt>,
     /// `None` when there was no storage / no on-disk session to read.
     pub disk_permission_mode: Option<bamboo_domain::SessionPermissionMode>,
 }
@@ -956,10 +957,12 @@ struct InboxAdmission {
     merged: usize,
     committed_messages: Vec<Message>,
     admission_error: Option<String>,
+    rejected_root_chat_input: Option<SessionInboxReceipt>,
 }
 
 pub(crate) enum InboxAdmissionBoundary {
     Explicit,
+    ProviderStartup,
     ProviderTurn,
 }
 
@@ -988,13 +991,22 @@ async fn admit_session_inbox(
             if let Some(error) = &admission.admission_error {
                 tracing::warn!(session_id = %session.id, %error, "owned Root Inbox admission stopped");
             }
+            let admission_error = if admission.admission_error.is_some() {
+                Some(INBOX_CLAIM_UNRESOLVED.to_string())
+            } else if admission.rejected_root_chat_input.is_some()
+                && (!matches!(boundary, InboxAdmissionBoundary::ProviderTurn)
+                    || persistence.root_inbox_receipt().is_some())
+            {
+                Some("Root mode changed before the queued chat entered execution".into())
+            } else {
+                None
+            };
             return InboxAdmission {
-                observation_complete: admission.admission_error.is_none(),
+                observation_complete: admission_error.is_none(),
                 merged: admission.merged,
                 committed_messages: admission.committed_messages,
-                admission_error: admission
-                    .admission_error
-                    .map(|_| INBOX_CLAIM_UNRESOLVED.to_string()),
+                admission_error,
+                rejected_root_chat_input: admission.rejected_root_chat_input,
             };
         }
         Err(error) => {
@@ -1022,7 +1034,7 @@ async fn admit_session_inbox(
         observation_complete: count == 0,
         ..Default::default()
     };
-    let mut outcome_budget = matches!(boundary, InboxAdmissionBoundary::ProviderTurn)
+    let mut outcome_budget = (!matches!(boundary, InboxAdmissionBoundary::Explicit))
         .then(|| ChildOutcomeBudget::from_inbox(inbox.as_ref()));
     for (index, claim) in claims.into_iter().enumerate() {
         let permanently_admitted = match inbox.was_admitted(&session.id, &claim.envelope.id).await {
@@ -1472,16 +1484,15 @@ async fn refresh_turn_boundary_inner(
             merged: admission.merged,
             committed_messages: admission.committed_messages,
             admission_error: admission.admission_error,
+            rejected_root_chat_input: admission.rejected_root_chat_input,
             disk_permission_mode,
         };
     }
 
     let Some(latest) = latest else {
         return TurnBoundaryRefresh {
-            merged: 0,
-            committed_messages: Vec::new(),
-            admission_error: None,
             disk_permission_mode,
+            ..Default::default()
         };
     };
 
@@ -1522,10 +1533,8 @@ async fn refresh_turn_boundary_inner(
             }
         }
         return TurnBoundaryRefresh {
-            merged: 0,
-            committed_messages: Vec::new(),
-            admission_error: None,
             disk_permission_mode,
+            ..Default::default()
         };
     };
 
@@ -1581,16 +1590,15 @@ async fn refresh_turn_boundary_inner(
         return TurnBoundaryRefresh {
             merged,
             committed_messages: if saved { appended_messages } else { Vec::new() },
-            admission_error: None,
             disk_permission_mode,
+            ..Default::default()
         };
     }
 
     TurnBoundaryRefresh {
         merged,
-        committed_messages: Vec::new(),
-        admission_error: None,
         disk_permission_mode,
+        ..Default::default()
     }
 }
 
@@ -1686,6 +1694,7 @@ mod tests {
                         &cancel,
                         None,
                         "actual-parity-run",
+                        true,
                     )
                     .await
                     .unwrap();

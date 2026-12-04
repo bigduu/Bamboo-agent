@@ -625,6 +625,17 @@ pub trait ActorDirectoryPort: Send + Sync {
         Err(ActorDirectoryError::InvalidTransition)
     }
 
+    /// Cancel a rejected Root admission while preserving the previous run's
+    /// projection if this owner has not written an observation.
+    async fn finish_rejected_root_admission(
+        &self,
+        _owner: &crate::RootActorRuntimeWrite,
+        _now: DateTime<Utc>,
+        _publish: Option<crate::storage::RootActorRuntimePublisher>,
+    ) -> Result<ActorActivation, ActorDirectoryError> {
+        Err(ActorDirectoryError::InvalidTransition)
+    }
+
     async fn retire_actor(
         &self,
         actor_id: &str,

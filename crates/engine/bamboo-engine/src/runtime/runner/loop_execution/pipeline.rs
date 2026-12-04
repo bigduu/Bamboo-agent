@@ -4056,6 +4056,9 @@ async fn run_pipeline_inner(
                 cancel_token,
                 state.metrics_collector.as_ref(),
                 &state.execution_id,
+                turn_counter > 0
+                    || config.initial_untrusted_inputs().is_some()
+                    || state.current_inputs.is_some(),
             )
             .await?;
         // Use this boundary's newly admitted inputs, never replayed history or

@@ -8842,6 +8842,14 @@ impl SessionStoreV2 {
             &mut normalized,
             previous_main.as_ref(),
         );
+        root_actor_input::retain_root_chat_mode_pin(
+            &mut normalized,
+            previous_main.as_ref(),
+            guards.input.as_ref(),
+            guards.root_outcome_finalized,
+            current_main.parent().expect("session.json has a parent"),
+        )
+        .await?;
         if let Some(previous) = previous_main.as_ref() {
             normalized.adopt_model_selection(previous);
             retain_side_chat_clear_epoch(previous, &mut normalized);
@@ -9705,6 +9713,24 @@ impl Storage for SessionStoreV2 {
                 current_enabled: session.root_orchestration_only_enabled(),
                 current_tool_revision: session.root_tool_authority_revision,
             });
+        }
+        if request.action == RootModeOperationAction::Select
+            && request.requested_enabled != session.root_orchestration_only_enabled()
+        {
+            if let Some((cursor, pin)) = session
+                .session_inbox_admission()
+                .and_then(|cursor| cursor.root_chat_mode_pin.as_ref().map(|pin| (cursor, pin)))
+            {
+                let directory = self.sessions_dir.join(&session.id);
+                if !pin.terminal_checkpointed
+                    || !root_actor_input::root_chat_mode_acks_complete(cursor, pin, &directory)
+                        .await
+                {
+                    return Ok(RootModeOperationDecision::ChatModePinned {
+                        message_id: pin.message_id.clone(),
+                    });
+                }
+            }
         }
 
         let original = session.clone();

@@ -49,6 +49,9 @@ pub enum RootModeOperationDecision {
     BirthMismatch,
     OperationConflict,
     FutureEpoch,
+    ChatModePinned {
+        message_id: super::SessionMessageId,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -79,6 +82,19 @@ pub struct RootChatModePrecondition {
     pub tool_authority_revision: u64,
 }
 
+/// The Inbox input that first pinned this unfinished Root turn. Storage writes
+/// and retires the pin in the same Main checkpoint as the turn itself.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RootChatModePin {
+    pub message_id: super::SessionMessageId,
+    pub generation: u64,
+    pub expected: RootChatModePrecondition,
+    /// A completed or cancelled turn is waiting for earlier Inbox ACKs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub terminal_checkpointed: bool,
+}
+
 impl RootChatModePrecondition {
     pub fn is_valid(&self) -> bool {
         self.birth_token.len() == 64
@@ -89,9 +105,15 @@ impl RootChatModePrecondition {
     }
 
     pub fn matches_session(&self, session: &Session) -> bool {
+        self.epoch == session.root_mode_transition_epoch && self.matches_tool_mode(session)
+    }
+
+    /// A recorded no-op or recovery may advance the operation epoch without
+    /// changing the tool mode already in force for an admitted turn.
+    pub fn matches_tool_mode(&self, session: &Session) -> bool {
         session.kind == super::SessionKind::Root
             && session.parent_session_id.is_none()
-            && session.root_mode_transition_epoch == self.epoch
+            && session.authority_identity.is_ordinary()
             && session.root_tool_authority_revision == self.tool_authority_revision
             && session.root_mode_birth_token() == self.birth_token
     }
