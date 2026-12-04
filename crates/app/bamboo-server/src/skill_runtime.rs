@@ -53,22 +53,15 @@ fn engine_error(error: ToolError) -> AgentError {
     AgentError::Tool(error.to_string())
 }
 
-// A host-selected Ultra Root uses the finite runtime with an empty Skills
-// surface. This predicate is eligibility only; the real reservation and
-// registered Root executor remain mandatory at bind_registered_execution.
+// Both thinking modes use the registered Main runtime. Binding still
+// requires the actual reservation and registered Root executor.
 pub(crate) fn registered_main(session: &Session) -> bool {
     session.kind == bamboo_domain::SessionKind::Root
         && session.parent_session_id.is_none()
         && session.root_session_id == session.id
         && session.spawn_depth == 0
         && session.authority_identity.is_ordinary()
-        && (!session.root_orchestration_only_enabled()
-            || (session.root_tool_authority_revision > 0
-                && session.validate_root_orchestration_compatibility().is_ok()))
-}
-
-pub(crate) fn ordinary_main(session: &Session) -> bool {
-    registered_main(session) && !session.root_orchestration_only_enabled()
+        && (!session.root_orchestration_only_enabled() || session.root_tool_authority_revision > 0)
 }
 
 // Capture the resolved directory once. Re-resolving the original alias on
@@ -220,7 +213,7 @@ struct Policy {
     configured_mode: bamboo_domain::PermissionMode,
     session_id: String,
     root_revision: u64,
-    orchestration_only: bool,
+    thinking_mode: bamboo_domain::RootThinkingMode,
     permission_mode: SessionPermissionMode,
     plan: bool,
     workspace: Option<std::path::PathBuf>,
@@ -251,7 +244,7 @@ impl Policy {
             base,
             session_id: session.id.clone(),
             root_revision: session.root_tool_authority_revision,
-            orchestration_only: session.root_orchestration_only_enabled(),
+            thinking_mode: session.root_thinking_mode(),
             permission_mode: permission_mode(session),
             plan: session
                 .agent_runtime_state
@@ -286,7 +279,7 @@ impl Policy {
             return Err(denied("Native Main identity changed"));
         }
         if session.root_tool_authority_revision != self.root_revision
-            || session.root_orchestration_only_enabled() != self.orchestration_only
+            || session.root_thinking_mode() != self.thinking_mode
         {
             return Err(denied("Native Root tool authority revision changed"));
         }
@@ -326,8 +319,7 @@ impl Policy {
     // No other policy or uncommitted Source change is accepted here.
     fn check_ordinary_session(&self, session: &Session) -> Result<bool, ToolError> {
         self.check_execution_identity(session)?;
-        let tightened = !self.orchestration_only
-            && self.permission_mode == SessionPermissionMode::Bypass
+        let tightened = self.permission_mode == SessionPermissionMode::Bypass
             && permission_mode(session) == SessionPermissionMode::Default;
         if (!tightened && permission_mode(session) != self.permission_mode)
             || session
@@ -404,7 +396,7 @@ pub(crate) async fn prepare_envelope(
     let Some(selection) = selection else {
         return Ok(());
     };
-    if !ordinary_main(candidate) {
+    if !registered_main(candidate) {
         return Err(denied("Native Skill selection requires ordinary Main"));
     }
     let policy = Policy::new(
@@ -558,22 +550,7 @@ impl NativeRun {
         }
         Ok(())
     }
-    async fn check_durable_session(&self) -> Result<(), ToolError> {
-        let binding = self.source.binding()?;
-        let session = self
-            .policy
-            .state
-            .storage
-            .load_session(&self.policy.session_id)
-            .await
-            .map_err(|e| denied(&e.to_string()))?
-            .ok_or_else(|| denied("Native Session disappeared"))?;
-        binding.check_session(session).await
-    }
     async fn check_ordinary_durable_session(&self) -> Result<(), ToolError> {
-        if self.policy.orchestration_only {
-            return self.check_durable_session().await;
-        }
         let session = self
             .policy
             .state
@@ -821,9 +798,8 @@ impl SkillExecutionHost for NativeHost {
             .check_ordinary_durable_session()
             .await
             .map_err(engine_error)?;
-        if self.run.policy.orchestration_only || self.run.skills_revoked.load(Ordering::Acquire) {
-            // Ultra and a permission-revoked finite grant publish no Skill
-            // bytes. Ordinary tools retain their current permission gate.
+        if self.run.skills_revoked.load(Ordering::Acquire) {
+            // A permission-revoked grant publishes no Skill bytes.
             if self.run.check_owner().await.map_err(engine_error)? != epoch {
                 return Err(engine_error(denied("Native metadata owner changed")));
             }
@@ -961,11 +937,6 @@ impl NativeExecutor {
         name: &str,
         ctx: ToolExecutionContext<'_>,
     ) -> Result<ToolOutcome, ToolError> {
-        if self.run.policy.orchestration_only
-            && !bamboo_domain::orchestration_only_allows_execution_name(name)
-        {
-            return Err(denied("Native Ultra tool is outside its Root authority"));
-        }
         if matches!(name, "load_skill" | "read_skill_resource") {
             return Err(denied("Native finite Skills use the scoped Reader"));
         }
@@ -1114,18 +1085,11 @@ impl ToolExecutor for NativeExecutor {
                     "load_skill" | "read_skill_resource"
                 ) && (!self.run.skills_revoked.load(Ordering::Acquire)
                     || !matches!(tool.function.name.as_str(), "skills_list" | "skills_read"))
-                    && (!self.run.policy.orchestration_only
-                        || bamboo_domain::orchestration_only_allows_execution_name(
-                            &tool.function.name,
-                        ))
             })
             .collect()
     }
     fn owns_exact_tool(&self, name: &str) -> bool {
-        !matches!(name, "load_skill" | "read_skill_resource")
-            && (!self.run.policy.orchestration_only
-                || bamboo_domain::orchestration_only_allows_execution_name(name))
-            && self.tools.owns_exact_tool(name)
+        !matches!(name, "load_skill" | "read_skill_resource") && self.tools.owns_exact_tool(name)
     }
     fn exact_tool_owner(&self, name: &str) -> Option<&dyn ToolExecutor> {
         if !self.owns_exact_tool(name) {

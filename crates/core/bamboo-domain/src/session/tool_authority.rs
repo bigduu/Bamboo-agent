@@ -1,4 +1,4 @@
-//! Durable Root tool authority, separate from prompt or permission suggestions.
+//! Durable Root thinking-mode selection and role-specific tool authority.
 
 use super::{model_context::ModelContextResetReason, Session, SessionKind};
 use crate::SESSION_COORDINATION_TOOL_NAME;
@@ -52,9 +52,8 @@ impl RootThinkingMode {
     }
 }
 
-/// Exact execution identities admitted for an ordinary Ultra Root.
-/// Unknown tools, external providers, and legacy aliases do not enter this
-/// list; callers first resolve a registered execution identity.
+/// The tool names used by the historical ordinary Ultra allowlist.
+#[deprecated(note = "Check the current Session tool eligibility instead")]
 pub const ROOT_ORCHESTRATION_TOOLS: [&str; 17] = [
     "SubAgent",
     "spawn_session",
@@ -75,6 +74,8 @@ pub const ROOT_ORCHESTRATION_TOOLS: [&str; 17] = [
     "browser",
 ];
 
+#[deprecated(note = "Check the current Session tool eligibility instead")]
+#[allow(deprecated)]
 pub fn orchestration_only_allows_execution_name(execution_name: &str) -> bool {
     ROOT_ORCHESTRATION_TOOLS.contains(&execution_name)
 }
@@ -113,6 +114,8 @@ pub fn supervisor_work_tool(execution_name: &str) -> bool {
     execution_name.starts_with("work_") && SUPERVISOR_ORCHESTRATION_TOOLS.contains(&execution_name)
 }
 
+#[deprecated(note = "Check the current Session tool eligibility instead")]
+#[allow(deprecated)]
 pub fn orchestration_only_allows_execution_name_for_supervisor(
     execution_name: &str,
     executing_supervisor: bool,
@@ -166,7 +169,7 @@ impl Session {
         if self.kind != SessionKind::Root || self.parent_session_id.is_some() {
             return Err(RootToolAuthorityError::NotRoot);
         }
-        if enabled {
+        if enabled && self.model_orchestration_only_enabled() {
             self.validate_root_orchestration_compatibility()?;
         }
         if self.root_orchestration_only == enabled {
@@ -184,8 +187,7 @@ impl Session {
         Ok(())
     }
 
-    /// Keep the narrow tool catalog usable when an old turn or a new request
-    /// carries a mode that requires tools outside the Root allowlist.
+    /// Check the prerequisites for a delegation-only Supervisor execution.
     pub fn validate_root_orchestration_compatibility(&self) -> Result<(), RootToolAuthorityError> {
         if self
             .agent_runtime_state
@@ -200,11 +202,10 @@ impl Session {
         Ok(())
     }
 
-    /// Derived model posture, not a persisted selection or permission grant.
-    /// A trusted Supervisor orchestrates in both thinking modes. Children and
-    /// ordinary Roots retain their own independent mode and permissions.
+    /// The Supervisor delegates execution in both thinking modes. An ordinary
+    /// Root's thinking mode controls reasoning and delegation guidance.
     pub fn model_orchestration_only_enabled(&self) -> bool {
-        self.root_orchestration_only_enabled() || self.supervisor_incarnation_id().is_some()
+        self.supervisor_incarnation_id().is_some()
     }
 
     /// Defense in depth at both catalog projection and final dispatch.
@@ -221,12 +222,10 @@ impl Session {
         if execution_name == "project_manager_work" {
             return false;
         }
-        let supervisor = self.supervisor_incarnation_id().is_some();
-        if supervisor_work_tool(execution_name) || execution_name == "supervisor_log_monitor" {
-            return supervisor;
+        if self.model_orchestration_only_enabled() {
+            return SUPERVISOR_ORCHESTRATION_TOOLS.contains(&execution_name);
         }
-        !self.model_orchestration_only_enabled()
-            || orchestration_only_allows_execution_name_for_supervisor(execution_name, supervisor)
+        !supervisor_work_tool(execution_name) && execution_name != "supervisor_log_monitor"
     }
 
     /// Refresh a running snapshot from the durable control plane before tool
@@ -342,11 +341,7 @@ mod tests {
             ordinary.set_root_orchestration_only(ultra).unwrap();
             assert!(ordinary.allows_model_tool_execution("Read"));
             assert_eq!(ordinary.supervisor_incarnation_id(), None);
-            // Standard's coarse tool policy is not the concrete Host port's
-            // management authorization. Keep its existing surface unchanged.
-            if ultra {
-                assert!(!ordinary.allows_model_tool_execution("session_control"));
-            }
+            assert!(!ordinary.allows_model_tool_execution("work_dispatch"));
         }
     }
 
@@ -393,7 +388,7 @@ mod tests {
         ordinary.metadata.insert("role".into(), "supervisor".into());
         assert!(ordinary.allows_model_tool_execution("Edit"));
         ordinary.set_root_orchestration_only(true).unwrap();
-        assert!(!ordinary.allows_model_tool_execution("session_control"));
+        assert!(!ordinary.allows_model_tool_execution("work_dispatch"));
         assert!(ordinary.allows_model_tool_execution("session_history"));
     }
 
@@ -440,7 +435,7 @@ mod tests {
             let mut invalid = supervisor.clone();
             mutation(&mut invalid);
             invalid.metadata.insert("role".into(), "supervisor".into());
-            assert!(!invalid.allows_model_tool_execution("session_control"));
+            assert!(!invalid.allows_model_tool_execution("work_dispatch"));
             assert!(invalid.allows_model_tool_execution("session_history"));
         }
         for name in [
@@ -456,7 +451,7 @@ mod tests {
         let mut ordinary = Session::new(DEFAULT_SUPERVISOR_SESSION_ID, "model");
         ordinary.set_root_orchestration_only(true).unwrap();
         ordinary.metadata.insert("role".into(), "supervisor".into());
-        assert!(!ordinary.allows_model_tool_execution("session_control"));
+        assert!(!ordinary.allows_model_tool_execution("work_dispatch"));
         assert!(ordinary.allows_model_tool_execution("session_history"));
     }
 
@@ -549,50 +544,48 @@ mod tests {
     }
 
     #[test]
-    fn root_allowlist_is_exact_and_denies_unknown_tools() {
+    fn ordinary_root_thinking_modes_have_the_same_tool_eligibility() {
         let mut root = Session::new("root", "model");
-        root.set_root_orchestration_only(true).unwrap();
-        for tool in ROOT_ORCHESTRATION_TOOLS {
-            assert!(root.allows_model_tool_execution(tool), "{tool}");
+        for (ultra, revision) in [(false, 0), (true, 1), (true, 1), (false, 2)] {
+            root.set_root_orchestration_only(ultra).unwrap();
+            assert_eq!(root.root_tool_authority_revision, revision);
+            assert!(!root.model_orchestration_only_enabled());
+            for tool in [
+                "memory",
+                "browser_eval",
+                "load_skill",
+                "workflow_run",
+                "mcp__x__read",
+            ] {
+                assert!(root.allows_model_tool_execution(tool), "{tool}");
+            }
+            for tool in [
+                "project_manager_work",
+                "work_overview",
+                "work_dispatch",
+                "supervisor_log_monitor",
+            ] {
+                assert!(!root.allows_model_tool_execution(tool), "{tool}");
+            }
         }
-        for tool in [
-            "Bash",
-            "vendor::exec_command",
-            "vendor::write_stdin",
-            "browser_eval",
-            "vendor::browser",
-            "WebFetch",
-            "work_overview",
-            "work_dispatch",
-            "workflow_run",
-            "mcp__x__read",
-            "read_file",
-            "default::Read",
-        ] {
-            assert!(!root.allows_model_tool_execution(tool), "{tool}");
-        }
-        assert_eq!(root.root_tool_authority_revision, 1);
-        root.set_root_orchestration_only(true).unwrap();
-        assert_eq!(root.root_tool_authority_revision, 1);
-        root.set_root_orchestration_only(false).unwrap();
-        assert_eq!(root.root_tool_authority_revision, 2);
-        assert!(root.allows_model_tool_execution("Bash"));
     }
 
     #[test]
-    fn durable_refresh_adopts_tightening_and_rejects_stale_loosen() {
+    fn durable_refresh_adopts_current_thinking_mode_and_rejects_stale_snapshots() {
         let mut running = Session::new("root", "model");
         let mut durable = running.clone();
         durable.set_root_orchestration_only(true).unwrap();
         running.adopt_root_tool_authority_from(&durable).unwrap();
-        assert!(!running.allows_model_tool_execution("Bash"));
+        assert_eq!(running.root_thinking_mode(), RootThinkingMode::Ultra);
+        assert!(running.allows_model_tool_execution("memory"));
         assert_eq!(
             durable.adopt_root_tool_authority_from(&Session::new("root", "model")),
             Err(RootToolAuthorityError::StaleSnapshot)
         );
         durable.set_root_orchestration_only(false).unwrap();
         running.adopt_root_tool_authority_from(&durable).unwrap();
-        assert!(running.allows_model_tool_execution("Bash"));
+        assert_eq!(running.root_thinking_mode(), RootThinkingMode::Standard);
+        assert!(running.allows_model_tool_execution("memory"));
     }
 
     #[test]
@@ -640,8 +633,11 @@ mod tests {
     }
 
     #[test]
-    fn root_selection_rejects_legacy_plan_or_workflow_that_needs_other_tools() {
-        let mut root = Session::new("root", "model");
+    fn supervisor_selection_rejects_legacy_plan_or_workflow_that_needs_other_tools() {
+        let mut root = Session::new(crate::DEFAULT_SUPERVISOR_SESSION_ID, "model");
+        root.authority_identity = crate::SessionAuthorityIdentity::Supervisor {
+            incarnation_id: uuid::Uuid::new_v4(),
+        };
         let runtime = AgentRuntimeState {
             plan_mode: Some(PlanModeState {
                 entered_at: chrono::Utc::now(),

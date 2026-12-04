@@ -38,10 +38,7 @@ fn v2_is_supported_without_turning_v1_or_missing_stamp_into_a_conflict() {
                     "version={version:?}, ultra={ultra}, supervisor={supervisor}: {report:?}"
                 );
                 assert!(report.history_readable);
-                assert_eq!(
-                    session.allows_model_tool_execution("Bash"),
-                    !ultra && !supervisor
-                );
+                assert_eq!(session.allows_model_tool_execution("Bash"), !supervisor);
                 assert_eq!(serde_json::to_value(session).unwrap(), before);
             }
         }

@@ -4,8 +4,11 @@ Ultra combines the primary model's highest reasoning effort with active
 parallel SubAgent delegation. An ordinary Ultra Root identifies useful
 independent slices at the start, discovers SubAgent early when needed, and
 dispatches ready assignments as capacity permits. It advances its own ready
-work while children run and verifies their results. It can write, edit and use
-`exec_command` under its workspace and permission checks. Use `SubAgent` with `intent=wait` for
+work while children run and verifies their results. The ordinary Root catalog
+uses the same general tool eligibility, discovery, and permission checks in both modes.
+The `session_loop` tool is scoped to Standard chats. Attaching an existing
+Session to Work also has its own admission rules.
+Use `SubAgent` with `intent=wait` for
 non-interactive completion and `write_stdin` for input or unread output.
 Other reasoning selections use their chosen level and delegate when useful.
 A Supervisor in Ultra starts independent auxiliary planning, review and

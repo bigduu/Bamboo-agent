@@ -1,33 +1,24 @@
 # Native Ultra Main finite Skills runtime
 
-Issue #1943 is a bounded child of #1595/#1536/#1533. Ordinary Native Main and
-finite default SDK execution already use the registered Skills host. This change
-moves local Native HTTP Ultra Root execution through the same host without
-granting Ultra access to Skills.
+Issue #1943 brought local Native HTTP Ultra execution onto the registered
+finite Skills host. Ordinary Root sessions now use that host's tool eligibility
+and Skill selection in both Standard and Ultra.
 
 ## Execution boundary
 
-`registered_main` checks the ordinary Root identity and, for Ultra, a nonzero
-host-selected Root authority revision and existing orchestration compatibility.
-It is eligibility, not authority. Binding still requires the existing real
-`SessionExecutionReservation`, actual Server Root executor, live runner identity,
-cancellation token, permission policy and accepted-input observation. The host
-captures both the authority revision and the Ultra mode; an inconsistent
-same-revision mode or subsequent durable mode selection invalidates it.
+`registered_main` checks the ordinary Root identity and requires a nonzero
+host-selected revision for Ultra. Binding also requires the real
+`SessionExecutionReservation`, registered Server Root executor, live runner
+identity, cancellation token, permission policy and accepted input. The host
+captures the revision and thinking mode. An inconsistent mode or a subsequent
+durable selection invalidates that execution binding.
 
-Native admission uses its real reservation and canonical checkpoint/ACK input.
-The same registered producer is used by the existing Root coordinator callback.
-The typed preappend factory remains limited to ordinary Main; Ultra rejects a
-selected Skill before admission.
-
-Ultra metadata rendering checks its durable Session and current execution owner,
-then returns an empty Skills context before resolving a Source publication.
-The finite executor exposes only the actually registered intersection with
-`ROOT_ORCHESTRATION_TOOLS` and rejects tools outside that set. In particular,
-`skills_list`, `skills_read`, `load_skill` and `read_skill_resource` remain absent.
-Existing finite execution disables legacy Instruction selection, first-call and
-answer-suppression gates. Historical metadata stays inert; no history-derived
-Skill grant is introduced.
+Native admission uses the canonical checkpoint and Inbox acknowledgment.
+The same registered producer serves the Root coordinator callback and the typed
+preappend factory. Available Skills use the scoped `skills_list` and
+`skills_read` tools under the current Config, Project and workspace rules.
+Finite execution uses its current input and verified source. Historical
+Instruction metadata stays inert.
 
 ## Protocol and provider scope
 
@@ -57,8 +48,8 @@ Protocol differences remain in `bamboo-llm` conversion and provider adapters.
 | Contract | Local regression |
 | --- | --- |
 | Native Ultra real reservation and current input | Actual chat/execute with a local fixture provider |
-| Ultra canonical registered inventory and ordinary task | Exact tool-set comparison, actual allowed Read, completed answer |
-| Ultra selected Skill denial | Rejection before Inbox or User mutation |
+| Ordinary Standard and Ultra tool eligibility | Exact provider tool-set comparison, real Read and Jiandu recall, completed answer |
+| Ultra selected Skill admission | Accepted typed selection with the current thinking mode and revision |
 | Captured/durable Root mode and cancellation | Same-revision negative control, durable revision change, retained-host revocation |
 | Legacy Instruction state | Historical pending selection does not inject Skill content or require `load_skill` |
 | Ordinary Native Main | Existing finite Skills HTTP fixture family |

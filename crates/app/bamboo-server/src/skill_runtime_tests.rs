@@ -1425,7 +1425,7 @@ async fn native_registered_producer_rejects_excluded_hosts_before_source_access(
             2 => excluded.root_session_id = "forged-root-owner".into(),
             _ => excluded.spawn_depth = 1,
         }
-        assert!(!ordinary_main(&excluded));
+        assert!(!registered_main(&excluded));
         assert!(bind_execution(
             state.clone(),
             &excluded,

@@ -993,74 +993,53 @@ async fn supervisor_delegation_first_sdk_denies_selected_skill_before_append_and
 }
 
 #[tokio::test]
-async fn sdk_defaults_ultra_keeps_exact_registered_authority_intersection_and_denies_skill_input() {
+async fn sdk_defaults_ultra_accepts_skills_with_the_standard_registered_tools() {
     let home = tempfile::tempdir().unwrap();
     write_skill(home.path(), "sdk-ultra", true);
     let provider = Arc::new(PassiveProvider::default());
     let agent = build(home.path(), provider.clone()).await;
-    let mut session = agent.new_session("sdk-ultra-actual").unwrap();
-    session.set_root_orchestration_only(true).unwrap();
-    let canonical = bamboo_domain::ROOT_ORCHESTRATION_TOOLS
-        .iter()
-        .map(|name| (*name).to_owned())
-        .collect::<BTreeSet<_>>();
-    let coordination = bamboo_domain::SESSION_COORDINATION_TOOL_NAME;
-    assert_eq!(canonical.len(), 17);
-    assert!(canonical.contains(coordination));
-    assert!(canonical.contains("Write") && canonical.contains("Edit"));
-    assert!(canonical.contains("exec_command") && canonical.contains("write_stdin"));
-    assert!(canonical.contains("browser"));
-    assert!(!canonical.contains("work_dispatch"));
-    assert!(!canonical.contains("Plan"));
-    assert!(canonical.contains("session_history"));
     let tools = agent.inner.default_tools();
+    let coordination = bamboo_domain::SESSION_COORDINATION_TOOL_NAME;
     assert!(tools
         .framework_session_tool_for_exact(coordination)
         .is_none());
     let history = tools
         .framework_session_tool_for_exact("session_history")
-        .expect("defaults must install the actual common history instance");
-    assert_eq!(
-        history.kind(),
-        bamboo_agent_core::tools::FrameworkSessionToolKind::History
-    );
+        .expect("defaults install the common history instance");
     assert!(history.is_current());
     assert!(Arc::ptr_eq(
         &history.instance(),
         &tools.tool_instance_for_exact("session_history").unwrap()
     ));
-    let expected = agent
-        .inner
-        .default_tools()
-        .list_tools()
-        .into_iter()
-        .map(|schema| schema.function.name)
-        .filter(|name| canonical.contains(name))
-        .collect::<BTreeSet<_>>();
-    assert!(agent
-        .run_with_skills(
-            &mut session,
-            SdkSkillInput::new(
-                "selected Skill must be denied in Ultra",
-                selections(&agent, &["sdk-ultra"]).await
+
+    let mut inventories = Vec::new();
+    for ultra in [false, true] {
+        let mut session = agent.new_session(&format!("sdk-skill-{ultra}")).unwrap();
+        session.set_root_orchestration_only(ultra).unwrap();
+        agent
+            .run_with_skills(
+                &mut session,
+                SdkSkillInput::new(
+                    "Use the selected Skill",
+                    selections(&agent, &["sdk-ultra"]).await,
+                ),
             )
-        )
-        .await
-        .is_err());
-    assert!(session.messages.is_empty() && provider.0.lock().unwrap().is_empty());
-    agent
-        .run(&mut session, "ordinary Ultra orchestration")
-        .await
-        .unwrap();
-    let trace = provider.0.lock().unwrap();
-    let actual = trace[0].1.iter().cloned().collect::<BTreeSet<_>>();
-    assert_eq!(actual, expected, "Ultra must preserve the exact actually registered subset of the canonical set; no fake SDK-only registrations");
-    assert!(!actual.contains(coordination));
-    assert!(!actual.contains("skills_list") && !actual.contains("skills_read"));
-    assert!(!trace[0]
-        .0
-        .iter()
-        .any(|message| message.content.contains("Using Skills")));
+            .await
+            .unwrap();
+        let trace = provider.0.lock().unwrap();
+        let (messages, names) = trace.last().unwrap();
+        let actual = names.iter().cloned().collect::<BTreeSet<_>>();
+        for name in ["session_history", "skills_list", "skills_read"] {
+            assert!(actual.contains(name), "{name}");
+        }
+        assert!(!actual.contains(coordination));
+        assert!(!actual.contains("work_dispatch"));
+        assert!(messages
+            .iter()
+            .any(|message| message.content.contains("sdk-ultra")));
+        inventories.push(actual);
+    }
+    assert_eq!(inventories[0], inventories[1]);
 }
 
 struct RevokingProvider {
@@ -1546,7 +1525,7 @@ async fn sdk_real_loaded_instruction_converts_checkpointed_history_once_and_rest
 
 #[tokio::test]
 async fn supervisor_delegation_first_sdk_legacy_history_rejects_before_conversion_and_restart() {
-    for (trusted_supervisor, ultra) in [(true, false), (true, true), (false, true)] {
+    for ultra in [false, true] {
         for canonical_selection in [false, true] {
             let home = tempfile::tempdir().unwrap();
             let root = home.path().join("skills/sdk-loaded-history");
@@ -1559,25 +1538,18 @@ async fn supervisor_delegation_first_sdk_legacy_history_rejects_before_conversio
                 agent.new_session("legacy-history-fixture").unwrap(),
             )
             .await;
-            let (mut session, incarnation) = if trusted_supervisor {
-                let bootstrap = agent
-                    .supervisor_sessions()
-                    .get_or_create_default("claude-test")
-                    .await
-                    .unwrap();
-                let session = agent
-                    .storage()
-                    .load_session(&bootstrap.session_id)
-                    .await
-                    .unwrap()
-                    .unwrap();
-                (session, Some(bootstrap.incarnation_id))
-            } else {
-                (
-                    agent.new_session("ordinary-ultra-legacy-history").unwrap(),
-                    None,
-                )
-            };
+            let bootstrap = agent
+                .supervisor_sessions()
+                .get_or_create_default("claude-test")
+                .await
+                .unwrap();
+            let mut session = agent
+                .storage()
+                .load_session(&bootstrap.session_id)
+                .await
+                .unwrap()
+                .unwrap();
+            let incarnation = Some(bootstrap.incarnation_id);
             session.set_root_orchestration_only(ultra).unwrap();
             // Model an old trusted Supervisor checkpoint with an actually loaded
             // Instruction episode. Current Supervisor tool admission stays on;
@@ -1632,7 +1604,7 @@ async fn supervisor_delegation_first_sdk_legacy_history_rejects_before_conversio
                     .unwrap()
                     .unwrap();
                 let result = resumed_agent.run_session(&mut resumed).await;
-                assert!(result.is_err(), "Supervisor={trusted_supervisor}, Ultra={ultra}, canonical={canonical_selection}, restart={restart}: legacy Skill reached the provider");
+                assert!(result.is_err(), "Supervisor Ultra={ultra}, canonical={canonical_selection}, restart={restart}: legacy Skill reached the provider");
                 assert!(result.unwrap_err().to_string().contains("delegat"));
                 assert!(
                     provider.0.lock().unwrap().is_empty(),

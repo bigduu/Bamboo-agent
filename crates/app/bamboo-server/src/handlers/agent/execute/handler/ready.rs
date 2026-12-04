@@ -333,7 +333,7 @@ pub(super) async fn handle_execute_ready(context: ExecuteReadyContext<'_>) -> Ht
             state.tools_for(crate::tools::ToolSurface::Root),
         )
         .map(Some)
-    } else if crate::skill_runtime::ordinary_main(&session) {
+    } else if crate::skill_runtime::registered_main(&session) {
         state
             .workspace_handoffs
             .bind_legacy_execution(&state.agent, &session, &execution_reservation)

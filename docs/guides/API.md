@@ -224,11 +224,12 @@ activation receipt is not terminal completion.
 
 Root sessions can select `thinking_mode: "ultra"` or its legacy equivalent
 `"root_orchestration_only": true`. An ordinary Ultra Root prioritizes parallel
-SubAgents and retains authorized file writing and editing. Its tool catalog
-includes the installed, authorized subset of `SubAgent`, `spawn_session`,
-`Task`, `session_history_current`, `session_history`, `session_message`,
-`Read`, `Grep`, `Glob`, `GetFileInfo`, `ViewImage`, `Write`, and `Edit`.
-Children use their assigned tool profiles.
+SubAgents and uses the same eligible tools as Standard, including any
+authorized Skills, Workflow, memory and MCP capabilities. Tool loading follows
+the provider's discovery mode. Project and workspace scope, Plan restrictions,
+and permission checks apply in both modes. Feature entry points such as
+`session_loop` and attaching an existing Session to Work have their own
+admission rules. Children use their assigned tool profiles.
 
 The trusted default Supervisor uses its own delegation policy in both
 Standard and Ultra. It can use Work tools with current Work authority and
