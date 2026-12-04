@@ -416,7 +416,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // completion replay in the existing bamboo-engine packages-3 owner.
 // #3570 keeps terminal projection tests in default Storage (packages-0)
 // and wake reconciliation tests in server-app-state. The feature contexts stay intact.
-const FEATURE_SOURCE_SHA256 = "4b75b04400368906b65979432c4e7f83fe542c1badf6069ccbd013fdf4d1ee57";
+// #2420 adds the retained legacy Inbox promotion retry case to default Storage
+// (packages-0). The feature contexts and additive selections are unchanged.
+const FEATURE_SOURCE_SHA256 = "9c792b99161ee347a462bb733384fdd71642942d6022e7679b62668bf11254be";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
