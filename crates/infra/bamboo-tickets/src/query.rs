@@ -210,6 +210,9 @@ pub struct WorkContextPacket {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub answers: Vec<AnsweredInput>,
     pub result_contract: String,
+    /// Historical guidance that may be omitted to preserve the required context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rework_hint: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -850,8 +853,8 @@ pub(crate) fn build_context_packet(
         }
     }
     let mut result_contract = "Submit exact assignment/generation/contract/input versions, artifact hashes and evidence. Completion means submitted.".to_owned();
-    crate::submission_verification::append_worker_requirement(snapshot, work, &mut result_contract);
-    let packet = WorkContextPacket {
+    crate::submission_verification::append_worker_requirement(work, &mut result_contract);
+    let mut packet = WorkContextPacket {
         project_context: snapshot
             .project
             .assignment_contexts
@@ -891,9 +894,16 @@ pub(crate) fn build_context_packet(
             })
             .collect(),
         result_contract,
+        rework_hint: None,
     };
     if canonical_bytes(&packet)?.len() > budget_bytes {
         return Err(Error::ContextBudgetExceeded);
+    }
+    if let Some(hint) = crate::submission_verification::rework_hint(snapshot, work) {
+        packet.rework_hint = Some(hint);
+        if canonical_bytes(&packet)?.len() > budget_bytes {
+            packet.rework_hint = None;
+        }
     }
     Ok(packet)
 }

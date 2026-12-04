@@ -8,6 +8,7 @@ use crate::{
     SubmissionArtifactVerification, Ticket, TicketKind, WorkState,
 };
 use std::{collections::BTreeSet, path::Path};
+use unicode_normalization::UnicodeNormalization;
 
 // Older writers must refuse an authority whose acceptance rules they cannot enforce.
 pub(crate) const ARTIFACT_SCHEMA: u32 = 9;
@@ -29,7 +30,7 @@ pub(crate) fn configure(
     }
     if !valid_new_files(required_new_files) {
         return Err(Error::InvalidTransition(
-            "required new files must be bounded, worktree-relative file paths".into(),
+            "required new files must be bounded, distinct worktree-relative paths across case and Unicode spellings".into(),
         ));
     }
     let work = snapshot
@@ -195,11 +196,7 @@ fn complete(snapshot: &mut Snapshot, work_id: &str, expected_assignment: Option<
     touch(work, snapshot.seq);
 }
 
-pub(crate) fn append_worker_requirement(
-    snapshot: &Snapshot,
-    work: &Ticket,
-    instruction: &mut String,
-) {
+pub(crate) fn append_worker_requirement(work: &Ticket, instruction: &mut String) {
     if let Some(sha) = &work.expected_artifact_sha256 {
         instruction.push_str(&format!(
             " Include a managed artifact whose exact bytes have SHA-256 {sha}."
@@ -211,16 +208,17 @@ pub(crate) fn append_worker_requirement(
             work.required_new_files
         ));
     }
-    if has_policy(work) {
-        let Some((previous, check)) = previous_failure(snapshot, work) else {
-            return;
-        };
-        instruction.push_str(&format!(
-            " The host returned previous submission {} for rework. {}",
+}
+
+pub(crate) fn rework_hint(snapshot: &Snapshot, work: &Ticket) -> Option<String> {
+    has_policy(work).then_some(())?;
+    previous_failure(snapshot, work).map(|(previous, check)| {
+        format!(
+            "The host returned previous submission {} for rework. {}",
             previous.id,
             describe_missing(missing_digest(previous, check), &check.missing_new_files),
-        ));
-    }
+        )
+    })
 }
 
 fn previous_failure<'a>(
@@ -350,10 +348,16 @@ fn valid_sha256(value: &str) -> bool {
 }
 
 fn valid_new_files(files: &BTreeSet<String>) -> bool {
+    let mut portable_paths = BTreeSet::new();
     files.len() <= MAX_NEW_FILES
-        && files
-            .iter()
-            .all(|path| crate::workspace_files::valid_relative_input(path))
+        && files.iter().all(|path| {
+            if !crate::workspace_files::valid_relative_input(path) {
+                return false;
+            }
+            // A contract can be used on case-insensitive and normalization-insensitive worktrees.
+            let normalized = path.nfc().collect::<String>();
+            portable_paths.insert(normalized.to_uppercase().nfc().collect::<String>())
+        })
 }
 
 fn rule_schema(required_new_files: &BTreeSet<String>) -> u32 {

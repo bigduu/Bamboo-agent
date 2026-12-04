@@ -128,7 +128,8 @@ artifact bytes and list any new files the Assignment must deliver.
 
 Set `expected_sha256` to null for a files-only rule, omit `required_new_files`
 for a digest-only rule, or send null and an empty list to clear the rule.
-`required_new_files` accepts up to 16 worktree-relative paths. Use a native
+`required_new_files` accepts up to 16 worktree-relative paths. Paths must be
+distinct after case mapping and Unicode normalization. Use a native
 Worker with `Write` authorization, prepare the parent directories, and select
 a worktree where each target is absent. For managed Root Work with `Task` or
 `Read`/`Task`, the digest rule can verify the final reply artifact. Dispatch
@@ -143,8 +144,9 @@ artifact for each declared path. The Work inspect response includes
 `submission.artifact_verification` with `pending`, `passed` or `failed` status
 and any missing paths. A passed Submission awaits its normal acceptance decision.
 
-The first failure returns the same Work to Ready and carries the reason into
-the next Assignment. A second failure for the same Work contract and rule
+The first failure returns the same Work to Ready and includes a rework hint in
+the next Assignment when its context budget permits. The failed Submission
+retains the detailed verdict. A second failure for the same Work contract and rule
 blocks the Work for an explicit review. A new attempt still uses normal Work
 dispatch and authorization. Use a fresh Assignment worktree if a previous
 attempt already created a declared file. The verdict and Work transition share

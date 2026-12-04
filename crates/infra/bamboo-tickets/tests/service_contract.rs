@@ -558,6 +558,10 @@ fn artifact_check_resumes_after_restart_and_rework_keeps_exact_submission_identi
     execute(&service, &user(), "owner-rule", vec![rule]);
 
     let (first_assignment, first_worker) = start(&service, &work, "first-start");
+    let original_packet = service
+        .child_context_packet(&first_worker, &first_assignment, 4096)
+        .unwrap();
+    let original_budget = canonical_bytes(&original_packet).unwrap().len();
     let wrong = service.store_artifact(&runtime(), b"wrong result").unwrap();
     let first = submit_artifact(
         &service,
@@ -612,7 +616,16 @@ fn artifact_check_resumes_after_restart_and_rework_keeps_exact_submission_identi
         .child_context_packet(&second_worker, &second_assignment, 4096)
         .unwrap();
     assert!(packet.result_contract.contains(&expected));
-    assert!(packet.result_contract.contains(&first));
+    assert!(packet.rework_hint.as_deref().unwrap().contains(&first));
+    let tight_packet = service
+        .child_context_packet(&second_worker, &second_assignment, original_budget)
+        .unwrap();
+    assert_eq!(tight_packet.contract, original_packet.contract);
+    assert_eq!(
+        tight_packet.result_contract,
+        original_packet.result_contract
+    );
+    assert!(tight_packet.rework_hint.is_none());
     let before_submit = service.published().unwrap().1;
     let receipt = before_submit.assignments[&second_assignment]
         .runtime

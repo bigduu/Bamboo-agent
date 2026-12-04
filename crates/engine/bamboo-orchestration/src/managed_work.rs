@@ -62,14 +62,17 @@ pub fn format_instruction(
     } else {
         ""
     };
-    let message = format!(
-        "{PLAN_GUIDANCE}{read_guidance}{HANDOFF_GUIDANCE}\n\n{}",
-        serde_json::to_string(packet)?,
-    );
-    if message.len() > max_bytes {
+    let guidance = format!("{PLAN_GUIDANCE}{read_guidance}{HANDOFF_GUIDANCE}\n\n");
+    let mut context = serde_json::to_string(packet)?;
+    if guidance.len() + context.len() > max_bytes && packet.rework_hint.is_some() {
+        let mut required = packet.clone();
+        required.rework_hint = None;
+        context = serde_json::to_string(&required)?;
+    }
+    if guidance.len() + context.len() > max_bytes {
         return Err(Error::ContextBudgetExceeded);
     }
-    Ok(message)
+    Ok(guidance + &context)
 }
 
 /// Reconstruct the historical first input for comparison with a stored creation receipt.
@@ -446,6 +449,7 @@ mod tests {
             input_artifacts: vec![],
             answers: vec![],
             result_contract: "Handoff".into(),
+            rework_hint: None,
         };
         let task_only_guidance = concat!(
             "Complete the Work contract below in the assigned workspace. ",
@@ -473,6 +477,19 @@ mod tests {
                 format_instruction(&packet, expected.len() - 1),
                 Err(Error::ContextBudgetExceeded)
             ));
+            packet.rework_hint = Some("A previous submission needs rework.".into());
+            assert!(format_instruction(&packet, 4096)
+                .unwrap()
+                .contains("A previous submission needs rework."));
+            assert_eq!(
+                format_instruction(&packet, expected.len()).unwrap(),
+                expected
+            );
+            assert!(matches!(
+                format_instruction(&packet, expected.len() - 1),
+                Err(Error::ContextBudgetExceeded)
+            ));
+            packet.rework_hint = None;
             let historical = legacy_task_only_instruction_for_replay(&expected, &packet.contract);
             if guidance == task_only_guidance {
                 assert_eq!(

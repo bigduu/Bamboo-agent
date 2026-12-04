@@ -106,6 +106,32 @@ fn declared_new_output_collision_refuses_dispatch_before_an_assignment_exists() 
     );
 }
 
+#[test]
+fn declared_new_outputs_reject_case_and_unicode_aliases() {
+    let (f, owner, _, work_id) = output_guard_fixture();
+    let before = f.service.published().unwrap().0;
+    for (attempt, names) in [
+        ("case", ["Result.py", "result.py"]),
+        ("unicode", ["Reports/café.py", "reports/cafe\u{301}.py"]),
+    ] {
+        let result = execute(
+            &f.service,
+            &owner,
+            attempt,
+            vec![Operation::SetArtifactVerification {
+                work_id: work_id.clone(),
+                expected_sha256: None,
+                required_new_files: names.map(str::to_owned).into(),
+            }],
+        );
+        assert!(
+            matches!(result, Err(Error::InvalidTransition(ref reason)) if reason.contains("distinct")),
+            "{result:?}"
+        );
+        assert_eq!(f.service.published().unwrap().0, before);
+    }
+}
+
 fn start_output_work(
     f: &Fixture,
     owner: &Authority,
