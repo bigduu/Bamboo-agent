@@ -324,4 +324,4 @@ broker Run、断线重启、旧 ACK/Event/Cancel fencing 和同一 ActorId 的�
 
 - [《Sub-Agent 运行时设计:虚拟 Actor 模型》](./subagent-actor-runtime-design.md) —— 本设计的基础(actor 模型 / mailbox / 三层上下文)
 - `crates/infra/bamboo-subagent/src/` —— 当前实现源码
-- `docs/reviews/actor-runtime-self-review-2026-06-12.md` —— actor runtime 自审
+- [#791 的交付记录](https://github.com/bigduu/Bamboo-agent/issues/791)

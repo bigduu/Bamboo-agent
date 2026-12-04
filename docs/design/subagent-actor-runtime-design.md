@@ -2,7 +2,7 @@
 
 > 本文保留 sub-agent 体系的原始**设计**与历史实施记录,不是 #791 的实时验收清单。取代旧的 `subagent-subprocess-refactor-plan.md`——子进程只是本设计的一种 runtime 实现,不再是主题。当前交付边界以紧接下方的状态说明为准。
 
-> #791 当前交付范围与现成 Actor 库评估见 [actor-library-evaluation.md](actor-library-evaluation.md)。
+> #791 当前交付范围与现成 Actor 库评估见 [#791](https://github.com/bigduu/Bamboo-agent/issues/791)。
 
 ---
 

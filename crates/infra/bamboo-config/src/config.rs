@@ -402,9 +402,8 @@ pub struct AccessControlConfig {
 /// A single paired device's credential (v2-P2 per-device token, #181).
 ///
 /// The server stores only `token_hash` (never the plaintext token). The hash is
-/// computed with the SAME construction as the access password — `SHA-256(salt ||
-/// token)` — so no new crypto dependency is introduced (`docs/api-v2-transport.md`
-/// §4.2).
+/// computed with the same construction as the access password,
+/// `SHA-256(salt || token)`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeviceCredential {
     /// Server-generated stable id: `bamboo_<12 hex>`.
@@ -3571,7 +3570,7 @@ impl Default for ServerConfig {
 ///
 /// Both fields point at PEM files: `cert_file` is the full certificate chain
 /// (leaf → intermediates → root), `key_file` is the matching private key
-/// (PKCS#8 or RSA). See `docs/api-v2-transport.md` §3.
+/// (PKCS#8 or RSA).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TlsConfig {
     /// PEM certificate chain (leaf → intermediates → root).

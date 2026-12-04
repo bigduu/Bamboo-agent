@@ -1,10 +1,8 @@
 //! TLS termination support for the actix-web HTTP face (v2-P1, #181).
 //!
 //! bamboo terminates TLS itself via rustls — no reverse proxy. Certificates are
-//! manual PEM files configured under `server.tls` (see
-//! `docs/design/api-v2-transport.md` §3). When `server.tls` is absent the server
-//! keeps its plaintext HTTP/1.1 path unchanged; this module is only consulted
-//! when TLS is explicitly configured.
+//! manual PEM files configured under `server.tls`. The server uses plaintext
+//! HTTP/1.1 when `server.tls` is absent.
 //!
 //! **Fail-fast invariant:** if `server.tls` is set but the cert/key files are
 //! missing or unparseable, [`build_rustls_config`] returns an `Err` and the

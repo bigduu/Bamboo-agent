@@ -78,7 +78,7 @@ must respect the same authority integrity boundary.
 
 ## Model role and thinking mode
 
-Supervisor identity and [Ultra thinking mode](design/ultra-root-thinking-mode-v1.md)
+Supervisor identity and Ultra thinking mode
 are independent. A trusted Supervisor delegates execution in both Standard and
 Ultra. Switching to Standard does not turn it into an implementation worker;
 selecting Ultra on an Ordinary Root does not make it a Supervisor.

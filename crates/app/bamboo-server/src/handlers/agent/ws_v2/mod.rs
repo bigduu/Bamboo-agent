@@ -3,7 +3,7 @@
 //! One WebSocket replaces the two v1 SSE streams (`GET /events/{id}` +
 //! `GET /stream`) plus a minimal `stop` control uplink, so a mobile client uses
 //! ONE connection instead of two SSE + scattered POSTs. The v1 SSE/REST
-//! endpoints stay UNCHANGED (dual-track per `docs/api-v2-transport.md` §8.1).
+//! endpoints remain available.
 //!
 //! ## Channels (server→client)
 //! - `feed` — the account `ChangeEvent` stream (reuses `plan_replay` + journal).
