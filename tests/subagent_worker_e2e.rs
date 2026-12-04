@@ -117,6 +117,7 @@ async fn real_bamboo_binary_serves_a_subagent_run() {
             messages: Vec::new(),
             activation_run_id: None,
             execution_epoch: 1,
+            forwarded_idle_drafts: false,
             initial_session_messages: Vec::new(),
             secrets: Default::default(),
         }))

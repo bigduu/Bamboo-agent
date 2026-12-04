@@ -12,7 +12,7 @@ use bamboo_storage::v2::{BrokerTerminalReceipt, FileHostRegistry};
 use bamboo_storage::{RootChildBudget, SessionStoreV2};
 use bamboo_subagent::{
     provision::{ChildIdentity, ExecutorSpec, ModelRefSpec, ScopedCredential},
-    AgentRef, BusEndpoint, ProvisionSpec,
+    AgentRef, BusEndpoint, InboxKind, ProvisionSpec,
 };
 use chrono::{Duration as ChronoDuration, Utc};
 use serde_json::{json, Value};
@@ -131,6 +131,8 @@ struct Probe {
     calls: AtomicUsize,
     hold: AtomicBool,
     held_closed: Arc<AtomicUsize>,
+    nested_draft: AtomicBool,
+    nested_draft_id: Mutex<Option<String>>,
     operation: AtomicUsize,
     turn: AtomicUsize,
     step: AtomicUsize,
@@ -170,7 +172,45 @@ async fn response(body: web::Json<Value>, p: web::Data<Probe>) -> HttpResponse {
                     yield Ok(web::Bytes::from(format!("data: {end}\n\ndata: [DONE]\n\n")));
                 });
         }
-        (json!({"content":"REMOTE_NATIVE_REPLY"}), "stop")
+        if p.nested_draft.load(Ordering::SeqCst) {
+            if let Some(result) = body["messages"].as_array().unwrap().iter().find(|message| {
+                message["role"] == "tool" && message["tool_call_id"] == "worker-idle-draft"
+            }) {
+                let content = result["content"].as_str().unwrap();
+                let created: Value = serde_json::from_str(content).unwrap_or_else(|error| {
+                    panic!("forwarded draft did not return a result: {error}; {content}")
+                });
+                assert_eq!(created["status"], "created");
+                *p.nested_draft_id.lock().unwrap() =
+                    Some(created["child_session_id"].as_str().unwrap().to_owned());
+                return HttpResponse::Ok()
+                    .content_type("text/event-stream")
+                    .streaming(async_stream::stream! {
+                        while p.nested_draft.load(Ordering::SeqCst) {
+                            yield Ok::<_, std::io::Error>(web::Bytes::from_static(b": held\n\n"));
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                    });
+            } else {
+                assert!(body["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tool| { tool["function"]["name"] == "SubAgent" }));
+                let args = json!({
+                    "action":"create", "title":"Forwarded idle draft",
+                    "responsibility":"Keep this draft idle",
+                    "prompt":"Prepare the next review", "auto_run":false
+                });
+                (
+                    json!({"tool_calls":[{"index":0,"id":"worker-idle-draft","type":"function",
+                        "function":{"name":"SubAgent","arguments":args.to_string()}}]}),
+                    "tool_calls",
+                )
+            }
+        } else {
+            (json!({"content":"REMOTE_NATIVE_REPLY"}), "stop")
+        }
     } else if body["model"] == "remote-root" && body["tools"].to_string().contains("SubAgent") {
         let id = format!("remote-op-{}", p.turn.load(Ordering::SeqCst));
         if p.step.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -284,17 +324,13 @@ async fn wait_child_after(data: &Path, id: &str, status: &str, since: SystemTime
     .await
     .expect("actual Child terminal")
 }
-async fn turn(client: &reqwest::Client, base: &str, p: &Probe, op: usize, target: usize) {
-    let existing_wait = if op == 0 && p.hold.load(Ordering::SeqCst) {
-        let reader = SessionStoreV2::new(p.data.clone()).await.unwrap();
-        reader
-            .load_session("remote-root")
-            .await
-            .unwrap()
-            .and_then(|root| root.agent_runtime_state?.waiting_for_children)
-    } else {
-        None
-    };
+async fn submit_turn(
+    client: &reqwest::Client,
+    base: &str,
+    p: &Probe,
+    op: usize,
+    target: usize,
+) -> usize {
     let number = p.turn.fetch_add(1, Ordering::SeqCst) + 1;
     p.operation.store(op, Ordering::SeqCst);
     p.target.store(target, Ordering::SeqCst);
@@ -322,6 +358,20 @@ async fn turn(client: &reqwest::Client, base: &str, p: &Probe, op: usize, target
             .status()
             .is_success());
     }
+    number
+}
+async fn turn(client: &reqwest::Client, base: &str, p: &Probe, op: usize, target: usize) {
+    let existing_wait = if op == 0 && p.hold.load(Ordering::SeqCst) {
+        let reader = SessionStoreV2::new(p.data.clone()).await.unwrap();
+        reader
+            .load_session("remote-root")
+            .await
+            .unwrap()
+            .and_then(|root| root.agent_runtime_state?.waiting_for_children)
+    } else {
+        None
+    };
+    let number = submit_turn(client, base, p, op, target).await;
     tokio::time::timeout(lease_headroom(&p.data, "remote-root"), async {
         loop {
             let root = cold(&p.data, "remote-root").await;
@@ -978,9 +1028,15 @@ async fn assert_remote_root_budget(
 
 #[actix_web::test]
 async fn actual_host_pinned_remote_runs_cancels_and_explicitly_replaces_over_wss() {
-    Box::pin(fixture()).await;
+    Box::pin(fixture(false)).await;
 }
-async fn fixture() {
+
+#[actix_web::test]
+async fn actual_worker_forwards_the_checkpointed_idle_child_draft_over_wss() {
+    Box::pin(fixture(true)).await;
+}
+
+async fn fixture(forwarded_idle_draft: bool) {
     let temp = tempfile::tempdir().unwrap();
     let data = temp.keep().canonicalize().unwrap();
     eprintln!("remote broker native evidence: {}", data.display());
@@ -1061,10 +1117,21 @@ async fn fixture() {
     let bind = address();
     let url = format!("wss://{bind}");
     let expiry = Utc::now() + ChronoDuration::minutes(15);
+    let mut host_kinds = vec![InboxKind::FencedRun, InboxKind::Steer];
+    let mut worker_kinds = vec![
+        InboxKind::Event,
+        InboxKind::Outcome,
+        InboxKind::SessionMessageAdmitted,
+        InboxKind::ApprovalRequest,
+    ];
+    if forwarded_idle_draft {
+        host_kinds.push(InboxKind::SubAgentReply);
+        worker_kinds.push(InboxKind::SubAgentRequest);
+    }
     let policy = json!({"peers":[{"credential":HOST,"mailbox":"remote-parent","role":"host","host":"host-node","expires_at":expiry,
-        "destinations":[{"mailbox":"remote-worker","kinds":["fenced_run","steer"]}],"cancel":["remote-worker"],"presence":["worker"]},
+        "destinations":[{"mailbox":"remote-worker","kinds":host_kinds}],"cancel":["remote-worker"],"presence":["worker"]},
         {"credential":WORKER,"mailbox":"remote-worker","role":"worker","host":"worker-node","expires_at":expiry,
-        "destinations":[{"mailbox":"remote-parent","kinds":["event","outcome","session_message_admitted","approval_request"]}],
+        "destinations":[{"mailbox":"remote-parent","kinds":worker_kinds}],
         "max_slots":1,
         "host_capabilities":{"placement_class":"remote","project_ids":[],"allow_unscoped_project":true,
             "trust_zone":"trusted","workspace_labels":["clean-git"],"executors":["bamboo-runtime"],
@@ -1088,6 +1155,8 @@ async fn fixture() {
         calls: AtomicUsize::new(0),
         hold: AtomicBool::new(false),
         held_closed: Arc::new(AtomicUsize::new(0)),
+        nested_draft: AtomicBool::new(false),
+        nested_draft_id: Mutex::new(None),
         operation: AtomicUsize::new(0),
         turn: AtomicUsize::new(0),
         step: AtomicUsize::new(0),
@@ -1133,6 +1202,7 @@ async fn fixture() {
     spec.capabilities.bypass = true;
     spec.capabilities.enforce_permissions = true;
     spec.capabilities.child_creation_identity = true;
+    spec.capabilities.nested_spawn = forwarded_idle_draft;
     spec.secrets.provider_credentials.push(ScopedCredential {
         provider: "openai".into(),
         api_key: "fixture-key".into(),
@@ -1267,6 +1337,19 @@ async fn fixture() {
         .timeout(Duration::from_secs(15))
         .build()
         .unwrap();
+    if forwarded_idle_draft {
+        let (mut h, base) = host(&data, &config, "draft").await;
+        p.nested_draft.store(true, Ordering::SeqCst);
+        submit_turn(&client, &base, &p, 0, 0).await;
+        assert_forwarded_idle_draft(&data, &p).await;
+        p.nested_draft.store(false, Ordering::SeqCst);
+        h.stop();
+        resident.stop();
+        handle.stop(true).await;
+        drop(_broker);
+        std::fs::remove_dir_all(&data).unwrap();
+        return;
+    }
     let mut child_id = String::new();
     for mode in ["missing", "credential", "role", "ca"] {
         let mut configured = config.clone();
@@ -1512,4 +1595,57 @@ async fn fixture() {
     handle.stop(true).await;
     drop(_broker);
     std::fs::remove_dir_all(&data).unwrap();
+}
+
+async fn assert_forwarded_idle_draft(data: &Path, p: &Probe) {
+    // The Worker may wait for unfinished descendants after its next reply.
+    // Observe the tool result itself while that provider response is held.
+    let draft_id = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Some(id) = p.nested_draft_id.lock().unwrap().clone() {
+                break id;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("provider received the actual Worker's forwarded draft result");
+    let draft = cold(data, &draft_id).await;
+    let child_id = draft.parent_session_id.as_deref().unwrap();
+    let parent = cold(data, child_id).await;
+    assert_eq!(parent.parent_session_id.as_deref(), Some("remote-root"));
+    assert_eq!(draft.root_session_id, "remote-root");
+    assert_eq!(draft.spawn_depth, 2);
+    assert_eq!(draft.last_run_status().as_deref(), Some("pending"));
+    let worker_checkpoint = cold(&data.join("worker-cache"), child_id).await;
+    let (assistant, call) = worker_checkpoint
+        .messages
+        .iter()
+        .rev()
+        .find_map(|message| {
+            let call = message
+                .tool_calls
+                .as_ref()?
+                .iter()
+                .find(|call| call.id == "worker-idle-draft")?;
+            Some((message, call))
+        })
+        .expect("Worker checkpointed the original Assistant call");
+    let expected = bamboo_domain::IdleChildDraftCall::new(
+        &parent,
+        &assistant.id,
+        &call.id,
+        &serde_json::from_str(&call.function.arguments).unwrap(),
+    )
+    .unwrap();
+    let receipt = data
+        .join("sessions/remote-root/children")
+        .join(&draft_id)
+        .join("idle-child-draft.sha256");
+    assert_eq!(
+        std::fs::read_to_string(&receipt).ok().as_deref(),
+        Some(expected.request_sha256()),
+        "the Host must publish a forwarded idle draft with its exact receipt"
+    );
+    assert_eq!(draft.id, expected.child_id());
 }

@@ -121,6 +121,21 @@ impl AssistantToolCallBatch {
         })
     }
 
+    /// Rebuild one occurrence after the Host binds a forwarded checkpoint
+    /// to its current logical caller. This carries dispatch identity only.
+    pub fn from_forwarded_checkpoint(
+        caller: &Session,
+        assistant_message_id: &bamboo_domain::SessionMessageId,
+        call: ToolCall,
+    ) -> Self {
+        let execution_name = call.function.name.clone();
+        Self {
+            session_id: caller.id.clone(),
+            message_id: Arc::from(assistant_message_id.as_str()),
+            calls: vec![(call, Some(execution_name))],
+        }
+    }
+
     pub async fn scope<F: std::future::Future>(batch: Option<Self>, dispatch: F) -> F::Output {
         ASSISTANT_TOOL_CALL_BATCH.scope(batch, dispatch).await
     }

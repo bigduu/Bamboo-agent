@@ -851,6 +851,10 @@ fn start_run<E: ChildExecutor + ?Sized>(
                         .unwrap_or_default()
                         .to_owned(),
                     args: req.body.get("args").cloned().unwrap_or_default(),
+                    assistant_message_id: req
+                        .body
+                        .get("assistant_message_id")
+                        .and_then(|id| serde_json::from_value(id.clone()).ok()),
                 },
             };
             if out_req.send(frame).await.is_err() {
@@ -1318,6 +1322,7 @@ mod tests {
                 messages: Vec::new(),
                 activation_run_id: None,
                 execution_epoch: 1,
+                forwarded_idle_drafts: false,
                 initial_session_messages: Vec::new(),
                 secrets: Default::default(),
             }))
@@ -1391,6 +1396,7 @@ mod tests {
                 messages: Vec::new(),
                 activation_run_id: None,
                 execution_epoch: 0,
+                forwarded_idle_drafts: false,
                 initial_session_messages: Vec::new(),
                 secrets: Default::default(),
             }))
@@ -1458,6 +1464,7 @@ mod tests {
                 messages: Vec::new(),
                 activation_run_id: None,
                 execution_epoch: 0,
+                forwarded_idle_drafts: false,
                 initial_session_messages: Vec::new(),
                 secrets: Default::default(),
             }))
@@ -1584,6 +1591,7 @@ mod tests {
                 messages: Vec::new(),
                 activation_run_id: None,
                 execution_epoch: 0,
+                forwarded_idle_drafts: false,
                 initial_session_messages: Vec::new(),
                 secrets: Default::default(),
             }))
@@ -1673,6 +1681,7 @@ mod tests {
                 messages: Vec::new(),
                 activation_run_id: None,
                 execution_epoch: 0,
+                forwarded_idle_drafts: false,
                 initial_session_messages: Vec::new(),
                 secrets: Default::default(),
             }))
@@ -1766,6 +1775,7 @@ mod tests {
                 messages: Vec::new(),
                 activation_run_id: None,
                 execution_epoch: 0,
+                forwarded_idle_drafts: false,
                 initial_session_messages: Vec::new(),
                 secrets: Default::default(),
             }))
@@ -1824,6 +1834,7 @@ mod tests {
                     messages: Vec::new(),
                     activation_run_id: None,
                     execution_epoch: 0,
+                    forwarded_idle_drafts: false,
                     initial_session_messages: Vec::new(),
                     secrets: Default::default(),
                 }))
@@ -1846,6 +1857,7 @@ mod tests {
                     messages: Vec::new(),
                     activation_run_id: None,
                     execution_epoch: 0,
+                    forwarded_idle_drafts: false,
                     initial_session_messages: Vec::new(),
                     secrets: Default::default(),
                 }))
@@ -1971,6 +1983,7 @@ mod tests {
                 messages: Vec::new(),
                 activation_run_id: None,
                 execution_epoch: 0,
+                forwarded_idle_drafts: false,
                 initial_session_messages: Vec::new(),
                 secrets: Default::default(),
             }))
@@ -2000,6 +2013,7 @@ mod tests {
                 messages: Vec::new(),
                 activation_run_id: None,
                 execution_epoch: 0,
+                forwarded_idle_drafts: false,
                 initial_session_messages: Vec::new(),
                 secrets: Default::default(),
             }))

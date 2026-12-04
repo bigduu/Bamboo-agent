@@ -349,6 +349,7 @@ async fn verify_reused_worker(home: &std::path::Path, base_url: &str, probe: &Pr
                 messages: vec![],
                 activation_run_id: Some(format!("ordinary-run-{index}")),
                 execution_epoch: index as u64 + 1,
+                forwarded_idle_drafts: false,
                 initial_session_messages: vec![],
                 secrets: Default::default(),
             }))

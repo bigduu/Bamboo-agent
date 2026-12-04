@@ -37,19 +37,6 @@ fn cancelled_launch_error() -> ChildSessionError {
     ChildSessionError::Execution("SubAgent tool cancelled before child delivery".to_string())
 }
 
-fn is_idle_draft_create(args: &serde_json::Value, allow_resident: bool) -> bool {
-    matches!(
-        args.get("action").and_then(serde_json::Value::as_str),
-        None | Some("create")
-    ) && args.get("auto_run").and_then(serde_json::Value::as_bool) == Some(false)
-        && (allow_resident
-            || args
-                .get("lifecycle")
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                != Some("resident"))
-}
-
 fn canonical_idle_draft_args(mut args: serde_json::Value) -> serde_json::Value {
     if args.get("action").is_none() {
         args["action"] = json!("create");
@@ -619,7 +606,7 @@ pub struct SubAgentTool {
     /// observe an absent wait and later undo each other's registration.
     synchronous_launch_locks: SynchronousLaunchLocks,
     /// Per-run, read-only canonical Host path for a logical Worker Child.
-    owned_tree_host: Option<(bamboo_subagent::executor::HostBridge, String)>,
+    owned_tree_host: Option<(bamboo_subagent::executor::HostBridge, String, bool)>,
     /// Server-owned direct-parent resolver; absent in unbound tools.
     parent_request_replies: Option<Arc<dyn ParentRequestReplyPort>>,
 }
@@ -651,8 +638,9 @@ impl SubAgentTool {
         mut self,
         bridge: bamboo_subagent::executor::HostBridge,
         actor_id: String,
+        forwarded_idle_drafts: bool,
     ) -> Self {
-        self.owned_tree_host = Some((bridge, actor_id));
+        self.owned_tree_host = Some((bridge, actor_id, forwarded_idle_drafts));
         self
     }
 
@@ -780,7 +768,12 @@ impl Tool for SubAgentTool {
                 "Child interruption requires its original Assistant tool call".into(),
             ));
         }
-        let original_draft = if self.sessions.supports_idle_child_draft() {
+        let captures_draft = self.sessions.supports_idle_child_draft()
+            || self
+                .owned_tree_host
+                .as_ref()
+                .is_some_and(|(_, _, supported)| *supported);
+        let original_draft = if captures_draft {
             ctx.session_id().and_then(|id| {
                 let caller = ctx
                     .executing_caller_for(id)
@@ -795,7 +788,10 @@ impl Tool for SubAgentTool {
                     bamboo_agent_core::tools::parse_tool_args_best_effort(&arguments);
                 let original = facade::normalize(original).ok()?;
                 (original.projection.is_none()
-                    && is_idle_draft_create(&original.args, caller.is_ordinary_root()))
+                    && bamboo_domain::IdleChildDraftCall::is_idle_create_request(
+                        &original.args,
+                        caller.is_ordinary_root(),
+                    ))
                 .then(|| (message_id, canonical_idle_draft_args(original.args)))
             })
         } else {
@@ -865,7 +861,7 @@ impl Tool for SubAgentTool {
                 ToolError::Execution("SubAgent requires a current session".into())
             })?;
             let cursor = args.get("cursor").and_then(serde_json::Value::as_str);
-            if let Some((bridge, actor_id)) = &self.owned_tree_host {
+            if let Some((bridge, actor_id, _)) = &self.owned_tree_host {
                 if parent_id != actor_id {
                     return Err(ToolError::Execution(
                         "Owned tree caller differs from the active logical Child".into(),
@@ -882,16 +878,34 @@ impl Tool for SubAgentTool {
             }
             return facade::inspect_tree(self.sessions.as_ref(), parent_id, cursor).await;
         }
-        if let Some((bridge, actor_id)) = &self.owned_tree_host {
+        if let Some((bridge, actor_id, forwarded_idle_drafts)) = &self.owned_tree_host {
             if ctx.session_id() != Some(actor_id.as_str()) {
                 return Err(ToolError::Execution(
                     "SubAgent caller differs from the active logical Child".into(),
                 ));
             }
+            let assistant_message_id = if *forwarded_idle_drafts
+                && projection.is_none()
+                && bamboo_domain::IdleChildDraftCall::is_idle_create_request(&args, false)
+            {
+                let message_id = draft_assistant_message.ok_or_else(|| {
+                    ToolError::Execution(
+                        "forwarded idle Child draft requires the original Assistant checkpoint"
+                            .into(),
+                    )
+                })?;
+                Some(
+                    bamboo_domain::SessionMessageId::parse(message_id.as_ref())
+                        .map_err(|error| ToolError::Execution(error.to_string()))?,
+                )
+            } else {
+                None
+            };
             let result = bridge
-                .subagent_call(
+                .subagent_call_with_assistant(
                     host_args,
                     steering_call_id.as_deref().unwrap_or(&ctx.tool_call_id),
+                    assistant_message_id.as_ref(),
                 )
                 .await
                 .map_err(ToolError::Execution)?;

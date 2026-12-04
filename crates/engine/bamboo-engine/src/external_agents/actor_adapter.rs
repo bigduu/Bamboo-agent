@@ -3876,6 +3876,9 @@ impl ExternalChildRunner for ActorChildRunner {
                 messages,
                 activation_run_id: bound_activation_run_id.clone(),
                 execution_epoch,
+                forwarded_idle_drafts: canonical_subagent_tool.is_some()
+                    && matches!(self.executor, ExecutorSpec::BambooRuntime)
+                    && session.authority_identity.is_ordinary(),
                 initial_session_messages,
                 secrets: run_secrets.clone(),
             };
@@ -7067,18 +7070,46 @@ async fn invoke_active_subagent(
     caller: &Session,
     args: serde_json::Value,
     tool_call_id: &str,
+    assistant_message_id: Option<&bamboo_domain::SessionMessageId>,
 ) -> serde_json::Value {
+    use bamboo_agent_core::tools::context::AssistantToolCallBatch;
     use bamboo_agent_core::tools::{ToolCtx, ToolError, ToolOutcome};
     let mut ctx = ToolCtx::none(tool_call_id.to_owned());
     ctx.session_id = Some(Arc::from(caller.id.as_str()));
+    let checkpoint = if let Some(message_id) = assistant_message_id {
+        if caller.kind != bamboo_domain::SessionKind::Child
+            || !caller.authority_identity.is_ordinary()
+            || args.get("intent").is_some_and(|intent| !intent.is_null())
+            || !bamboo_domain::IdleChildDraftCall::is_idle_create_request(&args, false)
+        {
+            return serde_json::json!({"error":"checkpoint requires an idle one-shot Child create"});
+        }
+        ctx.executing_caller = Some(Arc::new(caller.into()));
+        let call = bamboo_domain::ToolCall {
+            id: tool_call_id.to_owned(),
+            tool_type: "function".into(),
+            function: bamboo_domain::FunctionCall {
+                name: tool.name().to_owned(),
+                arguments: args.to_string(),
+            },
+        };
+        Some(AssistantToolCallBatch::from_forwarded_checkpoint(
+            caller, message_id, call,
+        ))
+    } else {
+        None
+    };
     let output_cap = caller
         .effective_token_budget()
         .map(|budget| budget.max_tool_output_tokens);
-    let outcome = bamboo_agent_core::tools::scope_tool_output_cap(
-        &caller.id,
-        tool_call_id,
-        output_cap,
-        tool.invoke(args, ctx),
+    let outcome = AssistantToolCallBatch::scope(
+        checkpoint,
+        bamboo_agent_core::tools::scope_tool_output_cap(
+            &caller.id,
+            tool_call_id,
+            output_cap,
+            tool.invoke(args, ctx),
+        ),
     )
     .await;
     match outcome {
@@ -8397,7 +8428,7 @@ async fn drive(context: ActorDriveContext<'_>) -> crate::runtime::runner::Result
                         client.send(ParentFrame::OwnedTreeReply { id, page }).await
                             .map_err(|_| AgentError::LLM("owned tree reply transport closed".into()))?;
                     }
-                    Ok(Some(ChildFrame::SubAgentRequest { id, tool_call_id, args })) => {
+                    Ok(Some(ChildFrame::SubAgentRequest { id, tool_call_id, args, assistant_message_id })) => {
                         canonical_subagent_requests += 1;
                         if canonical_subagent_requests > 64 {
                             return Err(AgentError::LLM("canonical SubAgent request limit exceeded".into()));
@@ -8514,10 +8545,29 @@ async fn drive(context: ActorDriveContext<'_>) -> crate::runtime::runner::Result
                                         parent_session_id, logical_session, creation,
                                         plain_input,
                                     ).await {
-                                        tokio::time::timeout(
+                                        let dispatch = tokio::time::timeout(
                                             Duration::from_secs(30),
-                                            invoke_active_subagent(tool, &caller, args, &tool_call_id),
-                                        ).await.unwrap_or_else(|_| serde_json::json!({
+                                            invoke_active_subagent(
+                                                tool,
+                                                &caller,
+                                                args,
+                                                &tool_call_id,
+                                                assistant_message_id.as_ref(),
+                                            ),
+                                        );
+                                        let result = if assistant_message_id.is_some() {
+                                            // Dropping this invocation cancels its pending
+                                            // publication gate. A committed draft still owns
+                                            // its independent disk readback.
+                                            tokio::select! {
+                                                biased;
+                                                _ = cancel_token.cancelled() => continue,
+                                                result = dispatch => result,
+                                            }
+                                        } else {
+                                            dispatch.await
+                                        };
+                                        result.unwrap_or_else(|_| serde_json::json!({
                                             "error":"canonical SubAgent operation timed out; inspect logical child state before retrying"
                                         }))
                                     } else {
@@ -8540,6 +8590,9 @@ async fn drive(context: ActorDriveContext<'_>) -> crate::runtime::runner::Result
                             nested_wait_registered_this_run = true;
                         }
                         if cancel_token.is_cancelled() {
+                            if assistant_message_id.is_some() {
+                                continue;
+                            }
                             return Err(AgentError::Cancelled);
                         }
                         client.send(ParentFrame::SubAgentReply { id, result }).await
@@ -9274,11 +9327,24 @@ mod tests {
         ) -> Result<bamboo_agent_core::tools::ToolOutcome, bamboo_agent_core::tools::ToolError>
         {
             let cap = bamboo_agent_core::tools::observed_tool_output_cap(&ctx);
+            let checkpoint = ctx.session_id().and_then(|id| {
+                ctx.executing_caller_for(id)?;
+                bamboo_agent_core::tools::context::assistant_tool_call_for_dispatch(
+                    id,
+                    &ctx.tool_call_id,
+                    self.name(),
+                )
+            });
+            let result = match checkpoint {
+                Some((message_id, arguments)) => serde_json::json!({
+                    "assistant_message_id": message_id.as_ref(),
+                    "args": serde_json::from_str::<serde_json::Value>(&arguments).unwrap(),
+                    "cap": cap,
+                }),
+                None => serde_json::json!(cap),
+            };
             Ok(bamboo_agent_core::tools::ToolOutcome::Completed(
-                bamboo_agent_core::tools::ToolResult::text(
-                    true,
-                    serde_json::json!(cap).to_string(),
-                ),
+                bamboo_agent_core::tools::ToolResult::text(true, result.to_string()),
             ))
         }
     }
@@ -9296,6 +9362,7 @@ mod tests {
                 &caller,
                 serde_json::json!({}),
                 "cap-call",
+                None,
             )
             .await;
             let result: bamboo_agent_core::tools::ToolResult =
@@ -9305,6 +9372,41 @@ mod tests {
                 cap
             );
         }
+    }
+
+    #[tokio::test]
+    async fn host_subagent_dispatch_binds_the_forwarded_idle_create_occurrence() {
+        let mut caller = Session::new_child("draft-child", "draft-root", "model", "Child");
+        caller.token_budget = Some(bamboo_domain::TokenBudget {
+            max_tool_output_tokens: 4096,
+            ..Default::default()
+        });
+        let args = serde_json::json!({"action":"create","auto_run":false});
+        for occurrence in ["assistant-first", "assistant-next"] {
+            let id = bamboo_domain::SessionMessageId::parse(occurrence).unwrap();
+            let response = invoke_active_subagent(
+                &SubAgentCapProbe,
+                &caller,
+                args.clone(),
+                "repeated-provider-id",
+                Some(&id),
+            )
+            .await;
+            let result: bamboo_agent_core::tools::ToolResult =
+                serde_json::from_value(response["result"].clone()).unwrap();
+            let observed: serde_json::Value = serde_json::from_str(&result.result).unwrap();
+            assert_eq!(observed["assistant_message_id"], occurrence);
+            assert_eq!(observed["args"], args);
+            assert_eq!(observed["cap"], 4096);
+        }
+        let id = bamboo_domain::SessionMessageId::new();
+        let live = serde_json::json!({"action":"create","auto_run":true});
+        let rejected =
+            invoke_active_subagent(&SubAgentCapProbe, &caller, live, "unrelated", Some(&id)).await;
+        assert_eq!(
+            rejected["error"],
+            "checkpoint requires an idle one-shot Child create"
+        );
     }
 
     struct SubAgentContextProbe<'a> {
@@ -9388,9 +9490,14 @@ mod tests {
                     let request = requests.recv().await.unwrap();
                     assert_eq!(request.kind, HostRequestKind::SubAgent);
                     assert_eq!(request.body["tool_call_id"], id);
-                    let reply =
-                        invoke_active_subagent(&tool, &caller, request.body["args"].clone(), id)
-                            .await;
+                    let reply = invoke_active_subagent(
+                        &tool,
+                        &caller,
+                        request.body["args"].clone(),
+                        id,
+                        None,
+                    )
+                    .await;
                     request.reply.send(reply).unwrap();
                 },
                 bridge.subagent_call(args, id),
@@ -9709,6 +9816,7 @@ mod tests {
             messages: Vec::new(),
             activation_run_id: Some(claim.run_id.clone()),
             execution_epoch: 1,
+            forwarded_idle_drafts: false,
             initial_session_messages: Vec::new(),
             secrets: Default::default(),
         };
@@ -13913,6 +14021,7 @@ mod tests {
                 messages,
                 activation_run_id: Some("replacement-run".into()),
                 execution_epoch: 2,
+                forwarded_idle_drafts: false,
                 initial_session_messages: vec![delivery.clone()],
                 secrets: Default::default(),
             };
@@ -14267,6 +14376,7 @@ mod tests {
             messages: prefix,
             activation_run_id: Some("release-host-run".into()),
             execution_epoch: 9,
+            forwarded_idle_drafts: false,
             initial_session_messages: vec![delivery.clone()],
             secrets: Default::default(),
         };
@@ -14764,6 +14874,7 @@ mod tests {
                 messages: vec![],
                 activation_run_id: Some(run_id.into()),
                 execution_epoch: 1,
+                forwarded_idle_drafts: false,
                 initial_session_messages: vec![],
                 secrets: Default::default(),
             };

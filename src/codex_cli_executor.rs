@@ -3288,6 +3288,7 @@ mod tests {
                 messages: Vec::new(),
                 activation_run_id: None,
                 execution_epoch: 0,
+                forwarded_idle_drafts: false,
                 initial_session_messages: Vec::new(),
                 secrets: Default::default(),
             }
@@ -3303,6 +3304,7 @@ mod tests {
                 messages,
                 activation_run_id: None,
                 execution_epoch: 0,
+                forwarded_idle_drafts: false,
                 initial_session_messages: Vec::new(),
                 secrets: Default::default(),
             }

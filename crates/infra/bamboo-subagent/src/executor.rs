@@ -123,6 +123,16 @@ impl HostBridge {
         args: serde_json::Value,
         tool_call_id: &str,
     ) -> Result<serde_json::Value, String> {
+        self.subagent_call_with_assistant(args, tool_call_id, None)
+            .await
+    }
+
+    pub async fn subagent_call_with_assistant(
+        &self,
+        args: serde_json::Value,
+        tool_call_id: &str,
+        assistant_message_id: Option<&bamboo_domain::SessionMessageId>,
+    ) -> Result<serde_json::Value, String> {
         const MAX_ARGS_BYTES: usize = 64 * 1024;
         const MAX_REPLY_BYTES: usize = 16 * 1024;
         const MAX_CALLS_PER_RUN: usize = 64;
@@ -140,15 +150,13 @@ impl HostBridge {
         if self.subagent_calls.fetch_add(1, Ordering::AcqRel) >= MAX_CALLS_PER_RUN {
             return Err("canonical SubAgent request limit reached".into());
         }
-        let reply = tokio::time::timeout(
-            TIMEOUT,
-            self.call(
-                HostRequestKind::SubAgent,
-                serde_json::json!({"args":args,"tool_call_id":tool_call_id}),
-            ),
-        )
-        .await
-        .map_err(|_| "canonical SubAgent request timed out")??;
+        let mut body = serde_json::json!({"args":args,"tool_call_id":tool_call_id});
+        if let Some(message_id) = assistant_message_id {
+            body["assistant_message_id"] = serde_json::json!(message_id);
+        }
+        let reply = tokio::time::timeout(TIMEOUT, self.call(HostRequestKind::SubAgent, body))
+            .await
+            .map_err(|_| "canonical SubAgent request timed out")??;
         if serde_json::to_vec(&reply).map_or(true, |bytes| bytes.len() > MAX_REPLY_BYTES) {
             return Err("canonical SubAgent result exceeds its limit".into());
         }
@@ -774,6 +782,7 @@ mod tests {
                     messages: Vec::new(),
                     activation_run_id: None,
                     execution_epoch: 0,
+                    forwarded_idle_drafts: false,
                     initial_session_messages: Vec::new(),
                     secrets: Default::default(),
                 },
@@ -810,6 +819,7 @@ mod tests {
                     messages: Vec::new(),
                     activation_run_id: None,
                     execution_epoch: 0,
+                    forwarded_idle_drafts: false,
                     initial_session_messages: Vec::new(),
                     secrets: Default::default(),
                 },
