@@ -36,14 +36,9 @@ pub(super) fn validate_execution_selection(session: &Session) -> super::super::R
     if !session.model_orchestration_only_enabled() {
         return Ok(());
     }
-    let role = if session.supervisor_incarnation_id().is_some() {
-        "Supervisor delegation blocker"
-    } else {
-        "Root orchestration blocker"
-    };
     let blocker = |reason: String| {
         AgentError::Tool(format!(
-            "{role}: {reason}; clear the incompatible selection and delegate execution to an authorized worker"
+            "Supervisor delegation blocker: {reason}; clear the incompatible selection and delegate execution to an authorized worker"
         ))
     };
     session

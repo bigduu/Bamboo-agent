@@ -635,10 +635,11 @@ async fn verify_pinned_root_chat(terminal_failure: bool) {
         let calls = provider.tool_names.lock().unwrap();
         assert_eq!(calls.len(), 1);
         assert!(!calls[0].is_empty());
+        assert!(calls[0].iter().any(|name| name == "memory"), "{calls:?}");
         assert!(
             calls[0]
                 .iter()
-                .all(|name| bamboo_domain::orchestration_only_allows_execution_name(name)),
+                .all(|name| !bamboo_domain::supervisor_work_tool(name)),
             "{calls:?}"
         );
     }

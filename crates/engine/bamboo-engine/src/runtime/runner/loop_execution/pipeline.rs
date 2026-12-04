@@ -5782,6 +5782,7 @@ async fn orchestration_only_discovery_is_readonly_and_role_scoped() {
         "write_stdin",
         "load_skill",
         "workflow_run",
+        "memory",
         "vendor::Read",
     ]
     .into_iter()
@@ -5839,14 +5840,32 @@ async fn orchestration_only_discovery_is_readonly_and_role_scoped() {
     let discovery = CompleteCapabilityDiscovery::new(&ordinary, &config, &schemas, true)
         .await
         .unwrap();
-    assert!(discovery.commands.is_none());
+    assert!(discovery.commands.is_some());
     assert_eq!(
         discovery
             .catalog
             .iter()
             .map(|entry| entry.execution_name())
             .collect::<Vec<_>>(),
-        ["Read", "SubAgent", "exec_command", "write_stdin"]
+        [
+            "Read",
+            "SubAgent",
+            "exec_command",
+            "write_stdin",
+            "load_skill",
+            "workflow_run",
+            "memory",
+            "vendor::Read"
+        ]
+    );
+    let memory_query =
+        serde_json::from_value(serde_json::json!({"query":"memory","kinds":["tool"],"limit":1}))
+            .unwrap();
+    assert_eq!(
+        discovery.discover_complete_schemas(&memory_query).unwrap()[0]
+            .function
+            .name,
+        "memory"
     );
     let request =
         serde_json::from_value(serde_json::json!({"query":"exec_command","kinds":["tool"]}))
@@ -6523,7 +6542,7 @@ mod tests {
             stream_output_with_tool_call(activation_call(
                 "browser-search-a",
                 bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME,
-                r#"{"query":"browser web page navigate screenshot","kinds":["tool"],"limit":3}"#,
+                r#"{"query":"browser","kinds":["tool"],"limit":1}"#,
             )),
             &mut first_chat,
             &AgentLoopConfig::default(),
@@ -7729,7 +7748,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mid_round_root_tightening_filters_both_discovery_paths() {
+    async fn mid_round_mode_change_preserves_both_discovery_paths() {
         let storage: Arc<dyn Storage> = Arc::new(TestStorage::default());
         let mut running = Session::new("mid-round-discovery", "model");
         let mut durable = running.clone();
@@ -7738,36 +7757,36 @@ mod tests {
             storage: Some(storage.clone()),
             ..Default::default()
         };
-        let tools = vec![
-            loading_test_schema("Read"),
-            loading_test_schema("load_skill"),
-        ];
+        let tools = vec![loading_test_schema("Read"), loading_test_schema("memory")];
 
-        // A provider request was already in flight when the host selected
-        // orchestration-only Root authority on the durable control plane.
+        // A provider request was already in flight when the host selected Ultra.
         durable.set_root_orchestration_only(true).unwrap();
         storage.save_session(&durable).await.unwrap();
 
         let sticky = stream_output_with_tool_call(activation_call(
             "stale-discovery",
             bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME,
-            r#"{"query":"load_skill"}"#,
+            r#"{"query":"memory"}"#,
         ));
         commit_sticky_fallback_discovery_round(sticky, &mut running, &config, &tools)
             .await
             .unwrap();
         assert!(running.root_orchestration_only_enabled());
-        assert!(
-            sticky_result_definition_values(running.messages.last().unwrap())
-                .unwrap()
-                .is_empty()
+        let definitions =
+            sticky_result_definition_values(running.messages.last().unwrap()).unwrap();
+        assert_eq!(
+            definitions
+                .iter()
+                .filter_map(super::sticky_definition_name)
+                .collect::<Vec<_>>(),
+            ["memory"]
         );
 
-        let native = native_client_search_item_for("stale-native", "load_skill");
+        let native = native_client_search_item_for("stale-native", "memory");
         let outputs = build_openai_client_tool_search_outputs(&running, &config, &tools, &[native])
             .await
             .unwrap();
-        assert_eq!(outputs[0].item.payload()["tools"], serde_json::json!([]));
+        assert_eq!(outputs[0].item.payload()["tools"][0]["name"], "memory");
     }
 
     #[tokio::test]

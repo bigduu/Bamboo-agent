@@ -714,7 +714,7 @@ async fn handle_chat(
     let existing_ordinary_root = existing_root
         && authoritative_session
             .as_ref()
-            .is_some_and(|session| !session.root_orchestration_only_enabled());
+            .is_some_and(|session| !session.model_orchestration_only_enabled());
     let existing_workflow_authority = authoritative_session.as_ref().is_some_and(|session| {
         let metadata = &session.metadata;
         metadata.contains_key(bamboo_skills::WORKFLOW_SELECTION_METADATA_KEY)
@@ -901,31 +901,21 @@ async fn handle_chat(
         .metadata
         .get(bamboo_engine::session_app::chat::SESSION_START_SOURCE_METADATA_KEY)
         .is_some_and(|source| source == "startup");
-    // Explicitly clearing a Workflow on an existing ordinary Root must retire
-    // its durable snapshot and live pin with the final user turn. The separate
-    // recoverable Root mode operation can then enable orchestration-only mode.
-    // Keep the first-chat combined switch on the same guarded commit path.
-    let root_workflow_switch = req.root_orchestration_only == Some(true)
-        && req
-            .selected_skill_ids
-            .as_ref()
-            .is_some_and(|ids| ids.iter().all(|id| id.trim().is_empty()))
-        && !root_tool_authority_checkpoint.orchestration_only
-        && session.root_orchestration_only_enabled();
-    let explicit_workflow_retirement = existing_ordinary_root
+    // Explicit Workflow removal retires the snapshot and live pin with
+    // admission of the user turn in either ordinary Root thinking mode.
+    let retire_workflow = existing_ordinary_root
         && existing_workflow_authority
         && req.workflow_selection.is_none()
         && req
             .selected_skill_ids
             .as_ref()
             .is_some_and(|ids| ids.iter().all(|id| id.trim().is_empty()));
-    let retire_workflow = root_workflow_switch || explicit_workflow_retirement;
-    if requested_workflow_selection.is_some() && session.root_orchestration_only_enabled() {
+    if requested_workflow_selection.is_some() && session.model_orchestration_only_enabled() {
         return HttpResponse::Conflict().json(serde_json::json!({
             "error": {
                 "type": "api_error",
                 "code": "root_orchestration_incompatible_mode",
-                "message": "Disable Root orchestration-only mode before selecting a Workflow",
+                "message": "Delegate Workflow execution to an authorized Session",
             },
             "session_id": session_id,
         }));

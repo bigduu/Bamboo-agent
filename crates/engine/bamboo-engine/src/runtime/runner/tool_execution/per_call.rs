@@ -95,9 +95,6 @@ pub(super) struct ToolExecutionOnlyContext<'a> {
     /// Immutable parallel-window projection, used only without a hook Session.
     /// Sequential calls reread the actual Session after all continuing hooks.
     pub output_cap: Option<u32>,
-    /// Snapshotted from the durable Root authority at this dispatch boundary.
-    /// A parallel batch shares one snapshot across its already-admitted calls.
-    pub root_orchestration_only: bool,
     /// Root-session identity snapshotted from the executing Session before any
     /// parallel dispatch borrow begins.
     pub root_session_id: &'a str,
@@ -374,8 +371,6 @@ fn retired_shell_call_error(
     let reference = ctx.tool_call.function.name.trim();
     let replacement = bamboo_domain::tool_names::retired_shell_tool_replacement(reference)?;
     let can_use_replacement = ctx.executing_supervisor.is_none()
-        && (!ctx.root_orchestration_only
-            || bamboo_domain::orchestration_only_allows_execution_name(replacement))
         && !ctx.session_flags.plan_read_only
         && callable.contains_execution_name(replacement)
         && ctx.tools.owns_exact_tool(replacement);
@@ -473,26 +468,22 @@ async fn execute_tool_call_only_with_execution_name_inner(
         || !ctx.root_session_id.is_empty() && ctx.root_session_id != ctx.session_id,
         |caller| caller.kind == bamboo_domain::SessionKind::Child,
     );
-    let framework_unavailable =
-        (matches!(
-            execution_name,
-            "spawn_session" | SESSION_COORDINATION_TOOL_NAME
-        ) || ((ctx.root_orchestration_only || executing_supervisor || executing_child)
-            && session_kind.is_some()))
-            && !ctx
-                .tools
-                .framework_session_tool_for_exact(execution_name)
-                .is_some_and(|proof| Some(proof.kind()) == session_kind && proof.is_current());
+    let framework_unavailable = (matches!(
+        execution_name,
+        "spawn_session" | SESSION_COORDINATION_TOOL_NAME
+    ) || ((executing_supervisor || executing_child)
+        && session_kind.is_some()))
+        && !ctx
+            .tools
+            .framework_session_tool_for_exact(execution_name)
+            .is_some_and(|proof| Some(proof.kind()) == session_kind && proof.is_current());
     let work_unavailable =
         bamboo_domain::supervisor_work_tool(execution_name) && !executing_supervisor;
     if framework_unavailable
         || work_unavailable
-        || ((ctx.root_orchestration_only || executing_supervisor)
+        || (executing_supervisor
             && (exact_owner_shadowed
-                || !bamboo_domain::orchestration_only_allows_execution_name_for_supervisor(
-                    execution_name,
-                    executing_supervisor,
-                )))
+                || !bamboo_domain::SUPERVISOR_ORCHESTRATION_TOOLS.contains(&execution_name)))
     {
         tracing::warn!(
             "[{}][round:{}] Tool call rejected by Root authority before ToolStart: tool_call_id={}, tool_name={}, execution_name={}",
@@ -518,13 +509,8 @@ async fn execute_tool_call_only_with_execution_name_inner(
                 format!("{code}: {execution_name} requires an installed concrete Host instance; names/contracts grant no capability and no operation was started")
             } else if work_unavailable {
                 "Work tools require a trusted Supervisor session".into()
-            } else if executing_supervisor {
-                format!("supervisor_delegation_required: Tool '{}' is outside Supervisor orchestration authority. Delegate execution to an authorized worker. If unavailable or denied, report the actual recoverable blocker; do not self-execute or retry unchanged delegation indefinitely.", ctx.tool_call.function.name)
             } else {
-                format!(
-                    "Tool '{}' is outside orchestration-only Root authority",
-                    ctx.tool_call.function.name
-                )
+                format!("supervisor_delegation_required: Tool '{}' is outside Supervisor orchestration authority. Delegate execution to an authorized worker. If unavailable or denied, report the actual recoverable blocker; do not self-execute or retry unchanged delegation indefinitely.", ctx.tool_call.function.name)
             }),
             tool_duration: std::time::Duration::ZERO,
         });
@@ -2063,7 +2049,6 @@ mod task_progress_tests {
                         event_tx: &event_tx,
                         metrics_collector: None,
                         session_id: "shell-progress",
-                        root_orchestration_only: false,
                         root_session_id: "shell-progress",
                         round_id: "round",
                         round: 0,
@@ -3034,7 +3019,6 @@ mod hook_tests {
                 metrics_collector: None,
                 session_id: "portable-alias",
                 root_session_id: "portable-alias",
-                root_orchestration_only: false,
                 round_id: "round-1",
                 round: 0,
                 tools,
@@ -3225,7 +3209,6 @@ mod hook_tests {
                     metrics_collector: None,
                     session_id: "live-hook-review",
                     root_session_id: "live-hook-review",
-                    root_orchestration_only: false,
                     round_id: "round-1",
                     round: 0,
                     tools: &tools,
@@ -3341,23 +3324,6 @@ mod hook_tests {
         tool_call: &ToolCall,
         event_tx: &mpsc::Sender<AgentEvent>,
     ) -> ToolExecutionOutcome {
-        execute_without_hooks_with_root_authority(
-            effective_callable_set,
-            tools,
-            tool_call,
-            event_tx,
-            false,
-        )
-        .await
-    }
-
-    async fn execute_without_hooks_with_root_authority(
-        effective_callable_set: &EffectiveCallableSet,
-        tools: &Arc<dyn ToolExecutor>,
-        tool_call: &ToolCall,
-        event_tx: &mpsc::Sender<AgentEvent>,
-        root_orchestration_only: bool,
-    ) -> ToolExecutionOutcome {
         let session = Session::new("capability-gate-session", "model");
         execute_model_requested_tool_call_only(
             effective_callable_set,
@@ -3373,7 +3339,6 @@ mod hook_tests {
                 event_tx,
                 metrics_collector: None,
                 session_id: "capability-gate-session",
-                root_orchestration_only,
                 root_session_id: "capability-gate-session",
                 round_id: "round-1",
                 round: 0,
@@ -3525,7 +3490,6 @@ mod hook_tests {
                         metrics_collector: None,
                         session_id: &session.id,
                         root_session_id: &session.root_session_id,
-                        root_orchestration_only: session.root_orchestration_only_enabled(),
                         round_id: "work-role-scope",
                         round: 0,
                         tools: &tools,
@@ -3602,7 +3566,6 @@ mod hook_tests {
                         metrics_collector: None,
                         session_id: &supervisor.id,
                         root_session_id: &supervisor.root_session_id,
-                        root_orchestration_only: ultra,
                         round_id: "delegation-first",
                         round: 0,
                         tools: &tools,
@@ -3643,10 +3606,10 @@ mod hook_tests {
     }
 
     #[tokio::test]
-    async fn ultra_final_gate_separates_supervisor_management_from_proven_common_history() {
+    async fn final_gate_keeps_supervisor_authority_and_proven_history_separate() {
         use bamboo_domain::{SessionAuthorityIdentity, DEFAULT_SUPERVISOR_SESSION_ID};
         let names = [
-            "session_control",
+            "work_dispatch",
             "session_history",
             "exec_command",
             "vendor::session_control",
@@ -3660,7 +3623,7 @@ mod hook_tests {
         let observed = ExecutingSupervisorObservation::capture_from_executing_session(&supervisor);
         let callable =
             effective_callable_set(&names, CapabilityLoadingMode::LegacyFullCatalog, &[]);
-        // Common history requires Host proof; management requires the original Supervisor.
+        // Supervisor Work requires the original Supervisor and its history requires Host proof.
         for framework_proof in [false, true] {
             for (observation, caller) in [
                 (observed, DEFAULT_SUPERVISOR_SESSION_ID),
@@ -3672,6 +3635,9 @@ mod hook_tests {
                 let concrete = Arc::new(concrete);
                 let tools: Arc<dyn ToolExecutor> = concrete.clone();
                 let (tx, mut rx) = mpsc::channel(64);
+                let trusted_supervisor =
+                    observation.is_some() && caller == DEFAULT_SUPERVISOR_SESSION_ID;
+                let mut expected = Vec::new();
                 for name in names {
                     let call = probe_call(name);
                     let outcome = execute_model_requested_tool_call_only(
@@ -3689,7 +3655,6 @@ mod hook_tests {
                             metrics_collector: None,
                             session_id: caller,
                             root_session_id: caller,
-                            root_orchestration_only: true,
                             round_id: "round-1",
                             round: 0,
                             tools: &tools,
@@ -3703,30 +3668,18 @@ mod hook_tests {
                     .await
                     .unwrap();
                     let allowed = match name {
-                        "session_history" => framework_proof,
-                        "session_control" => {
-                            observation.is_some() && caller == DEFAULT_SUPERVISOR_SESSION_ID
-                        }
-                        "exec_command" => {
-                            observation.is_none() || caller != DEFAULT_SUPERVISOR_SESSION_ID
-                        }
-                        _ => false,
+                        "session_history" => !trusted_supervisor || framework_proof,
+                        "work_dispatch" => trusted_supervisor,
+                        _ => !trusted_supervisor,
                     };
                     assert_eq!(
                         outcome.result.is_ok(),
                         allowed,
                         "proof={framework_proof} {caller}: {name}"
                     );
-                }
-                let mut expected = vec![];
-                if observation.is_some() && caller == DEFAULT_SUPERVISOR_SESSION_ID {
-                    expected.push("session_control");
-                }
-                if framework_proof {
-                    expected.push("session_history");
-                }
-                if observation.is_none() || caller != DEFAULT_SUPERVISOR_SESSION_ID {
-                    expected.push("exec_command");
+                    if allowed {
+                        expected.push(name);
+                    }
                 }
                 assert_eq!(concrete.entered(), expected);
                 assert_eq!(
@@ -3740,67 +3693,28 @@ mod hook_tests {
     }
 
     #[tokio::test]
-    async fn selected_root_final_gate_rejects_stale_schema_and_exact_alias_before_tool_start() {
-        let concrete_tools = Arc::new(NameRecordingExecutor::new(&[
-            "Read",
-            "exec_command",
-            "write_stdin",
-            "vendor::exec_command",
-            "Edit",
-            "apply_patch",
-            "default::Read",
-        ]));
-        let tools: Arc<dyn ToolExecutor> = concrete_tools.clone();
-        // Deliberately stale: the loaded callable set still contains names that
-        // the live Root authority now denies.
-        let stale = effective_callable_set(
-            &[
-                "Read",
-                "exec_command",
-                "write_stdin",
-                "vendor::exec_command",
-                "Edit",
-                "apply_patch",
-                "default::Read",
-            ],
-            CapabilityLoadingMode::LegacyFullCatalog,
-            &[],
-        );
-        let (event_tx, mut event_rx) = mpsc::channel(32);
-        for name in ["vendor::exec_command", "apply_patch", "default::Read"] {
-            let outcome = execute_without_hooks_with_root_authority(
-                &stale,
-                &tools,
-                &probe_call(name),
-                &event_tx,
-                true,
-            )
-            .await;
-            assert!(matches!(
-                outcome.result,
-                Err(ref error) if error.contains("outside orchestration-only Root authority")
-            ));
-            assert!(!outcome.post_tool_hook_eligible);
+    async fn memory_cannot_execute_until_it_is_discovered() {
+        let concrete = Arc::new(NameRecordingExecutor::new(&["Read", "memory"]));
+        let tools: Arc<dyn ToolExecutor> = concrete.clone();
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut call = probe_call("memory");
+        call.function.arguments = r#"{"action":"session_read"}"#.into();
+        for (loaded, allowed) in [(&[][..], false), (&["memory"][..], true)] {
+            let callable = effective_callable_set(
+                &["Read", "memory"],
+                CapabilityLoadingMode::Progressive,
+                loaded,
+            );
+            let outcome = execute_without_hooks(&callable, &tools, &call, &tx).await;
+            assert_eq!(outcome.result.is_ok(), allowed);
         }
-        for name in ["read_file", "Edit", "default::exec_command", "write_stdin"] {
-            let allowed = execute_without_hooks_with_root_authority(
-                &stale,
-                &tools,
-                &probe_call(name),
-                &event_tx,
-                true,
-            )
-            .await;
-            assert!(allowed.result.is_ok());
-        }
+        assert_eq!(concrete.entered(), ["memory"]);
         assert_eq!(
-            concrete_tools.entered(),
-            ["Read", "Edit", "exec_command", "write_stdin"]
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .filter(|event| matches!(event, AgentEvent::ToolStart { .. }))
+                .count(),
+            1
         );
-        let starts = std::iter::from_fn(|| event_rx.try_recv().ok())
-            .filter(|event| matches!(event, AgentEvent::ToolStart { .. }))
-            .count();
-        assert_eq!(starts, 4);
     }
 
     #[tokio::test]
@@ -3897,7 +3811,6 @@ mod hook_tests {
                     metrics_collector: None,
                     session_id: &session.id,
                     root_session_id: &session.id,
-                    root_orchestration_only: false,
                     round_id: "vision-arguments",
                     round: 0,
                     tools: &tools,
@@ -3957,7 +3870,6 @@ mod hook_tests {
                 event_tx: &event_tx,
                 metrics_collector: None,
                 session_id: "capability-gate-hook-session",
-                root_orchestration_only: false,
                 root_session_id: "capability-gate-hook-session",
                 round_id: "round-1",
                 round: 0,
@@ -4621,7 +4533,6 @@ mod hook_tests {
                 event_tx: &event_tx,
                 metrics_collector: None,
                 session_id: "hook-deny-session",
-                root_orchestration_only: false,
                 root_session_id: "hook-deny-session",
                 round_id: "round-1",
                 round: 0,
@@ -4692,7 +4603,6 @@ mod hook_tests {
             event_tx: &event_tx,
             metrics_collector: None,
             session_id: "configured-hook-deny",
-            root_orchestration_only: false,
             root_session_id: "configured-hook-deny",
             round_id: "round-1",
             round: 0,
@@ -4778,7 +4688,6 @@ mod hook_tests {
             event_tx: &event_tx,
             metrics_collector: None,
             session_id: "hook-allow-engine",
-            root_orchestration_only: false,
             root_session_id: "hook-allow-engine",
             round_id: "round-1",
             round: 0,
@@ -4840,7 +4749,6 @@ mod hook_tests {
                 event_tx: &event_tx,
                 metrics_collector: None,
                 session_id: "hook-ask-session",
-                root_orchestration_only: false,
                 root_session_id: "hook-ask-session",
                 round_id: "round-1",
                 round: 0,
@@ -5411,7 +5319,6 @@ mod hook_tests {
                             metrics_collector: None,
                             session_id: &session.id,
                             root_session_id: &session.root_session_id,
-                            root_orchestration_only: session.root_orchestration_only_enabled(),
                             round_id: "private-Root-parse",
                             round: 0,
                             tools: &tools,
@@ -5658,7 +5565,6 @@ mod hook_tests {
                 metrics_collector: None,
                 session_id,
                 root_session_id: session_id,
-                root_orchestration_only: false,
                 round_id: "round-1",
                 round: 0,
                 tools: &tools,
@@ -5724,7 +5630,6 @@ mod hook_tests {
             event_tx: &event_tx,
             metrics_collector: None,
             session_id: "hook-ask-no-parent",
-            root_orchestration_only: false,
             root_session_id: "hook-ask-no-parent",
             round_id: "round-1",
             round: 0,
@@ -5816,7 +5721,6 @@ mod hook_tests {
                 metrics_collector: None,
                 session_id: &sid,
                 root_session_id: &sid,
-                root_orchestration_only: false,
                 round_id: "cap-hook",
                 round: 0,
                 tools,
@@ -5996,34 +5900,27 @@ mod hook_tests {
             &[],
         );
         for provenance in [None, Some(false), Some(true)] {
-            for ultra in [false, true] {
-                let mut probe = NameRecordingExecutor::new(&["spawn_session", "SubAgent"]);
-                probe.root_provenance = provenance;
-                // Even an exact owner repeating the Root contract string
-                // cannot supply the missing concrete Host instance proof.
-                probe.framework_proof = false;
-                let concrete = Arc::new(probe);
-                let tools: Arc<dyn ToolExecutor> = concrete.clone();
-                let call = probe_call("spawn_session");
-                let (tx, mut rx) = mpsc::channel(64);
-                let result =
-                    execute_without_hooks_with_root_authority(&callable, &tools, &call, &tx, ultra)
-                        .await;
-                assert!(result
-                    .result
-                    .unwrap_err()
-                    .contains("session_root_port_unavailable"));
-                assert!(concrete.entered().is_empty());
-                assert!(std::iter::from_fn(|| rx.try_recv().ok())
-                    .all(|event| !matches!(event, AgentEvent::ToolStart { .. })));
-                let child = probe_call("SubAgent");
-                let result = execute_without_hooks_with_root_authority(
-                    &callable, &tools, &child, &tx, ultra,
-                )
-                .await;
-                assert!(result.result.is_ok());
-                assert_eq!(concrete.entered(), vec!["SubAgent"]);
-            }
+            let mut probe = NameRecordingExecutor::new(&["spawn_session", "SubAgent"]);
+            probe.root_provenance = provenance;
+            // Even an exact owner repeating the Root contract string
+            // cannot supply the missing concrete Host instance proof.
+            probe.framework_proof = false;
+            let concrete = Arc::new(probe);
+            let tools: Arc<dyn ToolExecutor> = concrete.clone();
+            let call = probe_call("spawn_session");
+            let (tx, mut rx) = mpsc::channel(64);
+            let result = execute_without_hooks(&callable, &tools, &call, &tx).await;
+            assert!(result
+                .result
+                .unwrap_err()
+                .contains("session_root_port_unavailable"));
+            assert!(concrete.entered().is_empty());
+            assert!(std::iter::from_fn(|| rx.try_recv().ok())
+                .all(|event| !matches!(event, AgentEvent::ToolStart { .. })));
+            let child = probe_call("SubAgent");
+            let result = execute_without_hooks(&callable, &tools, &child, &tx).await;
+            assert!(result.result.is_ok());
+            assert_eq!(concrete.entered(), vec!["SubAgent"]);
         }
     }
 
@@ -6109,7 +6006,6 @@ mod hook_tests {
                                 metrics_collector: None,
                                 session_id: &session.id,
                                 root_session_id: &session.root_session_id,
-                                root_orchestration_only: session.root_orchestration_only_enabled(),
                                 round_id: "versioned-root",
                                 round: 0,
                                 tools: &tools,
@@ -6190,7 +6086,6 @@ mod hook_tests {
                         metrics_collector: None,
                         session_id: &session.id,
                         root_session_id: &session.root_session_id,
-                        root_orchestration_only: false,
                         round_id: "legacy-empty-root",
                         round: 0,
                         tools: &tools,
@@ -6273,7 +6168,6 @@ mod hook_tests {
                     metrics_collector: None,
                     session_id: &session.id,
                     root_session_id: &session.root_session_id,
-                    root_orchestration_only: false,
                     round_id: "versioned-missing",
                     round: 0,
                     tools: &tools,

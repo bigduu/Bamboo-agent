@@ -196,7 +196,6 @@ async fn execute_and_apply_single_tool_call(
     let root_session_id = session.root_session_id.clone();
     let executing_supervisor =
         ExecutingSupervisorObservation::capture_from_executing_session(session);
-    let root_orchestration_only = session.root_orchestration_only_enabled();
     let session_behavior_version = session.session_version;
     let admitted_execution_name = per_call::resolve_callable_for_session(
         session_behavior_version,
@@ -323,7 +322,6 @@ async fn execute_and_apply_single_tool_call(
                     metrics_collector,
                     tool_start_emitted: Some(&tool_start_emitted),
                     session_id,
-                    root_orchestration_only,
                     root_session_id: &root_session_id,
                     executing_supervisor,
                     executing_caller: Some(&executing_caller),
@@ -946,7 +944,6 @@ async fn execute_round_tool_calls_inner(
             let root_session_id = root_session_id.as_str();
             let executing_supervisor =
                 ExecutingSupervisorObservation::capture_from_executing_session(session);
-            let root_orchestration_only = session.root_orchestration_only_enabled();
             let session_behavior_version = session.session_version;
             let output_cap = session
                 .effective_token_budget()
@@ -972,7 +969,6 @@ async fn execute_round_tool_calls_inner(
                                     metrics_collector,
                                     tool_start_emitted: Some(started),
                                     session_id,
-                                    root_orchestration_only,
                                     root_session_id,
                                     executing_supervisor,
                                     executing_caller: Some(executing_caller),
@@ -2004,7 +2000,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn same_round_root_tightening_blocks_stale_sequential_call_before_tool_start() {
+    async fn same_round_thinking_mode_change_preserves_sequential_tool_eligibility() {
         let session =
             permission_session("root-sequential-tightening", SessionPermissionMode::Auto, 1);
         let storage = Arc::new(BoundaryStorage::new(session.clone()));
@@ -2025,21 +2021,19 @@ mod tests {
         assert!(running.root_orchestration_only_enabled());
         assert_eq!(running.root_tool_authority_revision, 1);
         assert!(executor.entered("Read"));
-        assert!(!executor.entered("prepare"));
-        assert!(events.iter().all(|event| {
-            !matches!(event, AgentEvent::ToolStart { tool_call_id, .. } if tool_call_id == "stale-prepare")
+        assert!(executor.entered("prepare"));
+        assert!(events.iter().any(|event| {
+            matches!(event, AgentEvent::ToolStart { tool_call_id, .. } if tool_call_id == "stale-prepare")
         }));
         assert!(running.messages.iter().any(|message| {
             message.tool_call_id.as_deref() == Some("stale-prepare")
-                && message
-                    .content
-                    .contains("outside orchestration-only Root authority")
+                && message.tool_success == Some(true)
         }));
         assert_eq!(storage.load_count(), 2);
     }
 
     #[tokio::test]
-    async fn same_round_root_tightening_refreshes_at_parallel_batch_boundaries() {
+    async fn same_round_thinking_mode_change_preserves_parallel_tool_eligibility() {
         let session =
             permission_session("root-parallel-tightening", SessionPermissionMode::Auto, 1);
         let storage = Arc::new(BoundaryStorage::new(session.clone()));
@@ -2060,11 +2054,11 @@ mod tests {
         assert!(!result.unwrap().awaiting_clarification);
         assert!(running.root_orchestration_only_enabled());
         assert!(executor.entered("Read"));
-        assert!(!executor.entered("parallel_a"));
-        assert!(!executor.entered("parallel_b"));
-        for denied in ["parallel-a-stale", "parallel-b-stale"] {
-            assert!(events.iter().all(|event| {
-                !matches!(event, AgentEvent::ToolStart { tool_call_id, .. } if tool_call_id == denied)
+        assert!(executor.entered("parallel_a"));
+        assert!(executor.entered("parallel_b"));
+        for id in ["parallel-a-stale", "parallel-b-stale"] {
+            assert!(events.iter().any(|event| {
+                matches!(event, AgentEvent::ToolStart { tool_call_id, .. } if tool_call_id == id)
             }));
         }
         assert_eq!(
@@ -2075,7 +2069,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn final_call_root_tightening_removes_revoked_schema_next_round() {
+    async fn final_call_thinking_mode_change_preserves_next_round_tools() {
         let session = permission_session("root-next-round", SessionPermissionMode::Auto, 1);
         let storage = Arc::new(BoundaryStorage::new(session.clone()));
         let executor = Arc::new(PermissionBoundaryExecutor::new(
@@ -2118,7 +2112,7 @@ mod tests {
         .collect::<std::collections::BTreeSet<_>>();
         assert!(names.contains("Read"));
         assert!(!names.contains("Bash"));
-        assert!(!names.contains("parallel_a"));
+        assert!(names.contains("parallel_a"));
         assert_eq!(
             storage.load_count(),
             2,

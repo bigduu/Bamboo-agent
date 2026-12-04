@@ -52,7 +52,7 @@ pub(crate) fn effective_guide_activation(
     // must be visible even if guide exposure froze before the mode was selected.
     // This derived presentation policy neither persists user activation nor
     // changes the live catalog or execution authority.
-    if session.model_orchestration_only_enabled() {
+    if session.root_orchestration_only_enabled() || session.model_orchestration_only_enabled() {
         activated.insert("SubAgent".to_string());
     }
     activated

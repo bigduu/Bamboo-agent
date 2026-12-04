@@ -10043,23 +10043,25 @@ impl Storage for SessionStoreV2 {
                         Err(RootToolAuthorityError::LegacyPlanActive)
                         | Err(RootToolAuthorityError::WorkflowSelected) => false,
                         Err(error) => return Err(other_io_error(error.to_string())),
-                    } && (!request.requested_enabled || {
-                        let pending = candidate
-                            .metadata
-                            .contains_key(bamboo_skills::WORKFLOW_SELECTION_METADATA_KEY);
-                        let active = candidate
-                            .metadata
-                            .get(bamboo_skills::ACTIVE_WORKFLOW_METADATA_KEY)
-                            .is_some_and(|raw| {
-                                serde_json::from_str::<bamboo_skills::ActiveWorkflow>(raw)
-                                    .map(|workflow| {
-                                        workflow.status
+                    } && (!request.requested_enabled
+                        || !candidate.model_orchestration_only_enabled()
+                        || {
+                            let pending = candidate
+                                .metadata
+                                .contains_key(bamboo_skills::WORKFLOW_SELECTION_METADATA_KEY);
+                            let active = candidate
+                                .metadata
+                                .get(bamboo_skills::ACTIVE_WORKFLOW_METADATA_KEY)
+                                .is_some_and(|raw| {
+                                    serde_json::from_str::<bamboo_skills::ActiveWorkflow>(raw)
+                                        .map(|workflow| {
+                                            workflow.status
                                             != bamboo_skills::WorkflowActivationStatus::Deactivated
-                                    })
-                                    .unwrap_or(true)
-                            });
-                        !pending && !active
-                    });
+                                        })
+                                        .unwrap_or(true)
+                                });
+                            !pending && !active
+                        });
                 if compatible {
                     session = candidate;
                     RootModeOperationOutcome::Committed

@@ -1416,32 +1416,24 @@ mod optional_model_e2e {
             "revision": review.revision,
             "args": {},
         });
-        let rejected = test::call_service(
+        let admitted = test::call_service(
             &app,
             test::TestRequest::post()
                 .uri("/api/v1/chat")
                 .set_json(serde_json::json!({
                     "session_id": id,
-                    "message": "must not persist",
+                    "message": "review from an Ultra conversation",
                     "model": "test-model",
                     "workflow_selection": workflow_selection,
                 }))
                 .to_request(),
         )
         .await;
-        assert_eq!(rejected.status(), StatusCode::CONFLICT);
-        let rejected: Value = test::read_body_json(rejected).await;
+        assert_eq!(admitted.status(), StatusCode::CREATED);
+        let after_workflow = state.storage.load_session(id).await.unwrap().unwrap();
+        assert!(after_workflow.root_orchestration_only_enabled());
         assert_eq!(
-            rejected["error"]["code"],
-            "root_orchestration_incompatible_mode"
-        );
-        let after_conflict = state.storage.load_session(id).await.unwrap().unwrap();
-        assert_eq!(
-            after_conflict.messages.len(),
-            before_conflict.messages.len()
-        );
-        assert_eq!(
-            after_conflict.root_tool_authority_revision,
+            after_workflow.root_tool_authority_revision,
             before_conflict.root_tool_authority_revision
         );
 
@@ -1767,9 +1759,9 @@ mod optional_model_e2e {
     }
 
     #[actix_web::test]
-    async fn root_tool_mode_records_legacy_plan_rejection_without_changing_authority() {
+    async fn root_tool_mode_preserves_existing_plan_state() {
         let state = new_state().await;
-        let id = "root-tool-plan-conflict";
+        let id = "root-tool-plan-compatible";
         let mut root = Session::new(id, "test-model");
         root.agent_runtime_state = Some(bamboo_domain::AgentRuntimeState {
             plan_mode: Some(bamboo_domain::PlanModeState {
@@ -1795,7 +1787,7 @@ mod optional_model_e2e {
             "expected_epoch": 0,
             "enabled": true,
         });
-        let rejected = test::call_service(
+        let admitted = test::call_service(
             &app,
             test::TestRequest::post()
                 .uri(&path)
@@ -1803,15 +1795,12 @@ mod optional_model_e2e {
                 .to_request(),
         )
         .await;
-        assert_eq!(rejected.status(), StatusCode::CONFLICT);
-        let rejected: Value = test::read_body_json(rejected).await;
-        assert_eq!(
-            rejected["error"]["code"],
-            "root_orchestration_incompatible_mode"
-        );
+        assert_eq!(admitted.status(), StatusCode::OK);
+        let admitted: Value = test::read_body_json(admitted).await;
+        assert_eq!(admitted["status"], "committed");
         let after = state.storage.load_session(id).await.unwrap().unwrap();
-        assert!(!after.root_orchestration_only_enabled());
-        assert_eq!(after.root_tool_authority_revision, 0);
+        assert!(after.root_orchestration_only_enabled());
+        assert_eq!(after.root_tool_authority_revision, 1);
         assert_eq!(after.root_mode_transition_epoch, 1);
         assert!(after.messages.is_empty());
         assert!(after
@@ -1828,14 +1817,14 @@ mod optional_model_e2e {
         .await;
         assert_eq!(recovered.status(), StatusCode::OK);
         let recovered: Value = test::read_body_json(recovered).await;
-        assert_eq!(recovered["status"], "rejected_incompatible");
+        assert_eq!(recovered["status"], "committed");
         assert_eq!(recovered["resulting_epoch"], 1);
     }
 
     #[actix_web::test]
-    async fn root_tool_mode_rejects_selected_skill_before_persistence() {
+    async fn ultra_accepts_a_legacy_skill_selection() {
         let state = new_state().await;
-        let id = "root-tool-skill-conflict";
+        let id = "root-tool-legacy-skill";
         let mut root = Session::new(id, "test-model");
         root.set_root_orchestration_only(true).unwrap();
         state.save_and_cache_session(&mut root).await;
@@ -1846,30 +1835,33 @@ mod optional_model_e2e {
         )
         .await;
 
-        let rejected = test::call_service(
+        let admitted = test::call_service(
             &app,
             test::TestRequest::post()
                 .uri("/api/v1/chat")
                 .set_json(serde_json::json!({
                     "session_id": id,
-                    "message": "must not persist",
+                    "message": "Use the review Skill",
                     "model": "test-model",
                     "selected_skill_ids": ["review"],
                 }))
                 .to_request(),
         )
         .await;
-        assert_eq!(rejected.status(), StatusCode::CONFLICT);
-        let rejected: Value = test::read_body_json(rejected).await;
-        assert_eq!(
-            rejected["error"]["code"],
-            "root_orchestration_incompatible_mode"
-        );
+        assert_eq!(admitted.status(), StatusCode::CREATED);
+        let receipt: Value = test::read_body_json(admitted).await;
+        let input_id = receipt["message_id"].as_str().unwrap();
         let after = state.storage.load_session(id).await.unwrap().unwrap();
         assert!(after.root_orchestration_only_enabled());
         assert_eq!(after.root_tool_authority_revision, 1);
-        assert!(after.messages.is_empty());
-        assert!(after.selected_skill_ids().is_none());
+        assert!(after.messages.iter().all(|message| message.id != input_id));
+        assert!(state
+            .session_inbox
+            .inspect(id)
+            .await
+            .unwrap()
+            .activation_pending());
+        assert_eq!(after.selected_skill_ids(), Some(vec!["review".into()]));
     }
 
     async fn seed_active_instruction_workflow(
