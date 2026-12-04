@@ -1024,7 +1024,7 @@ where
 /// production worker: for each inbound `Ask`, it runs the executor with the
 /// question over the agent's accumulated context and replies with the result.
 ///
-/// The two ask modes (per `docs/ask-agent-design.md`):
+/// Ask modes:
 /// - [`AskMode::Query`] — summarize/extract: runs over a *copy* of the current
 ///   context; the exchange is NOT persisted, so the agent's ongoing state is
 ///   untouched.

@@ -1,7 +1,7 @@
 //! Bounded named-agent definitions. These host-only catalogs grant no authority.
 //!
-//! See `docs/design/named-agent-definitions-v1.md` for the file contract and
-//! platform boundary. Only the public metadata projections are serializable.
+//! The parser defines the file format. Only the public metadata projections
+//! are serializable.
 
 mod builtin;
 mod parser;

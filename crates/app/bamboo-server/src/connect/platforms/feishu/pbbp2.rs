@@ -2,9 +2,7 @@
 //! event long-connection (WS) wire protocol.
 //!
 //! This is a HAND-WRITTEN prost derive, not a `protoc`-generated one — there
-//! is no `build.rs`/`protoc` dependency in this crate, and the message shape
-//! (verified against the official Go SDK, see `docs/feishu-adapter-plan.md`
-//! §2c) is small and stable enough that deriving `prost::Message` directly
+//! is no `build.rs`/`protoc` dependency in this crate. Deriving `prost::Message` directly
 //! on hand-written structs is simpler than vendoring a `.proto` + codegen
 //! pipeline. Field TAGS below are the wire contract; Rust field NAMES are
 //! ours to choose (prost's derive macro doesn't require them to match a

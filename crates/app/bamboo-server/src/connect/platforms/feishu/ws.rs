@@ -1,7 +1,6 @@
 //! Feishu/Lark event long-connection (WS) client: bootstrap, ping, frame
-//! ack, multi-part reassembly, reconnect. No public IP / webhook needed —
-//! this is the sole inbound transport (see `docs/feishu-adapter-plan.md`
-//! §2c, protocol verified against the official Go SDK).
+//! ack, multi-part reassembly, reconnect. The adapter receives events over
+//! this outgoing connection.
 //!
 //! Protocol logic (frame building/parsing, bootstrap-response
 //! classification, multi-part reassembly, reconnect backoff) is factored
