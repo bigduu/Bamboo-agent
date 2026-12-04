@@ -167,9 +167,8 @@ async fn native_http_ultra_shares_standard_inventory_and_executes_jiandu_recall(
         for name in ["load_skill", "read_skill_resource"] {
             assert!(executor.exact_tool_owner(name).is_none(), "{name}");
         }
-        let (messages, mut inventory) = provider.requests.lock().unwrap()[0].clone();
-        assert_eq!(inventory.remove("session_loop"), !ultra);
-        for name in ["memory", "skills_list", "skills_read"] {
+        let (messages, inventory) = provider.requests.lock().unwrap()[0].clone();
+        for name in ["memory", "skills_list", "skills_read", "session_loop"] {
             assert!(inventory.contains(name), "{name}");
         }
         assert!(!inventory.contains("work_dispatch"));

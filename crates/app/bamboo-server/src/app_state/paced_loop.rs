@@ -323,7 +323,6 @@ pub(crate) fn supported_root(session: &Session) -> bool {
     session.kind == SessionKind::Root
         && session.authority_identity.is_ordinary()
         && session.parent_session_id.is_none()
-        && session.root_thinking_mode() == bamboo_domain::session::RootThinkingMode::Standard
         && !session
             .metadata
             .contains_key(bamboo_engine::ticket_runtime::TICKET_DISPATCH_KEY)
@@ -506,7 +505,7 @@ impl PacedLoops {
         validate_start(interval_seconds, &prompt)?;
         if !supported_root(session) {
             return Err(PacedLoopError::Conflict(
-                "Loops require a Standard ordinary Root session".into(),
+                "Loops require an ordinary Root session".into(),
             ));
         }
         if previous.is_some_and(|state| {
@@ -596,7 +595,7 @@ impl PacedLoops {
                     || !matches!(state.status(self.host_instance, now), LoopStatus::Paused)
                 {
                     return Err(PacedLoopError::Conflict(
-                        "Only a paused loop in a Standard ordinary Root session can resume".into(),
+                        "Only a paused loop in an ordinary Root session can resume".into(),
                     ));
                 }
                 state.host_instance = self.host_instance;

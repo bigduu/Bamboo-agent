@@ -821,7 +821,6 @@ impl SessionStoreV2 {
             || !source.allows_model_tool_execution("session_control")
             || blocked(&source, "session_control")?
             || blocked(&target, "loop_control")?
-            || target.root_orchestration_only_enabled()
             || !link_authorizes_target(state, link, &target)
             || link.revision != binding.link_revision
             || target.created_at != binding.target_created_at

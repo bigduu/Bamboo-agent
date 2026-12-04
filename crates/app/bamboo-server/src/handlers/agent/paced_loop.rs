@@ -284,7 +284,7 @@ pub(crate) fn validate_natural_session(session: &bamboo_domain::Session) -> Resp
     if !crate::app_state::paced_loop::supported_root(session) {
         return Err(json_error(
             StatusCode::CONFLICT,
-            "Loop prompts require a Standard ordinary Root Session",
+            "Loop prompts require an ordinary Root Session",
         )
         .into());
     }
@@ -418,6 +418,12 @@ mod tests {
 
     #[actix_web::test]
     async fn natural_loop_uses_native_user_input_only_when_the_session_is_idle() {
+        for ultra in [false, true] {
+            assert_natural_loop_uses_native_user_input_only_when_idle(ultra).await;
+        }
+    }
+
+    async fn assert_natural_loop_uses_native_user_input_only_when_idle(ultra: bool) {
         use actix_web::{test, App};
         use bamboo_agent_core::Session;
         use serde_json::Value;
@@ -427,6 +433,7 @@ mod tests {
         let session_id = "natural-loop-http";
         let prompt = "/loop 每隔五分钟检查构建";
         let mut session = Session::new(session_id, "test-model");
+        session.set_root_orchestration_only(ultra).unwrap();
         session.title_generated = true;
         state.storage.save_session(&session).await.unwrap();
         let app = test::init_service(

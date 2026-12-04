@@ -9,7 +9,7 @@ use bamboo_domain::{
 use serde::Deserialize;
 
 use super::config::AgentLoopConfig;
-use super::managers::lifecycle::ordinary_standard_root_writer;
+use super::managers::lifecycle::ordinary_root_writer;
 
 pub const PACED_LOOP_WAKEUP_EXECUTION_CONTRACT: &str = "bamboo.paced_loop.wakeup.v1";
 
@@ -72,7 +72,7 @@ pub(crate) fn paced_loop_wakeup_writer(
     if !config.paced_loop_turn.as_ref()?.adaptive_wakeup {
         return None;
     }
-    let writer = ordinary_standard_root_writer(config, session)?;
+    let writer = ordinary_root_writer(config, session)?;
     let receipt = config.persistence.as_ref()?.root_inbox_receipt()?;
     if session
         .session_inbox_admission()?
