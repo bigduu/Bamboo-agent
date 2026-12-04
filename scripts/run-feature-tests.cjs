@@ -396,7 +396,8 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // steering recovery cases. Existing additive feature owners remain unchanged.
 // #3551 exercises guarded Root chat publication in Storage/packages-0 and server-chat.
 // #1333 exercises Root chat execution in the same Storage/packages-0 and server-chat owners.
-const FEATURE_SOURCE_SHA256 = "d381486c1d5c64cc417c0c95d921e18a3a2d0f5cdbd301268f4622cc316a1007";
+// #3556 verifies Work outputs in Tickets and Orchestration and the existing agent-tests-0 Host cases.
+const FEATURE_SOURCE_SHA256 = "35439c3c7d6baf4f7abca0d31a73957acdc68b56d0a27559abf83217c194700d";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
