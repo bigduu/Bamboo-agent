@@ -2040,6 +2040,18 @@ pub trait SessionInboxPort: Send + Sync {
         ))
     }
 
+    /// Admit a RuntimeInstruction into the exact target lifetime for its
+    /// next eligible turn. The receipt must carry no wake permission.
+    async fn queue_runtime_for_target(
+        &self,
+        _envelope: &SessionMessageEnvelope,
+        _target_created_at: DateTime<Utc>,
+    ) -> Result<SessionInboxReceipt, SessionInboxError> {
+        Err(SessionInboxError::InvalidClaim(
+            "lifetime-bound Runtime queuing is unsupported".into(),
+        ))
+    }
+
     /// Publish one scheduled prompt to an already reserved Root turn. Its exact
     /// owner may consume the delivery, but the delivery cannot wake a Session.
     async fn deliver_paced_loop_for_run(

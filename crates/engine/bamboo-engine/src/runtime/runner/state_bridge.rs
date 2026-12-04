@@ -15,6 +15,10 @@ use bamboo_domain::{
 };
 use bamboo_storage::ChildOutcomeBudget;
 
+use crate::execution::child_completion::{
+    CHILD_STOP_UNCONFIRMED_INSTRUCTION, CHILD_WAIT_WATCHDOG_SUBSYSTEM,
+};
+
 const METADATA_KEY: &str = "agent.runtime.state";
 const INBOX_ACK_UNRESOLVED: &str =
     "SessionInbox ACK unresolved; durable input is preserved; retry this activation";
@@ -298,28 +302,6 @@ fn project_new_committed_inputs(
             let proof = message.metadata.as_ref()?.get("session_message")?;
             let source = proof.get("source")?;
             let body = proof.get("body")?;
-            let (kind, wrapper, content) =
-                match (source.get("type")?.as_str()?, proof.get("kind")?.as_str()?) {
-                    ("user", "user_input")
-                        if source.as_object()?.len() == 1
-                            && body.get("type")?.as_str()? == "content" =>
-                    {
-                        (SessionMessageKind::UserInput, None, body)
-                    }
-                    ("runtime", "runtime_instruction")
-                        if source.as_object()?.len() == 2
-                            && source.get("subsystem")?.as_str()? == "chat"
-                            && body.get("type")?.as_str()? == "runtime_instruction"
-                            && body.get("instruction")?.as_str()? == "root_chat_turn_v1" =>
-                    {
-                        (
-                            SessionMessageKind::RuntimeInstruction,
-                            Some("root_chat_turn_v1"),
-                            body.get("content")?,
-                        )
-                    }
-                    _ => return None,
-                };
             let id = message.id.as_str();
             if proof.get("id")?.as_str()? != id
                 || proof.get("target_session_id")?.as_str()? != session_id
@@ -340,6 +322,43 @@ fn project_new_committed_inputs(
             if time != message.created_at {
                 return None;
             }
+            let (kind, wrapper, content) =
+                match (source.get("type")?.as_str()?, proof.get("kind")?.as_str()?) {
+                    ("user", "user_input")
+                        if source.as_object()?.len() == 1
+                            && body.get("type")?.as_str()? == "content" =>
+                    {
+                        (SessionMessageKind::UserInput, None, body)
+                    }
+                    ("runtime", "runtime_instruction")
+                        if source.as_object()?.len() == 2
+                            && source.get("subsystem")?.as_str()? == "chat"
+                            && body.get("type")?.as_str()? == "runtime_instruction"
+                            && body.get("instruction")?.as_str()? == "root_chat_turn_v1" =>
+                    {
+                        (
+                            SessionMessageKind::RuntimeInstruction,
+                            Some("root_chat_turn_v1"),
+                            body.get("content")?,
+                        )
+                    }
+                    ("runtime", "runtime_instruction")
+                        if source.as_object()?.len() == 2
+                            && source.get("subsystem")?.as_str()?
+                                == CHILD_WAIT_WATCHDOG_SUBSYSTEM
+                            && body.get("type")?.as_str()? == "runtime_instruction"
+                            && body.get("instruction")?.as_str()?
+                                == CHILD_STOP_UNCONFIRMED_INSTRUCTION
+                            && body.get("data").is_none_or(serde_json::Value::is_null)
+                            && body.get("content")?.get("text")?.is_string()
+                            && body.get("content")?.get("skill_request").is_none() =>
+                    {
+                        // The committed notice remains in the transcript.
+                        // A same-batch Human turn supplies its own input request.
+                        continue;
+                    }
+                    _ => return None,
+                };
             let request = match content.get("skill_request").filter(|v| !v.is_null()) {
                 Some(value) => Some(raw_request(value)?),
                 None => None,
@@ -2220,6 +2239,94 @@ mod tests {
                 1
             );
         }
+    }
+
+    #[tokio::test]
+    async fn owned_root_projects_the_human_turn_beside_a_passive_child_stop_notice() {
+        use crate::runtime::managers::lifecycle::{
+            InputRequestProjection, InputRequestUnavailable,
+        };
+        use bamboo_domain::RuntimeSessionPersistence;
+
+        let (_home, store, locked, inbox, mut root) =
+            durable_inbox_fixture("owned-root-with-child-stop-notice").await;
+        let human = ql_envelope(&root.id, 1, Some(17))
+            .with_root_chat_prompt("Root system".into())
+            .unwrap();
+        let notice = SessionMessageEnvelope {
+            id: SessionMessageId::parse("child-stop-notice").unwrap(),
+            source: SessionMessageSource::Runtime {
+                subsystem: CHILD_WAIT_WATCHDOG_SUBSYSTEM.into(),
+            },
+            target_session_id: root.id.clone(),
+            kind: SessionMessageKind::RuntimeInstruction,
+            body: SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
+                instruction: CHILD_STOP_UNCONFIRMED_INSTRUCTION.into(),
+                content: Some(SessionMessageContent::text(
+                    "The Host could not confirm the Child stopped.",
+                )),
+                data: None,
+                provider_message: None,
+            }),
+            created_at: human.created_at - chrono::TimeDelta::seconds(1),
+            thread_id: None,
+            in_reply_to: None,
+            attempt: None,
+            correlation_id: None,
+        };
+        let repo = crate::SessionRepository::new(Arc::default(), store.clone(), locked)
+            .with_root_actor_directory(store.clone());
+        let run_id = "owned-root-stop-notice";
+        let binding = repo
+            .bind_root_actor_execution(&root, run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        inbox
+            .queue_runtime_for_target(&notice, root.created_at)
+            .await
+            .unwrap();
+        deliver_interrupt_eligible(&inbox, &human).await;
+        let storage: Arc<dyn Storage> = store;
+        let (refresh, observation) = refresh_turn_boundary_with_observation(
+            &mut root,
+            Some(&storage),
+            Some(&binding.persistence),
+            Some(&inbox),
+            None,
+            run_id,
+            InboxAdmissionBoundary::ProviderTurn,
+        )
+        .await;
+
+        assert!(refresh.admission_error.is_none());
+        assert_eq!(refresh.merged, 2);
+        assert!(inbox.was_admitted(&root.id, &notice.id).await.unwrap());
+        assert!(inbox.was_admitted(&root.id, &human.id).await.unwrap());
+        assert!(root.messages.iter().any(|m| m.id == notice.id.as_str()));
+        let batch = observation
+            .new_inputs()
+            .expect("the fresh Human chat must project");
+        assert_eq!(batch.records().len(), 1);
+        let record = &batch.records()[0];
+        assert_eq!(record.input_id, human.id.as_str());
+        assert_eq!(record.wrapper.as_deref(), Some("root_chat_turn_v1"));
+        assert_eq!(
+            record.request.as_ref().unwrap().selections[0].revision,
+            u64::MAX
+        );
+
+        let mut unrecognized = notice.to_provider_message().unwrap();
+        unrecognized.metadata.as_mut().unwrap()["session_message"]["body"]["instruction"] =
+            "unrecognized_child_wait_instruction".into();
+        assert_eq!(
+            project_new_committed_inputs(
+                &root.id,
+                run_id,
+                &[unrecognized, human.to_provider_message().unwrap()],
+            ),
+            InputRequestProjection::Unavailable(InputRequestUnavailable::InvalidData),
+        );
     }
 
     #[tokio::test]

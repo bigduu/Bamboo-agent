@@ -3493,6 +3493,40 @@ impl FileSessionInbox {
         Ok(None)
     }
 
+    async fn deliver_runtime_for_lifetime(
+        &self,
+        envelope: &SessionMessageEnvelope,
+        target_created_at: chrono::DateTime<Utc>,
+        intent: Option<SessionInboxActivationIntent>,
+    ) -> Result<SessionInboxReceipt, SessionInboxError> {
+        if !matches!(envelope.source, SessionMessageSource::Runtime { .. })
+            || envelope.kind != bamboo_domain::SessionMessageKind::RuntimeInstruction
+        {
+            return Err(SessionInboxError::InvalidClaim(
+                "lifetime-bound Runtime admission requires RuntimeInstruction".into(),
+            ));
+        }
+        let lifecycle = self.lock_lifecycle().await?;
+        let target = bamboo_domain::Storage::load_runtime_control_plane(
+            self.sessions.as_ref(),
+            &envelope.target_session_id,
+        )
+        .await
+        .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+        if target.is_none_or(|session| session.created_at != target_created_at) {
+            return Err(SessionInboxError::InvalidClaim(
+                "Runtime completion target lifetime changed".into(),
+            ));
+        }
+        self.deliver_with_lifecycle_held(
+            envelope,
+            InboxAuthority::Lifecycle { _guard: lifecycle },
+            None,
+            intent,
+        )
+        .await
+    }
+
     async fn deliver_with_lifecycle_held(
         &self,
         envelope: &SessionMessageEnvelope,
@@ -4915,32 +4949,28 @@ impl SessionInboxPort for FileSessionInbox {
     async fn deliver_runtime_for_target(
         &self,
         envelope: &SessionMessageEnvelope,
-        target_created_at: chrono::DateTime<Utc>,
+        target_created_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<SessionInboxReceipt, SessionInboxError> {
-        if !matches!(envelope.source, SessionMessageSource::Runtime { .. })
-            || envelope.kind != bamboo_domain::SessionMessageKind::RuntimeInstruction
-        {
+        self.deliver_runtime_for_lifetime(envelope, target_created_at, None)
+            .await
+    }
+
+    async fn queue_runtime_for_target(
+        &self,
+        envelope: &SessionMessageEnvelope,
+        target_created_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<SessionInboxReceipt, SessionInboxError> {
+        if envelope.is_exact_runtime_startup() {
             return Err(SessionInboxError::InvalidClaim(
-                "lifetime-bound Runtime admission requires RuntimeInstruction".into(),
+                "queue-only Runtime admission cannot schedule a startup".into(),
             ));
         }
-        let lifecycle = self.lock_lifecycle().await?;
-        let target = bamboo_domain::Storage::load_runtime_control_plane(
-            self.sessions.as_ref(),
-            &envelope.target_session_id,
-        )
-        .await
-        .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
-        if target.is_none_or(|session| session.created_at != target_created_at) {
-            return Err(SessionInboxError::InvalidClaim(
-                "Runtime completion target lifetime changed".into(),
-            ));
-        }
-        self.deliver_with_lifecycle_held(
+        self.deliver_runtime_for_lifetime(
             envelope,
-            InboxAuthority::Lifecycle { _guard: lifecycle },
-            None,
-            None,
+            target_created_at,
+            Some(SessionInboxActivationIntent::with_delivery(
+                SessionMessageDeliveryIntent::QueueOnly,
+            )),
         )
         .await
     }
