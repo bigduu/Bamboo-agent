@@ -1849,10 +1849,18 @@ mod optional_model_e2e {
         )
         .await;
         assert_eq!(admitted.status(), StatusCode::CREATED);
+        let receipt: Value = test::read_body_json(admitted).await;
+        let input_id = receipt["message_id"].as_str().unwrap();
         let after = state.storage.load_session(id).await.unwrap().unwrap();
         assert!(after.root_orchestration_only_enabled());
         assert_eq!(after.root_tool_authority_revision, 1);
-        assert!(after.messages.is_empty());
+        assert!(after.messages.iter().all(|message| message.id != input_id));
+        assert!(state
+            .session_inbox
+            .inspect(id)
+            .await
+            .unwrap()
+            .activation_pending());
         assert_eq!(after.selected_skill_ids(), Some(vec!["review".into()]));
     }
 
