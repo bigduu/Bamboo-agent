@@ -40,7 +40,7 @@ starting an unwanted execution.
 
 ## Run a prompt in the current chat
 
-In a Standard chat, send `/loop Check the build and report changes` for an
+In an ordinary Root chat, send `/loop Check the build and report changes` for an
 adaptive loop. The first occurrence is due immediately. After each successful
 occurrence, Bamboo can use the model's suggested delay of one minute to one
 hour, measured from the end of the turn. Bamboo waits 20 minutes following a

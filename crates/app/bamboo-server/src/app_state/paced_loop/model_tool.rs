@@ -170,7 +170,7 @@ impl Tool for SessionLoopTool {
         })?;
         let unavailable = || {
             ToolError::Execution(
-                "Session loop control requires a live user turn in this Standard chat".into(),
+                "Session loop control requires a live user turn in this chat".into(),
             )
         };
         let id = ctx.session_id().ok_or_else(unavailable)?;
