@@ -101,14 +101,18 @@ fn resolve_subagent(reference: &str) -> Option<String> {
 
 impl DraftFixture {
     async fn new() -> Self {
-        Self::setup(false).await
+        Self::setup(false, None).await
     }
 
     async fn nested() -> Self {
-        Self::setup(true).await
+        Self::setup(true, None).await
     }
 
-    async fn setup(nested: bool) -> Self {
+    async fn resident() -> Self {
+        Self::setup(false, Some("review-worker")).await
+    }
+
+    async fn setup(nested: bool, resident_name: Option<&str>) -> Self {
         let harness = build_test_harness_with_storage(None, None, true).await;
         let root_id = &harness.parent_session_id;
         let parent_id = if nested {
@@ -125,7 +129,7 @@ impl DraftFixture {
         } else {
             root_id.clone()
         };
-        let args = json!({
+        let mut args = json!({
             "action": "create",
             "title": "Review",
             "responsibility": "Inspect",
@@ -134,6 +138,10 @@ impl DraftFixture {
             "auto_run": false,
             "wait": true
         });
+        if let Some(name) = resident_name {
+            args["lifecycle"] = json!("resident");
+            args["name"] = json!(name);
+        }
         let (ctx, child_id) = DraftInvocation::checkpoint_call(
             &harness,
             &parent_id,
@@ -255,6 +263,11 @@ async fn nested_idle_child_draft_exact_retry_reuses_durable_child() {
     assert_idle_child_draft_exact_retry(DraftFixture::nested().await).await;
 }
 
+#[tokio::test]
+async fn resident_idle_child_draft_exact_retry_reuses_durable_child() {
+    assert_idle_child_draft_exact_retry(DraftFixture::resident().await).await;
+}
+
 async fn assert_idle_child_draft_exact_retry(fixture: DraftFixture) {
     let (other_tool, other_store) = fixture.reopen().await;
     let (first, concurrent) = tokio::join!(
@@ -294,10 +307,15 @@ async fn assert_idle_child_draft_exact_retry(fixture: DraftFixture) {
     assert_eq!(restored.created_at, initial.created_at);
     assert_eq!(restored.messages.len(), initial.messages.len());
 
+    let different_lifecycle = if fixture.args["lifecycle"] == "resident" {
+        "oneshot"
+    } else {
+        "resident"
+    };
     for (field, replacement) in [
         ("prompt", json!("Replace this draft")),
         ("auto_run", json!(true)),
-        ("lifecycle", json!("resident")),
+        ("lifecycle", json!(different_lifecycle)),
     ] {
         let mut changed = fixture.args.clone();
         changed[field] = replacement;
@@ -309,6 +327,53 @@ async fn assert_idle_child_draft_exact_retry(fixture: DraftFixture) {
         );
     }
     fixture.assert_parent_did_not_wait().await;
+}
+
+#[tokio::test]
+async fn resident_idle_child_draft_replay_preserves_the_later_assignment() {
+    let fixture = DraftFixture::resident().await;
+    let root_id = &fixture.harness.parent_session_id;
+    let first_args = fixture.args.clone();
+    let first_call = fixture.ctx.clone();
+    let tool = fixture.tool();
+    let first = invoke(tool.clone(), first_args.clone(), first_call.clone())
+        .await
+        .unwrap();
+    let child_id = first["child_session_id"].as_str().unwrap();
+
+    let mut later_args = first_args.clone();
+    later_args["prompt"] = json!("Inspect the latest revision");
+    let (later_call, _) = DraftInvocation::checkpoint(&fixture.harness, &later_args).await;
+    let later = invoke(tool, later_args, later_call).await.unwrap();
+    assert_eq!(later["child_session_id"], child_id);
+    assert_eq!(later["reused"], true);
+
+    let (cold_tool, store) = fixture.reopen().await;
+    let before = store.load_session(child_id).await.unwrap().unwrap();
+    assert_eq!(
+        before.metadata.get("assignment_prompt").map(String::as_str),
+        Some("Inspect the latest revision")
+    );
+    let before_messages = serde_json::to_value(&before.messages).unwrap();
+    let before_runtime = serde_json::to_value(&before.agent_runtime_state).unwrap();
+    let replay = DraftInvocation::from_disk(&store, root_id, &first_call.assistant_id).await;
+    let recovered = invoke(cold_tool, first_args, replay).await.unwrap();
+    assert_eq!(recovered["child_session_id"], child_id);
+    let after = store.load_session(child_id).await.unwrap().unwrap();
+    assert_eq!(
+        after.metadata.get("assignment_prompt"),
+        before.metadata.get("assignment_prompt"),
+        "replaying the original create must preserve the later assignment"
+    );
+    assert_eq!(
+        serde_json::to_value(&after.messages).unwrap(),
+        before_messages
+    );
+    assert_eq!(
+        serde_json::to_value(&after.agent_runtime_state).unwrap(),
+        before_runtime
+    );
+    assert_eq!(child_id, fixture.child_id);
 }
 
 #[tokio::test]
@@ -364,6 +429,11 @@ async fn idle_child_draft_cancel_before_publication_discards_stage() {
 #[tokio::test]
 async fn nested_idle_child_draft_cancel_before_publication_discards_stage() {
     assert_idle_child_draft_cancel_before_publication(DraftFixture::nested().await).await;
+}
+
+#[tokio::test]
+async fn resident_idle_child_draft_cancel_before_publication_discards_stage() {
+    assert_idle_child_draft_cancel_before_publication(DraftFixture::resident().await).await;
 }
 
 async fn assert_idle_child_draft_cancel_before_publication(fixture: DraftFixture) {
@@ -430,6 +500,11 @@ async fn nested_idle_child_draft_cancel_after_publication_retains_birth() {
     assert_idle_child_draft_cancel_after_publication(DraftFixture::nested().await).await;
 }
 
+#[tokio::test]
+async fn resident_idle_child_draft_cancel_after_publication_retains_birth() {
+    assert_idle_child_draft_cancel_after_publication(DraftFixture::resident().await).await;
+}
+
 async fn assert_idle_child_draft_cancel_after_publication(fixture: DraftFixture) {
     let store = &fixture.harness.adapter.session_store;
     let (reached, release) = store.pause_full_save_at_main_for_test(&fixture.child_id, true);
@@ -481,6 +556,73 @@ async fn idle_child_draft_write_interruption_retries_through_cold_store() {
 #[tokio::test]
 async fn nested_idle_child_draft_write_interruption_retries_through_cold_store() {
     assert_idle_child_draft_write_interruption(DraftFixture::nested().await).await;
+}
+
+#[tokio::test]
+async fn resident_idle_child_draft_write_interruption_retries_through_cold_store() {
+    assert_idle_child_draft_write_interruption(DraftFixture::resident().await).await;
+}
+
+#[tokio::test]
+async fn resident_idle_child_draft_keeps_one_named_child_before_indexing() {
+    let fixture = DraftFixture::resident().await;
+    let root_id = &fixture.harness.parent_session_id;
+    let mut later_args = fixture.args.clone();
+    later_args["prompt"] = json!("Work after the first resident is ready");
+    let (later_call, later_id) = DraftInvocation::checkpoint(&fixture.harness, &later_args).await;
+    let (peer_tool, peer_store) = fixture.reopen().await;
+    let store = &fixture.harness.adapter.session_store;
+    store.interrupt_full_save_at_main_for_test(&fixture.child_id, true);
+    let interruption = invoke(fixture.tool(), fixture.args.clone(), fixture.ctx.clone())
+        .await
+        .unwrap_err();
+    assert!(interruption.to_string().contains("was published"));
+    assert!(fixture.main.is_file());
+    assert!(store.get_index_entry(&fixture.child_id).await.is_none());
+    assert!(peer_store
+        .get_index_entry(&fixture.child_id)
+        .await
+        .is_none());
+
+    let conflict = invoke(peer_tool.clone(), later_args.clone(), later_call.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        conflict
+            .to_string()
+            .contains("resident Child 'review-worker' already exists"),
+        "{conflict}"
+    );
+    let later_dir = fixture
+        .main
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join(&later_id);
+    assert!(!later_dir.exists());
+    assert!(peer_store.load_session(&later_id).await.unwrap().is_none());
+
+    // The ordinary first-birth writer shares the same name constraint.
+    let root = peer_store.load_session(root_id).await.unwrap().unwrap();
+    let mut other = Session::new_child_of("other-resident", &root, &root.model, "Another resident");
+    other.metadata.insert("lifecycle".into(), "resident".into());
+    other
+        .metadata
+        .insert("resident_name".into(), "review-worker".into());
+    let conflict = peer_store.save_session(&other).await.unwrap_err();
+    assert_eq!(conflict.kind(), std::io::ErrorKind::AlreadyExists);
+    assert!(peer_store.load_session(&other.id).await.unwrap().is_none());
+
+    let recovered = invoke(peer_tool.clone(), fixture.args.clone(), fixture.ctx.clone())
+        .await
+        .unwrap();
+    assert_eq!(recovered["child_session_id"], fixture.child_id);
+    let later = invoke(peer_tool, later_args, later_call).await.unwrap();
+    assert_eq!(later["child_session_id"], fixture.child_id);
+    assert_eq!(later["reused"], true);
+    assert!(!later_dir.exists());
+    fixture.assert_parent_did_not_wait().await;
 }
 
 async fn assert_idle_child_draft_write_interruption(fixture: DraftFixture) {

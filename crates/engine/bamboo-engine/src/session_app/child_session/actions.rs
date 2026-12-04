@@ -40,9 +40,17 @@ pub async fn create_idle_child_draft_action(
     call: &IdleChildDraftCall,
     admission: &AdmissionGate,
 ) -> Result<CreateChildResult, ChildSessionError> {
-    if input.auto_run || input.resident_name.is_some() || input.child_id != call.child_id() {
+    let valid_lifecycle = match (input.lifecycle.as_deref(), input.resident_name.as_deref()) {
+        (Some("resident"), name) => {
+            input.parent_session.kind == bamboo_domain::SessionKind::Root
+                && name.is_some_and(|name| !name.trim().is_empty())
+        }
+        (_, None) => true,
+        (_, Some(_)) => false,
+    };
+    if input.auto_run || !valid_lifecycle || input.child_id != call.child_id() {
         return Err(ChildSessionError::InvalidArguments(
-            "idle draft creation requires a fresh one-shot child".into(),
+            "idle draft creation requires a fresh Child of the caller".into(),
         ));
     }
     create_unbound_child(port, input, false, Some((call, admission))).await

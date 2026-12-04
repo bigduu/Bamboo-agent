@@ -164,7 +164,7 @@ impl SessionStoreV2 {
                     } else {
                         None
                     };
-                    self.check_child_birth_budget(root_id).await?;
+                    self.check_child_birth(child).await?;
                     let children = root_dir.join("children");
                     match fs::symlink_metadata(&children).await {
                         Ok(metadata) if metadata.is_dir() => {}

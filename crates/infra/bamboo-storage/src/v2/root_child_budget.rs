@@ -4,11 +4,11 @@ use std::io;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 
-use bamboo_domain::ActorDirectoryError;
+use bamboo_domain::{ActorDirectoryError, Session, SessionKind};
 use chrono::{DateTime, Utc};
 use tokio::fs;
 
-use super::{validate_session_id, SessionStoreV2};
+use super::{validate_session_id, SessionStoreV2, RUNTIME_SIDECAR_FILE};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RootChildBudget {
@@ -33,22 +33,63 @@ impl SessionStoreV2 {
     }
 
     /// The caller retains the Root tree lock through first Main publication.
-    pub(super) async fn check_child_birth_budget(&self, root_id: &str) -> io::Result<()> {
-        let Some(limit) = self.root_child_budget.max_descendants else {
+    pub(super) async fn check_child_birth(&self, child: &Session) -> io::Result<()> {
+        let root_id = &child.root_session_id;
+        let resident_name = child.metadata.get("resident_name").filter(|name| {
+            !name.trim().is_empty()
+                && child.parent_session_id.as_deref() == Some(root_id.as_str())
+                && child.authority_identity.is_ordinary()
+        });
+        let limit = self.root_child_budget.max_descendants;
+        if limit.is_none() && resident_name.is_none() {
             return Ok(());
-        };
+        }
         let Some(mut directory) = self.child_budget_directory(root_id).await? else {
             return Ok(());
         };
-        for _ in 0..limit.get() {
-            if next_durable_child(&mut directory).await?.is_none() {
-                return Ok(());
+        let mut descendants = 0;
+        while let Some((id, path)) = next_durable_child(&mut directory).await? {
+            if let Some(limit) = limit {
+                descendants += 1;
+                if descendants == limit.get() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        format!("root child descendant limit reached (limit {limit})"),
+                    ));
+                }
+            }
+            if let Some(name) = resident_name {
+                // A resident can be durable before its index row is available.
+                // Read the compact control state, with Main as the legacy fallback.
+                let existing =
+                    match Self::read_runtime_sidecar_at(&path.join(RUNTIME_SIDECAR_FILE), &id)
+                        .await?
+                    {
+                        Some(session) => session,
+                        None => {
+                            Self::load_session_main_at(&path.join("session.json"))
+                                .await?
+                                .0
+                        }
+                    };
+                if existing.id == id
+                    && existing.kind == SessionKind::Child
+                    && existing.root_session_id == *root_id
+                    && existing.parent_session_id == child.parent_session_id
+                    && existing
+                        .parent_created_at
+                        .zip(child.parent_created_at)
+                        .is_none_or(|(prior, incoming)| prior == incoming)
+                    && existing.metadata.get("resident_name") == Some(name)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!("resident Child '{name}' already exists"),
+                    ));
+                }
             }
         }
-        Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            format!("root child descendant limit reached (limit {limit})"),
-        ))
+        Ok(())
     }
 
     /// The current Child's writer and the Root tree lock remain held through
