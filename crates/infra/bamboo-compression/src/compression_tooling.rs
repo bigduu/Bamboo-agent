@@ -1365,6 +1365,10 @@ pub(super) fn extract_recently_modified_files(messages: &[Message]) -> Vec<(Stri
     files
 }
 
+fn starts_decision_operand(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '_' | '(')
+}
+
 fn decision_words(text: &str) -> Vec<String> {
     let mut normalized = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -1383,6 +1387,28 @@ fn decision_words(text: &str) -> Vec<String> {
             '≤' => normalized.push_str(" <= "),
             '≥' => normalized.push_str(" >= "),
             '≠' => normalized.push_str(" != "),
+            '!' => {
+                let mut bangs = 1;
+                while let Some(next) = chars.next_if(|next| *next == '!' || next.is_whitespace()) {
+                    if next == '!' {
+                        bangs += 1;
+                    }
+                }
+                normalized.push(' ');
+                // Keep bangs followed by an operand.
+                if chars
+                    .peek()
+                    .is_some_and(|&next| starts_decision_operand(next))
+                {
+                    for _ in 0..bangs {
+                        normalized.push_str("! ");
+                    }
+                }
+            }
+            '&' | '|' if chars.next_if_eq(&ch).is_some() => {
+                normalized.extend([' ', ch, ch, ' ']);
+            }
+            '(' | ')' => normalized.extend([' ', ch, ' ']),
             '+' | '-' if chars.peek().is_some_and(char::is_ascii_digit) => {
                 normalized.push(' ');
                 normalized.push(ch);
@@ -1402,12 +1428,24 @@ fn decision_words(text: &str) -> Vec<String> {
         .map(|word| word.trim_matches('\''))
         .filter(|word| !word.is_empty())
         .collect();
-    let is_comparison = |word: &&str| matches!(*word, "<" | "<=" | ">" | ">=" | "=" | "==" | "!=");
+    let is_operator = |word: &&str| {
+        matches!(
+            *word,
+            "<" | "<=" | ">" | ">=" | "=" | "==" | "!=" | "!" | "&&" | "||"
+        )
+    };
+    let has_expression = tokens.iter().any(is_operator);
+    let is_group_delimiter = |word: &str| matches!(word, "(" | ")");
+    let marks_operand =
+        |word: &&str| is_operator(word) || (has_expression && is_group_delimiter(word));
     let mut words = Vec::<String>::with_capacity(tokens.len());
     for (index, &word) in tokens.iter().enumerate() {
+        if !has_expression && is_group_delimiter(word) {
+            continue;
+        }
         let is_article = matches!(word, "a" | "an" | "the");
-        let is_operand = tokens[..index].last().is_some_and(is_comparison)
-            || tokens.get(index + 1).is_some_and(is_comparison);
+        let is_operand = tokens[..index].last().is_some_and(marks_operand)
+            || tokens.get(index + 1).is_some_and(marks_operand);
         let is_infinitive_after_negation =
             word == "to" && words.last().is_some_and(|word| word == "not");
         if (!is_article || is_operand) && !is_infinitive_after_negation {
@@ -1433,7 +1471,22 @@ fn decision_sentences(mut line: &str) -> impl Iterator<Item = &str> {
                 let boundary = matches!(ch, '。' | '！' | '？')
                     || (matches!(ch, '.' | '!' | '?')
                         && line[after..].chars().next().is_none_or(char::is_whitespace));
-                (!inline_code && boundary).then_some(after)
+                if inline_code || !boundary {
+                    return None;
+                }
+                if ch == '!' {
+                    let before = line[..offset].trim_end_matches('!').chars().next_back();
+                    let next = line[after..].trim_start().chars().next();
+                    let follows_operator_or_space = before.is_none_or(|ch| {
+                        ch.is_whitespace() || matches!(ch, '(' | '[' | '=' | '&' | '|')
+                    });
+                    let begins_operand =
+                        next.is_some_and(|ch| ch == '!' || starts_decision_operand(ch));
+                    if follows_operator_or_space && begins_operand {
+                        return None;
+                    }
+                }
+                Some(after)
             })
             .unwrap_or(line.len());
         let (sentence, rest) = line.split_at(end);
@@ -1510,6 +1563,9 @@ fn decision_statement(line: &str) -> Option<Vec<String>> {
             || (word == "so" && words.get(index + 1).is_some_and(|next| next == "that"))
     }) {
         words.truncate(rationale);
+        while words.last().is_some_and(|word| word == "(") {
+            words.pop();
+        }
     }
     if words.is_empty() {
         return None;
@@ -3057,6 +3113,83 @@ mod tests {
         assert_eq!(
             validate_summary_quality("Use b>=5.", &messages).decision_coverage,
             0.0,
+        );
+    }
+
+    #[test]
+    fn summary_quality_preserves_unary_negation_in_code() {
+        let messages = [Message::assistant("We decided to use `! ready`.", None)];
+        assert_eq!(
+            validate_summary_quality("Use !ready.", &messages).decision_coverage,
+            1.0
+        );
+        for summary in ["Use ready.", "Use !!ready."] {
+            assert_eq!(
+                validate_summary_quality(summary, &messages).decision_coverage,
+                0.0,
+                "{summary}"
+            );
+        }
+    }
+
+    #[test]
+    fn summary_quality_distinguishes_boolean_operators_and_operands() {
+        let messages = [Message::assistant("We decided to use `a && b`.", None)];
+        assert_eq!(
+            validate_summary_quality("Use a&&b.", &messages).decision_coverage,
+            1.0
+        );
+        for summary in ["Use a || b.", "Use b && b."] {
+            assert_eq!(
+                validate_summary_quality(summary, &messages).decision_coverage,
+                0.0,
+                "{summary}"
+            );
+        }
+    }
+
+    #[test]
+    fn summary_quality_preserves_unquoted_negation_with_whitespace() {
+        for decision in ["We decided to use `! ready`.", "We decided to use ! ready."] {
+            let messages = [Message::assistant(decision, None)];
+            assert_eq!(
+                validate_summary_quality("Use ! ready.", &messages).decision_coverage,
+                1.0,
+                "{decision}"
+            );
+            assert_eq!(
+                validate_summary_quality("Use another condition.", &messages).decision_coverage,
+                0.0,
+                "{decision}"
+            );
+        }
+    }
+
+    #[test]
+    fn summary_quality_distinguishes_boolean_expression_grouping() {
+        let messages = [Message::assistant(
+            "We decided to use `!(a && b)` (because the fallback is slower).",
+            None,
+        )];
+        assert_eq!(
+            validate_summary_quality("Use !(a&&b).", &messages).decision_coverage,
+            1.0
+        );
+        assert_eq!(
+            validate_summary_quality("Use !a && b.", &messages).decision_coverage,
+            0.0
+        );
+    }
+
+    #[test]
+    fn summary_quality_treats_sentence_final_exclamation_as_punctuation() {
+        let messages = [Message::assistant(
+            "We decided to use streaming!! The previous setting was reviewed.",
+            None,
+        )];
+        assert_eq!(
+            validate_summary_quality("Use streaming.", &messages).decision_coverage,
+            1.0
         );
     }
 
