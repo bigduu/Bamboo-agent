@@ -37,16 +37,17 @@ fn cancelled_launch_error() -> ChildSessionError {
     ChildSessionError::Execution("SubAgent tool cancelled before child delivery".to_string())
 }
 
-fn is_idle_draft_create(args: &serde_json::Value) -> bool {
+fn is_idle_draft_create(args: &serde_json::Value, allow_resident: bool) -> bool {
     matches!(
         args.get("action").and_then(serde_json::Value::as_str),
         None | Some("create")
     ) && args.get("auto_run").and_then(serde_json::Value::as_bool) == Some(false)
-        && args
-            .get("lifecycle")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            != Some("resident")
+        && (allow_resident
+            || args
+                .get("lifecycle")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                != Some("resident"))
 }
 
 fn canonical_idle_draft_args(mut args: serde_json::Value) -> serde_json::Value {
@@ -780,25 +781,23 @@ impl Tool for SubAgentTool {
             ));
         }
         let original_draft = if self.sessions.supports_idle_child_draft() {
-            ctx.session_id()
-                .filter(|id| {
-                    ctx.executing_caller_for(id)
-                        .is_some_and(bamboo_domain::IdleChildDraftCall::supports_parent)
-                })
-                .and_then(|id| {
+            ctx.session_id().and_then(|id| {
+                let caller = ctx
+                    .executing_caller_for(id)
+                    .filter(|caller| bamboo_domain::IdleChildDraftCall::supports_parent(caller))?;
+                let (message_id, arguments) =
                     bamboo_agent_core::tools::context::assistant_tool_call_for_dispatch(
                         id,
                         &ctx.tool_call_id,
                         self.name(),
-                    )
-                })
-                .and_then(|(message_id, arguments)| {
-                    let (original, _) =
-                        bamboo_agent_core::tools::parse_tool_args_best_effort(&arguments);
-                    let original = facade::normalize(original).ok()?;
-                    (original.projection.is_none() && is_idle_draft_create(&original.args))
-                        .then(|| (message_id, canonical_idle_draft_args(original.args)))
-                })
+                    )?;
+                let (original, _) =
+                    bamboo_agent_core::tools::parse_tool_args_best_effort(&arguments);
+                let original = facade::normalize(original).ok()?;
+                (original.projection.is_none()
+                    && is_idle_draft_create(&original.args, caller.is_ordinary_root()))
+                .then(|| (message_id, canonical_idle_draft_args(original.args)))
+            })
         } else {
             None
         };
@@ -1014,8 +1013,8 @@ impl Tool for SubAgentTool {
             return facade::inspect_forced_permission_audit(self.sessions.as_ref(), caller_id)
                 .await;
         }
-        // The owner outlives a cancelled caller so that in-flight delivery or
-        // draft publication can resolve under the corresponding admission gate.
+        // A launch owner can outlive the caller. Idle creation detaches only
+        // the first publication so existing resident reuse stays caller-owned.
         let action = args.get("action").and_then(serde_json::Value::as_str);
         let owns_launch = match action.unwrap_or("create") {
             "create" => args
@@ -1030,31 +1029,36 @@ impl Tool for SubAgentTool {
             _ => false,
         };
         if owns_launch || draft_assistant_message.is_some() {
-            let owner = self.clone();
             let gate = Arc::new(LaunchGate::default());
             let mut cancel_on_drop = CancelPendingLaunch {
                 gate: gate.clone(),
                 armed: true,
             };
-            let result = tokio::spawn(async move {
-                let mut ctx = ctx;
-                if let Some(id) = steering_call_id {
-                    ctx.tool_call_id = Arc::from(id);
-                }
-                owner
-                    .invoke_inner(
-                        args,
-                        ctx,
-                        Some(gate),
-                        projection.is_some(),
-                        draft_assistant_message,
-                    )
-                    .await
-            })
-            .await
-            .map_err(|error| {
-                ToolError::Execution(format!("SubAgent launch owner failed: {error}"))
-            })?;
+            let result = if owns_launch {
+                let owner = self.clone();
+                tokio::spawn(async move {
+                    let mut ctx = ctx;
+                    if let Some(id) = steering_call_id {
+                        ctx.tool_call_id = Arc::from(id);
+                    }
+                    owner
+                        .invoke_inner(args, ctx, Some(gate), projection.is_some(), None)
+                        .await
+                })
+                .await
+                .map_err(|error| {
+                    ToolError::Execution(format!("SubAgent launch owner failed: {error}"))
+                })?
+            } else {
+                self.invoke_inner(
+                    args,
+                    ctx,
+                    Some(gate),
+                    projection.is_some(),
+                    draft_assistant_message,
+                )
+                .await
+            };
             cancel_on_drop.armed = false;
             #[cfg(feature = "test-utils")]
             test_diagnostics::record(&diagnostic, &result);
@@ -1440,16 +1444,6 @@ impl SubAgentTool {
                         Ok((call, *admission))
                     })
                     .transpose()?;
-                let replayed_draft = if let Some((call, admission)) = &draft_call {
-                    self.sessions
-                        .commit_or_read_idle_child_draft(call, None, admission)
-                        .await
-                        .map_err(tool_error_from_child_session)?
-                } else {
-                    None
-                };
-                let draft_reconciled = replayed_draft.is_some();
-                let draft_observed_status = replayed_draft.as_ref().and_then(bamboo_domain::Session::last_run_status);
                 let title = normalize_title(title, description)?;
                 let responsibility = normalize_required_text(responsibility, "responsibility")?;
                 let prompt = if compact {
@@ -1584,8 +1578,24 @@ impl SubAgentTool {
                     None => None,
                 };
 
+                // Resolve the exact receipt after the name lookup so a
+                // concurrent original call cannot be mistaken for reuse.
+                let replayed_draft = if let Some((call, admission)) = &draft_call {
+                    self.sessions
+                        .commit_or_read_idle_child_draft(call, None, admission)
+                        .await
+                        .map_err(tool_error_from_child_session)?
+                } else {
+                    None
+                };
+                let draft_reconciled = replayed_draft.is_some();
+                let draft_observed_status = replayed_draft.as_ref().and_then(bamboo_domain::Session::last_run_status);
+
                 let (child_session_id, child_model, child_model_ref, reused, child_reasoning_effort, should_wait) =
-                    if let Some(existing_id) = existing_resident {
+                    if let Some(child) = replayed_draft {
+                        packet_counts = child_context_packet_counts(&child)?;
+                        (child.id, child.model, child.model_ref, false, child.reasoning_effort, false)
+                    } else if let Some(existing_id) = existing_resident {
                         // A resident is stable Project identity. A root may
                         // have been explicitly reassigned since this resident
                         // was created; never silently pull the old child across
@@ -1601,7 +1611,11 @@ impl SubAgentTool {
                             .validate_child_model(&child)
                             .await
                             .map_err(tool_error_from_child_session)?;
-                        let mut resident_delivery_gate = launch_gate.as_deref();
+                        let mut resident_delivery_gate = if should_auto_run {
+                            launch_gate.as_deref()
+                        } else {
+                            None
+                        };
 
                         // A resident processes tasks serially. If it is still running
                         // a previous task, stop it first: otherwise `reset` would
@@ -1810,9 +1824,6 @@ impl SubAgentTool {
                             .map(|child| (child.model, child.model_ref, child.reasoning_effort))
                             .unwrap_or_default();
                         (existing_id, model, model_ref, true, child_reasoning_effort, wait_armed)
-                    } else if let Some(child) = replayed_draft {
-                        packet_counts = child_context_packet_counts(&child)?;
-                        (child.id, child.model, child.model_ref, false, child.reasoning_effort, false)
                     } else {
                         let child_id = draft_call.as_ref().map_or_else(
                             || Uuid::new_v4().to_string(),
@@ -1881,12 +1892,20 @@ impl SubAgentTool {
                                         ToolError::InvalidArguments(facade::MODEL_NOT_ADMITTED_ERROR.into()),
                                     other => tool_error_from_child_session(other),
                                 })
-                        } else if let Some((call, admission)) = &draft_call {
-                            Box::pin(child_session::create_idle_child_draft_action(
-                                self.sessions.as_ref(), input, call, admission,
-                            ))
+                        } else if let Some((call, admission)) = draft_call {
+                            let sessions = self.sessions.clone();
+                            let admission = admission.clone();
+                            tokio::spawn(async move {
+                                child_session::create_idle_child_draft_action(
+                                    sessions.as_ref(), input, &call, &admission,
+                                )
                                 .await
-                                .map_err(tool_error_from_child_session)
+                            })
+                            .await
+                            .map_err(|error| ToolError::Execution(format!(
+                                "SubAgent idle draft owner failed: {error}"
+                            )))?
+                            .map_err(tool_error_from_child_session)
                         } else {
                             Box::pin(child_session::create_child_action(self.sessions.as_ref(), input))
                                 .await

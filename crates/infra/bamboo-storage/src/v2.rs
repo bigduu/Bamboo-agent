@@ -9219,7 +9219,7 @@ impl SessionStoreV2 {
             guards.hold_tree(tree);
         }
         if session.kind == SessionKind::Child && previous_main.is_none() {
-            self.check_child_birth_budget(root_id).await?;
+            self.check_child_birth(session).await?;
         }
         let directory_started = Instant::now();
         let rel_path = self.ensure_default_writer_dirs(session, guards).await?;
