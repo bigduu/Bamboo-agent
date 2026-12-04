@@ -5,7 +5,7 @@ use bamboo_agent_core::tools::{
     ToolExecutionSessionFlags, ToolOutcome, ToolSchema,
 };
 use bamboo_domain::{
-    ActorActivationStatus, ActorDirectoryPort, Message, ReasoningEffort, Session,
+    ActorActivationStatus, ActorDirectoryPort, Message, ReasoningEffort, RootThinkingMode, Session,
     SessionCallerReference, SessionKind,
 };
 use bamboo_engine::session_activation::{
@@ -2133,15 +2133,23 @@ async fn ordinary_project_session_drafts_work_through_the_named_ticket_creator()
 
 #[actix_web::test]
 async fn owner_binds_an_existing_project_session_and_submits_from_its_next_run() {
-    existing_session_work_runs_under_its_original_identity(false).await;
+    existing_session_work_runs_under_its_original_identity(RootThinkingMode::Standard, false).await;
+}
+
+#[actix_web::test]
+async fn owner_binds_an_existing_ultra_session_and_submits_from_its_next_run() {
+    existing_session_work_runs_under_its_original_identity(RootThinkingMode::Ultra, false).await;
 }
 
 #[actix_web::test]
 async fn owner_binding_reports_failed_admission_even_with_the_prior_run_id() {
-    existing_session_work_runs_under_its_original_identity(true).await;
+    existing_session_work_runs_under_its_original_identity(RootThinkingMode::Standard, true).await;
 }
 
-async fn existing_session_work_runs_under_its_original_identity(admission_failure: bool) {
+async fn existing_session_work_runs_under_its_original_identity(
+    thinking_mode: RootThinkingMode,
+    admission_failure: bool,
+) {
     let home = tempfile::tempdir().unwrap();
     let path = home.path().canonicalize().unwrap();
     let workspace = execution_workspace(&path);
@@ -2168,6 +2176,9 @@ async fn existing_session_work_runs_under_its_original_identity(admission_failur
         )
         .unwrap();
     let mut ordinary = Session::new("existing-project-conversation", native_work::MODEL);
+    ordinary
+        .set_root_orchestration_only(thinking_mode == RootThinkingMode::Ultra)
+        .unwrap();
     ordinary.title = "Existing planning conversation".into();
     ordinary.title_generated = true;
     ordinary.task_list = Some(bamboo_domain::TaskList {
@@ -2458,6 +2469,11 @@ async fn existing_session_work_runs_under_its_original_identity(admission_failur
     assert_eq!(saved.title, ordinary.title);
     assert_eq!(saved.workspace_path_meta(), ordinary.workspace_path_meta());
     assert_eq!(saved.model_ref, ordinary.model_ref);
+    assert_eq!(saved.root_thinking_mode(), thinking_mode);
+    assert_eq!(
+        saved.root_mode_transition_epoch,
+        ordinary.root_mode_transition_epoch
+    );
     assert_eq!(saved.conversation_reset, ordinary.conversation_reset);
     let work_plan = saved.task_list.as_ref().expect("Work LocalPlan projection");
     assert_eq!(work_plan.items[0].id, "check");
