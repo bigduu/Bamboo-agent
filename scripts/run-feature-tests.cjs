@@ -407,7 +407,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // Root birth admission retains its own default Storage packages-0 coverage.
 // #3567 covers forwarded idle Child replay and cancellation in server-other,
 // the Host dispatch in packages-3, and the remote Worker in agent-tests-2.
-const FEATURE_SOURCE_SHA256 = "3d4e143f36a5b023dd6f2e5894328d4b11c3e99d176d45ae20407167ee54b205";
+// #3575 covers registered idle resident reassignment, recovery and stale
+// writers in server-other. The default Storage and Engine owners are unchanged.
+const FEATURE_SOURCE_SHA256 = "c325ee4fdeb8da3e21ba38effd18ee7a7d9b359748874d99183228cab3e7a226";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

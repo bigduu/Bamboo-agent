@@ -24,7 +24,7 @@ use bamboo_engine::execution::spawn::{SpawnJob, SpawnScheduler};
 use bamboo_engine::session_app::child_session::{
     apply_child_session_update, ChildRunnerInfo, ChildSessionEntry, ChildSessionError,
     ChildSessionMessageDelivery, ChildSessionPort, ChildSessionUpdate, DeleteChildResult,
-    SubagentResolutionPort,
+    ResidentIdleAssignment, SubagentResolutionPort,
 };
 use bamboo_llm::Config;
 use bamboo_storage::{LockedSessionStore, SessionIndexEntry, SessionStoreV2};
@@ -1082,7 +1082,7 @@ impl ChildSessionAdapter {
     ) -> Vec<(String, String)> {
         let statuses = self
             .storage
-            .list_child_run_statuses(parent_session_id)
+            .list_child_run_statuses_for_ids(parent_session_id, candidates)
             .await
             .unwrap_or_default();
         candidates
@@ -1879,6 +1879,91 @@ impl ChildSessionPort for ChildSessionAdapter {
         saved
             .map(|saved| (saved, messages_removed))
             .ok_or_else(|| ChildSessionError::NotFound(child_id.to_string()))
+    }
+
+    async fn recorded_resident_idle_assignment_target(
+        &self,
+        call: &bamboo_domain::IdleChildDraftCall,
+    ) -> Result<Option<String>, ChildSessionError> {
+        self.session_store
+            .recorded_resident_idle_assignment_target(call)
+            .await
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    ChildSessionError::InvalidArguments(error.to_string())
+                } else {
+                    ChildSessionError::Execution(error.to_string())
+                }
+            })
+    }
+
+    async fn commit_or_read_resident_idle_assignment(
+        &self,
+        call: &bamboo_domain::IdleChildDraftCall,
+        admission: &bamboo_domain::AdmissionGate,
+        resident_id: &str,
+        resident_name: &str,
+        assignment: Option<ResidentIdleAssignment>,
+    ) -> Result<Option<Session>, ChildSessionError> {
+        // After Main is committed, cache and workspace publication still
+        // belong to the original owner even if the tool caller disconnects.
+        let adapter = self.clone();
+        let call = call.clone();
+        let admission = admission.clone();
+        let resident_id = resident_id.to_owned();
+        let resident_name = resident_name.to_owned();
+        tokio::spawn(async move {
+            let config = adapter.config.read().await.clone();
+            let scheduler = adapter.scheduler()?;
+            let _launch = scheduler.lock_child_launch(&resident_id).await;
+            let runners = adapter.agent_runners.read().await;
+            let local_runner = runners.get(&resident_id).map(|runner| &runner.status);
+            let _writer = adapter.persistence.acquire_lock(&resident_id).await;
+            let write = assignment.map(|assignment| {
+                let seed = assignment.permission_audit.clone();
+                (seed, move |latest: &mut Session| {
+                    assignment.apply(latest).map_err(std::io::Error::other)?;
+                    Self::validate_configured_child_model(&config, latest).map_err(std::io::Error::other)
+                })
+            });
+            let saved = adapter
+                .session_store
+                .commit_or_read_resident_idle_assignment(
+                    &call,
+                    &admission,
+                    &resident_id,
+                    &resident_name,
+                    matches!(local_runner, Some(AgentStatus::Running)),
+                    matches!(local_runner, Some(AgentStatus::Pending)),
+                    write,
+                )
+                .await
+                .map_err(|error| match error.downcast::<ChildSessionError>() {
+                    Ok(error) => error,
+                    Err(error) if admission.is_committed() => ChildSessionError::Execution(format!(
+                        "idle resident assignment was published; retry the same call to confirm it: {error}"
+                    )),
+                    Err(error)
+                        if matches!(error.kind(), std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::WouldBlock) =>
+                    {
+                        ChildSessionError::InvalidArguments(error.to_string())
+                    }
+                    Err(error) => ChildSessionError::Execution(error.to_string()),
+                })?;
+            if let Some(child) = saved.as_ref() {
+                adapter.finish_child_save(child, Ok(()))?;
+                if let Some(workspace) = child.workspace.as_deref() {
+                    let source = child
+                        .metadata
+                        .get(bamboo_engine::project_context::WORKSPACE_SOURCE_METADATA_KEY)
+                        .map_or("child_draft", String::as_str);
+                    adapter.publish_child_workspace(&child.id, workspace.into(), source);
+                }
+            }
+            Ok(saved)
+        })
+        .await
+        .map_err(|error| ChildSessionError::Execution(format!("resident assignment owner failed: {error}")))?
     }
 
     async fn append_draft_child_message(

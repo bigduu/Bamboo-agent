@@ -1082,6 +1082,20 @@ impl ChildSessionUpdate {
     }
 }
 
+pub fn apply_child_draft_message(
+    child: &mut Session,
+    message: &str,
+) -> Result<(), ChildSessionError> {
+    child.add_message(bamboo_domain::Message::user(message.to_owned()));
+    child.set_last_run_status("pending");
+    child
+        .advance_child_launch_generation()
+        .ok_or_else(|| ChildSessionError::Execution("child launch generation exhausted".into()))?;
+    child.clear_last_run_error();
+    child.updated_at = Utc::now();
+    Ok(())
+}
+
 pub fn apply_child_session_update(
     child: &mut Session,
     update: ChildSessionUpdate,

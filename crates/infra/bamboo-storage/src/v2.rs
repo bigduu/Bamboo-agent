@@ -109,6 +109,7 @@ mod conversation_task_undo;
 mod default_actor_context;
 mod host_registry;
 mod idle_child_draft;
+mod resident_idle_assignment;
 mod root_child_budget;
 pub use root_child_budget::RootChildBudget;
 mod provider_transcript_metrics;
@@ -795,6 +796,7 @@ impl<'de> Deserialize<'de> for SessionControlPlane {
 const MAIN_RUN_CHECKPOINT_KEYS: &[&str] = &[
     bamboo_domain::session::PACED_LOOP_OUTCOME_METADATA_KEY,
     bamboo_domain::session::SCHEDULE_NATIVE_CHECKPOINT_METADATA_KEY,
+    resident_idle_assignment::RECEIPT,
 ];
 
 fn retain_main_run_checkpoint(main: &Session, target: &mut Session, key: &str) {
@@ -814,6 +816,12 @@ pub(crate) fn runtime_sidecar_snapshot(session: &Session) -> Session {
     // Native transcript groups and their anchors share the Main boundary.
     let mut snapshot = session.clone_without_transcript();
     snapshot.metadata.remove(SIDE_CHAT_CLEAR_EPOCH_KEY);
+    snapshot.metadata.remove(resident_idle_assignment::PREPARED);
+    if let Some(receipt) = session.metadata.get(resident_idle_assignment::RECEIPT) {
+        snapshot
+            .metadata
+            .insert(resident_idle_assignment::BASE.into(), receipt.clone());
+    }
     // The handoff's acknowledgement shares the response's Main boundary.
     // Runtime-only writes cannot publish or consume it.
     snapshot
@@ -862,6 +870,9 @@ fn retain_side_chat_clear_epoch(main: &Session, target: &mut Session) {
 fn overlay_runtime_sidecar(main: Session, sidecar: Option<Session>) -> Session {
     match sidecar {
         Some(mut side) => {
+            if resident_idle_assignment::prepared_assignment_committed(&main, &mut side) {
+                return main;
+            }
             side.observe_main_session_version(main.session_version);
             crate::session_merge::retain_pending_permission_until_main(&main, &mut side);
             for key in MAIN_RUN_CHECKPOINT_KEYS {
@@ -2676,14 +2687,18 @@ impl SessionStoreV2 {
                 return None;
             }
         }
-        let sidecar =
-            match Self::read_runtime_sidecar_at(&abs_dir.join(RUNTIME_SIDECAR_FILE), id).await {
-                Ok(sidecar) => sidecar,
-                Err(error) => {
-                    tracing::warn!("index rebuild: cannot read runtime sidecar for {id}: {error}");
-                    None
-                }
-            };
+        let sidecar = match Self::read_runtime_sidecar_boxed_at(
+            &abs_dir.join(RUNTIME_SIDECAR_FILE),
+            id,
+        )
+        .await
+        {
+            Ok(sidecar) => sidecar.map(|side| *side),
+            Err(error) => {
+                tracing::warn!("index rebuild: cannot read runtime sidecar for {id}: {error}");
+                None
+            }
+        };
         if let Err(error) = supervisor::validate_overlay(&main, sidecar.as_ref()) {
             tracing::warn!("index rebuild: skipping invalid authority for {id}: {error}");
             return None;
@@ -2704,6 +2719,13 @@ impl SessionStoreV2 {
             return None;
         }
         let has_runtime = sidecar.is_some();
+        if sidecar
+            .as_ref()
+            .is_some_and(|side| !resident_idle_assignment::views_match(&main, side))
+        {
+            // The concurrent assignment owner publishes the index entry.
+            return None;
+        }
         let mut session = overlay_runtime_sidecar(main, sidecar);
         if !has_runtime {
             if let Err(error) = session_metadata::overlay(abs_dir, &mut session).await {
@@ -2828,6 +2850,15 @@ impl SessionStoreV2 {
         supervisor::validate_overlay(&main, sidecar.as_ref())?;
         self.validate_root_tool_authority_overlay(id, &main, sidecar.as_ref())
             .await?;
+        if sidecar
+            .as_ref()
+            .is_some_and(|side| !resident_idle_assignment::views_match(&main, side))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "resident assignment changed during read",
+            ));
+        }
         if control_only
             && sidecar.as_ref().is_some_and(|side| {
                 crate::session_merge::main_may_have_uncommitted_response_control(&main, side)
@@ -6587,7 +6618,7 @@ impl SessionStoreV2 {
         let Some(path) = self.runtime_json_path(session_id).await? else {
             return Ok(None);
         };
-        Self::read_runtime_sidecar_boxed_at(&path, session_id).await
+        Self::read_effective_runtime_sidecar_at(&path, session_id).await
     }
 
     /// Read + deserialize a runtime sidecar (`runtime.json`) from a known path.
@@ -6597,9 +6628,45 @@ impl SessionStoreV2 {
     /// [`Self::read_runtime_sidecar`] (index-resolved path) and the index
     /// rebuild (directory-scanned path) so both overlay the sidecar identically.
     async fn read_runtime_sidecar_at(path: &Path, id: &str) -> io::Result<Option<Session>> {
-        Ok(Self::read_runtime_sidecar_boxed_at(path, id)
+        Ok(Self::read_effective_runtime_sidecar_at(path, id)
             .await?
             .map(|session| *session))
+    }
+
+    /// Readers using only the runtime plane still honor Main publication of an
+    /// idle assignment. Full readers compare the raw sidecar with their Main.
+    async fn read_effective_runtime_sidecar_at(
+        path: &Path,
+        id: &str,
+    ) -> io::Result<Option<Box<Session>>> {
+        let Some(mut side) = Self::read_runtime_sidecar_boxed_at(path, id).await? else {
+            return Ok(None);
+        };
+        if side
+            .metadata
+            .remove(resident_idle_assignment::PREPARED)
+            .is_some()
+        {
+            let directory = path
+                .parent()
+                .ok_or_else(|| other_io_error("runtime sidecar has no session directory"))?;
+            let raw = cold_main::read_text(directory.join("session.json")).await?;
+            compact_main::validate_full_main(raw.as_bytes())?;
+            let main = decode_main_control_plane(&raw, Some(&side))?;
+            supervisor::validate_overlay(&main, Some(&side))?;
+            if main.id != side.id || main.created_at != side.created_at {
+                return Err(other_io_error(
+                    "idle resident assignment sidecar birth changed",
+                ));
+            }
+            if main.metadata.get(resident_idle_assignment::RECEIPT)
+                != side.metadata.get(resident_idle_assignment::BASE)
+            {
+                *side = runtime_sidecar_snapshot(&main);
+                session_metadata::overlay(directory, &mut side).await?;
+            }
+        }
+        Ok(Some(side))
     }
 
     async fn read_runtime_sidecar_boxed_at(
@@ -8239,6 +8306,44 @@ pub(crate) async fn durable_atomic_write(path: &Path, bytes: &[u8]) -> io::Resul
     sync_parent_directory_entry(path).await
 }
 
+fn gated_replace(
+    path: &Path,
+    bytes: &[u8],
+    gate: &bamboo_domain::AdmissionGate,
+) -> io::Result<bamboo_domain::AdmissionCommit<()>> {
+    use std::io::Write;
+
+    let staging = path.with_extension(format!("staged.{}", Uuid::new_v4()));
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&staging)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        match gate.commit(|| {
+            atomic_rename_blocking(&staging, path)?;
+            Ok::<_, io::Error>(sync_parent_directory_entry_blocking(path))
+        })? {
+            bamboo_domain::AdmissionCommit::Committed(sync) => {
+                sync?;
+                Ok(bamboo_domain::AdmissionCommit::Committed(()))
+            }
+            bamboo_domain::AdmissionCommit::Cancelled => {
+                Ok(bamboo_domain::AdmissionCommit::Cancelled)
+            }
+            bamboo_domain::AdmissionCommit::AlreadyCommitted => {
+                Ok(bamboo_domain::AdmissionCommit::AlreadyCommitted)
+            }
+        }
+    })();
+    if !matches!(result, Ok(bamboo_domain::AdmissionCommit::Committed(()))) {
+        let _ = std::fs::remove_file(staging);
+    }
+    result
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DurableWritePhase {
     BeforeReplace,
@@ -8394,7 +8499,13 @@ impl SessionStoreV2 {
         session_id: &str,
         main: &Session,
     ) -> io::Result<Option<Session>> {
-        let sidecar = self.read_runtime_sidecar(session_id).await?;
+        let sidecar = if let Some(path) = self.runtime_json_path(session_id).await? {
+            Self::read_runtime_sidecar_boxed_at(&path, session_id)
+                .await?
+                .map(|side| *side)
+        } else {
+            None
+        };
         supervisor::validate_overlay(main, sidecar.as_ref())?;
         self.validate_root_tool_authority_overlay(session_id, main, sidecar.as_ref())
             .await?;
@@ -8404,18 +8515,41 @@ impl SessionStoreV2 {
     async fn finish_session_read(
         &self,
         session_id: &str,
-        session: Session,
+        mut session: Session,
     ) -> io::Result<Option<Session>> {
-        if !self.session_lifetime_is_live(&session).await? {
-            return Ok(None);
+        const PAIR_ATTEMPTS: usize = 3;
+        for attempt in 0..PAIR_ATTEMPTS {
+            if !self.session_lifetime_is_live(&session).await? {
+                return Ok(None);
+            }
+            let sidecar = self
+                .read_checked_runtime_sidecar(session_id, &session)
+                .await?;
+            if !sidecar
+                .as_ref()
+                .is_some_and(|side| !resident_idle_assignment::views_match(&session, side))
+            {
+                let mut session = overlay_runtime_sidecar(session, sidecar);
+                // Drop a stale pre-#180 Root token_budget cache so it re-resolves (#230).
+                session.clear_stale_root_token_budget();
+                return Ok(Some(session));
+            }
+            if attempt + 1 == PAIR_ATTEMPTS {
+                break;
+            }
+            let Some(path) = self.session_json_path(session_id).await? else {
+                return Ok(None);
+            };
+            let (newer_main, _) = Self::load_session_main_at(&path).await?;
+            if newer_main.created_at != session.created_at {
+                return Ok(None);
+            }
+            session = newer_main;
         }
-        let sidecar = self
-            .read_checked_runtime_sidecar(session_id, &session)
-            .await?;
-        let mut session = overlay_runtime_sidecar(session, sidecar);
-        // Drop a stale pre-#180 Root token_budget cache so it re-resolves (#230).
-        session.clear_stale_root_token_budget();
-        Ok(Some(session))
+        Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "resident assignment changed during read",
+        ))
     }
     async fn save_runtime_state_with_owner(
         &self,
@@ -8593,6 +8727,7 @@ impl SessionStoreV2 {
         {
             reject_incompatible_session_write(&durable)?;
             reject_conversation_generation_change(session, &durable)?;
+            resident_idle_assignment::reject_regressing_assignment(&durable, session, false)?;
             crate::session_merge::reject_stale_permission_response(&durable, session, true, None)?;
             let marker_key = bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY;
             let marker = durable.metadata.get(marker_key);
@@ -8872,6 +9007,11 @@ impl SessionStoreV2 {
                     .map_err(|error| other_io_error(format!("invalid session.json: {error}")))?;
                 reject_conversation_generation_change(session, &durable)?;
                 reject_session_version_change(session, &durable)?;
+                resident_idle_assignment::reject_regressing_assignment(
+                    &durable,
+                    session,
+                    guards.resident_idle_assignment.is_some(),
+                )?;
                 if let Some(mut previous_runtime) = Self::read_runtime_sidecar_at(
                     &current_main
                         .parent()
@@ -8881,6 +9021,12 @@ impl SessionStoreV2 {
                 )
                 .await?
                 {
+                    if resident_idle_assignment::prepared_assignment_committed(
+                        &durable,
+                        &mut previous_runtime,
+                    ) {
+                        previous_runtime = runtime_sidecar_snapshot(&durable);
+                    }
                     previous_runtime.observe_main_session_version(durable.session_version);
                     reject_incompatible_session_write(&previous_runtime)?;
                     previous_sidecar = Some(previous_runtime);
@@ -8941,6 +9087,11 @@ impl SessionStoreV2 {
                 .as_ref()
                 .filter(|_| guards.root_outcome_finalized);
             for &key in MAIN_RUN_CHECKPOINT_KEYS {
+                if key == resident_idle_assignment::RECEIPT
+                    && guards.resident_idle_assignment.is_some()
+                {
+                    continue;
+                }
                 let owns_checkpoint = final_owner.is_some_and(|actor| {
                     normalized.metadata.get(key)
                         .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
@@ -9312,8 +9463,38 @@ impl SessionStoreV2 {
         if supervisor_proof_prepared {
             self.maybe_fail_supervisor_proof(supervisor_proof::SupervisorProofFault::Prepared)?;
         }
-        self.write_default_bytes(&abs_dir.join(RUNTIME_SIDECAR_FILE), runtime_bytes, guards)
-            .await?;
+        let runtime_path = abs_dir.join(RUNTIME_SIDECAR_FILE);
+        let deferred_runtime = if let Some(admission) = guards.resident_idle_assignment.as_ref() {
+            if admission.is_cancelled() {
+                return Err(resident_idle_assignment::cancelled());
+            }
+            let previous = previous_sidecar
+                .as_ref()
+                .or(previous_main.as_ref())
+                .ok_or_else(|| {
+                    other_io_error("idle resident assignment requires an existing Child")
+                })?;
+            // Keep the prior control plane readable until Main publishes the
+            // matching receipt. After publication Main can also supply the
+            // control plane if the final sidecar projection was interrupted.
+            let mut prepared = runtime_sidecar_snapshot(previous);
+            let receipt = session
+                .metadata
+                .get(resident_idle_assignment::RECEIPT)
+                .ok_or_else(|| {
+                    other_io_error("idle resident assignment is missing its Main receipt")
+                })?;
+            prepared
+                .metadata
+                .insert(resident_idle_assignment::PREPARED.into(), receipt.clone());
+            self.write_default_bytes(&runtime_path, serde_json::to_vec_pretty(&prepared)?, guards)
+                .await?;
+            Some(runtime_bytes)
+        } else {
+            self.write_default_bytes(&runtime_path, runtime_bytes, guards)
+                .await?;
+            None
+        };
         if root_proof_prepared {
             self.maybe_fail_root_tool_proof(root_context::RootToolProofFault::Runtime)?;
         }
@@ -9332,14 +9513,23 @@ impl SessionStoreV2 {
                 ));
             }
         }
-        self.write_default_bytes(&path, session_bytes, guards)
-            .await?;
+        if let Some(admission) = guards.resident_idle_assignment.as_ref() {
+            self.write_resident_idle_assignment_main(&path, session_bytes, guards, admission)
+                .await?;
+        } else {
+            self.write_default_bytes(&path, session_bytes, guards)
+                .await?;
+        }
         self.persistence_metrics
             .record_provider_transcript_retention(retention);
         #[cfg(any(test, feature = "test-utils"))]
         self.maybe_pause_full_save_at_main(&session.id, true).await;
         #[cfg(feature = "test-utils")]
         self.check_full_save_fault(&session.id, true)?;
+        if let Some(runtime_bytes) = deferred_runtime {
+            self.write_default_bytes(&runtime_path, runtime_bytes, guards)
+                .await?;
+        }
         if root_proof_prepared {
             self.maybe_fail_root_tool_proof(root_context::RootToolProofFault::Main)?;
         }
@@ -10555,21 +10745,50 @@ impl Storage for SessionStoreV2 {
         parent_session_id: &str,
         child_session_ids: &[String],
     ) -> io::Result<Vec<(String, Option<String>)>> {
-        let index = self.index.read().await;
-        Ok(child_session_ids
-            .iter()
-            .filter_map(|id| {
-                index
-                    .sessions
-                    .get(id)
-                    .filter(|entry| {
-                        entry.id == *id
-                            && entry.kind == SessionKind::Child
-                            && entry.parent_session_id.as_deref() == Some(parent_session_id)
+        let indexed: Vec<_> = {
+            let index = self.index.read().await;
+            child_session_ids
+                .iter()
+                .filter_map(|id| {
+                    index
+                        .sessions
+                        .get(id)
+                        .filter(|entry| {
+                            entry.id == *id
+                                && entry.kind == SessionKind::Child
+                                && entry.parent_session_id.as_deref() == Some(parent_session_id)
+                        })
+                        .map(|entry| {
+                            (
+                                entry.id.clone(),
+                                entry.last_run_status.clone(),
+                                entry.resident_name.is_some(),
+                            )
+                        })
+                })
+                .collect()
+        };
+        let mut statuses = Vec::with_capacity(indexed.len());
+        for (id, mut status, resident) in indexed {
+            if resident
+                && status
+                    .as_deref()
+                    .is_some_and(child_wait_control_plane::terminal)
+            {
+                // The index can retain the previous terminal run while an
+                // already-committed resident draft awaits projection.
+                status = self
+                    .load_runtime_control_plane_boxed_unchecked(&id)
+                    .await?
+                    .filter(|child| {
+                        child.kind == SessionKind::Child
+                            && child.parent_session_id.as_deref() == Some(parent_session_id)
                     })
-                    .map(|entry| (entry.id.clone(), entry.last_run_status.clone()))
-            })
-            .collect())
+                    .and_then(|child| child.last_run_status());
+            }
+            statuses.push((id, status));
+        }
+        Ok(statuses)
     }
 
     async fn list_sessions_by_run_status(

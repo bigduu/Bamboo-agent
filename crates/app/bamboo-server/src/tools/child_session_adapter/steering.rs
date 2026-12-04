@@ -1,4 +1,3 @@
-use bamboo_agent_core::Message;
 use bamboo_domain::{
     ActorDirectoryPort, AdmissionCommit, AdmissionGate, ChildSteeringFailure, ChildSteeringInput,
     ChildSteeringKey, ChildSteeringPhase, ChildSteeringRecord,
@@ -485,14 +484,9 @@ impl ChildSessionAdapter {
                             "child generation is active; use send_message for live correction",
                         ));
                     }
-                    latest.add_message(Message::user(message.to_owned()));
-                    latest.set_last_run_status("pending");
-                    latest.advance_child_launch_generation().ok_or_else(|| {
-                        ChildSessionError::Execution("child launch generation exhausted".into())
-                    })?;
-                    latest.clear_last_run_error();
-                    latest.updated_at = Utc::now();
-                    Ok(())
+                    bamboo_engine::session_app::child_session::apply_child_draft_message(
+                        latest, message,
+                    )
                 },
                 |saved| {
                     self.sessions_cache.insert(
