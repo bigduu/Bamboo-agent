@@ -1,6 +1,7 @@
 //! Yielding shell execution whose results are pulled through ordinary tools.
 use async_trait::async_trait;
 use bamboo_agent_core::{Tool, ToolCtx, ToolError, ToolOutcome, ToolResult};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -16,6 +17,7 @@ use super::{bash_runtime, project_shell::ProjectShell, workspace_state};
 const MAX_EXEC_SESSIONS: usize = 64;
 const MAX_OUTPUT_LOGS: usize = 32;
 const MAX_CAPTURE_BYTES: usize = 256 * 1024;
+const BACKGROUND_PREVIEW_BYTES: usize = 8 * 1024;
 const MAX_OUTPUT_TOKENS: usize = 8192;
 const DEFAULT_OUTPUT_TOKENS: usize = 2000;
 const MAX_COMMAND_BYTES: usize = 64 * 1024;
@@ -35,6 +37,10 @@ struct CapturedOutput {
     error: Option<String>,
     started_at: Instant,
     last_output_at: Instant,
+    last_output_time: Option<DateTime<Utc>>,
+    preview: Vec<u8>,
+    preview_truncated: bool,
+    background_observer: Option<(DateTime<Utc>, String)>,
     consecutive_empty_readouts: usize,
     // Raw readouts still drive diagnostics. A write_stdin call can take two
     // readouts before delivering its single result.
@@ -55,6 +61,10 @@ impl Default for CapturedOutput {
             error: None,
             started_at: now,
             last_output_at: now,
+            last_output_time: None,
+            preview: Vec::new(),
+            preview_truncated: false,
+            background_observer: None,
             consecutive_empty_readouts: 0,
             consecutive_empty_polls: 0,
             pending_empty_poll: None,
@@ -110,7 +120,7 @@ struct RetainedOutputLog {
 impl RetainedOutputLog {
     fn append(&mut self, bytes: &[u8]) {
         self.bytes.extend_from_slice(bytes);
-        self.first_offset += trim_capture(&mut self.bytes) as u64;
+        self.first_offset += trim_capture(&mut self.bytes, MAX_CAPTURE_BYTES) as u64;
     }
 
     fn range(&self, id: &str, next_offset: Option<u64>) -> OutputLogRange {
@@ -145,8 +155,8 @@ impl RetainedOutputLog {
     }
 }
 
-fn trim_capture(bytes: &mut Vec<u8>) -> usize {
-    let mut excess = bytes.len().saturating_sub(MAX_CAPTURE_BYTES);
+fn trim_capture(bytes: &mut Vec<u8>, limit: usize) -> usize {
+    let mut excess = bytes.len().saturating_sub(limit);
     if excess > 0 {
         while excess < bytes.len() && bytes[excess] & 0b1100_0000 == 0b1000_0000 {
             excess += 1;
@@ -229,10 +239,13 @@ impl PolledShellState {
         }
         let mut output = self.output.lock().await;
         output.last_output_at = Instant::now();
+        output.last_output_time = Some(Utc::now());
+        output.preview.extend_from_slice(bytes);
+        output.preview_truncated |= trim_capture(&mut output.preview, BACKGROUND_PREVIEW_BYTES) > 0;
         output.consecutive_empty_readouts = 0;
         output.reset_poll_advisory();
         output.bytes.extend_from_slice(bytes);
-        let excess = trim_capture(&mut output.bytes);
+        let excess = trim_capture(&mut output.bytes, MAX_CAPTURE_BYTES);
         output.omitted_bytes = output.omitted_bytes.saturating_add(excess);
         if let Some(log) = output.retained_log.as_mut() {
             log.append(bytes);
@@ -544,7 +557,55 @@ pub fn exec_wait_target_is_ready(owner: &str, handle: &str) -> bool {
     })
 }
 
+/// Bounded observation of an explicitly handed-off command. Reading the preview
+/// does not advance the tool's ordinary output cursor.
+#[derive(Debug)]
+pub struct BackgroundExecObservation {
+    pub status: &'static str,
+    pub exit_code: Option<i32>,
+    pub last_output_at: Option<DateTime<Utc>>,
+    pub output: String,
+    pub output_truncated: bool,
+    pub error: Option<String>,
+}
+
+pub async fn observe_background_exec(
+    owner: &str,
+    birth: DateTime<Utc>,
+    run_id: &str,
+    handle: &str,
+) -> Option<BackgroundExecObservation> {
+    let shell = owned_shell(owner, handle)?;
+    let state = shell.polled.as_ref()?;
+    let output = state.output.lock().await;
+    let (bound_birth, bound_run) = output.background_observer.as_ref()?;
+    if *bound_birth != birth || bound_run != run_id {
+        return None;
+    }
+    let (status, exit_code) = output.completion.unwrap_or((
+        if state.process_exited() {
+            "finishing"
+        } else {
+            "running"
+        },
+        None,
+    ));
+    Some(BackgroundExecObservation {
+        status,
+        exit_code,
+        last_output_at: output.last_output_time,
+        output: String::from_utf8_lossy(&output.preview).into_owned(),
+        output_truncated: output.preview_truncated,
+        error: output.error.clone(),
+    })
+}
+
 impl BackgroundExecJob {
+    pub async fn bind_observation(&self, birth: DateTime<Utc>, run_id: &str) {
+        let state = self.shell.polled.as_ref().expect("validated exec capture");
+        state.output.lock().await.background_observer = Some((birth, run_id.to_owned()));
+    }
+
     pub fn id(&self) -> &str {
         &self.shell.id
     }

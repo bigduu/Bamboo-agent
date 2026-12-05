@@ -597,6 +597,10 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
             web::post().to(agent::stop::cancel_background_command_wait),
         )
         .route(
+            "/sessions/{session_id}/runs/{run_id}/background-commands/{command_id}",
+            web::get().to(agent::background_command::handler),
+        )
+        .route(
             "/sessions/{session_id}/history",
             web::get().to(agent::history::handler),
         )

@@ -242,19 +242,23 @@ impl Session {
                 .contains_key(&format!("{BACKGROUND_EXEC_STOP_RECEIPT_PREFIX}{handle}"))
     }
 
-    /// The latest native wait marker for this command records its owning Run.
+    pub fn background_exec_wait_notice(&self, handle: &str) -> Option<&super::Message> {
+        self.messages.iter().rev().find(|message| {
+            message.role == Role::Assistant
+                && message.metadata.as_ref().is_some_and(|metadata| {
+                    metadata["runtime_kind"] == "background_exec_wait"
+                        && metadata["source"] == "runtime"
+                        && metadata["exec_session_id"].as_str() == Some(handle)
+                })
+        })
+    }
+
+    /// The latest wait marker for this command records its owning Run.
     /// Older Stop receipts can recover that identity from the retained notice.
     pub fn background_exec_wait_run_id(&self, handle: &str) -> Option<&str> {
-        self.messages
-            .iter()
-            .rev()
-            .filter(|message| message.role == Role::Assistant)
-            .filter_map(|message| message.metadata.as_ref())
-            .find(|metadata| {
-                metadata["runtime_kind"] == "background_exec_wait"
-                    && metadata["source"] == "runtime"
-                    && metadata["exec_session_id"].as_str() == Some(handle)
-            })?
+        self.background_exec_wait_notice(handle)?
+            .metadata
+            .as_ref()?
             .get("run_id")?
             .as_str()
             .filter(|run_id| !run_id.is_empty())

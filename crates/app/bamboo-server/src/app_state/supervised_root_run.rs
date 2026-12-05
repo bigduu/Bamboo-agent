@@ -741,6 +741,12 @@ mod tests {
     }
 
     #[actix_web::test]
+    async fn exact_background_snapshot_preserves_output_after_provider_failure() {
+        super::super::observer_subscriptions::tests::background_exec::exercise_exact_background_snapshot()
+            .await;
+    }
+
+    #[actix_web::test]
     async fn exact_background_stop_reaps_the_command_and_does_not_resume_its_run() {
         super::super::observer_subscriptions::tests::background_exec::exercise_exact_background_stop()
             .await;
