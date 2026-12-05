@@ -64,14 +64,14 @@ public final class BambooClient {
         return json("POST", "/chat", request, mutationHeaders(idempotencyKey));
     }
 
-    public JsonNode execute(String sessionId) throws IOException, InterruptedException {
-        return execute(sessionId, Map.of(), null);
+    public JsonNode resume(String sessionId) throws IOException, InterruptedException {
+        return resume(sessionId, Map.of(), null);
     }
 
-    public JsonNode execute(String sessionId, Map<String, ?> request, String idempotencyKey)
+    public JsonNode resume(String sessionId, Map<String, ?> execution, String idempotencyKey)
             throws IOException, InterruptedException {
-        return json("POST", sessionPath(sessionId) + "/execute",
-                request == null ? Map.of() : request, mutationHeaders(idempotencyKey));
+        return json("POST", "/chat", Map.of("action", "resume", "session_id", validSessionId(sessionId),
+                "execution", execution == null ? Map.of() : execution), mutationHeaders(idempotencyKey));
     }
 
     public JsonNode getSession(String sessionId) throws IOException, InterruptedException {
@@ -86,7 +86,7 @@ public final class BambooClient {
         return json("GET", sessionPath(sessionId) + "/history", null, Map.of());
     }
 
-    /** Opens the subscription before execution. Close it with try-with-resources. */
+    /** Subscribes to session events. Close the stream with try-with-resources. */
     public EventStream events(String sessionId) throws IOException, InterruptedException {
         InputStream body = request("GET", sessionPath(sessionId) + "/events", "text/event-stream", null, Map.of());
         return new EventStream(body);
@@ -101,7 +101,7 @@ public final class BambooClient {
         if (bootstrap.path("server").path("product").asText().equals("bamboo")
                 && bootstrap.path("capabilities").isArray()) {
             for (JsonNode capability : bootstrap.path("capabilities")) {
-                if (capability.asText().equals("http.native_receipt_run.v1")) {
+                if (capability.asText().equals("http.single_chat_turn.v1")) {
                     JsonNode stopped = json("POST", path, null, Map.of("Bamboo-Run-Id", runId));
                     if (!stopped.path("success").equals(JSON.getNodeFactory().booleanNode(true))
                             || !sessionId.equals(stopped.path("session_id").asText())
@@ -119,11 +119,15 @@ public final class BambooClient {
         return value != null && !value.isEmpty();
     }
 
-    private static String sessionPath(String id) {
+    private static String validSessionId(String id) {
         if (!present(id) || id.equals(".") || id.equals("..")) {
             throw new IllegalArgumentException("Invalid Bamboo session ID");
         }
-        return "/sessions/" + URLEncoder.encode(id, StandardCharsets.UTF_8).replace("+", "%20");
+        return id;
+    }
+
+    private static String sessionPath(String id) {
+        return "/sessions/" + URLEncoder.encode(validSessionId(id), StandardCharsets.UTF_8).replace("+", "%20");
     }
 
     private static Map<String, String> mutationHeaders(String key) {

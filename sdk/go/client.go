@@ -25,6 +25,9 @@ type ChatResult struct {
 	MessageID   string          `json:"message_id,omitempty"`
 	IngressSeq  *uint64         `json:"ingress_seq,omitempty"`
 	GoalCommand json.RawMessage `json:"goal_command,omitempty"`
+	RunID       string          `json:"run_id,omitempty"`
+	Sync        json.RawMessage `json:"sync,omitempty"`
+	StartError  json.RawMessage `json:"start_error,omitempty"`
 }
 
 type Execution struct {
@@ -104,20 +107,22 @@ func (c *Client) Bootstrap(ctx context.Context) (Object, error) {
 	return requestJSON[Object](ctx, c, http.MethodGet, "/bootstrap", nil, nil)
 }
 
-// Chat admits a message. Supply session_id in the request to continue an existing session.
+// Chat submits a message and starts or queues its turn. Supply session_id in the request to continue an existing session.
 func (c *Client) Chat(ctx context.Context, request Object, idempotencyKey string) (ChatResult, error) {
 	return requestJSON[ChatResult](ctx, c, http.MethodPost, "/chat", request, mutationHeaders(idempotencyKey))
 }
 
-func (c *Client) Execute(ctx context.Context, id string, request Object, idempotencyKey string) (Execution, error) {
-	path, err := sessionPath(id)
-	if err != nil {
+// Resume continues the saved session without appending a user message.
+func (c *Client) Resume(ctx context.Context, id string, execution Object, idempotencyKey string) (Execution, error) {
+	if err := validateSessionID(id); err != nil {
 		return Execution{}, err
 	}
-	if request == nil {
-		request = Object{}
+	if execution == nil {
+		execution = Object{}
 	}
-	return requestJSON[Execution](ctx, c, http.MethodPost, path+"/execute", request, mutationHeaders(idempotencyKey))
+	return requestJSON[Execution](ctx, c, http.MethodPost, "/chat", Object{
+		"action": "resume", "session_id": id, "execution": execution,
+	}, mutationHeaders(idempotencyKey))
 }
 
 func (c *Client) GetSession(ctx context.Context, id string) (Object, error) {
@@ -173,7 +178,7 @@ func (c *Client) Stop(ctx context.Context, id, runID string) (StopResult, error)
 	capabilities, _ := bootstrap["capabilities"].([]any)
 	if server["product"] == "bamboo" {
 		for _, capability := range capabilities {
-			if capability == "http.native_receipt_run.v1" {
+			if capability == "http.single_chat_turn.v1" {
 				headers := make(http.Header)
 				headers.Set("Bamboo-Run-Id", runID)
 				stopped, err := requestJSON[StopResult](ctx, c, http.MethodPost, path+"/stop", nil, headers)
@@ -187,9 +192,16 @@ func (c *Client) Stop(ctx context.Context, id, runID string) (StopResult, error)
 	return StopResult{}, errors.New("Bamboo server does not advertise exact run cancellation")
 }
 
-func sessionPath(id string) (string, error) {
+func validateSessionID(id string) error {
 	if id == "" || id == "." || id == ".." {
-		return "", errors.New("invalid Bamboo session ID")
+		return errors.New("invalid Bamboo session ID")
+	}
+	return nil
+}
+
+func sessionPath(id string) (string, error) {
+	if err := validateSessionID(id); err != nil {
+		return "", err
 	}
 	return "/sessions/" + url.PathEscape(id), nil
 }

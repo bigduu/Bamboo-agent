@@ -25,13 +25,13 @@ func TestBambooSessionLifecycle(t *testing.T) {
 	}
 	key := fmt.Sprintf("sdk-go-%d", time.Now().UnixNano())
 	marker := "Bamboo SDK Go " + key
-	input := Object{"message": marker}
+	input := Object{"message": marker, "execution": Object{"no_human_approver": false}}
 	chat, err := client.Chat(ctx, input, key)
-	if err != nil || chat.SessionID == "" {
+	if err != nil || chat.SessionID == "" || chat.RunID == "" {
 		t.Fatalf("chat = %#v, %v", chat, err)
 	}
 	id := chat.SessionID
-	if replay, err := client.Chat(ctx, input, key); err != nil || replay.SessionID != id {
+	if replay, err := client.Chat(ctx, input, key); err != nil || !reflect.DeepEqual(replay, chat) {
 		t.Fatalf("chat replay = %#v, %v", replay, err)
 	}
 	detail, err := client.GetSession(ctx, id)
@@ -43,9 +43,11 @@ func TestBambooSessionLifecycle(t *testing.T) {
 
 	for turn := 0; turn < 2; turn++ {
 		if turn > 0 {
-			if _, err := client.Chat(ctx, Object{"session_id": id, "message": marker + " follow-up"}, ""); err != nil {
+			chat, err = client.Chat(ctx, Object{"session_id": id, "message": marker + " follow-up"}, "")
+			if err != nil {
 				t.Fatal(err)
 			}
+			waitForSettledRun(t, ctx, client, id, "completed")
 		}
 		if !t.Run(fmt.Sprintf("turn-%d", turn), func(t *testing.T) {
 			stream, err := client.Events(ctx, id)
@@ -53,18 +55,10 @@ func TestBambooSessionLifecycle(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer stream.Close()
-			executeKey := fmt.Sprintf("%s-%d", key, turn)
-			run, err := client.Execute(ctx, id, nil, executeKey)
-			if err != nil || (turn == 0 && run.RunID == "") {
-				t.Fatalf("execute = %#v, %v", run, err)
-			}
-			switch run.Status {
+			switch chat.Status {
 			case "started", "already_running", "completed":
 			default:
-				t.Fatalf("unexpected execution status %q", run.Status)
-			}
-			if replay, err := client.Execute(ctx, id, nil, executeKey); err != nil || !reflect.DeepEqual(replay, run) {
-				t.Fatalf("execute replay = %#v, %v", replay, err)
+				t.Fatalf("unexpected chat status %q", chat.Status)
 			}
 			var tokens strings.Builder
 			completed := false
@@ -81,13 +75,16 @@ func TestBambooSessionLifecycle(t *testing.T) {
 				}
 				completed = completed || event.Type == "complete"
 			}
-			if !completed || tokens.String() != "Bamboo SDK 你好" {
+			if !completed || (turn == 0 && tokens.String() != "Bamboo SDK 你好") {
 				t.Fatalf("completed = %v, tokens = %q", completed, tokens.String())
 			}
 		}) {
 			return
 		}
 		waitForSettledRun(t, ctx, client, id, "completed")
+	}
+	if settled, err := client.Resume(ctx, id, nil, ""); err != nil || settled.Status != "completed" {
+		t.Fatalf("settled resume = %#v, %v", settled, err)
 	}
 	history, err := client.History(ctx, id)
 	if err != nil {
@@ -117,10 +114,6 @@ func TestBambooSessionLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer stream.Close()
-	_, err = client.Execute(ctx, id, nil, "")
-	if err != nil {
-		t.Fatal(err)
-	}
 	runID := activeRun(t, ctx, client, id)
 	_, err = client.Stop(ctx, id, "stale-run")
 	expectStatus(t, err, 409)

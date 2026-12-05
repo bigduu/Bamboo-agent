@@ -64,8 +64,8 @@ async function serveProvider(req, res) {
         (Array.isArray(user?.content) && user.content.some(part => part.text === "Bamboo SDK hold"))) {
       return;
     }
-    // The first token stays live even if a follow-up activates during chat admission.
-    await delay(350);
+    // First turns exercise live Unicode SSE. Follow-ups complete before the clients subscribe.
+    if (!JSON.stringify(user?.content).includes("follow-up")) await delay(500);
     if (res.destroyed) return;
     const writeFrame = (delta, finish_reason) => res.write("data: " + JSON.stringify({
       id: "sdk-fixture", choices: [{ index: 0, delta, finish_reason }],
@@ -136,7 +136,7 @@ try {
     await delay(100);
   }
   assert.equal(bootstrap?.server?.product, "bamboo", "Bamboo fixture must start");
-  assert.ok(bootstrap.capabilities.includes("http.native_receipt_run.v1"));
+  assert.ok(bootstrap.capabilities.includes("http.single_chat_turn.v1"));
   const cases = [
     ["JavaScript", process.execPath, [join(sdk, "tests/javascript.mjs"), baseUrl]],
     ["Python", process.env.BAMBOO_SDK_TEST_PYTHON || "python3", [join(sdk, "tests/python.py"), baseUrl]],

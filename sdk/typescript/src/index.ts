@@ -18,11 +18,12 @@ export interface MutationOptions extends RequestOptions {
 export interface ChatRequest extends JsonObject {
   message: string;
   session_id?: string;
+  execution?: TurnOptions;
   model?: string;
   provider?: string;
 }
 
-export interface ExecuteRequest extends JsonObject {
+export interface TurnOptions extends JsonObject {
   model?: string;
   provider?: string;
   no_human_approver?: boolean;
@@ -41,6 +42,9 @@ export interface ChatResult extends JsonObject {
   stream_url: string;
   message_id?: string;
   ingress_seq?: number;
+  run_id?: string;
+  sync?: JsonObject;
+  start_error?: { message: string; code?: string; http_status: number };
 }
 
 export interface Execution extends JsonObject {
@@ -149,9 +153,13 @@ function jsonObject(value: unknown): JsonObject {
   return value as JsonObject;
 }
 
-function sessionPath(id: string): string {
+function validSessionId(id: string): string {
   if (!id || id === "." || id === "..") throw new Error("Invalid Bamboo session ID");
-  return `/sessions/${encodeURIComponent(id)}`;
+  return id;
+}
+
+function sessionPath(id: string): string {
+  return `/sessions/${encodeURIComponent(validSessionId(id))}`;
 }
 
 function mutationHeaders(options: MutationOptions): Headers {
@@ -185,8 +193,8 @@ export class BambooClient {
     return this.#post("/chat", request, options);
   }
 
-  execute(id: string, request: ExecuteRequest = {}, options: MutationOptions = {}): Promise<Execution> {
-    return this.#post(`${sessionPath(id)}/execute`, request, options);
+  resume(id: string, execution: TurnOptions = {}, options: MutationOptions = {}): Promise<Execution> {
+    return this.#post("/chat", { action: "resume", session_id: validSessionId(id), execution }, options);
   }
 
   getSession(id: string, options: RequestOptions = {}): Promise<SessionDetail> {
@@ -215,7 +223,7 @@ export class BambooClient {
     const bootstrap = await this.bootstrap(options);
     if (bootstrap.server?.product !== "bamboo" ||
         !Array.isArray(bootstrap.capabilities) ||
-        !bootstrap.capabilities.includes("http.native_receipt_run.v1")) {
+        !bootstrap.capabilities.includes("http.single_chat_turn.v1")) {
       throw new Error("Bamboo server does not advertise exact run cancellation");
     }
     const stopped = await this.#json<StopResult>(path, {

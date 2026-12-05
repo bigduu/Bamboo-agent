@@ -22,9 +22,8 @@ fn default_title_generated() -> bool {
 // across the CLI and TUI front-ends); re-exported here so the rest of the TUI
 // can keep referring to `crate::api::types::{AgentEvent, ChatRequest, …}`.
 pub use bamboo_client_core::{
-    AgentEvent, ChatRequest, ChatResponse, ExecuteRequest, ExecuteResponse, PlanModeState,
-    PlanModeStatus, ReasoningEffort, TaskItem, TaskItemStatus, TaskList, TaskListResponse,
-    TaskProgress, TokenUsage,
+    AgentEvent, ChatRequest, ChatResponse, PlanModeState, PlanModeStatus, ReasoningEffort,
+    TaskItem, TaskItemStatus, TaskList, TaskListResponse, TaskProgress, TokenUsage, TurnOptions,
 };
 
 // ── Command catalog ──

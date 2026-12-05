@@ -14,7 +14,7 @@ const SUP = 'bamboo-default-supervisor';
 const session = (id = 'root', extra = {}) => ({ id, created_at: BIRTH, kind: 'root', parent_session_id: null,
   is_running: false, has_pending_question: false, message_count: 2, title: SECRET, last_run_error: SECRET, ...extra });
 const bootstrap = { schema_version: 1, server: { product: 'bamboo', version: '0.0.0' },
-  api: { name: 'bamboo.agent', canonical_base_path: '/api/v1', min_version: 1, max_version: 1 }, capabilities: ['realtime.stop_control.v1', 'http.native_receipt_run.v1'] };
+  api: { name: 'bamboo.agent', canonical_base_path: '/api/v1', min_version: 1, max_version: 1 }, capabilities: ['realtime.stop_control.v1', 'http.single_chat_turn.v1'] };
 function json(res, value, status = 200, headers = {}) { res.writeHead(status, { 'Content-Type': 'application/json', ...headers }); res.end(JSON.stringify(value)); }
 function apiError(res, status, message = SECRET) { json(res, { error: { type: 'api_error', message } }, status); }
 async function fixture(t, override = () => false) {
@@ -31,9 +31,12 @@ async function fixture(t, override = () => false) {
       if (call.path === '/api/v1/supervisor/default') return json(res, { session_id: SUP, incarnation_id: 'incarnation-1', created: false });
       if (call.path === '/api/v1/sessions' && call.method === 'POST') return json(res, { session: session() }, 201);
       if (call.path === '/api/v1/sessions/root' || call.path === `/api/v1/sessions/${SUP}`) return json(res, { session: session(call.path.split('/').at(-1)) });
-      if (call.path === '/api/v1/chat') return json(res, { session_id: call.body.session_id, message_id: call.body.message_id || 'native-message-1', ingress_seq: 7, status: 'queued', stream_url: '/events/root' });
-      if (call.path.endsWith('/execute')) return json(res, { session_id: call.path.split('/').at(-2), run_id: 'run-1', status: 'started', events_url: '/events/root' }, 202,
-        { 'Bamboo-Input-Id': call.headers['bamboo-input-id'] || '', 'Bamboo-Ingress-Seq': '7', 'Bamboo-Output-Scope': 'activation-receipt', 'Bamboo-Session-Created-At': BIRTH });
+      if (call.path === '/api/v1/chat') {
+        const selected = call.headers['bamboo-output-scope'] === 'activation-receipt';
+        const messageId = call.body.message_id || 'native-message-1';
+        return json(res, { session_id: call.body.session_id, message_id: messageId, ingress_seq: 7, status: 'started', run_id: 'run-1', stream_url: '/events/root' }, 202,
+          selected ? { 'Bamboo-Input-Id': messageId, 'Bamboo-Ingress-Seq': '7', 'Bamboo-Output-Scope': 'activation-receipt', 'Bamboo-Session-Created-At': BIRTH } : {});
+      }
       if (call.path.endsWith('/stop')) return json(res, { session_id: call.path.split('/').at(-2), run_id: call.headers['bamboo-run-id'], success: true });
       return apiError(res, 404);
     } catch { if (!res.destroyed) apiError(res, 500); }
@@ -109,9 +112,9 @@ test('old server that ignores run headers receives no submit/bootstrap/stop POST
   assert.equal(posts(f).length, 0); assert.equal(cancelledSuccessor, false);
 });
 
-test('output route without Actor chat receipt capability cannot admit any mutations', async t => {
+test('legacy route and receipt capability without single Chat cannot admit any mutations', async t => {
   const f = await fixture(t, (c, res) => {
-    if (c.path === '/api/v1/bootstrap') { json(res, { ...bootstrap, capabilities: ['realtime.stop_control.v1'] }); return true; }
+    if (c.path === '/api/v1/bootstrap') { json(res, { ...bootstrap, capabilities: ['realtime.stop_control.v1', 'http.native_receipt_run.v1'] }); return true; }
   });
   const inspection = await cli(f, ['inspect']);
   assert.equal(last(inspection).receipt_run_api_detected, true);
@@ -127,11 +130,13 @@ test('ordinary submission binds original birth and accepted receipt to real run 
   const r = await cli(f, submit(f)); const out = last(r);
   assert.equal(r.code, 0); assert.equal(out.run_id, 'run-1'); assert.equal(out.execution_scope, 'selected_input');
   assert.equal(out.session_created_at, BIRTH); assert.equal(out.message_id, 'native-message-1'); assert.equal(out.event_scope, 'session');
-  const p = posts(f); assert.equal(p.length, 2);
+  const p = posts(f); assert.equal(p.length, 1);
   assert.equal(p[0].body.message, SECRET); assert.equal(p[0].headers['idempotency-key'], 'cli:request-1:chat');
-  assert.equal(p[1].headers['idempotency-key'], 'cli:request-1:execute');
-  assert.equal(p[1].headers['bamboo-session-created-at'], BIRTH); assert.equal(p[1].headers['bamboo-input-id'], 'native-message-1');
-  assert.deepEqual(p[1].body, {}); assert.ok(!Object.hasOwn(out, 'task_id')); privateSafe(r);
+  assert.equal(p[0].headers['bamboo-session-created-at'], BIRTH);
+  assert.equal(p[0].headers['bamboo-output-scope'], 'activation-receipt');
+  assert.equal(p[0].headers['bamboo-input-id'], undefined);
+  assert.equal(p[0].headers['bamboo-ingress-seq'], undefined);
+  assert.ok(!Object.hasOwn(out, 'task_id')); privateSafe(r);
 });
 
 test('ordinary selected input keeps Native chat path instead of referenced legacy ingress', async t => {
@@ -139,11 +144,8 @@ test('ordinary selected input keeps Native chat path instead of referenced legac
   const f = await fixture(t, (c, res) => {
     if (c.path === '/api/v1/chat') {
       referencedIngress = Object.hasOwn(c.body, 'message_id');
-      json(res, { session_id: 'root', message_id: 'native-message', ingress_seq: 9 }); return true;
-    }
-    if (c.path.endsWith('/execute')) {
-      if (referencedIngress) apiError(res, 409, 'Receipt execute requires an ordinary Native Root without a specific wait or legacy ingress');
-      else json(res, { session_id: 'root', run_id: 'native-run', status: 'started' }, 202, {
+      if (referencedIngress) apiError(res, 409);
+      else json(res, { session_id: 'root', run_id: 'native-run', status: 'started', message_id: 'native-message', ingress_seq: 9 }, 202, {
         'Bamboo-Input-Id': 'native-message', 'Bamboo-Ingress-Seq': '9', 'Bamboo-Output-Scope': 'activation-receipt', 'Bamboo-Session-Created-At': BIRTH });
       return true;
     }
@@ -159,47 +161,37 @@ test('Supervisor bootstrap preserves session activation scope and does not fabri
   const f = await fixture(t);
   const r = await cli(f, ['submit', '--supervisor', '--prompt-file', '-'], { input: SECRET });
   assert.equal(r.code, 0); assert.equal(last(r).supervisor_incarnation_id, 'incarnation-1'); assert.equal(last(r).execution_scope, 'session_activation');
-  assert.deepEqual(posts(f).map(c => c.path), ['/api/v1/supervisor/default', '/api/v1/chat', `/api/v1/sessions/${SUP}/execute`]);
+  assert.deepEqual(posts(f).map(c => c.path), ['/api/v1/supervisor/default', '/api/v1/chat']);
   assert.equal(posts(f).at(-1).headers['bamboo-input-id'], undefined);
   privateSafe(r);
 });
 
-test('watched Supervisor admits then subscribes before execute, retaining short output past stale terminal replay', async t => {
-  let pending = false, observer;
+test('watched Supervisor submits once before streaming the acknowledged run', async t => {
   const f = await fixture(t, (c, res) => {
-    if (c.path === '/api/v1/chat') { pending = true; json(res, { session_id: SUP, message_id: 'watch-input', ingress_seq: 1 }); return true; }
-    if (c.path.endsWith('/events')) {
-      res.writeHead(200, { 'Content-Type': 'text/event-stream' }); res.flushHeaders();
-      if (!pending) res.end('data: {"type":"complete"}\n\n');
-      else { observer = res; res.write('data: {"type":"complete"}\n\n'); }
-      return true;
-    }
-    if (c.path.endsWith('/execute')) {
-      assert.ok(observer && !observer.destroyed, 'subscription must be connected before execute');
-      observer.end(`data: {"type":"execution_started","session_id":"${SUP}","run_id":"watch-run"}\n\ndata: {"type":"token","content":"apple and pear"}\n\ndata: {"type":"complete"}\n\n`);
-      json(res, { session_id: SUP, run_id: 'watch-run', status: 'started' }, 202); return true;
-    }
+    if (!c.path.endsWith('/events')) return;
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.end(`data: {"type":"execution_started","session_id":"${SUP}","run_id":"run-1"}\n\ndata: {"type":"token","content":"apple and pear"}\n\ndata: {"type":"complete"}\n\n`);
+    return true;
   });
-  const idle = await cli(f, ['events', '--session-id', SUP]); assert.equal(last(idle).stream_end, 'session_boundary');
   const r = await cli(f, ['submit', '--supervisor', '--prompt-file', f.prompt, '--watch', '--include-output']);
   assert.equal(r.code, 0, r.stdout); assert.equal(r.lines[0].record, 'execution_receipt');
   const seen = r.lines.filter(l => l.event);
   assert.deepEqual(seen.map(l => l.event.type), ['execution_started', 'token', 'complete']);
   assert.equal(seen[1].event.content, 'apple and pear'); assert.equal(seen[1].event.run_id, undefined);
-  assert.ok(seen.every(l => l.event_scope === 'session')); assert.equal(last(r).run_id, 'watch-run');
+  assert.ok(seen.every(l => l.event_scope === 'session')); assert.equal(last(r).run_id, 'run-1');
   assert.equal(last(r).stream_end, 'session_boundary');
+  assert.deepEqual(posts(f).map(c => c.path), ['/api/v1/supervisor/default', '/api/v1/chat']);
 });
 
 for (const successor of [false, true]) test(`already-running Supervisor watch ${successor ? 'ends at a successor generation' : 'observes output without a replayed start'}`, async t => {
-  let observer;
   const f = await fixture(t, (c, res) => {
-    if (c.path.endsWith('/events')) {
-      observer = res; res.writeHead(200, { 'Content-Type': 'text/event-stream' }); res.flushHeaders(); return true;
+    if (c.path === '/api/v1/chat') {
+      json(res, { session_id: SUP, run_id: 'existing-run', status: 'already_running', message_id: 'message', ingress_seq: 4 }); return true;
     }
-    if (c.path.endsWith('/execute')) {
-      assert.ok(observer && !observer.destroyed);
-      observer.end(`data: {"type":"token","content":"ongoing session output"}\n\n${successor ? `data: {"type":"execution_started","session_id":"${SUP}","run_id":"successor"}\n\n` : ''}data: {"type":"complete"}\n\n`);
-      json(res, { session_id: SUP, run_id: 'existing-run', status: 'already_running' }); return true;
+    if (c.path.endsWith('/events')) {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.end(`data: {"type":"token","content":"ongoing session output"}\n\n${successor ? `data: {"type":"execution_started","session_id":"${SUP}","run_id":"successor"}\n\n` : ''}data: {"type":"complete"}\n\n`);
+      return true;
     }
   });
   const r = await cli(f, ['submit', '--supervisor', '--prompt-file', f.prompt, '--watch', '--include-output']);
@@ -210,38 +202,50 @@ for (const successor of [false, true]) test(`already-running Supervisor watch ${
   assert.equal(seen[0].event.content, 'ongoing session output'); assert.equal(seen[0].event.run_id, undefined);
   assert.ok(seen.every(l => l.event_scope === 'session'));
   assert.equal(last(r).stream_end, successor ? 'session_generation_changed' : 'session_boundary');
-  assert.ok(!posts(f).some(c => c.path.endsWith('/stop'))); privateSafe(r);
+  assert.deepEqual(posts(f).map(c => c.path), ['/api/v1/supervisor/default', '/api/v1/chat']); privateSafe(r);
 });
 
-test('denied watch subscription leaves accepted chat visible and never executes', async t => {
+test('denied watch subscription retains the acknowledged run and input', async t => {
   const f = await fixture(t, (c, res) => { if (c.path.endsWith('/events')) { apiError(res, 403); return true; } });
   const r = await cli(f, ['submit', '--supervisor', '--prompt-file', f.prompt, '--watch']);
   assert.equal(r.code, 7); assert.equal(last(r).error.cause_exit_code, 4);
-  assert.equal(last(r).admission.chat, 'accepted'); assert.equal(last(r).admission.execute, 'not_sent');
-  assert.ok(!posts(f).some(c => c.path.endsWith('/execute'))); privateSafe(r);
+  assert.equal(last(r).admission.chat, 'accepted'); assert.equal(last(r).run_id, 'run-1');
+  assert.deepEqual(posts(f).map(c => c.path), ['/api/v1/supervisor/default', '/api/v1/chat']); privateSafe(r);
 });
 
-test('failed execute closes the preconnected observer without any stop fallback', async t => {
-  let closed;
+test('late ordinary subscription uses the birth-fenced exact output, even if session tokens belong to a successor', async t => {
   const f = await fixture(t, (c, res) => {
-    if (c.path.endsWith('/events')) { closed = new Promise(resolve => res.once('close', resolve)); res.writeHead(200, { 'Content-Type': 'text/event-stream' }); res.flushHeaders(); return true; }
-    if (c.path.endsWith('/execute')) { apiError(res, 409); return true; }
+    if (c.path.endsWith('/events')) {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.end(`data: {"type":"token","content":"${SECRET}"}\n\ndata: {"type":"complete"}\n\n`); return true;
+    }
+    if (c.path === '/api/v1/sessions/root/runs/run-1/output') {
+      assert.equal(c.headers['bamboo-session-created-at'], BIRTH);
+      const value = output(); value.output.messages[0].content = 'fast original run'; json(res, value); return true;
+    }
   });
-  const r = await cli(f, ['submit', '--supervisor', '--prompt-file', f.prompt, '--watch']);
-  assert.equal(r.code, 7); assert.equal(last(r).admission.execute, 'rejected');
-  assert.ok(closed); await Promise.race([closed, new Promise((_, reject) => { const timer = setTimeout(() => reject(new Error('observer left open')), 1000); timer.unref(); })]);
-  assert.ok(!posts(f).some(c => c.path.endsWith('/stop'))); privateSafe(r);
+  const r = await cli(f, [...submit(f), '--watch', '--include-output']);
+  assert.equal(r.code, 0); assert.equal(last(r).observation_scope, 'exact_run');
+  assert.equal(last(r).output.messages[0].content, 'fast original run'); privateSafe(r);
 });
 
-test('watch cannot claim output when the acknowledged execution start was never observed', async t => {
-  let observer;
-  const f = await fixture(t, (c, res) => {
-    if (c.path.endsWith('/events')) { observer = res; res.writeHead(200, { 'Content-Type': 'text/event-stream' }); res.flushHeaders(); return true; }
-    if (c.path.endsWith('/execute')) { observer.end(`data: {"type":"token","content":"${SECRET}"}\n\ndata: {"type":"complete"}\n\n`); json(res, { session_id: SUP, run_id: 'unseen-run', status: 'started' }, 202); return true; }
-  });
-  const r = await cli(f, ['submit', '--supervisor', '--prompt-file', f.prompt, '--watch', '--include-output']);
-  assert.equal(r.code, 7); assert.equal(last(r).run_id, 'unseen-run'); assert.equal(last(r).error.code, 'execution_start_not_observed');
-  assert.equal(r.lines[0].record, 'execution_receipt'); privateSafe(r);
+test('late Supervisor subscription recovers only the visible input-scoped history delta', async t => {
+  for (const delta of [true, false]) {
+    const f = await fixture(t, (c, res) => {
+      if (c.path.endsWith('/events')) {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.end(`data: {"type":"token","content":"${SECRET}"}\n\ndata: {"type":"complete"}\n\n`); return true;
+      }
+      if (c.path === `/api/v1/history/${SUP}?since_message_id=bounded`) {
+        json(res, { session_id: SUP, is_delta: delta, messages: [{ id: 'm', role: 'assistant', content: 'fast' }, { id: 'u', role: 'user', content: SECRET }, { id: 'su', role: 'assistant', content: SECRET }] }); return true;
+      }
+    });
+    const r = await cli(f, ['submit', '--supervisor', '--request-id', 'bounded', '--prompt-file', f.prompt, '--watch', '--include-output']);
+    assert.equal(r.code, delta ? 0 : 7);
+    if (delta) { assert.equal(last(r).observation_scope, 'session'); assert.deepEqual(last(r).output.messages, [{id:'m',content:'fast'}]); }
+    else assert.equal(last(r).error.code, 'input_history_unavailable');
+    privateSafe(r);
+  }
 });
 
 test('denied Supervisor bootstrap and child target append no chat', async t => {
@@ -256,7 +260,7 @@ test('new Root creation precedes birth read/chat and leaves created identity vis
   const f = await fixture(t, (c, res) => { if (c.path === '/api/v1/chat') { apiError(res, 409); return true; } });
   const r = await cli(f, ['submit', '--new', '--prompt-file', f.prompt, '--request-id', 'new-1', '--workspace', '/tmp/public-fixture', '--model', 'model', '--provider', 'provider']);
   assert.equal(r.code, 7); assert.equal(last(r).session_id, 'root'); assert.equal(last(r).admission.create, 'accepted');
-  assert.equal(last(r).admission.chat, 'rejected'); assert.equal(last(r).admission.execute, 'not_sent');
+  assert.equal(last(r).admission.chat, 'rejected');
   assert.equal(posts(f)[0].headers['idempotency-key'], 'cli:new-1:create');
   assert.equal(posts(f)[0].body.workspace_path, '/tmp/public-fixture'); assert.equal(posts(f)[0].body.permission_mode, undefined);
 });
@@ -280,13 +284,16 @@ test('existing Root retry can pin its original birth and refuse replacement befo
   assert.equal(accepted.code, 0); assert.equal(last(accepted).run_id, 'run-1');
 });
 
-test('accepted chat + HTTP/auth/server execute rejection stays partial/unknown; no duplicate or rollback', async t => {
+test('admitted but failed startup preserves the input and sanitized HTTP outcome', async t => {
   for (const code of [401, 403, 409, 503]) {
-    const f = await fixture(t, (c, res) => { if (c.path.endsWith('/execute')) { apiError(res, code); return true; } });
+    const f = await fixture(t, (c, res) => {
+      if (c.path !== '/api/v1/chat') return;
+      json(res, { session_id: 'root', message_id:'native-message-1', ingress_seq: 3, status: 'start_failed', start_error: { message: SECRET, http_status: code } }); return true;
+    });
     const r = await cli(f, submit(f)); const out = last(r);
     assert.equal(r.code, 7); assert.equal(out.message_id, 'native-message-1'); assert.equal(out.session_id, 'root');
-    assert.equal(out.admission.chat, 'accepted'); assert.equal(out.admission.execute, code >= 500 ? 'unknown' : 'rejected');
-    assert.equal(out.error.http_status, code); assert.equal(posts(f).length, 2); privateSafe(r);
+    assert.equal(out.admission.chat, 'accepted'); assert.equal(out.error.code, 'turn_start_failed');
+    assert.equal(out.error.http_status, code); assert.equal(posts(f).length, 1); privateSafe(r);
   }
 });
 
@@ -299,13 +306,13 @@ test('lost/invalid chat response reports uncertain admission with stable request
       return true;
     });
     const r = await cli(f, submit(f)); assert.equal(r.code, 7); assert.equal(last(r).request_id, 'request-1');
-    assert.equal(last(r).admission.execute, 'not_sent'); assert.equal(posts(f).length, 1); privateSafe(r);
+    assert.equal(last(r).admission.chat, 'unknown'); assert.equal(posts(f).length, 1); privateSafe(r);
   }
 });
 
-test('selected execute must acknowledge real scope, identity and run; already_running is never adopted', async t => {
+test('selected chat must acknowledge real scope, identity and run; already_running is never adopted', async t => {
   for (const value of [{ session_id: 'other', run_id: 'run-1', status: 'started' }, { session_id: 'root', status: 'started' }, { session_id: 'root', run_id: 'successor', status: 'already_running' }]) {
-    const f = await fixture(t, (c, res) => { if (c.path.endsWith('/execute')) { json(res, value); return true; } });
+    const f = await fixture(t, (c, res) => { if (c.path === '/api/v1/chat') { json(res, { message_id:'msg', ingress_seq: 2, ...value }); return true; } });
     const r = await cli(f, submit(f)); assert.equal(r.code, 7); privateSafe(r);
   }
 });
@@ -521,17 +528,14 @@ test('closed stdout after an accepted execution preserves partial-write exit wit
       observer = res; closed = new Promise(resolve => res.once('close', resolve));
       res.writeHead(200, { 'Content-Type': 'text/event-stream' }); res.flushHeaders(); return true;
     }
-    if (c.path.endsWith('/execute')) {
-      json(res, { session_id: SUP, run_id: 'running-past-closed-pipe', status: 'started' }, 202); return true;
-    }
+
   });
   const r = await cli(f, ['submit', '--supervisor', '--prompt-file', f.prompt, '--watch'], {
     started(child) { child.stdout.destroy(); },
   });
   assert.equal(r.code, 7); assert.equal(r.stderr, '');
-  assert.deepEqual(posts(f).map(c => c.path), ['/api/v1/supervisor/default', '/api/v1/chat', `/api/v1/sessions/${SUP}/execute`]);
-  assert.ok(observer && closed);
-  await closed;
+  assert.deepEqual(posts(f).map(c => c.path), ['/api/v1/supervisor/default', '/api/v1/chat']);
+  if (observer) await closed;
 });
 
 test('closed stdout preserves uncertain chat admission while read-only failure stays transport', async t => {

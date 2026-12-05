@@ -53,22 +53,19 @@ class Smoke {
         BambooClient client = new BambooClient(URI.create(args[0]));
         String marker = "Bamboo SDK Java " + UUID.randomUUID();
         String key = UUID.randomUUID().toString();
-        var input = Map.of("message", marker);
-        String id = client.chat(input, key).path("session_id").asText();
-        require(!id.isEmpty() && client.chat(input, key).path("session_id").asText().equals(id), "Chat replay");
+        var input = Map.of("message", marker, "execution", Map.of("no_human_approver", false));
+        var chat = client.chat(input, key);
+        String id = chat.path("session_id").asText();
+        require(!chat.path("run_id").asText().isEmpty(), "Initial run ID");
+        require(!id.isEmpty() && client.chat(input, key).equals(chat), "Chat replay");
         require(client.getSession(id).path("session").path("id").asText().equals(id), "Session detail");
         expectStatus(404, () -> client.history(UUID.randomUUID().toString()));
 
         for (int turn = 0; turn < 2; turn++) {
-            if (turn > 0) {
-                client.chat(Map.of("session_id", id, "message", marker + " follow-up"));
-            }
+            var run = turn == 0 ? chat : client.chat(Map.of("session_id", id, "message", marker + " follow-up"));
+            require(List.of("started", "already_running", "completed").contains(run.path("status").asText()), "Chat status");
+            if (turn > 0) waitForSettledRun(client, id, "completed");
             try (var events = client.events(id)) {
-                String executeKey = UUID.randomUUID().toString();
-                var run = client.execute(id, Map.of(), executeKey);
-                require(turn > 0 || !run.path("run_id").asText().isEmpty(), "Initial run ID");
-                require(List.of("started", "already_running", "completed").contains(run.path("status").asText()), "Execute status");
-                require(client.execute(id, Map.of(), executeKey).equals(run), "Execute replay");
                 boolean completed = false;
                 StringBuilder reply = new StringBuilder();
                 for (JsonNode event; (event = events.next()) != null; ) {
@@ -77,10 +74,12 @@ class Smoke {
                         case "complete" -> completed = true;
                     }
                 }
-                require(completed && reply.toString().equals("Bamboo SDK 你好"), "Completed Unicode response");
+                require(completed, "Terminal event");
+                if (turn == 0) require(reply.toString().equals("Bamboo SDK 你好"), "Unicode tokens");
             }
             waitForSettledRun(client, id, "completed");
         }
+        require(client.resume(id).path("status").asText().equals("completed"), "Settled resume");
         var inputs = new ArrayList<String>();
         var outputs = new ArrayList<String>();
         for (var message : client.history(id).path("messages")) {
@@ -95,7 +94,6 @@ class Smoke {
 
         client.chat(Map.of("session_id", id, "message", "Bamboo SDK hold"));
         try (var events = client.events(id)) {
-            client.execute(id);
             String runId = activeRun(client, id);
             expectStatus(409, () -> client.stop(id, "stale-run"));
             require(client.stop(id, runId).path("run_id").asText().equals(runId), "Exact stop");

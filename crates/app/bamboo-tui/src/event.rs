@@ -11,7 +11,9 @@ use crate::api::{
     ChatStart, ChatSubmission, LoopChatRecord, PermissionMutationFailure, RespondFailure,
     SessionLoopPreview, SessionMutationFailure, VersionedSession,
 };
-use crate::app::{LoopObservation, OpenedSession, QuestionIdentity, SessionPickerIntent};
+use crate::app::{
+    ChatMessage, LoopObservation, OpenedSession, QuestionIdentity, SessionPickerIntent,
+};
 
 /// Result of a background API call, delivered back to the event loop so the call
 /// never blocks the UI thread. `Err` carries a display string.
@@ -175,13 +177,12 @@ pub enum AppEvent {
         stream_epoch: u64,
         result: Loaded<LoopObservation>,
     },
-    /// The `execute` POST that kicks off a run failed (server down, 4xx/5xx).
-    /// Since no SSE terminal event will ever arrive for a run that never
-    /// started, this is how `chat.streaming` gets unstuck.
-    ExecuteFailed {
+    /// The SSE subscription missed the start of a submitted turn.
+    ChatTurnHistory {
+        context_id: u64,
         session_id: String,
-        turn_id: String,
-        message: String,
+        local_input: String,
+        rows: Vec<ChatMessage>,
     },
     /// The background `stop` POST finished; `Err` still finalizes streaming
     /// locally (see `stop_streaming`) so the operator regains control even if

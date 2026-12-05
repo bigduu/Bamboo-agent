@@ -186,7 +186,7 @@ No delete/prune/force operation or runtime-child GC is invoked by these endpoint
 POST /api/v1/chat
 ```
 
-Create a new chat session or add a message to an existing session.
+Submit a message to a new or existing session and start or join its run.
 
 Supply an optional `Idempotency-Key` header when a client may retry after an
 ambiguous timeout. For 10 minutes, an equivalent retry returns the first
@@ -203,7 +203,8 @@ bounded; omitting the header preserves the normal behavior.
   "model": "claude-sonnet-4-6",
   "system_prompt": "You are a helpful assistant",
   "enhance_prompt": "Additional instructions",
-  "workspace_path": "/path/to/workspace"
+  "workspace_path": "/path/to/workspace",
+  "execution": {"skill_mode": "code", "no_human_approver": false}
 }
 ```
 
@@ -279,28 +280,31 @@ the turn, including interruptions and durable waits. A mode operation that
 would change that mode returns `409 root_chat_mode_pinned` with the input's
 `message_id`. The execution owner's terminal checkpoint releases the pin
 after confirmed Inbox admission and with no remaining wait. If startup fails
-after admission, retry Execute for that turn in its pinned mode.
+after admission, resume the existing session in its pinned mode.
 
-**Response:** `201 Created`
+A successful submission returns the session and stream URL. Actor execution
+reports `started`, `already_running` or `completed` when known. Local JSONL
+execution reports `local_started`. A startup failure after admission returns
+`start_failed` with `start_error.message` and the original input receipt.
 
 ```json
 {
   "session_id": "uuid-string",
-  "stream_url": "/api/v1/events/session-id",
-  "status": "streaming"
+  "stream_url": "/api/v1/events/uuid-string",
+  "status": "started",
+  "run_id": "run-uuid",
+  "message_id": "message-uuid",
+  "ingress_seq": 1
 }
 ```
 
-For accepted native chat input, `message_id` and `ingress_seq` identify the
-admitted message and its inbox order. The serialized inbox envelope requires
-semantic content and has a 256 KiB limit. Attachments retain their original
-content. Once the consumer checkpoints and acknowledges the input, the server
-shows the message in history and emits `MessageAppended`. An active run may
-consume the input before the client calls `execute`.
+For native input, `message_id` and `ingress_seq` identify the admitted message
+and its inbox order. The serialized inbox envelope requires semantic content
+and has a 256 KiB limit. Attachments retain their original content. Once the
+consumer checkpoints and acknowledges the input, it becomes visible in history.
+Subscribe to `stream_url` after submission. A fast reply that completed before
+subscription can be read from session history. [HTTP quickstart](./GETTING_STARTED.md#b-http-server--curl)
 
-For an idle session, connect to the returned SSE URL, then call
-`POST /api/v1/execute/{session_id}`. The [HTTP quickstart](./GETTING_STARTED.md#b-http-server--curl)
-shows the order.
 
 ---
 
@@ -392,43 +396,23 @@ no operation ID, so its terminal result cannot be proven here.
 
 ### Agent Execution
 
-#### Execute Agent
+#### Resume an Existing Session
+
+Use the same Chat endpoint to start pending work in an existing session without
+creating another message. Both message submissions and explicit resumes take
+an optional `execution` object and an optional `Idempotency-Key` header. An
+equivalent retry within the process's replay window returns the original result.
 
 ```http
-POST /api/v1/execute/{session_id}
+POST /api/v1/chat
+Content-Type: application/json
+
+{"action":"resume","session_id":"session-id","execution":{"model":"claude-sonnet-4-6"}}
 ```
 
-Start the agent execution loop for a session.
+The resume response contains `session_id`, `status`, `events_url`, and the
+`run_id` when one is assigned. An already settled session can return `completed`.
 
-`Idempotency-Key` has the same optional 10-minute replay contract as chat. An
-equivalent retry returns the original status, body, and `run_id` without
-starting another run. The canonical nested route
-`POST /api/v1/sessions/{session_id}/execute` shares the same receipt.
-
-**Path Parameters:**
-
-- `session_id` - Session identifier from `/api/v1/chat`
-
-**Request Body:**
-
-```json
-{
-  "model": "claude-sonnet-4-6"
-}
-```
-
-**Response:** `202 Accepted`
-
-```json
-{
-  "session_id": "session-id",
-  "status": "started",
-  "events_url": "/api/v1/events/session-id"
-}
-```
-
-The `model` field is an optional compatibility fallback. Send an empty JSON
-object to use the session's model or the server's configured default.
 
 ---
 
@@ -474,7 +458,7 @@ eventSource.onmessage = (event) => {
   const data = JSON.parse(event.data);
   console.log('Event:', data);
 
-  if (data.type === 'Complete' || data.type === 'Error') {
+  if (data.type === 'complete' || data.type === 'error') {
     eventSource.close();
   }
 };
@@ -962,32 +946,23 @@ curl -X POST http://localhost:9562/api/v1/chat \
   }'
 ```
 
-Response includes `session_id` and `stream_url`.
+The turn starts immediately. The response includes `session_id`, `stream_url`
+and the assigned `run_id` when available.
 
-### 2. Start Agent Execution
-
-```bash
-curl -X POST http://localhost:9562/api/v1/execute/{session_id} \
-  -H "Content-Type: application/json" \
-  -d '{"model": "claude-sonnet-4-6"}'
-```
-
-Response includes `events_url`.
-
-### 3. Subscribe to Events
+### 2. Subscribe to Events
 
 ```javascript
 const eventSource = new EventSource('/api/v1/events/{session_id}');
 eventSource.onmessage = (event) => {
   const data = JSON.parse(event.data);
   console.log(data);
-  if (data.type === 'Complete' || data.type === 'Error') {
+  if (data.type === 'complete' || data.type === 'error') {
     eventSource.close();
   }
 };
 ```
 
-### 4. Handle Interactive Questions (Optional)
+### 3. Handle Interactive Questions (Optional)
 
 If the agent asks a question:
 
@@ -1001,7 +976,7 @@ curl -X POST http://localhost:9562/api/v1/sessions/{session_id}/respond \
   -d '{"response": "Use async/await"}'
 ```
 
-### 5. Stop or Delete (Optional)
+### 4. Stop or Delete (Optional)
 
 ```bash
 # Stop execution

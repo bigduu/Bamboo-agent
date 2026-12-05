@@ -18,7 +18,7 @@ pub(crate) struct ChatSubmission {
 
 #[derive(Debug)]
 pub(crate) struct ChatStart {
-    pub(crate) session_id: String,
+    pub(crate) response: ChatResponse,
     pub(crate) project_id: Option<String>,
 }
 
@@ -521,7 +521,7 @@ impl BambooClient {
             result => result?,
         };
         Ok(ChatStart {
-            session_id: submission.response.session_id,
+            response: submission.response,
             project_id: req.project_id,
         })
     }
@@ -675,48 +675,27 @@ impl BambooClient {
         Ok(resp.json().await?)
     }
 
-    pub async fn execute(
-        &self,
-        session_id: &str,
-        model: Option<&str>,
-        provider: Option<&str>,
-        reasoning_effort: Option<ReasoningEffort>,
-    ) -> Result<ExecuteResponse> {
-        let resp = self
+    pub async fn stop(&self, session_id: &str, run_id: Option<&str>) -> Result<()> {
+        let mut request = self
             .client
-            .post(self.url(&format!("/api/v1/execute/{}", session_id)))
-            .json(&ExecuteRequest {
-                model: model.map(|m| m.to_string()),
-                provider: provider.map(str::to_string),
-                reasoning_effort,
-            })
-            .send()
-            .await?;
-        // Without this check, a non-2xx (server down mid-request, 4xx/5xx, or a
-        // JSON error body that fails to parse as `ExecuteResponse`) surfaces as
-        // an opaque decode error at best — and at worst, if the body happens to
-        // parse, silently pretends the run started. Either way the caller must
-        // be able to tell "the run never started" apart from a real response so
-        // it can stop waiting for SSE events that will never arrive.
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("execute failed ({status}): {}", body.trim());
+            .post(self.url(&format!("/api/v1/stop/{session_id}")));
+        if let Some(run_id) = run_id {
+            request = request.header("Bamboo-Run-Id", run_id);
         }
-        let exec_resp = resp.json().await?;
-        Ok(exec_resp)
-    }
-
-    pub async fn stop(&self, session_id: &str) -> Result<()> {
-        let resp = self
-            .client
-            .post(self.url(&format!("/api/v1/stop/{}", session_id)))
-            .send()
-            .await?;
+        let resp = request.send().await?;
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
             anyhow::bail!("stop failed ({status}): {}", body.trim());
+        }
+        if let Some(run_id) = run_id {
+            let receipt: serde_json::Value = resp.json().await?;
+            anyhow::ensure!(
+                receipt["success"] == true
+                    && receipt["session_id"] == session_id
+                    && receipt["run_id"] == run_id,
+                "Run cancellation was not acknowledged"
+            );
         }
         Ok(())
     }
@@ -858,6 +837,52 @@ impl BambooClient {
         }
         let history: HistoryResponse = resp.json().await?;
         Ok(history)
+    }
+
+    pub(crate) async fn turn_history(
+        &self,
+        session_id: &str,
+        input: Option<&str>,
+        text: &str,
+    ) -> Result<Vec<HistoryMessage>> {
+        let query = match input {
+            Some(id) => ("since_message_id", id),
+            None => ("limit", "100"),
+        };
+        let history: HistoryResponse = self
+            .client
+            .get(self.url(&format!("/api/v1/history/{session_id}")))
+            .query(&[query])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        anyhow::ensure!(history.session_id == session_id, "History session mismatch");
+        let start = if history.is_delta && input.is_some() {
+            0
+        } else {
+            let mut matches = history.messages.iter().enumerate().filter(|(_, message)| {
+                message.role == "user"
+                    && match input {
+                        Some(id) => message.id == id,
+                        None => message.content == text,
+                    }
+            });
+            let Some((index, _)) = matches.next() else {
+                return Ok(Vec::new());
+            };
+            if matches.next().is_some() {
+                return Ok(Vec::new());
+            }
+            index + 1
+        };
+        Ok(history
+            .messages
+            .into_iter()
+            .skip(start)
+            .take_while(|m| m.role != "user")
+            .collect())
     }
 
     /// `GET /api/v1/respond/{session_id}/pending` — the agent's currently
@@ -2460,6 +2485,7 @@ mod tests {
                     session_id: Some("chat".into()),
                     project_id: None,
                     workspace_path: None,
+                    execution: None,
                     model: None,
                     provider: None,
                     reasoning_effort: None,
