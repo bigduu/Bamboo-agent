@@ -873,7 +873,7 @@ pub(crate) fn spawn_local_chat_forwarder(
             Recorded {
                 run_id: String,
                 started_at: String,
-                terminal: AgentEvent,
+                terminal: Box<AgentEvent>,
                 committed: bool,
             },
         }
@@ -887,7 +887,7 @@ pub(crate) fn spawn_local_chat_forwarder(
                 log.turns.last().map(|turn| Source::Recorded {
                     run_id: turn.input.user.id.clone(),
                     started_at: turn.input.user.created_at.to_rfc3339(),
-                    terminal: local_chat::terminal_event(turn.outcome.as_ref()),
+                    terminal: Box::new(local_chat::terminal_event(turn.outcome.as_ref())),
                     committed: turn.outcome.is_some()
                         && persistence == local_chat::Persistence::Saved,
                 })
@@ -914,7 +914,7 @@ pub(crate) fn spawn_local_chat_forwarder(
                         terminal,
                         committed,
                         ..
-                    } => (terminal, committed),
+                    } => (*terminal, committed),
                     Source::Live(run) => {
                         let mut progress = run.progress.subscribe();
                         let mut text_offset = 0;
