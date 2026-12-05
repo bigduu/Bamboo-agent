@@ -337,6 +337,13 @@ pub(crate) fn is_ingress(req: &HttpRequest) -> bool {
         .is_some_and(|access| req.app_config().local_addr() == access.ingress)
 }
 
+/// The running, protected Serve origin, also visible on the desktop listener.
+pub(crate) fn active_origin(req: &HttpRequest) -> Option<String> {
+    let access = req.app_data::<web::Data<TailscaleAccess>>()?;
+    let active = access.active.read().ok()?;
+    active.as_ref().map(|(share, _)| share.origin())
+}
+
 pub(crate) fn client_ip(req: &HttpRequest) -> Option<std::net::IpAddr> {
     if !is_ingress(req) {
         return None;

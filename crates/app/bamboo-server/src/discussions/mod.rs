@@ -13,6 +13,7 @@ use uuid::Uuid;
 use crate::error::AppError;
 
 mod delivery;
+pub(crate) mod guests;
 pub(crate) mod http;
 mod store;
 #[cfg(test)]
@@ -51,6 +52,8 @@ pub(super) struct Member {
     pub id: Uuid,
     pub name: String,
     pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    guest_kind: Option<AuthorKind>,
 }
 
 impl Member {
@@ -78,6 +81,8 @@ pub(super) struct Settings {
 pub(super) struct Group {
     name: String,
     messages: Vec<Message>,
+    #[serde(default)]
+    guests: guests::Guests,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -199,6 +204,86 @@ pub(super) struct Page {
     last_sequence: u64,
 }
 
+impl Group {
+    fn page(&self, group_id: Uuid, members: Vec<Member>, after: Option<u64>) -> Page {
+        let last = self.messages.len();
+        let start = after.map_or(last.saturating_sub(MAX_PAGE), |after| {
+            usize::try_from(after).unwrap_or(usize::MAX).min(last)
+        });
+        Page {
+            group_id,
+            title: self.name.clone(),
+            members,
+            messages: self
+                .messages
+                .iter()
+                .skip(start)
+                .take(MAX_PAGE)
+                .cloned()
+                .collect(),
+            last_sequence: last as u64,
+        }
+    }
+}
+
+impl store::State {
+    fn group_members<'a>(
+        &'a self,
+        room: Uuid,
+        group: &'a Group,
+    ) -> impl Iterator<Item = &'a Member> {
+        self.group_bindings(room)
+            .map(|binding| &binding.member)
+            .chain(group.guests.members())
+    }
+
+    fn publish(
+        &mut self,
+        room: Uuid,
+        author: Member,
+        kind: AuthorKind,
+        post: &Post,
+    ) -> Result<Message> {
+        let group = self.groups.get(&room).ok_or_else(binding_unavailable)?;
+        if let Some(message) = group.messages.iter().find(|message| {
+            message.author.id == author.id && message.post.operation_id == post.operation_id
+        }) {
+            if &message.post == post && message.kind == kind {
+                return Ok(message.clone());
+            }
+            return Err(invalid(
+                "An operation ID is already bound to a different message",
+            ));
+        }
+        let recipient = post
+            .mention
+            .map(|id| {
+                self.group_members(room, group)
+                    .find(|member| {
+                        member.id == id && (kind == AuthorKind::Human || id != author.id)
+                    })
+                    .cloned()
+                    .ok_or_else(|| invalid("Select a recipient in this discussion"))
+            })
+            .transpose()?;
+        let group = self.groups.get_mut(&room).ok_or_else(binding_unavailable)?;
+        if group.messages.len() >= MAX_MESSAGES {
+            return Err(invalid("This discussion has reached its message limit"));
+        }
+        let message = Message {
+            sequence: group.messages.len() as u64 + 1,
+            created_at: Utc::now(),
+            author,
+            kind,
+            post: post.clone(),
+            mention_name: recipient.as_ref().map(|member| member.name.clone()),
+            mention_role: recipient.map(|member| member.role),
+        };
+        group.messages.push(message.clone());
+        Ok(message)
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Discussions {
     store: store::Store,
@@ -251,6 +336,7 @@ impl Discussions {
             id: Uuid::new_v4(),
             name: settings.name.trim().into(),
             role: settings.role.trim().into(),
+            guest_kind: None,
         };
         member.validate()?;
         let session = self.root(&settings.session_id).await?;
@@ -290,6 +376,7 @@ impl Discussions {
                     Group {
                         name: title.clone(),
                         messages: Vec::new(),
+                        guests: guests::Guests::default(),
                     },
                 );
                 state.bindings.insert(id, proposed.clone());
@@ -315,7 +402,7 @@ impl Discussions {
                         "This Session already has a member in this discussion",
                     ));
                 }
-                if state.group_bindings(id).count() >= MAX_MEMBERS {
+                if state.group_members(id, group).count() >= MAX_MEMBERS {
                     return Err(invalid("This discussion is full"));
                 }
                 let mut binding = proposed.clone();
@@ -388,30 +475,14 @@ impl Discussions {
                     .groups
                     .get(&group_id)
                     .ok_or_else(binding_unavailable)?;
-                let members: Vec<_> = state
+                if !state
                     .group_bindings(group_id)
-                    .map(|binding| binding.member.clone())
-                    .collect();
-                if !members.iter().any(|member| member.id == member_id) {
+                    .any(|binding| binding.member.id == member_id)
+                {
                     return Err(binding_unavailable());
                 }
-                let last = group.messages.len();
-                let start = after.map_or(last.saturating_sub(MAX_PAGE), |after| {
-                    usize::try_from(after).unwrap_or(usize::MAX).min(last)
-                });
-                Ok(Page {
-                    group_id,
-                    title: group.name.clone(),
-                    members,
-                    messages: group
-                        .messages
-                        .iter()
-                        .skip(start)
-                        .take(MAX_PAGE)
-                        .cloned()
-                        .collect(),
-                    last_sequence: last as u64,
-                })
+                let members = state.group_members(group_id, group).cloned().collect();
+                Ok(group.page(group_id, members, after))
             })
             .await
     }
@@ -420,7 +491,6 @@ impl Discussions {
         post.validate()?;
         let group_id = binding.group_id;
         let member_id = binding.member.id;
-        let created_at = Utc::now();
         self.store
             .update(move |state| {
                 let author = state
@@ -428,46 +498,7 @@ impl Discussions {
                     .find(|binding| binding.member.id == member_id)
                     .map(|binding| binding.member.clone())
                     .ok_or_else(binding_unavailable)?;
-                let recipient = post.mention.and_then(|id| {
-                    state
-                        .group_bindings(group_id)
-                        .find(|binding| {
-                            binding.member.id == id
-                                && (kind == AuthorKind::Human || id != member_id)
-                        })
-                        .map(|binding| binding.member.clone())
-                });
-                let group = state
-                    .groups
-                    .get_mut(&group_id)
-                    .ok_or_else(binding_unavailable)?;
-                if let Some(message) = group.messages.iter().find(|message| {
-                    message.author.id == member_id && message.post.operation_id == post.operation_id
-                }) {
-                    if message.post == post && message.kind == kind {
-                        return Ok(message.clone());
-                    }
-                    return Err(invalid(
-                        "An operation ID is already bound to a different message",
-                    ));
-                }
-                if post.mention.is_some() && recipient.is_none() {
-                    return Err(invalid("Select a recipient in this discussion"));
-                }
-                if group.messages.len() >= MAX_MESSAGES {
-                    return Err(invalid("This discussion has reached its message limit"));
-                }
-                let message = Message {
-                    sequence: group.messages.len() as u64 + 1,
-                    created_at,
-                    author,
-                    kind,
-                    post: post.clone(),
-                    mention_name: recipient.as_ref().map(|member| member.name.clone()),
-                    mention_role: recipient.map(|member| member.role),
-                };
-                group.messages.push(message.clone());
-                Ok(message)
+                state.publish(group_id, author, kind, &post)
             })
             .await
     }

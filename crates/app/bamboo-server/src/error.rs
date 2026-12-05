@@ -41,6 +41,9 @@ pub enum AppError {
     #[error("Forbidden: {0}")]
     Forbidden(String),
 
+    #[error("Too many requests: {0}")]
+    RateLimited(String),
+
     #[error("Tool '{0}' not found")]
     ToolNotFound(String),
 
@@ -151,6 +154,7 @@ impl ResponseError for AppError {
             AppError::BadRequest(_) => StatusCode::BAD_REQUEST,
             AppError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             AppError::Forbidden(_) => StatusCode::FORBIDDEN,
+            AppError::RateLimited(_) => StatusCode::TOO_MANY_REQUESTS,
             AppError::ToolNotFound(_) => StatusCode::NOT_FOUND,
             AppError::ToolExecutionError(_) => StatusCode::BAD_REQUEST,
             AppError::ToolApprovalRequired(_) => StatusCode::FORBIDDEN,

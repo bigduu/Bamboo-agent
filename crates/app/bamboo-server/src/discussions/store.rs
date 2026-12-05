@@ -1,10 +1,13 @@
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::Path;
+use std::sync::Arc;
 
+use crate::error::AppError;
 use bamboo_config::config_store::AtomicFileStore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 use super::{internal, Binding, Group, Result};
@@ -35,7 +38,12 @@ impl State {
 }
 
 #[derive(Clone)]
-pub(super) struct Store(AtomicFileStore);
+pub(super) struct Store {
+    file: AtomicFileStore,
+    guest_budget: Arc<Semaphore>,
+    // The blocking disk operation owns this admission even if its HTTP waiter disconnects.
+    _guest_admission: Option<Arc<OwnedSemaphorePermit>>,
+}
 
 fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
@@ -43,11 +51,26 @@ fn digest(bytes: &[u8]) -> String {
 
 impl Store {
     pub fn new(home: &Path) -> Self {
-        Self(AtomicFileStore::new(home.join("discussions-v1.json")).sensitive(true))
+        Self {
+            file: AtomicFileStore::new(home.join("discussions-v1.json")).sensitive(true),
+            guest_budget: Arc::new(Semaphore::new(2)),
+            _guest_admission: None,
+        }
+    }
+
+    pub fn for_guest(&self) -> Result<Self> {
+        let permit = self
+            .guest_budget
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| AppError::RateLimited("Discussion guest service is busy".into()))?;
+        let mut store = self.clone();
+        store._guest_admission = Some(Arc::new(permit));
+        Ok(store)
     }
 
     fn load(&self) -> Result<(Vec<u8>, State)> {
-        match std::fs::read(self.0.path()) {
+        match std::fs::read(self.file.path()) {
             Ok(bytes) => {
                 let state = serde_json::from_slice(&bytes).map_err(internal)?;
                 Ok((bytes, state))
@@ -81,7 +104,7 @@ impl Store {
                 let bytes = serde_json::to_vec(&state).map_err(internal)?;
                 if bytes == previous
                     || store
-                        .0
+                        .file
                         .write_bytes_if_hash(&digest(&previous), &bytes)
                         .map_err(internal)?
                 {
