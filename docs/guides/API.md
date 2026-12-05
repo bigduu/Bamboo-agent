@@ -486,6 +486,22 @@ eventSource.onmessage = (event) => {
 
 ### Session Management
 
+#### List Sessions by Project or Category
+
+Servers that advertise `sessions.project_category_list.v1` in bootstrap and
+the list's `features` accept these optional filters on `GET /api/v1/sessions`.
+
+- `project_id` selects Sessions with that recorded Project ID. It combines
+  with `kind` and `root_session_id`.
+- `category` selects Roots with the exact name after trimming. Names preserve
+  case and can contain literal values such as `*` and `__new__`.
+- `uncategorized=true` selects Roots with no assigned category.
+
+Category filters require `project_id`. Passing both `category` and
+`uncategorized=true`, or an invalid category name, returns HTTP 400.
+The server computes `total`, `offset` and `next_offset` over the matching list
+in its existing newest-first order.
+
 #### Manual Session Categories
 
 `GET /api/v1/bootstrap` advertises `sessions.manual_categories.v1`.
