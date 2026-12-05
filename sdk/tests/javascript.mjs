@@ -82,3 +82,12 @@ try {
   await events.close();
 }
 await waitForSettledRun("cancelled");
+
+if (process.env.BAMBOO_SDK_QUEUED_FIXTURE) {
+  const probe = new BambooClient({ baseUrl: process.env.BAMBOO_SDK_QUEUED_FIXTURE });
+  const queued = await probe.chat({ message: "javascript" }, options);
+  assert.equal(queued.status, "queued"); assert.equal(queued.run_id, undefined);
+  for (const expected of [undefined, undefined, undefined, undefined, "queued answer"]) {
+    assert.equal(await probe.replyTo(queued.session_id, queued.message_id, options), expected);
+  }
+}

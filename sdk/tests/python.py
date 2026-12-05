@@ -1,3 +1,4 @@
+import os
 import sys
 from time import sleep
 from uuid import uuid4
@@ -83,3 +84,10 @@ with client.events(session_id) as events:
     expect_status(lambda: client.stop(session_id, "stale-run"), 409)
     assert client.stop(session_id, run_id)["run_id"] == run_id
 wait_for_settled_run(client, session_id, "cancelled")
+
+if fixture_url := os.environ.get("BAMBOO_SDK_QUEUED_FIXTURE"):
+    probe = BambooClient(fixture_url)
+    queued = probe.chat({"message": "python"})
+    assert queued["status"] == "queued" and not queued.get("run_id")
+    for expected in [None, None, None, None, "queued answer"]:
+        assert probe.reply_to(queued["session_id"], queued["message_id"]) == expected

@@ -137,6 +137,28 @@ func TestBambooSessionLifecycle(t *testing.T) {
 	waitForSettledRun(t, ctx, client, id, "cancelled")
 }
 
+func TestQueuedReplyCursor(t *testing.T) {
+	endpoint := os.Getenv("BAMBOO_SDK_QUEUED_FIXTURE")
+	if endpoint == "" {
+		t.Skip("run with the SDK smoke fixture")
+	}
+	client, err := NewClient(endpoint, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	queued, err := client.Chat(ctx, Object{"message": "go"}, "")
+	if err != nil || queued.Status != ChatQueued || queued.RunID != "" {
+		t.Fatalf("queued = %#v, %v", queued, err)
+	}
+	for _, want := range []string{"", "", "", "", "queued answer"} {
+		if got, err := client.ReplyTo(ctx, queued.SessionID, queued.MessageID); err != nil || got != want {
+			t.Fatalf("queued reply = %q, %v; want %q", got, err, want)
+		}
+	}
+}
+
 func waitForReply(t *testing.T, ctx context.Context, client *Client, session, input string) string {
 	t.Helper()
 	for attempt := 0; attempt < 60; attempt++ {
