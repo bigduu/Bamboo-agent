@@ -146,7 +146,7 @@ async fn single_chat_starts_actor_and_replays_only_the_original_input() {
     assert!(
         matches!(
             follow["status"].as_str(),
-            Some("started" | "already_running")
+            Some("started" | "already_running" | "queued")
         ),
         "{follow}"
     );

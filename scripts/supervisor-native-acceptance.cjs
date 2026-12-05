@@ -445,7 +445,9 @@ async function runCase(c, fixtureId, request, signal, injectedProvider = 'no_aut
     const submit = async (id, message) => {
       const r = await api('/chat', { session_id: id, message });
       requireFact((r.status === 202 || r.status === 200) && r.body.session_id === id, 'chat_admission_failed');
-      requireFact(['started', 'already_running'].includes(r.body.status) && r.body.run_id, 'chat_start_failed');
+      const running = ['started', 'already_running'].includes(r.body.status) && r.body.run_id;
+      const queued = ['queued', 'already_running'].includes(r.body.status) && r.body.message_id && r.body.ingress_seq > 0;
+      requireFact(running || queued, 'chat_start_failed');
       return true;
     };
     if (c.mode === 'standard') {
@@ -471,7 +473,7 @@ async function runCase(c, fixtureId, request, signal, injectedProvider = 'no_aut
         && flow.requests === 0, 'standard_refusal_had_side_effects');
     }
     await submit(SUPERVISOR, flow.markers.supervisor);
-    const finalSupervisor = await waitFor(async () => { const s = await detail(SUPERVISOR); return settled(s) && s; });
+    const finalSupervisor = await waitFor(async () => { const s = await detail(SUPERVISOR); return flow.rootId && settled(s) && s; });
     requireFact(finalSupervisor.last_run_status === 'completed' && flow.rootId, 'supervisor_did_not_complete');
     const root = await detail(flow.rootId), children = (await list()).filter(s => s.parent_session_id === root.id);
     requireFact(children.length === 1, 'exactly_one_canonical_child_required');

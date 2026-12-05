@@ -20,10 +20,16 @@ pub(super) fn completed_response(
     session_id: &str,
     sync: ExecuteSyncInfo,
 ) -> HttpResponse {
+    // Another owner may have taken the new input before our startup decision.
+    // A no-work decision here proves neither completion nor output for that input.
+    let status = match origin {
+        ExecuteOrigin::Chat(chat) if chat.message_id.is_some() && !sync.need_sync => "queued",
+        _ => "completed",
+    };
     reply(
         origin,
         StatusCode::OK,
-        execute_response_payload(session_id, "completed", Some(sync), None),
+        execute_response_payload(session_id, status, Some(sync), None),
     )
 }
 

@@ -207,7 +207,8 @@ async function mockHost(t, mode, options = {}) {
       const s = sessions.get(body.session_id);
       s.message_count++;
       s.is_running = true;
-      send(202, { status: 'started', session_id: s.id, run_id: 'synthetic-run', message_id: randomUUID(), ingress_seq: s.message_count });
+      send(options.queuedReceipt ? 200 : 202, { ...(options.queuedReceipt ? { status: 'queued' } : { status: 'started', run_id: 'synthetic-run' }),
+        session_id: s.id, message_id: randomUUID(), ingress_seq: s.message_count });
       (s.id === sup.id ? driveSupervisor() : driveOrdinary()).catch(e => {
         errors.push(e); Object.assign(s, { is_running: false, last_run_status: 'failed' });
       });
@@ -226,7 +227,7 @@ async function mockHost(t, mode, options = {}) {
   return { case: modeCase, fixtureId, calls, errors, sessions };
 }
 test('FRAMEWORK HTTP: both modes create one Root, replay one input, share Child workspace, observe notification and deny ordinary control', { timeout: 10000 }, async t => {
-  const id = randomUUID(), a = await mockHost(t, 'standard', { fixtureId: id }), b = await mockHost(t, 'ultra', { fixtureId: id });
+  const id = randomUUID(), a = await mockHost(t, 'standard', { fixtureId: id }), b = await mockHost(t, 'ultra', { fixtureId: id, queuedReceipt: true });
   const result = await d.runSuite({ fixture_id: id, cases: [a.case, b.case] });
   assert.equal(result.status, 'PASS'); assert.deepEqual(result.cases.map(c => c.provider_requests), [11, 11]);
   assert.equal(result.evidence_kind, undefined, 'internal synthetic transport must never certify a native binary');
