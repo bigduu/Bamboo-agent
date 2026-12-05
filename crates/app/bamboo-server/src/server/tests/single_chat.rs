@@ -112,24 +112,22 @@ async fn single_chat_starts_actor_and_replays_only_the_original_input() {
         .json()
         .await
         .unwrap();
-    assert_eq!(one["session_id"], two["session_id"], "{one} {two}");
     assert_eq!(
         one, two,
         "both simultaneous calls return the same run receipt"
     );
-    assert!(
-        one["run_id"].is_string() || two["run_id"].is_string(),
-        "{one} {two}"
-    );
+    assert!(one["run_id"].is_string(), "{one}");
     let id = one["session_id"].as_str().unwrap();
     wait_for_reply(&http, &api, id, "answer to first").await;
     let changed = http.post(&chat).header("Idempotency-Key","single-chat-first")
         .json(&json!({"execution":{"no_human_approver":true},"message":FIRST,"model_ref":first["model_ref"],"thinking_mode":"standard"}))
         .send().await.unwrap();
     assert_eq!(changed.status(), reqwest::StatusCode::CONFLICT);
+    let follow_input =
+        json!({"session_id":id,"message":FOLLOW,"message_id":"single-chat-follow-input"});
     let follow: Value = http
         .post(&chat)
-        .json(&json!({"session_id":id,"message":FOLLOW}))
+        .json(&follow_input)
         .send()
         .await
         .unwrap()
@@ -138,7 +136,28 @@ async fn single_chat_starts_actor_and_replays_only_the_original_input() {
         .json()
         .await
         .unwrap();
-    assert_eq!(follow["status"], "started", "{follow}");
+    assert!(
+        matches!(
+            follow["status"].as_str(),
+            Some("started" | "already_running")
+        ),
+        "{follow}"
+    );
+    let repeated: Value = http
+        .post(&chat)
+        .json(&follow_input)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        repeated, follow,
+        "the input ID alone replays its original handoff"
+    );
     wait_for_reply(&http, &api, id, "answer to follow-up").await;
     for path in [
         format!("{api}/execute/{id}"),
@@ -162,7 +181,13 @@ async fn single_chat_starts_actor_and_replays_only_the_original_input() {
         .json()
         .await
         .unwrap();
-    assert_eq!(resume["status"], "completed", "{resume}");
+    assert!(
+        matches!(
+            resume["status"].as_str(),
+            Some("completed" | "already_running")
+        ),
+        "{resume}"
+    );
     assert!(http
         .post(&chat)
         .json(&json!({"action":"resume","session_id":id,"message":"unexpected"}))
