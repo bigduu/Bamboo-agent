@@ -60,7 +60,9 @@ async fn stop_server(
 #[actix_web::test]
 async fn local_chat_starts_streams_and_accepts_followups_while_disk_is_locked() {
     use actix_web::HttpServer;
+    use bamboo_domain::FinalReplyTurnStats;
     use bamboo_storage::local_chat::{self, Position, Store};
+    use chrono::Utc;
     use std::sync::Mutex;
     use tokio_tungstenite::connect_async;
 
@@ -86,6 +88,12 @@ async fn local_chat_starts_streams_and_accepts_followups_while_disk_is_locked() 
                             "data: {}\n\n", json!({"id":"fixture","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"content":reply}}]})
                         )));
                         release.notified().await;
+                        yield Ok(web::Bytes::from(format!(
+                            "data: {}\n\n", json!({
+                                "id":"fixture","model":"gpt-4.1-mini","choices":[],
+                                "usage":{"prompt_tokens":turn * 7,"completion_tokens":turn * 3,"total_tokens":turn * 10}
+                            })
+                        )));
                         yield Ok(web::Bytes::from_static(b"data: [DONE]\n\n"));
                     };
                     HttpResponse::Ok().content_type("text/event-stream").streaming(frames)
@@ -111,24 +119,30 @@ async fn local_chat_starts_streams_and_accepts_followups_while_disk_is_locked() 
         .to_string(),
     )
     .unwrap();
-    let state = web::Data::new(AppState::new(home.path().to_path_buf()).await.unwrap());
-    let (listener, port) = test_listener();
-    let host = build_h1_server(
-        {
-            let state = state.clone();
-            move || {
-                App::new()
-                    .app_data(state.clone())
-                    .configure(configure_routes)
-            }
-        },
-        vec![listener],
-        1,
-        None,
-    )
-    .unwrap();
-    let host_handle = host.handle();
-    let host_join = tokio::spawn(host);
+    let start_host = || async {
+        let state = AppState::new(home.path().to_path_buf())
+            .await
+            .unwrap()
+            .into_http_data();
+        let (listener, port) = test_listener();
+        let host = build_h1_server(
+            {
+                let state = state.clone();
+                move || {
+                    App::new()
+                        .app_data(state.clone())
+                        .configure(configure_routes)
+                }
+            },
+            vec![listener],
+            1,
+            None,
+        )
+        .unwrap();
+        let handle = host.handle();
+        (state, port, handle, tokio::spawn(host))
+    };
+    let (state, port, host_handle, host_join) = start_host().await;
     let http = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(10))
@@ -148,7 +162,9 @@ async fn local_chat_starts_streams_and_accepts_followups_while_disk_is_locked() 
     let log = home.path().join("local-chats").join(format!("{id}.jsonl"));
     let history = format!("{api}/sessions/{id}/history");
     let mut user_ids = Vec::new();
-    for turn in 1..=2 {
+    let mut messages_before_save = Vec::new();
+    for turn in 1..=3 {
+        let cancelled = turn == 3;
         let message_id = if turn == 1 {
             first_message_id
         } else {
@@ -227,7 +243,36 @@ async fn local_chat_starts_streams_and_accepts_followups_while_disk_is_locked() 
             .await
             .unwrap();
         assert_eq!(pending_question["has_pending_question"], false);
-        release.notify_one();
+        let pending: Value = http
+            .get(&history)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let pending = pending["messages"].as_array().unwrap();
+        assert_eq!(pending.len(), turn * 2 - 1);
+        let pending_user = pending.last().unwrap();
+        assert_eq!(pending_user["id"], message_id);
+        assert!(pending_user["metadata"]["turn_stats"].is_null());
+
+        let finish_started_at = Utc::now();
+        let expected_event = if cancelled {
+            http.post(format!("{api}/sessions/{id}/stop"))
+                .header("Bamboo-Run-Id", &message_id)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            "cancelled"
+        } else {
+            release.notify_one();
+            "complete"
+        };
         let terminal = tokio::time::timeout(Duration::from_secs(5), async {
             while let Some(frame) = socket.next().await {
                 let frame: Value = serde_json::from_str(frame.unwrap().to_text().unwrap()).unwrap();
@@ -235,7 +280,7 @@ async fn local_chat_starts_streams_and_accepts_followups_while_disk_is_locked() 
                 if frame["control"]["type"] == "terminal" {
                     return false;
                 }
-                if frame["event"]["type"] == "complete" {
+                if frame["event"]["type"] == expected_event {
                     return true;
                 }
             }
@@ -258,16 +303,37 @@ async fn local_chat_starts_streams_and_accepts_followups_while_disk_is_locked() 
             "pending" | "retrying"
         ));
         let body: Value = response.json().await.unwrap();
-        assert_eq!(body["messages"].as_array().unwrap().len(), turn * 2);
-        assert_eq!(
-            body["messages"][turn * 2 - 1]["content"],
-            format!("reply-{turn}")
-        );
+        messages_before_save = body["messages"].as_array().unwrap().clone();
+        if cancelled {
+            assert_eq!(messages_before_save, *pending);
+        } else {
+            assert_eq!(messages_before_save.len(), turn * 2);
+            let reply = messages_before_save.last().unwrap();
+            assert_eq!(reply["content"], format!("reply-{turn}"));
+            assert_eq!(reply["phase"], "final_answer");
+            assert_ne!(reply["id"], message_id);
+            assert!(reply["id"].as_str().is_some_and(|id| !id.is_empty()));
+            let stats: FinalReplyTurnStats = serde_json::from_value(
+                reply["metadata"][FinalReplyTurnStats::METADATA_KEY].clone(),
+            )
+            .expect("the accepted final reply has turn stats");
+            assert_eq!(stats.total_tokens, turn as u64 * 10);
+            assert!(stats.completed_at >= finish_started_at);
+            assert!(stats.completed_at <= Utc::now());
+        }
         assert_eq!(std::fs::metadata(&log).unwrap().len(), 0);
         assert!(state.session_store.get_index_entry(&id).await.is_none());
         assert!(!state.agent_runners.read().await.contains_key(&id));
         socket.close(None).await.unwrap();
     }
+    let first_reply = &messages_before_save[1];
+    let second_reply = &messages_before_save[3];
+    assert_ne!(first_reply["id"], second_reply["id"]);
+    assert_ne!(
+        first_reply["metadata"]["turn_stats"]["completed_at"],
+        second_reply["metadata"]["turn_stats"]["completed_at"],
+    );
+    assert_full_and_paged_local_chat_history(&http, &history, &messages_before_save).await;
     let sessions: Value = http
         .get(format!("{api}/sessions"))
         .send()
@@ -282,7 +348,7 @@ async fn local_chat_starts_streams_and_accepts_followups_while_disk_is_locked() 
         .as_array()
         .unwrap()
         .iter()
-        .any(|entry| entry["id"] == id && entry["message_count"] == 4));
+        .any(|entry| entry["id"] == id && entry["message_count"] == 5));
     let last_run = state.local_chats.live(&id).unwrap();
     drop(disk_lock);
     tokio::time::timeout(Duration::from_secs(8), async {
@@ -301,13 +367,14 @@ async fn local_chat_starts_streams_and_accepts_followups_while_disk_is_locked() 
         }
     })
     .await
-    .expect("background writes save both turns after the disk is unlocked");
+    .expect("background writes save the completed turns and cancellation after unlock");
+    assert_full_and_paged_local_chat_history(&http, &history, &messages_before_save).await;
     let records: Vec<Value> = std::fs::read_to_string(&log)
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(records.len(), 4);
+    assert_eq!(records.len(), user_ids.len() * 2);
     for (index, message_id) in user_ids.iter().enumerate() {
         let accepted = &records[index * 2];
         let finished = &records[index * 2 + 1];
@@ -319,10 +386,21 @@ async fn local_chat_starts_streams_and_accepts_followups_while_disk_is_locked() 
         );
         assert_eq!(finished["seq"], index * 2 + 2);
         assert_eq!(finished["message_id"], *message_id);
+        if let Some(reply) = messages_before_save.get(index * 2 + 1) {
+            assert_eq!(finished["outcome"]["assistant"], *reply);
+            let stats = &reply["metadata"][FinalReplyTurnStats::METADATA_KEY];
+            assert_eq!(finished["at"], stats["completed_at"]);
+            assert_eq!(
+                finished["outcome"]["usage"]["total_tokens"],
+                stats["total_tokens"],
+            );
+        } else {
+            assert_eq!(finished["outcome"], json!({"status":"cancelled"}));
+        }
     }
     assert!(last_run.progress.borrow().committed);
     let requests = captured.lock().unwrap();
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 3);
     assert!(requests
         .iter()
         .all(|request| request["max_completion_tokens"] == 512 || request["max_tokens"] == 512));
@@ -338,7 +416,54 @@ async fn local_chat_starts_streams_and_accepts_followups_while_disk_is_locked() 
     }));
     drop(requests);
     stop_server(host_handle, host_join).await;
+    state.shutdown().await;
+    drop(state);
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while store.claim_host().is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the first host releases the saved journal");
+    let (state, port, host_handle, host_join) = start_host().await;
+    let history = format!("http://127.0.0.1:{port}/api/v1/sessions/{id}/history");
+    assert_full_and_paged_local_chat_history(&http, &history, &messages_before_save).await;
+    stop_server(host_handle, host_join).await;
+    state.shutdown().await;
     stop_server(provider_handle, provider_join).await;
+}
+
+async fn assert_full_and_paged_local_chat_history(
+    http: &reqwest::Client,
+    history: &str,
+    expected_messages: &[Value],
+) {
+    let read = |request: reqwest::RequestBuilder| async move {
+        request
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    let full = read(http.get(history)).await;
+    assert_eq!(full["messages"].as_array().unwrap(), expected_messages);
+    let mut pages = expected_messages.rchunks(2).peekable();
+    let mut before: Option<String> = None;
+    while let Some(expected) = pages.next() {
+        let request = http.get(history).query(&[("limit", "2")]);
+        let request = match before {
+            Some(ref cursor) => request.query(&[("before_message_id", cursor.as_str())]),
+            None => request,
+        };
+        let page = read(request).await;
+        assert_eq!(page["messages"].as_array().unwrap(), expected);
+        before = page["next_before_message_id"].as_str().map(str::to_owned);
+        assert_eq!(before.is_some(), pages.peek().is_some());
+    }
 }
 
 async fn stop_server_gracefully(
