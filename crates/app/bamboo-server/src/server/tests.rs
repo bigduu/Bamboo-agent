@@ -213,6 +213,17 @@ async fn local_chat_starts_streams_and_accepts_followups_while_disk_is_locked() 
             .await
             .unwrap();
         assert_eq!(retry, ack);
+        let pending_question: Value = http
+            .get(format!("{api}/respond/{id}/pending"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(pending_question["has_pending_question"], false);
         release.notify_one();
         let terminal = tokio::time::timeout(Duration::from_secs(5), async {
             while let Some(frame) = socket.next().await {
