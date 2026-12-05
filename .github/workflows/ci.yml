@@ -427,6 +427,37 @@ jobs:
           } | tee "$RUNNER_TEMP/bamboo-feature-profile.log"
       - name: Run default and additive Unit/E2E with shared outputs
         run: node scripts/run-feature-tests.cjs
+      - name: Verify the Linux configuration key on GNOME Keyring and KDE Wallet
+        if: matrix.shard == 'packages-4'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]] &&
+            git diff --quiet "$BASE_SHA" "$GITHUB_SHA" -- \
+              Cargo.lock crates/infra/bamboo-config/Cargo.toml \
+              crates/infra/bamboo-config/src/master_key.rs crates/infra/bamboo-config/src/master_key \
+              scripts/run-linux-secret-service-tests.sh; then
+            exit 0
+          fi
+          logs=("$RUNNER_TEMP"/bamboo-feature-tests-*/default-bamboo-config.log)
+          test "${#logs[@]}" = 1
+          binary=$(node - "${logs[0]}" <<'NODE'
+          const { execFileSync } = require("node:child_process");
+          const { readFileSync } = require("node:fs");
+          const { compiledExecutable, selectedPackages } = require("./scripts/run-feature-tests.cjs");
+          const metadata = JSON.parse(execFileSync("cargo", ["metadata", "--locked", "--no-deps", "--format-version", "1"]));
+          const owner = selectedPackages(metadata).find((owner) => owner.name === "bamboo-config");
+          const log = readFileSync(process.argv[2], "utf8");
+          console.log(compiledExecutable(log, owner, process.env.CARGO_TARGET_DIR, "bamboo_config", "lib"));
+          NODE
+          )
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends dbus gnome-keyring kwallet6 \
+            libglib2.0-bin libqca-qt6-plugins xauth xdotool xvfb
+          dpkg-query -W gnome-keyring kwallet6
+          scripts/run-linux-secret-service-tests.sh "$binary" "$RUNNER_TEMP/bamboo-linux-secret-service"
       - name: Verify native Linux x86_64 project shell
         if: matrix.shard == 'agent-tests-3' && needs.validation-source.outputs.shell_sandbox == 'true'
         shell: bash
@@ -459,6 +490,7 @@ jobs:
             ${{ runner.temp }}/bamboo-feature-tests-*/*
             ${{ runner.temp }}/bamboo-feature-profile.log
             ${{ runner.temp }}/bamboo-linux-shell-*
+            ${{ runner.temp }}/bamboo-linux-secret-service/*
           if-no-files-found: ignore
           retention-days: 7
 

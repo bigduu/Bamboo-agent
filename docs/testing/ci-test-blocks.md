@@ -62,6 +62,12 @@ Cargo's JSON compiler-artifact record identifies the default broker's exact
 russh_live executable. The ignored Docker/SSH fixture uses it with exact/ignored
 selection immediately in that context, without another Cargo compilation.
 
+The Config owner in packages-4 reuses the default bamboo-config library
+executable for the ignored Linux Secret Service fixture. Changes to the
+master-key resolver, its dependencies or fixture run the named case against
+both GNOME Keyring and KDE Wallet in private sessions. The job retains
+header-only D-Bus traces alongside the test results.
+
 Only this feature job sets dev/test debug info to 0; debug assertions, existing
 optimization settings and CARGO_INCREMENTAL=0 remain. Formal release profiles
 are unchanged. All context artifacts coexist. Evidence includes per-context

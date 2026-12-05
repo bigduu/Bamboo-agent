@@ -2,10 +2,15 @@
 
 use std::path::Path;
 
-use base64::{engine::general_purpose::STANDARD, Engine};
+#[cfg(test)]
 use uuid::Uuid;
+#[cfg(windows)]
 use zeroize::Zeroizing;
 
+use super::native_record::account;
+#[cfg(test)]
+use super::native_record::RECORD_BYTES;
+use super::native_record::{decode as decode_record, encode as encode_record, SERVICE};
 use super::{read_selection, MasterKey, MasterKeyError, MasterKeyIdentity, MasterKeySource};
 
 #[cfg(windows)]
@@ -14,10 +19,6 @@ use keyring_core::{api::CredentialStoreApi, Entry, Error as NativeError};
 use std::{collections::HashMap, sync::Mutex};
 #[cfg(windows)]
 use windows_native_keyring_store::Store;
-
-const SERVICE: &str = "io.github.bigduu.bamboo.config-master-key.v1";
-const RECORD_PREFIX: &str = "v1:";
-const RECORD_BYTES: usize = RECORD_PREFIX.len() + 36 + 1 + 36 + 1 + 44;
 
 #[cfg(windows)]
 static NATIVE_OPERATIONS: Mutex<()> = Mutex::new(());
@@ -69,7 +70,7 @@ fn with_entry<T>(
     let _guard = NATIVE_OPERATIONS
         .lock()
         .map_err(|_| MasterKeyError::KeyUnavailable)?;
-    let account = format!("{}/{}", identity.data_dir_id, identity.key_id);
+    let account = account(identity);
     let modifiers = HashMap::from([("target", target.as_str()), ("persistence", "Local")]);
     let entry = Store::new()
         .and_then(|store| store.build(SERVICE, &account, Some(&modifiers)))
@@ -132,51 +133,7 @@ fn target_name(identity: &MasterKeyIdentity) -> Result<String, MasterKeyError> {
     {
         return Err(MasterKeyError::InvalidSelection);
     }
-    Ok(format!(
-        "{SERVICE}/{}/{}",
-        identity.data_dir_id, identity.key_id
-    ))
-}
-
-fn encode_record(identity: &MasterKeyIdentity, key: &MasterKey) -> Zeroizing<String> {
-    let encoded = Zeroizing::new(STANDARD.encode(key.as_ref()));
-    Zeroizing::new(format!(
-        "{RECORD_PREFIX}{}:{}:{}",
-        identity.data_dir_id,
-        identity.key_id,
-        encoded.as_str()
-    ))
-}
-
-fn decode_record(identity: &MasterKeyIdentity, record: &[u8]) -> Result<MasterKey, MasterKeyError> {
-    if record.len() != RECORD_BYTES {
-        return Err(MasterKeyError::InvalidKey);
-    }
-    let (data_dir_id, tail) = std::str::from_utf8(record)
-        .ok()
-        .and_then(|value| value.strip_prefix(RECORD_PREFIX))
-        .and_then(|value| value.split_once(':'))
-        .ok_or(MasterKeyError::InvalidKey)?;
-    let (key_id, encoded) = tail.split_once(':').ok_or(MasterKeyError::InvalidKey)?;
-    if parse_id(data_dir_id)? != identity.data_dir_id || parse_id(key_id)? != identity.key_id {
-        return Err(MasterKeyError::KeyMismatch);
-    }
-    let mut key = MasterKey::from_bytes([0; 32]);
-    let decoded = STANDARD
-        .decode_slice(encoded, &mut key.0[..])
-        .map_err(|_| MasterKeyError::InvalidKey)?;
-    if decoded != key.as_ref().len() {
-        return Err(MasterKeyError::InvalidKey);
-    }
-    Ok(key)
-}
-
-fn parse_id(value: &str) -> Result<Uuid, MasterKeyError> {
-    let id = Uuid::parse_str(value).map_err(|_| MasterKeyError::InvalidKey)?;
-    if id.is_nil() || id.hyphenated().to_string() != value {
-        return Err(MasterKeyError::InvalidKey);
-    }
-    Ok(id)
+    Ok(format!("{SERVICE}/{}", account(identity)))
 }
 
 fn provision_entry(
