@@ -181,9 +181,13 @@ impl LedgerTool {
         session_repo: bamboo_engine::SessionRepository,
         data_dir: impl Into<std::path::PathBuf>,
     ) -> Self {
+        Self::with_store(session_repo, LedgerStore::new(data_dir))
+    }
+
+    pub fn with_store(session_repo: bamboo_engine::SessionRepository, store: LedgerStore) -> Self {
         Self {
             session_repo,
-            store: LedgerStore::new(data_dir),
+            store,
             schedule_bridge: None,
             project_store: None,
         }

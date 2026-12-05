@@ -65,7 +65,7 @@ use crate::handlers::agent::events::{
     has_running_child, reconcile_abandoned_startup, startup_reconcile_delay,
     terminal_event_with_locked_runners, Coalescer,
 };
-use crate::handlers::agent::stream::{plan_replay, ReplayPlan};
+use crate::handlers::agent::stream::{account_event_visible, plan_replay, ReplayPlan};
 
 /// What the driver sends to the WS writer: an already-encoded frame (a JSON text
 /// frame or a MessagePack binary frame), tagged so the driver picks
@@ -393,7 +393,9 @@ pub(crate) fn spawn_feed_forwarder(
             }
         }
         for ce in events {
-            if !send_env(&out, encoding, feed_envelope(&ce)).await {
+            if account_event_visible(&ce, None)
+                && !send_env(&out, encoding, feed_envelope(&ce)).await
+            {
                 return;
             }
         }
@@ -408,6 +410,10 @@ pub(crate) fn spawn_feed_forwarder(
                     if ce.seq <= last_replayed {
                         continue; // dedupe the replay/live overlap
                     }
+                    last_replayed = ce.seq;
+                    if !account_event_visible(&ce, None) {
+                        continue;
+                    }
                     let envelope = feed_envelope(&ce);
                     let envelope =
                         if fresh && matches!(ce.event, AgentEvent::SessionTitleUpdated { .. }) {
@@ -418,7 +424,6 @@ pub(crate) fn spawn_feed_forwarder(
                     if !send_env(&out, encoding, envelope).await {
                         return;
                     }
-                    last_replayed = ce.seq;
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     // If the journal cannot recover the whole gap, the retained
@@ -431,10 +436,12 @@ pub(crate) fn spawn_feed_forwarder(
                             if ce.seq <= last_replayed {
                                 continue;
                             }
-                            if !send_env(&out, encoding, feed_envelope(&ce)).await {
+                            last_replayed = ce.seq;
+                            if account_event_visible(&ce, None)
+                                && !send_env(&out, encoding, feed_envelope(&ce)).await
+                            {
                                 return;
                             }
-                            last_replayed = ce.seq;
                         }
                     }
                 }
@@ -1983,6 +1990,57 @@ mod tests {
             OutFrame::Text(text) => serde_json::from_str(&text).expect("frame is JSON"),
             OutFrame::Binary(_) => panic!("JSON mode must not emit binary frames"),
         }
+    }
+
+    #[tokio::test]
+    async fn account_websocket_omits_ledger_notifications_in_replayed_and_live_frames() {
+        use bamboo_domain::ledger::{LedgerRecordChange, LedgerRecordChangeKind, LedgerScope};
+
+        let directory = tempfile::tempdir().unwrap();
+        let (mut journal, _) = journal::EventJournal::open(directory.path().to_owned()).unwrap();
+        let frame = |seq, event| ChangeEvent {
+            seq,
+            ts: chrono::Utc::now(),
+            session_id: None,
+            event,
+        };
+        let ledger_change = || AgentEvent::LedgerRecordChanged {
+            change: LedgerRecordChange {
+                scope: LedgerScope::Project,
+                project_key: Some("project-a".to_owned()),
+                record_id: "rec_project".to_owned(),
+                revision: chrono::Utc::now(),
+                kind: LedgerRecordChangeKind::Updated,
+            },
+        };
+        let account_change = || AgentEvent::SessionDeleted {
+            session_id: "feed-control".to_owned(),
+        };
+        journal.append(&frame(1, ledger_change())).unwrap();
+        journal.append(&frame(2, account_change())).unwrap();
+
+        let (bus, subscription) = broadcast::channel(4);
+        let (out, mut frames) = mpsc::channel(4);
+        let forwarder = spawn_feed_forwarder(
+            out,
+            Encoding::Json,
+            subscription,
+            directory.path().to_owned(),
+            0,
+            2,
+        );
+        assert_eq!(next_json(&mut frames).await["seq"], 2);
+
+        let private = frame(3, ledger_change());
+        let control = frame(4, account_change());
+        journal.append(&private).unwrap();
+        journal.append(&control).unwrap();
+        bus.send(Arc::new(private)).unwrap();
+        bus.send(Arc::new(control)).unwrap();
+        assert_eq!(next_json(&mut frames).await["seq"], 4);
+        drop(bus);
+        forwarder.await.unwrap();
+        assert!(frames.recv().await.is_none());
     }
 
     async fn test_state(session_id: &str) -> (web::Data<AppState>, tempfile::TempDir) {

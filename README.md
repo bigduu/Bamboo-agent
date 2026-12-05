@@ -62,6 +62,8 @@ flowchart TD
 
 [HTTP example](./docs/guides/GETTING_STARTED.md#b-http-server--curl) · [API reference](./docs/guides/API.md) · [Rust SDK example](./examples/sdk_quickstart.rs) · [Python, JavaScript, TypeScript, Go and Java SDKs](./sdk/) · [Model setup](./docs/config-reference.md#choosing-a-provider-and-model)
 
+Subscribe to committed Ledger changes over the account event stream. [Ledger change notifications](./docs/guides/API.md#ledger-change-notifications)
+
 ## Supervisor
 
 ```mermaid
