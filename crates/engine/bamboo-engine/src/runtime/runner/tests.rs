@@ -1828,6 +1828,71 @@ async fn wait_for_runner_metrics(
 }
 
 #[tokio::test]
+async fn session_prefix_cache_counts_complete_provider_reports_across_executions() {
+    let session_id = "metrics-prefix-cache-execution";
+    let (_directory, collector, storage) = create_runner_metrics().await;
+    let queue = [(100, Some(100)), (900, Some(0)), (500, None)]
+        .into_iter()
+        .map(|(input, cache_read)| {
+            vec![
+                Ok(LLMChunk::ProviderUsage {
+                    input_tokens: Some(input),
+                    output_tokens: Some(1),
+                    total_tokens: Some(input + 1),
+                    reasoning_tokens: None,
+                    cache_creation_input_tokens: None,
+                    cache_read_input_tokens: cache_read,
+                    cache_write_input_tokens: None,
+                }),
+                Ok(LLMChunk::Token("answer".into())),
+                Ok(LLMChunk::Done),
+            ]
+        })
+        .collect();
+    let provider = Arc::new(MetricsQueueProvider {
+        queue: Mutex::new(queue),
+        requested_messages: Mutex::new(Vec::new()),
+    });
+    let tools: Arc<dyn bamboo_agent_core::tools::ToolExecutor> =
+        Arc::new(bamboo_tools::BuiltinToolExecutor::new());
+    let mut session = Session::new(session_id, "test-model");
+    for request in ["first request", "second request", "third request"] {
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        super::run_agent_loop_with_config(
+            &mut session,
+            request.into(),
+            event_tx,
+            provider.clone(),
+            tools.clone(),
+            CancellationToken::new(),
+            runner_metrics_config(&collector),
+        )
+        .await
+        .expect("run with metrics");
+    }
+
+    let detail = wait_for_runner_metrics(
+        storage.as_ref(),
+        session_id,
+        3,
+        bamboo_metrics::types::TokenUsage {
+            prompt_tokens: 1500,
+            completion_tokens: 3,
+            total_tokens: 1503,
+        },
+    )
+    .await;
+    assert_eq!(
+        detail.prefix_cache_usage,
+        Some(bamboo_metrics::types::SessionPrefixCacheUsage {
+            input_tokens: 1000,
+            cache_read_input_tokens: 100,
+            measured_calls: 2,
+        })
+    );
+}
+
+#[tokio::test]
 async fn repeated_execution_of_one_session_keeps_both_metric_rounds() {
     let trace = bamboo_infrastructure::telemetry::test_support::TraceTest::default();
     let session_id = "metrics-repeated-execution";

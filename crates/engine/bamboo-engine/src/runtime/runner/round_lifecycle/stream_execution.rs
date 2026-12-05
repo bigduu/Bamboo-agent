@@ -95,22 +95,45 @@ const SESSION_LOOP_CONTROL_GUIDANCE: &str = "Use session_loop when the current u
 const LOADED_BROWSER_ACKNOWLEDGEMENT: &str =
     "Browser loaded. Its complete schema is in the tools for this request.";
 
-struct ModelUsageGuard {
+struct ModelUsageGuard<'a> {
     runner: Arc<crate::runtime::hooks::HookRunner>,
     snapshot: Option<bamboo_domain::ModelCallUsage>,
     session_birth: chrono::DateTime<chrono::Utc>,
     root_session_id: Option<String>,
+    metrics: Option<&'a bamboo_metrics::MetricsCollector>,
+    metrics_session_id: &'a str,
+    call_id: &'a str,
 }
 
-impl ModelUsageGuard {
+impl ModelUsageGuard<'_> {
     fn finish(
         &mut self,
         status: bamboo_domain::ModelCallStatus,
         usage: Option<crate::runtime::stream::handler::ProviderUsageSnapshot>,
     ) -> Option<bamboo_domain::ModelCallUsage> {
+        let usage = reported_token_usage(usage);
+        if let (
+            Some(metrics),
+            Some(bamboo_domain::ModelTokenUsage {
+                input_tokens: Some(input_tokens),
+                cache_read_input_tokens: Some(cache_read_input_tokens),
+                ..
+            }),
+        ) = (self.metrics.take(), usage.as_ref())
+        {
+            if *input_tokens > 0 && cache_read_input_tokens <= input_tokens {
+                metrics.model_call_prefix_cache(bamboo_metrics::types::ModelCallPrefixCacheUsage {
+                    call_id: self.call_id.to_string(),
+                    session_id: self.metrics_session_id.to_string(),
+                    completed_at: chrono::Utc::now(),
+                    input_tokens: *input_tokens,
+                    cache_read_input_tokens: *cache_read_input_tokens,
+                });
+            }
+        }
         let mut snapshot = self.snapshot.take()?;
         snapshot.status = status;
-        snapshot.usage = reported_token_usage(usage);
+        snapshot.usage = usage;
         self.runner.notify_model_usage(
             &snapshot,
             self.session_birth,
@@ -120,7 +143,7 @@ impl ModelUsageGuard {
     }
 }
 
-impl Drop for ModelUsageGuard {
+impl Drop for ModelUsageGuard<'_> {
     fn drop(&mut self) {
         let _ = self.finish(
             bamboo_infrastructure::telemetry::dropped_model_call_status(),
@@ -2544,6 +2567,9 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     let trace_ids = observation.trace_ids();
     let mut usage_guard = ModelUsageGuard {
         runner: config.hook_runner.clone(),
+        metrics: config.metrics_collector.as_ref(),
+        metrics_session_id: session_id,
+        call_id: &call_id,
         session_birth: session.created_at,
         root_session_id: bamboo_infrastructure::telemetry::session_reference(
             &session.root_session_id,
@@ -2552,7 +2578,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             |session_id| bamboo_domain::ModelCallUsage {
                 schema_version: 1,
                 event_id: call_id.clone(),
-                call_id,
+                call_id: call_id.clone(),
                 run_id: bamboo_infrastructure::telemetry::current_run_id(&session_id),
                 session_id,
                 provider: provider_type.and_then(bamboo_infrastructure::telemetry::safe_provider),

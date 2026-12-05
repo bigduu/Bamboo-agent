@@ -92,10 +92,10 @@ use thiserror::Error;
 use crate::metrics::types::{
     DailyMetrics, ForwardEndpointMetrics, ForwardMetricsFilter, ForwardMetricsSummary,
     ForwardRequestMetrics, ForwardStatus, ForwardTokenDetails, MetricsDateFilter, MetricsSummary,
-    ModelMetrics, ModelMetricsDateFilter, PromptMemoryExposureItem,
+    ModelCallPrefixCacheUsage, ModelMetrics, ModelMetricsDateFilter, PromptMemoryExposureItem,
     PromptMemoryExposureObservation, PromptMemoryRecallOutcome, RoundMetrics, RoundStatus,
-    SessionDetail, SessionMetrics, SessionMetricsFilter, SessionStatus, TokenUsage,
-    ToolCallMetrics,
+    SessionDetail, SessionMetrics, SessionMetricsFilter, SessionPrefixCacheUsage, SessionStatus,
+    TokenUsage, ToolCallMetrics,
 };
 
 pub use super::mutations::{MetricsMutation, MetricsWrite, MAX_METRICS_BATCH_SIZE};
@@ -368,6 +368,17 @@ pub trait MetricsStorage: Send + Sync {
     ) -> MetricsResult<()> {
         Err(MetricsError::InvalidData(
             "prompt-memory exposure observations are not supported by this metrics storage"
+                .to_string(),
+        ))
+    }
+
+    /// Records a complete provider prefix-cache report for one model call.
+    async fn record_model_call_prefix_cache(
+        &self,
+        _usage: ModelCallPrefixCacheUsage,
+    ) -> MetricsResult<()> {
+        Err(MetricsError::InvalidData(
+            "model-call prefix-cache observations are not supported by this metrics storage"
                 .to_string(),
         ))
     }
@@ -1118,6 +1129,20 @@ impl MetricsStorage for SqliteMetricsStorage {
                     FOREIGN KEY(session_id) REFERENCES session_metrics(session_id) ON DELETE CASCADE
                 );
 
+                CREATE TABLE IF NOT EXISTS model_call_prefix_cache (
+                    call_id TEXT PRIMARY KEY NOT NULL,
+                    session_id TEXT NOT NULL,
+                    completed_at TEXT NOT NULL,
+                    input_tokens INTEGER NOT NULL CHECK(input_tokens > 0),
+                    cache_read_input_tokens INTEGER NOT NULL
+                        CHECK(cache_read_input_tokens BETWEEN 0 AND input_tokens),
+                    FOREIGN KEY(session_id) REFERENCES session_metrics(session_id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_model_call_prefix_cache_session
+                    ON model_call_prefix_cache(session_id);
+                CREATE INDEX IF NOT EXISTS idx_model_call_prefix_cache_completed
+                    ON model_call_prefix_cache(completed_at);
+
                 CREATE TABLE IF NOT EXISTS prompt_memory_round_observations (
                     round_id TEXT PRIMARY KEY,
                     session_id TEXT NOT NULL,
@@ -1398,6 +1423,14 @@ impl MetricsStorage for SqliteMetricsStorage {
             })
         })
         .await
+    }
+
+    async fn record_model_call_prefix_cache(
+        &self,
+        usage: ModelCallPrefixCacheUsage,
+    ) -> MetricsResult<()> {
+        self.write_one(MetricsMutation::ModelCallPrefixCache(usage))
+            .await
     }
 
     async fn complete_round(
@@ -2256,7 +2289,11 @@ impl MetricsStorage for SqliteMetricsStorage {
             };
 
             let rounds = load_rounds(connection, &session_id)?;
-            Ok(Some(SessionDetail { session, rounds }))
+            Ok(Some(SessionDetail {
+                session,
+                rounds,
+                prefix_cache_usage: load_session_prefix_cache(connection, &session_id)?,
+            }))
         })
         .await
     }
@@ -2374,6 +2411,12 @@ impl MetricsStorage for SqliteMetricsStorage {
                     "DELETE FROM round_metrics WHERE started_at < ?1",
                     params![cutoff_str],
                 )?;
+                if has_model_call_prefix_cache_table(connection)? {
+                    connection.execute(
+                        "DELETE FROM model_call_prefix_cache WHERE completed_at < ?1",
+                        params![cutoff_str],
+                    )?;
+                }
 
                 for session_id in affected_sessions {
                     refresh_session_aggregates(connection, &session_id, Utc::now())?;
@@ -3463,6 +3506,39 @@ fn load_tool_breakdown(
 /// - SQL execution fails
 /// - Timestamp parsing fails
 /// - Status values are invalid
+fn has_model_call_prefix_cache_table(connection: &Connection) -> rusqlite::Result<bool> {
+    connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+          WHERE type = 'table' AND name = 'model_call_prefix_cache')",
+        [],
+        |row| row.get(0),
+    )
+}
+
+fn load_session_prefix_cache(
+    connection: &Connection,
+    session_id: &str,
+) -> MetricsResult<Option<SessionPrefixCacheUsage>> {
+    // Existing databases can serve session details before initialization migrates them.
+    if !has_model_call_prefix_cache_table(connection)? {
+        return Ok(None);
+    }
+    let mut statement = connection.prepare_cached(
+        "SELECT input_tokens, cache_read_input_tokens FROM model_call_prefix_cache WHERE session_id = ?1",
+    )?;
+    let mut rows = statement.query(params![session_id])?;
+    let mut cache = SessionPrefixCacheUsage::default();
+    while let Some(row) = rows.next()? {
+        cache.input_tokens += u128::from(durable_token_from_i64("input_tokens", row.get(0)?)?);
+        cache.cache_read_input_tokens += u128::from(durable_token_from_i64(
+            "cache_read_input_tokens",
+            row.get(1)?,
+        )?);
+        cache.measured_calls += 1;
+    }
+    Ok((cache.measured_calls > 0).then_some(cache))
+}
+
 fn load_rounds(connection: &Connection, session_id: &str) -> MetricsResult<Vec<RoundMetrics>> {
     let mut stmt = connection.prepare(LOAD_ROUNDS_SQL)?;
     let mut rows = stmt.query(params![session_id])?;
@@ -3821,7 +3897,8 @@ mod tests {
     use super::{MetricsStorage, SqliteMetricsStorage, ToolCallCompletion};
     use crate::metrics::types::{
         ForwardMetricsFilter, ForwardStatus, ForwardTokenDetails, MetricsDateFilter,
-        ModelMetricsDateFilter, RoundStatus, SessionMetricsFilter, SessionStatus, TokenUsage,
+        ModelCallPrefixCacheUsage, ModelMetricsDateFilter, RoundStatus, SessionMetricsFilter,
+        SessionPrefixCacheUsage, SessionStatus, TokenUsage,
     };
 
     // The pre-#1075 layout is independent of init() so this exercises a real
@@ -4069,6 +4146,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        assert!(detail_before.prefix_cache_usage.is_none());
         for _ in 0..2 {
             storage
                 .init()
@@ -5267,6 +5345,70 @@ mod tests {
                 .total_tokens
                 .total_tokens,
             direct_total
+        );
+    }
+
+    #[tokio::test]
+    async fn session_prefix_cache_keeps_distinct_calls_and_prunes_expired_reports() {
+        let dir = tempdir().expect("temp dir");
+        let path = dir.path().join("metrics.db");
+        let storage = SqliteMetricsStorage::new(&path);
+        storage.init().await.expect("init storage");
+        let now = Utc::now();
+        let old = now - chrono::Duration::days(40);
+        for id in ["first", "second"] {
+            storage
+                .upsert_session_start(id, "model", old)
+                .await
+                .expect("session start");
+        }
+        let initial = storage.session_detail("first").await.unwrap().unwrap();
+        assert!(initial.prefix_cache_usage.is_none());
+        assert!(serde_json::to_value(initial)
+            .unwrap()
+            .get("prefix_cache_usage")
+            .is_none());
+
+        for (call_id, session_id, completed_at, input_tokens, cache_read_input_tokens) in [
+            ("small", "first", old, 100, 100),
+            ("large", "first", now, 900, 0),
+            ("large", "first", now, 900, 0),
+            ("different", "second", now, 500, 500),
+        ] {
+            storage
+                .record_model_call_prefix_cache(ModelCallPrefixCacheUsage {
+                    call_id: call_id.into(),
+                    session_id: session_id.into(),
+                    completed_at,
+                    input_tokens,
+                    cache_read_input_tokens,
+                })
+                .await
+                .expect("write cache observation");
+        }
+        let reopened = SqliteMetricsStorage::new(&path);
+        reopened.init().await.expect("reopen storage");
+        let detail = reopened.session_detail("first").await.unwrap().unwrap();
+        assert_eq!(
+            detail.prefix_cache_usage,
+            Some(SessionPrefixCacheUsage {
+                input_tokens: 1000,
+                cache_read_input_tokens: 100,
+                measured_calls: 2,
+            })
+        );
+        reopened
+            .prune_rounds_before(now - chrono::Duration::days(30))
+            .await
+            .unwrap();
+        let pruned = reopened.session_detail("first").await.unwrap().unwrap();
+        assert_eq!(
+            pruned.prefix_cache_usage,
+            Some(SessionPrefixCacheUsage {
+                input_tokens: 900,
+                cache_read_input_tokens: 0,
+                measured_calls: 1,
+            })
         );
     }
 
