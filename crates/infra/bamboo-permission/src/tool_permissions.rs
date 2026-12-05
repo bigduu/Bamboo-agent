@@ -60,9 +60,10 @@ pub(crate) fn browser_persistent_fingerprint(
     input: &str,
 ) -> Result<String, PermissionError> {
     let data_dir = bamboo_config::paths::bamboo_dir();
-    let key = bamboo_config::encryption::get_encryption_key();
+    let key = bamboo_config::encryption::get_encryption_key()
+        .map_err(|_| browser_fingerprint_key_error())?;
     let env_key = std::env::var("BAMBOO_CONFIG_ENCRYPTION_KEY").ok();
-    let key = verified_persistent_browser_key(&key, &data_dir, env_key.as_deref())?;
+    let key = verified_persistent_browser_key(key.as_ref(), &data_dir, env_key.as_deref())?;
     fs::create_dir_all(&data_dir).map_err(|_| browser_fingerprint_key_error())?;
     let canonical_dir = fs::canonicalize(&data_dir).map_err(|_| browser_fingerprint_key_error())?;
     Ok(browser_persistent_fingerprint_with_key(

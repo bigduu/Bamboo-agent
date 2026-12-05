@@ -423,7 +423,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #3617 assigns the local discussion HTTP and Inbox delivery test to default
 // Server server-other. The Domain and Storage wake changes use the existing
 // default packages. The additive features and case selections stay intact.
-const FEATURE_SOURCE_SHA256 = "dec430163f9ab20b1bc978c2f5379b43c58380c4920fdd956773892f2bf23fcf";
+// #1569 gives the resolver tests to default Config in packages-4, with the
+// existing Permission owner in packages-0 and encryption integration in agent-tests-1.
+const FEATURE_SOURCE_SHA256 = "64d58f4bb3ba204d2b09a20a7e0dd8de00eaf588cb24e4c68772536b8a92e647";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
