@@ -41,7 +41,7 @@ pub(crate) fn legacy_crypto_store_error(
     }
 }
 
-fn decrypt_legacy_credential(ciphertext: &str) -> Result<String, LegacyCredentialError> {
+pub(crate) fn decrypt_legacy_credential(ciphertext: &str) -> Result<String, LegacyCredentialError> {
     crate::encryption::decrypt(ciphertext).map_err(|error| {
         error
             .downcast_ref::<MasterKeyError>()
@@ -56,7 +56,7 @@ fn decrypt_legacy_proxy_auth(ciphertext: &str) -> Result<ProxyAuth, LegacyCreden
     serde_json::from_str(&decrypted).map_err(|_| LegacyCredentialError::InvalidProxyAuth)
 }
 
-fn hydrate_legacy_api_key(
+pub(crate) fn hydrate_legacy_credential(
     plaintext: &mut String,
     ciphertext: Option<&str>,
 ) -> Result<(), LegacyCredentialError> {
@@ -319,7 +319,7 @@ impl Config {
             ($field:ident) => {
                 if let Some(provider) = self.providers.$field.as_mut() {
                     if provider.credential_ref.is_none() {
-                        result = result.and(hydrate_legacy_api_key(
+                        result = result.and(hydrate_legacy_credential(
                             &mut provider.api_key,
                             provider.api_key_encrypted.as_deref(),
                         ));
@@ -499,7 +499,7 @@ impl Config {
         let mut result = Ok(());
         for instance in self.provider_instances.values_mut() {
             if instance.credential_ref.is_none() {
-                result = result.and(hydrate_legacy_api_key(
+                result = result.and(hydrate_legacy_credential(
                     &mut instance.api_key,
                     instance.api_key_encrypted.as_deref(),
                 ));

@@ -15,6 +15,9 @@ use sha2::{Digest, Sha256};
 
 pub(crate) mod share;
 
+use crate::config_crypto::{
+    decrypt_legacy_credential, legacy_crypto_store_error, LegacyCredentialError,
+};
 use crate::config_store::{
     AtomicJsonStore, ConfigStoreError, ConfigStoreResult, SectionSourceKind, SectionStatus,
 };
@@ -120,6 +123,24 @@ struct CredentialEntry {
     migration_generation: Option<u64>,
 }
 
+impl CredentialEntry {
+    fn resolve(&self) -> ConfigStoreResult<SecretValue> {
+        crate::encryption::decrypt(&self.ciphertext)
+            .map(SecretValue)
+            .map_err(|error| {
+                legacy_crypto_store_error(error, || "credential decryption failed".to_string())
+            })
+    }
+
+    fn validates(&self, validate: impl FnOnce(&str) -> bool) -> ConfigStoreResult<bool> {
+        match decrypt_legacy_credential(&self.ciphertext) {
+            Ok(value) => Ok(validate(&value)),
+            Err(error @ LegacyCredentialError::MasterKey(_)) => Err(error.into()),
+            Err(_) => Ok(false),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct CredentialDocument {
     #[serde(default)]
@@ -185,7 +206,7 @@ impl PreparedProviderCredentialUpdate {
             revision: envelope.revision,
             document: envelope.data,
         };
-        let statuses = lkg.statuses_with_validation(active_refs, validate);
+        let statuses = lkg.statuses_with_validation(active_refs, validate)?;
         if let Some(reference) = active_refs.iter().find(|reference| {
             !statuses
                 .iter()
@@ -234,13 +255,7 @@ impl CredentialDocumentLkg {
         self.document
             .entries
             .get(credential_ref)
-            .map(|entry| {
-                crate::encryption::decrypt(&entry.ciphertext)
-                    .map(SecretValue)
-                    .map_err(|_| {
-                        ConfigStoreError::Validation("credential decryption failed".to_string())
-                    })
-            })
+            .map(CredentialEntry::resolve)
             .transpose()
     }
 
@@ -248,13 +263,13 @@ impl CredentialDocumentLkg {
     /// only the references owned by the requested active section generation.
     ///
     /// Decrypted values are dropped inside this authority and never returned
-    /// to GET/status callers. A present but undecryptable entry is represented
-    /// as `configured = false`, which the cluster projection renders as
-    /// `error` when durable metadata still says the field is configured.
+    /// to GET/status callers. Invalid ciphertext projects as unavailable for
+    /// the field. A failed key lookup returns its typed error and leaves the
+    /// durable configured state intact.
     pub(crate) fn statuses_with_crypto_validation(
         &self,
         active_refs: &BTreeSet<CredentialRef>,
-    ) -> Vec<CredentialStatus> {
+    ) -> ConfigStoreResult<Vec<CredentialStatus>> {
         self.statuses_with_validation(active_refs, |_, _| true)
     }
 
@@ -264,7 +279,7 @@ impl CredentialDocumentLkg {
         &self,
         active_refs: &BTreeSet<CredentialRef>,
         validate: impl Fn(&CredentialRef, &str) -> bool,
-    ) -> Vec<CredentialStatus> {
+    ) -> ConfigStoreResult<Vec<CredentialStatus>> {
         self.document
             .entries
             .iter()
@@ -274,18 +289,16 @@ impl CredentialDocumentLkg {
             .filter(|(credential_ref, _)| !credential_ref.as_str().starts_with("access_repair."))
             .map(|(credential_ref, entry)| {
                 let configured = if active_refs.contains(credential_ref) {
-                    crate::encryption::decrypt(&entry.ciphertext)
-                        .map(|value| validate(credential_ref, &value))
-                        .unwrap_or(false)
+                    entry.validates(|value| validate(credential_ref, value))?
                 } else {
                     true
                 };
-                CredentialStatus {
+                Ok(CredentialStatus {
                     credential_ref: credential_ref.clone(),
                     configured,
                     source: entry.source,
                     updated_at: Some(entry.updated_at),
-                }
+                })
             })
             .collect()
     }
@@ -403,7 +416,7 @@ impl CredentialStore {
             Ok(match document.entries.get(credential_ref) {
                 Some(entry) => CredentialStatus {
                     credential_ref: credential_ref.clone(),
-                    configured: crate::encryption::decrypt(&entry.ciphertext).is_ok(),
+                    configured: entry.validates(|_| true)?,
                     source: entry.source,
                     updated_at: Some(entry.updated_at),
                 },
@@ -622,9 +635,7 @@ impl CredentialStore {
             None => self.load_document()?,
         };
         let updated_at = Utc::now();
-        let ciphertext = crate::encryption::encrypt(secret).map_err(|_| {
-            ConfigStoreError::Validation("credential encryption failed".to_string())
-        })?;
+        let ciphertext = encrypt_credential(secret)?;
         document.entries.insert(
             credential_ref.clone(),
             CredentialEntry {
@@ -1040,11 +1051,7 @@ impl CredentialStore {
         for reference in &touched_refs {
             match secrets_by_ref.get(reference).map(String::as_str) {
                 Some(secret) => {
-                    let ciphertext = crate::encryption::encrypt(secret).map_err(|error| {
-                        crate::config_crypto::legacy_crypto_store_error(error, || {
-                            "credential encryption failed".to_string()
-                        })
-                    })?;
+                    let ciphertext = encrypt_credential(secret)?;
                     document.entries.insert(
                         reference.clone(),
                         CredentialEntry {
@@ -1191,9 +1198,7 @@ impl CredentialStore {
         let mut changed = false;
         for reference in intents {
             if let Some(secret) = secrets_by_ref.get(reference) {
-                let ciphertext = crate::encryption::encrypt(secret).map_err(|_| {
-                    ConfigStoreError::Validation("credential encryption failed".to_string())
-                })?;
+                let ciphertext = encrypt_credential(secret)?;
                 document.entries.insert(
                     reference.clone(),
                     CredentialEntry {
@@ -1290,11 +1295,7 @@ impl CredentialStore {
             ));
         }
         let changed = if let Some(secret) = secret.as_deref() {
-            let ciphertext = crate::encryption::encrypt(secret).map_err(|error| {
-                crate::config_crypto::legacy_crypto_store_error(error, || {
-                    "credential encryption failed".to_string()
-                })
-            })?;
+            let ciphertext = encrypt_credential(secret)?;
             document.entries.insert(
                 reference.clone(),
                 CredentialEntry {
@@ -1422,9 +1423,7 @@ impl CredentialStore {
                         "env credential value must not be a mask".to_string(),
                     ));
                 }
-                let ciphertext = crate::encryption::encrypt(secret).map_err(|_| {
-                    ConfigStoreError::Validation("credential encryption failed".to_string())
-                })?;
+                let ciphertext = encrypt_credential(secret)?;
                 document.entries.insert(
                     reference.clone(),
                     CredentialEntry {
@@ -1573,9 +1572,7 @@ impl CredentialStore {
                             "notification credential value must not be a mask".to_string(),
                         ));
                     }
-                    let ciphertext = crate::encryption::encrypt(value).map_err(|_| {
-                        ConfigStoreError::Validation("credential encryption failed".to_string())
-                    })?;
+                    let ciphertext = encrypt_credential(value)?;
                     document.entries.insert(
                         reference.clone(),
                         CredentialEntry {
@@ -1792,9 +1789,7 @@ impl CredentialStore {
                                 "connect credential value must not be a mask".to_string(),
                             ));
                         }
-                        let encrypted = crate::encryption::encrypt(secret).map_err(|_| {
-                            ConfigStoreError::Validation("credential encryption failed".to_string())
-                        })?;
+                        let encrypted = encrypt_credential(secret)?;
                         document.entries.insert(
                             reference.clone(),
                             CredentialEntry {
@@ -1924,14 +1919,12 @@ impl CredentialStore {
             match (&access.password_hash, &access.password_salt) {
                 (Some(hash), Some(salt)) => {
                     let encoded = crate::config_crypto::encode_access_verifier(hash, salt)?;
-                    let same = document.entries.get(&password_ref).is_some_and(|entry| {
-                        crate::encryption::decrypt(&entry.ciphertext)
-                            .is_ok_and(|current| current == encoded)
-                    });
+                    let same = match document.entries.get(&password_ref) {
+                        Some(entry) => entry.validates(|current| current == encoded)?,
+                        None => false,
+                    };
                     if !same {
-                        let ciphertext = crate::encryption::encrypt(&encoded).map_err(|_| {
-                            ConfigStoreError::Validation("credential encryption failed".to_string())
-                        })?;
+                        let ciphertext = encrypt_credential(&encoded)?;
                         document.entries.insert(
                             password_ref.clone(),
                             CredentialEntry {
@@ -2035,14 +2028,12 @@ impl CredentialStore {
                     &device.token_hash,
                     &device.token_salt,
                 )?;
-                let same = document.entries.get(&reference).is_some_and(|entry| {
-                    crate::encryption::decrypt(&entry.ciphertext)
-                        .is_ok_and(|current| current == encoded)
-                });
+                let same = match document.entries.get(&reference) {
+                    Some(entry) => entry.validates(|current| current == encoded)?,
+                    None => false,
+                };
                 if !same {
-                    let ciphertext = crate::encryption::encrypt(&encoded).map_err(|_| {
-                        ConfigStoreError::Validation("credential encryption failed".to_string())
-                    })?;
+                    let ciphertext = encrypt_credential(&encoded)?;
                     document.entries.insert(
                         reference.clone(),
                         CredentialEntry {
@@ -2340,16 +2331,12 @@ impl CredentialStore {
                                     .to_string(),
                             ));
                         }
-                        let same_value = document.entries.get(&reference).is_some_and(|entry| {
-                            crate::encryption::decrypt(&entry.ciphertext)
-                                .is_ok_and(|current| current == value)
-                        });
+                        let same_value = match document.entries.get(&reference) {
+                            Some(entry) => entry.validates(|current| current == value)?,
+                            None => false,
+                        };
                         if !same_value {
-                            let ciphertext = crate::encryption::encrypt(&value).map_err(|_| {
-                                ConfigStoreError::Validation(
-                                    "credential encryption failed".to_string(),
-                                )
-                            })?;
+                            let ciphertext = encrypt_credential(&value)?;
                             document.entries.insert(
                                 reference.clone(),
                                 CredentialEntry {
@@ -2444,13 +2431,7 @@ impl CredentialStore {
         document
             .entries
             .get(credential_ref)
-            .map(|entry| {
-                crate::encryption::decrypt(&entry.ciphertext)
-                    .map(SecretValue)
-                    .map_err(|_| {
-                        ConfigStoreError::Validation("credential decryption failed".to_string())
-                    })
-            })
+            .map(CredentialEntry::resolve)
             .transpose()
     }
 
@@ -2574,11 +2555,12 @@ impl CredentialStore {
             let migration_generation = match document.entries.get(&credential_ref) {
                 Some(entry) if entry.source != CredentialSource::Migrated => continue,
                 Some(entry) => {
-                    let existing = crate::encryption::decrypt(&entry.ciphertext).map_err(|_| {
-                        ConfigStoreError::Validation(
-                            "existing migrated credential is unavailable".to_string(),
-                        )
-                    })?;
+                    let existing =
+                        crate::encryption::decrypt(&entry.ciphertext).map_err(|error| {
+                            legacy_crypto_store_error(error, || {
+                                "existing migrated credential is unavailable".to_string()
+                            })
+                        })?;
                     if existing == secret {
                         continue;
                     }
@@ -2595,9 +2577,7 @@ impl CredentialStore {
                 }
                 None => input_generation,
             };
-            let ciphertext = crate::encryption::encrypt(&secret).map_err(|_| {
-                ConfigStoreError::Validation("credential encryption failed".to_string())
-            })?;
+            let ciphertext = encrypt_credential(&secret)?;
             let was_new = document
                 .entries
                 .insert(
@@ -3176,6 +3156,12 @@ fn parse_credential_ref_list(values: &[String]) -> ConfigStoreResult<Vec<Credent
         .collect()
 }
 
+fn encrypt_credential(plaintext: &str) -> ConfigStoreResult<String> {
+    crate::encryption::encrypt(plaintext).map_err(|error| {
+        legacy_crypto_store_error(error, || "credential encryption failed".to_string())
+    })
+}
+
 fn ensure_required_entries(
     document: &CredentialDocument,
     required_refs: &[CredentialRef],
@@ -3186,10 +3172,10 @@ fn ensure_required_entries(
                 "provider transaction credential is unavailable".to_string(),
             )
         })?;
-        crate::encryption::decrypt(&entry.ciphertext).map_err(|_| {
-            ConfigStoreError::Validation(
-                "provider transaction credential is unavailable".to_string(),
-            )
+        crate::encryption::decrypt(&entry.ciphertext).map_err(|error| {
+            legacy_crypto_store_error(error, || {
+                "provider transaction credential is unavailable".to_string()
+            })
         })?;
     }
     Ok(())
@@ -3344,6 +3330,53 @@ mod tests {
         let status = store.status_with_crypto_validation(&configured).unwrap();
         assert!(!status.configured);
         assert_eq!(status.source, CredentialSource::Migrated);
+    }
+
+    #[test]
+    fn key_source_failure_does_not_report_a_stored_credential_as_cleared() {
+        use crate::master_key::MasterKeyError;
+
+        let _key = crate::encryption::set_test_encryption_key([0x7c; 32]);
+        let dir = TempDir::new().unwrap();
+        let store = CredentialStore::open(dir.path());
+        let reference = credential_ref("provider_instance", "work", "api_key").unwrap();
+        store
+            .replace(
+                reference.clone(),
+                "fixture-token",
+                CredentialSource::User,
+                0,
+            )
+            .unwrap();
+        let before = std::fs::read(store.path()).unwrap();
+
+        for error in [
+            MasterKeyError::KeyLocked,
+            MasterKeyError::KeyMissing,
+            MasterKeyError::KeyUnavailable,
+        ] {
+            let _key = crate::encryption::set_test_encryption_key_error(error);
+            assert!(store.status(&reference).unwrap().configured);
+            for result in [
+                store.status_with_crypto_validation(&reference).map(|_| ()),
+                store.resolve(&reference).map(|_| ()),
+                store
+                    .replace(reference.clone(), "replacement", CredentialSource::User, 1)
+                    .map(|_| ()),
+            ] {
+                assert!(matches!(
+                    result,
+                    Err(ConfigStoreError::LegacyCredential(LegacyCredentialError::MasterKey(got)))
+                        if got == error
+                ));
+            }
+            assert!(std::fs::read(store.path()).unwrap() == before);
+        }
+
+        assert_eq!(
+            store.resolve(&reference).unwrap().unwrap().expose(),
+            "fixture-token"
+        );
     }
 
     #[test]
