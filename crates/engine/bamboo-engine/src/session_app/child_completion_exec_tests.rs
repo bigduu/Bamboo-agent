@@ -225,6 +225,7 @@ async fn background_exec_superseded_wait_does_not_feed_or_wake_a_new_run() {
             ShellCompletionKind::Exec,
             Some(session.created_at),
             Some(owner),
+            None,
             false,
         )
         .await;
@@ -896,6 +897,7 @@ async fn background_exec_unconfirmed_stop_remains_retryable_and_blocks_its_wake(
             },
             ShellCompletionKind::Exec,
             Some(session.created_at),
+            None,
             None,
             true,
         )
