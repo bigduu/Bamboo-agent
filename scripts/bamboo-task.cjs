@@ -254,15 +254,18 @@ async function submit(c, o, ctx) {
       r.headers.get('Bamboo-Ingress-Seq') !== String(turn.ingress_seq) || r.headers.get('Bamboo-Output-Scope') !== 'activation-receipt' ||
       instant(r.headers.get('Bamboo-Session-Created-At')) !== instant(s.created_at))) fail('selected_execution_not_acknowledged');
   if (turn.run_id != null) ctx.run_id = id(turn.run_id, 6);
-  else if (!['accepted', 'completed'].includes(turn.status)) fail('invalid_execution_receipt');
+  else if (turn.status === 'started') fail('invalid_execution_receipt');
   const receipt = { ...ctx, execution_scope: o.supervisor ? 'session_activation' : 'selected_input', execution_status: turn.status, event_scope: 'session' };
   if (!o.watch) return receipt;
   emit({ ok: true, ...receipt, record: 'execution_receipt' });
   const observation = { ...o, 'session-id': sid };
-  const watch = await events(c, observation, ctx, ctx.run_id, turn.status === 'started');
+  const live = ctx.run_id && (turn.status === 'started' || turn.status === 'already_running');
+  const watch = live
+    ? await events(c, observation, ctx, ctx.run_id, turn.status === 'started')
+    : { stream_end: 'receipt_only', event_count: 0 };
   // A short turn can finish before subscribe. Recover only output whose source
   // can still be identified, including when session replay contains no tokens.
-  if (watch.missed_start || turn.status === 'completed') {
+  if (!live || watch.missed_start) {
     if (o.supervisor) {
       if (o['include-output']) {
         ctx.phase = 'input_history';

@@ -205,6 +205,30 @@ for (const successor of [false, true]) test(`already-running Supervisor watch ${
   assert.deepEqual(posts(f).map(c => c.path), ['/api/v1/supervisor/default', '/api/v1/chat']); privateSafe(r);
 });
 
+test('Supervisor receipts without a live run read the submitted input without observing a successor', async t => {
+  for (const status of ['accepted', 'completed', 'already_running']) {
+    const f = await fixture(t, (c, res) => {
+      if (c.path === '/api/v1/chat') {
+        json(res, { session_id: SUP, status, message_id: 'original', ingress_seq: 4 }); return true;
+      }
+      if (c.path === `/api/v1/history/${SUP}?since_message_id=original`) {
+        json(res, { session_id: SUP, is_delta: true, messages: [
+          { id: 'a', role: 'assistant', content: 'original reply' },
+          { id: 'next', role: 'user', content: SECRET },
+          { id: 'other', role: 'assistant', content: SECRET },
+        ] }); return true;
+      }
+    });
+    const r = await cli(f, ['submit', '--supervisor', '--prompt-file', f.prompt, '--watch', '--include-output']);
+    assert.equal(r.code, 0, r.stdout);
+    assert.equal(last(r).run_id, undefined);
+    assert.equal(last(r).stream_end, 'receipt_only');
+    assert.deepEqual(last(r).output.messages, [{ id: 'a', content: 'original reply' }]);
+    assert.ok(!f.calls.some(c => c.path.endsWith('/events')));
+    privateSafe(r);
+  }
+});
+
 test('denied watch subscription retains the acknowledged run and input', async t => {
   const f = await fixture(t, (c, res) => { if (c.path.endsWith('/events')) { apiError(res, 403); return true; } });
   const r = await cli(f, ['submit', '--supervisor', '--prompt-file', f.prompt, '--watch']);

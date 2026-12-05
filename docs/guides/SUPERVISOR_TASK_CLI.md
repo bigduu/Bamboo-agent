@@ -77,7 +77,7 @@ Omitting them uses existing backend defaults. This does not establish model
 availability, pricing or a free allowance.
 
 The success JSON contains `request_id`, `session_id`, `session_created_at`, the
-server's `message_id`/`ingress_seq`, and its real `run_id`. There is no invented
+server's `message_id`/`ingress_seq`, and the `run_id` when Bamboo identifies one. There is no invented
 task ID. Acceptance is not proof of successful task completion:
 
 | `execution_scope` | Meaning |
@@ -139,7 +139,10 @@ tool results or approval parameters. Defaults omit all those contents.
 Use `submit --watch` to submit Chat, print its `execution_receipt`, then observe
 the session. A matching ExecutionStarted confirms live observation of a new run.
 A different ExecutionStarted ends observation with `session_generation_changed`.
-An already-running Supervisor can emit session-scoped events immediately.
+A running Supervisor with an acknowledged run ID can emit session-scoped events immediately.
+For a completed or replayed receipt, or one without a run ID, the CLI returns
+`stream_end=receipt_only`. With `--include-output` it reads the history delta
+for the submitted message.
 For a new run whose start was missed, the ordinary Root client reads the exact
 run output using its original birth. For Supervisor, `--include-output` reads
 assistant text following the admitted input up to the next user message. The

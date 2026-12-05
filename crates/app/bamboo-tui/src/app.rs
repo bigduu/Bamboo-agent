@@ -12693,7 +12693,9 @@ impl App {
             );
             return;
         }
-        if self.chat.stop_requested_turn_id.is_some() && response.status != "completed" {
+        if self.chat.stop_requested_turn_id.is_some()
+            && !matches!(response.status.as_str(), "completed" | "accepted")
+        {
             if let Some(run_id) = response.run_id.as_deref().or_else(|| {
                 (response.status == "local_started")
                     .then_some(response.message_id.as_deref())
@@ -12707,12 +12709,31 @@ impl App {
                 "The server has not identified this turn's run for cancellation",
             );
         }
+        let observed_input = response.message_id.is_some();
         self.chat.late_chat_input = self
             .chat
             .messages
             .iter()
             .rfind(|m| matches!(m.role, MessageRole::User))
             .map(|m| (m.id.clone(), response.message_id));
+        if response.status == "completed" {
+            self.finish_parent_terminal("completed".into());
+            return;
+        }
+        if response.status == "accepted" {
+            if observed_input {
+                self.recover_late_chat();
+            } else {
+                self.chat.late_chat_input = None;
+            }
+            self.chat.run_status.phase = RunPhase::Idle;
+            self.chat.streaming = false;
+            self.chat.current_turn_id = None;
+            self.chat.stop_requested_turn_id = None;
+            self.chat.note_update();
+            self.status_message = "Message accepted".into();
+            return;
+        }
         if !self.attach_stream(session_id) {
             self.active_needs_history_refresh = true;
             self.chat.run_status.connection = ConnectionStatus::Offline;
@@ -30716,6 +30737,47 @@ mod question_tests {
             }))
             .unwrap(),
             project_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn receipt_only_chat_reads_its_own_history_without_opening_a_live_stream() {
+        for (status, phase) in [
+            ("completed", RunPhase::Completed),
+            ("accepted", RunPhase::Idle),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut app = App::new(BambooClient::new(&format!(
+                "http://{}",
+                listener.local_addr().unwrap()
+            )));
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            app.event_tx = Some(tx);
+            app.begin_chat_turn("original".into(), 0);
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                assert_eq!(
+                    read_test_http_path(&mut socket).await,
+                    "/api/v1/history/s1?since_message_id=input-1"
+                );
+                respond_test_http(&mut socket, "application/json", r#"{"session_id":"s1","is_delta":true,"messages":[{"id":"a","role":"assistant","content":"original receipt answer"}]}"#).await;
+            });
+            let mut receipt = test_chat_start("s1", status).response;
+            receipt.run_id = None;
+            app.accept_chat_start(receipt);
+            assert!(!app.chat.streaming);
+            assert!(app.sse_task.is_none());
+            assert_eq!(app.chat.run_status.phase, phase);
+            let history = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            app.handle_event(history).await.unwrap();
+            assert_eq!(
+                app.chat.messages.last().unwrap().content,
+                "original receipt answer"
+            );
+            server.await.unwrap();
         }
     }
 
