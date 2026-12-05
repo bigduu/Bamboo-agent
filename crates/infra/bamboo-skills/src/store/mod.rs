@@ -652,6 +652,30 @@ struct PinnedSkillActivation {
     skills: HashMap<SkillId, PinnedSkillDefinition>,
 }
 
+impl PinnedSkillActivation {
+    fn descriptor(&self) -> SkillActivationDescriptor {
+        SkillActivationDescriptor {
+            catalog_revision: self.catalog_revision,
+            skill_revisions: self
+                .skills
+                .iter()
+                .map(|(id, skill)| (id.clone(), skill.revision))
+                .collect(),
+            selected_skill_mode: self.selected_skill_mode.clone(),
+        }
+    }
+
+    fn catalog_entries(&self) -> Vec<WorkflowCatalogEntry> {
+        let mut entries = self
+            .skills
+            .values()
+            .map(|skill| skill.catalog_entry.clone())
+            .collect::<Vec<_>>();
+        entries.sort_by(|left, right| left.id.cmp(&right.id));
+        entries
+    }
+}
+
 #[derive(Debug, Default)]
 struct PinnedSkillActivations {
     by_id: HashMap<String, PinnedSkillActivation>,
@@ -3352,15 +3376,7 @@ impl SkillStore {
     ) -> Option<SkillActivationDescriptor> {
         let activations = self.pinned_activations.read().await;
         let activation = activations.by_id.get(activation_id)?;
-        Some(SkillActivationDescriptor {
-            catalog_revision: activation.catalog_revision,
-            skill_revisions: activation
-                .skills
-                .iter()
-                .map(|(id, skill)| (id.clone(), skill.revision))
-                .collect(),
-            selected_skill_mode: activation.selected_skill_mode.clone(),
-        })
+        Some(activation.descriptor())
     }
 
     pub async fn pinned_activation_skills(
@@ -3375,16 +3391,7 @@ impl SkillStore {
             .map(|skill| skill.definition.as_ref().clone())
             .collect::<Vec<_>>();
         skills.sort_by(|left, right| left.id.cmp(&right.id));
-        let descriptor = SkillActivationDescriptor {
-            catalog_revision: activation.catalog_revision,
-            skill_revisions: activation
-                .skills
-                .iter()
-                .map(|(id, skill)| (id.clone(), skill.revision))
-                .collect(),
-            selected_skill_mode: activation.selected_skill_mode.clone(),
-        };
-        Some((skills, descriptor))
+        Some((skills, activation.descriptor()))
     }
 
     pub async fn pinned_activation_catalog_entries(
@@ -3393,13 +3400,21 @@ impl SkillStore {
     ) -> Option<Vec<WorkflowCatalogEntry>> {
         let activations = self.pinned_activations.read().await;
         let activation = activations.by_id.get(activation_id)?;
-        let mut entries = activation
-            .skills
-            .values()
-            .map(|skill| skill.catalog_entry.clone())
-            .collect::<Vec<_>>();
-        entries.sort_by(|left, right| left.id.cmp(&right.id));
-        Some(entries)
+        Some(activation.catalog_entries())
+    }
+
+    /// Read activation identity and public metadata from one retained pin.
+    pub async fn pinned_activation_catalog(
+        &self,
+        activation_id: &str,
+    ) -> Option<(WorkflowCatalogSnapshot, SkillActivationDescriptor)> {
+        let activations = self.pinned_activations.read().await;
+        let activation = activations.by_id.get(activation_id)?;
+        let catalog = WorkflowCatalogSnapshot {
+            revision: activation.catalog_revision,
+            entries: activation.catalog_entries(),
+        };
+        Some((catalog, activation.descriptor()))
     }
 
     pub async fn activation_was_restored(&self, activation_id: &str) -> bool {
