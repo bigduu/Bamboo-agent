@@ -90,6 +90,9 @@ fn map_config_store_error(error: ConfigStoreError) -> FabricError {
         ConfigStoreError::Json(_) => {
             FabricError::Internal("cluster configuration document is invalid".to_string())
         }
+        ConfigStoreError::LegacyCredential(error) => {
+            FabricError::Internal(error.code().to_string())
+        }
         ConfigStoreError::Watch(error) => {
             FabricError::Internal(format!("cluster configuration watch failed: {error}"))
         }

@@ -766,6 +766,9 @@ pub(crate) fn map_mutation_error(error: ConfigSectionMutationError) -> AppError 
         ConfigSectionMutationError::Store(ConfigStoreError::Json(_)) => {
             AppError::BadRequest("section document is invalid".to_string())
         }
+        ConfigSectionMutationError::Store(ConfigStoreError::LegacyCredential(error)) => {
+            error.into()
+        }
         ConfigSectionMutationError::Store(ConfigStoreError::Watch(error)) => {
             AppError::InternalError(anyhow::anyhow!("section store watch failed: {error}"))
         }

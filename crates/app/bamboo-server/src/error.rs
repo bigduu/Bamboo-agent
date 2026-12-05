@@ -68,6 +68,9 @@ pub enum AppError {
     #[error("Provider instance is still referenced by model defaults")]
     ProviderInstanceInUse { reference_paths: Vec<String> },
 
+    #[error(transparent)]
+    LegacyCredential(#[from] bamboo_config::config_crypto::LegacyCredentialError),
+
     #[error("Internal server error: {0}")]
     InternalError(#[from] anyhow::Error),
 
@@ -159,6 +162,7 @@ impl ResponseError for AppError {
             AppError::ConfigRecoveryPending(_) => StatusCode::CONFLICT,
             AppError::ConfigConflict { .. } => StatusCode::CONFLICT,
             AppError::ProviderInstanceInUse { .. } => StatusCode::CONFLICT,
+            AppError::LegacyCredential(_) => StatusCode::SERVICE_UNAVAILABLE,
             AppError::InternalError(_) => StatusCode::INTERNAL_SERVER_ERROR,
             AppError::StorageError(_) => StatusCode::INTERNAL_SERVER_ERROR,
             AppError::SerializationError(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -171,6 +175,7 @@ impl ResponseError for AppError {
             AppError::ProxyAuthRequired => Some("proxy_auth_required"),
             AppError::ConfigRecoveryPending(_) => Some("config_recovery_pending"),
             AppError::ConfigConflict { .. } => Some("config_revision_conflict"),
+            AppError::LegacyCredential(error) => Some(error.code()),
             AppError::ProviderInstanceInUse { reference_paths } => {
                 return HttpResponse::Conflict().json(serde_json::json!({
                     "error": {

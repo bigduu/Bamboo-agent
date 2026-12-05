@@ -4000,18 +4000,13 @@ impl Config {
             }
         }
 
-        // Decrypt encrypted proxy auth into in-memory plaintext form.
-        config.hydrate_proxy_auth_from_encrypted();
+        config.hydrate_legacy_provider_and_proxy_credentials();
         if provider_mcp_ready {
             if let Err(error) = config.hydrate_proxy_auth_from_store(&data_dir) {
                 tracing::warn!(error = %error, "proxy auth credential hydration unavailable");
                 config.proxy_auth = None;
             }
         }
-        // Decrypt encrypted provider API keys into in-memory plaintext form.
-        config.hydrate_provider_api_keys_from_encrypted();
-        // Decrypt encrypted provider-instance API keys into in-memory plaintext form.
-        config.hydrate_provider_instance_api_keys_from_encrypted();
         // Decrypt encrypted MCP secrets into in-memory plaintext form.
         config.hydrate_mcp_secrets_from_encrypted();
         if provider_mcp_ready {
@@ -4317,9 +4312,7 @@ impl Config {
     /// chain. Shared by the primary load and the backup-recovery path (#37).
     fn parse_and_hydrate(content: &str) -> std::result::Result<Self, serde_json::Error> {
         serde_json::from_str::<Config>(content).map(|mut config| {
-            config.hydrate_proxy_auth_from_encrypted();
-            config.hydrate_provider_api_keys_from_encrypted();
-            config.hydrate_provider_instance_api_keys_from_encrypted();
+            config.hydrate_legacy_provider_and_proxy_credentials();
             config.hydrate_mcp_secrets_from_encrypted();
             config.hydrate_env_vars_from_encrypted();
             config.hydrate_cluster_fabric_from_encrypted();
@@ -5196,13 +5189,7 @@ impl Config {
                 status.quarantine_path,
             );
         }
-        if self.proxy_auth_credential_ref.is_none()
-            && (self.proxy_auth.is_some() || self.proxy_auth_encrypted.is_some())
-        {
-            anyhow::bail!(
-                "proxy auth requires the isolated credential transaction before persistence"
-            );
-        }
+        self.ensure_proxy_auth_isolated()?;
         if self.env_vars.iter().any(|entry| {
             entry.secret
                 && entry.credential_ref.is_none()
@@ -8924,7 +8911,8 @@ mod tests {
             back.provider_instances["work"].api_key.is_empty(),
             "plaintext is skip_serializing"
         );
-        back.hydrate_provider_instance_api_keys_from_encrypted();
+        back.hydrate_provider_instance_api_keys_from_encrypted()
+            .unwrap();
         assert_eq!(
             back.provider_instances["work"].api_key, "sk-instance-live",
             "key must be recoverable from the round-tripped ciphertext"
@@ -9775,6 +9763,148 @@ mod tests {
             "a rejected unisolated secret must not create config.json"
         );
         drop(key_guard);
+    }
+
+    #[test]
+    fn legacy_proxy_ciphertext_survives_failed_hydration_and_metadata_refresh() {
+        use crate::config_crypto::LegacyCredentialError;
+
+        let _lock = env_lock_acquire();
+        let temp_home = TempHome::new();
+        let ciphertext = {
+            let _key = crate::encryption::set_test_encryption_key([0x45; 32]);
+            crate::encryption::encrypt(r#"{"username":"sample-user","password":"sample-value"}"#)
+                .expect("encrypt proxy fixture")
+        };
+        let original = serde_json::json!({
+            "http_proxy": "http://proxy.example:8080",
+            "proxy_auth_encrypted": ciphertext,
+        })
+        .to_string();
+        temp_home.set_config_json(&original);
+
+        let _wrong_key = crate::encryption::set_test_encryption_key([0x55; 32]);
+        let mut config = Config::from_data_dir_without_env(Some(temp_home.path.clone()));
+        assert!(config.proxy_auth.is_none());
+        assert!(config.proxy_auth_encrypted.as_deref() == Some(ciphertext.as_str()));
+        config.server.port = 3217;
+        config
+            .refresh_encrypted_secrets()
+            .expect("refresh metadata candidate");
+        assert!(config.proxy_auth_encrypted.as_deref() == Some(ciphertext.as_str()));
+        let error = config
+            .save_to_legacy_dir(temp_home.path.clone())
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref(),
+            Some(&LegacyCredentialError::DecryptionFailed)
+        );
+        assert!(std::fs::read_to_string(temp_home.path.join("config.json")).unwrap() == original);
+    }
+
+    #[test]
+    fn legacy_credentials_preserve_bytes_and_refs_across_key_source_failures() {
+        use crate::config_crypto::LegacyCredentialError;
+        use crate::master_key::MasterKeyError;
+
+        let _lock = env_lock_acquire();
+        let key = crate::encryption::set_test_encryption_key([0x45; 32]);
+        let provider_ciphertext = crate::encryption::encrypt("sample-provider-key").unwrap();
+        let proxy_ciphertext =
+            crate::encryption::encrypt(r#"{"username":"sample-user","password":"sample-value"}"#)
+                .unwrap();
+        let proxy_field = "https_proxy_auth_encrypted";
+        let provider_ref = "provider.anthropic.api_key";
+        let original = serde_json::json!({
+            "http_proxy": "http://proxy.example:8080",
+            (proxy_field): proxy_ciphertext,
+            "providers": {
+                "openai": {"api_key_encrypted": provider_ciphertext},
+                "anthropic": {"credential_ref": provider_ref}
+            },
+            "provider_instances": {
+                "fixture": {"provider_type": "openai", "api_key_encrypted": provider_ciphertext}
+            },
+        })
+        .to_string();
+
+        for failure in [
+            MasterKeyError::KeyLocked,
+            MasterKeyError::KeyMissing,
+            MasterKeyError::KeyUnavailable,
+            MasterKeyError::InvalidKey,
+        ] {
+            let temp_home = TempHome::new();
+            temp_home.set_config_json(&original);
+            let path = temp_home.path.clone();
+            let _failure = crate::encryption::set_test_encryption_key_error(failure);
+            let expected = LegacyCredentialError::MasterKey(failure);
+            let mut config = Config::from_data_dir_without_env(Some(path.clone()));
+            assert_eq!(config.hydrate_proxy_auth_from_encrypted(), Err(expected));
+            assert_eq!(
+                config.hydrate_provider_api_keys_from_encrypted(),
+                Err(expected)
+            );
+            assert_eq!(
+                config.hydrate_provider_instance_api_keys_from_encrypted(),
+                Err(expected)
+            );
+
+            config.server.port = 3217;
+            config.refresh_encrypted_secrets().unwrap();
+            let error = config.save_to_legacy_dir(path.clone()).unwrap_err();
+            assert_eq!(error.downcast_ref(), Some(&expected));
+            assert!(std::fs::read_to_string(path.join("config.json")).unwrap() == original);
+            assert!(!path.join("credentials.json").exists());
+
+            let reloaded = Config::from_data_dir_without_env(Some(path));
+            assert!(reloaded.proxy_auth.is_none());
+            assert!(reloaded.proxy_auth_encrypted.is_none());
+            assert!(reloaded.extra[proxy_field].as_str() == Some(proxy_ciphertext.as_str()));
+            let openai = reloaded.providers().openai.as_ref().unwrap();
+            assert!(openai.api_key.is_empty());
+            assert!(openai.api_key_encrypted.as_deref() == Some(provider_ciphertext.as_str()));
+            let instance = &reloaded.provider_instances["fixture"];
+            assert!(instance.api_key.is_empty());
+            assert!(instance.api_key_encrypted.as_deref() == Some(provider_ciphertext.as_str()));
+            let anthropic = reloaded.providers().anthropic.as_ref().unwrap();
+            assert_eq!(
+                anthropic.credential_ref.as_ref().unwrap().as_str(),
+                provider_ref
+            );
+        }
+        drop(key);
+    }
+
+    #[test]
+    fn legacy_provider_sidecar_migration_reports_key_source_failure_without_a_rewrite() {
+        use crate::config_crypto::LegacyCredentialError;
+        use crate::master_key::MasterKeyError;
+
+        let path = tempfile::tempdir().unwrap();
+        let _key = crate::encryption::set_test_encryption_key([0x45; 32]);
+        let ciphertext = crate::encryption::encrypt("sample-provider-key").unwrap();
+        let sidecar = path.path().join("providers.json");
+        let original = serde_json::json!({
+            "openai": {
+                "api_key_encrypted": ciphertext,
+                "credential_ref": "provider.openai.api_key",
+                "model": "saved-model"
+            }
+        })
+        .to_string();
+        std::fs::write(&sidecar, &original).unwrap();
+        let _failure = crate::encryption::set_test_encryption_key_error(MasterKeyError::KeyLocked);
+
+        let error = crate::migrate_provider_mcp_credentials(path.path()).unwrap_err();
+        assert!(matches!(
+            error,
+            crate::ConfigStoreError::LegacyCredential(LegacyCredentialError::MasterKey(
+                MasterKeyError::KeyLocked
+            ))
+        ));
+        assert!(std::fs::read_to_string(sidecar).unwrap() == original);
+        assert!(!path.path().join("credentials.json").exists());
     }
 
     #[test]
