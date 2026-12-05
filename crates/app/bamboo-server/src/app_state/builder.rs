@@ -769,6 +769,12 @@ impl AppState {
             crate::skill_runtime::WorkspaceHandoffs::new(storage.clone(), agent_runners.clone())
                 .with_actor_directory(session_store.clone()),
         );
+        let discussions = crate::discussions::Discussions::new(
+            &bamboo_home_dir,
+            storage.clone(),
+            session_inbox.clone(),
+            session_activation_router.clone(),
+        );
         let (base_tools, native_tool_ceiling) = build_base_tools(
             config.clone(),
             permission_checker.clone(),
@@ -794,6 +800,7 @@ impl AppState {
             diagnostics.clone(),
             workflow_workspace_scope_guard.clone(),
             workspace_handoffs.clone(),
+            discussions.clone(),
         );
 
         // The workflow engine executes against the base tool surface. The
@@ -1532,6 +1539,7 @@ impl AppState {
             ),
         );
         if startup.start_inbox_reconciler() {
+            discussions.start_polling(mcp_proxy_shutdown.clone());
             tickets.spawn_project_scans(mcp_proxy_shutdown.clone());
             observer_subscriptions.spawn_material_notifications(mcp_proxy_shutdown.clone());
             observer_subscriptions.tick(chrono::Utc::now()).await;
@@ -1722,6 +1730,7 @@ impl AppState {
         Ok(Self {
             browser,
             app_data_dir: bamboo_home_dir,
+            discussions,
             memory_store,
             tool_event_publisher,
             tool_event_router,
