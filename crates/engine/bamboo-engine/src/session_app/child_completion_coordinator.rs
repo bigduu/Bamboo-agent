@@ -21,7 +21,8 @@ use bamboo_domain::{
 use crate::app_context::AgentSessionContext;
 use crate::execution::agent_spawn::spawn_session_execution_with_title_generation;
 use crate::execution::child_completion::{
-    CHILD_STOP_UNCONFIRMED_INSTRUCTION, CHILD_WAIT_WATCHDOG_SUBSYSTEM,
+    is_local_chat_delegation_parent, CHILD_STOP_UNCONFIRMED_INSTRUCTION,
+    CHILD_WAIT_WATCHDOG_SUBSYSTEM,
 };
 use crate::execution::{
     reserve_runner_core, reserve_session_execution, AgentRunner, AgentStatus, ChildCompletion,
@@ -177,6 +178,7 @@ async fn prepare_session_inbox_activation(
                 latest.created_at != birth || crate::ticket_runtime::is_managed_work_root(latest)
             }) || latest.is_parked_for_planned_update()
                 || latest.has_pending_question()
+                || is_local_chat_delegation_parent(latest)
                 || latest
                     .metadata
                     .contains_key(bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY)
@@ -1745,6 +1747,12 @@ impl ChildCompletionCoordinator {
                 );
                 return;
             };
+            // Local Chat consumes the canonical Child result through its own
+            // turn journal. The lineage-only Root must not receive an Inbox
+            // outcome or start a second, Actor-owned parent turn.
+            if is_local_chat_delegation_parent(&parent) {
+                return;
+            }
 
             let expected_parent = parent.clone();
 

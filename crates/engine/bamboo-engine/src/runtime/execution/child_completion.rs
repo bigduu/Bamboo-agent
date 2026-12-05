@@ -19,6 +19,17 @@ const MAX_PENDING_TERMINAL_SOURCE_BYTES: usize = 8192;
 pub(crate) const CHILD_WAIT_WATCHDOG_SUBSYSTEM: &str = "child_wait_watchdog";
 pub(crate) const CHILD_STOP_UNCONFIRMED_INSTRUCTION: &str = "child_stop_unconfirmed";
 
+pub const LOCAL_CHAT_DELEGATION_ORIGIN: &str = "local_chat_delegation";
+pub const LOCAL_CHAT_DELEGATION_ROLE: &str = "local-chat-text";
+
+pub fn is_local_chat_delegation_parent(session: &Session) -> bool {
+    session.kind == SessionKind::Root
+        && session
+            .metadata
+            .get("session.origin.v1")
+            .is_some_and(|origin| origin == LOCAL_CHAT_DELEGATION_ORIGIN)
+}
+
 /// A seal stored by the final runtime writer in the existing Session commit.
 /// It is not a second outcome store: later input/output makes it unavailable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -353,6 +364,15 @@ impl ChildCompletionSource {
             return None;
         }
         self.committed_result_text(child).map(str::to_owned)
+    }
+
+    /// Read the exact result from an already committed Child transcript.
+    pub fn read_committed_result<'a>(child: &'a Session, parent: &Session) -> Option<&'a str> {
+        let source = Self::from_committed_session(child)?;
+        if source.status != "completed" || !source.matches_parent(child, parent) {
+            return None;
+        }
+        source.committed_result_text(child)
     }
 
     /// Read the result text after validating this source against the Child snapshot.

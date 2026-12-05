@@ -876,6 +876,7 @@ async fn subscribe_with_actor_resume(
                 out_tx,
                 encoding,
                 ch.to_owned(),
+                actor_host_owner,
             )
         }
         Channel::Agent(sid) => {

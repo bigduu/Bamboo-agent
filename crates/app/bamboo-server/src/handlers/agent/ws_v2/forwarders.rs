@@ -863,11 +863,15 @@ pub(crate) fn spawn_local_chat_forwarder(
     out: OutboundTx,
     encoding: Encoding,
     ch: String,
+    may_resume: bool,
 ) -> tokio::task::JoinHandle<()> {
     use super::super::local_chat;
 
     tokio::spawn(async move {
         let seq = AgentSeq::default();
+        if may_resume {
+            local_chat::resume_delegation(&state, &session_id).await;
+        }
         let (terminal, committed) = if let Some(run) = state.local_chats.live(&session_id) {
             let mut progress = run.progress.subscribe();
             let started = AgentEvent::ExecutionStarted {

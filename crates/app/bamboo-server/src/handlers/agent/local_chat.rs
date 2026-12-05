@@ -1,16 +1,17 @@
-//! A Host-owned text turn. Admission and execution are one operation. No
-//! Actor registration, Inbox, runner reservation or Session snapshot is used.
+//! Host-owned text turns and streaming. Actor is used only when a turn
+//! delegates a text assignment.
 
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
 use actix_web::{http::StatusCode, web, HttpRequest, HttpResponse};
+use bamboo_agent_core::tools::{accumulator::ToolCallAccumulator, ToolCall, ToolSchema};
 use bamboo_agent_core::{AgentEvent, Message};
 use bamboo_domain::{RootThinkingMode, SessionPermissionMode, TokenUsage};
 use bamboo_engine::model_config_helper::try_resolve_primary_model;
 use bamboo_llm::{LLMChunk, LLMProvider, LLMRequestOptions, PromptIR, Segment, SegmentRole};
-use bamboo_storage::local_chat::{self, Input, Outcome, Transcript};
+use bamboo_storage::local_chat::{self, Delegation, DelegationStatus, Input, Outcome, Transcript};
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use tokio::sync::watch;
@@ -23,6 +24,7 @@ use crate::handlers::settings::is_local_request;
 
 use super::chat::{ChatRequest, ChatResponse};
 
+mod delegation;
 mod journal;
 use journal::{schedule_flush, Slot, MAX_PENDING_RECORDS};
 pub(crate) use journal::{LocalChats, Persistence};
@@ -31,6 +33,7 @@ const TRANSPORT_HEADER: &str = "Bamboo-Chat-Mode";
 const TRANSPORT: &str = "local-jsonl";
 const TURN_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_TOOL_CALL_BYTES: usize = 16 * 1024;
 
 pub(crate) struct LiveRun {
     pub id: String,
@@ -192,6 +195,9 @@ pub(crate) async fn try_send(
         Ok(slot) => slot,
         Err(error) => return Some(storage_error(error)),
     };
+    if let Err(error) = resume_slot(state, &session_id, &slot, &config) {
+        return Some(json_error(StatusCode::CONFLICT, error));
+    }
     let (run, provider) = {
         let mut chat = slot.get().expect("initialized chat").lock();
         if chat.deleting {
@@ -315,6 +321,79 @@ impl LiveRun {
     }
 }
 
+/// Reattach lazily when the local client opens the conversation after restart.
+/// A normal turn has no recovery dependency or disk barrier of its own.
+pub(crate) async fn resume_delegation(state: &web::Data<AppState>, id: &str) {
+    if !state.local_chats.writable() || state.local_chats.live(id).is_some() {
+        return;
+    }
+    if let Ok(slot) = state.local_chats.slot(id, true).await {
+        let recoverable = slot
+            .get()
+            .expect("initialized chat")
+            .lock()
+            .transcript
+            .turns
+            .last()
+            .is_some_and(|turn| turn.outcome.is_none() && turn.delegation.is_some());
+        if !recoverable {
+            return;
+        }
+        let config = state.config.read().await.clone();
+        if let Err(error) = resume_slot(state, id, &slot, &config) {
+            tracing::warn!(session_id = id, %error, "Could not resume the delegated chat turn");
+        }
+    }
+}
+
+fn resume_slot(
+    state: &web::Data<AppState>,
+    id: &str,
+    slot: &Arc<Slot>,
+    config: &bamboo_config::Config,
+) -> Result<(), String> {
+    let (run, provider) = {
+        let mut chat = slot.get().expect("initialized chat").lock();
+        if chat.deleting || chat.run.is_some() || !state.local_chats.writable() {
+            return Ok(());
+        }
+        let Some(turn) = chat
+            .transcript
+            .turns
+            .last()
+            .filter(|turn| turn.outcome.is_none())
+        else {
+            return Ok(());
+        };
+        let Some(task) = &turn.delegation else {
+            return Ok(());
+        };
+        let input = &turn.input;
+        let selected =
+            try_resolve_primary_model(config, &state.provider_registry, &input.model_ref)
+                .map_err(|error| error.to_string())?;
+        let run = LiveRun::new(
+            input.user.id.clone(),
+            input.user.created_at,
+            Progress {
+                text: task.request.content.clone(),
+                reasoning: task.request.reasoning.clone().unwrap_or_default(),
+                ..Progress::default()
+            },
+        );
+        chat.run = Some(run.clone());
+        (run, selected.provider)
+    };
+    state.local_chats.runtime.spawn(run_turn(
+        state.clone(),
+        id.to_owned(),
+        run,
+        slot.clone(),
+        provider,
+    ));
+    Ok(())
+}
+
 fn receipt(log: &Transcript, message_id: &str, digest: &str) -> Option<bool> {
     log.turns
         .iter()
@@ -354,16 +433,74 @@ async fn run_turn(
     slot: Arc<Slot>,
     provider: Arc<dyn LLMProvider>,
 ) {
+    let outcome = tokio::select! {
+        biased;
+        _ = run.cancel.cancelled() => Outcome::Cancelled,
+        result = tokio::time::timeout(TURN_TIMEOUT, complete_turn(&state, &id, &run, &slot, provider.as_ref())) => {
+            match result {
+                Ok(Ok(outcome)) => outcome,
+                Ok(Err(message)) => Outcome::Error { message },
+                Err(_) => Outcome::Error { message: "The local chat turn timed out".into() },
+            }
+        }
+    };
+    let terminal = terminal_event(Some(&outcome));
+    let mut chat = slot.get().expect("initialized chat").lock();
+    let task = chat
+        .transcript
+        .turns
+        .last()
+        .and_then(|turn| turn.delegation.as_ref());
+    if task.is_some() && state.local_chats.shutting_down() {
+        // Retain the intent (and any result already staged) for a cold attach.
+        run.progress
+            .send_modify(|view| view.terminal = Some(terminal));
+        state.local_chats.wake_waiters();
+        return;
+    }
+    if let Some(task_id) = task
+        .filter(|task| task.result.is_none())
+        .map(|task| task.task_id)
+    {
+        let change = chat
+            .transcript
+            .finish_delegation(
+                &id,
+                run.id.clone(),
+                task_id,
+                delegation::unavailable("The chat stopped waiting for the Actor result."),
+            )
+            .expect("matching unfinished delegation");
+        chat.pending.push_back(Arc::new(change));
+    }
+    let change = chat
+        .transcript
+        .finish(&id, run.id.clone(), outcome)
+        .expect("matching accepted turn");
+    chat.pending.push_back(Arc::new(change));
+    run.progress
+        .send_modify(|progress| progress.terminal = Some(terminal));
+    schedule_flush(&state, &id, &slot, &mut chat);
+}
+
+async fn complete_turn(
+    state: &web::Data<AppState>,
+    id: &str,
+    run: &LiveRun,
+    slot: &Arc<Slot>,
+    provider: &dyn LLMProvider,
+) -> Result<Outcome, String> {
     let chat = slot.get().expect("initialized chat");
-    let (ir, model, reasoning_effort) = {
+    let (mut ir, target, reasoning_effort, birth, existing) = {
         let view = chat.lock();
         let log = &view.transcript;
-        let input = &log.turns.last().expect("accepted turn").input;
+        let turn = log.turns.last().expect("accepted turn");
+        let input = &turn.input;
         let first = log.turns.first().expect("accepted turn");
         let system_text = [
             first.input.system_prompt.trim(),
             input.enhance_prompt.trim(),
-            "This text chat does not have access to external tools.",
+            "This chat can delegate one text assignment when the user asks for a subagent. Answer ordinary text questions directly.",
         ]
         .into_iter()
         .filter(|part| !part.is_empty())
@@ -377,43 +514,139 @@ async fn run_turn(
             )],
             ..Default::default()
         };
-        (ir, input.model_ref.model.clone(), input.reasoning_effort)
+        (
+            ir,
+            input.model_ref.clone(),
+            input.reasoning_effort,
+            first.input.user.created_at,
+            turn.delegation.clone(),
+        )
     };
     let options = LLMRequestOptions {
-        session_id: Some(id.clone()),
+        session_id: Some(id.to_owned()),
         reasoning_effort,
         request_purpose: Some("local_chat".into()),
         ..Default::default()
     };
-    let mut usage = TokenUsage::default();
-    let outcome = tokio::select! {
-        biased;
-        _ = run.cancel.cancelled() => Outcome::Cancelled,
-        result = tokio::time::timeout(TURN_TIMEOUT, generate(&run, provider.as_ref(), &ir, &model, &options, &mut usage)) => {
-            match result {
-                Ok(Ok(())) => {
-                    let progress = run.progress.borrow();
-                    let assistant = Message::assistant_with_reasoning(
-                        progress.text.clone(), None,
-                        (!progress.reasoning.is_empty()).then(|| progress.reasoning.clone()),
-                    );
-                    Outcome::Completed { assistant: Box::new(assistant), usage }
-                }
-                Ok(Err(message)) => Outcome::Error { message },
-                Err(_) => Outcome::Error { message: "The local chat model timed out".into() },
+    let (task, assignment) = if let Some(task) = existing {
+        (task, None)
+    } else {
+        let mut first_options = options.clone();
+        first_options.parallel_tool_calls = Some(false);
+        let first = generate(
+            run,
+            provider,
+            &ir,
+            &target.model,
+            &first_options,
+            &[delegation::tool()],
+        )
+        .await?;
+        let Some(call) = first.call else {
+            return Ok(completed(run, 0, 0, first.usage));
+        };
+        let assignment = delegation::assignment(&call)?;
+        let task = Delegation {
+            task_id: Uuid::new_v4(),
+            request: {
+                let progress = run.progress.borrow();
+                Message::assistant_with_reasoning(
+                    progress.text.clone(),
+                    Some(vec![call]),
+                    (!progress.reasoning.is_empty()).then(|| progress.reasoning.clone()),
+                )
+                .with_reasoning_signature(first.reasoning_signature)
+            },
+            usage: first.usage,
+            result: None,
+        };
+        let sequence = {
+            let mut chat = chat.lock();
+            if chat.pending.len() + 3 > MAX_PENDING_RECORDS {
+                return Err("Local chat history is still waiting to be saved".into());
             }
+            let change = chat
+                .transcript
+                .request_delegation(
+                    id,
+                    run.id.clone(),
+                    task.task_id,
+                    task.request.clone(),
+                    task.usage,
+                )
+                .expect("validated delegation request");
+            let sequence = change.sequence();
+            chat.pending.push_back(Arc::new(change));
+            schedule_flush(state, id, slot, &mut chat);
+            sequence
+        };
+        // Dispatch is the only side effect that needs a disk barrier. Tokens
+        // generated before the tool call have already reached the live stream.
+        state.local_chats.wait_for_record(slot, sequence).await;
+        (task, Some(assignment))
+    };
+
+    let result = match task.result {
+        Some(result) => result,
+        None => {
+            let result = delegation::resolve(state, id, birth, &target, &task, assignment).await;
+            let mut chat = chat.lock();
+            let change = chat
+                .transcript
+                .finish_delegation(id, run.id.clone(), task.task_id, result.clone())
+                .expect("matching unfinished delegation");
+            chat.pending.push_back(Arc::new(change));
+            schedule_flush(state, id, slot, &mut chat);
+            result
         }
     };
-    let terminal = terminal_event(Some(&outcome));
-    let mut chat = chat.lock();
-    let change = chat
-        .transcript
-        .finish(&id, run.id.clone(), outcome)
-        .expect("matching accepted turn");
-    chat.pending.push_back(Arc::new(change));
-    run.progress
-        .send_modify(|progress| progress.terminal = Some(terminal));
-    schedule_flush(&state, &id, &slot, &mut chat);
+    let offset = task.request.content.len();
+    let reasoning_offset = task.request.reasoning.as_ref().map_or(0, String::len);
+    let call_id = task
+        .request
+        .tool_calls
+        .as_ref()
+        .expect("validated tool call")[0]
+        .id
+        .clone();
+    ir.segments[0].messages.extend([
+        task.request,
+        Message::tool_result_with_status(
+            call_id,
+            result.content,
+            matches!(result.status, DelegationStatus::Completed),
+        ),
+    ]);
+    let last = generate(run, provider, &ir, &target.model, &options, &[]).await?;
+    let mut usage = task.usage;
+    usage.add_assign(last.usage);
+    Ok(completed(run, offset, reasoning_offset, usage))
+}
+
+fn completed(
+    run: &LiveRun,
+    text_offset: usize,
+    reasoning_offset: usize,
+    usage: TokenUsage,
+) -> Outcome {
+    let progress = run.progress.borrow();
+    let reasoning = &progress.reasoning[reasoning_offset..];
+    let assistant = Message::assistant_with_reasoning(
+        &progress.text[text_offset..],
+        None,
+        (!reasoning.is_empty()).then(|| reasoning.to_owned()),
+    );
+    Outcome::Completed {
+        assistant: Box::new(assistant),
+        usage,
+    }
+}
+
+#[derive(Default)]
+struct Generation {
+    call: Option<ToolCall>,
+    usage: TokenUsage,
+    reasoning_signature: Option<String>,
 }
 
 async fn generate(
@@ -422,30 +655,69 @@ async fn generate(
     ir: &PromptIR,
     model: &str,
     options: &LLMRequestOptions,
-    usage: &mut TokenUsage,
-) -> Result<(), String> {
+    tools: &[ToolSchema],
+) -> Result<Generation, String> {
     let mut chunks = provider
-        .chat_stream_ir(ir, &[], None, model, Some(options))
+        .chat_stream_ir(ir, tools, None, model, Some(options))
         .await
         .map_err(|error| error.to_string())?;
-    let mut output_bytes = 0usize;
+    let (text_offset, mut output_bytes) = {
+        let progress = run.progress.borrow();
+        (
+            progress.text.len(),
+            progress.text.len() + progress.reasoning.len(),
+        )
+    };
+    let mut generated = Generation::default();
+    let mut calls = ToolCallAccumulator::new();
+    let mut call_bytes = 0usize;
     while let Some(chunk) = chunks.next().await {
         let chunk = chunk.map_err(|error| error.to_string())?;
         let (text, reasoning) = match chunk {
             LLMChunk::Token(text) => (text, false),
             LLMChunk::ReasoningToken(text) => (text, true),
             LLMChunk::Done => {
-                return if run.progress.borrow().text.is_empty() {
+                let had_tool_calls = !calls.is_empty();
+                let complete_calls = calls.finalize();
+                if had_tool_calls {
+                    let [call]: [ToolCall; 1] = complete_calls.try_into().map_err(|_| {
+                        "Local chat allows one complete delegation per turn".to_string()
+                    })?;
+                    if tools.is_empty() {
+                        return Err(
+                            "The model requested another delegation in the same turn".into()
+                        );
+                    }
+                    generated.call = Some(call);
+                }
+                return if !had_tool_calls && run.progress.borrow().text.len() == text_offset {
                     Err("The model completed without a text response".into())
                 } else {
-                    Ok(())
+                    Ok(generated)
+                };
+            }
+            LLMChunk::ToolCalls(fragments) => {
+                call_bytes += fragments.iter().map(tool_call_size).sum::<usize>();
+                if call_bytes > MAX_TOOL_CALL_BYTES {
+                    return Err("Local chat tool call exceeded its size limit".into());
                 }
+                calls.extend(fragments);
+                continue;
             }
-            LLMChunk::ToolCalls(calls) if !calls.is_empty() => {
-                return Err("Local text chat cannot run tools".into())
+            LLMChunk::ToolCallsIndexed(fragments) => {
+                call_bytes += fragments
+                    .iter()
+                    .map(|(_, call)| tool_call_size(call))
+                    .sum::<usize>();
+                if call_bytes > MAX_TOOL_CALL_BYTES {
+                    return Err("Local chat tool call exceeded its size limit".into());
+                }
+                calls.extend_indexed(fragments);
+                continue;
             }
-            LLMChunk::ToolCallsIndexed(calls) if !calls.is_empty() => {
-                return Err("Local text chat cannot run tools".into())
+            LLMChunk::ReasoningSignature(signature) if signature.len() <= MAX_TOOL_CALL_BYTES => {
+                generated.reasoning_signature = (!signature.is_empty()).then_some(signature);
+                continue;
             }
             LLMChunk::ProviderUsage {
                 input_tokens,
@@ -453,6 +725,7 @@ async fn generate(
                 total_tokens,
                 ..
             } => {
+                let usage = &mut generated.usage;
                 usage.prompt_tokens = input_tokens.unwrap_or(usage.prompt_tokens);
                 usage.completion_tokens = output_tokens.unwrap_or(usage.completion_tokens);
                 usage.total_tokens = total_tokens
@@ -476,4 +749,8 @@ async fn generate(
         }
     }
     Err("The model stream ended before completing its response".into())
+}
+
+fn tool_call_size(call: &ToolCall) -> usize {
+    call.id.len() + call.function.name.len() + call.function.arguments.len()
 }

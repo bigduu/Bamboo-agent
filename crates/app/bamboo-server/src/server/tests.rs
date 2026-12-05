@@ -29,6 +29,8 @@ use super::WebService;
 use crate::{routes::configure_routes, AppState};
 use bamboo_config::TlsConfig;
 
+mod local_chat_delegation;
+
 #[test]
 fn test_web_service_lifecycle() {
     let temp_dir = tempfile::tempdir().expect("failed to create temp dir");
@@ -308,9 +310,11 @@ async fn local_chat_starts_streams_and_accepts_followups_while_disk_is_locked() 
         .unwrap()
         .iter()
         .any(|message| message["content"] == "reply-1"));
-    assert!(requests
-        .iter()
-        .all(|request| { request["tools"].as_array().is_none_or(Vec::is_empty) }));
+    assert!(requests.iter().all(|request| {
+        request["tools"].as_array().is_some_and(|tools| {
+            tools.len() == 1 && tools[0]["function"]["name"] == "SubAgent"
+        })
+    }));
     drop(requests);
     stop_server(host_handle, host_join).await;
     stop_server(provider_handle, provider_join).await;
