@@ -25,6 +25,7 @@ fn fixture(session: &mut Session) -> LoopRunState {
     task_context.task_list_dirty = true;
     LoopRunState {
         session_id: session.id.clone(),
+        final_reply_id: None,
         execution_id: "synthetic-routing-execution".into(),
         current_inputs: None,
         model_name: "main-a".into(),

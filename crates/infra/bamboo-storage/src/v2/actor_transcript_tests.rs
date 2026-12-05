@@ -1309,9 +1309,12 @@ async fn actor_glob_pair_preserves_physical_prefix_and_rejects_every_unsupported
         "elapsed_ms": 17, "is_mutating": false, "auto_approved": true,
         "tool_name": "Glob", "success": true,
     }));
+    req.messages[2].metadata = Some(json!({
+        "turn_stats": { "completed_at": "2026-12-05T02:00:00Z", "total_tokens": 1234 },
+    }));
     let directory = actor_dir(home.path(), true);
     let before = files(&directory);
-    for change in 0..22 {
+    for change in 0..24 {
         let mut bad = req.clone();
         match change {
             0 => {
@@ -1353,7 +1356,12 @@ async fn actor_glob_pair_preserves_physical_prefix_and_rejects_every_unsupported
             18 => bad.messages[1].metadata.as_mut().unwrap()["elapsed_ms"] = json!(-1),
             19 => bad.messages[1].metadata.as_mut().unwrap()["elapsed_ms"] = json!({"ms":17}),
             20 => bad.messages[0].metadata = req.messages[1].metadata.clone(),
-            _ => bad.messages[2].metadata = req.messages[1].metadata.clone(),
+            21 => bad.messages[2].metadata = req.messages[1].metadata.clone(),
+            22 => bad.messages[0].metadata = req.messages[2].metadata.clone(),
+            _ => {
+                bad.messages[2].metadata.as_mut().unwrap()["turn_stats"]["completed_at"] =
+                    json!("invalid")
+            }
         }
         unchanged_rejection(&store, &directory, bad).await;
     }

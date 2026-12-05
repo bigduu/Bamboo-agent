@@ -321,7 +321,7 @@ fn validate_suffix(request: &ActorTranscriptAppend, main: &Session) -> Result<Se
         }
         validate_glob_suffix(&request.messages, main)?;
     }
-    for m in &request.messages {
+    for (index, m) in request.messages.iter().enumerate() {
         if m.id.trim().is_empty()
             || !ids.insert(m.id.as_str())
             || (!typed
@@ -334,7 +334,10 @@ fn validate_suffix(request: &ActorTranscriptAppend, main: &Session) -> Result<Se
             || m.content_parts.is_some()
             || m.image_ocr.is_some()
             || m.metadata.as_ref().is_some_and(|metadata| {
-                !typed || m.role != Role::Tool || !glob_lifecycle_metadata(metadata)
+                !typed
+                    || !(m.role == Role::Tool && glob_lifecycle_metadata(metadata)
+                        || index + 1 == request.messages.len()
+                            && m.has_only_final_reply_turn_stats())
             })
             || m.compressed
             || m.compressed_by_event_id.is_some()

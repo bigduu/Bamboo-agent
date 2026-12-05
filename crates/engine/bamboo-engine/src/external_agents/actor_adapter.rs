@@ -5724,16 +5724,23 @@ impl LocalToolCollector {
             .iter()
             .map(|message| (**message).clone())
             .collect();
+        let completed_text = match terminal {
+            LocalToolTerminal::Completed(text) => text,
+            LocalToolTerminal::Cancelled => None,
+        };
         let mut pending = HashMap::new();
         let mut used = std::collections::HashSet::new();
-        for message in &suffix {
+        for (index, message) in suffix.iter().enumerate() {
             if !ids.insert(message.id.clone()) || message.never_compress {
                 return Err(local_tool_history_unsupported());
             }
             match message.role {
                 Role::Assistant => {
+                    let accepts_turn_stats = index + 1 == suffix.len()
+                        && completed_text == Some(message.content.as_str())
+                        && message.has_only_final_reply_turn_stats();
                     if !pending.is_empty()
-                        || message.metadata.is_some()
+                        || (message.metadata.is_some() && !accepts_turn_stats)
                         || message.tool_call_id.is_some()
                         || message.tool_success.is_some()
                     {
@@ -5827,10 +5834,6 @@ impl LocalToolCollector {
             }
         }
         let last = suffix.last();
-        let completed_text = match terminal {
-            LocalToolTerminal::Completed(text) => text,
-            LocalToolTerminal::Cancelled => None,
-        };
         let question_terminal =
             self.ticket_yield.as_ref().is_some_and(|(id, question)| {
                 last.is_some_and(|last| last.role == Role::Tool
@@ -11054,6 +11057,41 @@ mod tests {
             .event(&serde_json::to_value(data).unwrap())
             .unwrap());
         (collector, rows)
+    }
+
+    #[test]
+    fn local_tool_history_preserves_stats_for_the_exact_final_reply() {
+        let host = Session::new("usage-child", "model");
+        let tools = vec!["Read".into(), "Write".into()];
+        let report = "complete exact report";
+        let turn_stats = serde_json::json!({
+            "completed_at": "2026-12-05T02:00:00Z",
+            "total_tokens": 1234,
+        });
+        let metadata = serde_json::json!({ "turn_stats": turn_stats });
+        let validate = |is_last: bool, value: serde_json::Value| {
+            let (mut collector, _) = local_tool_sample(&host, false);
+            let rows = collector.messages.as_mut().unwrap();
+            let position = if is_last { rows.len() - 1 } else { 0 };
+            rows[position].phase = Some(bamboo_domain::MessagePhase::FinalAnswer);
+            rows[position].metadata = Some(value);
+            collector.suffix(&host, &tools, false, Some(report))
+        };
+        let accepted = validate(true, metadata.clone()).expect("valid final stats");
+        assert_eq!(accepted.last().unwrap().metadata.as_ref(), Some(&metadata));
+        assert!(validate(false, metadata).is_err());
+        assert!(validate(
+            true,
+            serde_json::json!({ "turn_stats": turn_stats, "other": true })
+        )
+        .is_err());
+        assert!(validate(
+            true,
+            serde_json::json!({ "turn_stats": {
+            "completed_at": "2026-12-05T02:00:00Z", "total_tokens": -1,
+        } })
+        )
+        .is_err());
     }
 
     #[test]
