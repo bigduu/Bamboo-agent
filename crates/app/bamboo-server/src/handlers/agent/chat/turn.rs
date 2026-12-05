@@ -55,6 +55,18 @@ pub(crate) async fn submit(
             if resume.session_id.trim().is_empty() {
                 return json_error(StatusCode::BAD_REQUEST, "A resume requires a session ID");
             }
+            // A continuation already selects a live run. A plain resume can
+            // otherwise claim an input while its Chat caller is acquiring it.
+            let _submission = if !http.headers().contains_key("Bamboo-Run-Id") {
+                Some(
+                    state
+                        .mutation_idempotency
+                        .lock_chat_submission(&resume.session_id)
+                        .await,
+                )
+            } else {
+                None
+            };
             execute::handler(
                 state,
                 http,

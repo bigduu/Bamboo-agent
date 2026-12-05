@@ -250,6 +250,12 @@ impl MutationIdempotencyStore {
         }
     }
 
+    /// Serialize publication to runner handoff within one existing session.
+    /// The guard is released as soon as the run receipt is ready.
+    pub(crate) async fn lock_chat_submission(self: &Arc<Self>, session_id: &str) -> KeyLockGuard {
+        self.lock_key(&format!("chat-session/{session_id}")).await
+    }
+
     /// Share the in-process key with ordinary chat, while the durable
     /// operation owns replay and can reconcile a transient failure on retry.
     pub(crate) async fn execute_durable<F, Fut>(
@@ -420,7 +426,7 @@ fn correlation_id(key_digest: &str) -> &str {
     key_digest.get(..16).unwrap_or(key_digest)
 }
 
-struct KeyLockGuard {
+pub(crate) struct KeyLockGuard {
     store: Arc<MutationIdempotencyStore>,
     key_digest: String,
     guard: Option<OwnedMutexGuard<()>>,

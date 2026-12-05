@@ -369,6 +369,18 @@ async fn submit_actor(
     };
     let session_id = request::resolve_session_id(req.session_id.as_deref());
     let activate_via_coordinator = matches!(delivery, super::turn::Delivery::AdmissionOnly);
+    // Two simultaneous sends to the same Actor must not publish both inputs
+    // before either caller obtains a runner and applies its turn options.
+    let _submission = if !activate_via_coordinator && req.session_id.is_some() {
+        Some(
+            state
+                .mutation_idempotency
+                .lock_chat_submission(&session_id)
+                .await,
+        )
+    } else {
+        None
+    };
     let Some(prepared) = prepared else {
         let response = handle_chat(
             state.clone(),
