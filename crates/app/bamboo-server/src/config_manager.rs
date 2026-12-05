@@ -21,7 +21,10 @@
 use serde_json::{Map, Value};
 
 use crate::error::AppError;
+use bamboo_config::config_crypto::LegacyCredentialError;
+use bamboo_config::master_key::MasterKeyError;
 use bamboo_config::patch::ProviderApiKeyIntents;
+use bamboo_config::ConfigStoreError;
 use bamboo_llm::Config;
 
 // Re-export pure domain logic from the config crate so server consumers
@@ -32,10 +35,36 @@ pub use bamboo_config::patch::{
     clear_provider_ciphertext_for_explicit_clears, connect_secret_intents, deep_merge_json,
     domains_for_root_patch, effects_for_root_patch, is_masked_api_key, notification_secret_intents,
     preserve_masked_connect_secrets, preserve_masked_notification_secrets,
-    preserve_masked_provider_api_keys, preserve_unpatched_notification_secrets,
-    preserve_unpatched_provider_secrets, provider_api_key_intents, sanitize_root_patch,
-    ConnectSecretIntents, DomainChanges, NotificationSecretIntents, PatchEffects, ReloadMode,
+    preserve_unpatched_notification_secrets, preserve_unpatched_provider_secrets,
+    provider_api_key_intents, sanitize_root_patch, ConnectSecretIntents, DomainChanges,
+    NotificationSecretIntents, PatchEffects, ReloadMode,
 };
+
+pub(crate) fn map_config_write_error(error: anyhow::Error) -> AppError {
+    let credential_error = error.chain().find_map(|cause| {
+        if let Some(error) = cause.downcast_ref::<LegacyCredentialError>() {
+            return Some(*error);
+        }
+        if let Some(error) = cause.downcast_ref::<MasterKeyError>() {
+            return Some((*error).into());
+        }
+        if let Some(ConfigStoreError::LegacyCredential(error)) = cause.downcast_ref() {
+            return Some(*error);
+        }
+        None
+    });
+    credential_error.map_or_else(|| AppError::InternalError(error), AppError::from)
+}
+
+fn encrypt_provider_api_key(key: &str, context: &str) -> Result<Option<String>, AppError> {
+    let key = key.trim();
+    if key.is_empty() {
+        return Ok(None);
+    }
+    bamboo_config::encryption::encrypt(key)
+        .map(Some)
+        .map_err(|error| map_config_write_error(error.context(context.to_owned())))
+}
 
 pub fn sync_provider_api_keys_encrypted_for_patch(
     config: &mut Config,
@@ -53,16 +82,10 @@ pub fn sync_provider_api_keys_encrypted_for_patch(
                     // secret into config.json here. An explicit NEW key resets
                     // api_key_from_env=false, so a real override still persists. #373.
                     if !openai.api_key_from_env {
-                        let api_key = openai.api_key.trim();
-                        openai.api_key_encrypted = if api_key.is_empty() {
-                            None
-                        } else {
-                            Some(bamboo_config::encryption::encrypt(api_key).map_err(|e| {
-                                AppError::InternalError(anyhow::anyhow!(
-                                    "Failed to encrypt OpenAI api_key: {e}"
-                                ))
-                            })?)
-                        };
+                        openai.api_key_encrypted = encrypt_provider_api_key(
+                            &openai.api_key,
+                            "Failed to encrypt OpenAI api_key",
+                        )?;
                     }
                 }
             }
@@ -70,16 +93,10 @@ pub fn sync_provider_api_keys_encrypted_for_patch(
                 if let Some(anthropic) = config.providers_mut().anthropic.as_mut() {
                     // Skip env-sourced keys (see openai above). #373.
                     if !anthropic.api_key_from_env {
-                        let api_key = anthropic.api_key.trim();
-                        anthropic.api_key_encrypted = if api_key.is_empty() {
-                            None
-                        } else {
-                            Some(bamboo_config::encryption::encrypt(api_key).map_err(|e| {
-                                AppError::InternalError(anyhow::anyhow!(
-                                    "Failed to encrypt Anthropic api_key: {e}"
-                                ))
-                            })?)
-                        };
+                        anthropic.api_key_encrypted = encrypt_provider_api_key(
+                            &anthropic.api_key,
+                            "Failed to encrypt Anthropic api_key",
+                        )?;
                     }
                 }
             }
@@ -87,31 +104,19 @@ pub fn sync_provider_api_keys_encrypted_for_patch(
                 if let Some(gemini) = config.providers_mut().gemini.as_mut() {
                     // Skip env-sourced keys (see openai above). #373.
                     if !gemini.api_key_from_env {
-                        let api_key = gemini.api_key.trim();
-                        gemini.api_key_encrypted = if api_key.is_empty() {
-                            None
-                        } else {
-                            Some(bamboo_config::encryption::encrypt(api_key).map_err(|e| {
-                                AppError::InternalError(anyhow::anyhow!(
-                                    "Failed to encrypt Gemini api_key: {e}"
-                                ))
-                            })?)
-                        };
+                        gemini.api_key_encrypted = encrypt_provider_api_key(
+                            &gemini.api_key,
+                            "Failed to encrypt Gemini api_key",
+                        )?;
                     }
                 }
             }
             "bodhi" => {
                 if let Some(bodhi) = config.providers_mut().bodhi.as_mut() {
-                    let api_key = bodhi.api_key.trim();
-                    bodhi.api_key_encrypted = if api_key.is_empty() {
-                        None
-                    } else {
-                        Some(bamboo_config::encryption::encrypt(api_key).map_err(|e| {
-                            AppError::InternalError(anyhow::anyhow!(
-                                "Failed to encrypt Bodhi api_key: {e}"
-                            ))
-                        })?)
-                    };
+                    bodhi.api_key_encrypted = encrypt_provider_api_key(
+                        &bodhi.api_key,
+                        "Failed to encrypt Bodhi api_key",
+                    )?;
                 }
             }
             _ => {}
@@ -120,16 +125,10 @@ pub fn sync_provider_api_keys_encrypted_for_patch(
 
     for instance_id in intents.provider_instances.iter() {
         if let Some(instance) = config.provider_instances.get_mut(instance_id) {
-            let api_key = instance.api_key.trim();
-            instance.api_key_encrypted = if api_key.is_empty() {
-                None
-            } else {
-                Some(bamboo_config::encryption::encrypt(api_key).map_err(|e| {
-                    AppError::InternalError(anyhow::anyhow!(
-                        "Failed to encrypt provider instance api_key for '{instance_id}': {e}"
-                    ))
-                })?)
-            };
+            instance.api_key_encrypted = encrypt_provider_api_key(
+                &instance.api_key,
+                "Failed to encrypt provider instance api_key",
+            )?;
         }
     }
 
@@ -185,6 +184,7 @@ pub fn build_merged_config(
     current: &Config,
     mut patch_obj: Map<String, Value>,
 ) -> Result<Config, AppError> {
+    bamboo_config::patch::remove_masked_provider_api_keys(&mut patch_obj);
     // Merge editable provider fields against their saved values. This keeps an
     // explicit value identical to the environment override meaningful.
     let mut saved = current.clone();
@@ -261,7 +261,6 @@ pub fn build_merged_config(
     // same ordering requirement (before hydration below).
     clear_notification_ciphertext_for_explicit_clears(&mut new_config, &notification_intents);
     clear_connect_ciphertext_for_explicit_clears(&mut new_config, &connect_intents);
-    new_config.hydrate_proxy_auth_from_encrypted();
     // Proxy auth is credential-store backed and intentionally omitted from the
     // compatibility JSON round-trip. Root PATCH sanitization forbids changing
     // both the secret and its reference, so preserve the already-hydrated live
@@ -269,18 +268,15 @@ pub fn build_merged_config(
     if new_config.proxy_auth_credential_ref == current.proxy_auth_credential_ref {
         new_config.proxy_auth = current.proxy_auth.clone();
     }
-    new_config.hydrate_provider_api_keys_from_encrypted();
-    new_config.hydrate_provider_instance_api_keys_from_encrypted();
+    // Restore env overrides ahead of legacy decryption so metadata updates
+    // keep their runtime-only precedence even when durable ciphertext is present.
+    new_config.preserve_env_sourced_provider_keys(current);
+    new_config.hydrate_legacy_provider_and_proxy_credentials();
     new_config.hydrate_mcp_secrets_from_encrypted();
     new_config.hydrate_env_vars_from_encrypted();
     new_config.hydrate_notifications_from_encrypted();
     preserve_unpatched_notification_secrets(&mut new_config, current, &notification_intents);
     new_config.hydrate_connect_platform_tokens_from_encrypted();
-    // The serde round-trip above drops every provider's `#[serde(skip_serializing)]`
-    // `api_key`; hydration only restores ciphertext-backed keys, so an env-sourced
-    // key (no ciphertext, #253) would be silently blanked by any settings PATCH.
-    // Copy env-sourced keys back from the live `current` config. #373.
-    new_config.preserve_env_sourced_provider_keys(current);
     // Same round-trip hazard for any OTHER plaintext-only key (ciphertext still
     // `None` in the live config — e.g. a provider instance freshly created via
     // the instance CRUD endpoints): hydration has nothing to decrypt and the
@@ -499,6 +495,136 @@ mod tests {
         );
         assert!(openai.api_key_from_env);
         assert!(openai.api_key_encrypted.is_none(), "still not persisted");
+    }
+
+    #[test]
+    fn masked_legacy_provider_echo_preserves_the_env_binding_and_saved_ciphertext() {
+        use bamboo_config::encryption::{
+            encrypt, set_test_encryption_key, set_test_encryption_key_error,
+        };
+
+        let _key = set_test_encryption_key([0x46; 32]);
+        let ciphertext = encrypt("synthetic-saved-key").unwrap();
+        let mut current = env_sourced_openai_config();
+        current
+            .providers_mut()
+            .openai
+            .as_mut()
+            .unwrap()
+            .api_key_encrypted = Some(ciphertext.clone());
+        let _failure = set_test_encryption_key_error(MasterKeyError::KeyLocked);
+        let patch = serde_json::json!({"providers": {"openai": {
+            "api_key": "****...****", "model": "edited-model"
+        }}});
+
+        let mut merged = build_merged_config(&current, assert_json_object(patch).unwrap()).unwrap();
+        merged.refresh_encrypted_secrets().unwrap();
+        let openai = merged.providers().openai.as_ref().unwrap();
+        assert!(openai.api_key_from_env);
+        assert_eq!(openai.api_key, "sk-env-secret");
+        assert_eq!(openai.model.as_deref(), Some("edited-model"));
+        assert!(openai.api_key_encrypted.as_deref() == Some(ciphertext.as_str()));
+    }
+
+    #[actix_web::test]
+    async fn locked_legacy_provider_preserves_ciphertext_and_reports_a_category_only_error() {
+        use actix_web::{body::to_bytes, http::StatusCode, ResponseError};
+        use bamboo_config::encryption::{
+            encrypt, set_test_encryption_key, set_test_encryption_key_error,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let _key = set_test_encryption_key([0x46; 32]);
+        let ciphertext = encrypt("synthetic-provider-key").unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut current: Config = serde_json::from_value(serde_json::json!({
+            "provider": "openai",
+            "providers": {"openai": {
+                "api_key_encrypted": ciphertext,
+                "base_url": format!("http://{}", listener.local_addr().unwrap())
+            }}
+        }))
+        .unwrap();
+        let failure = set_test_encryption_key_error(MasterKeyError::KeyLocked);
+        assert_eq!(
+            current.hydrate_provider_api_keys_from_encrypted(),
+            Err(MasterKeyError::KeyLocked.into())
+        );
+        let metadata_patch = serde_json::json!({"providers": {"openai": {
+            "api_key": "****...****", "model": "edited-model"
+        }}});
+        let mut merged =
+            build_merged_config(&current, assert_json_object(metadata_patch).unwrap()).unwrap();
+        merged.refresh_encrypted_secrets().unwrap();
+        let openai = merged.providers().openai.as_ref().unwrap();
+        assert_eq!(openai.model.as_deref(), Some("edited-model"));
+        assert!(openai.api_key.is_empty());
+        assert!(openai.api_key_encrypted.as_deref() == Some(ciphertext.as_str()));
+        let redacted = crate::handlers::settings::redact_config_for_api(
+            merged.to_compatibility_value().unwrap(),
+            &merged,
+        );
+        assert!(redacted["providers"]["openai"].get("api_key").is_none());
+        assert!(redacted["providers"]["openai"]
+            .get("api_key_encrypted")
+            .is_none());
+        assert!(matches!(
+            bamboo_llm::create_provider_with_dir(&merged, dir.path().to_owned()).await,
+            Err(bamboo_llm::LLMError::Auth(_))
+        ));
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+        );
+
+        let replacement: Map<String, Value> = serde_json::from_value(serde_json::json!({
+            "providers": {"openai": {"api_key": "sample-replacement"}}
+        }))
+        .unwrap();
+        let intents = provider_api_key_intents(&replacement);
+        let mut candidate = build_merged_config(&merged, replacement).unwrap();
+        let error =
+            sync_provider_api_keys_encrypted_for_patch(&mut candidate, &intents).unwrap_err();
+        let response = error.error_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body()).await.unwrap()).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"error": {
+                "type": "api_error", "code": "key_source_locked", "message": "configuration key is locked"
+            }})
+        );
+        assert!(
+            candidate
+                .providers()
+                .openai
+                .as_ref()
+                .unwrap()
+                .api_key_encrypted
+                .as_deref()
+                == Some(ciphertext.as_str())
+        );
+
+        drop(failure);
+        sync_provider_api_keys_encrypted_for_patch(&mut candidate, &intents).unwrap();
+        let mut reloaded: Config =
+            serde_json::from_value(candidate.to_compatibility_value().unwrap()).unwrap();
+        reloaded.hydrate_provider_api_keys_from_encrypted().unwrap();
+        assert_eq!(
+            reloaded.providers().openai.as_ref().unwrap().api_key,
+            "sample-replacement"
+        );
+        let clear: Map<String, Value> = serde_json::from_value(serde_json::json!({
+            "providers": {"openai": {"api_key": ""}}
+        }))
+        .unwrap();
+        let intents = provider_api_key_intents(&clear);
+        let mut candidate = build_merged_config(&reloaded, clear).unwrap();
+        sync_provider_api_keys_encrypted_for_patch(&mut candidate, &intents).unwrap();
+        let openai = candidate.providers().openai.as_ref().unwrap();
+        assert!(openai.api_key.is_empty());
+        assert!(openai.api_key_encrypted.is_none());
     }
 
     /// The live in-memory state right after `POST /provider-instances`:

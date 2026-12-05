@@ -29,12 +29,8 @@
 //! always refused (writing ciphertext directly is how cipher divergence — and
 //! real data loss — happens).
 //!
-//! `proxy_auth` needs one extra guard: unlike every other refresh,
-//! [`Config::refresh_proxy_auth_encrypted`] CLEARS the at-rest ciphertext when
-//! the in-memory plaintext is `None`. Since the JSON round-trip drops the
-//! (skip-serializing) plaintext, [`apply_dot_path_set`] carries `proxy_auth`
-//! over from the current config so an unrelated `config set` can never wipe
-//! stored proxy credentials.
+//! [`apply_dot_path_set`] carries hydrated `proxy_auth` over from the current
+//! config because the compatibility JSON omits its runtime value.
 
 use std::collections::BTreeSet;
 
@@ -664,8 +660,6 @@ mod tests {
         });
         let outcome =
             apply_dot_path_set(&config, "http_proxy", json!("http://proxy:8080")).unwrap();
-        // Without the carry-over, save_to_dir would CLEAR proxy_auth_encrypted
-        // (refresh_proxy_auth_encrypted nulls it when proxy_auth is None).
         assert_eq!(
             outcome
                 .config
