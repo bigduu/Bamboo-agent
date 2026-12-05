@@ -483,13 +483,8 @@ mod tests {
         )
         .await;
         for execute in [false, true] {
-            let uri = if execute {
-                format!("/api/v1/execute/{supervisor}")
-            } else {
-                "/api/v1/chat".into()
-            };
             let body = if execute {
-                serde_json::json!({})
+                serde_json::json!({"action":"resume","session_id":supervisor})
             } else {
                 serde_json::json!({
                     "session_id":supervisor, "message":"read private Ticket evidence", "model":"fixture-model"
@@ -498,7 +493,7 @@ mod tests {
             let response = test::call_service(
                 &app,
                 test::TestRequest::post()
-                    .uri(&uri)
+                    .uri("/api/v1/chat")
                     .peer_addr("203.0.113.17:5700".parse().unwrap())
                     .insert_header(("Idempotency-Key", "rollback-unauthenticated"))
                     .set_json(body)

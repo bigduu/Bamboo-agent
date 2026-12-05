@@ -115,8 +115,8 @@ async fn start_output_receipt(
     );
     let (status, body, _) = request_headers(
         state,
-        &format!("/api/v1/execute/{id}"),
-        json!({}),
+        "/api/v1/chat",
+        serde_json::json!({"action":"resume","session_id":id,"execution":{}}),
         &receipt_headers(&input, key),
     )
     .await;
@@ -128,13 +128,29 @@ async fn start_output_receipt(
     .await
     .unwrap();
     let run = body["run_id"].as_str().unwrap().to_owned();
+    committed_visible_text(
+        state,
+        id,
+        &run,
+        input["session_created_at"].as_str().unwrap(),
+        key,
+    )
+    .await;
+    (input, run)
+}
+async fn committed_visible_text(
+    state: &web::Data<AppState>,
+    id: &str,
+    run: &str,
+    birth: &str,
+    key: &str,
+) {
     // Provider production precedes the asynchronous fenced forwarder. Wait
     // for real HTTP publication, rather than treating provider entry as ACK.
-    let birth = input["session_created_at"].as_str().unwrap();
     let expected = format!("visible answer for {key}");
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
         loop {
-            let (status, published) = output(state, id, &run, Some(birth)).await;
+            let (status, published) = output(state, id, run, Some(birth)).await;
             assert_eq!(status, StatusCode::OK, "{published}");
             if published["output"]["messages"]
                 .as_array()
@@ -147,7 +163,6 @@ async fn start_output_receipt(
     })
     .await
     .expect("selected visible text was not published through the real HTTP output boundary");
-    (input, run)
 }
 async fn committed_output(state: &web::Data<AppState>, id: &str, run: &str, birth: &str) -> Value {
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
@@ -439,8 +454,8 @@ async fn run_output_cancelled_before_binding_never_starts_title_or_primary() {
     });
     let (status, body, _) = request_headers(
         &state,
-        &format!("/api/v1/execute/{id}"),
-        json!({}),
+        "/api/v1/chat",
+        serde_json::json!({"action":"resume","session_id":id,"execution":{}}),
         &receipt_headers(&input, "cancel-before-output"),
     )
     .await;
@@ -578,23 +593,34 @@ async fn root_chat_receipt_actual_http_retry_conflict_selected_cancel_and_siblin
     assert!(sibling["ingress_seq"].as_u64().unwrap() > 0);
 
     let chat_body = json!({"session_id":id,"message":"ROOT_CHAT_SELECTED"});
-    let chat_headers = [("Idempotency-Key", "root-chat-returned-receipt".to_owned())];
-    let (status, raw, _) =
+    let chat_headers = [
+        ("Idempotency-Key", "root-chat-returned-receipt".to_owned()),
+        ("Bamboo-Session-Created-At", birth.to_owned()),
+        ("Bamboo-Output-Scope", "activation-receipt".to_owned()),
+    ];
+    let (status, raw, headers) =
         request_headers(&state, "/api/v1/chat", chat_body.clone(), &chat_headers).await;
-    assert_eq!(status, StatusCode::CREATED, "{raw}");
-    assert!(
-        raw["message_id"].is_string(),
-        "real Root Chat must return its receipt: {raw}"
+    assert_eq!(status, StatusCode::ACCEPTED, "{raw}");
+    let run = raw["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        headers["bamboo-input-id"],
+        raw["message_id"].as_str().unwrap()
     );
+    assert_eq!(
+        headers["bamboo-ingress-seq"].to_str().unwrap(),
+        raw["ingress_seq"].to_string()
+    );
+    assert_eq!(headers["bamboo-output-scope"], "activation-receipt");
     assert!(raw["ingress_seq"].as_u64().unwrap() > sibling["ingress_seq"].as_u64().unwrap());
     assert_ne!(raw["message_id"], sibling["message_id"]);
-    assert!(deferred.requests.lock().unwrap().iter().any(
+    assert!(!deferred.requests.lock().unwrap().iter().any(
         |(target, generation)| target == id && Some(*generation) == raw["ingress_seq"].as_u64()
     ));
-    let (status, retry, _) =
+    let (status, retry, retry_headers) =
         request_headers(&state, "/api/v1/chat", chat_body.clone(), &chat_headers).await;
-    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(status, StatusCode::ACCEPTED);
     assert_eq!(retry, raw);
+    assert_eq!(retry_headers["bamboo-input-id"], headers["bamboo-input-id"]);
     let (status, _, _) = request_headers(
         &state,
         "/api/v1/chat",
@@ -603,13 +629,13 @@ async fn root_chat_receipt_actual_http_retry_conflict_selected_cancel_and_siblin
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(state.session_inbox.inspect(id).await.unwrap().pending, 2);
-    assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
-
-    let mut selected = raw.clone();
-    selected["session_created_at"] = json!(birth);
-    let (selected, run) =
-        start_output_receipt(&state, id, "ROOT_CHAT_SELECTED", &provider, selected).await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        provider.entered.notified(),
+    )
+    .await
+    .unwrap();
+    committed_visible_text(&state, id, &run, birth, "ROOT_CHAT_SELECTED").await;
     let (status, visible) = output(&state, id, &run, Some(birth)).await;
     assert_eq!(status, StatusCode::OK, "{visible}");
     assert_eq!(visible["input"]["message_id"], raw["message_id"]);
@@ -640,18 +666,9 @@ async fn root_chat_receipt_actual_http_retry_conflict_selected_cancel_and_siblin
         cancelled["output"]["messages"],
         visible["output"]["messages"]
     );
-    let (status, replay, _) = request_headers(
-        &state,
-        &format!("/api/v1/execute/{id}"),
-        json!({}),
-        &receipt_headers(&selected, "ROOT_CHAT_SELECTED"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::ACCEPTED);
-    assert_eq!(replay["run_id"], run);
     let (status, retry, _) =
         request_headers(&state, "/api/v1/chat", chat_body, &chat_headers).await;
-    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(status, StatusCode::ACCEPTED);
     assert_eq!(retry, raw);
     assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
     assert_eq!(state.session_inbox.inspect(id).await.unwrap().pending, 1);
@@ -684,7 +701,8 @@ async fn root_chat_receipt_real_coordinator_can_consume_before_execute_without_o
     // Keep the actual AppState coordinator here; no scheduling port is replaced.
     let body = json!({"session_id":id,"message":"ROOT_CHAT_AUTO_CONSUMED"});
     let headers = [("Idempotency-Key", "root-chat-real-coordinator".to_owned())];
-    let (status, raw, _) = request_headers(&state, "/api/v1/chat", body.clone(), &headers).await;
+    let (status, raw, _) =
+        request_headers(&state, "/__test/chat/admit", body.clone(), &headers).await;
     assert_eq!(status, StatusCode::CREATED, "{raw}");
     assert!(raw["message_id"].is_string(), "{raw}");
     assert!(raw["ingress_seq"].as_u64().unwrap() > 0);
@@ -703,13 +721,13 @@ async fn root_chat_receipt_real_coordinator_can_consume_before_execute_without_o
         .unwrap());
     let actual_run = state.agent_runners.read().await[id].run_id.clone();
     assert_ne!(actual_run, bootstrap_run);
-    let (status, retry, _) = request_headers(&state, "/api/v1/chat", body, &headers).await;
+    let (status, retry, _) = request_headers(&state, "/__test/chat/admit", body, &headers).await;
     assert_eq!(status, StatusCode::CREATED);
     assert_eq!(retry, raw);
     let (status, rejected, _) = request_headers(
         &state,
-        &format!("/api/v1/execute/{id}"),
-        json!({}),
+        "/api/v1/chat",
+        serde_json::json!({"action":"resume","session_id":id,"execution":{}}),
         &receipt_headers(&input, "never-adopt-auto-owner"),
     )
     .await;
@@ -827,8 +845,13 @@ async fn retry_preparation_keeps_retained_output_and_replay_until_execute() {
     }
     // A real successor reservation may replace this one retained output. Retry
     // itself added no User input and did not dispatch an execution or a tool.
-    let (status, successor, _) =
-        request_headers(&state, &format!("/api/v1/execute/{id}"), json!({}), &[]).await;
+    let (status, successor, _) = request_headers(
+        &state,
+        "/api/v1/chat",
+        serde_json::json!({"action":"resume","session_id":id,"execution":{}}),
+        &[],
+    )
+    .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{successor}");
     assert_ne!(successor["run_id"].as_str().unwrap(), run);
     let (status, _) = output(&state, id, &run, Some(birth)).await;

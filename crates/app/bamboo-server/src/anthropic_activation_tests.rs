@@ -159,7 +159,7 @@ async fn anthropic_activation_real_skills_eof_then_action_without_openai_provide
     let id = "anthropic-activation-skills";
     seed(&state, id).await;
     let sibling = chat(&state, id, "ANTHROPIC_SKILL_SIBLING").await;
-    let (status,mut selected)=http(&state,"/api/v1/chat",json!({"session_id":id,"message":"Read the proof and perform the action","workspace_path":home.path(),"workflow_selection":selection(&state,"native-proof").await})).await;
+    let (status,mut selected)=http(&state,"/__test/chat/admit",json!({"session_id":id,"message":"Read the proof and perform the action","workspace_path":home.path(),"workflow_selection":selection(&state,"native-proof").await})).await;
     assert_eq!(status, StatusCode::CREATED, "{selected}");
     selected["session_created_at"] = json!(
         state
@@ -258,8 +258,8 @@ async fn anthropic_activation_shares_native_chat_idempotency_exact_cancel_and_ou
     // This is the original Native key/request identity, not a vendor cache.
     let (status, native, _) = request_headers(
         &state,
-        &format!("/api/v1/execute/{id}"),
-        json!({}),
+        "/api/v1/chat",
+        serde_json::json!({"action":"resume","session_id":id,"execution":{}}),
         &receipt_headers(&selected, "three-entry-operation"),
     )
     .await;

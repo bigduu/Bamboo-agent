@@ -474,8 +474,10 @@ async fn manual_scheduled_session_executes_its_bound_pair_and_rechecks_live_conf
         let response = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{}", entry.id))
-                .set_json(serde_json::json!({}))
+                .uri("/api/v1/chat")
+                .set_json(
+                    serde_json::json!({"action":"resume","session_id":entry.id,"execution":{}}),
+                )
                 .to_request(),
         )
         .await;
@@ -573,8 +575,10 @@ async fn legacy_scheduled_session_rechecks_binding_after_model_only_change() {
         let response = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{}", session.id))
-                .set_json(serde_json::json!({}))
+                .uri("/api/v1/chat")
+                .set_json(
+                    serde_json::json!({"action":"resume","session_id":session.id,"execution":{}}),
+                )
                 .to_request(),
         )
         .await;
@@ -622,8 +626,8 @@ async fn scheduled_startup_rejects_concurrent_model_patch_before_provider_call()
     let execute = test::call_service(
         &app,
         test::TestRequest::post()
-            .uri(&format!("/api/v1/execute/{}", entry.id))
-            .set_json(serde_json::json!({}))
+            .uri("/api/v1/chat")
+            .set_json(serde_json::json!({"action":"resume","session_id":entry.id,"execution":{}}))
             .to_request(),
     );
     let patch = async {

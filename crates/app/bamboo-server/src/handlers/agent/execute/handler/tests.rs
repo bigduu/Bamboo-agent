@@ -375,8 +375,8 @@ mod idempotency_e2e {
         let first = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{id}"))
-                .set_json(serde_json::json!({}))
+                .uri("/api/v1/chat")
+                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{}}))
                 .to_request(),
         )
         .await;
@@ -430,10 +430,10 @@ mod idempotency_e2e {
         assert_eq!(waiting["status"], "unavailable");
         let retry = |run: &str| {
             test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{id}"))
+                .uri("/api/v1/chat")
                 .insert_header(("Bamboo-Run-Id", run))
                 .insert_header(("Idempotency-Key", "live-retry-no-offer-key"))
-                .set_json(serde_json::json!({"upstream_retry":{"mode":"until_cancelled"}}))
+                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"upstream_retry":{"mode":"until_cancelled"}}}))
                 .to_request()
         };
         let response = test::call_service(&app, retry(&run_id)).await;
@@ -500,9 +500,11 @@ mod idempotency_e2e {
             let response = test::call_service(
                 &app,
                 test::TestRequest::post()
-                    .uri(&format!("/api/v1/execute/{id}"))
+                    .uri("/api/v1/chat")
                     .insert_header(("Bamboo-Run-Id", run))
-                    .set_json(payload)
+                    .set_json(
+                        serde_json::json!({"action":"resume","session_id":id,"execution":payload}),
+                    )
                     .to_request(),
             )
             .await;
@@ -539,9 +541,11 @@ mod idempotency_e2e {
         .await;
         let request = || {
             test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{session_id}"))
+                .uri("/api/v1/chat")
                 .insert_header(("Idempotency-Key", "execute-retry-733"))
-                .set_json(serde_json::json!({}))
+                .set_json(
+                    serde_json::json!({"action":"resume","session_id":session_id,"execution":{}}),
+                )
                 .to_request()
         };
 
@@ -603,10 +607,12 @@ mod idempotency_e2e {
         let response = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{session_id}"))
-                .set_json(serde_json::json!({
-                    "model_ref": {"provider": "openai", "model": "gpt-work"}
-                }))
+                .uri("/api/v1/chat")
+                .set_json(
+                    serde_json::json!({"action":"resume","session_id":session_id,"execution":{
+                        "model_ref": {"provider": "openai", "model": "gpt-work"}
+                    }}),
+                )
                 .to_request(),
         )
         .await;
@@ -673,8 +679,10 @@ mod idempotency_e2e {
         let response = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{session_id}"))
-                .set_json(serde_json::json!({}))
+                .uri("/api/v1/chat")
+                .set_json(
+                    serde_json::json!({"action":"resume","session_id":session_id,"execution":{}}),
+                )
                 .to_request(),
         )
         .await;
@@ -739,10 +747,12 @@ mod idempotency_e2e {
         let response = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{session_id}"))
-                .set_json(serde_json::json!({
-                    "model_ref": {"provider": "missing-instance", "model": "unknown-model"}
-                }))
+                .uri("/api/v1/chat")
+                .set_json(
+                    serde_json::json!({"action":"resume","session_id":session_id,"execution":{
+                        "model_ref": {"provider": "missing-instance", "model": "unknown-model"}
+                    }}),
+                )
                 .to_request(),
         )
         .await;
