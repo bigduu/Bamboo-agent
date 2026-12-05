@@ -9,7 +9,8 @@ use crate::storage::{
     MAX_METRICS_BATCH_SIZE,
 };
 use crate::types::{
-    ForwardTokenDetails, PromptMemoryExposureObservation, RoundStatus, SessionStatus, TokenUsage,
+    ForwardTokenDetails, ModelCallPrefixCacheUsage, PromptMemoryExposureObservation, RoundStatus,
+    SessionStatus, TokenUsage,
 };
 
 #[derive(Debug)]
@@ -243,6 +244,12 @@ impl MetricsCollector {
                 message_count,
                 updated_at,
             },
+        ));
+    }
+
+    pub fn model_call_prefix_cache(&self, usage: ModelCallPrefixCacheUsage) {
+        let _ = self.tx.send(CollectorCommand::ordinary(
+            MetricsMutation::ModelCallPrefixCache(usage),
         ));
     }
 

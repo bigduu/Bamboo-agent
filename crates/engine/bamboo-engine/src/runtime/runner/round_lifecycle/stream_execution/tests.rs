@@ -2470,8 +2470,11 @@ async fn usage_observer_emits_once_per_retry_failure_success_and_cancel() {
     let mut hooks = crate::runtime::hooks::HookRunner::new();
     hooks.register(Arc::new(Capture(sender)));
     let hooks = Arc::new(hooks);
-    let guard = |id: &str| super::ModelUsageGuard {
+    let guard = |id: &'static str| super::ModelUsageGuard {
         runner: hooks.clone(),
+        metrics: None,
+        metrics_session_id: "usage-session",
+        call_id: id,
         session_birth: Utc::now(),
         root_session_id: Some("usage-session".into()),
         snapshot: Some(ModelCallUsage {

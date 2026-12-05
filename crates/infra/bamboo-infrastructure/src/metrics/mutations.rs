@@ -1,5 +1,8 @@
 use super::storage::{MetricsResult, MetricsStorage, ToolCallCompletion};
-use super::types::{ForwardStatus, ForwardTokenDetails, RoundStatus, SessionStatus, TokenUsage};
+use super::types::{
+    ForwardStatus, ForwardTokenDetails, ModelCallPrefixCacheUsage, RoundStatus, SessionStatus,
+    TokenUsage,
+};
 use chrono::{DateTime, Utc};
 
 /// Maximum ready ordinary mutations dispatched in one connection segment.
@@ -39,6 +42,7 @@ pub enum MetricsMutation {
         prompt_cached_tool_tokens_saved: u32,
         error: Option<String>,
     },
+    ModelCallPrefixCache(ModelCallPrefixCacheUsage),
     ToolStarted {
         tool_call_id: String,
         round_id: String,
@@ -182,6 +186,9 @@ impl MetricsMutation {
                         error,
                     )
                     .await
+            }
+            Self::ModelCallPrefixCache(usage) => {
+                storage.record_model_call_prefix_cache(usage).await
             }
             Self::ToolStarted {
                 tool_call_id,

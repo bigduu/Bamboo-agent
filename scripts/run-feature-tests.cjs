@@ -427,7 +427,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // existing Permission owner in packages-0 and encryption integration in agent-tests-1.
 // #1570 exercises legacy key-source failures in default Config packages-4
 // and default Server server-other. Feature contexts stay unchanged.
-const FEATURE_SOURCE_SHA256 = "ba1422b1c908c25e02beefeb6530ecf28913cd80e9e2d43d4d2a45a9d14b847e";
+// #3628 exercises session prefix-cache measurement in default Engine (packages-3)
+// and persistence in default Infrastructure (packages-4). Additive cases are unchanged.
+const FEATURE_SOURCE_SHA256 = "b5ef93801d371cf6e9c8905b87119146a0d0943202da56ce91ce7fad1b5bba5b";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
