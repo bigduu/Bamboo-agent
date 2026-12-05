@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use bamboo_config::{FeatureFlags, ProviderInstanceConfig};
+use bamboo_config::config_crypto::LegacyCredentialError;
+use bamboo_config::{ConfigStoreError, FeatureFlags, ProviderInstanceConfig};
 use bamboo_llm::{provider_factory::effective_litellm_wire_types, AVAILABLE_PROVIDERS};
 
 use crate::app_state::{AppState, ConfigUpdateEffects};
@@ -179,17 +180,26 @@ fn instance_to_api(
     }
 }
 
-fn instance_credential_configured(app_state: &AppState, instance: &ProviderInstanceConfig) -> bool {
+fn instance_credential_configured(
+    app_state: &AppState,
+    instance: &ProviderInstanceConfig,
+) -> Result<bool, AppError> {
     if bamboo_config::provider_instance_environment_override_active(instance) {
-        return true;
+        return Ok(true);
     }
     if let Some(reference) = instance.credential_ref.as_ref() {
-        return app_state
+        return match app_state
             .credential_store
             .status_with_crypto_validation(reference)
-            .is_ok_and(|status| status.configured);
+        {
+            Ok(status) => Ok(status.configured),
+            Err(ConfigStoreError::LegacyCredential(
+                error @ LegacyCredentialError::MasterKey(_),
+            )) => Err(error.into()),
+            Err(_) => Ok(false),
+        };
     }
-    !instance.api_key.trim().is_empty()
+    Ok(!instance.api_key.trim().is_empty())
 }
 
 fn validate_instance_id(id: &str) -> Result<(), AppError> {
@@ -509,17 +519,17 @@ pub async fn list_provider_instances(
 ) -> Result<HttpResponse, AppError> {
     let mut config = app_state.config.read().await.clone();
     config.restore_saved_provider_metadata();
-    let instances: Vec<ProviderInstanceResponse> = config
+    let instances = config
         .provider_instances
         .iter()
         .map(|(id, instance)| {
-            instance_to_api(
+            Ok(instance_to_api(
                 id,
                 instance,
-                instance_credential_configured(&app_state, instance),
-            )
+                instance_credential_configured(&app_state, instance)?,
+            ))
         })
-        .collect();
+        .collect::<Result<Vec<_>, AppError>>()?;
 
     Ok(HttpResponse::Ok().json(ListInstancesResponse {
         instances,
@@ -587,7 +597,7 @@ pub async fn create_provider_instance(
     Ok(HttpResponse::Created().json(instance_to_api(
         &instance_id_for_response,
         created,
-        instance_credential_configured(&app_state, created),
+        instance_credential_configured(&app_state, created)?,
     )))
 }
 
@@ -713,7 +723,7 @@ pub async fn update_provider_instance(
     Ok(HttpResponse::Ok().json(instance_to_api(
         &instance_id_for_response,
         updated,
-        instance_credential_configured(&app_state, updated),
+        instance_credential_configured(&app_state, updated)?,
     )))
 }
 
@@ -821,6 +831,48 @@ mod tests {
 
     fn provider_and_credential_bytes(home: &std::path::Path) -> [Vec<u8>; 2] {
         ["providers.json", "credentials.json"].map(|name| std::fs::read(home.join(name)).unwrap())
+    }
+
+    #[actix_web::test]
+    async fn provider_instance_list_reports_a_locked_credential_key() {
+        let home = tempfile::tempdir().unwrap();
+        let state = provider_delete_state(home.path()).await;
+        let token = "synthetic-provider-token";
+        let id = create_delete_fixture(&state, token).await;
+        let persisted = provider_and_credential_bytes(home.path());
+        let app = http_test::init_service(
+            App::new()
+                .app_data(state)
+                .configure(crate::routes::configure_routes),
+        )
+        .await;
+        let list_request = || {
+            http_test::TestRequest::get()
+                .uri(INSTANCES_URL)
+                .to_request()
+        };
+
+        {
+            let _locked = bamboo_config::encryption::set_test_encryption_key_error(
+                bamboo_config::master_key::MasterKeyError::KeyLocked,
+            );
+            let response = http_test::call_service(&app, list_request()).await;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let body: Value = http_test::read_body_json(response).await;
+            assert_eq!(body["error"]["code"], "key_source_locked");
+            assert!(!body.to_string().contains(token));
+            assert!(provider_and_credential_bytes(home.path()) == persisted);
+        }
+
+        let available: Value = http_test::call_and_read_body_json(&app, list_request()).await;
+        assert!(
+            available["instances"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|instance| instance["id"] == id
+                    && instance["config"]["api_key"] == "****...****")
+        );
     }
 
     #[actix_web::test]

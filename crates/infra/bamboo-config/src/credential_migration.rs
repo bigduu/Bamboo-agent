@@ -22,6 +22,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::config_crypto::{legacy_crypto_store_error, LegacyCredentialError};
 use crate::section_facade::SectionLayoutMembers;
 use crate::{
     credential_ref, AtomicFileStore, ConfigStoreError, ConfigStoreResult, CredentialRef,
@@ -316,12 +317,12 @@ fn semantic_credential_statuses_for_scope(
     config: &crate::Config,
     scope: ExactTransactionScope,
     credential_lkg: &crate::credential_store::CredentialDocumentLkg,
-) -> (BTreeSet<crate::CredentialRef>, Vec<crate::CredentialStatus>) {
+) -> ConfigStoreResult<(BTreeSet<crate::CredentialRef>, Vec<crate::CredentialStatus>)> {
     let active_refs = credential_refs_for_scope(config, scope);
     let statuses = credential_lkg.statuses_with_validation(&active_refs, |_, value| {
         credential_value_is_valid_for_scope(scope, value)
-    });
-    (active_refs, statuses)
+    })?;
+    Ok((active_refs, statuses))
 }
 
 fn ensure_active_credential_statuses(
@@ -348,7 +349,7 @@ pub(crate) fn validate_active_section_credential_values(
 ) -> ConfigStoreResult<()> {
     let scope = non_cluster_credential_scope(section)?;
     let (active_refs, statuses) =
-        semantic_credential_statuses_for_scope(config, scope, credential_lkg);
+        semantic_credential_statuses_for_scope(config, scope, credential_lkg)?;
     ensure_active_credential_statuses(&active_refs, &statuses)
 }
 
@@ -360,7 +361,7 @@ pub(crate) fn validate_provider_credential_values(
         config,
         ExactTransactionScope::Providers,
         credential_lkg,
-    );
+    )?;
     ensure_active_credential_statuses(&active_refs, &statuses)
 }
 
@@ -2598,7 +2599,7 @@ pub fn read_exact_credential_section_snapshot(
             let credential_statuses = credential_lkg
                 .statuses_with_validation(&active_refs, |_, value| {
                     credential_value_is_valid_for_scope(scope, value)
-                });
+                })?;
             (config, credential_statuses, credential_health)
         };
         if section == crate::SectionId::AccessControl
@@ -2661,7 +2662,7 @@ fn materialize_section_runtime_under_migration_lock(
 ) -> ConfigStoreResult<ExactSectionRuntimeSnapshot> {
     let (credential_lkg, _, credential_health) = store.snapshot_with_health_unchecked()?;
     let (active_refs, credential_statuses) =
-        semantic_credential_statuses_for_scope(&runtime, scope, &credential_lkg);
+        semantic_credential_statuses_for_scope(&runtime, scope, &credential_lkg)?;
     let active_values_valid =
         ensure_active_credential_statuses(&active_refs, &credential_statuses).is_ok();
     if reject_invalid_active {
@@ -3165,7 +3166,8 @@ pub fn read_exact_cluster_fabric_snapshot(
                     .values()
                     .flat_map(|metadata| metadata.references().cloned())
                     .collect::<BTreeSet<_>>();
-                credential_statuses = credential_lkg.statuses_with_crypto_validation(&active_refs);
+                credential_statuses =
+                    credential_lkg.statuses_with_crypto_validation(&active_refs)?;
             }
         }
         let credential_degraded = credential_health.status == crate::SectionStatus::Degraded;
@@ -3248,8 +3250,19 @@ where
                         runtime: ConfigStoreResult<ExactClusterRuntimeSnapshot>,
                         recovery: ConfigStoreResult<()>| {
         let runtime_ready = runtime.is_ok();
+        let key_unavailable = matches!(
+            &runtime,
+            Err(ConfigStoreError::LegacyCredential(
+                LegacyCredentialError::MasterKey(_)
+            ))
+        );
         exact_runtime = Some(runtime);
         committed_recovery = Some(recovery);
+        if key_unavailable {
+            // Keep the process snapshot usable until the watcher can hydrate
+            // the durable generation with its key again.
+            return;
+        }
         if revision == expected_revision {
             if runtime_ready {
                 adoption = facade
@@ -7529,10 +7542,10 @@ fn migrate_cluster_auth_field(
     let ciphertext = take_nonempty_string(auth, ciphertext_key)?;
     let secret = match (plaintext, ciphertext) {
         (Some(plaintext), Some(ciphertext)) => {
-            let decrypted = crate::encryption::decrypt(&ciphertext).map_err(|_| {
-                ConfigStoreError::Validation(
-                    "legacy cluster credential could not be decrypted".to_string(),
-                )
+            let decrypted = crate::encryption::decrypt(&ciphertext).map_err(|error| {
+                legacy_crypto_store_error(error, || {
+                    "legacy cluster credential could not be decrypted".to_string()
+                })
             })?;
             if plaintext != decrypted {
                 return Err(ConfigStoreError::Validation(
@@ -9318,8 +9331,8 @@ fn stage_file(
         let plaintext = std::str::from_utf8(original).map_err(|_| {
             ConfigStoreError::Validation("migration backup source is not valid UTF-8".to_string())
         })?;
-        let encrypted = crate::encryption::encrypt(plaintext).map_err(|_| {
-            ConfigStoreError::Validation("migration backup encryption failed".to_string())
+        let encrypted = crate::encryption::encrypt(plaintext).map_err(|error| {
+            legacy_crypto_store_error(error, || "migration backup encryption failed".to_string())
         })?;
         let protected_backup = serde_json::to_vec_pretty(&serde_json::json!({
             "version": 1,
@@ -13776,8 +13789,10 @@ fn read_encrypted_migration_backup(
         })?;
     crate::encryption::decrypt(ciphertext)
         .map(String::into_bytes)
-        .map_err(|_| {
-            ConfigStoreError::Validation("credential migration backup is unavailable".to_string())
+        .map_err(|error| {
+            legacy_crypto_store_error(error, || {
+                "credential migration backup is unavailable".to_string()
+            })
         })
 }
 
@@ -20884,7 +20899,7 @@ mod tests {
     }
 
     #[test]
-    fn exact_cluster_get_status_marks_corrupt_and_wrong_key_ciphertext_as_error_metadata() {
+    fn exact_cluster_snapshot_distinguishes_unavailable_keys_from_invalid_ciphertext() {
         let key = crate::encryption::set_test_encryption_key([0xbe; 32]);
         let dir = tempfile::tempdir().unwrap();
         crate::migrate_config_facade_layout(dir.path()).unwrap();
@@ -20941,6 +20956,48 @@ mod tests {
 
         let credentials_path = dir.path().join(CREDENTIALS_FILE);
         let credentials = std::fs::read(&credentials_path).unwrap();
+        let cluster_path = dir.path().join(CLUSTER_FABRIC_FILE);
+        let cluster = std::fs::read(&cluster_path).unwrap();
+        let manifest_path = dir.path().join(MANIFEST_FILE);
+        let manifest = read_optional_target(&manifest_path).unwrap();
+        for unavailable in [
+            crate::master_key::MasterKeyError::KeyLocked,
+            crate::master_key::MasterKeyError::KeyMissing,
+        ] {
+            let _unavailable = crate::encryption::set_test_encryption_key_error(unavailable);
+            for revision in [None, Some(1)] {
+                let read = read_exact_cluster_fabric_snapshot(dir.path(), revision);
+                assert!(matches!(
+                    read,
+                    Err(ConfigStoreError::LegacyCredential(LegacyCredentialError::MasterKey(got)))
+                        if got == unavailable
+                ));
+            }
+            let mut metadata_edit = crate::Config::default();
+            metadata_edit.cluster_fabric = healthy.cluster_fabric.clone();
+            metadata_edit.cluster_fabric.nodes[0].label = "Edited label".to_string();
+            let save = persist_cluster_fabric_credential_transaction_at_revision(
+                dir.path(),
+                &mut metadata_edit,
+                &BTreeMap::new(),
+                1,
+            );
+            assert!(matches!(
+                save,
+                Err(ConfigStoreError::LegacyCredential(LegacyCredentialError::MasterKey(got)))
+                    if got == unavailable
+            ));
+            assert!(std::fs::read(&cluster_path).unwrap() == cluster);
+            assert!(std::fs::read(&credentials_path).unwrap() == credentials);
+            assert!(read_optional_target(&manifest_path).unwrap() == manifest);
+        }
+        assert_eq!(
+            read_exact_cluster_fabric_snapshot(dir.path(), Some(1))
+                .unwrap()
+                .section
+                .revision,
+            1
+        );
         let mut corrupt: Value = serde_json::from_slice(&credentials).unwrap();
         corrupt["data"]["entries"][password_ref.as_str()]["ciphertext"] =
             Value::String("nonempty-but-not-ciphertext".to_string());
@@ -24403,6 +24460,71 @@ mod tests {
         assert_eq!(std::fs::read(&config_backup_path).unwrap(), config_backup);
         assert!(!dir.path().join(CREDENTIALS_FILE).exists());
         assert!(!dir.path().join(MANIFEST_FILE).exists());
+    }
+
+    #[test]
+    fn legacy_cluster_metadata_save_preserves_ciphertext_when_the_key_is_locked() {
+        let _key = crate::encryption::set_test_encryption_key([0xcb; 32]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONFIG_FILE);
+        let ciphertext = crate::encryption::encrypt("synthetic-cluster-password").unwrap();
+        let original = serde_json::json!({
+            "cluster_fabric": {"nodes": [{
+                "id": "fixture-node",
+                "label": "Fixture node",
+                "placement": {
+                    "type": "ssh",
+                    "host": "fixture.invalid",
+                    "username": "fixture",
+                    "auth": {"method": "password", "password_encrypted": ciphertext}
+                }
+            }]}
+        });
+        let original_bytes = serde_json::to_vec_pretty(&original).unwrap();
+        std::fs::write(&path, &original_bytes).unwrap();
+
+        {
+            let locked = crate::master_key::MasterKeyError::KeyLocked;
+            let _key = crate::encryption::set_test_encryption_key_error(locked);
+            assert!(matches!(
+                crate::migrate_config_facade_layout(dir.path()),
+                Err(ConfigStoreError::LegacyCredential(LegacyCredentialError::MasterKey(got)))
+                    if got == locked
+            ));
+            assert!(std::fs::read(&path).unwrap() == original_bytes);
+            assert!(!dir.path().join(CREDENTIALS_FILE).exists());
+            assert!(!dir.path().join(MANIFEST_FILE).exists());
+
+            let mut config = crate::Config::from_data_dir_without_env(Some(dir.path().to_owned()));
+            let crate::NodePlacement::Ssh(target) = &config.cluster_fabric.nodes[0].placement
+            else {
+                panic!("expected SSH placement");
+            };
+            assert!(
+                matches!(&target.auth, crate::SshAuth::Password { password, .. } if password.is_empty())
+            );
+            assert!(config.recovery_status().is_none());
+            config.cluster_fabric.nodes[0].label = "Updated label".to_string();
+            config.save_to_legacy_dir(dir.path().to_owned()).unwrap();
+        }
+
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved["cluster_fabric"]["nodes"][0]["label"],
+            "Updated label"
+        );
+        assert!(
+            saved["cluster_fabric"]["nodes"][0]["placement"]["auth"]["password_encrypted"]
+                == ciphertext
+        );
+
+        migrate_cluster_credentials(dir.path()).unwrap();
+        let reference = crate::cluster_password_credential_ref("fixture-node").unwrap();
+        let restored = CredentialStore::open(dir.path())
+            .resolve(&reference)
+            .unwrap()
+            .unwrap();
+        assert!(restored.expose() == "synthetic-cluster-password");
     }
 
     #[test]
