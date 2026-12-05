@@ -163,6 +163,7 @@ pub struct AppState {
     pub browser: Arc<crate::browser::BrowserManager>,
     /// Application data directory (configured via `BAMBOO_DATA_DIR`; default `${HOME}/.bamboo`)
     pub app_data_dir: PathBuf,
+    pub(crate) discussions: crate::discussions::Discussions,
 
     /// Independent Jiandu store shared by every memory surface in this state.
     pub memory_store: bamboo_memory::memory_store::MemoryStore,
