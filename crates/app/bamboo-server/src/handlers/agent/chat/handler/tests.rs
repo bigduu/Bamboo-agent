@@ -1,6 +1,15 @@
 use super::request::{optional_non_empty, resolve_model, resolve_session_id};
 use super::sync_runtime_workspace;
 use bamboo_agent_core::Session;
+/// Expose only admission when a fixture deliberately owns the next Inbox claim
+/// or interrupts the Host between input publication and activation.
+pub(super) fn configure_admission_only(cfg: &mut actix_web::web::ServiceConfig) {
+    cfg.route(
+        "/__test/chat/admit",
+        actix_web::web::post().to(super::handler),
+    );
+}
+
 // Bootstrap old Root-policy fixtures through the same real Native consumer.
 // Its actual checked carrier belongs to the initial turn, never the target turn.
 async fn consume_native_bootstrap(state: &actix_web::web::Data<crate::AppState>, id: &str) {
@@ -1110,6 +1119,7 @@ fn clear_skill_runtime_state_removes_loaded_skill_markers() {
 // ---- #480: POST /chat with an omitted `model` end-to-end ----
 
 mod optional_model_e2e {
+    use super::configure_admission_only;
     use actix_web::{http::StatusCode, test, web, App};
     use async_trait::async_trait;
     use bamboo_agent_core::{AgentEvent, Session};
@@ -1179,7 +1189,7 @@ mod optional_model_e2e {
                     .to_request(),
             )
             .await;
-            assert_eq!(response.status(), StatusCode::CREATED, "{id}");
+            assert_eq!(response.status(), StatusCode::ACCEPTED, "{id}");
             let detail: Value = test::call_and_read_body_json(
                 &app,
                 test::TestRequest::get()
@@ -1325,6 +1335,7 @@ mod optional_model_e2e {
         let app = test::init_service(
             App::new()
                 .app_data(state.clone())
+                .configure(configure_admission_only)
                 .configure(configure_routes),
         )
         .await;
@@ -1332,7 +1343,7 @@ mod optional_model_e2e {
         let create = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri("/api/v1/chat")
+                .uri("/__test/chat/admit")
                 .set_json(serde_json::json!({
                     "session_id": id,
                     "message": "coordinate the task",
@@ -1363,7 +1374,7 @@ mod optional_model_e2e {
         let resume = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri("/api/v1/chat")
+                .uri("/__test/chat/admit")
                 .set_json(serde_json::json!({
                     "session_id": id,
                     "message": "check progress",
@@ -1381,7 +1392,7 @@ mod optional_model_e2e {
         let failed_disable = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri("/api/v1/chat")
+                .uri("/__test/chat/admit")
                 .set_json(serde_json::json!({
                     "session_id": id,
                     "message": "attachment is invalid",
@@ -1419,7 +1430,7 @@ mod optional_model_e2e {
         let admitted = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri("/api/v1/chat")
+                .uri("/__test/chat/admit")
                 .set_json(serde_json::json!({
                     "session_id": id,
                     "message": "review from an Ultra conversation",
@@ -1440,7 +1451,7 @@ mod optional_model_e2e {
         let unfenced_switch = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri("/api/v1/chat")
+                .uri("/__test/chat/admit")
                 .set_json(serde_json::json!({
                     "session_id": id,
                     "message": "review the task",
@@ -1473,7 +1484,7 @@ mod optional_model_e2e {
         let switched = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri("/api/v1/chat")
+                .uri("/__test/chat/admit")
                 .set_json(serde_json::json!({
                     "session_id": id,
                     "message": "review the task",
@@ -1499,7 +1510,7 @@ mod optional_model_e2e {
         let failed_enable = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri("/api/v1/chat")
+                .uri("/__test/chat/admit")
                 .set_json(serde_json::json!({
                     "session_id": id,
                     "message": "attachment is invalid",
@@ -1602,6 +1613,7 @@ mod optional_model_e2e {
         let app = test::init_service(
             App::new()
                 .app_data(state.clone())
+                .configure(configure_admission_only)
                 .configure(configure_routes),
         )
         .await;
@@ -1610,7 +1622,7 @@ mod optional_model_e2e {
         let cleared = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri("/api/v1/chat")
+                .uri("/__test/chat/admit")
                 .set_json(serde_json::json!({
                     "session_id": id,
                     "message": "delegate bounded work",
@@ -1665,8 +1677,8 @@ mod optional_model_e2e {
         let execute = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{id}"))
-                .set_json(serde_json::json!({}))
+                .uri("/api/v1/chat")
+                .set_json(serde_json::json!({"action": "resume", "session_id": id}))
                 .to_request(),
         )
         .await;
@@ -1848,7 +1860,7 @@ mod optional_model_e2e {
                 .to_request(),
         )
         .await;
-        assert_eq!(admitted.status(), StatusCode::CREATED);
+        assert_eq!(admitted.status(), StatusCode::ACCEPTED);
         let receipt: Value = test::read_body_json(admitted).await;
         let input_id = receipt["message_id"].as_str().unwrap();
         let after = state.storage.load_session(id).await.unwrap().unwrap();
@@ -2032,6 +2044,7 @@ mod optional_model_e2e {
         let app = test::init_service(
             App::new()
                 .app_data(state.clone())
+                .configure(configure_admission_only)
                 .configure(configure_routes),
         )
         .await;
@@ -2039,7 +2052,7 @@ mod optional_model_e2e {
         let response = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri("/api/v1/chat")
+                .uri("/__test/chat/admit")
                 .set_json(serde_json::json!({
                     "session_id":id,"message":"ordinary chat","model":"chat-model",
                     "authority_identity":{"kind":"supervisor","incarnation_id":uuid::Uuid::new_v4()}
@@ -2091,7 +2104,7 @@ mod optional_model_e2e {
                 .configure(configure_routes),
         )
         .await;
-        let session_id = "chat-title-before-execute";
+        let session_id = "chat-title-ready";
         let mut parent = Session::new("native-title-parent", "chat-model");
         state.save_and_cache_session(&mut parent).await;
         let mut child =
@@ -2114,34 +2127,10 @@ mod optional_model_e2e {
                 .to_request(),
         )
         .await;
-        assert_eq!(response.status(), StatusCode::CREATED);
-
-        assert_eq!(
-            provider.calls.load(Ordering::SeqCst),
-            0,
-            "Chat without execute starts no title work"
-        );
-        let before = state
-            .storage
-            .load_session(session_id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(!before
-            .messages
-            .iter()
-            .any(|m| m.role == bamboo_agent_core::Role::User));
-        let execution = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{session_id}"))
-                .set_json(serde_json::json!({"model":"chat-model"}))
-                .to_request(),
-        )
-        .await;
-        let execution_status = execution.status();
-        let execution_body: Value = test::read_body_json(execution).await;
-        assert_eq!(execution_status, StatusCode::ACCEPTED, "{execution_body}");
+        let status = response.status();
+        let execution_body: Value = test::read_body_json(response).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{execution_body}");
+        assert_eq!(execution_body["status"], "started");
         let first_run = execution_body["run_id"].as_str().unwrap().to_owned();
         let _started = tokio::time::timeout(
             std::time::Duration::from_secs(2),
@@ -2196,18 +2185,10 @@ mod optional_model_e2e {
                 .to_request(),
         )
         .await;
-        assert_eq!(second.status(), StatusCode::CREATED);
-        let second_execution = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{session_id}"))
-                .set_json(serde_json::json!({"model":"chat-model"}))
-                .to_request(),
-        )
-        .await;
-        let second_status = second_execution.status();
-        let second_body: Value = test::read_body_json(second_execution).await;
-        assert_eq!(second_status, StatusCode::ACCEPTED, "{second_body}");
+        let status = second.status();
+        let second_body: Value = test::read_body_json(second).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{second_body}");
+        assert_ne!(second_body["run_id"], first_run);
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
 
@@ -2386,16 +2367,7 @@ mod optional_model_e2e {
                 .to_request(),
         )
         .await;
-        assert_eq!(chat.status(), StatusCode::CREATED);
-        let execute = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{id}"))
-                .set_json(serde_json::json!({"model": "chat-model"}))
-                .to_request(),
-        )
-        .await;
-        assert_eq!(execute.status(), StatusCode::ACCEPTED);
+        assert_eq!(chat.status(), StatusCode::ACCEPTED);
 
         tokio::time::timeout(CONCURRENCY_ASSERT_TIMEOUT, async {
             assert_eq!(requests.recv().await, Some(TitleFixtureStage::Initial));
@@ -2468,19 +2440,10 @@ mod optional_model_e2e {
                 .to_request(),
         )
         .await;
-        assert_eq!(chat.status(), StatusCode::CREATED);
+        assert_eq!(chat.status(), StatusCode::ACCEPTED);
         let chat: Value = test::read_body_json(chat).await;
         let id = chat["session_id"].as_str().unwrap();
         let mut events = state.get_session_event_sender(id).await.subscribe();
-        let execute = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{id}"))
-                .set_json(serde_json::json!({"model": "chat-model"}))
-                .to_request(),
-        )
-        .await;
-        assert_eq!(execute.status(), StatusCode::ACCEPTED);
 
         tokio::time::timeout(CONCURRENCY_ASSERT_TIMEOUT, async {
             assert_eq!(requests.recv().await, Some(TitleFixtureStage::Initial));
@@ -2495,8 +2458,6 @@ mod optional_model_e2e {
                 (TITLE_FOLLOWUP, TitleFixtureStage::UnclearFollowUp),
                 (TITLE_TOPIC, TitleFixtureStage::IdentifiedTopic),
             ] {
-                // Existing Root Chat delivers to the Inbox and launches its own
-                // run. An explicit execute here would cover the other spawner.
                 let chat = test::call_service(
                     &app,
                     test::TestRequest::post()
@@ -2510,7 +2471,14 @@ mod optional_model_e2e {
                 .await;
                 let status = chat.status();
                 let chat: Value = test::read_body_json(chat).await;
-                assert_eq!(status, StatusCode::CREATED, "{chat}");
+                assert!(
+                    matches!(status, StatusCode::OK | StatusCode::ACCEPTED),
+                    "{chat}"
+                );
+                assert!(
+                    matches!(chat["status"].as_str(), Some("started" | "already_running")),
+                    "{chat}"
+                );
                 assert!(
                     chat["ingress_seq"].is_number(),
                     "must use the Root Inbox: {chat}"
@@ -2646,7 +2614,7 @@ mod optional_model_e2e {
         )
         .await;
 
-        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
         let body: Value = test::read_body_json(resp).await;
         let session_id = body["session_id"].as_str().expect("session_id").to_string();
 
@@ -2692,7 +2660,7 @@ mod optional_model_e2e {
         )
         .await;
 
-        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
         let body: Value = test::read_body_json(resp).await;
         let session_id = body["session_id"].as_str().expect("session_id").to_string();
 
@@ -2711,7 +2679,7 @@ mod optional_model_e2e {
     async fn idempotency_key_replays_chat_without_duplicate_message() {
         use bamboo_agent_core::Role;
 
-        let state = new_state().await;
+        let state = title_test_state(BlockingTitleProvider::new()).await;
         let app = test::init_service(
             App::new()
                 .app_data(state.clone())
@@ -2731,10 +2699,10 @@ mod optional_model_e2e {
         };
 
         let first = test::call_service(&app, request()).await;
-        assert_eq!(first.status(), StatusCode::CREATED);
+        assert_eq!(first.status(), StatusCode::ACCEPTED);
         let first_body = test::read_body(first).await;
         let replay = test::call_service(&app, request()).await;
-        assert_eq!(replay.status(), StatusCode::CREATED);
+        assert_eq!(replay.status(), StatusCode::ACCEPTED);
         let replay_body = test::read_body(replay).await;
         assert_eq!(
             replay_body, first_body,
@@ -2743,23 +2711,8 @@ mod optional_model_e2e {
 
         let response: Value = serde_json::from_slice(&first_body).expect("chat response JSON");
         let session_id = response["session_id"].as_str().expect("session_id");
-        let before = state
-            .storage
-            .load_session(session_id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(!before.messages.iter().any(|m| m.role == Role::User));
-        assert_eq!(
-            state
-                .session_inbox
-                .inspect(session_id)
-                .await
-                .unwrap()
-                .pending,
-            1
-        );
-        drop(state.admit_chat_for_execute(session_id).await.unwrap());
+        assert_eq!(response["status"], "started");
+        assert!(response["run_id"].is_string());
         let session = state
             .storage
             .load_session(session_id)
@@ -2795,7 +2748,7 @@ mod optional_model_e2e {
 
     fn first_chat_request(key: &str, payload: &Value) -> test::TestRequest {
         test::TestRequest::post()
-            .uri("/api/v1/chat")
+            .uri("/__test/chat/admit")
             .insert_header(("Idempotency-Key", key))
             .set_json(payload)
     }
@@ -2853,6 +2806,7 @@ mod optional_model_e2e {
         let app = test::init_service(
             App::new()
                 .app_data(state.clone())
+                .configure(configure_admission_only)
                 .configure(configure_routes),
         )
         .await;
@@ -2949,6 +2903,7 @@ mod optional_model_e2e {
             let app = test::init_service(
                 App::new()
                     .app_data(state.clone())
+                    .configure(configure_admission_only)
                     .configure(configure_routes),
             )
             .await;
@@ -2980,6 +2935,7 @@ mod optional_model_e2e {
         let app = test::init_service(
             App::new()
                 .app_data(state.clone())
+                .configure(configure_admission_only)
                 .configure(configure_routes),
         )
         .await;
@@ -3033,6 +2989,7 @@ mod optional_model_e2e {
         let app = test::init_service(
             App::new()
                 .app_data(state.clone())
+                .configure(configure_admission_only)
                 .configure(configure_routes),
         )
         .await;
@@ -3141,6 +3098,7 @@ mod optional_model_e2e {
             let app = test::init_service(
                 App::new()
                     .app_data(state.clone())
+                    .configure(configure_admission_only)
                     .configure(configure_routes),
             )
             .await;
@@ -3161,6 +3119,7 @@ mod optional_model_e2e {
         let app = test::init_service(
             App::new()
                 .app_data(state.clone())
+                .configure(configure_admission_only)
                 .configure(configure_routes),
         )
         .await;
@@ -3273,7 +3232,7 @@ mod optional_model_e2e {
                 .to_request(),
         )
         .await;
-        assert_eq!(created.status(), StatusCode::CREATED);
+        assert_eq!(created.status(), StatusCode::ACCEPTED);
         let created_event = tokio::time::timeout(std::time::Duration::from_secs(1), feed.recv())
             .await
             .expect("SessionCreated timeout")
@@ -3471,6 +3430,7 @@ mod optional_model_e2e {
         let app = test::init_service(
             App::new()
                 .app_data(state.clone())
+                .configure(configure_admission_only)
                 .configure(configure_routes),
         )
         .await;
@@ -3482,7 +3442,7 @@ mod optional_model_e2e {
         let chat = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri("/api/v1/chat")
+                .uri("/__test/chat/admit")
                 .set_json(serde_json::json!({
                     "session_id": session_id,
                     "message": "workspace field intentionally omitted",
@@ -3594,7 +3554,7 @@ mod optional_model_e2e {
                 .to_request(),
         )
         .await;
-        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
         let persisted = state
             .storage
             .load_session(session_id)
@@ -3653,7 +3613,7 @@ mod optional_model_e2e {
                 .to_request(),
         )
         .await;
-        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
         let persisted = state
             .storage
             .load_session("chat-project-default")
@@ -3712,7 +3672,7 @@ mod optional_model_e2e {
                 .to_request(),
         )
         .await;
-        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
         let canonical = workspace.path().canonicalize().expect("canonical");
         let canonical_display = bamboo_config::paths::path_to_display_string(&canonical);
         let session = state
@@ -3852,6 +3812,7 @@ mod optional_model_e2e {
         let app = test::init_service(
             App::new()
                 .app_data(state.clone())
+                .configure(configure_admission_only)
                 .configure(configure_routes),
         )
         .await;
@@ -3879,7 +3840,7 @@ mod optional_model_e2e {
                 let response = test::call_service(
                     &app,
                     test::TestRequest::post()
-                        .uri("/api/v1/chat")
+                        .uri("/__test/chat/admit")
                         .set_json(body)
                         .peer_addr("127.0.0.1:5700".parse().unwrap())
                         .to_request(),
@@ -4311,6 +4272,7 @@ mod optional_model_e2e {
         let app = test::init_service(
             App::new()
                 .app_data(state.clone())
+                .configure(configure_admission_only)
                 .configure(configure_routes),
         )
         .await;
@@ -4319,7 +4281,7 @@ mod optional_model_e2e {
             let response = test::call_service(
                 &app,
                 test::TestRequest::post()
-                    .uri("/api/v1/chat")
+                    .uri("/__test/chat/admit")
                     .set_json(serde_json::json!({
                         "session_id": session_id,
                         "message": "commit despite response cancellation",
@@ -4605,12 +4567,13 @@ mod optional_model_e2e {
         let app = test::init_service(
             App::new()
                 .app_data(state.clone())
+                .configure(configure_admission_only)
                 .configure(configure_routes),
         )
         .await;
         let session_id = "legacy-ordinary-no-selection";
         let request = || {
-            test::TestRequest::post().uri("/api/v1/chat")
+            test::TestRequest::post().uri("/__test/chat/admit")
             .insert_header(("Idempotency-Key", "legacy-ordinary-native-replay"))
             .set_json(serde_json::json!({"session_id": session_id, "message": "ordinary 原样输入", "model": "test-model"}))
             .to_request()
@@ -4846,6 +4809,7 @@ mod optional_model_e2e {
         let app = test::init_service(
             App::new()
                 .app_data(state.clone())
+                .configure(configure_admission_only)
                 .configure(configure_routes),
         )
         .await;
@@ -4855,7 +4819,7 @@ mod optional_model_e2e {
             let response = test::call_service(
                 &app,
                 test::TestRequest::post()
-                    .uri("/api/v1/chat")
+                    .uri("/__test/chat/admit")
                     .peer_addr("127.0.0.1:5700".parse().unwrap())
                     .set_json(&body)
                     .to_request(),
@@ -4900,7 +4864,7 @@ mod optional_model_e2e {
         let response = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri("/api/v1/chat")
+                .uri("/__test/chat/admit")
                 .peer_addr("127.0.0.1:5700".parse().unwrap())
                 .set_json(&body)
                 .to_request(),
@@ -5036,6 +5000,7 @@ mod optional_model_e2e {
             let app = test::init_service(
                 App::new()
                     .app_data(state.clone())
+                    .configure(configure_admission_only)
                     .configure(configure_routes),
             )
             .await;
@@ -5049,7 +5014,7 @@ mod optional_model_e2e {
             let initial = test::call_service(
                 &app,
                 test::TestRequest::post()
-                    .uri("/api/v1/chat")
+                    .uri("/__test/chat/admit")
                     .set_json(initial_body)
                     .to_request(),
             )
@@ -5107,6 +5072,7 @@ mod optional_model_e2e {
             let app = test::init_service(
                 App::new()
                     .app_data(state.clone())
+                    .configure(configure_admission_only)
                     .configure(configure_routes),
             )
             .await;
@@ -5121,7 +5087,7 @@ mod optional_model_e2e {
             let response = test::call_service(
                 &app,
                 test::TestRequest::post()
-                    .uri("/api/v1/chat")
+                    .uri("/__test/chat/admit")
                     .peer_addr("127.0.0.1:5700".parse().unwrap())
                     .set_json(&body)
                     .to_request(),
@@ -6501,11 +6467,12 @@ async fn root_chat_receipt_disconnected_commit_retains_real_owner_and_single_dur
     let app = test::init_service(
         App::new()
             .app_data(state.clone())
+            .configure(configure_admission_only)
             .configure(crate::configure_routes),
     )
     .await;
     {
-        let response = test::call_service(&app, test::TestRequest::post().uri("/api/v1/chat")
+        let response = test::call_service(&app, test::TestRequest::post().uri("/__test/chat/admit")
             .peer_addr("127.0.0.1:5700".parse().unwrap())
             .set_json(serde_json::json!({"session_id":id,"message":"ROOT_CHAT_SURVIVES_DISCONNECT","model":"test-model"})).to_request());
         tokio::pin!(response);
@@ -6582,6 +6549,7 @@ async fn root_chat_receipt_disconnected_commit_retains_real_owner_and_single_dur
 }
 
 mod native_chat_scope {
+    use super::configure_admission_only;
     use actix_web::{http::StatusCode, test, web, App};
     use async_trait::async_trait;
     use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolSchema};
@@ -6732,13 +6700,14 @@ mod native_chat_scope {
             let app = test::init_service(
                 App::new()
                     .app_data(self.state.clone())
+                    .configure(configure_admission_only)
                     .configure(crate::configure_routes),
             )
             .await;
             let response = test::call_service(
                 &app,
                 test::TestRequest::post()
-                    .uri("/api/v1/chat")
+                    .uri("/__test/chat/admit")
                     .peer_addr("127.0.0.1:5700".parse().unwrap())
                     .set_json(body)
                     .to_request(),
