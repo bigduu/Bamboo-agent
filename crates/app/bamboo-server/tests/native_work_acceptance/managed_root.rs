@@ -1104,14 +1104,6 @@ async fn project_manager_reads_old_project_sessions_with_an_empty_work_board() {
             "message": "Find the old Project chat about release notes and tell me what it decided.",
             "model": native_work::MODEL,
         }),
-        StatusCode::CREATED
-    );
-    owner_post!(
-        app,
-        &format!("/api/v1/execute/{manager_id}"),
-        &json!({
-            "model": native_work::MODEL
-        }),
         StatusCode::ACCEPTED
     );
     let first = tokio::time::timeout(WAIT, requests.recv())
@@ -1613,12 +1605,6 @@ async fn project_work_dispatch_after_restart(setup: ProjectWorktreeSetup) {
             "message": format!("Start Work {work_id}. Choose an existing Section based on the card."),
             "model": native_work::MODEL,
         }),
-        StatusCode::CREATED
-    );
-    owner_post!(
-        app,
-        &format!("/api/v1/execute/{}", manager.id),
-        &json!({ "model": native_work::MODEL }),
         StatusCode::ACCEPTED
     );
     let intake = tokio::time::timeout(WAIT, requests.recv())
@@ -1995,12 +1981,6 @@ async fn ordinary_project_session_drafts_work_through_the_named_ticket_creator()
         app,
         "/api/v1/chat",
         &json!({"session_id": ordinary.id, "message":"We should follow up separately on the installation acceptance checklist.", "model":native_work::MODEL}),
-        StatusCode::CREATED
-    );
-    owner_post!(
-        app,
-        &format!("/api/v1/execute/{}", ordinary.id),
-        &json!({ "model": native_work::MODEL }),
         StatusCode::ACCEPTED
     );
     let admission = tokio::time::timeout(WAIT, requests.recv())
@@ -2261,12 +2241,6 @@ async fn existing_session_work_runs_under_its_original_identity(
         app,
         "/api/v1/chat",
         &json!({"session_id": ordinary.id, "message": "Keep the original planning detail", "model": native_work::MODEL}),
-        StatusCode::CREATED
-    );
-    owner_post!(
-        app,
-        &format!("/api/v1/execute/{}", ordinary.id),
-        &json!({"model": native_work::MODEL}),
         StatusCode::ACCEPTED
     );
     let prior_request = tokio::time::timeout(WAIT, requests.recv())
