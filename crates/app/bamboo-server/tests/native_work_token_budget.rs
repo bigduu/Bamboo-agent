@@ -23,7 +23,7 @@ use tokio::sync::mpsc;
 #[macro_use]
 #[path = "common/native_work.rs"]
 mod native_work;
-use native_work::{execution_workspace, host, LocalProvider, MODEL, WAIT};
+use native_work::{execution_workspace, host, LocalProvider, ModelRequest, MODEL, WAIT};
 #[path = "native_work_token_budget/owner_setup.rs"]
 mod owner_setup;
 const INPUT: u32 = 65_536;
@@ -71,6 +71,45 @@ fn ledger(service: &bamboo_tickets::TicketService, _authority: &Authority) -> Wo
         ))
         .unwrap()
         .unwrap()
+}
+
+async fn first_provider_request(
+    service: &bamboo_tickets::TicketService,
+    assignment_id: &str,
+    requests: &mut mpsc::UnboundedReceiver<ModelRequest>,
+) -> Result<ModelRequest, &'static str> {
+    let mut admitted = false;
+    let mut deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        tokio::select! {
+            biased;
+            request = requests.recv() => return request.ok_or("local provider observer closed"),
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+        }
+        let (_, snapshot) = service
+            .published()
+            .map_err(|_| "Assignment state unavailable")?;
+        let assignment = snapshot
+            .assignments
+            .get(assignment_id)
+            .ok_or("dispatch Assignment missing")?;
+        if assignment.process_stopped {
+            return Err("native process stopped before the first provider request");
+        }
+        if !admitted && assignment.runtime.is_some() {
+            // Dispatch only queues startup. Begin the provider's wait when the
+            // native Host publishes the exact Assignment's admission receipt.
+            admitted = true;
+            deadline = tokio::time::Instant::now() + WAIT;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(if admitted {
+                "first provider request timed out after native admission"
+            } else {
+                "native admission timed out before the first provider request"
+            });
+        }
+    }
 }
 
 #[actix_web::test]
@@ -258,10 +297,45 @@ async fn native_host_reserves_before_calls_and_blocks_exhausted_continuation() {
             .as_str()
             .unwrap()
             .to_owned();
-        let first = tokio::time::timeout(WAIT, requests.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let started_waiting = tokio::time::Instant::now();
+        let first = match first_provider_request(&service, &assignment, &mut requests).await {
+            Ok(request) => request,
+            Err(reason) => {
+                let waited_ms = started_waiting.elapsed().as_millis();
+                let snapshot = service.published().ok().map(|(_, snapshot)| snapshot);
+                let record = snapshot
+                    .as_ref()
+                    .and_then(|view| view.assignments.get(&assignment));
+                let child = if let Some(record) = record {
+                    let child_id =
+                        bamboo_engine::ticket_runtime::ticket_child_id(&record.dispatch_key);
+                    tokio::time::timeout(
+                        Duration::from_secs(1),
+                        state.storage.load_runtime_control_plane(&child_id),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .flatten()
+                } else {
+                    None
+                };
+                let diagnostic = json!({
+                    "waited_ms": waited_ms,
+                    "binding_revision": binding_revision,
+                    "initial_ultra": initial_ultra,
+                    "exhausted": exhausted,
+                    "dispatch_status": dispatched["runtime"][0]["observation"]["status"].as_str(),
+                    "assignment_state": record.map(|record| record.state),
+                    "runtime_recorded": record.map(|record| record.runtime.is_some()),
+                    "process_stopped": record.map(|record| record.process_stopped),
+                    "child_run_status": child.as_ref().and_then(|child| child.last_run_status()),
+                    "child_has_run_error": child.as_ref().map(|child| child.last_run_error().is_some()),
+                    "local_provider_calls": local.calls.load(Ordering::SeqCst),
+                });
+                panic!("first native provider request failed ({reason}) {diagnostic}");
+            }
+        };
         let budget = ledger(&service, &owner);
         assert_eq!(budget.reservations.len(), 1);
         assert_eq!(budget.total_charged, CAP);
