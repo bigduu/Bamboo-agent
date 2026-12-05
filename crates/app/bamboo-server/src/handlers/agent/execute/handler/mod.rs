@@ -3,6 +3,7 @@ use actix_web::{web, HttpRequest, HttpResponse, ResponseError};
 use super::image_fallback::resolve_image_fallback;
 use super::{ExecuteRequest, ExecuteSyncInfo, ExecuteSyncReason};
 use crate::app_state::AppState;
+use bamboo_domain::SessionActivationPort;
 use bamboo_engine::execution::SessionExecutionReservation;
 use bamboo_engine::model_areas::resolve_global_area_models;
 use bamboo_engine::model_config_helper::{
@@ -265,14 +266,30 @@ pub(crate) async fn start_chat_turn(
     } else {
         None
     };
-    Box::pin(handle_execute_inner(
-        state,
+    let response = Box::pin(handle_execute_inner(
+        state.clone(),
         chat.session_id.clone(),
         web::Json(execution),
         selected,
         ExecuteOrigin::Chat(chat),
     ))
-    .await
+    .await;
+    let queued = response
+        .extensions()
+        .get::<response::QueuedChatHandoff>()
+        .is_some();
+    if let Some(generation) = chat.ingress_seq.filter(|_| queued) {
+        // Startup relinquished its reservation. Keep an accepted input visible
+        // to the current owner or to its successor if that owner is finalizing.
+        if let Err(error) = state
+            .session_activation_router
+            .request_activation(&chat.session_id, generation)
+            .await
+        {
+            tracing::warn!(session_id = %chat.session_id, generation, %error, "queued Chat input awaits activation");
+        }
+    }
+    response
 }
 
 struct RestoredFreshAdmission {

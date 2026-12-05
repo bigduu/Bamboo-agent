@@ -3,6 +3,8 @@ use actix_web::{http::StatusCode, HttpResponse};
 
 use super::super::{ExecuteResponse, ExecuteSyncInfo};
 
+pub(super) struct QueuedChatHandoff;
+
 pub(super) fn bad_request_error_response(message: impl Into<String>) -> HttpResponse {
     HttpResponse::BadRequest().json(serde_json::json!({
         "error": crate::error::error_value(message.into())
@@ -73,13 +75,19 @@ fn reply(origin: ExecuteOrigin<'_>, status: StatusCode, run: ExecuteResponse) ->
         goal_command: Option<&'a crate::handlers::agent::chat::GoalCommandResponse>,
     }
     match origin {
-        ExecuteOrigin::Chat(chat) => HttpResponse::build(status).json(Submitted {
-            run: &run,
-            stream_url: &chat.stream_url,
-            message_id: chat.message_id.as_deref(),
-            ingress_seq: chat.ingress_seq,
-            goal_command: chat.goal_command.as_ref(),
-        }),
+        ExecuteOrigin::Chat(chat) => {
+            let mut response = HttpResponse::build(status).json(Submitted {
+                run: &run,
+                stream_url: &chat.stream_url,
+                message_id: chat.message_id.as_deref(),
+                ingress_seq: chat.ingress_seq,
+                goal_command: chat.goal_command.as_ref(),
+            });
+            if matches!(run.status.as_str(), "queued" | "already_running") {
+                response.extensions_mut().insert(QueuedChatHandoff);
+            }
+            response
+        }
         _ => HttpResponse::build(status).json(run),
     }
 }

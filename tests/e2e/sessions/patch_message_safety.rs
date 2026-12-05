@@ -102,7 +102,7 @@ async fn test_patch_after_chat_append_keeps_user_message() {
             ),
             "{receipt}"
         );
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let completed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 if let Some(session) = state.storage.load_session(&session_id).await.unwrap() {
                     if session.last_run_status().as_deref() == Some("completed")
@@ -119,8 +119,21 @@ async fn test_patch_after_chat_append_keeps_user_message() {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         })
-        .await
-        .expect("mock provider finished the submitted turn");
+        .await;
+        if completed.is_err() {
+            let session = state
+                .storage
+                .load_session(&session_id)
+                .await
+                .unwrap()
+                .unwrap();
+            panic!(
+                "mock provider did not finish input {message_id}: receipt={receipt}, status={:?}, error={:?}, messages={:?}",
+                session.last_run_status(),
+                session.last_run_error(),
+                session.messages.iter().map(|m| (&m.role, m.content.as_str())).collect::<Vec<_>>()
+            );
+        }
     }
 
     let backlog = state
