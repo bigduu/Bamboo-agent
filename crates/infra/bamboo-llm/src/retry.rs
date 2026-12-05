@@ -58,6 +58,8 @@ pub struct InitialHttpRetry {
     pub delay: Duration,
 }
 
+type ConnectionRetryListener = dyn Fn(Option<Duration>) + Send + Sync;
+
 #[derive(Default)]
 pub struct InitialHttpRetryObserver {
     last: Mutex<Option<InitialHttpRetry>>,
@@ -66,6 +68,7 @@ pub struct InitialHttpRetryObserver {
     terminal_diagnostic: Mutex<Option<bamboo_domain::LlmRequestDiagnostic>>,
     live_offer: Mutex<Option<tokio::sync::oneshot::Sender<LiveBootstrapOffer>>>,
     progress: std::sync::OnceLock<Box<dyn Fn(InitialHttpRetry) + Send + Sync>>,
+    connection_retry: OnceLock<Box<ConnectionRetryListener>>,
     request_revision: OnceLock<(u64, tokio::sync::watch::Receiver<u64>)>,
     superseded: tokio::sync::Notify,
 }
@@ -131,6 +134,15 @@ impl InitialHttpRetryObserver {
     /// Install a best-effort progress listener for this request bootstrap.
     pub fn report_progress(&self, listener: impl Fn(InitialHttpRetry) + Send + Sync + 'static) {
         let _ = self.progress.set(Box::new(listener));
+    }
+
+    /// Observe scheduled retries that had no HTTP response, then the end of
+    /// that wait. No provider URL or error text is reported.
+    pub fn report_connection_retry(
+        &self,
+        listener: impl Fn(Option<Duration>) + Send + Sync + 'static,
+    ) {
+        let _ = self.connection_retry.set(Box::new(listener));
     }
 
     /// The engine creates this once for an execution with a bound Host. Only
@@ -820,6 +832,13 @@ where
     };
     let continuous = allow_continuous && !single_attempt_required();
     let observer = INITIAL_HTTP_RETRY_OBSERVER.try_with(Arc::clone).ok();
+    let mut connection_wait = ConnectionRetryObservation {
+        listener: observer
+            .as_ref()
+            .and_then(|observer| observer.connection_retry.get())
+            .map(Box::as_ref),
+        waiting: false,
+    };
     let mut index: u32 = initial_index;
     loop {
         if let Some(observer) = &observer {
@@ -863,6 +882,7 @@ where
             return (outcome.result, index.saturating_add(1));
         };
         if let Some(status) = outcome.status {
+            connection_wait.clear();
             let _ = INITIAL_HTTP_RETRY_OBSERVER.try_with(|observer| observer.record(status, delay));
             tracing::warn!(
                 "[{provider}] transient HTTP {} on attempt {} (policy limit {:?}); retrying in {}ms",
@@ -872,6 +892,7 @@ where
                 delay.as_millis()
             );
         } else {
+            connection_wait.wait(delay);
             tracing::warn!(
                 "[{provider}] transient transport error on attempt {} (policy limit {:?}); retrying in {}ms",
                 index.saturating_add(1),
@@ -886,6 +907,34 @@ where
             tokio::time::sleep(delay).await;
         }
         index = index.saturating_add(1);
+    }
+}
+
+struct ConnectionRetryObservation<'a> {
+    listener: Option<&'a ConnectionRetryListener>,
+    waiting: bool,
+}
+
+impl ConnectionRetryObservation<'_> {
+    fn wait(&mut self, delay: Duration) {
+        if let Some(listener) = self.listener {
+            self.waiting = true;
+            listener(Some(delay));
+        }
+    }
+
+    fn clear(&mut self) {
+        if std::mem::take(&mut self.waiting) {
+            if let Some(listener) = self.listener {
+                listener(None);
+            }
+        }
+    }
+}
+
+impl Drop for ConnectionRetryObservation<'_> {
+    fn drop(&mut self) {
+        self.clear();
     }
 }
 

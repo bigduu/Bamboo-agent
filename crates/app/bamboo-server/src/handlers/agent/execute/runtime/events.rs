@@ -242,7 +242,8 @@ pub(crate) fn spawn_event_forwarder_with_root_actor(
                     _ => {}
                 }
                 let event = tool_event_display.project(event);
-                let event = bamboo_engine::external_agents::live::approval_event_for_display(event);
+                let event = bamboo_engine::external_agents::live::approval_event_for_display(event)
+                    .bind_connection_retry_run(&run_id);
                 let lifecycle_id = match &event {
                     AgentEvent::WorkflowActivated { event_id, .. }
                     | AgentEvent::WorkflowDeactivated { event_id, .. } => Some(event_id),

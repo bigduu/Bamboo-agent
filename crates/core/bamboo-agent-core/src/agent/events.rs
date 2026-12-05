@@ -537,6 +537,15 @@ pub enum AgentEvent {
         retry_delay_ms: u64,
     },
 
+    /// A temporary connection failure or initial response timeout scheduled
+    /// another attempt. A cleared observation settles the same request.
+    UpstreamConnectionRetry {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
+        waiting: bool,
+        retry_at: Option<chrono::DateTime<chrono::Utc>>,
+    },
+
     /// Runner progress update emitted at the start of each agent turn.
     ///
     /// Used to track live execution progress (round count, current activity)
@@ -1043,13 +1052,15 @@ impl AgentEvent {
         }
     }
 
-    /// Whether this event carries live session state that a late per-session
-    /// subscriber must replay before consuming the broadcast stream.
-    ///
-    /// This classification is shared by both server-owned and generic engine
-    /// forwarders. Keeping it in core prevents one execution entry point from
-    /// broadcasting a clarification (or other critical state) without first
-    /// populating the runner replay cache.
+    /// Bind a provider observation to the forwarding runner's actual identity.
+    pub fn bind_connection_retry_run(mut self, run: &str) -> Self {
+        if let Self::UpstreamConnectionRetry { run_id, .. } = &mut self {
+            *run_id = Some(run.to_owned());
+        }
+        self
+    }
+
+    /// Whether to replay this state for a late per-session subscriber.
     pub fn is_replayable_session_state(&self) -> bool {
         self.legacy_child_lifecycle_observation().is_some()
             || matches!(
@@ -1061,6 +1072,7 @@ impl AgentEvent {
                     | AgentEvent::ChildApprovalRequested { .. }
                     | AgentEvent::ChildApprovalChanged { .. }
                     | AgentEvent::BashCompleted { .. }
+                    | AgentEvent::UpstreamConnectionRetry { .. }
                     | AgentEvent::SessionTitleUpdated { .. }
                     | AgentEvent::SessionPinnedUpdated { .. }
                     | AgentEvent::SessionCategoryUpdated { .. }

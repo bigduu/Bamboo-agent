@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::error::Error as StdError;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use futures::StreamExt;
@@ -2581,6 +2582,24 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             retry_delay_ms: retry.delay.as_millis().min(u128::from(u64::MAX)) as u64,
         });
     });
+    let connection_events = event_tx.clone();
+    let connection_wait_published = Arc::new(AtomicBool::new(false));
+    let wait_published = connection_wait_published.clone();
+    http_retry_observer.report_connection_retry(move |delay| {
+        let retry_at = delay
+            .and_then(|delay| chrono::Duration::from_std(delay).ok())
+            .and_then(|delay| chrono::Utc::now().checked_add_signed(delay));
+        if connection_events
+            .try_send(AgentEvent::UpstreamConnectionRetry {
+                run_id: None,
+                waiting: delay.is_some(),
+                retry_at,
+            })
+            .is_ok()
+        {
+            wait_published.store(delay.is_some(), Ordering::Relaxed);
+        }
+    });
     let recovery = recovery.map(|retry| match window_limit {
         Some(limit) => retry.tighten_output_limit(limit),
         None => retry,
@@ -2669,10 +2688,21 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                 bootstrap,
             )
             .await
-            .ok_or(AgentError::ModelSelectionChanged)?,
-        None => bootstrap.await,
+            .ok_or(AgentError::ModelSelectionChanged),
+        None => Ok(bootstrap.await),
     };
-    let stream = bootstrap_result.and_then(|result| {
+    // A full event queue can defer the clear when the provider future drops.
+    // Settle any published wait before interpreting the bootstrap outcome.
+    if connection_wait_published.load(Ordering::Relaxed) {
+        let _ = event_tx
+            .send(AgentEvent::UpstreamConnectionRetry {
+                run_id: None,
+                waiting: false,
+                retry_at: None,
+            })
+            .await;
+    }
+    let stream = bootstrap_result?.and_then(|result| {
         result.map_err(|error| {
             if matches!(error, bamboo_llm::provider::LLMError::RequestFailed(_)) {
                 if let Some(diagnostic) = http_retry_observer

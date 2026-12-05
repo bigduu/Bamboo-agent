@@ -365,8 +365,19 @@ impl AgentRunner {
             self.last_critical_events
                 .retain(|existing| subagent_lifecycle_key(existing) != Some(key));
         }
+        if matches!(&event, AgentEvent::UpstreamConnectionRetry { .. }) {
+            self.last_critical_events
+                .retain(|existing| !matches!(existing, AgentEvent::UpstreamConnectionRetry { .. }));
+        }
         if self.last_critical_events.len() >= Self::CRITICAL_EVENTS_CAPACITY {
-            self.last_critical_events.remove(0);
+            let oldest = self
+                .last_critical_events
+                .iter()
+                .position(|existing| {
+                    !matches!(existing, AgentEvent::UpstreamConnectionRetry { .. })
+                })
+                .unwrap_or(0);
+            self.last_critical_events.remove(oldest);
         }
         self.last_critical_events.push(event);
     }
@@ -375,6 +386,35 @@ impl AgentRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connection_retry_replays_only_the_latest_observation() {
+        let mut runner = AgentRunner::new();
+        let waiting = |waiting| AgentEvent::UpstreamConnectionRetry {
+            run_id: Some(runner.run_id.clone()),
+            waiting,
+            retry_at: waiting.then(Utc::now),
+        };
+        let (start, clear) = (waiting(true), waiting(false));
+        runner.push_critical_event(start);
+        for index in 0..AgentRunner::CRITICAL_EVENTS_CAPACITY {
+            runner.push_critical_event(started(&format!("child-{index}"), "child"));
+        }
+        assert!(runner.last_critical_events.iter().any(|event| matches!(
+            event,
+            AgentEvent::UpstreamConnectionRetry { waiting: true, .. }
+        )));
+        runner.push_critical_event(clear);
+        let retries: Vec<_> = runner
+            .last_critical_events
+            .iter()
+            .filter(|event| matches!(event, AgentEvent::UpstreamConnectionRetry { .. }))
+            .collect();
+        assert!(matches!(
+            retries.as_slice(),
+            [AgentEvent::UpstreamConnectionRetry { waiting: false, .. }]
+        ));
+    }
 
     fn started(child_session_id: &str, title: &str) -> AgentEvent {
         AgentEvent::SubAgentStarted {

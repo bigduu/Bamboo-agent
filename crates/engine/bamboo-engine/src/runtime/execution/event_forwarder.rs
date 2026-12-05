@@ -1045,7 +1045,8 @@ pub(crate) fn create_event_forwarder_for_account(
                 _ => {}
             }
             let event = tool_event_display.project(event);
-            let event = crate::external_agents::live::approval_event_for_display(event);
+            let event = crate::external_agents::live::approval_event_for_display(event)
+                .bind_connection_retry_run(&run_id);
             let needs_runner_update = event.is_replayable_session_state()
                 || matches!(
                     &event,
