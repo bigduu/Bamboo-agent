@@ -46,9 +46,9 @@ history, not as a spec.
 <details>
 <summary>Full list</summary>
 
-- [`design/architecture-overview.md`](design/architecture-overview.md) — broker-mediated remote sub-agents, hub-and-spoke topology.
-- [`design/remote-actor-plan.md`](design/remote-actor-plan.md) — remote sub-agent actor seams (P0/P1/P2).
-- [`design/remote-mailbox-broker-design.md`](design/remote-mailbox-broker-design.md) — the standalone `bamboo broker` network mailbox design.
+- [`design/architecture-overview.md`](design/architecture-overview.md) — remote sub-agent implementation and acceptance.
+- [`design/remote-actor-plan.md`](design/remote-actor-plan.md) — remote Actor source, evidence and archived plan.
+- [`design/remote-mailbox-broker-design.md`](design/remote-mailbox-broker-design.md) — broker wire contract, source and acceptance.
 
 </details>
 
