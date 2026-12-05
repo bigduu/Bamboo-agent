@@ -95,7 +95,7 @@ flowchart LR
     Before --> After["After · 135–140 ms"]
 ```
 
-[Terminal-Bench results and method](./docs/benchmarks/terminal-bench-2.1-2026-11-15/README.md) · [Grep measurements](https://github.com/bigduu/Bamboo-agent/pull/3014)
+[Terminal-Bench results and method](./docs/benchmarks/terminal-bench-2.1-2026-11-15/README.md) · [Evaluate Bamboo with Harbor](./docs/guides/GETTING_STARTED.md#evaluate-bamboo-with-harbor) · [Grep measurements](https://github.com/bigduu/Bamboo-agent/pull/3014)
 
 ## Architecture
 

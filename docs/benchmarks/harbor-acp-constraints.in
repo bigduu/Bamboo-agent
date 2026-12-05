@@ -1,0 +1,2 @@
+# Harbor 0.28.0 imports the Python ACP SDK's pre-1.x text_block helper.
+agent-client-protocol==0.12.1
