@@ -143,7 +143,8 @@ async fn local_chat_writes_back_one_actor_result_and_reopens_without_dispatching
     let id = local_chat::session_id(message_id);
     let request = json!({
         "message_id":message_id, "message":ROOT_PROMPT,
-        "model_ref":{"provider":"openai","model":MODEL}
+        "model_ref":{"provider":"openai","model":MODEL},
+        "execution":{"live_bootstrap_resume":true}
     });
     let send = |port| {
         http.post(format!("http://127.0.0.1:{port}/api/v1/chat"))
