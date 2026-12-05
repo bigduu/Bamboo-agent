@@ -10,7 +10,7 @@ import sys
 
 
 PROSE_SUFFIXES = frozenset({
-    ".adoc", ".asciidoc", ".doc", ".docx", ".markdown", ".md", ".mdown",
+    ".adoc", ".asciidoc", ".doc", ".docx", ".markdown", ".md", ".mdc", ".mdown",
     ".mdwn", ".mdx", ".mkd", ".mkdn", ".odt", ".org", ".pdf", ".rst",
     ".rtf", ".text", ".txt", ".wiki",
 })
@@ -26,7 +26,7 @@ LEGAL_NAMES = frozenset({
     "NOTICE", "THIRD_PARTY_NOTICES",
 })
 ROOT_CONTROLS = frozenset({
-    "CHANGELOG.md", "CODE_OF_CONDUCT.md", "CONTRIBUTING.md", "README",
+    "AGENTS.md", "CHANGELOG.md", "CODE_OF_CONDUCT.md", "CONTRIBUTING.md", "README",
     "README.md", "README.zh-CN.md", "SECURITY.md", "SUPPORT.md",
     ".github/CODE_OF_CONDUCT.md", ".github/CONTRIBUTING.md",
     ".github/pull_request_template.md", ".github/SECURITY.md", ".github/SUPPORT.md",
@@ -52,13 +52,24 @@ OWNED_PATTERNS = (
 )
 
 
+ROOT_INSTRUCTION_LIMIT = 256
+AGENT_CONTROL_NAMES = frozenset({".cursorrules", ".windsurfrules"})
+AGENT_CONTROL_DIRECTORIES = frozenset({
+    ".agent", ".agents", ".claude", ".codex", ".cursor",
+})
+
+
 def git(*args):
     return subprocess.check_output(["git", *args])
 
 
 def is_prose(path):
     suffix = path.suffix.lower()
-    return suffix in PROSE_SUFFIXES or (
+    agent_control = (
+        path.name.lower() in AGENT_CONTROL_NAMES
+        or any(part.lower() in AGENT_CONTROL_DIRECTORIES for part in path.parts[:-1])
+    )
+    return agent_control or suffix in PROSE_SUFFIXES or (
         not suffix
         and (path.parts[0].lower() in DOCUMENT_DIRECTORIES or path.name.lower() in PROSE_NAMES)
     )
@@ -67,8 +78,7 @@ def is_prose(path):
 def is_owned_document(filename, path):
     legal_name = path.stem.upper() if path.suffix.lower() in {".md", ".txt"} else path.name.upper()
     return (
-        path.name in {"AGENTS.md", "CLAUDE.md"}
-        or legal_name in LEGAL_NAMES
+        legal_name in LEGAL_NAMES
         or filename in ROOT_CONTROLS
         or filename in OWNED_DOCUMENTS
         or GITHUB_TEMPLATE.fullmatch(filename) is not None
@@ -92,6 +102,22 @@ def rejected_additions(base, candidate):
     return rejected
 
 
+def root_instruction_error(base, candidate):
+    before = git("ls-tree", "-l", base, "--", "AGENTS.md")
+    after = git("ls-tree", "-l", candidate, "--", "AGENTS.md")
+    if before == after:
+        return None
+
+    metadata = after.split(b"\t", 1)[0].split()
+    if not metadata or metadata[0] not in {b"100644", b"100755"}:
+        return "A changed AGENTS.md must be a regular tracked file."
+
+    size = int(metadata[3])
+    if size > ROOT_INSTRUCTION_LIMIT:
+        return f"AGENTS.md is {size} bytes; the root context budget is {ROOT_INSTRUCTION_LIMIT}."
+    return None
+
+
 def commit(ref):
     return git("rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}").decode().strip()
 
@@ -109,8 +135,12 @@ def main():
             if parents != [base, commit(args.pr_head)]:
                 parser.error("The checkout does not match the pull request's base and head.")
         rejected = rejected_additions(base, candidate)
+        instruction_error = root_instruction_error(base, candidate)
     except subprocess.CalledProcessError as error:
         parser.error(f"Cannot inspect the candidate Git tree (Git exit {error.returncode}).")
+
+    if instruction_error:
+        print(instruction_error, file=sys.stderr)
 
     if rejected:
         print("Source documentation admission rejected newly tracked prose:", file=sys.stderr)
@@ -121,6 +151,7 @@ def main():
             "owning repository for each independently testable capability still to implement.",
             file=sys.stderr,
         )
+    if rejected or instruction_error:
         return 1
     print("Source documentation admission passed.")
     return 0
