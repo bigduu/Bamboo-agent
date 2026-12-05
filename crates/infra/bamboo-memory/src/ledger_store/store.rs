@@ -1,11 +1,16 @@
 use std::collections::HashSet;
-use std::io;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
+use std::{fmt, io};
 
-use bamboo_domain::ledger::{LedgerRecord, LedgerScope, RecordActor, RecordKind, RecordStatus};
+use bamboo_domain::ledger::{
+    LedgerRecord, LedgerRecordChange, LedgerRecordChangeKind, LedgerScope, RecordActor, RecordKind,
+    RecordStatus,
+};
 use bamboo_domain::TaskPriority;
 use chrono::{DateTime, Duration, Utc};
 use dashmap::DashMap;
@@ -273,10 +278,24 @@ pub fn build_agenda_markdown(snapshot: &AgendaSnapshot) -> String {
     out
 }
 
+type LedgerChangePermit = Box<dyn FnOnce(LedgerRecordChange) + Send>;
+type LedgerChangeReservation =
+    dyn Fn() -> Pin<Box<dyn Future<Output = io::Result<LedgerChangePermit>> + Send>> + Send + Sync;
+
 /// Persistence for ledger records under `{data_dir}/ledger/v1`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LedgerStore {
     resolver: LedgerPathResolver,
+    change_reservation: Option<Arc<LedgerChangeReservation>>,
+}
+
+impl fmt::Debug for LedgerStore {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LedgerStore")
+            .field("resolver", &self.resolver)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for LedgerStore {
@@ -289,13 +308,74 @@ impl LedgerStore {
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
         Self {
             resolver: LedgerPathResolver::from_data_dir(data_dir),
+            change_reservation: None,
         }
     }
 
     pub fn with_defaults() -> Self {
         Self {
             resolver: LedgerPathResolver::default(),
+            change_reservation: None,
         }
+    }
+
+    /// Reserve feed capacity before writing. The returned callback consumes
+    /// that capacity synchronously after the record, views, and audit commit.
+    /// A failed mutation drops its reservation. The scope lock orders commits
+    /// and their notifications, so callbacks must avoid re-entering the store.
+    pub fn with_change_reservation<F, Fut, P>(mut self, reserve: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = io::Result<P>> + Send + 'static,
+        P: FnOnce(LedgerRecordChange) + Send + 'static,
+    {
+        self.change_reservation = Some(Arc::new(move || {
+            let reservation = reserve();
+            Box::pin(async move {
+                reservation
+                    .await
+                    .map(|send| Box::new(send) as LedgerChangePermit)
+            })
+        }));
+        self
+    }
+
+    async fn reserve_change(&self) -> io::Result<Option<LedgerChangePermit>> {
+        match &self.change_reservation {
+            Some(reserve) => reserve().await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn notify_change(
+        permit: Option<LedgerChangePermit>,
+        scope: LedgerScope,
+        project_key: Option<&str>,
+        record: &LedgerRecord,
+        previous_status: Option<RecordStatus>,
+    ) {
+        let Some(send) = permit else {
+            return;
+        };
+        let kind = match previous_status {
+            None => LedgerRecordChangeKind::Created,
+            Some(previous)
+                if previous != RecordStatus::Cancelled
+                    && record.status == RecordStatus::Cancelled =>
+            {
+                LedgerRecordChangeKind::Cancelled
+            }
+            Some(_) => LedgerRecordChangeKind::Updated,
+        };
+        send(LedgerRecordChange {
+            record_id: record.id.clone(),
+            scope,
+            project_key: project_key
+                .filter(|_| scope == LedgerScope::Project)
+                .map(str::to_owned),
+            revision: record.updated_at,
+            kind,
+        });
     }
 
     pub fn resolver(&self) -> &LedgerPathResolver {
@@ -395,10 +475,18 @@ impl LedgerStore {
         record.updated_at = Utc::now();
 
         let rendered = render_record_document(&record, &body)?;
+        let change_permit = self.reserve_change().await?;
         atomic_write(&path, rendered.as_bytes()).await?;
         self.refresh_scope_artifacts(scope, project_key).await?;
         self.append_audit(scope, project_key, &record.id, action, &record.title)
             .await?;
+        Self::notify_change(
+            change_permit,
+            scope,
+            project_key,
+            &record,
+            existing.as_ref().map(|document| document.record.status),
+        );
 
         Ok(LedgerRecordDocument { record, body, path })
     }
@@ -433,11 +521,13 @@ impl LedgerStore {
         let Some(mut doc) = self.load_record_at(&path).await? else {
             return Ok(None);
         };
+        let previous_status = doc.record.status;
         if !doc.record.transition_to(status, reason) {
             return Ok(None);
         }
 
         let rendered = render_record_document(&doc.record, &doc.body)?;
+        let change_permit = self.reserve_change().await?;
         atomic_write(&path, rendered.as_bytes()).await?;
         self.refresh_scope_artifacts(scope, project_key).await?;
         self.append_audit(
@@ -448,6 +538,13 @@ impl LedgerStore {
             reason.unwrap_or(""),
         )
         .await?;
+        Self::notify_change(
+            change_permit,
+            scope,
+            project_key,
+            &doc.record,
+            Some(previous_status),
+        );
         Ok(Some(doc))
     }
 
@@ -692,6 +789,80 @@ mod tests {
         let mut record = LedgerRecord::new(id, RecordKind::Todo, title);
         record.time.due_at = due;
         record
+    }
+
+    #[tokio::test]
+    async fn changes_report_committed_revisions_and_skip_rejected_or_unchanged_writes() {
+        let dir = tempdir().unwrap();
+        let (sender, mut changes) = tokio::sync::mpsc::unbounded_channel();
+        let store = LedgerStore::new(dir.path()).with_change_reservation(move || {
+            let sender = sender.clone();
+            std::future::ready(Ok(move |change| sender.send(change).unwrap()))
+        });
+
+        let mut record = todo("rec_feed", "Book a room", None);
+        record.scope = LedgerScope::Project;
+        record.project_key = Some("project-a".into());
+        let created = store.write_record(record, None).await.unwrap();
+        assert_eq!(
+            changes.try_recv().unwrap(),
+            LedgerRecordChange {
+                record_id: created.record.id.clone(),
+                scope: LedgerScope::Project,
+                project_key: Some("project-a".into()),
+                revision: created.record.updated_at,
+                kind: LedgerRecordChangeKind::Created,
+            },
+        );
+
+        let mut record = created.record;
+        record.title = "Confirm the room".into();
+        let updated = store.write_record(record, None).await.unwrap();
+        let change = changes.try_recv().unwrap();
+        assert_eq!(change.kind, LedgerRecordChangeKind::Updated);
+        assert_eq!(change.revision, updated.record.updated_at);
+
+        let cancel = || {
+            store.transition_record(
+                LedgerScope::Project,
+                Some("project-a"),
+                "rec_feed",
+                RecordStatus::Cancelled,
+                None,
+            )
+        };
+        let cancelled = cancel().await.unwrap().unwrap();
+        let change = changes.try_recv().unwrap();
+        assert_eq!(change.kind, LedgerRecordChangeKind::Cancelled);
+        assert_eq!(change.revision, cancelled.record.updated_at);
+
+        assert!(cancel().await.unwrap().is_none());
+        assert!(store
+            .write_record(todo("rec_invalid", "", None), None)
+            .await
+            .is_err());
+        assert!(matches!(
+            changes.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn failed_feed_reservation_rejects_write_before_persisting() {
+        let dir = tempdir().unwrap();
+        let store = LedgerStore::new(dir.path()).with_change_reservation(|| async {
+            Err::<fn(LedgerRecordChange), _>(io::ErrorKind::TimedOut.into())
+        });
+        let result = store
+            .write_record(todo("rec_feed_busy", "Book a room", None), None)
+            .await;
+
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(store
+            .get_record(LedgerScope::Global, None, "rec_feed_busy")
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
