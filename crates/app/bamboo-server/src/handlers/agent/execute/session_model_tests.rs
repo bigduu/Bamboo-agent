@@ -90,7 +90,7 @@ async fn live_model_selection_applies_to_next_tool_round_and_survives_completion
             )
             .route(
                 "/chat",
-                web::post().to(crate::handlers::agent::chat::handler),
+                web::post().to(crate::handlers::agent::chat::submit),
             ),
     )
     .await;
@@ -212,13 +212,13 @@ async fn live_model_selection_applies_to_next_tool_round_and_survives_completion
         test::TestRequest::post()
             .uri("/chat")
             .set_json(
-                json!({"session_id":id,"message":"Follow up on the inspection.","model":"model-a"}),
+                json!({"session_id":id,"message":"Follow up on the inspection.","model":"model-a","execution":{"provider":"first","model":"test-model"}}),
             )
             .to_request(),
     )
     .await;
-    assert_eq!(chat.status(), StatusCode::CREATED);
-    let (status, result) = execute(&state, id, Some("first")).await;
+    let status = chat.status();
+    let result: Value = test::read_body_json(chat).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{result}");
     let (fourth, body, respond) = next_call(&mut incoming).await;
     assert!(fourth.starts_with("/second/"), "{fourth}");
