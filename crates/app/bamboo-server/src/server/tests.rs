@@ -316,9 +316,9 @@ async fn local_chat_starts_streams_and_accepts_followups_while_disk_is_locked() 
         .iter()
         .any(|message| message["content"] == "reply-1"));
     assert!(requests.iter().all(|request| {
-        request["tools"].as_array().is_some_and(|tools| {
-            tools.len() == 1 && tools[0]["function"]["name"] == "SubAgent"
-        })
+        request["tools"]
+            .as_array()
+            .is_some_and(|tools| tools.len() == 1 && tools[0]["function"]["name"] == "SubAgent")
     }));
     drop(requests);
     stop_server(host_handle, host_join).await;
