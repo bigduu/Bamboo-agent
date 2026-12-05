@@ -7,6 +7,9 @@ const LIVE_OUTPUT: &str = "checking-build";
 const FAILED_OUTPUT: &str = "build-step-failed";
 const COMMAND: &str = "start-managed-background-exec";
 const COMMAND_WAIT: &str = "wait-for-managed-background-exec";
+const WRITE_SCRIPT: &str = "write-managed-background-script";
+const SCRIPT_NAME: &str = "check artifact.sh";
+const SCRIPT_COMMAND: &str = "bash './check artifact.sh'";
 const OUTPUT: &str = "managed-background-exec-finished";
 const RELEASE_FILE: &str = "managed-exec-release";
 const PID_FILE: &str = "managed-exec-pid";
@@ -101,18 +104,33 @@ pub(super) async fn stream(probe: &Probe, messages: &[Message]) -> Result<LLMStr
         let pid = home.join(PID_FILE).to_string_lossy().replace('\'', "'\\''");
         let wait =
             format!("printf '%s' \"$$\" > '{pid}'; while [ ! -f '{gate}' ]; do sleep 0.01; done");
-        let command = if snapshot_failure {
-            format!("printf {LIVE_OUTPUT}; {wait}; printf {FAILED_OUTPUT} >&2; exit 7")
+        if snapshot_failure
+            && !messages
+                .iter()
+                .any(|message| message.tool_call_id.as_deref() == Some(WRITE_SCRIPT))
+        {
+            LLMChunk::ToolCalls(vec![tool(
+                WRITE_SCRIPT.into(),
+                "Write",
+                json!({
+                    "file_path": home.join("source-workspace").join(SCRIPT_NAME),
+                    "content": format!("printf {LIVE_OUTPUT}\n{wait}\nprintf {FAILED_OUTPUT} >&2\nexit 7\n"),
+                }),
+            )])
         } else {
-            format!("{wait}; printf {OUTPUT}")
-        };
-        LLMChunk::ToolCalls(vec![tool(
-            COMMAND.into(),
-            "exec_command",
-            json!({
-                "cmd":command, "yield_time_ms":250,
-            }),
-        )])
+            let command = if snapshot_failure {
+                SCRIPT_COMMAND.to_owned()
+            } else {
+                format!("{wait}; printf {OUTPUT}")
+            };
+            LLMChunk::ToolCalls(vec![tool(
+                COMMAND.into(),
+                "exec_command",
+                json!({
+                    "cmd":command, "yield_time_ms":250,
+                }),
+            )])
+        }
     };
     Ok(Box::pin(futures::stream::iter([
         Ok(chunk),
@@ -173,6 +191,9 @@ pub(in crate::app_state) async fn exercise_exact_background_snapshot() {
     let input = format!("{INPUT} {SNAPSHOT_FAILURE}");
     let (_, run, handle) = park_background_command(&f, &input).await;
     let birth = load(&f.state, ROOT_A).await.created_at;
+    let script_path = f.home.path().join("source-workspace").join(SCRIPT_NAME);
+    let recorded_script = std::fs::read_to_string(&script_path).unwrap();
+    std::fs::remove_file(script_path).unwrap();
     let app = test::init_service(
         App::new()
             .app_data(f.state.clone())
@@ -189,6 +210,31 @@ pub(in crate::app_state) async fn exercise_exact_background_snapshot() {
             .to_request()
     };
     let local = "127.0.0.1:8080";
+    let history: Value = test::call_and_read_body_json(
+        &app,
+        test::TestRequest::get()
+            .uri(&format!("/api/v1/history/{ROOT_A}"))
+            .peer_addr(local.parse().unwrap())
+            .to_request(),
+    )
+    .await;
+    let notice = history["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["metadata"]["runtime_kind"] == "background_exec_wait")
+        .unwrap();
+    assert_eq!(
+        notice["metadata"]["background_exec_summary"]["kind"],
+        "script"
+    );
+    assert_eq!(
+        notice["metadata"]["background_exec_summary"]["name"],
+        SCRIPT_NAME
+    );
+    assert!(notice["metadata"]
+        .get("background_exec_invocation")
+        .is_none());
     for (id, run_id, created_at) in [
         (ROOT_B, run.as_str(), birth),
         (ROOT_A, "successor-run", birth),
@@ -211,6 +257,9 @@ pub(in crate::app_state) async fn exercise_exact_background_snapshot() {
         assert_eq!(observation["status"], "running");
         assert_eq!(observation["output"], LIVE_OUTPUT);
         assert!(observation["last_output_at"].is_string());
+        assert_eq!(data["invocation"]["command"], SCRIPT_COMMAND);
+        assert_eq!(data["invocation"]["script"]["content"], recorded_script);
+        assert_eq!(data["invocation"]["script"]["path"], "./check artifact.sh");
     }
 
     // The reader is absent when the command exits. The provider fails on the
@@ -259,6 +308,8 @@ pub(in crate::app_state) async fn exercise_exact_background_snapshot() {
     assert_eq!(observation["exit_code"], 7);
     assert_eq!(observation["output"], FAILED_OUTPUT);
     assert!(observation["finished_at"].is_string());
+    assert_eq!(data["invocation"]["command"], SCRIPT_COMMAND);
+    assert_eq!(data["invocation"]["script"]["content"], recorded_script);
     f.state.shutdown().await;
 }
 

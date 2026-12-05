@@ -1858,6 +1858,13 @@ async fn maybe_suspend_for_background_exec(
     if !run_id.is_empty() {
         notice_metadata["run_id"] = serde_json::json!(run_id);
     }
+    if let Some(invocation) = job.invocation() {
+        use bamboo_tools::tools::exec_command::{
+            BACKGROUND_COMMAND_INVOCATION_KEY, BACKGROUND_COMMAND_SUMMARY_KEY,
+        };
+        notice_metadata[BACKGROUND_COMMAND_SUMMARY_KEY] = serde_json::json!(invocation.summary);
+        notice_metadata[BACKGROUND_COMMAND_INVOCATION_KEY] = serde_json::json!(invocation);
+    }
     notice.metadata = Some(notice_metadata);
     candidate.add_message(notice.clone());
     persistence.save_runtime_session(&mut candidate).await?;
