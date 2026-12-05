@@ -6140,13 +6140,7 @@ fn resolve_extracted_secrets(
         }
         let value = match secret.value {
             LegacySecret::Plaintext(value) => value,
-            LegacySecret::Ciphertext(value) => {
-                crate::encryption::decrypt(&value).map_err(|_| {
-                    ConfigStoreError::Validation(
-                        "legacy credential could not be decrypted for migration".to_string(),
-                    )
-                })?
-            }
+            LegacySecret::Ciphertext(value) => decrypt_legacy_migration_credential(&value)?,
         };
         resolved.push((secret.credential_ref, value, secret.migration_generation));
     }
@@ -6180,13 +6174,7 @@ fn resolve_extracted_secrets_from_sources(
         }
         let value = match secret.value {
             LegacySecret::Plaintext(value) => value,
-            LegacySecret::Ciphertext(value) => {
-                crate::encryption::decrypt(&value).map_err(|_| {
-                    ConfigStoreError::Validation(
-                        "legacy credential could not be decrypted for migration".to_string(),
-                    )
-                })?
-            }
+            LegacySecret::Ciphertext(value) => decrypt_legacy_migration_credential(&value)?,
         };
         resolved.push((secret.credential_ref, value, secret.migration_generation));
     }
@@ -6273,11 +6261,7 @@ fn insert_precedence_secret(
 ) -> ConfigStoreResult<()> {
     let value = match secret.value {
         LegacySecret::Plaintext(value) => value,
-        LegacySecret::Ciphertext(value) => crate::encryption::decrypt(&value).map_err(|_| {
-            ConfigStoreError::Validation(
-                "legacy credential could not be decrypted for migration".to_string(),
-            )
-        })?,
+        LegacySecret::Ciphertext(value) => decrypt_legacy_migration_credential(&value)?,
     };
     match selected.get_mut(&secret.credential_ref) {
         Some((existing, generation)) if *existing == value => {
@@ -6293,6 +6277,14 @@ fn insert_precedence_secret(
         }
     }
     Ok(())
+}
+
+fn decrypt_legacy_migration_credential(ciphertext: &str) -> ConfigStoreResult<String> {
+    crate::encryption::decrypt(ciphertext).map_err(|error| {
+        crate::config_crypto::legacy_crypto_store_error(error, || {
+            "legacy credential could not be decrypted for migration".to_string()
+        })
+    })
 }
 
 fn ensure_legacy_proxy_extractions_are_safe(
@@ -6953,8 +6945,10 @@ fn consistent_legacy_secret(
 ) -> ConfigStoreResult<Option<LegacySecret>> {
     match (plaintext, ciphertext) {
         (Some(plaintext), Some(ciphertext)) => {
-            let decrypted = crate::encryption::decrypt(&ciphertext).map_err(|_| {
-                ConfigStoreError::Validation(format!("{label} ciphertext is invalid"))
+            let decrypted = crate::encryption::decrypt(&ciphertext).map_err(|error| {
+                crate::config_crypto::legacy_crypto_store_error(error, || {
+                    format!("{label} ciphertext is invalid")
+                })
             })?;
             if decrypted != plaintext {
                 return Err(ConfigStoreError::Validation(format!(
@@ -8806,10 +8800,10 @@ fn migrate_proxy_auth(
         "http_proxy_auth_encrypted",
     ] {
         if let Some(ciphertext) = take_nonempty_string(object, key)? {
-            let decrypted = crate::encryption::decrypt(&ciphertext).map_err(|_| {
-                ConfigStoreError::Validation(
-                    "legacy proxy auth credential could not be decrypted".to_string(),
-                )
+            let decrypted = crate::encryption::decrypt(&ciphertext).map_err(|error| {
+                crate::config_crypto::legacy_crypto_store_error(error, || {
+                    "legacy proxy auth credential could not be decrypted".to_string()
+                })
             })?;
             secrets.insert(normalize_proxy_auth_secret(&decrypted)?);
         }

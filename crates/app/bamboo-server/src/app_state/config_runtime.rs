@@ -2191,6 +2191,7 @@ fn map_exact_credential_store_error(error: ConfigStoreError) -> AppError {
         ConfigStoreError::Json(_) => {
             AppError::BadRequest("configuration document is invalid".to_string())
         }
+        ConfigStoreError::LegacyCredential(error) => error.into(),
         ConfigStoreError::Watch(error) => {
             AppError::InternalError(anyhow::anyhow!("configuration watch failed: {error}"))
         }
@@ -2723,7 +2724,16 @@ async fn prepare_provider_candidate(
     mut candidate_config: Config,
     data_dir: &std::path::Path,
 ) -> Result<(Config, bamboo_llm::ProviderRegistry, Arc<dyn LLMProvider>), ProviderCandidateError> {
-    candidate_config.hydrate_provider_api_keys_from_encrypted();
+    let legacy_failure = candidate_config
+        .hydrate_provider_api_keys_from_encrypted()
+        .and(candidate_config.hydrate_provider_instance_api_keys_from_encrypted())
+        .err();
+    if let Some(error) = legacy_failure {
+        tracing::warn!(
+            category = error.code(),
+            "legacy provider credential unavailable"
+        );
+    }
     candidate_config
         .hydrate_provider_credentials_from_store(data_dir)
         .map_err(|_| ProviderCandidateError::invalid("provider credential is unavailable"))?;
@@ -2739,7 +2749,14 @@ async fn prepare_provider_candidate(
                 .has_retired_provider_default()
                 .then(unconfigured_provider)
         })
-        .ok_or_else(ProviderCandidateError::runtime)?;
+        .ok_or_else(|| {
+            legacy_failure.map_or_else(ProviderCandidateError::runtime, |error| {
+                ProviderCandidateError {
+                    kind: ProviderCandidateErrorKind::Runtime,
+                    message: error.code().to_string(),
+                }
+            })
+        })?;
     Ok((candidate_config, candidate_registry, candidate_provider))
 }
 
@@ -5592,7 +5609,9 @@ impl AppState {
                 AppError::InternalError(anyhow::anyhow!("Config save task failed: {error}"))
             })?
             .map_err(|error| {
-                AppError::InternalError(anyhow::anyhow!("Failed to save config: {error}"))
+                crate::config_manager::map_config_write_error(
+                    error.context("Failed to save config"),
+                )
             })?;
             Ok(None)
         }
@@ -5649,9 +5668,9 @@ impl AppState {
             if self.config_facade.is_none() {
                 candidate.assign_connect_platform_ids();
                 candidate.refresh_encrypted_secrets().map_err(|e| {
-                    AppError::InternalError(anyhow::anyhow!(
-                        "Failed to refresh encrypted secrets: {e}"
-                    ))
+                    crate::config_manager::map_config_write_error(
+                        e.context("Failed to refresh encrypted secrets"),
+                    )
                 })?;
             }
             let newly_off = !was_off && candidate.plugin_trust.enforcement_is_off();
@@ -5898,9 +5917,9 @@ impl AppState {
             if config_facade.is_none() {
                 candidate.assign_connect_platform_ids();
                 candidate.refresh_encrypted_secrets().map_err(|error| {
-                    AppError::InternalError(anyhow::anyhow!(
-                        "Failed to refresh encrypted secrets: {error}"
-                    ))
+                    crate::config_manager::map_config_write_error(
+                        error.context("Failed to refresh encrypted secrets"),
+                    )
                 })?;
             }
             let newly_off = !was_off && candidate.plugin_trust.enforcement_is_off();
@@ -5987,6 +6006,7 @@ impl AppState {
                     ConfigStoreError::Json(_) => {
                         AppError::BadRequest("configuration document is invalid".to_string())
                     }
+                    ConfigStoreError::LegacyCredential(error) => error.into(),
                     ConfigStoreError::Watch(error) => AppError::InternalError(anyhow::anyhow!(
                         "configuration watch failed: {error}"
                     )),
@@ -6156,6 +6176,7 @@ impl AppState {
                 ConfigStoreError::Json(_) => {
                     AppError::BadRequest("configuration document is invalid".to_string())
                 }
+                ConfigStoreError::LegacyCredential(error) => error.into(),
                 ConfigStoreError::Watch(error) => {
                     AppError::InternalError(anyhow::anyhow!("configuration watch failed: {error}"))
                 }
@@ -6301,6 +6322,7 @@ impl AppState {
                 ConfigStoreError::Json(_) => {
                     AppError::BadRequest("configuration document is invalid".to_string())
                 }
+                ConfigStoreError::LegacyCredential(error) => error.into(),
                 ConfigStoreError::Watch(error) => {
                     AppError::InternalError(anyhow::anyhow!("configuration watch failed: {error}"))
                 }
@@ -6436,6 +6458,7 @@ impl AppState {
                 ConfigStoreError::Json(_) => {
                     AppError::BadRequest("configuration document is invalid".to_string())
                 }
+                ConfigStoreError::LegacyCredential(error) => error.into(),
                 ConfigStoreError::Watch(error) => {
                     AppError::InternalError(anyhow::anyhow!("configuration watch failed: {error}"))
                 }
@@ -6576,6 +6599,7 @@ impl AppState {
                 ConfigStoreError::Json(_) => {
                     AppError::BadRequest("configuration document is invalid".to_string())
                 }
+                ConfigStoreError::LegacyCredential(error) => error.into(),
                 ConfigStoreError::Watch(error) => {
                     AppError::InternalError(anyhow::anyhow!("configuration watch failed: {error}"))
                 }
@@ -6740,6 +6764,7 @@ impl AppState {
                 ConfigStoreError::Json(_) => {
                     AppError::BadRequest("configuration document is invalid".to_string())
                 }
+                ConfigStoreError::LegacyCredential(error) => error.into(),
                 ConfigStoreError::Watch(error) => {
                     AppError::InternalError(anyhow::anyhow!("configuration watch failed: {error}"))
                 }
@@ -6799,6 +6824,7 @@ impl AppState {
                 ConfigStoreError::Json(_) => {
                     AppError::BadRequest("configuration document is invalid".to_string())
                 }
+                ConfigStoreError::LegacyCredential(error) => error.into(),
                 ConfigStoreError::Watch(error) => {
                     AppError::InternalError(anyhow::anyhow!("configuration watch failed: {error}"))
                 }
@@ -6913,6 +6939,9 @@ impl AppState {
     > {
         self.update_core_with_proxy_credential(expected_revision, effects, move |candidate| {
             candidate.proxy_auth = auth;
+            candidate.proxy_auth_encrypted = None;
+            candidate.extra.remove("http_proxy_auth_encrypted");
+            candidate.extra.remove("https_proxy_auth_encrypted");
         })
         .await
     }
@@ -6973,9 +7002,9 @@ impl AppState {
             if config_facade.is_none() {
                 candidate.assign_connect_platform_ids();
                 candidate.refresh_encrypted_secrets().map_err(|error| {
-                    AppError::InternalError(anyhow::anyhow!(
-                        "Failed to refresh encrypted secrets: {error}"
-                    ))
+                    crate::config_manager::map_config_write_error(
+                        error.context("Failed to refresh encrypted secrets"),
+                    )
                 })?;
             }
             let transaction_dir = app_data_dir.clone();
@@ -7038,6 +7067,7 @@ impl AppState {
                 ConfigStoreError::Json(_) => {
                     AppError::BadRequest("configuration document is invalid".to_string())
                 }
+                ConfigStoreError::LegacyCredential(error) => error.into(),
                 ConfigStoreError::Watch(error) => {
                     AppError::InternalError(anyhow::anyhow!("configuration watch failed: {error}"))
                 }
@@ -7109,6 +7139,7 @@ impl AppState {
                             "credential store validation failed"
                         )),
                         ConfigStoreError::Io(error) => AppError::StorageError(error),
+                        ConfigStoreError::LegacyCredential(error) => error.into(),
                         ConfigStoreError::Watch(error) => AppError::InternalError(anyhow::anyhow!(
                             "configuration watch failed: {error}"
                         )),
@@ -7140,7 +7171,9 @@ impl AppState {
             // modular layout the one owned section transaction is responsible
             // for its credentials and unrelated runtime fields must not move.
             new_config.refresh_encrypted_secrets().map_err(|e| {
-                AppError::InternalError(anyhow::anyhow!("Failed to refresh encrypted secrets: {e}"))
+                crate::config_manager::map_config_write_error(
+                    e.context("Failed to refresh encrypted secrets"),
+                )
             })?;
         }
 
