@@ -1,53 +1,51 @@
 //! Ordinary Chat requests run against the same route table as the Host.
 
-use actix_web::{test, web, App};
-use bamboo_agent::server::{agent_routes, app_state::MemoryStore, AppState};
-use bamboo_llm::{LLMChunk, LLMProvider, LLMStream, ProviderModelRouter, ProviderRegistry};
+use actix_web::{test, web, App, HttpResponse, HttpServer};
+use bamboo_agent::server::{agent_routes, AppState};
 use serde_json::json;
-use std::sync::Arc;
 
 mod payloads;
 mod sessions;
 
-struct ReplyProvider;
-
-#[async_trait::async_trait]
-impl LLMProvider for ReplyProvider {
-    async fn chat_stream(
-        &self,
-        _messages: &[bamboo_domain::Message],
-        _tools: &[bamboo_domain::ToolSchema],
-        _max_output_tokens: Option<u32>,
-        _model: &str,
-    ) -> bamboo_llm::provider::Result<LLMStream> {
-        Ok(Box::pin(futures::stream::iter([
-            Ok(LLMChunk::Token("fixture reply".into())),
-            Ok(LLMChunk::Done),
-        ])))
-    }
+async fn reply(body: web::Json<serde_json::Value>) -> HttpResponse {
+    let content = if body["tools"]
+        .as_array()
+        .is_some_and(|tools| !tools.is_empty())
+    {
+        "fixture reply"
+    } else {
+        r#"{"title":"Chat fixture","candidates":[]}"#
+    };
+    let frame = json!({
+        "id":"chat-fixture","choices":[{
+            "index":0,"delta":{"role":"assistant","content":content},"finish_reason":"stop"
+        }]
+    });
+    HttpResponse::Ok()
+        .content_type("text/event-stream")
+        .body(format!("data: {frame}\n\ndata: [DONE]\n\n"))
 }
 
 pub(super) async fn chat_state() -> (tempfile::TempDir, web::Data<AppState>) {
     let data = tempfile::tempdir().unwrap();
-    let mut config = bamboo_llm::Config::from_data_dir(Some(data.path().into()));
-    config.provider = "openai".into();
-    config.providers_mut().openai = Some(bamboo_config::OpenAIConfig {
-        model: Some("seed-model".into()),
-        ..Default::default()
+    let provider =
+        HttpServer::new(|| App::new().route("/v1/chat/completions", web::post().to(reply)))
+            .workers(1)
+            .bind(("127.0.0.1", 0))
+            .unwrap();
+    let base_url = format!("http://{}/v1", provider.addrs()[0]);
+    actix_web::rt::spawn(provider.run());
+    // Initial HTTP startup and the background successor share the registry
+    // created by AppState. Both must see the same deterministic provider.
+    let config = json!({
+        "default_provider_instance": "openai",
+        "provider_instances": {"openai": {
+            "provider_type":"openai", "enabled":true, "api_key":"fixture-only",
+            "base_url":base_url, "model":"seed-model", "runtime_models":["seed-model"]
+        }},
+        "defaults":{"chat":{"provider":"openai","model":"seed-model"}}
     });
-    let provider: Arc<dyn LLMProvider> = Arc::new(ReplyProvider);
-    let mut state = AppState::new_with_provider_and_memory_store(
-        data.path().into(),
-        config,
-        provider.clone(),
-        MemoryStore::new(data.path().join("jiandu")),
-    )
-    .await
-    .unwrap();
-    state.provider_registry = Arc::new(ProviderRegistry::new(
-        [("openai".into(), provider)].into_iter().collect(),
-        "openai".into(),
-    ));
-    state.provider_router = Arc::new(ProviderModelRouter::new(state.provider_registry.clone()));
+    std::fs::write(data.path().join("config.json"), config.to_string()).unwrap();
+    let state = AppState::new(data.path().into()).await.unwrap();
     (data, web::Data::new(state))
 }
