@@ -161,6 +161,15 @@ impl Host {
             .unwrap();
         }
         let protected = password.is_some();
+        let static_dir = workspace.join("frontend-fixture");
+        if protected {
+            std::fs::create_dir(&static_dir).unwrap();
+            std::fs::write(
+                static_dir.join("index.html"),
+                "<html>Lotus guest entry</html>",
+            )
+            .unwrap();
+        }
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let app = state.clone();
@@ -170,6 +179,7 @@ impl Host {
                 .configure(crate::routes::configure_routes);
             if protected {
                 app.app_data(crate::handlers::settings::RequireAccessPassword)
+                    .service(actix_files::Files::new("/", &static_dir).index_file("index.html"))
             } else {
                 app
             }
@@ -551,13 +561,18 @@ async fn exercise_guest_discussion() {
     .await;
     assert_eq!(french.headers()["content-language"], "fr");
     assert!(french.text().await.unwrap().starts_with("# Rejoindre"));
-    expect_status(
+    let browser_entry = expect_status(
         client
             .get(format!("{}/?discussion=guest", host.origin))
             .header("accept", "text/html"),
-        StatusCode::NOT_FOUND,
+        StatusCode::OK,
     )
     .await;
+    assert!(browser_entry
+        .text()
+        .await
+        .unwrap()
+        .contains("Lotus guest entry"));
 
     let read_share = json!({"read":true,"post":false,"invite":true});
     let read_only = json!({"read":true,"post":false,"invite":false});
