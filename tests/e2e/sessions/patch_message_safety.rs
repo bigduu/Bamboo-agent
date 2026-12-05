@@ -85,14 +85,22 @@ async fn test_patch_after_chat_append_keeps_user_message() {
         .into_iter()
         .enumerate()
     {
+        let message_id = format!("patch-safety-{index}");
         let req = test::TestRequest::post()
             .uri("/api/v1/chat")
             .set_json(json!({
-                "message": message, "session_id": session_id, "model": "seed-model"
+                "message": message, "message_id": message_id, "session_id": session_id, "model": "seed-model"
             }))
             .to_request();
         let receipt: serde_json::Value = test::call_and_read_body_json(&app, req).await;
-        assert_eq!(receipt["status"], "started", "{receipt}");
+        assert_eq!(receipt["message_id"], message_id, "{receipt}");
+        assert!(
+            matches!(
+                receipt["status"].as_str(),
+                Some("started" | "queued" | "already_running" | "completed")
+            ),
+            "{receipt}"
+        );
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 if let Some(session) = state.storage.load_session(&session_id).await.unwrap() {
