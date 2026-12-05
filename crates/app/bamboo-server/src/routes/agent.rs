@@ -754,6 +754,7 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
     // access-password middleware as everything else in this scope — see
     // `ledger_scope`'s doc comment.
     scope = scope.service(ledger_scope());
+    scope = scope.service(crate::discussions::http::local_scope());
 
     scope = scope.service(
         web::resource("/sessions/{session_id}/loop")

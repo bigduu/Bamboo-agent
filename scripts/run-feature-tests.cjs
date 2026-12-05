@@ -420,7 +420,10 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // (packages-0). The feature contexts and additive selections are unchanged.
 // #1066 keeps Skill Store in packages-1, the sticky replay case in packages-3,
 // and the real runner case in default Server Tools packages-4.
-const FEATURE_SOURCE_SHA256 = "0740d659ddc8d0b1c6fbafff62d7ef160db730fe75acf79e9d9903ab39b4ec48";
+// #3617 assigns the local discussion HTTP and Inbox delivery test to default
+// Server server-other. The Domain and Storage wake changes use the existing
+// default packages. The additive features and case selections stay intact.
+const FEATURE_SOURCE_SHA256 = "dec430163f9ab20b1bc978c2f5379b43c58380c4920fdd956773892f2bf23fcf";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
