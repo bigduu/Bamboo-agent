@@ -555,7 +555,7 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
             "/schedules/{schedule_id}/runs/{run_id}/cancel",
             web::post().to(agent::schedules::cancel_schedule_run),
         )
-        // New separated execute + events endpoints
+        // Read-only execution defaults used when composing a turn.
         .route(
             "/execute/defaults",
             web::get().to(agent::execute::defaults_handler),

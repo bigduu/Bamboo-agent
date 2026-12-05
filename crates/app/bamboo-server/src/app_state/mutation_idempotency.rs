@@ -314,8 +314,8 @@ impl MutationIdempotencyStore {
             .await
     }
 
-    /// Remember a finished first-turn receipt. An indeterminate durable
-    /// admission must be inspected again when the caller retries.
+    /// Remember a successful Chat receipt. A caller can retry a refusal or
+    /// recheck an indeterminate admission with the same request.
     pub(crate) async fn execute_successful<F, Fut>(
         self: &Arc<Self>,
         prepared: PreparedMutationIdempotency,

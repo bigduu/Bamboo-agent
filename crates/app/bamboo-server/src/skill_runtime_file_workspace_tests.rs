@@ -136,6 +136,12 @@ async fn native_http_external_write_and_edit_preserve_workspace_and_warm_reader(
         bamboo_engine::project_context::WORKSPACE_SOURCE_METADATA_KEY.into(),
         "explicit".into(),
     );
+    session.metadata.insert(
+        bamboo_engine::project_context::WORKSPACE_BINDING_STATUS_METADATA_KEY.into(),
+        bamboo_engine::project_context::WorkspaceBindingStatus::Registered
+            .as_str()
+            .into(),
+    );
     state.storage.save_session(&session).await.unwrap();
     state
         .workspace_resolver

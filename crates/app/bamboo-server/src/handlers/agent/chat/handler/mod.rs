@@ -2,6 +2,7 @@ use crate::error::ResponseResult;
 use actix_web::{web, HttpRequest, HttpResponse, ResponseError};
 
 use super::{ChatRequest, ChatResponse};
+use crate::app_state::mutation_idempotency::IDEMPOTENCY_KEY_HEADER;
 use crate::app_state::session_create_operations::SessionCreateOperationRecord;
 use crate::app_state::AppState;
 use bamboo_engine::config::GoldConfig;
@@ -395,23 +396,28 @@ async fn submit_actor(
     };
     let store = state.mutation_idempotency.clone();
     let key_digest = prepared.key_digest.clone();
-    store
-        .execute(prepared, || async {
-            if let Err(response) = first_admission::check_key(&state, &key_digest).await {
-                return *response;
-            }
-            let response = handle_chat(
-                state.clone(),
-                req,
-                &http_request,
-                session_id,
-                None,
-                activate_via_coordinator,
-            )
-            .await;
-            delivery.finish(state, response).await
-        })
-        .await
+    let explicit_key = http_request.headers().contains_key(IDEMPOTENCY_KEY_HEADER);
+    let operation = || async {
+        if let Err(response) = first_admission::check_key(&state, &key_digest).await {
+            return *response;
+        }
+        let response = handle_chat(
+            state.clone(),
+            req,
+            &http_request,
+            session_id,
+            None,
+            activate_via_coordinator,
+        )
+        .await;
+        delivery.finish(state, response).await
+    };
+    if explicit_key {
+        store.execute(prepared, operation).await
+    } else {
+        // A message rejected before admission can be retried after the refusal clears.
+        store.execute_successful(prepared, operation).await
+    }
 }
 
 async fn handle_chat(

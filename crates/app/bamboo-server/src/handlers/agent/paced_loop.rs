@@ -426,6 +426,8 @@ mod tests {
     async fn assert_natural_loop_uses_native_user_input_only_when_idle(ultra: bool) {
         use actix_web::{test, App};
         use bamboo_agent_core::Session;
+        use bamboo_domain::{SessionMessageEnvelope, SessionMessageId};
+        use bamboo_storage::FileSessionInbox;
         use serde_json::Value;
 
         let home = tempfile::tempdir().unwrap();
@@ -490,19 +492,22 @@ mod tests {
         let accepted = test::call_service(&app, request(turn)).await;
         let status = accepted.status();
         let body: Value = test::read_body_json(accepted).await;
-        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert!(status.is_success(), "{status}: {body}");
         assert!(body.get("loop_command").is_none());
         assert_eq!(body["message_id"], "natural-loop-probe");
-        let claims = state.session_inbox.claim(session_id, 128).await.unwrap();
-        assert_eq!(claims.len(), 1);
-        assert_eq!(
-            claims[0].envelope.source,
-            bamboo_domain::SessionMessageSource::User
-        );
-        assert_eq!(
-            claims[0].envelope.to_provider_message().unwrap().content,
-            prompt
-        );
+        // Chat can start an Actor before this assertion. Check its durable input
+        // receipt without claiming the message away from the runner.
+        let mut expected = SessionMessageEnvelope::user_input(session_id, prompt);
+        expected.id = SessionMessageId::parse("natural-loop-probe").unwrap();
+        let digest = FileSessionInbox::user_input_digest(&expected).unwrap();
+        let inbox = state.session_inbox.as_any().unwrap();
+        let inbox = inbox.downcast_ref::<FileSessionInbox>().unwrap();
+        let receipt = inbox
+            .observe_user_input_receipt(session_id, &expected.id, &digest)
+            .await
+            .unwrap()
+            .expect("the accepted loop prompt has a native User input receipt");
+        assert_eq!(body["ingress_seq"], receipt.generation);
     }
 
     #[actix_web::test]

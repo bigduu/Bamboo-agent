@@ -7,6 +7,7 @@ async fn chat_accepts_execution_options_and_returns_a_turn_receipt() {
     let app = test::init_service(App::new().app_data(state).configure(agent_routes)).await;
     let session_id = uuid::Uuid::new_v4().to_string();
     let req = test::TestRequest::post()
+        .peer_addr("127.0.0.1:5700".parse().unwrap())
         .uri("/api/v1/chat")
         .set_json(json!({
             "message": "Hello", "message_id": "first-message", "session_id": session_id,
@@ -14,7 +15,7 @@ async fn chat_accepts_execution_options_and_returns_a_turn_receipt() {
         }))
         .to_request();
     let receipt: serde_json::Value = test::call_and_read_body_json(&app, req).await;
-    assert_eq!(receipt["session_id"], session_id);
+    assert_eq!(receipt["session_id"], session_id, "{receipt}");
     assert_eq!(receipt["status"], "started", "{receipt}");
     assert_eq!(receipt["message_id"], "first-message");
     assert!(receipt["run_id"].is_string());

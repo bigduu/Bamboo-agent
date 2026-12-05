@@ -567,7 +567,7 @@ async fn scheduled_quiet_command_honours_stop_during_handoff() {
     state.shutdown().await;
 }
 
-#[tokio::test]
+#[actix_web::test]
 async fn scheduled_quiet_command_releases_the_occurrence_after_human_takeover() {
     let home = tempfile::tempdir().unwrap();
     let gate = ScheduledShellRelease(home.path().join("workspace/release"));
@@ -617,23 +617,14 @@ async fn scheduled_quiet_command_releases_the_occurrence_after_human_takeover() 
     let response = test::call_service(
         &app,
         test::TestRequest::post()
+            .peer_addr("127.0.0.1:5700".parse().unwrap())
             .uri("/api/v1/chat")
-            .set_json(
-                json!({"session_id":id, "model":SCHEDULED_SHELL_MODEL, "message":TAKEOVER_REQUEST}),
-            )
-            .to_request(),
-    )
-    .await;
-    assert!(
-        response.status().is_success(),
-        "human message admission returned {}",
-        response.status()
-    );
-    let response = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri("/api/v1/chat")
-            .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":SCHEDULED_SHELL_MODEL}}))
+            .set_json(json!({
+                "session_id": id,
+                "model": SCHEDULED_SHELL_MODEL,
+                "message": TAKEOVER_REQUEST,
+                "execution": {"model": SCHEDULED_SHELL_MODEL}
+            }))
             .to_request(),
     )
     .await;
@@ -641,7 +632,7 @@ async fn scheduled_quiet_command_releases_the_occurrence_after_human_takeover() 
     let body: Value = test::read_body_json(response).await;
     assert!(
         status.is_success(),
-        "human continuation returned {status}: {body}"
+        "human Chat submission returned {status}: {body}"
     );
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {

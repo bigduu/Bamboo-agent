@@ -18,6 +18,8 @@ use std::{
     time::Duration,
 };
 
+const ROOT_PROMPT: &str = "ROOT_COMPLETE_INSTRUCTION 🪷";
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Case {
     Complete,
@@ -43,12 +45,25 @@ struct Probe {
     root_calls: AtomicUsize,
     requests: Mutex<Vec<Value>>,
 }
-fn tool_delta(id: &str, args: Value) -> Value {
-    json!({"tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":"SubAgent","arguments":args.to_string()}}]})
+fn tool_delta(id: &str, name: &str, args: Value) -> Value {
+    json!({"tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}]})
 }
 async fn response(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpResponse {
     let body = body.into_inner();
     probe.requests.lock().unwrap().push(body.clone());
+    let root_messages = body["messages"].as_array().filter(|messages| {
+        body["model"] == "root-packet-test"
+            && messages
+                .iter()
+                .any(|message| message["role"] == "user" && message["content"] == ROOT_PROMPT)
+    });
+    let declares = |name: &str| {
+        body["tools"]
+            .as_array()
+            .is_some_and(|tools| tools.iter().any(|tool| tool["function"]["name"] == name))
+    };
+    let discovery_round = root_messages
+        .filter(|_| probe.root_calls.load(Ordering::SeqCst) == 0 && !declares("SubAgent"));
     let (delta, finish) = if body["model"] == "child-packet-test" {
         if probe.case == Case::HugeGuidance {
             let wire = body.to_string();
@@ -66,8 +81,23 @@ async fn response(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
             }}),
             "stop",
         )
-    } else if body["model"] == "root-packet-test" && body["tools"].to_string().contains("SubAgent")
-    {
+    } else if let Some(messages) = discovery_round {
+        assert!(
+            declares("discover_capabilities")
+                && !messages
+                    .iter()
+                    .any(|message| message["tool_call_id"] == "packet-discover"),
+            "the Root must be able to invoke SubAgent after discovery"
+        );
+        (
+            tool_delta(
+                "packet-discover",
+                "discover_capabilities",
+                json!({"query":"SubAgent","limit":1}),
+            ),
+            "tool_calls",
+        )
+    } else if root_messages.is_some() {
         match probe.root_calls.fetch_add(1, Ordering::SeqCst) {
             0 => {
                 let mut packet = probe.packet.clone();
@@ -76,7 +106,7 @@ async fn response(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
                 packet.source_user_message_ids = vec![parent
                     .messages
                     .iter()
-                    .find(|message| message.role == Role::User)
+                    .find(|message| message.role == Role::User && message.content == ROOT_PROMPT)
                     .unwrap()
                     .id
                     .clone()];
@@ -86,9 +116,10 @@ async fn response(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
                 (
                     tool_delta(
                         "packet-create",
+                        "SubAgent",
                         json!({"action":"create","title":"Bounded packet","responsibility":"Read the exact packet only",
-                    "prompt":"Verify the bounded assignment 🪷","subagent_type":"packet-worker","workspace":probe.workspace,
-                    "model":"openai:child-packet-test","auto_run":false,"context_packet":packet}),
+                "prompt":"Verify the bounded assignment 🪷","subagent_type":"packet-worker","workspace":probe.workspace,
+                "model":"openai:child-packet-test","auto_run":false,"context_packet":packet}),
                     ),
                     "tool_calls",
                 )
@@ -105,6 +136,7 @@ async fn response(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
                 (
                     tool_delta(
                         "packet-reject-update",
+                        "SubAgent",
                         json!({"action":"update","child_session_id":child_id,"prompt":"Replace the original goal"}),
                     ),
                     "tool_calls",
@@ -157,6 +189,7 @@ async fn response(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
                 (
                     tool_delta(
                         "packet-run",
+                        "SubAgent",
                         json!({"action":"run","child_session_id":child_id,"reset_to_last_user":false}),
                     ),
                     "tool_calls",
@@ -328,7 +361,7 @@ async fn fixture(case: Case) {
     let started = client
         .post(format!("{base}/chat"))
         .json(&json!({
-            "session_id":"packet-root","message":"ROOT_COMPLETE_INSTRUCTION 🪷",
+            "session_id":"packet-root","message":ROOT_PROMPT,
             "model":"root-packet-test","provider":"openai",
             "model_ref":{"provider":"openai","model":"root-packet-test"},
             "permission_mode":"bypass","workspace_path":data
@@ -336,12 +369,14 @@ async fn fixture(case: Case) {
         .send()
         .await
         .unwrap();
-    if !started.status().is_success() {
-        let status = started.status();
-        let response_body = started
-            .text()
-            .await
-            .unwrap_or_else(|error| format!("<response body read failed: {error}>"));
+    let status = started.status();
+    let response_body = started.text().await.unwrap();
+    let receipt = serde_json::from_str::<Value>(&response_body).ok();
+    if !status.is_success()
+        || receipt
+            .as_ref()
+            .is_some_and(|body| body["status"] == "start_failed")
+    {
         let host_pid = host.0.id();
         let host_exit = host.0.try_wait();
         let host_log = std::fs::read_to_string(data.join("host.log"))
@@ -537,10 +572,7 @@ async fn fixture(case: Case) {
                 .iter()
                 .any(|message| message["role"] == "user"
                     && message["content"] == binding.payload.required_assignment));
-            assert!(binding
-                .payload
-                .required_assignment
-                .contains("ROOT_COMPLETE_INSTRUCTION 🪷"));
+            assert!(binding.payload.required_assignment.contains(ROOT_PROMPT));
             assert!(child
                 .messages
                 .iter()

@@ -87,6 +87,7 @@ async fn test_patch_after_chat_append_keeps_user_message() {
     {
         let message_id = format!("patch-safety-{index}");
         let req = test::TestRequest::post()
+            .peer_addr("127.0.0.1:5700".parse().unwrap())
             .uri("/api/v1/chat")
             .set_json(json!({
                 "message": message, "message_id": message_id, "session_id": session_id, "model": "seed-model"
@@ -162,6 +163,7 @@ async fn test_patch_after_chat_append_keeps_user_message() {
 
     // A config patch lands afterwards — the clobbering scenario.
     let patch_req = test::TestRequest::patch()
+        .peer_addr("127.0.0.1:5700".parse().unwrap())
         .uri(&format!("/api/v1/sessions/{session_id}"))
         .set_json(json!({
             "model": "patched-model",

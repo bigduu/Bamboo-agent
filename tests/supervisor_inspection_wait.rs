@@ -21,6 +21,8 @@ use std::{
 
 const WORK: &str = "selected-work-root";
 const ORIGINAL: &str = "Preserve this independent Root's original history and context.";
+const SUPERVISOR_PROMPT: &str =
+    "Continue existing independent main work using the directory, then coordinate bounded auxiliary verification.";
 const FOLLOWUP: &str = "CONTINUE_ORIGINAL_ROOT: perform the same independent work.";
 const STEER: &str = "NEW_SUPERVISOR_INPUT: acknowledge while the verifier is still running.";
 const ANSWER: &str = "Use the original selected Root; do not create another worker.";
@@ -153,12 +155,17 @@ async fn provider(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
             }
             (json!({"content":report().to_string()}), "stop")
         }
-    } else if body["model"] == "wait-work" {
-        assert!(has(&body, ORIGINAL));
-        assert!(has(&body, FOLLOWUP));
-        probe.work_calls.fetch_add(1, Ordering::SeqCst);
-        (json!({"content":"INDEPENDENT_WORK_DONE"}), "stop")
-    } else if body["model"] == "wait-supervisor" {
+    } else if body["model"] == "wait-work" && has(&body, ORIGINAL) {
+        if has(&body, FOLLOWUP) {
+            probe.work_calls.fetch_add(1, Ordering::SeqCst);
+            (json!({"content":"INDEPENDENT_WORK_DONE"}), "stop")
+        } else {
+            (json!({"content":"ORIGINAL_WORK_RECORDED"}), "stop")
+        }
+    } else if body["model"] == "wait-supervisor"
+        && body["tools"].is_array()
+        && has(&body, SUPERVISOR_PROMPT)
+    {
         let round = probe.root_calls.fetch_add(1, Ordering::SeqCst);
         if round == 0 {
             let declarations = body["tools"].as_array().unwrap();
@@ -495,7 +502,13 @@ async fn fixture(case: Case, ultra: bool) {
     );
     post(&client,format!("{base}/chat"),json!({"session_id":WORK,"message":ORIGINAL,"provider":"openai","model":"wait-work",
         "model_ref":{"provider":"openai","model":"wait-work"},"thinking_mode":"standard","permission_mode":"auto","workspace_path":work_workspace,"project_id":work_project.id})).await;
-    let original = canonical(&data, WORK).await;
+    let original = wait(&data, WORK, |session| {
+        session.last_run_status().as_deref() == Some("completed")
+            && session.messages.iter().any(|message| {
+                message.role == Role::Assistant && message.content == "ORIGINAL_WORK_RECORDED"
+            })
+    })
+    .await;
     post(&client, format!("{base}/supervisor/default"), json!({})).await;
     // Bootstrap creates an existing, unassigned Supervisor. Bind its fixture
     // context through the same CAS endpoint as the UI, never by rewriting chat.
@@ -534,7 +547,7 @@ async fn fixture(case: Case, ultra: bool) {
             "birth_token":session["root_mode_birth_token"],"expected_epoch":epoch,"thinking_mode":"ultra"
         })).await;
     }
-    post(&client,format!("{base}/chat"),json!({"session_id":SUPERVISOR,"message":"Continue existing independent main work using the directory, then coordinate bounded auxiliary verification.",
+    post(&client,format!("{base}/chat"),json!({"session_id":SUPERVISOR,"message":SUPERVISOR_PROMPT,
         "provider":"openai","model":"wait-supervisor","model_ref":{"provider":"openai","model":"wait-supervisor"},
         "permission_mode":"default","workspace_path":workspace,"project_id":project.id})).await;
     assert_eq!(
@@ -749,6 +762,9 @@ async fn fixture(case: Case, ultra: bool) {
         .is_none());
     let work = wait(&data, WORK, |s| {
         s.last_run_status().as_deref() == Some("completed")
+            && s.messages
+                .iter()
+                .any(|m| m.role == Role::Assistant && m.content == "INDEPENDENT_WORK_DONE")
     })
     .await;
     assert_eq!(work.id, original.id);
