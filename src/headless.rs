@@ -20,6 +20,9 @@ use bamboo_server::handlers::agent::execute::{handle_execute, ExecuteRequest, Ex
 use bamboo_server::handlers::agent::respond::{submit_response, RespondRequest};
 use bamboo_tools::permission::PermissionMode;
 
+mod artifacts;
+use artifacts::{RunArtifacts, RunStatus};
+
 /// Parse a `--permission-mode` value into a [`PermissionMode`].
 fn parse_permission_mode(s: &str) -> Result<PermissionMode, String> {
     match s.trim().to_ascii_lowercase().replace('_', "-").as_str() {
@@ -220,6 +223,7 @@ pub struct HeadlessArgs {
     /// The local caller shares its clock with the runner prompt and uses the
     /// same cancellation path as Ctrl-C.
     pub timeout_secs: Option<u64>,
+    pub artifacts_dir: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -247,6 +251,9 @@ struct StreamResult {
     session_id: Option<String>,
     reply: Option<String>,
     usage: Option<TokenUsage>,
+    artifacts: Option<RunArtifacts>,
+    artifact_session: Option<Session>,
+    artifact_status: Option<RunStatus>,
 }
 
 impl Default for StreamResult {
@@ -255,6 +262,9 @@ impl Default for StreamResult {
             session_id: None,
             reply: None,
             usage: Some(TokenUsage::default()),
+            artifacts: None,
+            artifact_session: None,
+            artifact_status: None,
         }
     }
 }
@@ -307,23 +317,7 @@ pub async fn run_json(args: HeadlessArgs) -> Result<(), String> {
 }
 
 async fn run_with_output(args: HeadlessArgs, output: OutputMode) -> Result<(), String> {
-    let state = async {
-        // Validate before booting the server or creating a session.
-        validate_timeout_secs(args.timeout_secs)?;
-        AppState::new(args.data_dir.clone())
-            .await
-            .map_err(|e| format!("boot app state: {e}"))
-    }
-    .await;
-    match state {
-        Ok(state) => run_with_state_and_output(args, state, output).await,
-        Err(error) => {
-            if output.is_machine() {
-                print_stream_startup_error(&error);
-            }
-            Err(error)
-        }
-    }
+    run_with_state_and_output(args, None, output).await
 }
 
 // Keep one execution implementation; controlled tests inject an isolated Host
@@ -331,16 +325,52 @@ async fn run_with_output(args: HeadlessArgs, output: OutputMode) -> Result<(), S
 #[cfg(test)]
 async fn run_with_state(args: HeadlessArgs, state: AppState) -> Result<(), String> {
     let output = OutputMode::from_stream_json(args.stream_json);
-    run_with_state_and_output(args, state, output).await
+    run_with_state_and_output(args, Some(state), output).await
 }
 
 async fn run_with_state_and_output(
     args: HeadlessArgs,
-    state: AppState,
+    state: Option<AppState>,
     output: OutputMode,
 ) -> Result<(), String> {
     let mut terminal = StreamResult::default();
-    let exit = run_session(args, state, output, &mut terminal).await;
+    let exit = async {
+        terminal.artifacts = args
+            .artifacts_dir
+            .as_deref()
+            .map(RunArtifacts::begin)
+            .transpose()
+            .map_err(|error| format!("prepare run artifacts: {error}"))?;
+        validate_timeout_secs(args.timeout_secs)?;
+        let state = match state {
+            Some(state) => state,
+            None => AppState::new(args.data_dir.clone())
+                .await
+                .map_err(|error| format!("boot app state: {error}"))?,
+        };
+        run_session(args, state, output, &mut terminal).await
+    }
+    .await;
+    let exit = if let Some(artifacts) = terminal.artifacts.take() {
+        let status = terminal.artifact_status.unwrap_or(if exit.is_ok() {
+            RunStatus::Finished
+        } else {
+            RunStatus::Error
+        });
+        let export = artifacts
+            .finish(
+                terminal.artifact_session.as_ref(),
+                status,
+                terminal.artifact_session.as_ref().and(terminal.usage),
+            )
+            .map_err(|error| format!("write run artifacts: {error}"));
+        if let (Err(_), Err(error)) = (&exit, &export) {
+            eprintln!("{error}");
+        }
+        exit.and(export)
+    } else {
+        exit
+    };
     if output.is_machine() {
         terminal.print(exit.as_ref().err().map(String::as_str));
     }
@@ -584,7 +614,9 @@ async fn run_session(
             .await
             .map_err(|e| format!("load session: {e}"))?
             .ok_or_else(|| "session vanished".to_string())?;
-        session.add_message(Message::user(args.prompt.clone()));
+        let prompt = Message::user(args.prompt.clone());
+        let message_id = prompt.id.clone();
+        session.add_message(prompt);
         if let Some(mode) = requested_permission_mode {
             let session_mode = match mode {
                 PermissionMode::Auto => bamboo_domain::SessionPermissionMode::Auto,
@@ -614,6 +646,21 @@ async fn run_session(
             .await
             .map_err(|e| format!("save session: {e}"))?;
         let _ = state.session_store.save_session(&session).await;
+        if let Some(artifacts) = terminal.artifacts.as_mut() {
+            let permission_mode = state
+                .permission_checker
+                .permission_config()
+                .map(|checker| checker.mode());
+            artifacts
+                .admit_prompt(
+                    &session,
+                    message_id,
+                    &args,
+                    &config_snapshot,
+                    permission_mode,
+                )
+                .map_err(|error| format!("checkpoint run prompt: {error}"))?;
+        }
     }
 
     // Subscribe to the session's event stream BEFORE starting execution.
@@ -711,21 +758,23 @@ async fn run_session(
     }
     // Retain this runner's receipt if a follow-on activation replaces the
     // live runner before the execution tree becomes quiescent.
-    let runner = if output.is_machine() {
+    let runner = if output.is_machine() || terminal.artifacts.is_some() {
         let accepted = body::to_bytes(response.into_body())
             .await
             .ok()
             .and_then(|bytes| serde_json::from_slice::<ExecuteResponse>(&bytes).ok())
             .filter(|response| response.status == "started" && response.session_id == session_id);
+        let run_id = accepted.and_then(|response| response.run_id);
+        if let (Some(artifacts), Some(run_id)) = (terminal.artifacts.as_mut(), run_id.as_ref()) {
+            artifacts.set_run_id(run_id.clone());
+        }
         let runners = data.agent_runners.read().await;
-        accepted
-            .and_then(|response| response.run_id)
-            .and_then(|run_id| {
-                runners
-                    .get(&session_id)
-                    .filter(|runner| runner.run_id == run_id)
-                    .cloned()
-            })
+        run_id.and_then(|run_id| {
+            runners
+                .get(&session_id)
+                .filter(|runner| runner.run_id == run_id)
+                .cloned()
+        })
     } else {
         None
     };
@@ -740,6 +789,7 @@ async fn run_session(
     let mut streamed_tokens = false;
     let mut reasoning_progress = ReasoningProgress::default();
     let mut timed_out = false;
+    let mut cancelled = false;
 
     'run: loop {
         let mut saw_terminal = false;
@@ -768,8 +818,10 @@ async fn run_session(
                                 match value["type"].as_str().unwrap_or("") {
                                     // `need_clarification` also ends this segment: the
                                     // runner is now parked on a pending question.
-                                    "complete" | "cancelled" | "need_clarification" => {
-                                        saw_terminal = true
+                                    "complete" | "need_clarification" => saw_terminal = true,
+                                    "cancelled" => {
+                                        saw_terminal = true;
+                                        cancelled = true;
                                     }
                                     "error" => {
                                         saw_terminal = true;
@@ -885,7 +937,7 @@ async fn run_session(
     {
         exit = Err("run paused for input or approval in the saved session".into());
     }
-    let final_reply = final_session.and_then(|session| {
+    let final_reply = final_session.as_ref().and_then(|session| {
         session
             .messages
             .iter()
@@ -894,9 +946,30 @@ async fn run_session(
             .map(|message| message.content.clone())
     });
 
+    if terminal.artifacts.is_some() {
+        terminal.artifact_status = if timed_out {
+            Some(RunStatus::TimedOut)
+        } else if cancelled
+            || final_session
+                .as_ref()
+                .is_some_and(|session| session.last_run_status().as_deref() == Some("cancelled"))
+        {
+            Some(RunStatus::Cancelled)
+        } else if final_session
+            .as_ref()
+            .is_some_and(|session| session.pending_question.is_some())
+        {
+            Some(RunStatus::Paused)
+        } else {
+            None
+        };
+        terminal.artifact_session = final_session;
+    }
+    if output.is_machine() || terminal.artifacts.is_some() {
+        terminal.usage = runner.and_then(|runner| runner.terminal_usage());
+    }
     if output.is_machine() {
         terminal.reply = final_reply;
-        terminal.usage = runner.and_then(|runner| runner.terminal_usage());
     } else {
         println!();
         if !streamed_tokens {

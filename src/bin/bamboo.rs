@@ -81,6 +81,10 @@ struct Cli {
     #[arg(long = "json", requires = "prompt", conflicts_with_all = ["stream_json", "echo"])]
     headless_json: bool,
 
+    /// Write a run report and ATIF trajectory to a directory reserved for this run.
+    #[arg(long, value_name = "DIR", requires = "prompt", conflicts_with = "echo")]
+    artifacts_dir: Option<PathBuf>,
+
     /// With -p: permission mode for the headless run, which has no interactive
     /// approver. One of: default | plan | accept-edits | dont-ask | bypass.
     /// Use `bypass` to let a tool-using agent run unattended (otherwise the run
@@ -1600,6 +1604,7 @@ async fn run(telemetry: &mut bamboo_infrastructure::telemetry::TelemetryGuard) {
                 skill_mode: cli.skill_mode,
                 provider: cli.provider,
                 timeout_secs: cli.timeout,
+                artifacts_dir: cli.artifacts_dir,
             };
             let result = if cli.headless_json {
                 bamboo_agent::headless::run_json(args).await

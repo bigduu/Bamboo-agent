@@ -112,6 +112,21 @@ services have separate accounting.
 Known pre-execution failures report zero, and a missing execution snapshot
 reports `usage: null`.
 
+Use `--artifacts-dir` to keep the run's outputs in a fresh directory.
+
+```bash
+bamboo -p "Check the build." --stream-json --artifacts-dir ./evaluation/run-1
+```
+
+`run.json` records the run and session IDs, status, resolved model, effective
+reasoning and permission settings, configured context and tool policy, and
+accounted root usage. The settings are selected fields without credentials.
+`trajectory.json` is an [ATIF](https://docs.harborframework.com/agents/atif)
+projection of the root turn's saved text messages, reasoning, tool calls, and
+tool results. Bamboo checkpoints the prompt at startup and finalizes the saved
+trajectory on completion or a handled failure, including its own timeout. Use
+a separate output directory for each invocation.
+
 ### b) HTTP server + curl
 
 With the server running, create the session and subscribe in terminal A:
