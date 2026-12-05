@@ -68,6 +68,20 @@ master-key resolver, its dependencies or fixture run the named case against
 both GNOME Keyring and KDE Wallet in private sessions. The job retains
 header-only D-Bus traces alongside the test results.
 
+The manual Native Feature owner runs the opt-in Keychain probe on macOS. The
+local command requires the system C compiler and signer.
+
+```sh
+cargo test --locked -p bamboo-config --lib master_key::macos_keychain_probe::native_macos_keychain_probe -- --ignored --exact --nocapture
+```
+
+The probe creates a private file-based Keychain and calls a signed, one-request
+child through inherited pipes. It checks exact directory and generation lookup,
+reopen after restart, missing records, locked storage, and ACL denial. The child
+reports only the result category. The diagnostic verifies the host's interaction
+policy and the saved selection before and after the probe. Production macOS
+source selection still fails closed at `MasterKeyResolver::open`.
+
 Only this feature job sets dev/test debug info to 0; debug assertions, existing
 optimization settings and CARGO_INCREMENTAL=0 remain. Formal release profiles
 are unchanged. All context artifacts coexist. Evidence includes per-context
