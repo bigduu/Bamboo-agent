@@ -69,7 +69,7 @@ pub async fn list_sessions(
             reconcile_local_status(&state, entry, &mut running);
         }
         entries.extend(local);
-        entries.sort_by(|a, b| b.last_activity_at.cmp(&a.last_activity_at));
+        entries.sort_by_key(|entry| std::cmp::Reverse(entry.last_activity_at));
     }
 
     // Compute running child counts per parent session over the FULL set: a
