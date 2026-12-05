@@ -10,6 +10,9 @@ use thiserror::Error;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+#[cfg(any(windows, test))]
+pub mod windows_credential_manager;
+
 pub const MASTER_KEY_SELECTION_FILE: &str = "config-master-key.json";
 pub const MASTER_KEY_SELECTION_VERSION: u32 = 1;
 pub(crate) const KEY_ENV_VAR: &str = "BAMBOO_CONFIG_ENCRYPTION_KEY";
@@ -119,7 +122,14 @@ pub struct MasterKeyResolver {
 
 impl MasterKeyResolver {
     pub fn open(data_dir: impl AsRef<Path>) -> Result<Self, MasterKeyError> {
-        Self::open_with_native_source(data_dir, |_| Err(MasterKeyError::KeyUnavailable))
+        Self::open_with_native_source(data_dir, |identity| {
+            #[cfg(windows)]
+            if identity.source == MasterKeySource::WindowsCredentialManager {
+                return windows_credential_manager::read(identity);
+            }
+            let _ = identity;
+            Err(MasterKeyError::KeyUnavailable)
+        })
     }
 
     /// Native adapters must resolve the supplied identity from its named store.
