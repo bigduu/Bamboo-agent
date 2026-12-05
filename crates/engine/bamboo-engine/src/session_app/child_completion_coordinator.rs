@@ -51,6 +51,7 @@ use bamboo_domain::session::runtime_state::{
     AgentRuntimeState, AgentStatusState, ChildWaitPolicy, WaitingForBashState,
     WaitingForChildrenState,
 };
+use bamboo_domain::{BackgroundExecOutputPreview, BackgroundExecTerminalOutput};
 use bamboo_llm::{Config, ProviderModelRouter, ProviderRegistry};
 use bamboo_storage::LockedSessionStore;
 use chrono::{DateTime, Utc};
@@ -4409,6 +4410,7 @@ impl ChildCompletionCoordinator {
         let coordinator = self.clone();
         tokio::spawn(async move {
             let info = job.completion().await;
+            let terminal_output = job.terminal_output().await;
             let stop_confirmed = job.stop_confirmed().await;
             drop(job);
             coordinator
@@ -4417,6 +4419,7 @@ impl ChildCompletionCoordinator {
                     ShellCompletionKind::Exec,
                     Some(session_created_at),
                     expected_wait_owner,
+                    terminal_output,
                     stop_confirmed,
                 )
                 .await;
@@ -4528,13 +4531,14 @@ fn bash_completion_injection_body(info: &BashCompletionInfo) -> String {
 }
 
 fn bash_completion_envelope(info: &BashCompletionInfo) -> bamboo_domain::SessionMessageEnvelope {
-    shell_completion_envelope(info, ShellCompletionKind::Bash, None)
+    shell_completion_envelope(info, ShellCompletionKind::Bash, None, None)
 }
 
 fn shell_completion_envelope(
     info: &BashCompletionInfo,
     kind: ShellCompletionKind,
     wait_owner: Option<&BackgroundExecWaitOwner>,
+    output_preview: Option<&BackgroundExecOutputPreview>,
 ) -> bamboo_domain::SessionMessageEnvelope {
     let provider_message = match kind {
         ShellCompletionKind::Exec => exec_completion_message(info),
@@ -4570,6 +4574,9 @@ fn shell_completion_envelope(
     };
     if let Some(owner) = wait_owner {
         data["wait_owner"] = serde_json::json!(owner);
+    }
+    if let Some(preview) = output_preview {
+        data["output_preview"] = serde_json::json!(preview);
     }
     // The id covers the immutable completion snapshot. An exact delivery retry
     // (whose transport timestamp may differ) is idempotent; a changed status,
@@ -4670,7 +4677,7 @@ impl ChildCompletionCoordinator {
         kind: ShellCompletionKind,
         expected_birth: Option<chrono::DateTime<Utc>>,
     ) {
-        self.deliver_shell_completion_with_proof(info, kind, expected_birth, None, false)
+        self.deliver_shell_completion_with_proof(info, kind, expected_birth, None, None, false)
             .await;
     }
 
@@ -4680,6 +4687,7 @@ impl ChildCompletionCoordinator {
         kind: ShellCompletionKind,
         expected_birth: Option<chrono::DateTime<Utc>>,
         expected_wait_owner: Option<BackgroundExecWaitOwner>,
+        terminal_output: Option<BackgroundExecTerminalOutput>,
         stop_confirmed: bool,
     ) {
         // A background shell completes outside the originating tool call, so
@@ -4728,7 +4736,11 @@ impl ChildCompletionCoordinator {
         if kind == ShellCompletionKind::Exec && has_background_exec_stop(&session, &info.bash_id) {
             if stop_confirmed {
                 if let Err(error) = self
-                    .finish_background_exec_stop_from_monitor(&session, &info.bash_id)
+                    .finish_background_exec_stop_from_monitor(
+                        &session,
+                        &info.bash_id,
+                        terminal_output,
+                    )
                     .await
                 {
                     tracing::warn!(session_id = %session.id, %error, "background exec stop confirmation could not be saved");
@@ -4784,7 +4796,12 @@ impl ChildCompletionCoordinator {
             Some(messenger) => match if kind == ShellCompletionKind::Exec {
                 messenger
                     .admit_runtime_for_target(
-                        shell_completion_envelope(&info, kind, wait_owner.as_ref()),
+                        shell_completion_envelope(
+                            &info,
+                            kind,
+                            wait_owner.as_ref(),
+                            terminal_output.as_ref().map(|output| &output.preview),
+                        ),
                         expected_birth.unwrap_or(session.created_at),
                     )
                     .await

@@ -614,7 +614,7 @@ fn render_history_page(
 
 fn render_full_history(
     session_id: &str,
-    window: SessionHistoryWindow,
+    mut window: SessionHistoryWindow,
     is_delta: bool,
     truncated: bool,
 ) -> serde_json::Value {
@@ -633,6 +633,16 @@ fn render_full_history(
         .metadata
         .get("goal.state")
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+
+    for message in &mut window.messages {
+        if let Some(metadata) = message
+            .metadata
+            .as_mut()
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            metadata.remove(bamboo_tools::tools::exec_command::BACKGROUND_COMMAND_INVOCATION_KEY);
+        }
+    }
 
     let mut response = serde_json::json!({
         "session_id": session_id,
