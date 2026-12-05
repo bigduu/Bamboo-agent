@@ -216,10 +216,12 @@ async fn exercise_discussion() {
         .insert_header(("host", "localhost"))
         .insert_header(("x-forwarded-for", "127.0.0.1"))
         .to_request();
+    let denied = actix_web::test::try_call_service(&app, remote_request)
+        .await
+        .err()
+        .expect("the discussion scope must require owner access");
     assert_eq!(
-        actix_web::test::call_service(&app, remote_request)
-            .await
-            .status(),
+        denied.as_response_error().status_code(),
         actix_web::http::StatusCode::UNAUTHORIZED,
     );
 
@@ -273,13 +275,7 @@ async fn exercise_discussion() {
     assert!(!room.to_string().contains("PRIVATE"));
     assert!(!room.to_string().contains("session_id"));
     let reviewer_root = host.state.discussions.root("reviewer").await.unwrap();
-    let binding = host
-        .state
-        .discussions
-        .binding_for_session(group, &reviewer_root)
-        .await
-        .unwrap();
-    host.state.discussions.poll_binding(binding).await.unwrap();
+    host.state.discussions.poll().await.unwrap();
     assert!(host
         .state
         .session_inbox
@@ -324,13 +320,8 @@ async fn exercise_discussion() {
         panic!("a mention must wake the reviewer and let its tool post a reply: {backlog:?}; messages: {:?}",
             history.messages.iter().map(|message| (&message.role, &message.content)).collect::<Vec<_>>());
     }
-    let binding = host.state.discussions.binding(group).await.unwrap();
-    host.state
-        .discussions
-        .poll_binding(binding.clone())
-        .await
-        .unwrap();
-    host.state.discussions.poll_binding(binding).await.unwrap();
+    host.state.discussions.poll().await.unwrap();
+    host.state.discussions.poll().await.unwrap();
     let queue = host
         .state
         .session_inbox
@@ -369,9 +360,16 @@ async fn exercise_discussion() {
     )
     .await;
     // Replay a page whose Inbox receipt was persisted before its cursor.
-    let mut replay = host.state.discussions.binding(group).await.unwrap();
-    replay.delivery_cursor = 0;
-    host.state.discussions.poll_binding(replay).await.unwrap();
+    host.state
+        .discussions
+        .store
+        .update(move |state| {
+            state.bindings.get_mut(&group).unwrap().delivery_cursor = 0;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    host.state.discussions.poll().await.unwrap();
     assert!(host
         .state
         .session_inbox
@@ -384,8 +382,7 @@ async fn exercise_discussion() {
         "mention": created["member"]["id"],
     })))
     .await;
-    let binding = host.state.discussions.binding(group).await.unwrap();
-    host.state.discussions.poll_binding(binding).await.unwrap();
+    host.state.discussions.poll().await.unwrap();
     let entries = host
         .state
         .session_inbox

@@ -9,7 +9,30 @@ use futures::{stream, StreamExt};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use super::{internal, Binding, Discussions, Message, Result};
+use super::{internal, Binding, Discussions, Group, Message, Result, MAX_PAGE};
+
+struct PendingPage {
+    binding: Binding,
+    cursor: u64,
+    mentions: Vec<Message>,
+}
+
+impl PendingPage {
+    fn for_binding(binding: &Binding, group: &Group) -> Option<Self> {
+        let after = usize::try_from(binding.delivery_cursor).ok()?;
+        let unseen = group.messages.get(after..)?;
+        let page = &unseen[..unseen.len().min(MAX_PAGE)];
+        Some(Self {
+            cursor: page.last()?.sequence,
+            binding: binding.clone(),
+            mentions: page
+                .iter()
+                .filter(|message| message.post.mention == Some(binding.member.id))
+                .cloned()
+                .collect(),
+        })
+    }
+}
 
 impl Discussions {
     pub(crate) fn start_polling(&self, shutdown: CancellationToken) {
@@ -32,46 +55,66 @@ impl Discussions {
         });
     }
 
-    async fn poll(&self) {
-        let Ok(bindings) = self.bindings().await else {
-            return;
-        };
-        stream::iter(bindings)
-            .for_each_concurrent(4, |binding| async move {
-                let group_id = binding.group_id;
-                if self.poll_binding(binding).await.is_err() {
-                    tracing::debug!(%group_id, "discussion polling will retry");
+    pub(super) async fn poll(&self) -> Result<()> {
+        let pages = self
+            .store
+            .read(|state| {
+                let mut pages = Vec::new();
+                for (&id, group) in &state.groups {
+                    pages.extend(
+                        state
+                            .group_bindings(id)
+                            .filter_map(|binding| PendingPage::for_binding(binding, group)),
+                    );
                 }
+                Ok(pages)
             })
+            .await?;
+        let delivered: Vec<_> = stream::iter(pages)
+            .map(|page| async move {
+                let group_id = page.binding.group_id;
+                let member_id = page.binding.member.id;
+                let cursor = page.cursor;
+                if self.deliver_page(page).await.is_err() {
+                    tracing::debug!(%group_id, "discussion polling will retry");
+                    return None;
+                }
+                Some((group_id, member_id, cursor))
+            })
+            .buffer_unordered(4)
+            .filter_map(std::future::ready)
+            .collect()
             .await;
-    }
-
-    pub(super) async fn poll_binding(&self, binding: Binding) -> Result<()> {
-        let target = self.root(&binding.session_id).await?;
-        if target.created_at != binding.session_birth {
+        if delivered.is_empty() {
             return Ok(());
-        }
-        let page = self.view(&binding, Some(binding.delivery_cursor)).await?;
-        let Some(last) = page.messages.last() else {
-            return Ok(());
-        };
-        let cursor = last.sequence;
-        for message in page.messages {
-            if message.post.mention == Some(binding.member.id) {
-                self.deliver_mention(&binding, &message).await?;
-            }
         }
         self.store
             .update(move |state| {
-                if let Some(saved) = state
-                    .group_bindings_mut(binding.group_id)
-                    .find(|saved| saved.member.id == binding.member.id)
-                {
-                    saved.delivery_cursor = saved.delivery_cursor.max(cursor);
+                for &(group_id, member_id, cursor) in &delivered {
+                    if let Some(saved) = state
+                        .group_bindings_mut(group_id)
+                        .find(|saved| saved.member.id == member_id)
+                    {
+                        saved.delivery_cursor = saved.delivery_cursor.max(cursor);
+                    }
                 }
                 Ok(())
             })
             .await
+    }
+
+    async fn deliver_page(&self, page: PendingPage) -> Result<()> {
+        if page.mentions.is_empty() {
+            return Ok(());
+        }
+        let target = self.root(&page.binding.session_id).await?;
+        if target.created_at != page.binding.session_birth {
+            return Ok(());
+        }
+        for message in page.mentions {
+            self.deliver_mention(&page.binding, &message).await?;
+        }
+        Ok(())
     }
 
     async fn deliver_mention(&self, binding: &Binding, message: &Message) -> Result<()> {
