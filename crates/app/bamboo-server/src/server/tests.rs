@@ -174,7 +174,7 @@ async fn local_chat_starts_streams_and_accepts_followups_while_disk_is_locked() 
             .unwrap();
         assert_eq!(ack["status"], "local_started");
         assert_eq!(ack["session_id"], id);
-        user_ids.push(message_id);
+        user_ids.push(message_id.clone());
         assert_eq!(std::fs::metadata(&log).unwrap().len(), 0);
         let (mut socket, _) = connect_async(format!("ws://127.0.0.1:{port}/v2/stream"))
             .await

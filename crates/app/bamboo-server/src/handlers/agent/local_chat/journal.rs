@@ -375,8 +375,14 @@ impl LocalChats {
             .is_err()
         {
             tracing::warn!("Local chat shutdown timed out with unsaved history");
-            self.stop_flushing.cancel();
         }
+        self.stop_flushing.cancel();
+    }
+}
+
+impl Drop for LocalChats {
+    fn drop(&mut self) {
+        self.stop_flushing.cancel();
     }
 }
 
