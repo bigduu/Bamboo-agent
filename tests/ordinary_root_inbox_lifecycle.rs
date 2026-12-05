@@ -446,7 +446,7 @@ mod fixture_transport_regression {
                     }),
                 )
                 .route(
-                    "/api/v1/execute",
+                    "/api/v1/refused",
                     web::post().to(|calls: web::Data<AtomicUsize>| async move {
                         calls.fetch_add(1, Ordering::SeqCst);
                         HttpResponse::ServiceUnavailable()
@@ -462,7 +462,7 @@ mod fixture_transport_regression {
                     web::post().to(|calls: web::Data<AtomicUsize>| async move {
                         calls.fetch_add(1, Ordering::SeqCst);
                         HttpResponse::TemporaryRedirect()
-                            .insert_header(("location", "/api/v1/execute"))
+                            .insert_header(("location", "/api/v1/refused"))
                             .finish()
                     }),
                 )
@@ -486,7 +486,7 @@ mod fixture_transport_regression {
         assert!(!chat.contains("fixture-value"), "{chat}");
         assert_eq!(calls.load(Ordering::SeqCst), 1, "one chat POST");
 
-        let execute = post_control(&client, &format!("{base}/execute"), &json!({}))
+        let execute = post_control(&client, &format!("{base}/refused"), &json!({}))
             .await
             .unwrap_err()
             .to_string();
@@ -498,7 +498,7 @@ mod fixture_transport_regression {
             !execute.contains("header-tail") && !execute.contains("body-tail"),
             "{execute}"
         );
-        assert_eq!(calls.load(Ordering::SeqCst), 2, "one execute POST");
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "one unavailable POST");
 
         let redirect = post_control(&client, &format!("{base}/redirect"), &json!({}))
             .await
@@ -600,9 +600,6 @@ impl Fixture {
             "model":"inbox-root","provider":"openai","model_ref":{"provider":"openai","model":"inbox-root"},
             "thinking_mode":"standard","permission_mode":"bypass","workspace_path":workspace,"project_id":project.id
         })).await;
-        fixture
-            .initial_control(&format!("/execute/{ROOT_ID}"), &json!({}))
-            .await;
         fixture
     }
 

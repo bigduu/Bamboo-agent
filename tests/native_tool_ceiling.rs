@@ -457,13 +457,6 @@ async fn fixture(case: Case) {
         "chat: {}",
         created.text().await.unwrap()
     );
-    let executed = client
-        .post(format!("{base}/execute/native-root"))
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap();
-    assert!(executed.status().is_success());
     let store = SessionStoreV2::new(data.clone()).await.unwrap();
     let mut seen_wait = false;
     let mut checked_pending_request = false;

@@ -591,14 +591,6 @@ async fn fixture(role: Option<&'static str>, fast_grandchild: bool) {
         "{}",
         created.text().await.unwrap()
     );
-    assert!(client
-        .post(format!("{base}/execute/compact-root"))
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap()
-        .status()
-        .is_success());
     let parent = tokio::time::timeout(Duration::from_secs(90), async {
         loop {
             assert!(

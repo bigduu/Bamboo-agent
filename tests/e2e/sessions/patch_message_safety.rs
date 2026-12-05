@@ -13,7 +13,7 @@
 //! failure in one cannot cascade into the other via a poisoned mutex.
 
 use actix_web::{test, web, App};
-use bamboo_agent::server::handlers;
+use bamboo_agent::server::agent_routes;
 use bamboo_agent::server::handlers::agent::sessions;
 use bamboo_agent_core::Session;
 use bamboo_domain::reasoning::ReasoningEffort;
@@ -77,56 +77,43 @@ async fn test_patch_config_preserves_existing_messages() {
 /// internal message bookkeeping.
 #[actix_web::test]
 async fn test_patch_after_chat_append_keeps_user_message() {
-    let state = super::sessions_test_app().await;
+    let (_data, state) = crate::e2e::chat::chat_state().await;
     let session_id = uuid::Uuid::new_v4().to_string();
+    let app = test::init_service(App::new().app_data(state.clone()).configure(agent_routes)).await;
 
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .route("/api/v1/chat", web::post().to(handlers::chat::handler))
-            .route(
-                "/api/v1/sessions/{session_id}",
-                web::patch().to(sessions::patch_session),
-            ),
-    )
-    .await;
-
-    // Admit through the real chat handler, then consume without running an LLM.
-    for message in ["first message", "the brand new question"] {
-        let chat_req = test::TestRequest::post()
+    for (index, message) in ["first message", "the brand new question"]
+        .into_iter()
+        .enumerate()
+    {
+        let req = test::TestRequest::post()
             .uri("/api/v1/chat")
             .set_json(json!({
-                "message": message,
-                "session_id": session_id,
-                "model": "seed-model"
+                "message": message, "session_id": session_id, "model": "seed-model"
             }))
             .to_request();
-        let chat_resp = test::call_service(&app, chat_req).await;
-        assert!(
-            chat_resp.status().is_success(),
-            "chat should accept the user message, got {}",
-            chat_resp.status()
-        );
+        let receipt: serde_json::Value = test::call_and_read_body_json(&app, req).await;
+        assert_eq!(receipt["status"], "started", "{receipt}");
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(session) = state.storage.load_session(&session_id).await.unwrap() {
+                    if session.last_run_status().as_deref() == Some("completed")
+                        && session
+                            .messages
+                            .iter()
+                            .filter(|m| m.role == Role::Assistant)
+                            .count()
+                            == index + 1
+                    {
+                        break;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("mock provider finished the submitted turn");
     }
 
-    // Cross the real checkpoint/ACK boundary before checking canonical history.
-    let mut session = state
-        .storage
-        .load_session(&session_id)
-        .await
-        .expect("load before consumption")
-        .expect("session exists before consumption");
-    let persistence: std::sync::Arc<dyn bamboo_domain::RuntimeSessionPersistence> =
-        state.persistence.clone();
-    let (refresh, _) =
-        bamboo_engine::config::UntrustedExecutionInputs::admit_with_startup_observation(
-            &mut session,
-            Some(&state.storage),
-            Some(&persistence),
-            Some(&state.session_inbox),
-        )
-        .await;
-    assert!(refresh.admission_error.is_none(), "consumer must succeed");
     let backlog = state
         .session_inbox
         .inspect(&session_id)

@@ -348,16 +348,6 @@ async fn submit_turn(
         "{}",
         reply.text().await.unwrap()
     );
-    if number == 1 {
-        assert!(client
-            .post(format!("{base}/execute/remote-root"))
-            .json(&json!({}))
-            .send()
-            .await
-            .unwrap()
-            .status()
-            .is_success());
-    }
     number
 }
 async fn turn(client: &reqwest::Client, base: &str, p: &Probe, op: usize, target: usize) {

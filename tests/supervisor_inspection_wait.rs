@@ -545,7 +545,6 @@ async fn fixture(case: Case, ultra: bool) {
             bamboo_domain::RootThinkingMode::Standard
         }
     );
-    post(&client, format!("{base}/execute/{SUPERVISOR}"), json!({})).await;
     let sleeping = wait(&data, SUPERVISOR, |s| {
         s.last_run_status().as_deref() == Some("suspended")
             && s.agent_runtime_state

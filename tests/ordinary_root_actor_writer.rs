@@ -462,17 +462,15 @@ async fn expect_graceful_exit(host: &mut Host) {
     .unwrap_or_else(|_| panic!("managed Host is still running: {}", host.tail()));
 }
 
-async fn check_initial_execute_response(
+async fn check_initial_chat_response(
     response: Result<reqwest::Response, reqwest::Error>,
     deadline: tokio::time::Instant,
     host_evidence: impl FnOnce() -> String,
-) -> Result<(), String> {
-    if response
-        .as_ref()
-        .is_ok_and(|response| response.error_for_status_ref().is_ok())
-    {
-        return Ok(());
-    }
+) -> Result<reqwest::Response, String> {
+    let response = match response {
+        Ok(reply) if reply.status().is_success() => return Ok(reply),
+        response => response,
+    };
     let phase = if response.is_ok() {
         "http_response"
     } else {
@@ -489,13 +487,13 @@ async fn check_initial_execute_response(
 }
 
 #[actix_web::test]
-async fn initial_execute_failure_records_bounded_503_evidence_without_retry() {
+async fn initial_chat_failure_records_bounded_503_evidence_without_retry() {
     use wiremock::{matchers, Mock, MockServer, ResponseTemplate};
 
     let server = MockServer::start().await;
     let body = format!("controlled 503 {} beyond-evidence-limit", "x".repeat(2048));
     Mock::given(matchers::method("POST"))
-        .and(matchers::path("/api/v1/execute/control"))
+        .and(matchers::path("/api/v1/chat"))
         .respond_with(
             ResponseTemplate::new(503)
                 .set_body_raw(body, "text/plain")
@@ -512,14 +510,13 @@ async fn initial_execute_failure_records_bounded_503_evidence_without_retry() {
         .unwrap();
     let deadline = tokio::time::Instant::now() + WAIT;
     let response = client
-        .post(format!("{}/api/v1/execute/control", server.uri()))
-        .json(&json!({}))
+        .post(format!("{}/api/v1/chat", server.uri()))
+        .json(&json!({"session_id":"control","message":"start"}))
         .send()
         .await;
-    let failure =
-        check_initial_execute_response(response, deadline, || "owned-host-control".into())
-            .await
-            .unwrap_err();
+    let failure = check_initial_chat_response(response, deadline, || "owned-host-control".into())
+        .await
+        .unwrap_err();
     for expected in [
         "phase=http_response",
         "status=503",
@@ -613,34 +610,28 @@ async fn planned_update_commits_real_predecessor_and_resumes_roots_in_a_successo
             .await
             .unwrap();
         let id = created["session"]["id"].as_str().unwrap();
-        client
+        let started = tokio::time::Instant::now();
+        let response = client
             .post(format!("{}/chat", old.base))
             .json(&json!({
                 "session_id":id,"message":prompt,"provider":"openai","model":UPDATE_MODEL,
                 "model_ref":model,"permission_mode":"default","workspace_path":workspace
             }))
             .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap();
-        let started = tokio::time::Instant::now();
-        let response = client
-            .post(format!("{}/execute/{id}", old.base))
-            .json(&json!({}))
-            .send()
             .await;
         let elapsed = started.elapsed();
-        check_initial_execute_response(response, started + WAIT, || {
+        let reply = check_initial_chat_response(response, started + WAIT, || {
             old.request_failure_evidence("managed-old")
         })
         .await
         .unwrap_or_else(|evidence| {
             panic!(
-                "initial Root execute failed: ordinal={} root={id} request_elapsed={elapsed:?} {evidence}",
+                "initial Root chat failed: ordinal={} root={id} request_elapsed={elapsed:?} {evidence}",
                 roots.len() + 1
             )
         });
+        let receipt: Value = reply.json().await.unwrap();
+        assert_eq!(receipt["status"], "started", "{receipt}");
         roots.push(id.to_string());
     }
     tokio::time::timeout(WAIT, async {
@@ -762,9 +753,9 @@ async fn planned_update_commits_real_predecessor_and_resumes_roots_in_a_successo
     Fixture::healthy(&client, &mut new).await;
     assert_ne!(old.child.id(), new.child.id());
     // Startup has run its inline Inbox reconciliation by the time health is
-    // served. A direct execute also cannot claim the parked Root or its input.
+    // served. An explicit resume also cannot claim the parked Root or its input.
     let refused = client
-        .post(format!("{}/execute/{}", new.base, roots[0]))
+        .post(format!("{}/chat", new.base))
         .header("Bamboo-Input-Id", queued.id.as_str())
         .header("Bamboo-Ingress-Seq", queued.generation)
         .header(
@@ -772,7 +763,7 @@ async fn planned_update_commits_real_predecessor_and_resumes_roots_in_a_successo
             predecessors[0].0.created_at.to_rfc3339(),
         )
         .header("Idempotency-Key", "planned-update-before-resume")
-        .json(&json!({}))
+        .json(&json!({"action":"resume","session_id":roots[0]}))
         .send()
         .await
         .unwrap();
@@ -1132,34 +1123,6 @@ impl Fixture {
                 "bare Root startup cannot create an Actor activation: {entry:?}"
             );
         }
-        let response = client
-            .post(format!("{}/chat", a.base))
-            .json(&json!({
-                "session_id":root,"message":INPUT,"model":"writer-root","provider":"openai",
-                "model_ref":{"provider":"openai","model":"writer-root"},
-                "permission_mode":"default","workspace_path":workspace
-            }))
-            .send()
-            .await
-            .unwrap_or_else(|error| {
-                panic!(
-                    "fixture initial chat request failed: {error:?}\n{}\n{}",
-                    a.request_failure_evidence("a"),
-                    b.request_failure_evidence("b"),
-                )
-            });
-        assert!(
-            response.status().is_success(),
-            "chat: {}",
-            response.text().await.unwrap()
-        );
-        assert_eq!(
-            probe.calls.load(Ordering::SeqCst),
-            0,
-            "Native /chat itself must not start a foreground execution"
-        );
-        // Both Hosts are already healthy. A takes the actual execution owner
-        // below; Native's intent does not add a client-execute-only barrier.
         let fixture = Self {
             root,
             _temp: temp,
@@ -1240,21 +1203,20 @@ impl Fixture {
         locks
     }
 
-    async fn execute(&self, host: &Host) -> Value {
+    async fn submit(&self, host: &Host, body: Value) -> Value {
         let response = self
             .client
-            .post(format!("{}/execute/{}", host.base, self.root))
-            .json(&json!({}))
+            .post(format!("{}/chat", host.base))
+            .json(&body)
             .send()
             .await
             .unwrap_or_else(|error| {
                 panic!(
-                    "fixture execute request failed: {error:?}; target {}; A {}; B {}; blocked locks {:?}; authority {:?}; requests {:?}",
+                    "fixture chat request failed: {error:?}; target {}; A {}; B {}; blocked locks {:?}; requests {:?}",
                     host.tail(),
                     self.a.tail(),
                     self.b.tail(),
                     blocked_file_locks(&self.pause_boundary_locks()),
-                    self.authority(),
                     self.probe.requests.lock().unwrap()
                 )
             });
@@ -1262,7 +1224,7 @@ impl Fixture {
         let body: Value = response.json().await.unwrap();
         assert!(
             status.is_success() || status == reqwest::StatusCode::CONFLICT,
-            "execute {status}: {body}; {}",
+            "chat {status}: {body}; {}",
             host.tail()
         );
         body
@@ -1314,7 +1276,7 @@ impl Fixture {
             .join(&self.root)
             .join("actor-authority.json");
         let bytes = std::fs::read(&path).unwrap_or_else(|error| panic!(
-            "production /execute must create Running Actor authority before the provider; {error}; requests={:?}; A log={}; B log={}",
+            "production /chat must create Running Actor authority before the provider; {error}; requests={:?}; A log={}; B log={}",
             self.probe.requests.lock().unwrap(),self.a.tail(),self.b.tail()));
         let entry: ActorDirectoryEntry = serde_json::from_slice(&bytes).unwrap();
         entry.validate().unwrap();
@@ -1322,7 +1284,10 @@ impl Fixture {
     }
 
     async fn start_a(&self) -> ActorDirectoryEntry {
-        let response = self.execute(&self.a).await;
+        let response = self.submit(&self.a, json!({
+            "session_id":self.root,"message":INPUT,"model":"writer-root","provider":"openai",
+            "model_ref":{"provider":"openai","model":"writer-root"},"permission_mode":"default"
+        })).await;
         assert_eq!(
             response["status"], "started",
             "A must use the production execution path: {response}"
@@ -1390,7 +1355,12 @@ async fn ordinary_root_execution_claims_and_finishes_its_production_actor() {
     let fixture = Fixture::new().await;
     let a = fixture.start_a().await;
     let before = fixture.canonical().await;
-    let response = fixture.execute(&fixture.b).await;
+    let response = fixture
+        .submit(
+            &fixture.b,
+            json!({"action":"resume","session_id":fixture.root}),
+        )
+        .await;
     assert_ne!(
         response["status"], "started",
         "B cannot start while A owns a live Actor: {response}"
@@ -1512,8 +1482,16 @@ async fn surviving_root_writer_rejects_old_output_after_real_host_lease_reclaim(
     .await
     .expect("production Root lease expires within the finite pause budget");
     assert!(!fixture.probe.a_response_sent.load(Ordering::SeqCst));
-    let response = fixture.execute(&fixture.b).await;
-    assert_eq!(response["status"],"started","expired authority must permit the same durable User's real B execution; do not repair through chat: {response}");
+    let response = fixture
+        .submit(
+            &fixture.b,
+            json!({"action":"resume","session_id":fixture.root}),
+        )
+        .await;
+    assert_eq!(
+        response["status"], "started",
+        "expired authority must permit B to resume the already durable User: {response}"
+    );
     let committed = fixture.wait_canonical(NEW_REPLY).await;
     assert!(
         committed.model_context_state.is_some(),

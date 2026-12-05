@@ -741,17 +741,6 @@ async fn replacement_fixture(delayed_release: bool) {
     let mut a = Host::start(&data, "a");
     healthy(&client, &mut a).await;
     chat(&client,&a,json!({"session_id":ROOT,"message":"Create and run one plain Child","model":"replacement-root","provider":"openai","model_ref":{"provider":"openai","model":"replacement-root"},"thinking_mode":"ultra","permission_mode":"bypass","workspace_path":workspace,"project_id":project.id})).await;
-    let response = client
-        .post(format!("{}/execute/{ROOT}", a.base))
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap();
-    assert!(
-        response.status().is_success(),
-        "initial execute: {}",
-        response.text().await.unwrap()
-    );
     root_settled(&client, &a, &probe, 0).await;
     tokio::time::timeout(WAIT, async {
         while !probe.initial_open.load(Ordering::SeqCst) {
