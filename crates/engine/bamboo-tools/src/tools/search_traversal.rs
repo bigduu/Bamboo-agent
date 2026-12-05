@@ -67,6 +67,15 @@ const SKIP_DIRS: [&str; 8] = [
 /// `.git/info/exclude` do not affect results. Explicit Grep files bypass this
 /// walker. Ignore matching is a discovery filter, not a permission check.
 pub(super) fn walk(base: &Path, include_ignored: bool) -> Walk {
+    walk_filtered(base, include_ignored, |_| true)
+}
+
+/// Prune subtrees while keeping the original root and the entries in visited directories.
+pub(super) fn walk_filtered(
+    base: &Path,
+    include_ignored: bool,
+    visit_directory: impl Fn(&Path) -> bool + Send + Sync + 'static,
+) -> Walk {
     #[cfg(test)]
     discovery_test::pause_directory_discovery(base);
     let mut builder = WalkBuilder::new(base);
@@ -84,8 +93,9 @@ pub(super) fn walk(base: &Path, include_ignored: bool) -> Walk {
         .git_global(false)
         .git_exclude(false)
         .require_git(true)
-        .filter_entry(|entry| {
-            !entry.file_type().is_some_and(|kind| kind.is_dir()) || !should_skip_dir(entry.path())
+        .filter_entry(move |entry| {
+            !entry.file_type().is_some_and(|kind| kind.is_dir())
+                || (!should_skip_dir(entry.path()) && visit_directory(entry.path()))
         });
     builder.build()
 }
