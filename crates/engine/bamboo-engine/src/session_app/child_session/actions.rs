@@ -8,6 +8,10 @@ use chrono::Utc;
 use serde_json::json;
 use std::{future::Future, pin::Pin};
 
+use crate::execution::child_completion::{
+    is_local_chat_delegation_parent, LOCAL_CHAT_DELEGATION_ROLE,
+};
+
 use super::helpers::{
     append_subagent_delegation_contract, compute_status_guidance,
     format_child_assignment_with_background, metadata_text, normalize_non_empty_optional,
@@ -176,6 +180,11 @@ async fn create_child_action_inner(
             .is_some_and(|v| v == "true");
     let profile = match pinned_profile {
         Some(profile) => Some(profile),
+        None if input.subagent_type == LOCAL_CHAT_DELEGATION_ROLE
+            && is_local_chat_delegation_parent(&input.parent_session) =>
+        {
+            None
+        }
         None => {
             port.resolve_named_profile(&input.parent_session, &input.subagent_type)
                 .await?

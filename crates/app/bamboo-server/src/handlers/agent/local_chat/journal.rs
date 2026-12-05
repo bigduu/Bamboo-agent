@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
+use std::future::Future;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
@@ -178,6 +179,27 @@ impl LocalChats {
         self.ownership.is_some() && !self.shutdown.is_cancelled()
     }
 
+    pub(super) fn shutting_down(&self) -> bool {
+        self.shutdown.is_cancelled()
+    }
+
+    pub(super) fn wake_waiters(&self) {
+        self.changed.notify_waiters();
+    }
+
+    pub(super) async fn wait_for_record(&self, slot: &Slot, sequence: u64) {
+        let chat = slot.get().expect("initialized chat");
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if chat.lock().durable.includes(sequence) {
+                return;
+            }
+            changed.await;
+        }
+    }
+
     pub(super) fn remember(&self, id: &str) {
         self.registry.lock().known.insert(id.to_owned());
     }
@@ -320,17 +342,31 @@ impl LocalChats {
         entries.into_values().collect()
     }
 
-    pub(crate) async fn delete(&self, id: &str) -> io::Result<()> {
+    pub(crate) async fn delete(
+        &self,
+        id: &str,
+        cleanup_children: impl Future<Output = io::Result<()>>,
+    ) -> io::Result<()> {
         if !self.writable() {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         let slot = self.slot(id, true).await?;
-        {
+        let has_children = {
             let mut chat = slot.get().expect("initialized chat").lock();
             if chat.deleting || !chat.idle() {
                 return Err(io::ErrorKind::WouldBlock.into());
             }
             chat.deleting = true;
+            chat.transcript
+                .turns
+                .iter()
+                .any(|turn| turn.delegation.is_some())
+        };
+        if has_children {
+            if let Err(error) = cleanup_children.await {
+                slot.get().expect("initialized chat").lock().deleting = false;
+                return Err(error);
+            }
         }
         let store = self.store.clone();
         let disk_id = id.to_owned();
@@ -494,6 +530,7 @@ async fn flush(state: web::Data<AppState>, id: String, slot: Arc<Slot>) {
         chat.durable = writer.as_ref().expect("successful writer").position();
         chat.pending.pop_front();
         chat.failed = false;
+        state.local_chats.changed.notify_waiters();
         if let Some(entry) = change.created() {
             state.account_sink.record(
                 Some(&id),

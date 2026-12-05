@@ -227,6 +227,9 @@ pub async fn handler(
         query.limit = Some(RECENT_HISTORY_MESSAGE_LIMIT);
     }
     if state.local_chats.contains(&session_id).await {
+        if crate::handlers::settings::is_local_request(&request) {
+            super::local_chat::resume_delegation(&state, &session_id).await;
+        }
         let read = state
             .local_chats
             .read(&session_id, |log, persistence, _| {

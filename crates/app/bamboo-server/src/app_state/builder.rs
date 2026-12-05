@@ -1733,6 +1733,7 @@ impl AppState {
         Ok(Self {
             browser,
             local_chats,
+            child_adapter,
             app_data_dir: bamboo_home_dir,
             discussions,
             memory_store,
