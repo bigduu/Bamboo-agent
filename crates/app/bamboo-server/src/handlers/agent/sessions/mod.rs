@@ -3,6 +3,8 @@
 mod handlers;
 mod types;
 
+pub(crate) const PROJECT_CATEGORY_LIST_FEATURE: &str = "sessions.project_category_list.v1";
+
 pub(crate) use handlers::spawn_automatic_session_archive;
 pub use handlers::{
     activate_discoverable_tools, archive_session, cleanup_sessions, clear_session, compact_session,
