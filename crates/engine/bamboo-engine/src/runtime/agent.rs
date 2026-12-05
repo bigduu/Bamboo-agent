@@ -441,7 +441,7 @@ impl Agent {
             .as_ref()
             .map(|section| section.snapshot());
         crate::runtime::runner::round_lifecycle::configured_model_ceilings(
-            section.as_ref().map(|snapshot| &snapshot.data),
+            section.as_ref().map(|snapshot| snapshot.data.as_ref()),
             config.extra.get("model_limits"),
             model,
         )
