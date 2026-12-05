@@ -730,6 +730,13 @@ impl ChildSessionAdapter {
                     continue;
                 }
             };
+            // Only the original owner of the JSONL intent may dispatch this task.
+            // Reattaching the chat can recover a result without re-enqueueing it.
+            if child.subagent_type().as_deref()
+                == Some(bamboo_engine::execution::child_completion::LOCAL_CHAT_DELEGATION_ROLE)
+            {
+                continue;
+            }
             let Some(generation) = child.recoverable_child_launch_generation() else {
                 continue;
             };

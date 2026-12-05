@@ -160,7 +160,7 @@ pub async fn get_session(
     if state.local_chats.contains(&session_id).await {
         let mut entry = match state
             .local_chats
-            .read(&session_id, |log, _| log.index_entry(&session_id))
+            .read(&session_id, |log, _, _| log.index_entry(&session_id))
             .await
         {
             Ok(Some(entry)) => entry,

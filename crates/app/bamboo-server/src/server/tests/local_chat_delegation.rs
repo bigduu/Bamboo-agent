@@ -382,7 +382,139 @@ async fn local_chat_writes_back_one_actor_result_and_reopens_without_dispatching
         .await
         .unwrap()
         .is_none());
+    // Stop a separate Child while its response is blocked upstream.
+    let message_id = uuid::Uuid::new_v4();
+    let stopped_id = local_chat::session_id(message_id);
+    http.post(format!("http://127.0.0.1:{port}/api/v1/chat"))
+        .header("Bamboo-Chat-Mode", "local-jsonl")
+        .header("Bamboo-Chat-Message-Id", message_id.to_string())
+        .json(&json!({"message":ROOT_PROMPT,"model_ref":{"provider":"openai","model":MODEL}}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    tokio::time::timeout(WAIT, upstream.child_started.notified())
+        .await
+        .expect("native Actor started the Child that will be stopped");
+    let task_id = records(home.path(), &stopped_id)[1]["task_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    http.post(format!("http://127.0.0.1:{port}/api/v1/stop/{stopped_id}"))
+        .header("Bamboo-Run-Id", message_id.to_string())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let child = state
+                .storage
+                .load_runtime_control_plane(&task_id)
+                .await
+                .unwrap()
+                .unwrap();
+            if child.last_run_status().as_deref() == Some("cancelled")
+                && records(home.path(), &stopped_id).len() == 4
+            {
+                assert!(child.recoverable_child_launch_generation().is_none());
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("Stop cancels the Actor Child and journals the parent outcome");
+    let stopped = records(home.path(), &stopped_id);
+    assert_eq!(stopped[2]["task_id"], task_id);
+    assert_eq!(stopped[2]["result"]["status"], "cancelled");
+    assert_eq!(stopped[3]["outcome"]["status"], "cancelled");
+
     stop_server(handle, join).await;
     state.shutdown().await;
     stop_server(gateway_handle, gateway_join).await;
+}
+
+#[actix_web::test]
+async fn local_chat_settles_recovered_delegation_without_the_saved_model() {
+    use bamboo_agent_core::tools::{FunctionCall, ToolCall};
+    use bamboo_agent_core::Message as ChatMessage;
+    use bamboo_domain::{ProviderModelRef, TokenUsage};
+    use bamboo_storage::local_chat::{Input, Transcript};
+
+    let home = tempfile::tempdir().unwrap();
+    let message_id = uuid::Uuid::new_v4().to_string();
+    let id = local_chat::session_id(uuid::Uuid::parse_str(&message_id).unwrap());
+    let task_id = uuid::Uuid::new_v4();
+    let mut log = Transcript::default();
+    let mut user = ChatMessage::user(ROOT_PROMPT);
+    user.id.clone_from(&message_id);
+    let input = log
+        .accept(
+            &id,
+            Input {
+                user,
+                receipt_digest: "original-receipt".into(),
+                model_ref: ProviderModelRef::new("removed-provider", "removed-model"),
+                reasoning_effort: None,
+                system_prompt: String::new(),
+                enhance_prompt: String::new(),
+            },
+        )
+        .unwrap();
+    let assignment = ChatMessage::assistant(
+        "",
+        Some(vec![ToolCall {
+            id: CALL.into(),
+            tool_type: "function".into(),
+            function: FunctionCall {
+                name: "SubAgent".into(),
+                arguments: "{}".into(),
+            },
+        }]),
+    );
+    let intent = log
+        .request_delegation(&id, message_id, task_id, assignment, TokenUsage::default())
+        .unwrap();
+    let store = Store::new(home.path());
+    let mut writer = store.open_writer(&id, Position::default()).unwrap();
+    writer.append(&input).unwrap();
+    writer.append(&intent).unwrap();
+    drop(writer);
+
+    let (state, port, handle, join) = serve(home.path()).await;
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(WAIT)
+        .build()
+        .unwrap();
+    let history = format!("http://127.0.0.1:{port}/api/v1/sessions/{id}/history");
+    http.get(history)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let lines = records(home.path(), &id);
+            if lines.len() == 4 {
+                assert_eq!(lines[2]["task_id"], task_id.to_string());
+                assert_eq!(lines[2]["result"]["status"], "unavailable");
+                assert_eq!(lines[3]["outcome"]["status"], "error");
+                assert_eq!(
+                    lines[3]["outcome"]["message"],
+                    "The saved local chat model is unavailable"
+                );
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the persisted turn is no longer stuck pending");
+    stop_server(handle, join).await;
+    state.shutdown().await;
 }

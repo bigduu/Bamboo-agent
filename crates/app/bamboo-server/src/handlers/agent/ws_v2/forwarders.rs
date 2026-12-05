@@ -872,91 +872,125 @@ pub(crate) fn spawn_local_chat_forwarder(
         if may_resume {
             local_chat::resume_delegation(&state, &session_id).await;
         }
-        let (terminal, committed) = if let Some(run) = state.local_chats.live(&session_id) {
-            let mut progress = run.progress.subscribe();
-            let started = AgentEvent::ExecutionStarted {
-                session_id: session_id.clone(),
-                run_id: run.id.clone(),
-                started_at: run.started_at.to_rfc3339(),
-            };
-            if !emit_agent_event(&out, encoding, &ch, &seq, started, &session_id).await {
-                return;
-            }
-            let mut text_offset = 0;
-            let mut reasoning_offset = 0;
-            let mut initial = true;
-            loop {
-                let (text, reasoning, terminal, committed) = {
-                    let view = progress.borrow_and_update();
-                    let text = view.text[text_offset..].to_owned();
-                    let reasoning = view.reasoning[reasoning_offset..].to_owned();
-                    text_offset = view.text.len();
-                    reasoning_offset = view.reasoning.len();
-                    (text, reasoning, view.terminal.clone(), view.committed)
+        enum Source {
+            Live(Arc<local_chat::LiveRun>),
+            Recorded {
+                run_id: String,
+                started_at: String,
+                terminal: AgentEvent,
+                committed: bool,
+            },
+        }
+
+        let source = state
+            .local_chats
+            .read(&session_id, |log, persistence, run| {
+                if let Some(run) = run {
+                    return Some(Source::Live(run.clone()));
+                }
+                log.turns.last().map(|turn| Source::Recorded {
+                    run_id: turn.input.user.id.clone(),
+                    started_at: turn.input.user.created_at.to_rfc3339(),
+                    terminal: local_chat::terminal_event(turn.outcome.as_ref()),
+                    committed: turn.outcome.is_some()
+                        && persistence == local_chat::Persistence::Saved,
+                })
+            })
+            .await;
+        let (terminal, committed) = match source {
+            Ok(Some(source)) => {
+                let (run_id, started_at) = match &source {
+                    Source::Live(run) => (run.id.clone(), run.started_at.to_rfc3339()),
+                    Source::Recorded {
+                        run_id, started_at, ..
+                    } => (run_id.clone(), started_at.clone()),
                 };
-                if initial {
-                    initial = false;
-                    let snapshot = serde_json::json!({
-                        "type": "local_chat_snapshot", "content": text, "reasoning": reasoning
-                    });
-                    if !send_env(
-                        &out,
-                        encoding,
-                        ServerEnvelope::event(&ch, seq.next(), snapshot),
-                    )
-                    .await
-                    {
-                        return;
-                    }
-                } else {
-                    for event in [
-                        AgentEvent::ReasoningToken { content: reasoning },
-                        AgentEvent::Token { content: text },
-                    ] {
-                        let has_content = match &event {
-                            AgentEvent::ReasoningToken { content }
-                            | AgentEvent::Token { content } => !content.is_empty(),
-                            _ => unreachable!(),
-                        };
-                        if has_content
-                            && !emit_agent_event(&out, encoding, &ch, &seq, event, &session_id)
+                let started = AgentEvent::ExecutionStarted {
+                    session_id: session_id.clone(),
+                    run_id,
+                    started_at,
+                };
+                if !emit_agent_event(&out, encoding, &ch, &seq, started, &session_id).await {
+                    return;
+                }
+                match source {
+                    Source::Recorded {
+                        terminal,
+                        committed,
+                        ..
+                    } => (terminal, committed),
+                    Source::Live(run) => {
+                        let mut progress = run.progress.subscribe();
+                        let mut text_offset = 0;
+                        let mut reasoning_offset = 0;
+                        let mut initial = true;
+                        loop {
+                            let (text, reasoning, terminal, committed) = {
+                                let view = progress.borrow_and_update();
+                                let text = view.text[text_offset..].to_owned();
+                                let reasoning = view.reasoning[reasoning_offset..].to_owned();
+                                text_offset = view.text.len();
+                                reasoning_offset = view.reasoning.len();
+                                (text, reasoning, view.terminal.clone(), view.committed)
+                            };
+                            if initial {
+                                initial = false;
+                                let snapshot = serde_json::json!({
+                                    "type": "local_chat_snapshot", "content": text, "reasoning": reasoning
+                                });
+                                if !send_env(
+                                    &out,
+                                    encoding,
+                                    ServerEnvelope::event(&ch, seq.next(), snapshot),
+                                )
                                 .await
-                        {
-                            return;
+                                {
+                                    return;
+                                }
+                            } else {
+                                for event in [
+                                    AgentEvent::ReasoningToken { content: reasoning },
+                                    AgentEvent::Token { content: text },
+                                ] {
+                                    let has_content = match &event {
+                                        AgentEvent::ReasoningToken { content }
+                                        | AgentEvent::Token { content } => !content.is_empty(),
+                                        _ => unreachable!(),
+                                    };
+                                    if has_content
+                                        && !emit_agent_event(
+                                            &out,
+                                            encoding,
+                                            &ch,
+                                            &seq,
+                                            event,
+                                            &session_id,
+                                        )
+                                        .await
+                                    {
+                                        return;
+                                    }
+                                }
+                            }
+                            if let Some(terminal) = terminal {
+                                break (terminal, committed);
+                            }
+                            if progress.changed().await.is_err() {
+                                return;
+                            }
                         }
                     }
                 }
-                if let Some(terminal) = terminal {
-                    break (terminal, committed);
-                }
-                if progress.changed().await.is_err() {
-                    return;
-                }
             }
-        } else {
-            match state
-                .local_chats
-                .read(&session_id, |log, persistence| {
-                    log.turns.last().map(|turn| {
-                        (
-                            local_chat::terminal_event(turn.outcome.as_ref()),
-                            turn.outcome.is_some() && persistence == local_chat::Persistence::Saved,
-                        )
-                    })
-                })
-                .await
-            {
-                Ok(Some(replay)) => replay,
-                Ok(None) => return,
-                Err(error) => {
-                    tracing::warn!(%session_id, %error, "Could not replay local chat terminal status");
-                    (
-                        AgentEvent::Error {
-                            message: "Could not load the local chat".into(),
-                        },
-                        false,
-                    )
-                }
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(%session_id, %error, "Could not replay local chat terminal status");
+                (
+                    AgentEvent::Error {
+                        message: "Could not load the local chat".into(),
+                    },
+                    false,
+                )
             }
         };
         if committed

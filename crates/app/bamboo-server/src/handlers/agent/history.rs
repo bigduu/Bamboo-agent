@@ -232,7 +232,7 @@ pub async fn handler(
         }
         let read = state
             .local_chats
-            .read(&session_id, |log, persistence| {
+            .read(&session_id, |log, persistence, _| {
                 log.turns.first().map(|first| {
                     let mut session =
                         Session::new(session_id.clone(), first.input.model_ref.model.clone());

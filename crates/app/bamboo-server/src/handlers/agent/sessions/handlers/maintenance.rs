@@ -50,6 +50,9 @@ pub async fn clear_session(
     path: web::Path<String>,
 ) -> Result<HttpResponse> {
     let session_id = path.into_inner();
+    if state.local_chats.contains(&session_id).await {
+        return Ok(crate::handlers::agent::local_chat::unsupported_mutation());
+    }
     let _persistence_guard = state.persistence.acquire_lock(&session_id).await;
     // A warm cache is an observation, never permission to rewrite a newer
     // durable contract. Storage rechecks under its cross-process writer guards.

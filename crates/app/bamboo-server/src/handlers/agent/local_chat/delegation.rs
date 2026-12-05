@@ -13,11 +13,14 @@ use bamboo_engine::execution::child_completion::{
 };
 use bamboo_engine::external_agents::config::LOCAL_ACTOR_AGENT_ID;
 use bamboo_engine::project_context::WorkspaceSource;
-use bamboo_engine::session_app::child_session::{create_child_action, CreateChildInput};
+use bamboo_engine::session_app::child_session::{
+    cancel_child_action, create_child_action, CreateChildInput,
+};
 use bamboo_storage::local_chat::{Delegation, DelegationResult, DelegationStatus};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
+use tokio_util::sync::CancellationToken;
 
 use super::{blocking, AppState};
 
@@ -69,15 +72,16 @@ pub(super) fn unavailable(content: impl Into<String>) -> DelegationResult {
 }
 
 pub(super) async fn resolve(
-    state: &AppState,
+    state: &actix_web::web::Data<AppState>,
     id: &str,
     birth: DateTime<Utc>,
     target: &ProviderModelRef,
     task: &Delegation,
     new_assignment: Option<String>,
+    cancel: &CancellationToken,
 ) -> DelegationResult {
     let task_id = task.task_id.to_string();
-    match observe(state, id, birth, target, &task_id, new_assignment).await {
+    match observe(state, id, birth, target, &task_id, new_assignment, cancel).await {
         Ok(result) => result,
         Err(error) => {
             tracing::warn!(session_id = id, %task_id, %error, "Local Chat delegation failed");
@@ -87,12 +91,13 @@ pub(super) async fn resolve(
 }
 
 async fn observe(
-    state: &AppState,
+    state: &actix_web::web::Data<AppState>,
     id: &str,
     birth: DateTime<Utc>,
     target: &ProviderModelRef,
     task_id: &str,
     new_assignment: Option<String>,
+    cancel: &CancellationToken,
 ) -> anyhow::Result<DelegationResult> {
     // Subscribe before dispatch/lookup so a fast terminal commit cannot be missed.
     let mut events = state.account_sink.subscribe();
@@ -109,7 +114,25 @@ async fn observe(
     if let Some(assignment) = new_assignment {
         // The caller has waited for the intent's fsync. Only this original
         // admission can create the Child. A cold reattach only observes it.
-        if let Err(error) = dispatch(state, &parent, target, task_id, assignment).await {
+        let host = state.clone();
+        let child_id = task_id.to_owned();
+        let target = target.clone();
+        let launch_parent = parent.clone();
+        let cancel = cancel.clone();
+        // Own the whole native admission across parent cancellation. If Stop
+        // raced with child publication, this task can still cancel the Child.
+        let dispatch = tokio::spawn(async move {
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+            let result = dispatch(&host, &launch_parent, &target, &child_id, assignment).await;
+            if cancel.is_cancelled() && !host.local_chats.shutting_down() {
+                cancel_child(&host, &launch_parent.id, &child_id).await;
+            }
+            result
+        })
+        .await?;
+        if let Err(error) = dispatch {
             // Saving the Child and enqueueing it are separate operations.
             // If it was saved, leave its generation under Actor ownership.
             if state
@@ -169,7 +192,7 @@ async fn observe(
         if recovering
             && matches!(
                 status.as_deref(),
-                Some("running" | "suspended" | "completed")
+                Some("pending" | "running" | "suspended" | "completed")
             )
             && !state
                 .session_activation_router
@@ -223,6 +246,28 @@ async fn observe(
             }
         };
         let _ = tokio::time::timeout(RECHECK, next).await;
+    }
+}
+
+pub(super) async fn cancel_child(state: &AppState, id: &str, task_id: &str) {
+    let result = async {
+        let Some(parent) = state.storage.load_runtime_control_plane(id).await? else {
+            return Ok(());
+        };
+        if !is_local_chat_delegation_parent(&parent) {
+            return Ok(());
+        }
+        let Some(child) = state.storage.load_runtime_control_plane(task_id).await? else {
+            return Ok(());
+        };
+        if verify_child(&parent, &child).is_ok() {
+            cancel_child_action(state.child_adapter.as_ref(), id, task_id.to_owned()).await?;
+        }
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    if let Err(error) = result {
+        tracing::warn!(session_id = id, %task_id, %error, "Could not cancel the Local Chat Child");
     }
 }
 

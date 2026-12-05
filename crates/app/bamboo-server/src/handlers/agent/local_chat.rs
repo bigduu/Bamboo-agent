@@ -8,10 +8,13 @@ use std::time::Duration;
 use actix_web::{http::StatusCode, web, HttpRequest, HttpResponse};
 use bamboo_agent_core::tools::{accumulator::ToolCallAccumulator, ToolCall, ToolSchema};
 use bamboo_agent_core::{AgentEvent, Message};
+use bamboo_compression::{TiktokenTokenCounter, TokenCounter};
 use bamboo_domain::{RootThinkingMode, SessionPermissionMode, TokenUsage};
 use bamboo_engine::model_config_helper::try_resolve_primary_model;
 use bamboo_llm::{LLMChunk, LLMProvider, LLMRequestOptions, PromptIR, Segment, SegmentRole};
-use bamboo_storage::local_chat::{self, Delegation, DelegationStatus, Input, Outcome, Transcript};
+use bamboo_storage::local_chat::{
+    self, Delegation, DelegationResult, DelegationStatus, Input, Outcome, Transcript,
+};
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use tokio::sync::watch;
@@ -31,6 +34,7 @@ pub(crate) use journal::{LocalChats, Persistence};
 
 const TRANSPORT_HEADER: &str = "Bamboo-Chat-Mode";
 const TRANSPORT: &str = "local-jsonl";
+const MESSAGE_ID_HEADER: &str = "Bamboo-Chat-Message-Id";
 const TURN_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_TOOL_CALL_BYTES: usize = 16 * 1024;
@@ -77,6 +81,13 @@ pub(crate) fn storage_error(error: io::Error) -> HttpResponse {
             )
         }
     }
+}
+
+pub(crate) fn unsupported_mutation() -> HttpResponse {
+    json_error(
+        StatusCode::CONFLICT,
+        "This operation is not supported for local text chats",
+    )
 }
 
 fn plain_text(req: &ChatRequest) -> bool {
@@ -148,10 +159,12 @@ pub(crate) async fn try_send(
             "This chat accepts plain text. Open a new chat with the desired tools or attachments.",
         ));
     }
-    let Some(message_id) = req
-        .message_id
-        .as_deref()
-        .and_then(|raw| Uuid::parse_str(raw).ok().filter(|id| id.to_string() == raw))
+    let message_id = match http.headers().get(MESSAGE_ID_HEADER) {
+        Some(value) => value.to_str().ok(),
+        None => req.message_id.as_deref(),
+    };
+    let Some(message_id) =
+        message_id.and_then(|raw| Uuid::parse_str(raw).ok().filter(|id| id.to_string() == raw))
     else {
         return Some(json_error(
             StatusCode::BAD_REQUEST,
@@ -171,7 +184,7 @@ pub(crate) async fn try_send(
         return None;
     }
     if !state.local_chats.writable() {
-        return Some(storage_error(io::ErrorKind::PermissionDenied.into()));
+        return has_log.then(|| storage_error(io::ErrorKind::PermissionDenied.into()));
     }
 
     if !has_log
@@ -195,9 +208,7 @@ pub(crate) async fn try_send(
         Ok(slot) => slot,
         Err(error) => return Some(storage_error(error)),
     };
-    if let Err(error) = resume_slot(state, &session_id, &slot, &config) {
-        return Some(json_error(StatusCode::CONFLICT, error));
-    }
+    resume_slot(state, &session_id, &slot, &config);
     let (run, provider) = {
         let mut chat = slot.get().expect("initialized chat").lock();
         if chat.deleting {
@@ -305,7 +316,7 @@ pub(crate) async fn try_send(
         session_id.clone(),
         run,
         slot,
-        provider,
+        Some(provider),
     ));
     Some(acknowledged(session_id, message_id))
 }
@@ -340,9 +351,7 @@ pub(crate) async fn resume_delegation(state: &web::Data<AppState>, id: &str) {
             return;
         }
         let config = state.config.read().await.clone();
-        if let Err(error) = resume_slot(state, id, &slot, &config) {
-            tracing::warn!(session_id = id, %error, "Could not resume the delegated chat turn");
-        }
+        resume_slot(state, id, &slot, &config);
     }
 }
 
@@ -351,11 +360,11 @@ fn resume_slot(
     id: &str,
     slot: &Arc<Slot>,
     config: &bamboo_config::Config,
-) -> Result<(), String> {
+) {
     let (run, provider) = {
         let mut chat = slot.get().expect("initialized chat").lock();
         if chat.deleting || chat.run.is_some() || !state.local_chats.writable() {
-            return Ok(());
+            return;
         }
         let Some(turn) = chat
             .transcript
@@ -363,15 +372,16 @@ fn resume_slot(
             .last()
             .filter(|turn| turn.outcome.is_none())
         else {
-            return Ok(());
+            return;
         };
         let Some(task) = &turn.delegation else {
-            return Ok(());
+            return;
         };
         let input = &turn.input;
-        let selected =
+        let provider =
             try_resolve_primary_model(config, &state.provider_registry, &input.model_ref)
-                .map_err(|error| error.to_string())?;
+                .ok()
+                .map(|selected| selected.provider);
         let run = LiveRun::new(
             input.user.id.clone(),
             input.user.created_at,
@@ -382,7 +392,7 @@ fn resume_slot(
             },
         );
         chat.run = Some(run.clone());
-        (run, selected.provider)
+        (run, provider)
     };
     state.local_chats.runtime.spawn(run_turn(
         state.clone(),
@@ -391,7 +401,6 @@ fn resume_slot(
         slot.clone(),
         provider,
     ));
-    Ok(())
 }
 
 fn receipt(log: &Transcript, message_id: &str, digest: &str) -> Option<bool> {
@@ -431,12 +440,12 @@ async fn run_turn(
     id: String,
     run: Arc<LiveRun>,
     slot: Arc<Slot>,
-    provider: Arc<dyn LLMProvider>,
+    provider: Option<Arc<dyn LLMProvider>>,
 ) {
     let outcome = tokio::select! {
         biased;
         _ = run.cancel.cancelled() => Outcome::Cancelled,
-        result = tokio::time::timeout(TURN_TIMEOUT, complete_turn(&state, &id, &run, &slot, provider.as_ref())) => {
+        result = tokio::time::timeout(TURN_TIMEOUT, complete_turn(&state, &id, &run, &slot, provider.as_deref())) => {
             match result {
                 Ok(Ok(outcome)) => outcome,
                 Ok(Err(message)) => Outcome::Error { message },
@@ -462,14 +471,23 @@ async fn run_turn(
         .filter(|task| task.result.is_none())
         .map(|task| task.task_id)
     {
+        run.cancel.cancel();
+        let child_state = state.clone();
+        let parent_id = id.clone();
+        state.local_chats.runtime.spawn(async move {
+            delegation::cancel_child(&child_state, &parent_id, &task_id.to_string()).await;
+        });
+        let result = if matches!(outcome, Outcome::Cancelled) {
+            DelegationResult {
+                status: DelegationStatus::Cancelled,
+                content: "The chat cancelled the delegated task.".into(),
+            }
+        } else {
+            delegation::unavailable("The chat stopped waiting for the Actor result.")
+        };
         let change = chat
             .transcript
-            .finish_delegation(
-                &id,
-                run.id.clone(),
-                task_id,
-                delegation::unavailable("The chat stopped waiting for the Actor result."),
-            )
+            .finish_delegation(&id, run.id.clone(), task_id, result)
             .expect("matching unfinished delegation");
         chat.pending.push_back(Arc::new(change));
     }
@@ -488,7 +506,7 @@ async fn complete_turn(
     id: &str,
     run: &LiveRun,
     slot: &Arc<Slot>,
-    provider: &dyn LLMProvider,
+    provider: Option<&dyn LLMProvider>,
 ) -> Result<Outcome, String> {
     let chat = slot.get().expect("initialized chat");
     let (mut ir, target, reasoning_effort, birth, existing) = {
@@ -528,6 +546,9 @@ async fn complete_turn(
         request_purpose: Some("local_chat".into()),
         ..Default::default()
     };
+    let limits = state
+        .agent
+        .configured_chat_model_ceilings(&*state.config.read().await, &target.model);
     let (task, assignment) = if let Some(task) = existing {
         (task, None)
     } else {
@@ -535,11 +556,12 @@ async fn complete_turn(
         first_options.parallel_tool_calls = Some(false);
         let first = generate(
             run,
-            provider,
+            provider.ok_or("The saved local chat model is unavailable")?,
             &ir,
             &target.model,
             &first_options,
             &[delegation::tool()],
+            limits,
         )
         .await?;
         let Some(call) = first.call else {
@@ -589,7 +611,9 @@ async fn complete_turn(
     let result = match task.result {
         Some(result) => result,
         None => {
-            let result = delegation::resolve(state, id, birth, &target, &task, assignment).await;
+            let result =
+                delegation::resolve(state, id, birth, &target, &task, assignment, &run.cancel)
+                    .await;
             let mut chat = chat.lock();
             let change = chat
                 .transcript
@@ -617,7 +641,8 @@ async fn complete_turn(
             matches!(result.status, DelegationStatus::Completed),
         ),
     ]);
-    let last = generate(run, provider, &ir, &target.model, &options, &[]).await?;
+    let provider = provider.ok_or("The saved local chat model is unavailable")?;
+    let last = generate(run, provider, &ir, &target.model, &options, &[], limits).await?;
     let mut usage = task.usage;
     usage.add_assign(last.usage);
     Ok(completed(run, offset, reasoning_offset, usage))
@@ -649,6 +674,27 @@ struct Generation {
     reasoning_signature: Option<String>,
 }
 
+fn configured_output_limit(
+    ir: &PromptIR,
+    limits: Option<(u32, u32)>,
+) -> Result<Option<u32>, String> {
+    let Some((context, output)) = limits else {
+        return Ok(None);
+    };
+    let counter = TiktokenTokenCounter::default();
+    let input = ir
+        .segments
+        .iter()
+        .fold(counter.count_text(&ir.system_text), |total, segment| {
+            total.saturating_add(counter.count_messages(&segment.messages))
+        });
+    let available = context.saturating_sub(input).min(output);
+    if available == 0 {
+        return Err("The chat exceeds the configured model context".into());
+    }
+    Ok(Some(available))
+}
+
 async fn generate(
     run: &LiveRun,
     provider: &dyn LLMProvider,
@@ -656,9 +702,11 @@ async fn generate(
     model: &str,
     options: &LLMRequestOptions,
     tools: &[ToolSchema],
+    limits: Option<(u32, u32)>,
 ) -> Result<Generation, String> {
+    let max_output = configured_output_limit(ir, limits)?;
     let mut chunks = provider
-        .chat_stream_ir(ir, tools, None, model, Some(options))
+        .chat_stream_ir(ir, tools, max_output, model, Some(options))
         .await
         .map_err(|error| error.to_string())?;
     let (text_offset, mut output_bytes) = {

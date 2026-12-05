@@ -151,6 +151,8 @@ pub struct SessionSummary {
     /// Present on detail reads when the Host can retarget this conversation between requests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_model_selection: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat_transport: Option<&'static str>,
     #[serde(default)]
     pub project_id: Option<bamboo_domain::ProjectId>,
     pub category: Option<String>,
@@ -327,6 +329,10 @@ impl SessionSummary {
             execution_compatibility: None,
             resume_interrupted: None,
             live_model_selection: None,
+            chat_transport: entry
+                .rel_path
+                .starts_with("local-chats/")
+                .then_some("local-jsonl"),
             project_id,
             category: entry
                 .category
@@ -918,6 +924,7 @@ mod tests {
             execution_compatibility: None,
             resume_interrupted: None,
             live_model_selection: None,
+            chat_transport: None,
             id: "test-id".to_string(),
             project_id: Some("project-1".parse().unwrap()),
             category: Some("Support".into()),
@@ -985,6 +992,7 @@ mod tests {
             execution_compatibility: None,
             resume_interrupted: None,
             live_model_selection: None,
+            chat_transport: None,
             id: "session-123".to_string(),
             project_id: Some("project-1".parse().unwrap()),
             category: None,
@@ -1139,6 +1147,7 @@ mod tests {
             execution_compatibility: None,
             resume_interrupted: None,
             live_model_selection: None,
+            chat_transport: None,
             id: "test".to_string(),
             project_id: None,
             category: None,

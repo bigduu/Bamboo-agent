@@ -105,6 +105,7 @@ async fn local_chat_starts_streams_and_accepts_followups_while_disk_is_locked() 
                 "api_key":"fixture","base_url":format!("http://127.0.0.1:{upstream_port}/v1"),
                 "model":"gpt-4.1-mini","runtime_models":["gpt-4.1-mini"]}},
             "defaults":{"chat":{"provider":"openai","model":"gpt-4.1-mini"}},
+            "model_limits":[{"model_pattern":"gpt-4.1-mini","max_context_tokens":16384,"max_output_tokens":512}],
             "features":{"provider_model_ref":true,"chat_ultra_by_default":false}
         })
         .to_string(),
@@ -155,12 +156,13 @@ async fn local_chat_starts_streams_and_accepts_followups_while_disk_is_locked() 
         }
         .to_string();
         let request = json!({
-            "session_id":(turn > 1).then_some(&id), "message_id":message_id, "message":format!("question-{turn}"),
+            "session_id":(turn > 1).then_some(&id), "message":format!("question-{turn}"),
             "model_ref":{"provider":"openai","model":"gpt-4.1-mini"}
         });
         let send = || {
             http.post(chat)
                 .header("Bamboo-Chat-Mode", "local-jsonl")
+                .header("Bamboo-Chat-Message-Id", &message_id)
                 .json(&request)
                 .send()
         };
@@ -305,6 +307,9 @@ async fn local_chat_starts_streams_and_accepts_followups_while_disk_is_locked() 
     assert!(last_run.progress.borrow().committed);
     let requests = captured.lock().unwrap();
     assert_eq!(requests.len(), 2);
+    assert!(requests
+        .iter()
+        .all(|request| request["max_completion_tokens"] == 512 || request["max_tokens"] == 512));
     assert!(requests[1]["messages"]
         .as_array()
         .unwrap()
