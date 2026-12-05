@@ -107,6 +107,7 @@ pub async fn list_sessions(
             .chain([
                 "session_compaction_status",
                 crate::handlers::agent::side_chat::FEATURE,
+                crate::discussions::FEATURE,
                 "work_session_binding",
             ])
             .collect(),

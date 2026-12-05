@@ -29,10 +29,18 @@ const INVALID_TOOL_NAME_MESSAGE: &str = "Invalid tool name. Use the exact functi
 /// irrecoverable. An explicitly empty input or object remains valid.
 pub(super) fn executable_arguments(arguments: &str) -> Option<(serde_json::Value, Option<String>)> {
     let (value, warning) = bamboo_agent_core::tools::parse_tool_args_best_effort(arguments);
-    if warning.is_some() && value.as_object().is_some_and(serde_json::Map::is_empty) {
-        return None;
-    }
-    Some((value, warning))
+    parsed_arguments_are_executable(&value, warning.is_some()).then_some((value, warning))
+}
+
+/// Check provider arguments before persisting the callable tool batch.
+pub(super) fn streamed_arguments_are_executable(arguments: &str) -> bool {
+    let (value, warning) =
+        bamboo_agent_core::tools::parse_streamed_tool_args_best_effort(arguments);
+    parsed_arguments_are_executable(&value, warning.is_some())
+}
+
+fn parsed_arguments_are_executable(value: &serde_json::Value, repair_needed: bool) -> bool {
+    !repair_needed || !value.as_object().is_some_and(serde_json::Map::is_empty)
 }
 
 pub(super) fn invalid_arguments_message(tool_name: &str) -> String {
@@ -156,6 +164,19 @@ struct SingleToolExecutionControl {
     stop_round: bool,
 }
 
+fn checkpointed_argument_failure(
+    failed_arguments: &HashSet<String>,
+    tool_call: &ToolCall,
+) -> Option<per_call::ToolExecutionOutcome> {
+    failed_arguments
+        .contains(&tool_call.function.arguments)
+        .then(|| {
+            per_call::ToolExecutionOutcome::rejected_before_dispatch(invalid_arguments_message(
+                &tool_call.function.name,
+            ))
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_and_apply_single_tool_call(
     vision_support: bool,
@@ -275,7 +296,9 @@ async fn execute_and_apply_single_tool_call(
             &bamboo_tools::tools::bash_runtime::uncollected_polled_shells_for_session(session_id),
         );
     }
-    let suppressed = quiet_tracking_active
+    let checkpointed_failure =
+        checkpointed_argument_failure(&state.checkpointed_failed_arguments, tool_call);
+    let suppressed = (checkpointed_failure.is_none() && quiet_tracking_active)
         .then(|| {
             policy_guard
                 .quiet_polls
@@ -289,6 +312,9 @@ async fn execute_and_apply_single_tool_call(
         reserved_calls,
         admitted_execution_name.as_deref(),
     ) {
+        Ok(()) if checkpointed_failure.is_some() => {
+            checkpointed_failure.expect("checked argument failure")
+        }
         Ok(()) if suppressed.is_some() => per_call::ToolExecutionOutcome {
             output_cap: None,
             permission_replay_origin: None,
@@ -950,11 +976,17 @@ async fn execute_round_tool_calls_inner(
                 .map(|budget| budget.max_tool_output_tokens);
             let tool_starts: Vec<_> = batch.iter().map(|_| AtomicBool::new(false)).collect();
             let calls_with_start = batch.iter().zip(&tool_starts);
+            let failed_arguments = &state.checkpointed_failed_arguments;
             let outcomes = bamboo_infrastructure::telemetry::with_timeout(
                 batch_timeout,
                 join_all(calls_with_start.map(|(tool_call, started)| {
                     let timeout = per_tool_timeout;
                     async move {
+                        if let Some(failure) =
+                            checkpointed_argument_failure(failed_arguments, tool_call)
+                        {
+                            return Ok(failure);
+                        }
                         bamboo_infrastructure::telemetry::with_timeout(
                             timeout,
                             per_call::execute_model_requested_tool_call_only(
@@ -1017,6 +1049,11 @@ async fn execute_round_tool_calls_inner(
                 batch
                     .iter()
                     .map(|batch_call| {
+                        if let Some(failure) =
+                            checkpointed_argument_failure(failed_arguments, batch_call)
+                        {
+                            return Ok(failure);
+                        }
                         Ok(per_call::ToolExecutionOutcome {
                             output_cap: None,
                             permission_replay_origin: None,
@@ -3296,6 +3333,16 @@ mod tests {
             named_call("cap-a", "cap_probe"),
             named_call("cap-b", "cap_probe"),
         ];
+        cap_fixture_round_with_calls(session, concrete, config, &calls, Default::default()).await
+    }
+
+    async fn cap_fixture_round_with_calls(
+        session: &mut Session,
+        concrete: Arc<CapRecordingExecutor>,
+        config: crate::runtime::config::AgentLoopConfig,
+        calls: &[ToolCall],
+        failed_arguments: std::collections::HashSet<String>,
+    ) -> Vec<AgentEvent> {
         let tools: Arc<dyn ToolExecutor> = concrete;
         let schemas = tools.list_tools();
         let callable = legacy_effective_callable_set(&schemas);
@@ -3314,17 +3361,20 @@ mod tests {
             llm: &llm,
             tools: &tools,
         };
-        let result = execute_round_tool_calls(RoundToolExecution {
-            tool_calls: &calls,
-            frame: &frame,
-            session,
-            runtime_state: &mut AgentRuntimeState::new(&sid),
-            policy_guard: &mut super::ToolPolicyGuard::default(),
-            task_context: &mut None,
-            compression_model_name: None,
-            tool_schemas: &schemas,
-            effective_callable_set: &callable,
-        })
+        let result = super::execute_checkpointed_tool_calls(
+            RoundToolExecution {
+                tool_calls: calls,
+                frame: &frame,
+                session,
+                runtime_state: &mut AgentRuntimeState::new(&sid),
+                policy_guard: &mut super::ToolPolicyGuard::default(),
+                task_context: &mut None,
+                compression_model_name: None,
+                tool_schemas: &schemas,
+                effective_callable_set: &callable,
+            },
+            failed_arguments,
+        )
         .await
         .unwrap();
         assert!(!result.awaiting_clarification);
@@ -3569,6 +3619,54 @@ mod tests {
             seen.sort_by(|a, b| a.0.cmp(&b.0));
             assert_eq!(seen, vec![("cap-a".into(), cap), ("cap-b".into(), cap)]);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn parallel_batch_timeout_keeps_checkpointed_argument_failure() {
+        let mut session = Session::new("checkpointed-failure-timeout", "model");
+        let executor = cap_executor(true, true);
+        let config = crate::runtime::config::AgentLoopConfig {
+            per_tool_timeout_secs: 10,
+            parallel_batch_timeout_secs: 1,
+            ..Default::default()
+        };
+        let mut invalid_call = named_call("cap-a", "cap_probe");
+        invalid_call.function.arguments = r#"{"text":"truncated value"#.into();
+        let failed_arguments =
+            std::collections::HashSet::from([invalid_call.function.arguments.clone()]);
+        let calls = [invalid_call, named_call("cap-b", "cap_probe")];
+        let events = cap_fixture_round_with_calls(
+            &mut session,
+            executor.clone(),
+            config,
+            &calls,
+            failed_arguments,
+        )
+        .await;
+
+        assert_eq!(*executor.seen.lock().unwrap(), [("cap-b".into(), None)]);
+        assert!(!events.iter().any(
+            |event| matches!(event, AgentEvent::ToolStart { tool_call_id, .. } if tool_call_id == "cap-a")
+        ));
+        let errors: HashMap<_, _> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::ToolError {
+                    tool_call_id,
+                    error,
+                } => Some((tool_call_id.as_str(), error)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            errors["cap-a"],
+            &super::invalid_arguments_message("cap_probe")
+        );
+        assert!(errors["cap-b"].contains("Parallel batch timed out"));
+        assert!(!session
+            .messages
+            .iter()
+            .any(|message| message.tool_call_id.as_deref() == Some("cap-a")));
     }
 
     #[tokio::test(start_paused = true)]

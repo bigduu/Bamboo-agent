@@ -189,6 +189,13 @@ async fn responses_replays_the_clean_checkpoint_after_an_irrecoverable_call() {
 
 #[tokio::test]
 async fn normal_tool_checkpoint_preserves_failure_and_executes_only_usable_siblings() {
+    let incomplete_string = |length: usize| {
+        let prefix = r#"{"path":"fixture","reasoning":""#;
+        format!("{prefix}{}", "x".repeat(length - prefix.len()))
+    };
+    let truncated_776 = incomplete_string(776);
+    let truncated_814 = incomplete_string(814);
+    let complete_long = json!({"path": "complete".repeat(110)}).to_string();
     for (case, inputs, valid, rejected) in [
         ("malformed", vec![("broken", "{")], vec![], true),
         (
@@ -199,6 +206,21 @@ async fn normal_tool_checkpoint_preserves_failure_and_executes_only_usable_sibli
                 ("complete", r#"{"path":"fixture"}"#),
             ],
             vec!["zero", "complete"],
+            true,
+        ),
+        (
+            "truncated_string",
+            vec![("broken", truncated_776.as_str())],
+            vec![],
+            true,
+        ),
+        (
+            "mixed_long",
+            vec![
+                ("broken", truncated_814.as_str()),
+                ("complete_long", complete_long.as_str()),
+            ],
+            vec!["complete_long"],
             true,
         ),
         (
@@ -226,9 +248,11 @@ async fn normal_tool_checkpoint_preserves_failure_and_executes_only_usable_sibli
         let mut events =
             vec![json!({"type":"message_start","message":{"usage":{"input_tokens":31}}})];
         for (index, (id, args)) in inputs.iter().enumerate() {
+            let (first, rest) = args.split_at(args.floor_char_boundary(args.len() / 2));
             events.extend([
                 json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":id,"name":"Read","input":{}}}),
-                json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":args}}),
+                json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":first}}),
+                json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":rest}}),
                 json!({"type":"content_block_stop","index":index}),
             ]);
         }
@@ -307,6 +331,16 @@ async fn normal_tool_checkpoint_preserves_failure_and_executes_only_usable_sibli
             .unwrap()
             .unwrap();
         assert_checkpoint(&cold, rejected, &valid);
+        if case == "mixed_long" {
+            let call = cold
+                .messages
+                .iter()
+                .filter_map(|message| message.tool_calls.as_ref())
+                .flatten()
+                .find(|call| call.id == "complete_long")
+                .expect("complete sibling is present in the cold checkpoint");
+            assert_eq!(call.function.arguments, complete_long);
+        }
         if rejected {
             assert_summary_retains_retry_context(&cold);
         }

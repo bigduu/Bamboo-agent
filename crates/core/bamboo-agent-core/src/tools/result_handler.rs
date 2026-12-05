@@ -129,7 +129,7 @@ fn preview_for_log(value: &str, max_chars: usize) -> String {
     preview.replace('\n', "\\n").replace('\r', "\\r")
 }
 
-fn attempt_repair_truncated_json(arguments: &str) -> Option<String> {
+fn attempt_repair_truncated_json(arguments: &str, close_open_strings: bool) -> Option<String> {
     let args_raw = arguments.trim();
     if args_raw.is_empty() {
         return None;
@@ -171,7 +171,7 @@ fn attempt_repair_truncated_json(arguments: &str) -> Option<String> {
         }
     }
 
-    if !in_string && stack.is_empty() {
+    if (in_string && !close_open_strings) || (!in_string && stack.is_empty()) {
         return None;
     }
 
@@ -194,6 +194,21 @@ fn attempt_repair_truncated_json(arguments: &str) -> Option<String> {
 /// 2) attempt repair for truncated/incomplete JSON
 /// 3) fallback to empty object to keep the session alive
 pub fn parse_tool_args_best_effort(arguments: &str) -> (serde_json::Value, Option<String>) {
+    parse_tool_args_with_repair(arguments, true)
+}
+
+/// Repair missing container delimiters in a completed provider tool call.
+/// An unterminated string can be missing part of its value.
+pub fn parse_streamed_tool_args_best_effort(
+    arguments: &str,
+) -> (serde_json::Value, Option<String>) {
+    parse_tool_args_with_repair(arguments, false)
+}
+
+fn parse_tool_args_with_repair(
+    arguments: &str,
+    close_open_strings: bool,
+) -> (serde_json::Value, Option<String>) {
     let args_raw = arguments.trim();
     if args_raw.is_empty() {
         return (serde_json::json!({}), None);
@@ -202,7 +217,8 @@ pub fn parse_tool_args_best_effort(arguments: &str) -> (serde_json::Value, Optio
     match serde_json::from_str::<serde_json::Value>(args_raw) {
         Ok(parsed) => (parsed, None),
         Err(primary_error) => {
-            if let Some(repaired_json) = attempt_repair_truncated_json(args_raw) {
+            if let Some(repaired_json) = attempt_repair_truncated_json(args_raw, close_open_strings)
+            {
                 match serde_json::from_str::<serde_json::Value>(&repaired_json) {
                     Ok(parsed) => {
                         let warning = format!(

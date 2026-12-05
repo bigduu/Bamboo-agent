@@ -113,6 +113,7 @@ pub(crate) mod codex_run_tokens;
 pub mod config;
 pub mod config_manager;
 pub mod connect;
+mod discussions;
 pub mod error;
 pub mod events;
 pub mod handlers;

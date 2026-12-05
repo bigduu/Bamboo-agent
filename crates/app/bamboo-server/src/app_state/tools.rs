@@ -58,6 +58,7 @@ pub(super) fn build_base_tools(
     diagnostics: Arc<crate::tools::diagnostics::DiagnosticsSource>,
     workspace_scope_guard: Arc<dyn bamboo_server_tools::project_tools::WorkspaceScopeGuard>,
     workspace_handoff_hook: Arc<dyn bamboo_server_tools::project_tools::WorkspaceHandoffHook>,
+    discussions: crate::discussions::Discussions,
 ) -> (
     Arc<dyn ToolExecutor>,
     Arc<dyn bamboo_engine::external_agents::runtime::NativeToolCeilingSource>,
@@ -228,6 +229,10 @@ pub(super) fn build_base_tools(
             coordination: Some(coordination_tool),
         },
     );
+    let base: Arc<dyn ToolExecutor> = Arc::new(crate::tools::OverlayToolExecutor::new(
+        base,
+        Arc::new(crate::discussions::DiscussionTool(discussions)),
+    ));
     let ceiling = Arc::new(HostNativeToolCeiling {
         builtin: builtin_executor.clone(),
         base: base.clone(),
