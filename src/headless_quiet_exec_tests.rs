@@ -211,6 +211,7 @@ async fn run_exec_wait(mode: WaitMode, should_time_out: bool, exit_code: u8) {
             skill_mode: None,
             provider: None,
             timeout_secs: should_time_out.then_some(CLI_TIMEOUT_SECS),
+            artifacts_dir: None,
         },
         state,
     );
