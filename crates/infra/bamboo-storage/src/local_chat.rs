@@ -1,5 +1,5 @@
-//! Canonical append-only transcript for ordinary local text chat. The SQLite
-//! list projection can be discarded and rebuilt from the complete log records.
+//! Canonical append-only transcript for ordinary local text chat. SQLite
+//! projections can be discarded and rebuilt from the complete log records.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -21,6 +21,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::SessionIndexEntry;
+
+mod search;
+pub use search::MessageSearchHit;
 
 const PREFIX: &str = "local-chat-";
 const FORMAT_VERSION: u8 = 1;
@@ -397,7 +400,10 @@ impl Transcript {
                     // The final record contains only the text generated after
                     // the tool call. Expose one assembled reply to readers.
                     if let Some(task) = &turn.delegation {
-                        assistant.content.insert_str(0, &task.request.content);
+                        if !task.request.content.is_empty() {
+                            assistant.content =
+                                assembled_reply_content(&task.request.content, &assistant.content);
+                        }
                         if let Some(prefix) = &task.request.reasoning {
                             assistant
                                 .reasoning
@@ -552,6 +558,7 @@ impl Writer {
             .lock()
             .unwrap()
             .insert(self.id.clone(), (self.position.len, entry.clone()));
+        self.store.mark_search_dirty(&self.id);
         Ok(())
     }
 }
@@ -560,6 +567,7 @@ impl Writer {
 pub struct Store {
     directory: PathBuf,
     pending: Arc<Mutex<HashMap<String, (u64, SessionIndexEntry)>>>,
+    search_pending: Arc<Mutex<search::PendingSearch>>,
 }
 
 impl Store {
@@ -567,6 +575,7 @@ impl Store {
         Self {
             directory: home.join("local-chats"),
             pending: Arc::new(Mutex::new(HashMap::new())),
+            search_pending: Arc::new(Mutex::new(search::PendingSearch::default())),
         }
     }
 
@@ -665,13 +674,17 @@ impl Store {
         let _ownership = self.lock(id)?;
         fs::remove_file(path)?;
         self.pending.lock().unwrap().remove(id);
+        self.mark_search_dirty(id);
         sync_dir(&self.directory)?;
         if let Ok(db) = Connection::open_with_flags(
             self.directory.join("index.sqlite3"),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
         ) {
-            if let Err(error) = db.execute("DELETE FROM chat_list WHERE id = ?1", [id]) {
-                tracing::warn!(%id, %error, "Could not discard the deleted local chat list entry");
+            let cleanup = db
+                .busy_timeout(std::time::Duration::ZERO)
+                .and_then(|()| db.execute("DELETE FROM chat_list WHERE id = ?1", [id]));
+            if let Err(error) = cleanup {
+                tracing::debug!(%id, %error, "Deferred the deleted local chat list entry cleanup");
             }
         }
         Ok(())
@@ -822,6 +835,10 @@ fn log_id(name: &str) -> Option<&str> {
         .filter(|id| is_local_chat_id(id))
 }
 
+fn assembled_reply_content(before_delegation: &str, final_reply: &str) -> String {
+    [before_delegation, final_reply].concat()
+}
+
 fn read_log(source: impl io::Read) -> io::Result<Transcript> {
     let mut reader = BufReader::new(source);
     let mut transcript = Transcript::default();
@@ -860,7 +877,7 @@ fn sync_dir(_directory: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
 
-    fn input(text: &str) -> Input {
+    pub(super) fn input(text: &str) -> Input {
         Input {
             user: Message::user(text),
             receipt_digest: bamboo_domain::sha256_hex(text.as_bytes()),
@@ -871,11 +888,232 @@ mod tests {
         }
     }
 
-    fn completed(text: &str) -> Outcome {
+    pub(super) fn completed(text: &str) -> Outcome {
         Outcome::Completed {
             assistant: Box::new(Message::assistant(text, None)),
             usage: TokenUsage::default(),
         }
+    }
+
+    #[test]
+    fn search_indexes_visible_records_and_appends_from_the_last_checkpoint() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Store::new(home.path());
+        let user = input("我在整理会话搜索的文档");
+        let id = session_id(Uuid::parse_str(&user.user.id).unwrap());
+        let user_id = user.user.id.clone();
+        let mut transcript = Transcript::default();
+        let mut writer = store.open_writer(&id, transcript.position()).unwrap();
+        writer
+            .append(&transcript.accept(&id, user).unwrap())
+            .unwrap();
+        drop(writer);
+        store.flush_search_index().unwrap();
+
+        let hits = store.search_messages("会话搜索", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session_id, id);
+        assert_eq!(hits[0].message_id, user_id);
+        assert_eq!(hits[0].role, Role::User);
+        assert!(!hits[0].content_preview.is_empty());
+        assert_eq!(
+            store.search_messages("话", 10).unwrap()[0].message_id,
+            user_id
+        );
+
+        // Fail if incremental repair tries to insert the original record again.
+        store
+            .index_connection()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER reject_replayed_search_row BEFORE INSERT ON chat_search_source
+             WHEN NEW.byte_offset = 0 BEGIN SELECT RAISE(ABORT, 'original record replayed'); END;",
+            )
+            .unwrap();
+        let mut transcript = store.load(&id).unwrap();
+        let mut writer = store.open_writer(&id, transcript.position()).unwrap();
+        let reply = completed("The exact orchard answer");
+        let Outcome::Completed { assistant, .. } = &reply else {
+            unreachable!()
+        };
+        let reply_id = assistant.id.clone();
+        let staged = transcript.finish(&id, user_id, reply).unwrap();
+        assert!(store.search_messages("orchard", 10).unwrap().is_empty());
+        writer.append(&staged).unwrap();
+        let mut hidden = input("concealed operating note");
+        hidden.user.metadata = Some(serde_json::json!({"hidden_from_ui": true}));
+        writer
+            .append(&transcript.accept(&id, hidden).unwrap())
+            .unwrap();
+        drop(writer);
+        store.flush_search_index().unwrap();
+        let hits = store.search_messages("orchard", 1).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].message_id, reply_id);
+        assert_eq!(hits[0].role, Role::Assistant);
+        assert_eq!(
+            store.search_messages("ch", 10).unwrap()[0].message_id,
+            reply_id
+        );
+        assert!(store.search_messages("concealed", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn search_uses_the_complete_visible_reply_after_delegation_commits() {
+        use bamboo_domain::session::{FunctionCall, ToolCall};
+
+        let home = tempfile::tempdir().unwrap();
+        let store = Store::new(home.path());
+        let user = input("A task the user asked to delegate");
+        let user_id = user.user.id.clone();
+        let id = session_id(Uuid::parse_str(&user_id).unwrap());
+        let task_id = Uuid::new_v4();
+        let mut transcript = Transcript::default();
+        let mut writer = store.open_writer(&id, transcript.position()).unwrap();
+        writer
+            .append(&transcript.accept(&id, user).unwrap())
+            .unwrap();
+        let request = Message::assistant(
+            "The silver ",
+            Some(vec![ToolCall {
+                id: "delegate-result".into(),
+                tool_type: "function".into(),
+                function: FunctionCall {
+                    name: "SubAgent".into(),
+                    arguments: "{}".into(),
+                },
+            }]),
+        );
+        writer
+            .append(
+                &transcript
+                    .request_delegation(
+                        &id,
+                        user_id.clone(),
+                        task_id,
+                        request,
+                        TokenUsage::default(),
+                    )
+                    .unwrap(),
+            )
+            .unwrap();
+        drop(writer);
+        store.flush_search_index().unwrap();
+        assert!(store.search_messages("silver", 10).unwrap().is_empty());
+
+        let reopened = Store::new(home.path());
+        let mut transcript = reopened.load(&id).unwrap();
+        let mut writer = reopened.open_writer(&id, transcript.position()).unwrap();
+        writer
+            .append(
+                &transcript
+                    .finish_delegation(
+                        &id,
+                        user_id.clone(),
+                        task_id,
+                        DelegationResult {
+                            status: DelegationStatus::Completed,
+                            content: "internal submarine telemetry".into(),
+                        },
+                    )
+                    .unwrap(),
+            )
+            .unwrap();
+        let reply = completed("compass is ready");
+        let Outcome::Completed { assistant, .. } = &reply else {
+            unreachable!()
+        };
+        let reply_id = assistant.id.clone();
+        writer
+            .append(&transcript.finish(&id, user_id, reply).unwrap())
+            .unwrap();
+        drop(writer);
+        reopened.flush_search_index().unwrap();
+
+        let hits = reopened.search_messages("silver compass", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].message_id, reply_id);
+        assert_eq!(hits[0].content_preview, "The silver compass is ready");
+        assert_eq!(
+            reopened.search_messages("silver", 10).unwrap()[0].message_id,
+            reply_id
+        );
+        assert!(reopened
+            .search_messages("submarine", 10)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn search_rebuilds_from_old_journals_and_ignores_incomplete_and_deleted_records() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Store::new(home.path());
+        let user = input("searchable historical record");
+        let id = session_id(Uuid::parse_str(&user.user.id).unwrap());
+        let user_id = user.user.id.clone();
+        let mut transcript = Transcript::default();
+        let mut writer = store.open_writer(&id, transcript.position()).unwrap();
+        writer
+            .append(&transcript.accept(&id, user).unwrap())
+            .unwrap();
+        drop(writer);
+        let path = store.path(&id).unwrap();
+        OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(br#"{"version":1,"seq":2,"type":"unfinished marker""#)
+            .unwrap();
+        let original = fs::read(&path).unwrap();
+        let reopened = Store::new(home.path());
+        reopened
+            .queue_search_backfill(&HashSet::from([id.clone()]))
+            .unwrap();
+        reopened.flush_search_index().unwrap();
+        assert_eq!(
+            reopened.search_messages("historical", 10).unwrap()[0].message_id,
+            user_id
+        );
+        assert!(reopened
+            .search_messages("unfinished", 10)
+            .unwrap()
+            .is_empty());
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        reopened.delete(&id).unwrap();
+        // Readback rejects a stale index row before the background deletion.
+        assert!(reopened
+            .search_messages("historical", 10)
+            .unwrap()
+            .is_empty());
+        let mut user = input("replacement journal only");
+        user.user.id = user_id;
+        let mut transcript = Transcript::default();
+        let mut writer = reopened.open_writer(&id, transcript.position()).unwrap();
+        writer
+            .append(&transcript.accept(&id, user).unwrap())
+            .unwrap();
+        drop(writer);
+        assert!(reopened
+            .search_messages("historical", 10)
+            .unwrap()
+            .is_empty());
+        reopened.flush_search_index().unwrap();
+        assert_eq!(
+            reopened.search_messages("replacement", 10).unwrap()[0].session_id,
+            id
+        );
+
+        fs::remove_file(reopened.directory.join("index.sqlite3")).unwrap();
+        let rebuilt = Store::new(home.path());
+        rebuilt
+            .queue_search_backfill(&HashSet::from([id.clone()]))
+            .unwrap();
+        rebuilt.flush_search_index().unwrap();
+        assert_eq!(
+            rebuilt.search_messages("replacement", 10).unwrap()[0].session_id,
+            id
+        );
     }
 
     #[test]

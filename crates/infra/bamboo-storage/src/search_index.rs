@@ -46,6 +46,11 @@ fn open_db(db_path: &Path) -> std::io::Result<Connection> {
         .map_err(|e| to_io_error(format!("sqlite busy_timeout failed: {e}")))?;
     conn.pragma_update(None, "synchronous", "NORMAL")
         .map_err(|e| to_io_error(format!("sqlite pragma synchronous failed: {e}")))?;
+    register_message_matcher(&conn)?;
+    Ok(conn)
+}
+
+pub(super) fn register_message_matcher(conn: &Connection) -> std::io::Result<()> {
     conn.create_scalar_function(
         SESSION_MATCH_CLASS_FUNCTION,
         2,
@@ -56,8 +61,7 @@ fn open_db(db_path: &Path) -> std::io::Result<Connection> {
             Ok(session_content_match_class(&content, &query))
         },
     )
-    .map_err(|e| to_io_error(format!("sqlite register search matcher failed: {e}")))?;
-    Ok(conn)
+    .map_err(|e| to_io_error(format!("sqlite register search matcher failed: {e}")))
 }
 
 #[derive(Debug, Clone)]
@@ -942,6 +946,11 @@ pub fn session_message_content_matches(content: &str, query: &str) -> bool {
     session_content_match_class(content, query) > 0
 }
 
+pub(super) fn message_search_plan(query: &str) -> (Option<String>, bool) {
+    let plan = session_message_query_plan(query);
+    (plan.fts_query, plan.needs_literal_fallback)
+}
+
 /// Identify generated self-history call/result messages so derived current-
 /// Session reads can exclude self-reinforcing retrieval artifacts without
 /// treating them as conversation evidence.
@@ -1379,7 +1388,7 @@ fn read_compressed_cache_db(
     })
 }
 
-fn literal_excerpt(content: &str, query: &str, max_chars: usize) -> String {
+pub(super) fn literal_excerpt(content: &str, query: &str, max_chars: usize) -> String {
     let content_len = content.chars().count();
     if content_len <= max_chars {
         return content.to_string();
