@@ -5737,13 +5737,10 @@ impl LocalToolCollector {
             match message.role {
                 Role::Assistant => {
                     let accepts_turn_stats = index + 1 == suffix.len()
-                        && message.phase == Some(bamboo_domain::MessagePhase::FinalAnswer)
-                        && message.tool_calls.is_none()
-                        && completed_text == Some(message.content.as_str());
+                        && completed_text == Some(message.content.as_str())
+                        && message.has_only_final_reply_turn_stats();
                     if !pending.is_empty()
-                        || message.metadata.as_ref().is_some_and(|metadata| {
-                            !accepts_turn_stats || !valid_final_reply_turn_stats(metadata)
-                        })
+                        || (message.metadata.is_some() && !accepts_turn_stats)
                         || message.tool_call_id.is_some()
                         || message.tool_success.is_some()
                     {
@@ -5862,27 +5859,6 @@ impl LocalToolCollector {
         }
         Ok(suffix)
     }
-}
-
-fn valid_final_reply_turn_stats(metadata: &serde_json::Value) -> bool {
-    let Some(fields) = metadata.as_object().filter(|fields| fields.len() == 1) else {
-        return false;
-    };
-    let Some(stats) = fields
-        .get("turn_stats")
-        .and_then(serde_json::Value::as_object)
-        .filter(|stats| stats.len() == 2)
-    else {
-        return false;
-    };
-    stats
-        .get("completed_at")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|value| chrono::DateTime::parse_from_rfc3339(value).is_ok())
-        && stats
-            .get("total_tokens")
-            .and_then(serde_json::Value::as_u64)
-            .is_some()
 }
 
 async fn validate_local_tool_checkpoint(

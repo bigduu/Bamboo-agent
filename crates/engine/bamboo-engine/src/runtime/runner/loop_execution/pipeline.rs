@@ -3931,10 +3931,10 @@ fn record_turn_stats(session: &mut Session, reply_id: &str, round: &RoundRuntime
     let metadata = reply.metadata.get_or_insert_with(|| serde_json::json!({}));
     if let Some(metadata) = metadata.as_object_mut() {
         metadata.insert(
-            "turn_stats".to_string(),
-            serde_json::json!({
-                "completed_at": Utc::now(),
-                "total_tokens": run_tokens_used(round),
+            bamboo_domain::FinalReplyTurnStats::METADATA_KEY.to_string(),
+            serde_json::json!(bamboo_domain::FinalReplyTurnStats {
+                completed_at: Utc::now(),
+                total_tokens: run_tokens_used(round),
             }),
         );
     }
