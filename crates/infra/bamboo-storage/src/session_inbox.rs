@@ -4977,6 +4977,21 @@ impl SessionInboxPort for FileSessionInbox {
         .await
     }
 
+    async fn trigger_runtime_for_target(
+        &self,
+        envelope: &SessionMessageEnvelope,
+        target_created_at: chrono::DateTime<Utc>,
+    ) -> Result<SessionInboxReceipt, SessionInboxError> {
+        self.deliver_runtime_for_lifetime(
+            envelope,
+            target_created_at,
+            Some(SessionInboxActivationIntent::with_delivery(
+                SessionMessageDeliveryIntent::TriggerTurn,
+            )),
+        )
+        .await
+    }
+
     async fn deliver_paced_loop_for_run(
         &self,
         envelope: &SessionMessageEnvelope,
