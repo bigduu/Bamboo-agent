@@ -258,6 +258,11 @@ pub(crate) async fn try_send(
         };
         let reasoning_effort = req
             .reasoning_effort
+            .or_else(|| {
+                req.model_ref
+                    .as_ref()
+                    .and_then(|target| target.reasoning_effort)
+            })
             .or_else(|| previous.and_then(|input| input.reasoning_effort))
             .or(selected.target.reasoning_effort)
             .or_else(|| config.reasoning_effort_for_key(&selected.target.provider));
