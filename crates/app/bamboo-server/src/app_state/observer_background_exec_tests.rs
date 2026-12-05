@@ -2,6 +2,7 @@ use super::*;
 use bamboo_domain::{SessionMessageEnvelope, SupervisedRootOutcomeResult};
 
 pub(super) const INPUT: &str = "Verify the held background command and report its result.";
+const SNAPSHOT_SOURCE: &str = "subscription-background-snapshot-source";
 const SNAPSHOT_FAILURE: &str = "Keep the failed command's output available.";
 const SNAPSHOT_STOP: &str = "Keep the stopped command's output available.";
 const LIVE_OUTPUT: &str = "checking-build";
@@ -34,6 +35,49 @@ fn callback(message: &Message) -> Option<SessionMessageEnvelope> {
         .then(|| serde_json::from_value(marker.clone()).unwrap())
 }
 
+fn startup_failure(
+    probe: &Probe,
+    operation: &str,
+    result: &Message,
+    receipt: Option<&Value>,
+) -> LLMError {
+    let status = match receipt.and_then(|receipt| receipt["status"].as_str()) {
+        Some(status @ ("running" | "completed" | "failed" | "stopped" | "cancelled")) => {
+            Some(status)
+        }
+        Some(_) => Some("unknown"),
+        None => None,
+    };
+    let failure_kind = if result
+        .content
+        .contains(&format!("./{SCRIPT_NAME}: No such file or directory"))
+    {
+        Some("fixture_script_not_found")
+    } else if result.content.contains("No such file or directory") {
+        Some("not_found")
+    } else if result.content.contains("Permission denied") {
+        Some("permission_denied")
+    } else {
+        None
+    };
+    let script_exists = probe
+        .diagnostic_home
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|home| home.join("source-workspace").join(SCRIPT_NAME).is_file());
+    *probe.background_start_failure.lock().unwrap() = Some(json!({
+        "operation": operation,
+        "tool_success": result.tool_success,
+        "status": status,
+        "exit_code": receipt.and_then(|receipt| receipt["exit_code"].as_i64()),
+        "has_session_id": receipt.is_some_and(|receipt| receipt["session_id"].is_string()),
+        "failure_kind": failure_kind,
+        "fixture_script_exists": script_exists,
+    }));
+    LLMError::RequestFailed("fixture background command startup failed".to_owned())
+}
+
 pub(super) async fn stream(probe: &Probe, messages: &[Message]) -> Result<LLMStream, LLMError> {
     probe.source_calls.fetch_add(1, Ordering::SeqCst);
     let snapshot_failure = messages
@@ -42,6 +86,12 @@ pub(super) async fn stream(probe: &Probe, messages: &[Message]) -> Result<LLMStr
     let snapshot_stop = messages
         .iter()
         .any(|message| message.content.contains(SNAPSHOT_STOP));
+    let script_write = messages
+        .iter()
+        .find(|message| message.tool_call_id.as_deref() == Some(WRITE_SCRIPT));
+    if let Some(result) = script_write.filter(|result| result.tool_success != Some(true)) {
+        return Err(startup_failure(probe, "Write", result, None));
+    }
     assert!(messages
         .iter()
         .any(|message| { message.content.contains("Managed Session Delivery Summary") }));
@@ -89,9 +139,19 @@ pub(super) async fn stream(probe: &Probe, messages: &[Message]) -> Result<LLMStr
         .iter()
         .find(|message| message.tool_call_id.as_deref() == Some(COMMAND))
     {
-        let started: Value = serde_json::from_str(&result.content).unwrap();
-        let handle = started["session_id"].as_str().unwrap();
-        assert_eq!(started["status"], "running");
+        let started = serde_json::from_str::<Value>(&result.content).ok();
+        let handle = started
+            .as_ref()
+            .filter(|receipt| receipt["status"] == "running")
+            .and_then(|receipt| receipt["session_id"].as_str());
+        let Some(handle) = handle else {
+            return Err(startup_failure(
+                probe,
+                "exec_command",
+                result,
+                started.as_ref(),
+            ));
+        };
         assert!(!messages
             .iter()
             .any(|message| message.tool_call_id.as_deref() == Some(COMMAND_WAIT)));
@@ -110,11 +170,7 @@ pub(super) async fn stream(probe: &Probe, messages: &[Message]) -> Result<LLMStr
         let pid = home.join(PID_FILE).to_string_lossy().replace('\'', "'\\''");
         let wait =
             format!("printf '%s' \"$$\" > '{pid}'; while [ ! -f '{gate}' ]; do sleep 0.01; done");
-        if snapshot_failure
-            && !messages
-                .iter()
-                .any(|message| message.tool_call_id.as_deref() == Some(WRITE_SCRIPT))
-        {
+        if snapshot_failure && script_write.is_none() {
             LLMChunk::ToolCalls(vec![tool(
                 WRITE_SCRIPT.into(),
                 "Write",
@@ -148,26 +204,33 @@ pub(super) async fn stream(probe: &Probe, messages: &[Message]) -> Result<LLMStr
     ])))
 }
 
-async fn park_background_command(f: &Fixture, input: &str) -> (Value, String, String) {
-    let mut source = load(&f.state, ROOT_A).await;
+async fn park_background_command(
+    f: &Fixture,
+    source_id: &str,
+    input: &str,
+) -> (Value, String, String) {
+    let mut source = load(&f.state, source_id).await;
     source
         .agent_runtime_state
         .get_or_insert_with(Default::default)
         .set_permission_mode(SessionPermissionMode::Bypass);
     f.state.storage.save_session(&source).await.unwrap();
-    let target = managed_target(&f.state, &f.reference, ROOT_A).await;
+    let target = managed_target(&f.state, &f.reference, source_id).await;
     let admitted = invoke_managed_control(
         &f.state,
         &f.reference,
         "managed-background-exec",
-        json!({"action":"followup", "target_session_id":ROOT_A, "target_ref":target,
+        json!({"action":"followup", "target_session_id":source_id, "target_ref":target,
             "operation_id":"managed-background-exec", "message":input, "notify_on_material_event":true}),
     ).await;
     assert_eq!(admitted["notify_on_material_event"], true);
 
     let deadline = std::time::Instant::now() + WAIT;
     loop {
-        let source = load(&f.state, ROOT_A).await;
+        if let Some(failure) = f.probe.background_start_failure.lock().unwrap().take() {
+            panic!("native background command startup failed: {failure}");
+        }
+        let source = load(&f.state, source_id).await;
         assert!(source.pending_question.is_none());
         if let Some(fact) = source
             .runtime_metadata
@@ -193,10 +256,10 @@ async fn park_background_command(f: &Fixture, input: &str) -> (Value, String, St
     }
 }
 
-async fn pull_terminal_result(handle: &str) -> Value {
+async fn pull_terminal_result(source_id: &str, handle: &str) -> Value {
     let tools = bamboo_tools::BuiltinToolExecutor::new();
     let mut ctx = bamboo_agent_core::ToolCtx::none("snapshot-cursor-check");
-    ctx.session_id = Some(Arc::from(ROOT_A));
+    ctx.session_id = Some(Arc::from(source_id));
     let bamboo_agent_core::ToolOutcome::Completed(result) = tools
         .registry()
         .get("write_stdin")
@@ -213,11 +276,13 @@ async fn pull_terminal_result(handle: &str) -> Value {
 pub(in crate::app_state) async fn exercise_exact_background_snapshot() {
     use actix_web::{http::StatusCode, test, App};
 
-    let f = Fixture::new_with_native_source(true).await;
+    // The relative script uses a workspace keyed by Session ID in the process-wide registry.
+    // Give this fixture its own key when other Observer fixtures run in parallel.
+    let f = Fixture::new_for_source(SNAPSHOT_SOURCE, true, Arc::new(Probe::default())).await;
     let gate = ReleaseGate(f.home.path().join(RELEASE_FILE));
     let input = format!("{INPUT} {SNAPSHOT_FAILURE}");
-    let (_, run, handle) = park_background_command(&f, &input).await;
-    let birth = load(&f.state, ROOT_A).await.created_at;
+    let (_, run, handle) = park_background_command(&f, SNAPSHOT_SOURCE, &input).await;
+    let birth = load(&f.state, SNAPSHOT_SOURCE).await.created_at;
     let script_path = f.home.path().join("source-workspace").join(SCRIPT_NAME);
     let recorded_script = std::fs::read_to_string(&script_path).unwrap();
     std::fs::remove_file(script_path).unwrap();
@@ -240,7 +305,7 @@ pub(in crate::app_state) async fn exercise_exact_background_snapshot() {
     let history: Value = test::call_and_read_body_json(
         &app,
         test::TestRequest::get()
-            .uri(&format!("/api/v1/history/{ROOT_A}"))
+            .uri(&format!("/api/v1/history/{SNAPSHOT_SOURCE}"))
             .peer_addr(local.parse().unwrap())
             .to_request(),
     )
@@ -264,20 +329,25 @@ pub(in crate::app_state) async fn exercise_exact_background_snapshot() {
         .is_none());
     for (id, run_id, created_at) in [
         (ROOT_B, run.as_str(), birth),
-        (ROOT_A, "successor-run", birth),
-        (ROOT_A, run.as_str(), birth + chrono::Duration::seconds(1)),
+        (SNAPSHOT_SOURCE, "successor-run", birth),
+        (
+            SNAPSHOT_SOURCE,
+            run.as_str(),
+            birth + chrono::Duration::seconds(1),
+        ),
     ] {
         let response = test::call_service(&app, read(id, run_id, created_at, local)).await;
         assert_eq!(response.status(), StatusCode::GONE);
     }
-    let unauthorized = test::call_service(&app, read(ROOT_A, &run, birth, "192.0.2.1:8080")).await;
+    let unauthorized =
+        test::call_service(&app, read(SNAPSHOT_SOURCE, &run, birth, "192.0.2.1:8080")).await;
     assert!(matches!(
         unauthorized.status(),
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
     ));
 
     for _ in 0..2 {
-        let response = test::call_service(&app, read(ROOT_A, &run, birth, local)).await;
+        let response = test::call_service(&app, read(SNAPSHOT_SOURCE, &run, birth, local)).await;
         assert_eq!(response.status(), StatusCode::OK);
         let data: Value = test::read_body_json(response).await;
         let observation = &data["observation"];
@@ -294,7 +364,7 @@ pub(in crate::app_state) async fn exercise_exact_background_snapshot() {
     tokio::fs::write(&gate.0, b"release").await.unwrap();
     let deadline = std::time::Instant::now() + WAIT;
     loop {
-        let source = load(&f.state, ROOT_A).await;
+        let source = load(&f.state, SNAPSHOT_SOURCE).await;
         if source.last_run_status().as_deref() == Some("error")
             && source
                 .messages
@@ -311,7 +381,7 @@ pub(in crate::app_state) async fn exercise_exact_background_snapshot() {
     }
 
     let preview: Value =
-        test::call_and_read_body_json(&app, read(ROOT_A, &run, birth, local)).await;
+        test::call_and_read_body_json(&app, read(SNAPSHOT_SOURCE, &run, birth, local)).await;
     let observation = &preview["observation"];
     let output = observation["output"].as_str().unwrap();
     assert!(output.ends_with(FAILED_OUTPUT));
@@ -325,15 +395,19 @@ pub(in crate::app_state) async fn exercise_exact_background_snapshot() {
 
     // Evict the capture through the ordinary cursor. The exact Run must
     // still expose the same recent output and terminal diagnostics.
-    let pulled = pull_terminal_result(&handle).await;
+    let pulled = pull_terminal_result(SNAPSHOT_SOURCE, &handle).await;
     assert!(pulled["output"].as_str().unwrap().starts_with(EARLY_OUTPUT));
     assert!(pulled["output_omitted_bytes"].as_u64().unwrap() > 0);
     assert!(bamboo_tools::tools::exec_command::observe_background_exec(
-        ROOT_A, birth, &run, &handle
+        SNAPSHOT_SOURCE,
+        birth,
+        &run,
+        &handle
     )
     .await
     .is_none());
-    let data: Value = test::call_and_read_body_json(&app, read(ROOT_A, &run, birth, local)).await;
+    let data: Value =
+        test::call_and_read_body_json(&app, read(SNAPSHOT_SOURCE, &run, birth, local)).await;
     assert_eq!(data["observation"], *observation);
     assert_eq!(data["invocation"]["command"], SCRIPT_COMMAND);
     assert_eq!(data["invocation"]["script"]["content"], recorded_script);
@@ -346,7 +420,7 @@ pub(in crate::app_state) async fn exercise_exact_background_stop() {
     let f = Fixture::new_with_native_source(true).await;
     let _gate = ReleaseGate(f.home.path().join(RELEASE_FILE));
     let input = format!("{INPUT} {SNAPSHOT_STOP}");
-    let (admitted, run_id, handle) = park_background_command(&f, &input).await;
+    let (admitted, run_id, handle) = park_background_command(&f, ROOT_A, &input).await;
     settle_material_notices(&f).await;
     assert_eq!(
         f.probe.parent_calls.load(Ordering::SeqCst),
@@ -467,7 +541,7 @@ pub(in crate::app_state) async fn exercise_exact_background_stop() {
     assert_eq!(observation["output"], STOP_OUTPUT);
     assert!(observation["last_output_at"].is_string());
     assert!(observation["finished_at"].is_string());
-    pull_terminal_result(&handle).await;
+    pull_terminal_result(ROOT_A, &handle).await;
     assert!(bamboo_tools::tools::exec_command::observe_background_exec(
         ROOT_A,
         source.created_at,
@@ -533,7 +607,7 @@ pub(in crate::app_state) async fn exercise_exact_background_stop() {
 async fn worker_before_delivery() {
     let f = Fixture::new_with_native_source(true).await;
     let gate = ReleaseGate(f.home.path().join(RELEASE_FILE));
-    let (admitted, original_run, handle) = park_background_command(&f, INPUT).await;
+    let (admitted, original_run, handle) = park_background_command(&f, ROOT_A, INPUT).await;
     assert_eq!(
         bamboo_tools::tools::bash_runtime::get_shell(&handle)
             .unwrap()

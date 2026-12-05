@@ -82,6 +82,7 @@ struct Probe {
     parent_request_diagnostics: StdMutex<Vec<Value>>,
     diagnostic_home: StdMutex<Option<std::path::PathBuf>>,
     diagnostic_phase: StdMutex<&'static str>,
+    background_start_failure: StdMutex<Option<Value>>,
     observed: StdMutex<Vec<ObserverViewChange>>,
     observed_status: StdMutex<Vec<(ObserverViewChange, String)>>,
     hold_reader: AtomicBool,
@@ -638,6 +639,10 @@ impl Fixture {
     }
 
     async fn new_with_probe(native_source: bool, probe: Arc<Probe>) -> Self {
+        Self::new_for_source(ROOT_A, native_source, probe).await
+    }
+
+    async fn new_for_source(source_id: &str, native_source: bool, probe: Arc<Probe>) -> Self {
         // The named Agent catalog checks every path component, including the
         // macOS /var alias in the default temporary directory.
         let temporary_root = tempfile::env::temp_dir()
@@ -664,12 +669,12 @@ impl Fixture {
             .set_permission_mode(SessionPermissionMode::Bypass);
         state.storage.save_session(&parent).await.unwrap();
         let mut projects = BTreeSet::new();
-        for id in [ROOT_A, ROOT_B] {
+        for id in [source_id, ROOT_B] {
             let project = state.project_store.create(id, None).unwrap();
             projects.insert(project.id.clone());
             let mut target = Session::new(id, "never-source-model");
             target.set_project_id_meta(project.id.to_string());
-            if native_source && id == ROOT_A {
+            if native_source && id == source_id {
                 let workspace = home.path().join("source-workspace");
                 std::fs::create_dir(&workspace).unwrap();
                 target.model = SOURCE.into();
@@ -688,7 +693,7 @@ impl Fixture {
                 .configure_project_scope(&reference, 0, projects)
                 .await
                 .unwrap();
-            service.attach(&reference, 1, ROOT_A).await.unwrap();
+            service.attach(&reference, 1, source_id).await.unwrap();
             service.attach(&reference, 2, ROOT_B).await.unwrap();
         } else {
             // Synthetic per-tool permission for this isolated fixture. This is
@@ -706,7 +711,7 @@ impl Fixture {
                     PermissionMatcher {
                         id: "outcome-1053-followup".into(),
                         kind: PermissionMatcherKind::ExactResource,
-                        value: format!("session_control followup {ROOT_A}"),
+                        value: format!("session_control followup {source_id}"),
                     },
                 )
                 .unwrap();
