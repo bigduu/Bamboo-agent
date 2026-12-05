@@ -1,12 +1,12 @@
 //! Read the captured output for one committed command handoff.
 use actix_web::{http::header, http::StatusCode, web, HttpRequest, HttpResponse, ResponseError};
 use bamboo_domain::{
-    is_matching_session_message, BackgroundExecStopReceipt, Session, SessionMessageBody,
-    SessionMessageEnvelope, BACKGROUND_EXEC_STOP_RECEIPT_PREFIX,
+    is_matching_session_message, BackgroundExecOutputPreview, BackgroundExecStopReceipt, Session,
+    SessionMessageBody, SessionMessageEnvelope, BACKGROUND_EXEC_STOP_RECEIPT_PREFIX,
 };
 use bamboo_tools::tools::exec_command::{
     observe_background_exec, BackgroundCommandInvocation, BackgroundExecObservation,
-    BackgroundExecOutputPreview, BACKGROUND_COMMAND_INVOCATION_KEY,
+    BACKGROUND_COMMAND_INVOCATION_KEY,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -140,17 +140,22 @@ fn retained_completion(
     })
 }
 
-fn stopped(session: &Session, run_id: &str, handle: &str) -> bool {
+fn confirmed_stop(
+    session: &Session,
+    run_id: &str,
+    handle: &str,
+) -> Option<BackgroundExecStopReceipt> {
     session
         .metadata
         .get(&format!("{BACKGROUND_EXEC_STOP_RECEIPT_PREFIX}{handle}"))
         .and_then(|raw| serde_json::from_str::<BackgroundExecStopReceipt>(raw).ok())
-        .is_some_and(|receipt| {
+        .filter(|receipt| {
             receipt.confirmed
                 && receipt.conversation.matches(session)
                 && receipt
                     .native_run_id
                     .as_deref()
+                    .or_else(|| session.background_exec_wait_run_id(handle))
                     .or(receipt.run_id.as_deref())
                     == Some(run_id)
         })
@@ -252,8 +257,14 @@ pub(crate) async fn handler(
         (Some(live), None) => live,
         (None, None) => Observation::unconfirmed(),
     };
-    if stopped(&session, &run_id, &command_id) {
+    if let Some(receipt) = confirmed_stop(&session, &run_id, &command_id) {
         observation.status = CommandStatus::Stopped;
+        if let Some(output) = receipt.terminal_output {
+            observation.exit_code = output.exit_code;
+            observation.preview = output.preview;
+            observation.error = output.error;
+            observation.finished_at = Some(output.confirmed_at);
+        }
     }
     HttpResponse::Ok()
         .insert_header((header::CACHE_CONTROL, "no-store"))

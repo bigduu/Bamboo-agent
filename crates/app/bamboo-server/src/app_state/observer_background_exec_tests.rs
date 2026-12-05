@@ -3,9 +3,11 @@ use bamboo_domain::{SessionMessageEnvelope, SupervisedRootOutcomeResult};
 
 pub(super) const INPUT: &str = "Verify the held background command and report its result.";
 const SNAPSHOT_FAILURE: &str = "Keep the failed command's output available.";
+const SNAPSHOT_STOP: &str = "Keep the stopped command's output available.";
 const LIVE_OUTPUT: &str = "checking-build";
 const EARLY_OUTPUT: &str = "building-artifact";
 const FAILED_OUTPUT: &str = "build-step-failed";
+const STOP_OUTPUT: &str = "waiting-for-artifact";
 const COMMAND: &str = "start-managed-background-exec";
 const COMMAND_WAIT: &str = "wait-for-managed-background-exec";
 const WRITE_SCRIPT: &str = "write-managed-background-script";
@@ -37,6 +39,9 @@ pub(super) async fn stream(probe: &Probe, messages: &[Message]) -> Result<LLMStr
     let snapshot_failure = messages
         .iter()
         .any(|message| message.content.contains(SNAPSHOT_FAILURE));
+    let snapshot_stop = messages
+        .iter()
+        .any(|message| message.content.contains(SNAPSHOT_STOP));
     assert!(messages
         .iter()
         .any(|message| { message.content.contains("Managed Session Delivery Summary") }));
@@ -123,6 +128,8 @@ pub(super) async fn stream(probe: &Probe, messages: &[Message]) -> Result<LLMStr
         } else {
             let command = if snapshot_failure {
                 SCRIPT_COMMAND.to_owned()
+            } else if snapshot_stop {
+                format!("printf {STOP_OUTPUT}; {wait}")
             } else {
                 format!("{wait}; printf {OUTPUT}")
             };
@@ -184,6 +191,23 @@ async fn park_background_command(f: &Fixture, input: &str) -> (Value, String, St
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+async fn pull_terminal_result(handle: &str) -> Value {
+    let tools = bamboo_tools::BuiltinToolExecutor::new();
+    let mut ctx = bamboo_agent_core::ToolCtx::none("snapshot-cursor-check");
+    ctx.session_id = Some(Arc::from(ROOT_A));
+    let bamboo_agent_core::ToolOutcome::Completed(result) = tools
+        .registry()
+        .get("write_stdin")
+        .unwrap()
+        .invoke(json!({"session_id": handle}), ctx)
+        .await
+        .unwrap()
+    else {
+        panic!("expected the ordinary terminal result");
+    };
+    serde_json::from_str(&result.result).unwrap()
 }
 
 pub(in crate::app_state) async fn exercise_exact_background_snapshot() {
@@ -301,20 +325,7 @@ pub(in crate::app_state) async fn exercise_exact_background_snapshot() {
 
     // Evict the capture through the ordinary cursor. The exact Run must
     // still expose the same recent output and terminal diagnostics.
-    let tools = bamboo_tools::BuiltinToolExecutor::new();
-    let mut ctx = bamboo_agent_core::ToolCtx::none("snapshot-cursor-check");
-    ctx.session_id = Some(Arc::from(ROOT_A));
-    let bamboo_agent_core::ToolOutcome::Completed(result) = tools
-        .registry()
-        .get("write_stdin")
-        .unwrap()
-        .invoke(json!({"session_id": handle}), ctx)
-        .await
-        .unwrap()
-    else {
-        panic!("expected the ordinary terminal result");
-    };
-    let pulled: Value = serde_json::from_str(&result.result).unwrap();
+    let pulled = pull_terminal_result(&handle).await;
     assert!(pulled["output"].as_str().unwrap().starts_with(EARLY_OUTPUT));
     assert!(pulled["output_omitted_bytes"].as_u64().unwrap() > 0);
     assert!(bamboo_tools::tools::exec_command::observe_background_exec(
@@ -334,7 +345,8 @@ pub(in crate::app_state) async fn exercise_exact_background_stop() {
 
     let f = Fixture::new_with_native_source(true).await;
     let _gate = ReleaseGate(f.home.path().join(RELEASE_FILE));
-    let (admitted, run_id, handle) = park_background_command(&f, INPUT).await;
+    let input = format!("{INPUT} {SNAPSHOT_STOP}");
+    let (admitted, run_id, handle) = park_background_command(&f, &input).await;
     settle_material_notices(&f).await;
     assert_eq!(
         f.probe.parent_calls.load(Ordering::SeqCst),
@@ -440,6 +452,33 @@ pub(in crate::app_state) async fn exercise_exact_background_stop() {
         serde_json::from_str(source.metadata.get(&key).unwrap()).unwrap();
     assert!(stopped.confirmed);
     assert_eq!(stopped.native_run_id.as_deref(), Some(run_id.as_str()));
+    let read = || {
+        test::TestRequest::get()
+            .uri(&format!(
+                "/api/v1/sessions/{ROOT_A}/runs/{run_id}/background-commands/{handle}"
+            ))
+            .insert_header(("Bamboo-Session-Created-At", source.created_at.to_rfc3339()))
+            .peer_addr(local.parse().unwrap())
+            .to_request()
+    };
+    let before: Value = test::call_and_read_body_json(&app, read()).await;
+    let observation = &before["observation"];
+    assert_eq!(observation["status"], "stopped");
+    assert_eq!(observation["output"], STOP_OUTPUT);
+    assert!(observation["last_output_at"].is_string());
+    assert!(observation["finished_at"].is_string());
+    pull_terminal_result(&handle).await;
+    assert!(bamboo_tools::tools::exec_command::observe_background_exec(
+        ROOT_A,
+        source.created_at,
+        &run_id,
+        &handle,
+    )
+    .await
+    .is_none());
+    let after: Value = test::call_and_read_body_json(&app, read()).await;
+    assert_eq!(after["observation"], *observation);
+
     // A stale reconciliation pass still carries the pre-Stop hint.
     f.state
         .session_store

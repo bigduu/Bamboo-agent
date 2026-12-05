@@ -1,6 +1,7 @@
 //! Yielding shell execution whose results are pulled through ordinary tools.
 use async_trait::async_trait;
 use bamboo_agent_core::{Tool, ToolCtx, ToolError, ToolOutcome, ToolResult};
+use bamboo_domain::{BackgroundExecOutputPreview, BackgroundExecTerminalOutput};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -86,6 +87,16 @@ impl CapturedOutput {
             output_truncated: self.preview_truncated,
             last_output_at: self.last_output_time,
         }
+    }
+
+    fn terminal_output(&self) -> Option<BackgroundExecTerminalOutput> {
+        let (_, exit_code) = self.completion?;
+        Some(BackgroundExecTerminalOutput {
+            preview: self.background_preview(),
+            exit_code,
+            error: self.error.clone(),
+            confirmed_at: Utc::now(),
+        })
     }
 
     fn reset_poll_advisory(&mut self) {
@@ -495,26 +506,39 @@ pub enum BackgroundExecStopOutcome {
 /// Stop the exact command in the owner's registry and wait for its retained
 /// process owner to certify cleanup. This leaves the captured output unread.
 pub async fn stop_owned_background_exec(owner: &str, handle: &str) -> BackgroundExecStopOutcome {
-    use BackgroundExecStopOutcome::{NotFound, Stopped, Unconfirmed};
+    match stop_owned_background_exec_with_output(owner, handle).await {
+        Ok(_) => BackgroundExecStopOutcome::Stopped,
+        Err(outcome) => outcome,
+    }
+}
 
+/// Confirm the physical Stop and keep its terminal output even if another
+/// reader collects the ordinary cursor before the Stop receipt commits.
+pub async fn stop_owned_background_exec_with_output(
+    owner: &str,
+    handle: &str,
+) -> Result<BackgroundExecTerminalOutput, BackgroundExecStopOutcome> {
+    use BackgroundExecStopOutcome::{NotFound, Unconfirmed};
     let Some(shell) = owned_exec(owner, handle) else {
-        return NotFound;
+        return Err(NotFound);
     };
     if !shell.request_owned_exec_stop() {
-        return Unconfirmed;
+        return Err(Unconfirmed);
     }
     let state = shell.polled.as_ref().expect("validated exec capture");
     let deadline = Instant::now() + BACKGROUND_EXEC_STOP_TIMEOUT;
-    let verified = timeout_at(deadline, async {
+    timeout_at(deadline, async {
         state.wait_until(deadline).await;
-        state.output.lock().await.cleanup_confirmed
+        let output = state.output.lock().await;
+        if !output.cleanup_confirmed {
+            return None;
+        }
+        output.terminal_output()
     })
-    .await;
-    if matches!(verified, Ok(true)) {
-        Stopped
-    } else {
-        Unconfirmed
-    }
+    .await
+    .ok()
+    .flatten()
+    .ok_or(Unconfirmed)
 }
 
 pub(super) async fn read_retained_output(
@@ -573,14 +597,6 @@ pub fn exec_wait_target_is_ready(owner: &str, handle: &str) -> bool {
     })
 }
 
-/// The bounded recent output shared by the live and retained observations.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct BackgroundExecOutputPreview {
-    pub output: String,
-    pub output_truncated: bool,
-    pub last_output_at: Option<DateTime<Utc>>,
-}
-
 /// Reading the preview does not advance the tool's ordinary output cursor.
 #[derive(Debug)]
 pub struct BackgroundExecObservation {
@@ -637,9 +653,9 @@ impl BackgroundExecJob {
         self.shell.session_id.as_deref().expect("validated owner")
     }
 
-    pub async fn output_preview(&self) -> BackgroundExecOutputPreview {
+    pub async fn terminal_output(&self) -> Option<BackgroundExecTerminalOutput> {
         let state = self.shell.polled.as_ref().expect("validated exec capture");
-        state.output.lock().await.background_preview()
+        state.output.lock().await.terminal_output()
     }
 
     /// Check terminal containment cleanup without signaling or reading output.
