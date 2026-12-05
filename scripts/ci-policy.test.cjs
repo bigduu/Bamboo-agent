@@ -566,7 +566,14 @@ function assertLinuxTestOwnership(definitions) {
         assert.equal([...block.matchAll(/run: node scripts\/run-feature-tests\.cjs$/gmu)].length, 1)
         assert.doesNotMatch(block, /cargo test/u)
         const paths = [...block.matchAll(/\bscripts\/[a-zA-Z0-9_./-]+\.(?:cjs|mjs|js|py|sh)/gu)].map(match => match[0])
-        assert.ok(paths.every(name => ["scripts/run-feature-tests.cjs", "scripts/frontend-package.cjs", shellFixture].includes(name)))
+        const secretServiceFixture = "scripts/run-linux-secret-service-tests.sh"
+        assert.ok(paths.every(name => ["scripts/run-feature-tests.cjs", "scripts/frontend-package.cjs", shellFixture, secretServiceFixture].includes(name)))
+        const nativeKeys = block.split("      - name: Verify the Linux configuration key on GNOME Keyring and KDE Wallet\n")[1]?.split("\n      - ")[0]
+        assert.ok(nativeKeys)
+        assert.match(nativeKeys, /if: matrix\.shard == 'packages-4'/u)
+        assert.match(nativeKeys, /default-bamboo-config\.log/u)
+        assert.match(nativeKeys, /compiledExecutable\(log, owner, process\.env\.CARGO_TARGET_DIR, "bamboo_config", "lib"\)/u)
+        assert.ok(nativeKeys.includes(secretServiceFixture))
       }
       if (file === "ci.yml" && ["feature-shards", "arm64-feature"].includes(id)) {
         const arch = id === "feature-shards" ? "x86_64" : "ARM64"

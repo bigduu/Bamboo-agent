@@ -10,6 +10,10 @@ use thiserror::Error;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+#[cfg(target_os = "linux")]
+mod linux_secret_service;
+#[cfg(any(target_os = "linux", windows, test))]
+mod native_record;
 #[cfg(any(windows, test))]
 pub mod windows_credential_manager;
 
@@ -26,8 +30,14 @@ pub enum MasterKeyError {
     KeyUnavailable,
     #[error("configuration key is locked")]
     KeyLocked,
+    #[error("access to the configuration key was denied")]
+    KeyAccessDenied,
+    #[error("the selected configuration key collection is missing")]
+    CollectionMissing,
     #[error("configuration key is missing")]
     KeyMissing,
+    #[error("the selected configuration key has multiple matching records")]
+    AmbiguousKey,
     #[error("configuration key has an invalid encoding")]
     InvalidKey,
     #[error("configuration key selection is invalid")]
@@ -41,7 +51,10 @@ impl MasterKeyError {
         match self {
             Self::KeyUnavailable => "key_source_unavailable",
             Self::KeyLocked => "key_source_locked",
+            Self::KeyAccessDenied => "key_access_denied",
+            Self::CollectionMissing => "key_collection_not_found",
             Self::KeyMissing => "key_not_found",
+            Self::AmbiguousKey => "ambiguous_key",
             Self::InvalidKey => "invalid_key",
             Self::InvalidSelection => "invalid_key_selection",
             Self::KeyMismatch => "key_mismatch",
@@ -126,6 +139,10 @@ impl MasterKeyResolver {
             #[cfg(windows)]
             if identity.source == MasterKeySource::WindowsCredentialManager {
                 return windows_credential_manager::read(identity);
+            }
+            #[cfg(target_os = "linux")]
+            if let MasterKeySource::LinuxSecretService { collection } = &identity.source {
+                return linux_secret_service::read(collection, identity);
             }
             let _ = identity;
             Err(MasterKeyError::KeyUnavailable)
@@ -267,7 +284,7 @@ mod tests {
         .unwrap();
     }
 
-    fn selected_directory(
+    pub(super) fn selected_directory(
         source: MasterKeySource,
         key: &MasterKey,
     ) -> (tempfile::TempDir, MasterKeyIdentity) {
@@ -369,7 +386,10 @@ mod tests {
 
         for expected in [
             MasterKeyError::KeyLocked,
+            MasterKeyError::KeyAccessDenied,
+            MasterKeyError::CollectionMissing,
             MasterKeyError::KeyMissing,
+            MasterKeyError::AmbiguousKey,
             MasterKeyError::KeyUnavailable,
         ] {
             let error = MasterKeyResolver::open_with_native_source(second.path(), |identity| {
@@ -379,6 +399,7 @@ mod tests {
             .unwrap_err();
             assert_eq!(error, expected);
         }
+        #[cfg(not(target_os = "linux"))]
         assert_eq!(
             MasterKeyResolver::open(second.path()).unwrap_err(),
             MasterKeyError::KeyUnavailable
