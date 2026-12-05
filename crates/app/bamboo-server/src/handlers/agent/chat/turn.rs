@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Deserialize)]
 #[serde(untagged)]
 pub(crate) enum ChatSubmission {
-    Resume(Resume),
+    Resume(Box<Resume>),
     Send(Box<Send>),
 }
 
@@ -42,7 +42,7 @@ pub(crate) struct Send {
     _action: Option<SendAction>,
     #[serde(flatten)]
     pub(super) input: ChatRequest,
-    pub(super) execution: Option<ExecuteRequest>,
+    pub(super) execution: Option<Box<ExecuteRequest>>,
 }
 
 pub(crate) async fn submit(
@@ -52,7 +52,12 @@ pub(crate) async fn submit(
 ) -> HttpResponse {
     match submission.into_inner() {
         ChatSubmission::Resume(resume) => {
-            if resume.session_id.trim().is_empty() {
+            let Resume {
+                session_id,
+                execution,
+                ..
+            } = *resume;
+            if session_id.trim().is_empty() {
                 return json_error(StatusCode::BAD_REQUEST, "A resume requires a session ID");
             }
             // A continuation already selects a live run. A plain resume can
@@ -61,7 +66,7 @@ pub(crate) async fn submit(
                 Some(
                     state
                         .mutation_idempotency
-                        .lock_chat_submission(&resume.session_id)
+                        .lock_chat_submission(&session_id)
                         .await,
                 )
             } else {
@@ -70,8 +75,8 @@ pub(crate) async fn submit(
             execute::handler(
                 state,
                 http,
-                web::Path::from(resume.session_id),
-                web::Json(resume.execution),
+                web::Path::from(session_id),
+                web::Json(execution),
             )
             .await
         }
@@ -111,7 +116,7 @@ pub(crate) async fn submit(
 
 pub(super) enum Delivery {
     Start {
-        execution: Option<ExecuteRequest>,
+        execution: Option<Box<ExecuteRequest>>,
         birth: Option<chrono::DateTime<chrono::Utc>>,
     },
     AdmissionOnly,
@@ -135,7 +140,7 @@ impl Admission {
 impl Delivery {
     pub(super) fn options(&self) -> Option<&ExecuteRequest> {
         match self {
-            Self::Start { execution, .. } => execution.as_ref(),
+            Self::Start { execution, .. } => execution.as_deref(),
             Self::AdmissionOnly => None,
         }
     }
@@ -155,9 +160,8 @@ impl Delivery {
         if let Some(goal) = chat.goal_command.as_mut() {
             goal.should_execute = false;
         }
-        let result =
-            execute::start_chat_turn(state, &chat, execution.unwrap_or_default(), replay, birth)
-                .await;
+        let execution = execution.map(|options| *options).unwrap_or_default();
+        let result = execute::start_chat_turn(state, &chat, execution, replay, birth).await;
         if result.status().is_success() {
             return result;
         }

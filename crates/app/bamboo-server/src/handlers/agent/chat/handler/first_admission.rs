@@ -50,7 +50,7 @@ pub(crate) async fn recover_first_chat(
     let request = web::Json(request.input);
     let mut response = if is_first_chat(&request) {
         let identity = if http.headers().contains_key(IDEMPOTENCY_KEY_HEADER) {
-            super::super::turn::fingerprint(&http, &request, options.as_ref())
+            super::super::turn::fingerprint(&http, &request, options.as_deref())
         } else {
             Ok(None)
         };

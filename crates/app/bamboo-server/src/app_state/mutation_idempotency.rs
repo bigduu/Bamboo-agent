@@ -69,16 +69,18 @@ pub(crate) fn prepare_with_fallback<T: Serialize + ?Sized>(
     payload: &T,
     fallback: Option<&str>,
 ) -> ResponseResult<Option<PreparedMutationIdempotency>> {
-    let explicit = request
-        .headers()
-        .get(IDEMPOTENCY_KEY_HEADER)
-        .map(|value| {
-            value.to_str().map_err(|_| {
-                invalid_key_response("Idempotency-Key must contain only visible ASCII characters")
-            })
-        })
-        .transpose()?;
-    let Some(raw_key) = explicit.or(fallback) else {
+    let key = if let Some(value) = request.headers().get(IDEMPOTENCY_KEY_HEADER) {
+        let Ok(value) = value.to_str() else {
+            return Err(invalid_key_response(
+                "Idempotency-Key must contain only visible ASCII characters",
+            )
+            .into());
+        };
+        Some(value)
+    } else {
+        fallback
+    };
+    let Some(raw_key) = key else {
         return Ok(None);
     };
     validate_key(raw_key).map_err(invalid_key_response)?;
