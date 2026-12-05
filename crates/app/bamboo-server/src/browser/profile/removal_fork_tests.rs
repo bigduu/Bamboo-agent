@@ -77,7 +77,11 @@ fn profile_removal_releases_its_lock_while_inherited_fork_is_alive() {
     let mut results = Vec::new();
     for barrier_error in [false, true] {
         let temporary = tempfile::tempdir().unwrap();
-        let root = temporary.path().join("profiles");
+        let real_parent = temporary.path().join("real");
+        std::fs::create_dir(&real_parent).unwrap();
+        let alias = temporary.path().join("alias");
+        std::os::unix::fs::symlink(&real_parent, &alias).unwrap();
+        let root = alias.join("profiles");
         let lease = acquire(&root, "chat").unwrap();
         let path = lease.path.clone();
         std::fs::write(path.join("Cookies"), b"fixture state").unwrap();
@@ -86,9 +90,10 @@ fn profile_removal_releases_its_lock_while_inherited_fork_is_alive() {
         let inode = std::fs::metadata(&lock_path).unwrap().ino();
         let holder = Rc::new(RefCell::new(None));
         let capture = holder.clone();
+        let barrier_path = root.canonicalize().unwrap();
         REMOVAL_BARRIER_PROBE.with(|slot| {
             *slot.borrow_mut() = Some((
-                root.clone(),
+                barrier_path,
                 Box::new(move || {
                     *capture.borrow_mut() = Some(ForkHolder::start());
                 }),
