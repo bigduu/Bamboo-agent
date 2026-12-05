@@ -24,6 +24,9 @@ fn reconcile_local_status(
     {
         entry.last_run_status = Some("running".into());
         running.insert(entry.id.clone());
+    } else if entry.last_run_status.as_deref() == Some("pending") {
+        // A cold delegated turn can attach to its existing Child when opened.
+        running.insert(entry.id.clone());
     } else if entry.last_run_status.as_deref() == Some("running") {
         entry.last_run_status = Some("error".into());
         entry.last_run_error = bamboo_storage::local_chat::Outcome::Interrupted
@@ -56,6 +59,10 @@ pub async fn list_sessions(
 ) -> Result<HttpResponse> {
     let mut running = running_session_ids(&state).await;
     let mut entries = state.session_store.session_list_snapshot().await;
+    entries.retain(|entry| {
+        entry.session_origin.as_deref()
+            != Some(bamboo_storage::local_chat::DELEGATION_LINEAGE_ORIGIN)
+    });
     let mut local = state.local_chats.list().await;
     if !local.is_empty() {
         for entry in &mut local {

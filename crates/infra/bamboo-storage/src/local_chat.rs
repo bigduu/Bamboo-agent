@@ -24,6 +24,9 @@ use crate::SessionIndexEntry;
 const PREFIX: &str = "local-chat-";
 const FORMAT_VERSION: u8 = 1;
 
+/// The Actor lineage Root backs a JSONL conversation and follows its lifecycle.
+pub const DELEGATION_LINEAGE_ORIGIN: &str = "local_chat_delegation";
+
 pub fn session_id(message_id: Uuid) -> String {
     format!("{PREFIX}{message_id}")
 }
@@ -82,6 +85,7 @@ impl Outcome {
 pub struct Transcript {
     pub turns: Vec<Turn>,
     message_ids: HashSet<String>,
+    task_ids: HashSet<Uuid>,
     reply_count: usize,
     position: Position,
 }
@@ -92,11 +96,41 @@ pub struct Position {
     len: u64,
 }
 
+impl Position {
+    pub fn includes(self, sequence: u64) -> bool {
+        self.seq >= sequence
+    }
+}
+
 #[derive(Debug)]
 pub struct Turn {
     pub input: Input,
     pub outcome: Option<Outcome>,
+    pub delegation: Option<Delegation>,
     updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Delegation {
+    pub task_id: Uuid,
+    pub request: Message,
+    pub usage: TokenUsage,
+    pub result: Option<DelegationResult>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DelegationResult {
+    pub status: DelegationStatus,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DelegationStatus {
+    Completed,
+    Error,
+    Cancelled,
+    Unavailable,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -118,6 +152,17 @@ enum RecordKind {
         at: DateTime<Utc>,
         outcome: Outcome,
     },
+    DelegationRequested {
+        message_id: String,
+        task_id: Uuid,
+        request: Box<Message>,
+        usage: TokenUsage,
+    },
+    DelegationFinished {
+        message_id: String,
+        task_id: Uuid,
+        result: DelegationResult,
+    },
 }
 
 /// One validated change and its derived list row, ready for the disk writer.
@@ -127,6 +172,10 @@ pub struct Append {
 }
 
 impl Append {
+    pub fn sequence(&self) -> u64 {
+        self.record.seq
+    }
+
     pub fn index_entry(&self) -> &SessionIndexEntry {
         &self.entry
     }
@@ -138,7 +187,7 @@ impl Append {
     pub fn finished_run_id(&self) -> Option<&str> {
         match &self.record.kind {
             RecordKind::TurnFinished { message_id, .. } => Some(message_id),
-            RecordKind::TurnAccepted { .. } => None,
+            _ => None,
         }
     }
 }
@@ -165,6 +214,42 @@ impl Transcript {
                 message_id,
                 at: Utc::now(),
                 outcome,
+            },
+        )
+    }
+
+    pub fn request_delegation(
+        &mut self,
+        id: &str,
+        message_id: String,
+        task_id: Uuid,
+        request: Message,
+        usage: TokenUsage,
+    ) -> io::Result<Append> {
+        self.stage(
+            id,
+            RecordKind::DelegationRequested {
+                message_id,
+                task_id,
+                request: Box::new(request),
+                usage,
+            },
+        )
+    }
+
+    pub fn finish_delegation(
+        &mut self,
+        id: &str,
+        message_id: String,
+        task_id: Uuid,
+        result: DelegationResult,
+    ) -> io::Result<Append> {
+        self.stage(
+            id,
+            RecordKind::DelegationFinished {
+                message_id,
+                task_id,
+                result,
             },
         )
     }
@@ -199,12 +284,13 @@ impl Transcript {
                 outcome,
                 ..
             } => {
-                if self
-                    .turns
-                    .last()
-                    .is_none_or(|turn| turn.outcome.is_some() || turn.input.user.id != *message_id)
+                let turn = self.open_turn(message_id)?;
+                if turn
+                    .delegation
+                    .as_ref()
+                    .is_some_and(|task| task.result.is_none())
                 {
-                    return Err(invalid("Local chat result has no matching accepted turn"));
+                    return Err(invalid("Local chat turn has an unfinished delegation"));
                 }
                 if let Outcome::Completed { assistant, .. } = outcome {
                     if assistant.role != Role::Assistant {
@@ -212,8 +298,50 @@ impl Transcript {
                     }
                 }
             }
+            RecordKind::DelegationRequested {
+                message_id,
+                task_id,
+                request,
+                ..
+            } => {
+                let turn = self.open_turn(message_id)?;
+                if turn.delegation.is_some()
+                    || task_id.is_nil()
+                    || self.task_ids.contains(task_id)
+                    || request.role != Role::Assistant
+                    || !request
+                        .tool_calls
+                        .as_ref()
+                        .is_some_and(|calls| calls.len() == 1 && !calls[0].id.is_empty())
+                {
+                    return Err(invalid("Invalid local chat delegation request"));
+                }
+            }
+            RecordKind::DelegationFinished {
+                message_id,
+                task_id,
+                ..
+            } => {
+                if self
+                    .open_turn(message_id)?
+                    .delegation
+                    .as_ref()
+                    .is_none_or(|task| task.task_id != *task_id || task.result.is_some())
+                {
+                    return Err(invalid(
+                        "Local chat delegation result has no matching request",
+                    ));
+                }
+            }
         }
         Ok(())
+    }
+
+    fn open_turn(&self, message_id: &str) -> io::Result<&Turn> {
+        self.turns
+            .last()
+            .filter(|turn| turn.outcome.is_none() && turn.input.user.id == message_id)
+            .ok_or_else(|| invalid("Local chat change has no matching accepted turn"))
     }
 
     fn apply(&mut self, record: Record, bytes: usize) {
@@ -224,15 +352,50 @@ impl Transcript {
                     updated_at: input.user.created_at,
                     input: *input,
                     outcome: None,
+                    delegation: None,
                 });
             }
-            RecordKind::TurnFinished { at, outcome, .. } => {
+            RecordKind::TurnFinished {
+                at, mut outcome, ..
+            } => {
                 let turn = self.turns.last_mut().expect("validated finish");
-                if matches!(outcome, Outcome::Completed { .. }) {
+                if let Outcome::Completed { assistant, .. } = &mut outcome {
                     self.reply_count += 1;
+                    // The final record contains only the text generated after
+                    // the tool call. Expose one assembled reply to readers.
+                    if let Some(task) = &turn.delegation {
+                        assistant.content.insert_str(0, &task.request.content);
+                        if let Some(prefix) = &task.request.reasoning {
+                            assistant
+                                .reasoning
+                                .get_or_insert_with(String::new)
+                                .insert_str(0, prefix);
+                        }
+                    }
                 }
                 turn.updated_at = at;
                 turn.outcome = Some(outcome);
+            }
+            RecordKind::DelegationRequested {
+                task_id,
+                request,
+                usage,
+                ..
+            } => {
+                self.task_ids.insert(task_id);
+                self.turns.last_mut().expect("validated turn").delegation = Some(Delegation {
+                    task_id,
+                    request: *request,
+                    usage,
+                    result: None,
+                });
+            }
+            RecordKind::DelegationFinished { result, .. } => {
+                self.turns
+                    .last_mut()
+                    .and_then(|turn| turn.delegation.as_mut())
+                    .expect("validated delegation")
+                    .result = Some(result);
             }
         }
         self.position.seq = record.seq;
@@ -269,7 +432,14 @@ impl Transcript {
             last_run_status: Some(
                 last.outcome
                     .as_ref()
-                    .map_or("running", Outcome::status)
+                    .map_or(
+                        if last.delegation.is_some() {
+                            "pending"
+                        } else {
+                            "running"
+                        },
+                        Outcome::status,
+                    )
                     .into(),
             ),
             last_run_error: last
@@ -657,6 +827,60 @@ mod tests {
             assistant: Box::new(Message::assistant(text, None)),
             usage: TokenUsage::default(),
         }
+    }
+
+    #[test]
+    fn local_chat_requires_one_result_for_the_exact_delegated_task() {
+        use bamboo_domain::session::{FunctionCall, ToolCall};
+
+        let id = session_id(Uuid::new_v4());
+        let mut transcript = Transcript::default();
+        let input = input("Delegate");
+        let message_id = input.user.id.clone();
+        let task_id = Uuid::new_v4();
+        let request = Message::assistant(
+            "",
+            Some(vec![ToolCall {
+                id: "provider-call".into(),
+                tool_type: "function".into(),
+                function: FunctionCall {
+                    name: "SubAgent".into(),
+                    arguments: "{}".into(),
+                },
+            }]),
+        );
+        let result = DelegationResult {
+            status: DelegationStatus::Completed,
+            content: "result".into(),
+        };
+        transcript.accept(&id, input).unwrap();
+        assert!(transcript
+            .finish_delegation(&id, message_id.clone(), task_id, result.clone())
+            .is_err());
+        transcript
+            .request_delegation(
+                &id,
+                message_id.clone(),
+                task_id,
+                request,
+                TokenUsage::default(),
+            )
+            .unwrap();
+        assert!(transcript
+            .finish(&id, message_id.clone(), completed("reply"))
+            .is_err());
+        assert!(transcript
+            .finish_delegation(&id, message_id.clone(), Uuid::new_v4(), result.clone())
+            .is_err());
+        transcript
+            .finish_delegation(&id, message_id.clone(), task_id, result.clone())
+            .unwrap();
+        assert!(transcript
+            .finish_delegation(&id, message_id.clone(), task_id, result)
+            .is_err());
+        transcript
+            .finish(&id, message_id, completed("reply"))
+            .unwrap();
     }
 
     #[test]

@@ -762,6 +762,14 @@ impl ChildSessionAdapter {
                 tracing::warn!(child_id = %child.id, parent_id, "pending child launch has invalid parent authority");
                 continue;
             }
+            // Only the original owner of the JSONL intent may dispatch this task.
+            // Reattaching the chat can recover a result without re-enqueueing it.
+            if bamboo_engine::execution::child_completion::is_local_chat_delegation_parent(&parent)
+                && child.subagent_type().as_deref()
+                    == Some(bamboo_engine::execution::child_completion::LOCAL_CHAT_DELEGATION_ROLE)
+            {
+                continue;
+            }
             let already_enqueued = match self.recovered_launches.entry(child.id.clone()) {
                 dashmap::mapref::entry::Entry::Occupied(slot) if *slot.get() == generation => true,
                 dashmap::mapref::entry::Entry::Occupied(mut slot) => {

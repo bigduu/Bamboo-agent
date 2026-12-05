@@ -50,7 +50,18 @@ pub async fn handler(state: web::Data<AppState>, path: web::Path<String>) -> Res
     let session_id = path.into_inner();
     if state.local_chats.contains(&session_id).await {
         let result = tokio::spawn(async move {
-            state.local_chats.delete(&session_id).await?;
+            state.local_chats.delete(&session_id, async {
+                if let Some(parent) = state.storage.load_runtime_control_plane(&session_id).await? {
+                    if !bamboo_engine::execution::child_completion::is_local_chat_delegation_parent(&parent) {
+                        return Err(std::io::Error::other("Local Chat Child lineage mismatch"));
+                    }
+                }
+                match delete_owned(state.clone(), session_id.clone(), false).await {
+                    DeleteOutcome::Deleted | DeleteOutcome::Missing => Ok(()),
+                    DeleteOutcome::EventQueueUnavailable(error) => Err(error),
+                    _ => Err(std::io::Error::other("Local Chat Child cleanup incomplete")),
+                }
+            }).await?;
             state.account_sink.record(
                 Some(&session_id),
                 &bamboo_agent_core::AgentEvent::SessionDeleted {
@@ -69,7 +80,7 @@ pub async fn handler(state: web::Data<AppState>, path: web::Path<String>) -> Res
     // Storage's physical deletion can outlive an aborted HTTP waiter. Keep
     // browser cleanup in that same owned operation, rather than leaving an
     // await/cancellation gap between deleting the chat and retiring its host.
-    let outcome = tokio::spawn(delete_owned(state, session_id))
+    let outcome = tokio::spawn(delete_owned(state, session_id, true))
         .await
         .map_err(|_| crate::error::json_internal_server_error("Session deletion interrupted"))?;
     Ok(match outcome {
@@ -100,7 +111,11 @@ enum DeleteOutcome {
     BrowserCleanupIncomplete(Vec<String>),
 }
 
-async fn delete_owned(state: web::Data<AppState>, session_id: String) -> DeleteOutcome {
+async fn delete_owned(
+    state: web::Data<AppState>,
+    session_id: String,
+    publish_root_deletion: bool,
+) -> DeleteOutcome {
     let _persistence_guard = state.persistence.acquire_lock(&session_id).await;
     // A 404 is not a terminal Session event. Admit cleanup only from observed
     // canonical/revocation or browser state, before any target-specific disk
@@ -290,7 +305,12 @@ async fn delete_owned(state: web::Data<AppState>, session_id: String) -> DeleteO
     if deleted_from_storage || removed_from_memory || cancelled_in_flight || cancelled_runner {
         // Publish onto the account change feed so other clients drop the
         // deleted session(s) from their list without polling.
-        event_slot.enqueue_deletions(ids_to_cancel);
+        event_slot.enqueue_deletions(
+            ids_to_cancel
+                .into_iter()
+                .filter(|id| publish_root_deletion || id != &session_id)
+                .collect(),
+        );
         tracing::info!(
             "[{}] Session deleted successfully (storage: {}, memory: {}, cancelled: {}, runner_cancelled: {})",
             session_id,
