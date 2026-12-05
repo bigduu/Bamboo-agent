@@ -128,7 +128,7 @@ fn retained_completion(
             preview: data
                 .get("output_preview")
                 .and_then(|preview| BackgroundExecOutputPreview::deserialize(preview).ok())
-                .unwrap_or_else(|| BackgroundExecOutputPreview {
+                .unwrap_or(BackgroundExecOutputPreview {
                     output: result.output,
                     output_truncated: result.output_omitted_bytes > 0,
                     last_output_at: None,
