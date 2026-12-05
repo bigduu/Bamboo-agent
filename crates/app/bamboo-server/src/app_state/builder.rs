@@ -1251,7 +1251,8 @@ impl AppState {
             mcp_proxy_shutdown.clone(),
         );
 
-        bamboo_engine::auto_dream::spawn_guarded_auto_dream_task(
+        let ledger_store = account_sink.ledger_store(data_dir.clone());
+        bamboo_engine::auto_dream::spawn_guarded_auto_dream_task_with_ledger(
             bamboo_engine::auto_dream::AutoDreamContext {
                 session_store: session_store.clone(),
                 storage: storage.clone(),
@@ -1262,6 +1263,7 @@ impl AppState {
             },
             project_context_resolver.as_ref().clone(),
             memory_maintenance_admission.clone(),
+            ledger_store.clone(),
         );
 
         // Background memory "gardener": opt-in blob remediation + near-duplicate
@@ -1283,7 +1285,7 @@ impl AppState {
         // Background ledger gardener: expiry + record↔schedule reconciliation
         // are deterministic and free; distillation uses the background model
         // and no-ops without one. The bridge handle is already bound above.
-        bamboo_engine::ledger_gardener::spawn_guarded_ledger_gardener_task(
+        bamboo_engine::ledger_gardener::spawn_guarded_ledger_gardener_task_with_ledger(
             bamboo_engine::ledger_gardener::LedgerGardenerContext {
                 dream: bamboo_engine::auto_dream::AutoDreamContext {
                     session_store: session_store.clone(),
@@ -1296,6 +1298,7 @@ impl AppState {
                 schedule_bridge: Some(ledger_schedule_bridge.clone()),
             },
             memory_maintenance_admission,
+            ledger_store,
         );
 
         let config_for_resolver = config.clone();

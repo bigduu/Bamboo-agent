@@ -28,6 +28,8 @@ use super::tls::{build_rustls_config, test_support::gen_self_signed};
 use super::WebService;
 use crate::{routes::configure_routes, AppState};
 use bamboo_config::TlsConfig;
+use bamboo_domain::ledger::{LedgerRecordChange, LedgerRecordChangeKind};
+use bamboo_engine::events::change_feed::ChangeEvent;
 
 mod local_chat_delegation;
 mod single_chat;
@@ -87,6 +89,218 @@ async fn stop_server(
     join.await
         .expect("server task joins")
         .expect("server exits cleanly");
+}
+
+async fn ledger_events_before_marker(
+    mut response: reqwest::Response,
+    marker: &str,
+) -> Vec<(u64, LedgerRecordChange)> {
+    let mut pending = Vec::new();
+    let mut changes = Vec::new();
+    while let Some(chunk) = response.chunk().await.expect("read account SSE chunk") {
+        pending.extend_from_slice(&chunk);
+        while let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
+            let line = pending.drain(..=end).collect::<Vec<_>>();
+            let Some(data) = line.strip_prefix(b"data: ") else {
+                continue;
+            };
+            let data = std::str::from_utf8(data).unwrap().trim();
+            if data == "[KEEPALIVE]" {
+                continue;
+            }
+            let event: ChangeEvent = serde_json::from_str(data).expect("account change frame");
+            if event.session_id.as_deref() == Some(marker) {
+                return changes;
+            }
+            if let bamboo_agent_core::AgentEvent::LedgerRecordChanged { change } = event.event {
+                changes.push((event.seq, change));
+            }
+        }
+    }
+    panic!("account feed ended before {marker}");
+}
+
+fn ledger_change_from_http(document: &Value, kind: LedgerRecordChangeKind) -> LedgerRecordChange {
+    let record = &document["record"];
+    LedgerRecordChange {
+        record_id: record["id"].as_str().unwrap().to_owned(),
+        scope: serde_json::from_value(record["scope"].clone()).unwrap(),
+        project_key: record["project_key"].as_str().map(str::to_owned),
+        revision: serde_json::from_value(record["updated_at"].clone()).unwrap(),
+        kind,
+    }
+}
+
+#[test]
+fn ledger_change_feed_filters_committed_records_during_live_delivery_and_resume() {
+    // AppState's debug startup needs more room than libtest's default stack.
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| actix_web::rt::System::new().block_on(Box::pin(ledger_change_feed_fixture())))
+        .expect("start the Ledger Host fixture")
+        .join()
+        .expect("the Ledger Host fixture passes");
+}
+
+async fn ledger_change_feed_fixture() {
+    use bamboo_agent_core::AgentEvent;
+    use LedgerRecordChangeKind::{Cancelled, Created, Updated};
+
+    let home = tempfile::tempdir().unwrap();
+    let state = AppState::new(home.path().to_path_buf())
+        .await
+        .unwrap()
+        .into_http_data();
+    let (listener, port) = test_listener();
+    let host = build_h1_server(
+        {
+            let state = state.clone();
+            move || {
+                App::new()
+                    .app_data(state.clone())
+                    .configure(configure_routes)
+            }
+        },
+        vec![listener],
+        1,
+        None,
+    )
+    .unwrap();
+    let host_handle = host.handle();
+    let host_join = tokio::spawn(host);
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap();
+    let api = format!("http://127.0.0.1:{port}/api/v1");
+    let marker = |name: &str| {
+        state.account_sink.record(
+            None,
+            &AgentEvent::SessionDeleted {
+                session_id: name.to_owned(),
+            },
+        );
+    };
+    marker("ledger-feed-initial");
+
+    let subscribe = |query: &str| http.get(format!("{api}/stream{query}"));
+    let project_a = "?ledger_scope=project&ledger_project_key=project-a";
+    let project_b = "?ledger_scope=project&ledger_project_key=project-b";
+    let global = "?ledger_scope=global";
+    let (live_a, live_b, live_global, unscoped) = tokio::try_join!(
+        subscribe(project_a).send(),
+        subscribe(project_b).send(),
+        subscribe(global).send(),
+        subscribe("").send(),
+    )
+    .unwrap();
+    let live_a = live_a.error_for_status().unwrap();
+    let live_b = live_b.error_for_status().unwrap();
+    let live_global = live_global.error_for_status().unwrap();
+    let unscoped = unscoped.error_for_status().unwrap();
+
+    let create = |body: Value| {
+        let request = http.post(format!("{api}/ledger/records")).json(&body);
+        async move {
+            request
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+    let created = create(json!({
+        "title": "Book a room",
+        "scope": "project",
+        "project_key": "project-a",
+    }))
+    .await;
+    let record_id = created["record"]["id"].as_str().unwrap();
+    let record = format!("{api}/ledger/records/{record_id}?project_key=project-a");
+    let updated = http
+        .patch(&record)
+        .json(&json!({"title": "Confirm the room"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let cancelled = http
+        .delete(&record)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(cancelled["record"]["status"], "cancelled");
+
+    let foreign =
+        create(json!({"title": "Foreign project", "scope": "project", "project_key": "project-b"}))
+            .await;
+    let personal = create(json!({"title": "Personal record"})).await;
+    let rejected = http
+        .post(format!("{api}/ledger/records"))
+        .json(&json!({"scope": "project", "project_key": "project-a"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), reqwest::StatusCode::BAD_REQUEST);
+    let missing_key = subscribe("?ledger_scope=project").send().await.unwrap();
+    assert_eq!(missing_key.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let completed = "ledger-feed-completed";
+    marker(completed);
+    let (changes_a, changes_b, changes_global, changes_unscoped) = tokio::join!(
+        ledger_events_before_marker(live_a, completed),
+        ledger_events_before_marker(live_b, completed),
+        ledger_events_before_marker(live_global, completed),
+        ledger_events_before_marker(unscoped, completed),
+    );
+    let expected_a = [
+        ledger_change_from_http(&created, Created),
+        ledger_change_from_http(&updated, Updated),
+        ledger_change_from_http(&cancelled, Cancelled),
+    ];
+    assert_eq!(
+        changes_a
+            .iter()
+            .map(|(_, change)| change)
+            .collect::<Vec<_>>(),
+        expected_a.iter().collect::<Vec<_>>()
+    );
+    assert_eq!(changes_b.len(), 1);
+    assert_eq!(changes_b[0].1, ledger_change_from_http(&foreign, Created));
+    assert_eq!(changes_global.len(), 1);
+    assert_eq!(
+        changes_global[0].1,
+        ledger_change_from_http(&personal, Created)
+    );
+    assert!(changes_unscoped.is_empty());
+
+    let resumed = subscribe(project_a)
+        .header("Last-Event-ID", changes_a[0].0.to_string())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(
+        ledger_events_before_marker(resumed, completed).await,
+        changes_a[1..]
+    );
+
+    stop_server(host_handle, host_join).await;
 }
 
 #[actix_web::test]

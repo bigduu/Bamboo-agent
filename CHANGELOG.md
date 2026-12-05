@@ -13,6 +13,10 @@ cut by the release train, rather than SemVer point releases. Changes between
 nightlies are tracked in the git history and merged PRs (the source of truth);
 the SemVer sections below are retained for the historical `0.x` releases.
 
+### Added
+
+- Publish scope-specific Ledger creation, update, and cancellation notices through the account stream (#3579).
+
 ### Changed
 
 - Raised the minimum supported Rust version from 1.84 to 1.95 to match the

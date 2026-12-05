@@ -50,6 +50,27 @@ This endpoint is independent of `ticket_mutation` and `ticket_dispatch`: it
 does not change either flag or attach/import a Ticket scope. Session-list GETs
 remain read-only and include the real empty Supervisor after it is opened.
 
+### Ledger change notifications
+
+Subscribe to one Ledger scope through the authenticated account SSE stream.
+
+```http
+GET /api/v1/stream?ledger_scope=global
+GET /api/v1/stream?ledger_scope=project&ledger_project_key=project-a
+```
+
+For a Project subscription, use the same project key as the Ledger record
+read. Bamboo applies the selected scope to both live changes and replay.
+
+A committed creation, update, or cancellation produces a
+`ledger_record_changed` account event. Its `change` contains `record_id`,
+`scope`, `project_key` for Project records, `kind` (`created`, `updated`,
+or `cancelled`), and `revision`. The revision equals the committed record's
+`updated_at`. Use the record endpoint to retrieve its current contents.
+
+Resume the same subscription with `Last-Event-ID` or `since`. Fetch the
+current Ledger records when changing scope or receiving a `feed_reset`.
+
 ### Responses Tool Limit
 
 Ordinary forwarding through `POST /openai/v1/responses` accepts at most

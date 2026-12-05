@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use bamboo_agent_core::AgentEvent;
 use bamboo_domain::{RootActorRuntimeWrite, Storage};
+use bamboo_memory::ledger_store::LedgerStore;
 use chrono::Utc;
 use fs2::FileExt;
 use tokio::sync::oneshot;
@@ -240,6 +241,36 @@ impl AccountEventSink {
             self.dropped.fetch_add(1, Ordering::Relaxed);
             tracing::warn!("account change-feed inbox full or closed; event dropped");
         }
+    }
+
+    /// Open a Ledger store whose successful mutations reach the account feed.
+    pub fn ledger_store(self: &Arc<Self>, data_dir: impl Into<PathBuf>) -> LedgerStore {
+        let sink = Arc::clone(self);
+        LedgerStore::new(data_dir).with_change_reservation(move || {
+            let sender = sink.tx.clone();
+            async move {
+                let permit = tokio::time::timeout(CONFIRMATION_TIMEOUT, sender.reserve_owned())
+                    .await
+                    .map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "Ledger change feed is busy",
+                        )
+                    })?
+                    .map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "Ledger change feed is unavailable",
+                        )
+                    })?;
+                Ok(move |change| {
+                    permit.send(QueuedEvent::Legacy((
+                        None,
+                        AgentEvent::LedgerRecordChanged { change },
+                    )));
+                })
+            }
+        })
     }
 
     /// Reserve a durable frame before taking a local session publication lock.

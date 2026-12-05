@@ -36,6 +36,7 @@
 //! ```
 
 use crate::tools::ToolResult;
+use bamboo_domain::ledger::LedgerRecordChange;
 use bamboo_domain::{
     AgentHookPoint, HookResult, PendingQuestionSource, TaskItem, TaskItemStatus, TaskList,
 };
@@ -811,6 +812,9 @@ pub enum AgentEvent {
     #[serde(rename = "config.changed")]
     ConfigChanged { section: String, revision: u64 },
 
+    /// Invalidate a committed record in the subscriber's Ledger scope.
+    LedgerRecordChanged { change: LedgerRecordChange },
+
     /// A configuration edit was rejected while the prior runtime stayed live.
     #[serde(rename = "config.invalid")]
     ConfigInvalid { section: String, revision: u64 },
@@ -1120,6 +1124,7 @@ impl AgentEvent {
                 | AgentEvent::ProjectArchived { .. }
                 | AgentEvent::SessionProjectUpdated { .. }
                 | AgentEvent::ConfigChanged { .. }
+                | AgentEvent::LedgerRecordChanged { .. }
                 | AgentEvent::ConfigInvalid { .. }
                 | AgentEvent::ConfigRecovered { .. }
                 | AgentEvent::WorkflowRecovered { .. }
