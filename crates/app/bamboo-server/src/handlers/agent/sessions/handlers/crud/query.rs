@@ -4,7 +4,8 @@ use actix_web::{web, HttpResponse, Result};
 use bamboo_agent_core::SessionKind;
 
 use crate::app_state::AppState;
-use crate::handlers::agent::local_chat;
+use crate::error::AppError;
+use crate::handlers::agent::{local_chat, sessions::PROJECT_CATEGORY_LIST_FEATURE};
 
 use super::super::super::types::{
     GetSessionResponse, ListSessionsQuery, ListSessionsResponse, SessionActiveWorkflow,
@@ -57,6 +58,26 @@ pub async fn list_sessions(
     state: web::Data<AppState>,
     query: web::Query<ListSessionsQuery>,
 ) -> Result<HttpResponse> {
+    let project_id = query
+        .project_id
+        .as_ref()
+        .map(bamboo_domain::ProjectId::as_str);
+    let filter_by_category = query.category.is_some() || query.uncategorized;
+    if filter_by_category && project_id.is_none() {
+        return Err(AppError::BadRequest("Category filters require project_id".into()).into());
+    }
+    if query.category.is_some() && query.uncategorized {
+        return Err(
+            AppError::BadRequest("Choose either category or uncategorized=true".into()).into(),
+        );
+    }
+    let category = query
+        .category
+        .as_deref()
+        .map(bamboo_domain::normalize_session_category)
+        .transpose()
+        .map_err(|error| AppError::BadRequest(error.to_string()))?;
+
     let mut running = running_session_ids(&state).await;
     let mut entries = state.session_store.session_list_snapshot().await;
     entries.retain(|entry| {
@@ -105,6 +126,13 @@ pub async fn list_sessions(
                 .as_deref()
                 .is_none_or(|root_session_id| entry.root_session_id == root_session_id)
         })
+        .filter(|entry| {
+            project_id.is_none_or(|id| entry.project_id.as_deref().map(str::trim) == Some(id))
+        })
+        .filter(|entry| {
+            !filter_by_category
+                || (entry.kind == SessionKind::Root && entry.category.as_deref() == category)
+        })
         .collect();
 
     // Server-enforced pagination bounds the filtered response so both root and
@@ -146,6 +174,7 @@ pub async fn list_sessions(
                 crate::discussions::FEATURE,
                 crate::discussions::guests::FEATURE,
                 "work_session_binding",
+                PROJECT_CATEGORY_LIST_FEATURE,
             ])
             .collect(),
     }))
@@ -401,6 +430,8 @@ mod clamp_tests {
 #[cfg(test)]
 mod pagination_http_tests {
     use actix_web::{test, web, App};
+    use bamboo_domain::{ProjectId, SESSION_CATEGORY_METADATA_KEY};
+    use chrono::{Duration, Utc};
     use serde_json::Value;
     use tempfile::tempdir;
 
@@ -622,6 +653,146 @@ mod pagination_http_tests {
             .await;
             assert_eq!(detail["session"]["running_child_count"], running_children);
             assert_eq!(detail["session"]["subagent_count"], descendants);
+        }
+    }
+
+    #[actix_web::test]
+    async fn list_sessions_project_category_paginate_matching_roots() {
+        let home = tempdir().unwrap();
+        let left_workspace = tempdir().unwrap();
+        let right_workspace = tempdir().unwrap();
+        let state = web::Data::new(
+            Box::pin(AppState::new(home.path().to_path_buf()))
+                .await
+                .unwrap(),
+        );
+        let left = state
+            .project_store
+            .create_with_project_path(
+                "Left",
+                None,
+                left_workspace.path().to_string_lossy(),
+                vec![],
+            )
+            .unwrap()
+            .id;
+        let right = state
+            .project_store
+            .create_with_project_path(
+                "Right",
+                None,
+                right_workspace.path().to_string_lossy(),
+                vec![],
+            )
+            .unwrap()
+            .id;
+        let now = Utc::now();
+        let root = |id: &str, project: &ProjectId, category: Option<&str>, age| {
+            let mut session = Session::new(id, "model");
+            session.set_project_id_meta(project.as_str());
+            if let Some(category) = category {
+                session
+                    .metadata
+                    .insert(SESSION_CATEGORY_METADATA_KEY.into(), category.into());
+            }
+            session.created_at = now - Duration::seconds(age);
+            session.updated_at = session.created_at;
+            session
+        };
+        let oldest_match = root("older-match", &left, Some("__new__"), 4);
+        let mut child = Session::new_child_of("matching-child", &oldest_match, "model", "Child");
+        child.set_project_id_meta(left.as_str());
+        for session in [
+            root("newest-foreign", &right, Some("__new__"), 0),
+            root("different-label", &left, Some("*"), 1),
+            root("uncategorized-root", &left, None, 2),
+            root("newer-match", &left, Some("__new__"), 3),
+            oldest_match,
+            child,
+        ] {
+            state.storage.save_session(&session).await.unwrap();
+        }
+        let mut runner = bamboo_engine::AgentRunner::new();
+        runner.status = crate::app_state::AgentStatus::Running;
+        state
+            .agent_runners
+            .write()
+            .await
+            .insert("matching-child".into(), runner);
+
+        let app = test::init_service(App::new().app_data(state).configure(configure_routes)).await;
+        for (filters, total, offset, next, expected) in [
+            ("kind=root", 4, 0, Some(1), "different-label"),
+            ("category=__new__&kind=root", 2, 0, Some(1), "newer-match"),
+            (
+                "category=__new__&kind=root&offset=1",
+                2,
+                1,
+                None,
+                "older-match",
+            ),
+            ("category=%2A", 1, 0, None, "different-label"),
+            ("category=%20__new__%20&offset=1", 2, 1, None, "older-match"),
+            ("uncategorized=true", 1, 0, None, "uncategorized-root"),
+            (
+                "kind=child&root_session_id=older-match",
+                1,
+                0,
+                None,
+                "matching-child",
+            ),
+        ] {
+            let page: Value = test::call_and_read_body_json(
+                &app,
+                test::TestRequest::get()
+                    .uri(&format!(
+                        "/api/v1/sessions?project_id={left}&limit=1&{filters}"
+                    ))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(page["total"], total, "{filters}");
+            assert_eq!(page["offset"], offset, "{filters}");
+            assert_eq!(page["next_offset"].as_u64(), next, "{filters}");
+            assert_eq!(page["sessions"].as_array().unwrap().len(), 1, "{filters}");
+            assert!(page["features"]
+                .as_array()
+                .unwrap()
+                .contains(&Value::from("sessions.project_category_list.v1")));
+            let row = &page["sessions"][0];
+            assert_eq!(row["id"], expected, "{filters}");
+            assert_eq!(row["project_id"], left.as_str(), "{filters}");
+            if expected == "older-match" {
+                assert_eq!(row["subagent_count"], 1);
+                assert_eq!(row["running_child_count"], 1);
+            }
+        }
+    }
+
+    #[actix_web::test]
+    async fn list_sessions_project_category_rejects_invalid_filters() {
+        let state = app_state_with_sessions(0).await;
+        let app = test::init_service(App::new().app_data(state).configure(configure_routes)).await;
+        for filters in [
+            "category=Support",
+            "uncategorized=true",
+            "project_id=left&category=Support&uncategorized=true",
+            "project_id=left&category=",
+            "project_id=left&category=Support%0A",
+            "project_id=bad%20id",
+        ] {
+            let response = test::call_service(
+                &app,
+                test::TestRequest::get()
+                    .uri(&format!("/api/v1/sessions?{filters}"))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(
+                response.status(),
+                actix_web::http::StatusCode::BAD_REQUEST,
+                "{filters}"
+            );
         }
     }
 
