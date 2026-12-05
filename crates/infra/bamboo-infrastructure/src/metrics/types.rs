@@ -182,6 +182,24 @@ pub struct SessionMetrics {
     pub total_tokens_saved: u64,
 }
 
+/// One provider report with a known total prompt size and cache-read count.
+#[derive(Debug, Clone)]
+pub struct ModelCallPrefixCacheUsage {
+    pub call_id: String,
+    pub session_id: String,
+    pub completed_at: DateTime<Utc>,
+    pub input_tokens: u64,
+    pub cache_read_input_tokens: u64,
+}
+
+/// Paired token totals for calls with a complete prefix-cache report.
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionPrefixCacheUsage {
+    pub input_tokens: u128,
+    pub cache_read_input_tokens: u128,
+    pub measured_calls: u64,
+}
+
 /// Detailed session metrics with round information
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SessionDetail {
@@ -189,6 +207,9 @@ pub struct SessionDetail {
     pub session: SessionMetrics,
     /// Metrics for each round in the session
     pub rounds: Vec<RoundMetrics>,
+    /// None when no retained calls report both input and cache reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_cache_usage: Option<SessionPrefixCacheUsage>,
 }
 
 /// Outcome of Bamboo's automatic compact-memory recall at the prompt boundary.
