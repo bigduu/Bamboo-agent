@@ -220,8 +220,7 @@ function runPublish(t, replies = {}, { mode = 'publish', publishStatus = 0, corr
   const receipt = JSON.stringify({ version, sourceRevision: '1'.repeat(40), manifestSha256: '2'.repeat(64), packages })
   fs.writeFileSync(path.join(dir, 'receipt.json'), receipt)
   if (corrupt) fs.appendFileSync(path.join(dir, packages.at(-1).filename), 'changed')
-  const preload = path.join(dir, 'fixture.bash')
-  fs.writeFileSync(preload, [
+  const fixtureScript = [
     "curl() {",
     "  local output next integrity version name response_name queue required deadline",
     "  while (( $# > 1 )); do",
@@ -289,16 +288,16 @@ function runPublish(t, replies = {}, { mode = 'publish', publishStatus = 0, corr
     "  SECONDS=$((SECONDS + $1))",
     "}",
     "export -f curl npm sleep",
-  ].join('\n') + '\n')
+    'source scripts/npm-publish.sh "$@"',
+  ].join('\n') + '\n'
   const env = {
     ...process.env, FIXTURE_CALLS: calls, FIXTURE_VERSION: version,
     FIXTURE_PUBLISH_STATUS: String(publishStatus), FIXTURE_INTEGRITY: integrity,
   }
   delete env.BASH_ENV
-  const result = spawnSync('bash', [
-    '-c', 'source "$1"; shift; source "$@"', 'bamboo-npm-fixture',
-    preload, 'scripts/npm-publish.sh', mode, dir, sha256(receipt),
-  ], { cwd: root, encoding: 'utf8', timeout: 20_000, env })
+  const result = spawnSync('bash', ['-s', '--', mode, dir, sha256(receipt)], {
+    cwd: root, encoding: 'utf8', timeout: 20_000, env, input: fixtureScript,
+  })
   assert.ifError(result.error)
   return { status: result.status, log: result.stdout + result.stderr, calls: fs.readFileSync(calls, 'utf8').trim().split('\n').filter(Boolean) }
 }
