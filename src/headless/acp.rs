@@ -5,21 +5,24 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use actix_web::web;
-use agent_client_protocol::schema::ProtocolVersion;
-use agent_client_protocol::v1::schema::{
+use agent_client_protocol::schema::{
     CancelNotification, ContentBlock, ContentChunk, Implementation, InitializeRequest,
     InitializeResponse, NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse,
-    SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
-    SessionConfigSelectOption, SessionId, SessionNotification, SessionUpdate,
-    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StopReason, ToolCall,
-    ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, Usage,
+    ProtocolVersion, SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
+    SessionId, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
+    SetSessionConfigOptionResponse, StopReason, ToolCall, ToolCallStatus, ToolCallUpdate,
+    ToolCallUpdateFields, Usage,
 };
-use agent_client_protocol::{on_receive_notification, on_receive_request, Agent, Error, Stdio};
+use agent_client_protocol::{
+    on_receive_notification, on_receive_request, Agent, Error, JsonRpcNotification, JsonRpcRequest,
+    Stdio,
+};
 use bamboo_agent_core::{AgentEvent, TokenUsage};
 use bamboo_domain::ProviderModelRef;
 use bamboo_server::app_state::AppState;
 use parking_lot::Mutex;
-use serde_json::json;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio::task::LocalSet;
 use tokio_util::sync::CancellationToken;
@@ -55,10 +58,34 @@ pub struct AcpArgs {
     artifacts_dir: Option<PathBuf>,
 }
 
+// Keep the current ACP v1 request fields that this SDK does not expose, so
+// Bamboo can reject unsupported session instructions and cancel by request ID.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcRequest)]
+#[request(method = "session/new", response = NewSessionResponse)]
+#[serde(rename_all = "camelCase")]
+struct NewSessionParams {
+    #[serde(flatten)]
+    request: NewSessionRequest,
+    system_prompt: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcNotification)]
+#[notification(method = "$/cancel_request")]
+#[serde(rename_all = "camelCase")]
+struct CancelRequest {
+    request_id: Value,
+}
+
 #[derive(Default)]
 struct Sessions {
     items: HashMap<SessionId, Session>,
-    active: Option<(SessionId, CancellationToken)>,
+    active: Option<ActivePrompt>,
+}
+
+struct ActivePrompt {
+    session: SessionId,
+    request_id: Value,
+    cancellation: CancellationToken,
 }
 
 struct Session {
@@ -128,6 +155,7 @@ pub async fn serve(args: AcpArgs, data_dir: PathBuf) -> Result<(), String> {
     let for_new = endpoint.clone();
     let for_options = endpoint.clone();
     let for_cancel = endpoint.clone();
+    let for_request_cancel = endpoint.clone();
 
     // The Actix execute handlers may hold local response bodies across awaits.
     // Keep the turn on this LocalSet and leave the ACP dispatch loop available
@@ -135,7 +163,7 @@ pub async fn serve(args: AcpArgs, data_dir: PathBuf) -> Result<(), String> {
     LocalSet::new()
         .run_until(
             Agent
-                .v1()
+                .builder()
                 .name("bamboo")
                 .on_receive_request(
                     async |_: InitializeRequest, responder, _| {
@@ -148,7 +176,7 @@ pub async fn serve(args: AcpArgs, data_dir: PathBuf) -> Result<(), String> {
                     on_receive_request!(),
                 )
                 .on_receive_request(
-                    async move |request: NewSessionRequest, responder, _| {
+                    async move |request: NewSessionParams, responder, _| {
                         responder.respond_with_result(for_new.new_session(request))
                     },
                     on_receive_request!(),
@@ -161,35 +189,36 @@ pub async fn serve(args: AcpArgs, data_dir: PathBuf) -> Result<(), String> {
                 )
                 .on_receive_notification(
                     async move |request: CancelNotification, _| {
-                        for_cancel.cancel(&request.session_id);
+                        for_cancel.cancel_prompt(|active| active.session == request.session_id);
+                        Ok(())
+                    },
+                    on_receive_notification!(),
+                )
+                .on_receive_notification(
+                    async move |request: CancelRequest, _| {
+                        for_request_cancel
+                            .cancel_prompt(|active| active.request_id == request.request_id);
                         Ok(())
                     },
                     on_receive_notification!(),
                 )
                 .on_receive_request(
                     async move |request: PromptRequest, responder, connection| {
-                        let prompt = match endpoint.admit_prompt(request) {
+                        let prompt = match endpoint.admit_prompt(request, responder.id()) {
                             Ok(prompt) => prompt,
                             Err(error) => return responder.respond_with_error(error),
                         };
                         let endpoint = endpoint.clone();
-                        let request_cancellation = responder.cancellation();
                         tokio::task::spawn_local(async move {
                             let session = prompt.session.clone();
-                            let execution = endpoint.run_prompt(prompt, |update| {
-                                connection.send_notification(SessionNotification::new(
-                                    session.clone(),
-                                    update,
-                                ))
-                            });
-                            tokio::pin!(execution);
-                            let response = tokio::select! {
-                                result = &mut execution => result,
-                                _ = request_cancellation.cancelled() => {
-                                    endpoint.cancel(&session);
-                                    execution.await
-                                }
-                            };
+                            let response = endpoint
+                                .run_prompt(prompt, |update| {
+                                    connection.send_notification(SessionNotification::new(
+                                        session.clone(),
+                                        update,
+                                    ))
+                                })
+                                .await;
                             let _ = responder.respond_with_result(response);
                         });
                         Ok(())
@@ -203,7 +232,11 @@ pub async fn serve(args: AcpArgs, data_dir: PathBuf) -> Result<(), String> {
 }
 
 impl Endpoint {
-    fn new_session(&self, request: NewSessionRequest) -> Result<NewSessionResponse, Error> {
+    fn new_session(&self, params: NewSessionParams) -> Result<NewSessionResponse, Error> {
+        let NewSessionParams {
+            request,
+            system_prompt,
+        } = params;
         if !request.cwd.is_absolute() || !request.cwd.is_dir() {
             return Err(invalid(
                 "ACP session cwd must be an existing absolute directory",
@@ -211,7 +244,7 @@ impl Endpoint {
         }
         if !request.mcp_servers.is_empty()
             || !request.additional_directories.is_empty()
-            || request.system_prompt.is_some()
+            || system_prompt.is_some()
         {
             return Err(invalid(
                 "Configure MCP, workspace scope and instructions in Bamboo",
@@ -245,10 +278,10 @@ impl Endpoint {
         if !self.sessions.lock().items.contains_key(&request.session_id) {
             return Err(invalid("unknown ACP session"));
         }
+        let value = request.value.0.as_ref();
         let valid = request.config_id.0.as_ref() == "model"
-            && matches!(&request.value, SessionConfigOptionValue::ValueId { value }
-                if value.0.as_ref() == self.target.model
-                || value.0.as_ref() == format!("{}/{}", self.target.provider, self.target.model));
+            && (value == self.target.model
+                || value == format!("{}/{}", self.target.provider, self.target.model));
         if !valid {
             return Err(invalid(
                 "ACP can select the model configured for this Bamboo process",
@@ -257,7 +290,7 @@ impl Endpoint {
         Ok(SetSessionConfigOptionResponse::new(self.config_options()))
     }
 
-    fn admit_prompt(&self, request: PromptRequest) -> Result<Prompt, Error> {
+    fn admit_prompt(&self, request: PromptRequest, request_id: Value) -> Result<Prompt, Error> {
         let mut parts = Vec::new();
         for part in request.prompt {
             parts.push(match part {
@@ -299,7 +332,11 @@ impl Endpoint {
             }),
         };
         let cancellation = CancellationToken::new();
-        sessions.active = Some((request.session_id.clone(), cancellation.clone()));
+        sessions.active = Some(ActivePrompt {
+            session: request.session_id.clone(),
+            request_id,
+            cancellation: cancellation.clone(),
+        });
         Ok(Prompt {
             session: request.session_id,
             turn_id,
@@ -308,12 +345,10 @@ impl Endpoint {
         })
     }
 
-    fn cancel(&self, id: &SessionId) {
+    fn cancel_prompt(&self, matches: impl FnOnce(&ActivePrompt) -> bool) {
         let sessions = self.sessions.lock();
-        if let Some((active, token)) = &sessions.active {
-            if active == id {
-                token.cancel();
-            }
+        if let Some(active) = sessions.active.as_ref().filter(|active| matches(active)) {
+            active.cancellation.cancel();
         }
     }
 
@@ -420,8 +455,7 @@ fn session_update(turn: Uuid, event: AgentEvent) -> Option<SessionUpdate> {
             tool_name,
             arguments,
         } => SessionUpdate::ToolCall(
-            ToolCall::new(call_id(tool_call_id), tool_name.clone())
-                .name(tool_name)
+            ToolCall::new(call_id(tool_call_id), tool_name)
                 .status(ToolCallStatus::InProgress)
                 .raw_input(arguments),
         ),
