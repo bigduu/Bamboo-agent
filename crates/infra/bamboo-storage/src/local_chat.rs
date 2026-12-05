@@ -24,6 +24,9 @@ use crate::SessionIndexEntry;
 const PREFIX: &str = "local-chat-";
 const FORMAT_VERSION: u8 = 1;
 
+/// The Actor lineage Root backs a JSONL conversation and follows its lifecycle.
+pub const DELEGATION_LINEAGE_ORIGIN: &str = "local_chat_delegation";
+
 pub fn session_id(message_id: Uuid) -> String {
     format!("{PREFIX}{message_id}")
 }

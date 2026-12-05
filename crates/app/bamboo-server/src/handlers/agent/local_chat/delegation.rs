@@ -8,15 +8,16 @@ use bamboo_agent_core::tools::{FrameworkSessionToolKind, FunctionSchema, ToolCal
 use bamboo_agent_core::AgentEvent;
 use bamboo_domain::{ProviderModelRef, Session, SessionKind};
 use bamboo_engine::execution::child_completion::{
-    is_local_chat_delegation_parent, ChildCompletionSource, LOCAL_CHAT_DELEGATION_ORIGIN,
-    LOCAL_CHAT_DELEGATION_ROLE,
+    is_local_chat_delegation_parent, ChildCompletionSource, LOCAL_CHAT_DELEGATION_ROLE,
 };
 use bamboo_engine::external_agents::config::LOCAL_ACTOR_AGENT_ID;
 use bamboo_engine::project_context::WorkspaceSource;
 use bamboo_engine::session_app::child_session::{
     cancel_child_action, create_child_action, CreateChildInput,
 };
-use bamboo_storage::local_chat::{Delegation, DelegationResult, DelegationStatus};
+use bamboo_storage::local_chat::{
+    Delegation, DelegationResult, DelegationStatus, DELEGATION_LINEAGE_ORIGIN,
+};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
@@ -299,10 +300,9 @@ async fn create_parent(
     parent.updated_at = birth;
     parent.model_ref = Some(target.clone());
     parent.set_provider_name(&target.provider);
-    parent.metadata.insert(
-        "session.origin.v1".into(),
-        LOCAL_CHAT_DELEGATION_ORIGIN.into(),
-    );
+    parent
+        .metadata
+        .insert("session.origin.v1".into(), DELEGATION_LINEAGE_ORIGIN.into());
     state.storage.save_session(&parent).await?;
     Ok(parent)
 }

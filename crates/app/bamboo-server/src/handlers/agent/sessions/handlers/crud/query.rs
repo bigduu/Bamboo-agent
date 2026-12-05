@@ -61,7 +61,7 @@ pub async fn list_sessions(
     let mut entries = state.session_store.session_list_snapshot().await;
     entries.retain(|entry| {
         entry.session_origin.as_deref()
-            != Some(bamboo_engine::execution::child_completion::LOCAL_CHAT_DELEGATION_ORIGIN)
+            != Some(bamboo_storage::local_chat::DELEGATION_LINEAGE_ORIGIN)
     });
     let mut local = state.local_chats.list().await;
     if !local.is_empty() {

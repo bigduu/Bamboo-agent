@@ -279,6 +279,28 @@ async fn local_chat_writes_back_one_actor_result_and_reopens_without_dispatching
         "the Actor lineage stub owns no Chat messages"
     );
 
+    let cleanup: Value = http
+        .post(format!("http://127.0.0.1:{port}/api/v1/sessions/cleanup"))
+        .json(&json!({"mode":"empty", "keep_pinned":false}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let deleted = cleanup["deleted_session_ids"].as_array().unwrap();
+    assert!(!deleted
+        .iter()
+        .any(|removed| removed == &id || removed == &task_id));
+    assert!(state
+        .storage
+        .load_session(&task_id)
+        .await
+        .unwrap()
+        .is_some());
+
     // Stop the old host with the result write blocked. Reopen the exact durable
     // prefix: committed Child, no JSONL result or parent completion.
     drop(socket);

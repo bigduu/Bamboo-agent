@@ -7606,8 +7606,23 @@ impl SessionStoreV2 {
             HashSet::new()
         };
 
-        // Helper to decide whether an entry is protected.
+        // The public JSONL conversation owns these Actor lineages. The
+        // empty canonical Root is an execution anchor, not a blank chat.
+        let local_chat_roots: HashSet<&str> = entries
+            .iter()
+            .filter(|entry| {
+                entry.kind == SessionKind::Root
+                    && entry.session_origin.as_deref()
+                        == Some(crate::local_chat::DELEGATION_LINEAGE_ORIGIN)
+            })
+            .map(|entry| entry.id.as_str())
+            .collect();
         let is_protected = |e: &SessionIndexEntry| -> bool {
+            if local_chat_roots.contains(e.id.as_str())
+                || local_chat_roots.contains(e.root_session_id.as_str())
+            {
+                return true;
+            }
             if !keep_pinned {
                 return false;
             }
