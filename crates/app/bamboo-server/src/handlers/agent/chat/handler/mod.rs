@@ -255,6 +255,11 @@ pub async fn handler(
     http_request: HttpRequest,
     req: web::Json<ChatRequest>,
 ) -> HttpResponse {
+    if let Some(response) =
+        crate::handlers::agent::local_chat::try_send(&state, &http_request, &req).await
+    {
+        return response;
+    }
     if req.expected_root_mode.as_ref().is_some_and(|mode| {
         !mode.is_valid()
             || req

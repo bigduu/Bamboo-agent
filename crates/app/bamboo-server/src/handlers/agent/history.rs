@@ -226,6 +226,38 @@ pub async fn handler(
     {
         query.limit = Some(RECENT_HISTORY_MESSAGE_LIMIT);
     }
+    if state.local_chats.contains(&session_id).await {
+        let read = state
+            .local_chats
+            .read(&session_id, |log, persistence| {
+                log.turns.first().map(|first| {
+                    let mut session =
+                        Session::new(session_id.clone(), first.input.model_ref.model.clone());
+                    session.created_at = first.input.user.created_at;
+                    session.messages = log.messages().cloned().collect();
+                    (session, persistence)
+                })
+            })
+            .await;
+        let (session, persistence) = match read {
+            Ok(Some(current)) => current,
+            Ok(None) => {
+                return super::local_chat::storage_error(std::io::ErrorKind::NotFound.into())
+            }
+            Err(error) => return super::local_chat::storage_error(error),
+        };
+        return match render_history(&session_id, session, &query) {
+            Ok(body) => {
+                let mut response = history_response(body);
+                response.headers_mut().insert(
+                    header::HeaderName::from_static("bamboo-history-persistence"),
+                    header::HeaderValue::from_static(persistence.as_str()),
+                );
+                response
+            }
+            Err(error) => error.response(&session_id),
+        };
+    }
     match query.page() {
         Ok(Some(page)) => return read_history_page(&state, &session_id, page).await,
         Ok(None) => {}

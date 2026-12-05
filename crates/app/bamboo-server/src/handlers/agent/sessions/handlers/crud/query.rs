@@ -4,12 +4,33 @@ use actix_web::{web, HttpResponse, Result};
 use bamboo_agent_core::SessionKind;
 
 use crate::app_state::AppState;
+use crate::handlers::agent::local_chat;
 
 use super::super::super::types::{
     GetSessionResponse, ListSessionsQuery, ListSessionsResponse, SessionActiveWorkflow,
     SessionSummary,
 };
 use super::running::{is_session_running, running_session_ids};
+
+fn reconcile_local_status(
+    state: &AppState,
+    entry: &mut bamboo_storage::SessionIndexEntry,
+    running: &mut std::collections::HashSet<String>,
+) {
+    if state
+        .local_chats
+        .live(&entry.id)
+        .is_some_and(|run| run.progress.borrow().terminal.is_none())
+    {
+        entry.last_run_status = Some("running".into());
+        running.insert(entry.id.clone());
+    } else if entry.last_run_status.as_deref() == Some("running") {
+        entry.last_run_status = Some("error".into());
+        entry.last_run_error = bamboo_storage::local_chat::Outcome::Interrupted
+            .error()
+            .map(str::to_owned);
+    }
+}
 
 /// Default page size for `GET /api/v1/sessions` when the client omits `limit`.
 /// Deliberately generous so a typical client sees all of its recent sessions in
@@ -33,8 +54,16 @@ pub async fn list_sessions(
     state: web::Data<AppState>,
     query: web::Query<ListSessionsQuery>,
 ) -> Result<HttpResponse> {
-    let running = running_session_ids(&state).await;
-    let entries = state.session_store.session_list_snapshot().await;
+    let mut running = running_session_ids(&state).await;
+    let mut entries = state.session_store.session_list_snapshot().await;
+    let mut local = state.local_chats.list().await;
+    if !local.is_empty() {
+        for entry in &mut local {
+            reconcile_local_status(&state, entry, &mut running);
+        }
+        entries.extend(local);
+        entries.sort_by(|a, b| b.last_activity_at.cmp(&a.last_activity_at));
+    }
 
     // Compute running child counts per parent session over the FULL set: a
     // parent's running children may land on a different page, so this count must
@@ -121,6 +150,33 @@ pub async fn get_session(
     path: web::Path<String>,
 ) -> Result<HttpResponse> {
     let session_id = path.into_inner();
+    if state.local_chats.contains(&session_id).await {
+        let mut entry = match state
+            .local_chats
+            .read(&session_id, |log, _| log.index_entry(&session_id))
+            .await
+        {
+            Ok(Some(entry)) => entry,
+            Ok(None) => {
+                return Ok(local_chat::storage_error(
+                    std::io::ErrorKind::NotFound.into(),
+                ))
+            }
+            Err(error) => return Ok(local_chat::storage_error(error)),
+        };
+        let mut running = std::collections::HashSet::new();
+        reconcile_local_status(&state, &mut entry, &mut running);
+        let provider = entry
+            .model_ref
+            .as_ref()
+            .map(|target| target.provider.clone());
+        let mut session = SessionSummary::from_entry(entry, running.contains(&session_id));
+        session.thinking_mode = Some(bamboo_domain::RootThinkingMode::Standard);
+        session.root_orchestration_only = Some(false);
+        session.live_model_selection = Some(false);
+        session.provider = provider;
+        return Ok(HttpResponse::Ok().json(GetSessionResponse { session }));
+    }
     match state.session_store.get_index_entry(&session_id).await {
         Some(entry) => {
             let is_running = is_session_running(&state, &session_id).await;

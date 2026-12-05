@@ -48,6 +48,24 @@ use crate::app_state::AppState;
 /// ```
 pub async fn handler(state: web::Data<AppState>, path: web::Path<String>) -> Result<HttpResponse> {
     let session_id = path.into_inner();
+    if state.local_chats.contains(&session_id).await {
+        let result = tokio::spawn(async move {
+            state.local_chats.delete(&session_id).await?;
+            state.account_sink.record(
+                Some(&session_id),
+                &bamboo_agent_core::AgentEvent::SessionDeleted {
+                    session_id: session_id.clone(),
+                },
+            );
+            Ok(())
+        })
+        .await
+        .map_err(|_| crate::error::json_internal_server_error("Session deletion interrupted"))?;
+        return Ok(match result {
+            Ok(()) => HttpResponse::Ok().finish(),
+            Err(error) => super::local_chat::storage_error(error),
+        });
+    }
     // Storage's physical deletion can outlive an aborted HTTP waiter. Keep
     // browser cleanup in that same owned operation, rather than leaving an
     // await/cancellation gap between deleting the chat and retiring its host.

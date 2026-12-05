@@ -55,6 +55,267 @@ async fn stop_server(
         .expect("server exits cleanly");
 }
 
+#[actix_web::test]
+async fn local_chat_starts_streams_and_accepts_followups_while_disk_is_locked() {
+    use actix_web::HttpServer;
+    use bamboo_storage::local_chat::{self, Position, Store};
+    use std::sync::Mutex;
+    use tokio_tungstenite::connect_async;
+
+    let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let release = Arc::new(Notify::new());
+    let (provider_listener, upstream_port) = test_listener();
+    let provider = {
+        let captured = captured.clone();
+        let release = release.clone();
+        HttpServer::new(move || {
+            App::new().app_data(web::Data::new((captured.clone(), release.clone()))).route(
+                "/v1/chat/completions",
+                web::post().to(|body: web::Json<Value>, fixture: web::Data<(Arc<Mutex<Vec<Value>>>, Arc<Notify>)>| async move {
+                    let turn = {
+                        let mut requests = fixture.get_ref().0.lock().unwrap();
+                        requests.push(body.into_inner());
+                        requests.len()
+                    };
+                    let release = fixture.get_ref().1.clone();
+                    let frames = async_stream::stream! {
+                        let reply = format!("reply-{turn}");
+                        yield Ok::<_, std::io::Error>(web::Bytes::from(format!(
+                            "data: {}\n\n", json!({"id":"fixture","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"content":reply}}]})
+                        )));
+                        release.notified().await;
+                        yield Ok(web::Bytes::from_static(b"data: [DONE]\n\n"));
+                    };
+                    HttpResponse::Ok().content_type("text/event-stream").streaming(frames)
+                }),
+            )
+        }).workers(1).disable_signals().listen(provider_listener).unwrap().run()
+    };
+    let provider_handle = provider.handle();
+    let provider_join = tokio::spawn(provider);
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("config.json"),
+        json!({
+            "provider":"openai",
+            "default_provider_instance":"openai",
+            "provider_instances":{"openai":{"provider_type":"openai","enabled":true,
+                "api_key":"fixture","base_url":format!("http://127.0.0.1:{upstream_port}/v1"),
+                "model":"gpt-4.1-mini","runtime_models":["gpt-4.1-mini"]}},
+            "defaults":{"chat":{"provider":"openai","model":"gpt-4.1-mini"}},
+            "features":{"provider_model_ref":true,"chat_ultra_by_default":false}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let state = web::Data::new(AppState::new(home.path().to_path_buf()).await.unwrap());
+    let (listener, port) = test_listener();
+    let host = build_h1_server(
+        {
+            let state = state.clone();
+            move || {
+                App::new()
+                    .app_data(state.clone())
+                    .configure(configure_routes)
+            }
+        },
+        vec![listener],
+        1,
+        None,
+    )
+    .unwrap();
+    let host_handle = host.handle();
+    let host_join = tokio::spawn(host);
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let api = format!("http://127.0.0.1:{port}/api/v1");
+    let chat = &format!("{api}/chat");
+    let first_message_id = uuid::Uuid::new_v4();
+    let id = local_chat::session_id(first_message_id);
+    let store = Store::new(home.path());
+    assert_eq!(
+        store.claim_host().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    // Prevent the background task from appending either input or result.
+    let disk_lock = store.open_writer(&id, Position::default()).unwrap();
+    let log = home.path().join("local-chats").join(format!("{id}.jsonl"));
+    let history = format!("{api}/sessions/{id}/history");
+    let mut user_ids = Vec::new();
+    for turn in 1..=2 {
+        let message_id = if turn == 1 {
+            first_message_id
+        } else {
+            uuid::Uuid::new_v4()
+        }
+        .to_string();
+        let request = json!({
+            "session_id":(turn > 1).then_some(&id), "message_id":message_id, "message":format!("question-{turn}"),
+            "model_ref":{"provider":"openai","model":"gpt-4.1-mini"}
+        });
+        let send = || {
+            http.post(chat)
+                .header("Bamboo-Chat-Mode", "local-jsonl")
+                .json(&request)
+                .send()
+        };
+        let ack: Value = send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ack["status"], "local_started");
+        assert_eq!(ack["session_id"], id);
+        user_ids.push(message_id);
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), 0);
+        let (mut socket, _) = connect_async(format!("ws://127.0.0.1:{port}/v2/stream"))
+            .await
+            .unwrap();
+        socket
+            .send(Message::Text(r#"{"type":"hello"}"#.into()))
+            .await
+            .unwrap();
+        socket
+            .send(Message::Text(
+                json!({"type":"subscribe","ch":format!("agent.{id}")})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let streamed = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(frame) = socket.next().await {
+                let frame: Value = serde_json::from_str(frame.unwrap().to_text().unwrap()).unwrap();
+                assert_ne!(frame["event"]["type"], "session_history_committed");
+                if frame["event"]["content"] == format!("reply-{turn}") {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap();
+        assert!(streamed);
+        let retry: Value = send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(retry, ack);
+        release.notify_one();
+        let terminal = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(frame) = socket.next().await {
+                let frame: Value = serde_json::from_str(frame.unwrap().to_text().unwrap()).unwrap();
+                assert_ne!(frame["event"]["type"], "session_history_committed");
+                if frame["control"]["type"] == "terminal" {
+                    return false;
+                }
+                if frame["event"]["type"] == "complete" {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap();
+        assert!(terminal);
+        let response = http
+            .get(&history)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert!(matches!(
+            response.headers()["bamboo-history-persistence"]
+                .to_str()
+                .unwrap(),
+            "pending" | "retrying"
+        ));
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["messages"].as_array().unwrap().len(), turn * 2);
+        assert_eq!(
+            body["messages"][turn * 2 - 1]["content"],
+            format!("reply-{turn}")
+        );
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), 0);
+        assert!(state.session_store.get_index_entry(&id).await.is_none());
+        assert!(!state.agent_runners.read().await.contains_key(&id));
+        socket.close(None).await.unwrap();
+    }
+    let sessions: Value = http
+        .get(format!("{api}/sessions"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(sessions["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| entry["id"] == id && entry["message_count"] == 4));
+    let last_run = state.local_chats.live(&id).unwrap();
+    drop(disk_lock);
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let response = http
+                .get(&history)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            if response.headers()["bamboo-history-persistence"] == "saved" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("background writes save both turns after the disk is unlocked");
+    let records: Vec<Value> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.len(), 4);
+    for (index, message_id) in user_ids.iter().enumerate() {
+        let accepted = &records[index * 2];
+        let finished = &records[index * 2 + 1];
+        assert_eq!(accepted["seq"], index * 2 + 1);
+        assert_eq!(accepted["input"]["user"]["id"], *message_id);
+        assert_eq!(finished["seq"], index * 2 + 2);
+        assert_eq!(finished["message_id"], *message_id);
+    }
+    assert!(last_run.progress.borrow().committed);
+    let requests = captured.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|message| message["content"] == "reply-1"));
+    assert!(requests
+        .iter()
+        .all(|request| { request["tools"].as_array().is_none_or(Vec::is_empty) }));
+    drop(requests);
+    stop_server(host_handle, host_join).await;
+    stop_server(provider_handle, provider_join).await;
+}
+
 async fn stop_server_gracefully(
     handle: actix_web::dev::ServerHandle,
     join: tokio::task::JoinHandle<std::io::Result<()>>,

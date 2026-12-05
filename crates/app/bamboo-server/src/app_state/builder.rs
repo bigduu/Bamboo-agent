@@ -1729,6 +1729,8 @@ impl AppState {
         super::init::start_session_list_refresh(&session_store, mcp_proxy_shutdown.clone());
         Ok(Self {
             browser,
+            local_chats: crate::handlers::agent::local_chat::LocalChats::new(&bamboo_home_dir)
+                .await,
             app_data_dir: bamboo_home_dir,
             discussions,
             memory_store,

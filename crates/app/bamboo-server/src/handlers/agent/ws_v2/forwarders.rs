@@ -855,6 +855,132 @@ pub(crate) fn spawn_side_chat_forwarder(
     })
 }
 
+/// Rebuild the live preview on each attach, then send only newly produced
+/// suffixes. The watch channel coalesces updates while a socket is backlogged.
+pub(crate) fn spawn_local_chat_forwarder(
+    state: web::Data<AppState>,
+    session_id: String,
+    out: OutboundTx,
+    encoding: Encoding,
+    ch: String,
+) -> tokio::task::JoinHandle<()> {
+    use super::super::local_chat;
+
+    tokio::spawn(async move {
+        let seq = AgentSeq::default();
+        let (terminal, committed) = if let Some(run) = state.local_chats.live(&session_id) {
+            let mut progress = run.progress.subscribe();
+            let started = AgentEvent::ExecutionStarted {
+                session_id: session_id.clone(),
+                run_id: run.id.clone(),
+                started_at: run.started_at.to_rfc3339(),
+            };
+            if !emit_agent_event(&out, encoding, &ch, &seq, started, &session_id).await {
+                return;
+            }
+            let mut text_offset = 0;
+            let mut reasoning_offset = 0;
+            let mut initial = true;
+            loop {
+                let (text, reasoning, terminal, committed) = {
+                    let view = progress.borrow_and_update();
+                    let text = view.text[text_offset..].to_owned();
+                    let reasoning = view.reasoning[reasoning_offset..].to_owned();
+                    text_offset = view.text.len();
+                    reasoning_offset = view.reasoning.len();
+                    (text, reasoning, view.terminal.clone(), view.committed)
+                };
+                if initial {
+                    initial = false;
+                    let snapshot = serde_json::json!({
+                        "type": "local_chat_snapshot", "content": text, "reasoning": reasoning
+                    });
+                    if !send_env(
+                        &out,
+                        encoding,
+                        ServerEnvelope::event(&ch, seq.next(), snapshot),
+                    )
+                    .await
+                    {
+                        return;
+                    }
+                } else {
+                    for event in [
+                        AgentEvent::ReasoningToken { content: reasoning },
+                        AgentEvent::Token { content: text },
+                    ] {
+                        let has_content = match &event {
+                            AgentEvent::ReasoningToken { content }
+                            | AgentEvent::Token { content } => !content.is_empty(),
+                            _ => unreachable!(),
+                        };
+                        if has_content
+                            && !emit_agent_event(&out, encoding, &ch, &seq, event, &session_id)
+                                .await
+                        {
+                            return;
+                        }
+                    }
+                }
+                if let Some(terminal) = terminal {
+                    break (terminal, committed);
+                }
+                if progress.changed().await.is_err() {
+                    return;
+                }
+            }
+        } else {
+            match state
+                .local_chats
+                .read(&session_id, |log, persistence| {
+                    log.turns.last().map(|turn| {
+                        (
+                            local_chat::terminal_event(turn.outcome.as_ref()),
+                            turn.outcome.is_some() && persistence == local_chat::Persistence::Saved,
+                        )
+                    })
+                })
+                .await
+            {
+                Ok(Some(replay)) => replay,
+                Ok(None) => return,
+                Err(error) => {
+                    tracing::warn!(%session_id, %error, "Could not replay local chat terminal status");
+                    (
+                        AgentEvent::Error {
+                            message: "Could not load the local chat".into(),
+                        },
+                        false,
+                    )
+                }
+            }
+        };
+        if committed
+            && !emit_agent_event(
+                &out,
+                encoding,
+                &ch,
+                &seq,
+                AgentEvent::SessionHistoryCommitted {
+                    session_id: session_id.clone(),
+                },
+                &session_id,
+            )
+            .await
+        {
+            return;
+        }
+        if emit_agent_event(&out, encoding, &ch, &seq, terminal, &session_id).await {
+            let _ = send_env(
+                &out,
+                encoding,
+                ServerEnvelope::control(&ch, seq.next(), terminal_control("complete")),
+            )
+            .await;
+        }
+    })
+}
+
 /// Spawn an `agent.{sid}` forwarder.
 ///
 /// Replays the active run's published identity, cached critical state events,
