@@ -13,13 +13,16 @@ use std::time::{Duration, Instant};
 use actix_web::{body, web};
 
 use bamboo_agent_core::storage::Storage as _;
-use bamboo_agent_core::{Message, Role, Session, SessionKind, TokenUsage};
+use bamboo_agent_core::{AgentEvent, Message, Role, Session, SessionKind, TokenUsage};
 use bamboo_engine::config::RunDeadline;
 use bamboo_server::app_state::AppState;
 use bamboo_server::handlers::agent::execute::{handle_execute, ExecuteRequest, ExecuteResponse};
 use bamboo_server::handlers::agent::respond::{submit_response, RespondRequest};
 use bamboo_tools::permission::PermissionMode;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
+pub mod acp;
 mod artifacts;
 use artifacts::{RunArtifacts, RunStatus};
 
@@ -231,6 +234,7 @@ enum OutputMode {
     Text,
     Json,
     StreamJson,
+    Protocol,
 }
 
 impl OutputMode {
@@ -247,13 +251,19 @@ impl OutputMode {
     }
 }
 
+#[derive(Default)]
+struct RunControl {
+    events: Option<mpsc::UnboundedSender<AgentEvent>>,
+    cancellation: CancellationToken,
+}
+
 struct StreamResult {
     session_id: Option<String>,
     reply: Option<String>,
     usage: Option<TokenUsage>,
     artifacts: Option<RunArtifacts>,
     artifact_session: Option<Session>,
-    artifact_status: Option<RunStatus>,
+    termination: Option<RunStatus>,
 }
 
 impl Default for StreamResult {
@@ -264,7 +274,7 @@ impl Default for StreamResult {
             usage: Some(TokenUsage::default()),
             artifacts: None,
             artifact_session: None,
-            artifact_status: None,
+            termination: None,
         }
     }
 }
@@ -325,14 +335,27 @@ async fn run_with_output(args: HeadlessArgs, output: OutputMode) -> Result<(), S
 #[cfg(test)]
 async fn run_with_state(args: HeadlessArgs, state: AppState) -> Result<(), String> {
     let output = OutputMode::from_stream_json(args.stream_json);
-    run_with_state_and_output(args, Some(state), output).await
+    run_with_state_and_output(args, Some(web::Data::new(state)), output).await
 }
 
 async fn run_with_state_and_output(
     args: HeadlessArgs,
-    state: Option<AppState>,
+    state: Option<web::Data<AppState>>,
     output: OutputMode,
 ) -> Result<(), String> {
+    let (terminal, exit) = execute(args, state, output, &RunControl::default()).await;
+    if output.is_machine() {
+        terminal.print(exit.as_ref().err().map(String::as_str));
+    }
+    exit
+}
+
+async fn execute(
+    args: HeadlessArgs,
+    state: Option<web::Data<AppState>>,
+    output: OutputMode,
+    control: &RunControl,
+) -> (StreamResult, Result<(), String>) {
     let mut terminal = StreamResult::default();
     let exit = async {
         terminal.artifacts = args
@@ -342,17 +365,23 @@ async fn run_with_state_and_output(
             .transpose()
             .map_err(|error| format!("prepare run artifacts: {error}"))?;
         validate_timeout_secs(args.timeout_secs)?;
+        if control.cancellation.is_cancelled() {
+            terminal.termination = Some(RunStatus::Cancelled);
+            return Err("run cancelled before execution".into());
+        }
         let state = match state {
             Some(state) => state,
-            None => AppState::new(args.data_dir.clone())
-                .await
-                .map_err(|error| format!("boot app state: {error}"))?,
+            None => web::Data::new(
+                AppState::new(args.data_dir.clone())
+                    .await
+                    .map_err(|error| format!("boot app state: {error}"))?,
+            ),
         };
-        run_session(args, state, output, &mut terminal).await
+        run_session(args, state, output, &mut terminal, control).await
     }
     .await;
     let exit = if let Some(artifacts) = terminal.artifacts.take() {
-        let status = terminal.artifact_status.unwrap_or(if exit.is_ok() {
+        let status = terminal.termination.unwrap_or(if exit.is_ok() {
             RunStatus::Finished
         } else {
             RunStatus::Error
@@ -371,17 +400,15 @@ async fn run_with_state_and_output(
     } else {
         exit
     };
-    if output.is_machine() {
-        terminal.print(exit.as_ref().err().map(String::as_str));
-    }
-    exit
+    (terminal, exit)
 }
 
 async fn run_session(
     args: HeadlessArgs,
-    state: AppState,
+    state: web::Data<AppState>,
     output: OutputMode,
     terminal: &mut StreamResult,
+    control: &RunControl,
 ) -> Result<(), String> {
     // Admit explicit CLI intent before creating/changing a session. A selected
     // provider without a default model is an error, not parent inheritance.
@@ -391,41 +418,8 @@ async fn run_session(
         &args.provider,
         config_snapshot.effective_default_provider(),
     )?;
-    let mut session_model_ref = match (
-        model_selection.model_ref.clone(),
-        model_selection.provider.as_deref(),
-    ) {
-        (Some(model_ref), _) => Some(model_ref),
-        (None, Some(provider)) => {
-            let provider = bamboo_engine::model_config_helper::resolve_provider_routing_key(
-                &config_snapshot,
-                provider,
-                &state.provider_registry,
-            )
-            .map_err(|error| format!("resolve headless provider: {error}"))?;
-            let model = bamboo_engine::model_config_helper::get_default_model_for_provider(
-                &config_snapshot,
-                &provider,
-            )
-            .map_err(|error| format!("resolve headless model: {error}"))?;
-            Some(bamboo_domain::ProviderModelRef::new(provider, model))
-        }
-        (None, None) => None,
-    };
-    if let Some(target) = session_model_ref.as_mut() {
-        target.provider = bamboo_engine::model_config_helper::resolve_provider_routing_key(
-            &config_snapshot,
-            &target.provider,
-            &state.provider_registry,
-        )
-        .map_err(|error| format!("resolve headless provider: {error}"))?;
-        bamboo_engine::model_config_helper::try_resolve_exact_model(
-            &config_snapshot,
-            &state.provider_registry,
-            target,
-        )
-        .map_err(|error| format!("admit headless model: {error}"))?;
-    }
+    let mut session_model_ref =
+        resolve_headless_target(&config_snapshot, &state.provider_registry, &model_selection)?;
     let requested_project = match args.project_id.as_deref() {
         Some(raw) => {
             let value = raw.trim();
@@ -614,38 +608,71 @@ async fn run_session(
             .await
             .map_err(|e| format!("load session: {e}"))?
             .ok_or_else(|| "session vanished".to_string())?;
-        let prompt = Message::user(args.prompt.clone());
+        // A live Actor owns the transcript after the first ACP turn. Admit
+        // subsequent user messages through the same Root inbox as the server.
+        let via_inbox = matches!(output, OutputMode::Protocol) && args.session.is_some();
+        let prompt = if via_inbox {
+            let envelope =
+                bamboo_domain::SessionMessageEnvelope::user_input(&session_id, &args.prompt);
+            let prompt = envelope
+                .to_provider_message()
+                .map_err(|error| format!("prepare ACP prompt: {error}"))?;
+            let expected = bamboo_domain::RootChatModePrecondition {
+                birth_token: session.root_mode_birth_token(),
+                epoch: session.root_mode_transition_epoch,
+                tool_authority_revision: session.root_tool_authority_revision,
+            };
+            state
+                .session_messenger
+                .admit_with_root_chat_mode(
+                    envelope,
+                    bamboo_domain::SessionActivationPolicy::RespectSpecificWait,
+                    &expected,
+                )
+                .await
+                .map_err(|error| format!("admit ACP prompt: {error}"))?;
+            prompt
+        } else {
+            Message::user(args.prompt.clone())
+        };
         let message_id = prompt.id.clone();
         session.add_message(prompt);
-        if let Some(mode) = requested_permission_mode {
-            let session_mode = match mode {
-                PermissionMode::Auto => bamboo_domain::SessionPermissionMode::Auto,
-                PermissionMode::BypassPermissions => bamboo_domain::SessionPermissionMode::Bypass,
-                _ => bamboo_domain::SessionPermissionMode::Default,
-            };
-            session
-                .agent_runtime_state
-                .get_or_insert_with(bamboo_domain::AgentRuntimeState::default)
-                .set_permission_mode(session_mode);
+        if !via_inbox {
+            if let Some(mode) = requested_permission_mode {
+                let session_mode = match mode {
+                    PermissionMode::Auto => bamboo_domain::SessionPermissionMode::Auto,
+                    PermissionMode::BypassPermissions => {
+                        bamboo_domain::SessionPermissionMode::Bypass
+                    }
+                    _ => bamboo_domain::SessionPermissionMode::Default,
+                };
+                session
+                    .agent_runtime_state
+                    .get_or_insert_with(bamboo_domain::AgentRuntimeState::default)
+                    .set_permission_mode(session_mode);
+            }
+            // Pin the chosen model onto the SESSION, not just the request. The server
+            // has two model cascades gated on `features.provider_model_ref`; the
+            // legacy one (the default) ranks the request's model BELOW the provider's
+            // configured default model, so a request-only pin is silently outranked
+            // whenever that default is set. `session.model`/`model_ref` is the
+            // highest-priority source in BOTH cascades, so persisting it here is what
+            // actually makes `-m`/`--provider` win — via the engine's own persist
+            // helper (the same call the execute handler makes) so there is no forked
+            // model write.
+            if let Some(model_ref) = &session_model_ref {
+                bamboo_engine::session_app::provider_model::persist_model_ref(
+                    &mut session,
+                    model_ref,
+                );
+            }
+            state
+                .storage
+                .save_session(&session)
+                .await
+                .map_err(|e| format!("save session: {e}"))?;
+            let _ = state.session_store.save_session(&session).await;
         }
-        // Pin the chosen model onto the SESSION, not just the request. The server
-        // has two model cascades gated on `features.provider_model_ref`; the
-        // legacy one (the default) ranks the request's model BELOW the provider's
-        // configured default model, so a request-only pin is silently outranked
-        // whenever that default is set. `session.model`/`model_ref` is the
-        // highest-priority source in BOTH cascades, so persisting it here is what
-        // actually makes `-m`/`--provider` win — via the engine's own persist
-        // helper (the same call the execute handler makes) so there is no forked
-        // model write.
-        if let Some(model_ref) = &session_model_ref {
-            bamboo_engine::session_app::provider_model::persist_model_ref(&mut session, model_ref);
-        }
-        state
-            .storage
-            .save_session(&session)
-            .await
-            .map_err(|e| format!("save session: {e}"))?;
-        let _ = state.session_store.save_session(&session).await;
         if let Some(artifacts) = terminal.artifacts.as_mut() {
             let permission_mode = state
                 .permission_checker
@@ -701,7 +728,7 @@ async fn run_session(
             })
         ),
         OutputMode::Text => eprintln!("▶ session {session_id}"),
-        OutputMode::Json => {}
+        OutputMode::Json | OutputMode::Protocol => {}
     }
     // Start the clock once, before execution admission. Resume uses the same
     // deadline and the HTTP request schema remains unchanged.
@@ -713,7 +740,7 @@ async fn run_session(
             .child_completion_coordinator
             .bind_headless_run_deadline(session_id.clone(), deadline)
     });
-    let data = web::Data::new(state);
+    let data = state;
     // -p / ExecuteRequest parity (#246 part A): every field `ExecuteRequest`
     // actually carries (model/provider/model_ref, skill_mode, reasoning_effort)
     // is threaded through from CLI flags above and below — none are hardcoded
@@ -805,15 +832,24 @@ async fn run_session(
                         runner.cancel_token.cancel();
                     }
                 }
+                _ = control.cancellation.cancelled(), if !cancelled => {
+                    cancelled = true;
+                    if let Some(runner) = data.agent_runners.read().await.get(&session_id) {
+                        runner.cancel_token.cancel();
+                    }
+                }
                 ev = events.recv() => {
                     match ev {
                         Ok(event) => {
                             last_event = Instant::now();
+                            if let Some(events) = &control.events {
+                                let _ = events.send(event.clone());
+                            }
                             if let Ok(value) = serde_json::to_value(&event) {
                                 match output {
                                     OutputMode::StreamJson => println!("{value}"),
                                     OutputMode::Text => print_server_event(&value, &mut streamed_tokens, &mut reasoning_progress),
-                                    OutputMode::Json => {}
+                                    OutputMode::Json | OutputMode::Protocol => {}
                                 }
                                 match value["type"].as_str().unwrap_or("") {
                                     // `need_clarification` also ends this segment: the
@@ -946,8 +982,8 @@ async fn run_session(
             .map(|message| message.content.clone())
     });
 
-    if terminal.artifacts.is_some() {
-        terminal.artifact_status = if timed_out {
+    if terminal.artifacts.is_some() || matches!(output, OutputMode::Protocol) {
+        terminal.termination = if timed_out {
             Some(RunStatus::TimedOut)
         } else if cancelled
             || final_session
@@ -963,7 +999,9 @@ async fn run_session(
         } else {
             None
         };
-        terminal.artifact_session = final_session;
+        if terminal.artifacts.is_some() {
+            terminal.artifact_session = final_session;
+        }
     }
     if output.is_machine() || terminal.artifacts.is_some() {
         terminal.usage = runner.and_then(|runner| runner.terminal_usage());
@@ -1040,6 +1078,42 @@ struct ModelSelection {
     /// A fully-resolved provider+model reference — the new cascade's
     /// highest-priority "request" source.
     model_ref: Option<bamboo_domain::ProviderModelRef>,
+}
+
+fn resolve_headless_target(
+    config: &bamboo_config::Config,
+    registry: &std::sync::Arc<bamboo_llm::ProviderRegistry>,
+    model_selection: &ModelSelection,
+) -> Result<Option<bamboo_domain::ProviderModelRef>, String> {
+    let mut session_model_ref = match (
+        model_selection.model_ref.clone(),
+        model_selection.provider.as_deref(),
+    ) {
+        (Some(model_ref), _) => Some(model_ref),
+        (None, Some(provider)) => {
+            let provider = bamboo_engine::model_config_helper::resolve_provider_routing_key(
+                config, provider, registry,
+            )
+            .map_err(|error| format!("resolve headless provider: {error}"))?;
+            let model = bamboo_engine::model_config_helper::get_default_model_for_provider(
+                config, &provider,
+            )
+            .map_err(|error| format!("resolve headless model: {error}"))?;
+            Some(bamboo_domain::ProviderModelRef::new(provider, model))
+        }
+        (None, None) => None,
+    };
+    if let Some(target) = session_model_ref.as_mut() {
+        target.provider = bamboo_engine::model_config_helper::resolve_provider_routing_key(
+            config,
+            &target.provider,
+            registry,
+        )
+        .map_err(|error| format!("resolve headless provider: {error}"))?;
+        bamboo_engine::model_config_helper::try_resolve_exact_model(config, registry, target)
+            .map_err(|error| format!("admit headless model: {error}"))?;
+    }
+    Ok(session_model_ref)
 }
 
 /// Reconcile `-m`/`--provider` into a [`ModelSelection`].

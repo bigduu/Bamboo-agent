@@ -1,0 +1,49 @@
+# Harbor 0.28.0 with Docker. Fill in the task and Linux Bamboo binary paths.
+job_name: bamboo-acp
+n_concurrent_trials: 1
+tasks:
+  - path: ./my-harbor-task
+environment:
+  type: docker
+  env:
+    UV_CONSTRAINT: /opt/harbor-acp-constraints.in
+  mounts:
+    - type: bind
+      source: /absolute/path/to/linux/bamboo
+      target: /opt/bamboo
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: bind
+      source: /absolute/path/to/harbor-acp-constraints.in
+      target: /opt/harbor-acp-constraints.in
+      read_only: true
+      bind:
+        create_host_path: false
+agents:
+  - name: acp
+    model_name: &bamboo_model "your-model-id"
+    env:
+      BAMBOO_OPENAI_MODEL: *bamboo_model
+      BAMBOO_OPENAI_BASE_URL: "https://api.openai.com/v1"
+      BAMBOO_OPENAI_API_KEY: "${BAMBOO_OPENAI_API_KEY}"
+      BAMBOO_JIANDU_DATA_DIR: /tmp/bamboo-harbor/jiandu
+    kwargs:
+      registry_entry:
+        id: bamboo
+        name: Bamboo
+        version: "0.0.0"  # Set this to the mounted Bamboo version.
+        description: Bamboo agent over ACP v1
+        distribution:
+          local:
+            cmd: /opt/bamboo
+            args:
+              - acp
+              - --data-dir
+              - /tmp/bamboo-harbor
+              - --provider
+              - openai
+              - --permission-mode
+              - accept-edits
+              - --artifacts-dir
+              - /logs/agent/bamboo
