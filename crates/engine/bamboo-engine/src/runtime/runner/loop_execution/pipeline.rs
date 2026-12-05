@@ -3398,9 +3398,9 @@ async fn handle_tool_calls_path(
     let mut usable = Vec::with_capacity(stream_output.tool_calls.len());
     let mut rejected = Vec::new();
     for call in &stream_output.tool_calls {
-        if crate::runtime::runner::tool_execution::executable_arguments(&call.function.arguments)
-            .is_some()
-        {
+        if crate::runtime::runner::tool_execution::streamed_arguments_are_executable(
+            &call.function.arguments,
+        ) {
             usable.push(call.clone());
         } else {
             rejected.push(call);
