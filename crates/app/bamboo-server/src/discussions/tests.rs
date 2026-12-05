@@ -361,6 +361,24 @@ async fn exercise_discussion() {
         .ack("implementer", &queue[0])
         .await
         .unwrap();
+    let implementer_id = created["member"]["id"].as_str().unwrap();
+    response_json(
+        client
+            .patch(host.owner_url(&format!("/{group}/members/{implementer_id}")))
+            .json(&json!({"role":"Verify pagination fixes"})),
+    )
+    .await;
+    // Replay a page whose Inbox receipt was persisted before its cursor.
+    let mut replay = host.state.discussions.binding(group).await.unwrap();
+    replay.delivery_cursor = 0;
+    host.state.discussions.poll_binding(replay).await.unwrap();
+    assert!(host
+        .state
+        .session_inbox
+        .claim("implementer", 8)
+        .await
+        .unwrap()
+        .is_empty());
     response_json(client.post(&post_url).json(&json!({
         "operation_id": Uuid::new_v4(), "text": "Please check the cursor.",
         "mention": created["member"]["id"],
@@ -375,12 +393,9 @@ async fn exercise_discussion() {
         .await
         .unwrap();
     assert_eq!(entries.len(), 1);
-    assert!(entries[0]
-        .envelope
-        .to_provider_message()
-        .unwrap()
-        .content
-        .contains("Please check the cursor."));
+    let content = entries[0].envelope.to_provider_message().unwrap().content;
+    assert!(content.contains("Please check the cursor."));
+    assert!(content.contains("Verify pagination fixes"));
 
     let member_id = reviewer_id.as_str().unwrap();
     let member_url = host.owner_url(&format!("/{group}/members/{member_id}"));

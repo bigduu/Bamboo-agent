@@ -186,6 +186,8 @@ pub(super) struct Message {
     post: Post,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mention_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mention_role: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -426,14 +428,14 @@ impl Discussions {
                     .find(|binding| binding.member.id == member_id)
                     .map(|binding| binding.member.clone())
                     .ok_or_else(binding_unavailable)?;
-                let mention_name = post.mention.and_then(|id| {
+                let recipient = post.mention.and_then(|id| {
                     state
                         .group_bindings(group_id)
                         .find(|binding| {
                             binding.member.id == id
                                 && (kind == AuthorKind::Human || id != member_id)
                         })
-                        .map(|binding| binding.member.name.clone())
+                        .map(|binding| binding.member.clone())
                 });
                 let group = state
                     .groups
@@ -449,7 +451,7 @@ impl Discussions {
                         "An operation ID is already bound to a different message",
                     ));
                 }
-                if post.mention.is_some() && mention_name.is_none() {
+                if post.mention.is_some() && recipient.is_none() {
                     return Err(invalid("Select a recipient in this discussion"));
                 }
                 if group.messages.len() >= MAX_MESSAGES {
@@ -461,7 +463,8 @@ impl Discussions {
                     author,
                     kind,
                     post: post.clone(),
-                    mention_name,
+                    mention_name: recipient.as_ref().map(|member| member.name.clone()),
+                    mention_role: recipient.map(|member| member.role),
                 };
                 group.messages.push(message.clone());
                 Ok(message)
