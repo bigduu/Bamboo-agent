@@ -23,6 +23,7 @@ pub mod credential_store;
 pub mod dot_path;
 pub mod encryption;
 pub mod keyword_masking;
+pub mod master_key;
 pub mod memory_config;
 pub mod model_capabilities;
 pub mod model_mapping;
