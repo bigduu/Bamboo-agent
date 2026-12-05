@@ -18,6 +18,9 @@ import (
 // Object carries Bamboo JSON fields that may expand with new server versions.
 type Object map[string]any
 
+// ChatQueued means an admitted input is waiting on a background activation.
+const ChatQueued = "queued"
+
 type ChatResult struct {
 	SessionID   string          `json:"session_id"`
 	Status      string          `json:"status"`
@@ -143,6 +146,43 @@ func (c *Client) History(ctx context.Context, id string) (Object, error) {
 		return nil, err
 	}
 	return requestJSON[Object](ctx, c, http.MethodGet, path+"/history", nil, nil)
+}
+
+// ReplyTo returns the visible reply to this input, or an empty string while it is pending.
+func (c *Client) ReplyTo(ctx context.Context, sessionID, inputID string) (string, error) {
+	path, err := sessionPath(sessionID)
+	if err != nil {
+		return "", err
+	}
+	if inputID == "" {
+		return "", errors.New("a Bamboo input ID is required")
+	}
+	type message struct {
+		Phase     string            `json:"phase"`
+		Role      string            `json:"role"`
+		Content   string            `json:"content"`
+		ToolCalls []json.RawMessage `json:"tool_calls"`
+	}
+	type history struct {
+		SessionID string    `json:"session_id"`
+		IsDelta   bool      `json:"is_delta"`
+		Truncated bool      `json:"truncated"`
+		Messages  []message `json:"messages"`
+	}
+	query := url.Values{"since_message_id": {inputID}}
+	result, err := requestJSON[history](ctx, c, http.MethodGet, path+"/history?"+query.Encode(), nil, nil)
+	if err != nil || result.SessionID != sessionID || !result.IsDelta || result.Truncated {
+		return "", err
+	}
+	for _, m := range result.Messages {
+		if m.Role == "user" {
+			break
+		}
+		if m.Role == "assistant" && m.Phase != "commentary" && strings.TrimSpace(m.Content) != "" && len(m.ToolCalls) == 0 {
+			return m.Content, nil
+		}
+	}
+	return "", nil
 }
 
 // Events opens a session subscription. The caller must close it.

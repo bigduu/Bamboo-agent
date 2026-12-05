@@ -29,13 +29,26 @@ key = str(uuid4())
 initial = {"message": marker, "execution": {"no_human_approver": False}}
 chat = client.chat(initial, idempotency_key=key)
 session_id = chat["session_id"]
-assert chat.get("run_id"), chat
+assert chat.get("run_id") or (chat["status"] == "queued" and chat.get("message_id")), chat
 assert client.chat(initial, idempotency_key=key) == chat
 assert client.get_session(session_id)["session"]["id"] == session_id
 expect_status(lambda: client.history(str(uuid4())), 404)
 
+def wait_for_reply(input_id):
+    for _ in range(60):
+        reply = client.reply_to(session_id, input_id)
+        if reply is not None:
+            return reply
+        sleep(0.1)
+    raise AssertionError("The admitted input did not receive a reply")
+
+
 for turn in range(2):
     run = client.chat({"session_id": session_id, "message": marker + " follow-up"}) if turn else chat
+    if run["status"] == "queued":
+        assert wait_for_reply(run["message_id"]) == "Bamboo SDK 你好"
+        wait_for_settled_run(client, session_id, "completed")
+        continue
     assert run["status"] in ("started", "already_running", "completed"), run
     if turn:
         wait_for_settled_run(client, session_id, "completed")
@@ -46,6 +59,8 @@ for turn in range(2):
     assert any(event["type"] == "complete" for event in received)
     wait_for_settled_run(client, session_id, "completed")
 
+assert wait_for_reply(chat["message_id"]) == "Bamboo SDK 你好"
+assert client.reply_to(session_id, str(uuid4())) is None
 assert client.resume(session_id)["status"] == "completed"
 history = client.history(session_id)
 assert [message["content"] for message in history["messages"] if message["role"] == "user"] == [

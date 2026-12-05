@@ -222,11 +222,44 @@ test('Supervisor receipts without a live run read the submitted input without ob
     const r = await cli(f, ['submit', '--supervisor', '--prompt-file', f.prompt, '--watch', '--include-output']);
     assert.equal(r.code, 0, r.stdout);
     assert.equal(last(r).run_id, undefined);
-    assert.equal(last(r).stream_end, 'receipt_only');
+    assert.equal(last(r).stream_end, status === 'accepted' ? 'input_reply' : 'receipt_only');
     assert.deepEqual(last(r).output.messages, [{ id: 'a', content: 'original reply' }]);
     assert.ok(!f.calls.some(c => c.path.endsWith('/events')));
     privateSafe(r);
   }
+});
+
+test('queued Supervisor follows the input until its reply, including metadata-only watches', async t => {
+  for (const include of [true, false]) {
+    let reads = 0;
+    const f = await fixture(t, (c, res) => {
+      if (c.path === '/api/v1/chat') {
+        json(res, { status: 'queued', session_id: SUP, message_id: 'queued-input', ingress_seq: 5 }); return true;
+      }
+      if (c.path === `/api/v1/history/${SUP}?since_message_id=queued-input`) {
+        reads++;
+        const messages = reads === 1 ? [{ role:'assistant', id:'previous', content:SECRET }] :
+          reads === 2 ? [{ role:'assistant', id:'comment', content:'progress', phase:'commentary' }, { role:'assistant', id:'tool', content:'working', tool_calls:[{}] }] :
+          [{ role:'assistant', id:'reply', content:'queued reply' }, { role:'user', id:'next', content:'' }, { role:'assistant', id:'other', content:SECRET }];
+        json(res, { session_id: SUP, is_delta: reads > 1, messages }); return true;
+      }
+    });
+    const r = await cli(f, ['submit', '--supervisor', '--prompt-file', f.prompt, '--watch', ...(include ? ['--include-output'] : [])]);
+    assert.equal(r.code, 0, r.stdout); assert.equal(reads, 3);
+    assert.equal(last(r).stream_end, 'input_reply'); assert.equal(last(r).run_id, undefined);
+    if (include) assert.deepEqual(last(r).output.messages, [{ id:'reply', content:'queued reply' }]);
+    else assert.equal(last(r).output, undefined);
+    assert.equal(posts(f).filter(c=>c.path.endsWith('/chat')).length, 1);
+    assert.ok(!f.calls.some(c=>c.path.endsWith('/events'))); privateSafe(r);
+  }
+});
+
+test('strict Native submission requires a started run and rejects queued', async t => {
+  const f = await fixture(t, (c, res) => {
+    if (c.path === '/api/v1/chat') { json(res, { status:'queued', session_id:'root', message_id:'input', ingress_seq:1 }); return true; }
+  });
+  const r = await cli(f, [...submit(f), '--watch']);
+  assert.equal(r.code, 7); assert.equal(last(r).error.code, 'invalid_execution_receipt');
 });
 
 test('Supervisor input-history recovery bounds a large response after admission', async t => {

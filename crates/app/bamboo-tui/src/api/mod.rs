@@ -844,6 +844,7 @@ impl BambooClient {
         session_id: &str,
         input: Option<&str>,
         text: &str,
+        require_delta: bool,
     ) -> Result<Vec<HistoryMessage>> {
         let query = match input {
             Some(id) => ("since_message_id", id),
@@ -859,6 +860,9 @@ impl BambooClient {
             .json()
             .await?;
         anyhow::ensure!(history.session_id == session_id, "History session mismatch");
+        if require_delta && (!history.is_delta || history.truncated) {
+            return Ok(Vec::new());
+        }
         let start = if history.is_delta && input.is_some() {
             0
         } else {

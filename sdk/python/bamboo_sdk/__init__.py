@@ -5,17 +5,20 @@ import re
 from collections.abc import Generator, Iterator, Mapping
 from contextlib import contextmanager
 from http.client import HTTPResponse
-from typing import Any, NotRequired, TypedDict, cast
+from typing import Any, Literal, NotRequired, TypedDict, cast
 from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-__all__ = ["AgentEvent", "BambooApiError", "BambooClient", "ChatResult", "Execution"]
+__all__ = ["AgentEvent", "BambooApiError", "BambooClient", "ChatResult", "ChatStatus", "Execution"]
+
+
+ChatStatus = Literal["started", "already_running", "queued", "completed", "accepted", "local_started", "start_failed"]
 
 
 class ChatResult(TypedDict):
     session_id: str
-    status: str
+    status: ChatStatus
     stream_url: str
     message_id: NotRequired[str]
     ingress_seq: NotRequired[int]
@@ -149,6 +152,21 @@ class BambooClient:
 
     def history(self, session_id: str) -> dict[str, Any]:
         return self._json(_session_path(session_id) + "/history")
+
+    def reply_to(self, session_id: str, input_id: str) -> str | None:
+        """Read the visible reply after an admitted input, or None while pending."""
+        if not input_id:
+            raise ValueError("A Bamboo input ID is required")
+        result = self._json(_session_path(session_id) + "/history?since_message_id=" + quote(input_id, safe=""))
+        if result.get("session_id") != session_id or result.get("is_delta") is not True or result.get("truncated"):
+            return None
+        for message in result["messages"]:
+            if message.get("role") == "user":
+                break
+            if (message.get("role") == "assistant" and message.get("phase") != "commentary"
+                    and message.get("content", "").strip() and not message.get("tool_calls")):
+                return message["content"]
+        return None
 
     @contextmanager
     def events(self, session_id: str) -> Generator[Iterator[AgentEvent], None, None]:

@@ -22,6 +22,7 @@ import java.util.Map;
 
 /** Client for an existing Bamboo Agent HTTP server. */
 public final class BambooClient {
+    public static final String CHAT_QUEUED = "queued";
     private static final ObjectMapper JSON = new ObjectMapper()
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
     private final String endpoint;
@@ -84,6 +85,22 @@ public final class BambooClient {
 
     public JsonNode history(String sessionId) throws IOException, InterruptedException {
         return json("GET", sessionPath(sessionId) + "/history", null, Map.of());
+    }
+
+    /** Read the visible reply to a submitted input. Returns null while it is pending. */
+    public String replyTo(String sessionId, String inputId) throws IOException, InterruptedException {
+        if (inputId == null || inputId.isEmpty()) throw new IllegalArgumentException("A Bamboo input ID is required");
+        String path = sessionPath(sessionId) + "/history?since_message_id=" + URLEncoder.encode(inputId, StandardCharsets.UTF_8);
+        JsonNode result = json("GET", path, null, Map.of());
+        if (!sessionId.equals(result.path("session_id").asText()) || !result.path("is_delta").asBoolean()
+                || result.path("truncated").asBoolean()) return null;
+        for (var message : result.path("messages")) {
+            String role = message.path("role").asText();
+            if (role.equals("user")) break;
+            String content = message.path("content").asText("");
+            if (role.equals("assistant") && !message.path("phase").asText().equals("commentary") && !content.isBlank() && message.path("tool_calls").isEmpty()) return content;
+        }
+        return null;
     }
 
     /** Subscribes to session events. Close the stream with try-with-resources. */

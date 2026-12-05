@@ -318,6 +318,8 @@ pub struct HistoryToolCall {
 #[derive(Deserialize, Debug, Clone, Default)]
 pub struct HistoryMessage {
     #[serde(default)]
+    pub phase: Option<String>,
+    #[serde(default)]
     pub id: String,
     /// "system" | "user" | "assistant" | "tool", lowercase.
     #[serde(default)]

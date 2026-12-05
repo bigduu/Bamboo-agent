@@ -36,9 +36,11 @@ export interface Bootstrap extends JsonObject {
   capabilities: string[];
 }
 
+export type ChatStatus = "started" | "already_running" | "queued" | "completed" | "accepted" | "local_started" | "start_failed";
+
 export interface ChatResult extends JsonObject {
   session_id: string;
-  status: string;
+  status: ChatStatus;
   stream_url: string;
   message_id?: string;
   ingress_seq?: number;
@@ -65,6 +67,7 @@ export interface SessionDetail extends JsonObject {
 export interface History extends JsonObject {
   session_id: string;
   messages: Array<JsonObject & { role: string; content: string }>;
+  is_delta: boolean;
   truncated: boolean;
   total_message_count: number;
 }
@@ -207,6 +210,19 @@ export class BambooClient {
 
   history(id: string, options: RequestOptions = {}): Promise<History> {
     return this.#json(`${sessionPath(id)}/history`, { signal: options.signal });
+  }
+
+  /** Read the visible reply after an admitted input. Undefined means it is not visible yet. */
+  async replyTo(id: string, inputId: string, options: RequestOptions = {}): Promise<string | undefined> {
+    if (!inputId) throw new Error("A Bamboo input ID is required");
+    const query = new URLSearchParams({ since_message_id: inputId });
+    const history = await this.#json<History>(`${sessionPath(id)}/history?${query}`, { signal: options.signal });
+    if (history.session_id !== id || history.is_delta !== true || history.truncated) return;
+    for (const message of history.messages) {
+      if (message.role === "user") break;
+      if (message.role === "assistant" && message.phase !== "commentary" && message.content?.trim() &&
+          !(Array.isArray(message.tool_calls) && message.tool_calls.length)) return message.content;
+    }
   }
 
   async events(id: string, options: RequestOptions = {}): Promise<EventStream> {

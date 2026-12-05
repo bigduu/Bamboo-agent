@@ -27,10 +27,11 @@ func TestBambooSessionLifecycle(t *testing.T) {
 	marker := "Bamboo SDK Go " + key
 	input := Object{"message": marker, "execution": Object{"no_human_approver": false}}
 	chat, err := client.Chat(ctx, input, key)
-	if err != nil || chat.SessionID == "" || chat.RunID == "" {
+	if err != nil || chat.SessionID == "" || (chat.RunID == "" && !(chat.Status == ChatQueued && chat.MessageID != "")) {
 		t.Fatalf("chat = %#v, %v", chat, err)
 	}
 	id := chat.SessionID
+	firstInput := chat.MessageID
 	if replay, err := client.Chat(ctx, input, key); err != nil || !reflect.DeepEqual(replay, chat) {
 		t.Fatalf("chat replay = %#v, %v", replay, err)
 	}
@@ -48,6 +49,13 @@ func TestBambooSessionLifecycle(t *testing.T) {
 				t.Fatal(err)
 			}
 			waitForSettledRun(t, ctx, client, id, "completed")
+		}
+		if chat.Status == ChatQueued {
+			if reply := waitForReply(t, ctx, client, id, chat.MessageID); reply != "Bamboo SDK 你好" {
+				t.Fatalf("queued reply = %q", reply)
+			}
+			waitForSettledRun(t, ctx, client, id, "completed")
+			continue
 		}
 		if !t.Run(fmt.Sprintf("turn-%d", turn), func(t *testing.T) {
 			stream, err := client.Events(ctx, id)
@@ -82,6 +90,12 @@ func TestBambooSessionLifecycle(t *testing.T) {
 			return
 		}
 		waitForSettledRun(t, ctx, client, id, "completed")
+	}
+	if reply := waitForReply(t, ctx, client, id, firstInput); reply != "Bamboo SDK 你好" {
+		t.Fatalf("first reply = %q", reply)
+	}
+	if reply, err := client.ReplyTo(ctx, id, "missing-"+key); err != nil || reply != "" {
+		t.Fatalf("unknown cursor = %q %v", reply, err)
 	}
 	if settled, err := client.Resume(ctx, id, nil, ""); err != nil || settled.Status != "completed" {
 		t.Fatalf("settled resume = %#v, %v", settled, err)
@@ -121,6 +135,22 @@ func TestBambooSessionLifecycle(t *testing.T) {
 		t.Fatalf("exact stop = %#v, %v", stopped, err)
 	}
 	waitForSettledRun(t, ctx, client, id, "cancelled")
+}
+
+func waitForReply(t *testing.T, ctx context.Context, client *Client, session, input string) string {
+	t.Helper()
+	for attempt := 0; attempt < 60; attempt++ {
+		reply, err := client.ReplyTo(ctx, session, input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if reply != "" {
+			return reply
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatal("admitted input did not receive a reply")
+	return ""
 }
 
 func activeRun(t *testing.T, ctx context.Context, client *Client, id string) string {

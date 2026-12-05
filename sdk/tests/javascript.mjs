@@ -10,7 +10,7 @@ const chatOptions = { ...options, idempotencyKey: randomUUID() };
 const initial = { message: marker, execution: { no_human_approver: false } };
 const chat = await client.chat(initial, chatOptions);
 const id = chat.session_id;
-assert.ok(chat.run_id);
+assert.ok(chat.run_id || (chat.status === "queued" && chat.message_id));
 assert.deepEqual(await client.chat(initial, chatOptions), chat);
 assert.equal((await client.getSession(id, options)).session.id, id);
 await assert.rejects(client.history(randomUUID(), options), error =>
@@ -25,8 +25,21 @@ async function waitForSettledRun(status) {
   throw new Error("Bamboo did not persist run status " + status);
 }
 
+async function waitForReply(inputId) {
+  for (let attempt = 0; attempt < 60; attempt++) {
+    const reply = await client.replyTo(id, inputId, options);
+    if (reply !== undefined) return reply;
+    await delay(100, undefined, options);
+  }
+  throw new Error("The admitted input did not receive a reply");
+}
 for (const turn of [0, 1]) {
   const run = turn ? await client.chat({ session_id: id, message: marker + " follow-up" }, options) : chat;
+  if (run.status === "queued") {
+    assert.equal(await waitForReply(run.message_id), "Bamboo SDK 你好");
+    await waitForSettledRun("completed");
+    continue;
+  }
   assert.ok(["started", "already_running", "completed"].includes(run.status));
   if (turn) await waitForSettledRun("completed");
   const events = await client.events(id, options);
@@ -44,6 +57,8 @@ for (const turn of [0, 1]) {
   }
   await waitForSettledRun("completed");
 }
+assert.equal(await waitForReply(chat.message_id), "Bamboo SDK 你好");
+assert.equal(await client.replyTo(id, randomUUID(), options), undefined);
 assert.equal((await client.resume(id, {}, options)).status, "completed");
 const history = await client.history(id, options);
 assert.deepEqual(history.messages.filter(message => message.role === "user").map(message => message.content),

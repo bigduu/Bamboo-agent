@@ -2,6 +2,7 @@
 // Thin client for the existing local Bamboo HTTP runtime. No local task store.
 'use strict';
 const { randomUUID } = require('node:crypto');
+const { setTimeout: delay } = require('node:timers/promises');
 const fs = require('node:fs/promises');
 const { constants: fsConstants } = require('node:fs');
 const path = require('node:path');
@@ -248,7 +249,7 @@ async function submit(c, o, ctx) {
     const code = turn.start_error?.http_status;
     fail('turn_start_failed', 5, Number.isInteger(code) && code >= 400 && code < 600 ? { http_status: code } : {});
   }
-  const allowed = o.supervisor ? ['started', 'already_running', 'completed', 'accepted'] : ['started'];
+  const allowed = o.supervisor ? ['started', 'already_running', 'completed', 'accepted', 'queued'] : ['started'];
   if (!allowed.includes(turn.status)) fail('invalid_execution_receipt');
   if (!o.supervisor && (r.status !== 202 || r.headers.get('Bamboo-Input-Id') !== turn.message_id ||
       r.headers.get('Bamboo-Ingress-Seq') !== String(turn.ingress_seq) || r.headers.get('Bamboo-Output-Scope') !== 'activation-receipt' ||
@@ -267,19 +268,21 @@ async function submit(c, o, ctx) {
   // can still be identified, including when session replay contains no tokens.
   if (!live || watch.missed_start) {
     if (o.supervisor) {
-      if (o['include-output']) {
+      const queued = turn.status === 'queued' || turn.status === 'accepted';
+      if (queued || o['include-output']) {
         ctx.phase = 'input_history';
-        // The text projection omits image-only Users, which are still turn boundaries.
-        const query = new URLSearchParams({ since_message_id: turn.message_id });
-        const { data } = await c.json(`/history/${encodeURIComponent(sid)}?${query}`, 'GET', undefined, undefined, false, MAX_STREAM);
-        if (data.session_id !== sid || data.is_delta !== true || data.truncated === true || !Array.isArray(data.messages)) fail('input_history_unavailable');
-        const messages = [];
-        for (const message of data.messages) {
-          if (message.role === 'user') break;
-          if (message.role === 'assistant' && typeof message.content === 'string') messages.push({ id: id(message.id, 6), content: message.content });
+        let interval = 250;
+        for (;;) {
+          const slice = await inputHistory(c, sid, turn.message_id, queued);
+          if (!queued || slice.hasReply) {
+            watch.observation_scope = 'session';
+            if (queued) watch.stream_end = 'input_reply';
+            if (o['include-output']) watch.output = { messages: slice.messages };
+            break;
+          }
+          await delay(interval, undefined, { signal: c.signal });
+          interval = Math.min(interval * 2, 2000);
         }
-        watch.observation_scope = 'session';
-        watch.output = { messages };
       }
     } else {
       const exact = await status(c, { ...observation, 'run-id': ctx.run_id, 'session-created-at': s.created_at }, ctx);
@@ -287,6 +290,25 @@ async function submit(c, o, ctx) {
     }
   }
   return { ...receipt, ...watch, phase: ctx.phase };
+}
+async function inputHistory(c, sid, inputId, queued) {
+  // An image-only successor User also ends this input's response.
+  const query = new URLSearchParams({ since_message_id: inputId });
+  const { data } = await c.json(`/history/${encodeURIComponent(sid)}?${query}`, 'GET', undefined, undefined, false, MAX_STREAM);
+  if (data.session_id !== sid || !Array.isArray(data.messages)) fail('input_history_unavailable');
+  if (queued && data.is_delta === false) return { messages: [], hasReply: false };
+  if (data.is_delta !== true || data.truncated === true) fail('input_history_unavailable');
+  const messages = [];
+  let hasReply = false;
+  for (const message of data.messages) {
+    if (message.role === 'user') break;
+    if (message.role === 'assistant' && typeof message.content === 'string') {
+      const reply = Boolean(message.content.trim() && message.phase !== 'commentary' && !message.tool_calls?.length);
+      if (!queued || reply) messages.push({ id: id(message.id, 6), content: message.content });
+      if (reply) hasReply = true;
+    }
+  }
+  return { messages, hasReply };
 }
 async function status(c, o, ctx) {
   const sid = o['session-id'];

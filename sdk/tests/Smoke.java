@@ -37,6 +37,15 @@ class Smoke {
         throw new AssertionError("Bamboo did not persist run status " + status);
     }
 
+    private static String waitForReply(BambooClient client, String id, String inputId) throws Exception {
+        for (int attempt = 0; attempt < 60; attempt++) {
+            String reply = client.replyTo(id, inputId);
+            if (reply != null) return reply;
+            Thread.sleep(100);
+        }
+        throw new AssertionError("The admitted input did not receive a reply");
+    }
+
     private static String activeRun(BambooClient client, String id) throws Exception {
         for (int attempt = 0; attempt < 100; attempt++) {
             for (var run : client.activeRuns().path("sessions")) {
@@ -56,13 +65,18 @@ class Smoke {
         var input = Map.of("message", marker, "execution", Map.of("no_human_approver", false));
         var chat = client.chat(input, key);
         String id = chat.path("session_id").asText();
-        require(!chat.path("run_id").asText().isEmpty(), "Initial run ID");
+        require(chat.hasNonNull("run_id") || (chat.path("status").asText().equals(BambooClient.CHAT_QUEUED) && chat.hasNonNull("message_id")), "Initial run or queued input");
         require(!id.isEmpty() && client.chat(input, key).equals(chat), "Chat replay");
         require(client.getSession(id).path("session").path("id").asText().equals(id), "Session detail");
         expectStatus(404, () -> client.history(UUID.randomUUID().toString()));
 
         for (int turn = 0; turn < 2; turn++) {
             var run = turn == 0 ? chat : client.chat(Map.of("session_id", id, "message", marker + " follow-up"));
+            if (BambooClient.CHAT_QUEUED.equals(run.path("status").asText())) {
+                require("Bamboo SDK 你好".equals(waitForReply(client, id, run.path("message_id").asText())), "Queued reply");
+                waitForSettledRun(client, id, "completed");
+                continue;
+            }
             require(List.of("started", "already_running", "completed").contains(run.path("status").asText()), "Chat status");
             if (turn > 0) waitForSettledRun(client, id, "completed");
             try (var events = client.events(id)) {
@@ -79,6 +93,8 @@ class Smoke {
             }
             waitForSettledRun(client, id, "completed");
         }
+        require("Bamboo SDK 你好".equals(waitForReply(client, id, chat.path("message_id").asText())), "First input reply");
+        require(client.replyTo(id, UUID.randomUUID().toString()) == null, "Missing cursor returned old output");
         require(client.resume(id).path("status").asText().equals("completed"), "Settled resume");
         var inputs = new ArrayList<String>();
         var outputs = new ArrayList<String>();

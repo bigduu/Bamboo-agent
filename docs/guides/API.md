@@ -283,7 +283,7 @@ after confirmed Inbox admission and with no remaining wait. If startup fails
 after admission, resume the existing session in its pinned mode.
 
 A successful submission returns the session and stream URL. Actor execution
-reports `started`, `already_running` or `completed` when known. Local JSONL
+reports `started`, `already_running`, `queued` or `completed`. Local JSONL
 execution reports `local_started`. A startup failure after admission returns
 `start_failed` with `start_error.message` and the original input receipt.
 
@@ -297,6 +297,20 @@ execution reports `local_started`. A startup failure after admission returns
   "ingress_seq": 1
 }
 ```
+
+HTTP 200 with `status: "queued"` acknowledges a new input whose activation
+is owned in the background. It includes the stable `message_id` and can omit
+`run_id`. Follow this input with read-only
+`GET /api/v1/sessions/{id}/history?since_message_id={message_id}`.
+An unknown cursor returns a full snapshot with `is_delta: false`. Wait for a
+non-truncated delta from the same session with `is_delta: true`. Read assistant
+text following that cursor up to the next user message, including an image-only
+user message as a boundary. Tool-call progress can precede the reply. Use a
+deadline or cancellation for the wait. An `accepted` replay with a message ID can
+be observed with the same cursor. An `accepted` control response without an input
+ID acknowledges that control. Session-wide terminal events may belong
+to earlier work. A queued input is already admitted and requires no further
+POST. An explicit resume of an idle session can still return `completed`.
 
 For native input, `message_id` and `ingress_seq` identify the admitted message
 and its inbox order. The serialized inbox envelope requires semantic content

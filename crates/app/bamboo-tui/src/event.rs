@@ -178,6 +178,12 @@ pub enum AppEvent {
         result: Loaded<LoopObservation>,
     },
     /// The SSE subscription missed the start of a submitted turn.
+    QueuedChatReply {
+        context_id: u64,
+        session_id: String,
+        local_input: String,
+        result: Result<Vec<ChatMessage>, String>,
+    },
     ChatTurnHistory {
         context_id: u64,
         session_id: String,

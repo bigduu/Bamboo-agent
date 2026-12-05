@@ -27,7 +27,14 @@ the accepted input and includes the startup error. Call `resume` on the existing
 session to retry pending work without appending the message. A settled session
 can return `completed` without a run ID.
 
-Subscribe to events as soon as Chat returns. A fast response can finish before
+A `queued` receipt and an `accepted` input replay carry the admitted `message_id`. Its worker may take
+ownership before a run ID is available. Poll `replyTo` (Python `reply_to`, Go
+`ReplyTo`) with the session and message IDs until it returns text or your
+deadline expires. This read uses the exact input cursor, waits for a visible
+assistant reply, and stops at the next user. A session-wide completion can
+describe an older input. Resubmitting the message would start another mutation.
+
+For a started turn, subscribe to events as soon as Chat returns. A fast response can finish before
 the subscription opens. Fetch the session history after the stream ends for
 the complete reply.
 
@@ -56,14 +63,23 @@ python -m pip install ./sdk/python
 ```
 
 ```python
+from time import monotonic, sleep
 from bamboo_sdk import BambooClient
 
 client = BambooClient()
 chat = client.chat({"message": "Say hello in one sentence."})
-with client.events(chat["session_id"]) as events:
-    for event in events:
-        if event["type"] == "token":
-            print(event.get("content", ""), end="", flush=True)
+if chat["status"] in ("queued", "accepted") and chat.get("message_id"):
+    deadline = monotonic() + 60
+    while (reply := client.reply_to(chat["session_id"], chat["message_id"])) is None:
+        if monotonic() >= deadline:
+            raise TimeoutError("Waiting for the queued reply")
+        sleep(1)
+    print(reply)
+else:
+    with client.events(chat["session_id"]) as events:
+        for event in events:
+            if event["type"] == "token":
+                print(event.get("content", ""), end="", flush=True)
 ```
 
 ## JavaScript and TypeScript
@@ -89,13 +105,21 @@ import { BambooClient } from "@bigduu/bamboo-sdk";
 const client = new BambooClient();
 const options = { signal: AbortSignal.timeout(60_000) };
 const chat = await client.chat({ message: "Say hello in one sentence." }, options);
-const events = await client.events(chat.session_id, options);
-try {
-  for await (const event of events) {
-    if (event.type === "token") console.log(event.content);
+if ((chat.status === "queued" || chat.status === "accepted") && chat.message_id) {
+  let reply;
+  while ((reply = await client.replyTo(chat.session_id, chat.message_id, options)) === undefined) {
+    await new Promise(resolve => setTimeout(resolve, 1000));
   }
-} finally {
-  await events.close();
+  console.log(reply);
+} else {
+  const events = await client.events(chat.session_id, options);
+  try {
+    for await (const event of events) {
+      if (event.type === "token") console.log(event.content);
+    }
+  } finally {
+    await events.close();
+  }
 }
 ```
 
@@ -111,7 +135,7 @@ go mod edit -replace=github.com/bigduu/Bamboo-agent/sdk/go=/path/to/Bamboo-agent
 
 Import the module as `bamboo` and construct the client with
 `bamboo.NewClient(serverURL, bamboo.Options{})`. The client methods take a
-`context.Context`. Call `Events` after `Chat`, close the stream when
+`context.Context`. For `ChatQueued`, poll `ReplyTo(ctx, chat.SessionID, chat.MessageID)` until it returns text or the context expires. For a started turn, call `Events`, close the stream when
 finished, and read `Next()` until `io.EOF`. [Runnable Go example](./go/client_test.go)
 
 ## Java
@@ -124,7 +148,7 @@ mvn -f sdk/java/pom.xml install
 
 Add `io.github.bigduu:bamboo-agent-sdk:0.0.0` to your Maven dependencies.
 Construct `io.github.bigduu.bamboo.BambooClient` with a `URI`. Its responses
-are Jackson JSON objects. Open `events(id)` in a try-with-resources block and
+are Jackson JSON objects. For `BambooClient.CHAT_QUEUED`, poll `replyTo(sessionId, messageId)` until a reply is available or your deadline expires. For a started turn, open `events(id)` in a try-with-resources block and
 call `next()` until it returns `null`. [Runnable Java example](./tests/Smoke.java)
 
 ## Verification
