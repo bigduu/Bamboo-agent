@@ -24,7 +24,7 @@ fn config_with_openai_key() -> Config {
     test_config! {
         providers: ProviderConfigs {
             openai: Some(OpenAIConfig {
-                api_key: String::new(),
+                api_key: "fixture-runtime-key".to_string(),
                 api_key_from_env: false,
                 api_key_encrypted: Some("enc-key".to_string()),
                 credential_ref: None,

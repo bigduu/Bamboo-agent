@@ -51,7 +51,7 @@ static LEGACY_KEYS: Mutex<BTreeMap<PathBuf, MasterKey>> = Mutex::new(BTreeMap::n
 // cross-test interference under `cargo test` parallelism.
 #[cfg(any(test, feature = "test-utils"))]
 thread_local! {
-    static TEST_KEY_OVERRIDE: RefCell<Option<MasterKey>> = const { RefCell::new(None) };
+    static TEST_KEY_OVERRIDE: RefCell<Option<Result<MasterKey, MasterKeyError>>> = const { RefCell::new(None) };
 }
 
 /// Get the key for the existing ciphertext format in the active data directory.
@@ -75,8 +75,8 @@ pub fn get_encryption_key() -> Result<MasterKey, MasterKeyError> {
 
     #[cfg(any(test, feature = "test-utils"))]
     {
-        if let Some(key) = TEST_KEY_OVERRIDE.with(|cell| cell.borrow().clone()) {
-            return Ok(key);
+        if let Some(result) = TEST_KEY_OVERRIDE.with(|cell| cell.borrow().clone()) {
+            return result;
         }
         resolve_legacy_key(&data_dir)
     }
@@ -124,7 +124,7 @@ fn resolve_legacy_key(data_dir: &Path) -> Result<MasterKey, MasterKeyError> {
 
 #[cfg(any(test, feature = "test-utils"))]
 pub struct TestKeyGuard {
-    previous: Option<MasterKey>,
+    previous: Option<Result<MasterKey, MasterKeyError>>,
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -138,7 +138,17 @@ impl Drop for TestKeyGuard {
 
 #[cfg(any(test, feature = "test-utils"))]
 pub fn set_test_encryption_key(key: [u8; 32]) -> TestKeyGuard {
-    let previous = TEST_KEY_OVERRIDE.with(|cell| cell.replace(Some(MasterKey::from_bytes(key))));
+    set_test_encryption_key_result(Ok(MasterKey::from_bytes(key)))
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+pub fn set_test_encryption_key_error(error: MasterKeyError) -> TestKeyGuard {
+    set_test_encryption_key_result(Err(error))
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+fn set_test_encryption_key_result(result: Result<MasterKey, MasterKeyError>) -> TestKeyGuard {
+    let previous = TEST_KEY_OVERRIDE.with(|cell| cell.replace(Some(result)));
     TestKeyGuard { previous }
 }
 
@@ -444,7 +454,9 @@ fn decrypt_ciphertext(nonce_array: [u8; 12], ciphertext: &[u8], key: &[u8]) -> R
 /// Keep the key inside this module; the sharing API cannot obtain its bytes.
 fn with_initialized_key<T>(operation: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
     #[cfg(any(test, feature = "test-utils"))]
-    let key = TEST_KEY_OVERRIDE.with(|slot| slot.borrow().clone());
+    let key = TEST_KEY_OVERRIDE
+        .with(|slot| slot.borrow().clone())
+        .transpose()?;
     #[cfg(not(any(test, feature = "test-utils")))]
     let key = LEGACY_KEYS
         .lock()

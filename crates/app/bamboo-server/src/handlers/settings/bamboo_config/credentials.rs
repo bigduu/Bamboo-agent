@@ -282,6 +282,7 @@ pub(super) fn map_store_read_error(error: ConfigStoreError) -> AppError {
             AppError::InternalError(anyhow::anyhow!("credential store document is invalid"))
         }
         ConfigStoreError::Io(error) => AppError::StorageError(error),
+        ConfigStoreError::LegacyCredential(error) => error.into(),
         ConfigStoreError::Watch(error) => {
             AppError::InternalError(anyhow::anyhow!("credential store watch failed: {error}"))
         }

@@ -39,10 +39,7 @@ pub fn redact_config_for_api(mut value: Value, config: &Config) -> Value {
             let is_configured = config
                 .provider_instances
                 .get(instance_id)
-                .map(|instance| {
-                    !instance.api_key.trim().is_empty() || instance.api_key_encrypted.is_some()
-                })
-                .unwrap_or(false);
+                .is_some_and(|instance| !instance.api_key.trim().is_empty());
 
             if is_configured {
                 instance_obj.insert(

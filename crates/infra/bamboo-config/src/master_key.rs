@@ -33,6 +33,19 @@ pub enum MasterKeyError {
     KeyMismatch,
 }
 
+impl MasterKeyError {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::KeyUnavailable => "key_source_unavailable",
+            Self::KeyLocked => "key_source_locked",
+            Self::KeyMissing => "key_not_found",
+            Self::InvalidKey => "invalid_key",
+            Self::InvalidSelection => "invalid_key_selection",
+            Self::KeyMismatch => "key_mismatch",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct MasterKey(Zeroizing<[u8; 32]>);
 

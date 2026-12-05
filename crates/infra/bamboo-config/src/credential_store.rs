@@ -1040,8 +1040,10 @@ impl CredentialStore {
         for reference in &touched_refs {
             match secrets_by_ref.get(reference).map(String::as_str) {
                 Some(secret) => {
-                    let ciphertext = crate::encryption::encrypt(secret).map_err(|_| {
-                        ConfigStoreError::Validation("credential encryption failed".to_string())
+                    let ciphertext = crate::encryption::encrypt(secret).map_err(|error| {
+                        crate::config_crypto::legacy_crypto_store_error(error, || {
+                            "credential encryption failed".to_string()
+                        })
                     })?;
                     document.entries.insert(
                         reference.clone(),
@@ -1288,8 +1290,10 @@ impl CredentialStore {
             ));
         }
         let changed = if let Some(secret) = secret.as_deref() {
-            let ciphertext = crate::encryption::encrypt(secret).map_err(|_| {
-                ConfigStoreError::Validation("credential encryption failed".to_string())
+            let ciphertext = crate::encryption::encrypt(secret).map_err(|error| {
+                crate::config_crypto::legacy_crypto_store_error(error, || {
+                    "credential encryption failed".to_string()
+                })
             })?;
             document.entries.insert(
                 reference.clone(),
