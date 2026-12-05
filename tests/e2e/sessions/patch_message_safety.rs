@@ -184,7 +184,12 @@ async fn test_patch_after_chat_append_keeps_user_message() {
         }))
         .to_request();
     let patch_resp = test::call_service(&app, patch_req).await;
-    assert!(patch_resp.status().is_success(), "patch should succeed");
+    let status = patch_resp.status();
+    assert!(
+        status.is_success(),
+        "patch should succeed: {status} {}",
+        String::from_utf8_lossy(&test::read_body(patch_resp).await)
+    );
 
     let stored = state
         .storage

@@ -41,7 +41,8 @@ pub(super) async fn chat_state() -> (tempfile::TempDir, web::Data<AppState>) {
         "default_provider_instance": "openai",
         "provider_instances": {"openai": {
             "provider_type":"openai", "enabled":true, "api_key":"fixture-only",
-            "base_url":base_url, "model":"seed-model", "runtime_models":["seed-model"]
+            "base_url":base_url, "model":"seed-model",
+            "runtime_models":["seed-model","patched-model"]
         }},
         "defaults":{"chat":{"provider":"openai","model":"seed-model"}}
     });
