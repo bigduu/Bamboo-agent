@@ -15,6 +15,12 @@ use tokio::time::{timeout_at, Duration, Instant};
 pub use super::project_shell::ShellWorkspace;
 use super::{bash_runtime, project_shell::ProjectShell, workspace_state};
 
+#[path = "exec_command_invocation.rs"]
+mod invocation;
+pub use invocation::{
+    BackgroundCommandInvocation, BACKGROUND_COMMAND_INVOCATION_KEY, BACKGROUND_COMMAND_SUMMARY_KEY,
+};
+
 const MAX_EXEC_SESSIONS: usize = 64;
 const MAX_OUTPUT_LOGS: usize = 32;
 const MAX_CAPTURE_BYTES: usize = 256 * 1024;
@@ -197,6 +203,7 @@ pub(super) enum EmptyPoll<'a> {
 #[derive(Debug)]
 pub(crate) struct PolledShellState {
     output: Mutex<CapturedOutput>,
+    invocation: OnceLock<BackgroundCommandInvocation>,
     completed: Notify,
     terminal_delivery: OnceLock<(&'static str, Option<i32>)>,
     // A reaped parent may still have descendants holding its output pipes.
@@ -239,6 +246,7 @@ impl PolledShellState {
                 retained_log: retain_output.then(RetainedOutputLog::default),
                 ..CapturedOutput::default()
             }),
+            invocation: OnceLock::new(),
             completed: Notify::new(),
             terminal_delivery: OnceLock::new(),
             process_exited: AtomicBool::new(false),
@@ -628,6 +636,10 @@ pub async fn observe_background_exec(
 }
 
 impl BackgroundExecJob {
+    pub fn invocation(&self) -> Option<&BackgroundCommandInvocation> {
+        self.shell.polled.as_ref()?.invocation.get()
+    }
+
     pub async fn bind_observation(&self, birth: DateTime<Utc>, run_id: &str) {
         let state = self.shell.polled.as_ref().expect("validated exec capture");
         state.output.lock().await.background_observer = Some((birth, run_id.to_owned()));
@@ -1115,6 +1127,12 @@ impl Tool for ExecCommandTool {
             None => resolve_cwd(owner, parsed.workdir.as_deref())?,
         };
         let state = PolledShellState::with_retained_output(parsed.retain_output)?;
+        let workspace = policy
+            .as_ref()
+            .map(|policy| policy.root.clone())
+            .or_else(|| workspace_state::peek_workspace(owner));
+        let invocation = BackgroundCommandInvocation::capture(&parsed.cmd, &cwd, workspace).await;
+        let _ = state.invocation.set(invocation);
         let shell = bash_runtime::spawn_polled(
             &parsed.cmd,
             &cwd,
