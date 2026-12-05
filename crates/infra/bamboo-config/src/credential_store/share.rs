@@ -20,6 +20,8 @@ struct StrictEntry {
     updated_at: DateTime<Utc>,
     key_version: u32,
     #[serde(default)]
+    key_id: Option<String>,
+    #[serde(default)]
     migration_generation: Option<u64>,
 }
 
@@ -58,6 +60,7 @@ fn unique_entries<'de, D: serde::Deserializer<'de>>(
                     source: entry.source,
                     updated_at: entry.updated_at,
                     key_version: entry.key_version,
+                    key_id: entry.key_id,
                     migration_generation: entry.migration_generation,
                 };
                 if entries.insert(reference, value).is_some() {
@@ -115,7 +118,7 @@ impl ShareCredentialSnapshot {
             .entries
             .get(reference)
             .ok_or_else(unavailable)?;
-        if entry.key_version != ENCRYPTION_KEY_VERSION {
+        if entry.key_version != ENCRYPTION_KEY_VERSION || entry.key_id.is_some() {
             return Err(unavailable());
         }
         crate::encryption::decrypt_initialized(&entry.ciphertext).map_err(|_| unavailable())
@@ -138,6 +141,7 @@ impl ShareCredentialSnapshot {
                 source: CredentialSource::User,
                 updated_at: Utc::now(),
                 key_version: ENCRYPTION_KEY_VERSION,
+                key_id: None,
                 migration_generation: None,
             },
         );

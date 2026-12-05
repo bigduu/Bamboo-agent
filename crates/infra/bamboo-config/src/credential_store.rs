@@ -1,8 +1,8 @@
 //! Isolated encrypted credential persistence.
 //!
-//! Public APIs deliberately expose only metadata. Plaintext is available only
-//! through [`CredentialStore::resolve`] for runtime construction and is wrapped
-//! in a type whose `Debug` implementation is always redacted.
+//! Status APIs expose metadata. Runtime resolution through
+//! [`CredentialStore::resolve`] or [`CredentialStore::resolve_with_resolver`]
+//! wraps plaintext in a type whose `Debug` implementation is always redacted.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -12,15 +12,18 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 pub(crate) mod share;
 
-use crate::config_crypto::{
-    decrypt_legacy_credential, legacy_crypto_store_error, LegacyCredentialError,
-};
+use crate::config_crypto::{legacy_crypto_store_error, LegacyCredentialError};
 use crate::config_store::{
     AtomicJsonStore, ConfigStoreError, ConfigStoreResult, SectionSourceKind, SectionStatus,
 };
+use crate::encryption::{
+    legacy_ciphertext_key, CiphertextKeyRequest, CiphertextReadError, ParsedCiphertext,
+};
+use crate::master_key::{MasterKey, MasterKeyError};
 
 const CREDENTIAL_SCHEMA_VERSION: u32 = 1;
 const ENCRYPTION_KEY_VERSION: u32 = 1;
@@ -117,6 +120,8 @@ struct CredentialEntry {
     source: CredentialSource,
     updated_at: DateTime<Utc>,
     key_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_id: Option<String>,
     /// Monotonic source-section revision for migrated records. User-written
     /// entries keep this absent and always outrank migration replay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -125,17 +130,46 @@ struct CredentialEntry {
 
 impl CredentialEntry {
     fn resolve(&self) -> ConfigStoreResult<SecretValue> {
-        crate::encryption::decrypt(&self.ciphertext)
+        self.resolve_with_resolver(None, legacy_ciphertext_key)
+    }
+
+    fn resolve_with_resolver(
+        &self,
+        data_dir_id: Option<Uuid>,
+        resolve_key: impl FnOnce(CiphertextKeyRequest) -> Result<MasterKey, MasterKeyError>,
+    ) -> ConfigStoreResult<SecretValue> {
+        self.decrypt_with_resolver(data_dir_id, resolve_key)
             .map(SecretValue)
             .map_err(|error| {
-                legacy_crypto_store_error(error, || "credential decryption failed".to_string())
+                legacy_crypto_store_error(error.into_legacy_error(), || {
+                    "credential decryption failed".to_string()
+                })
             })
     }
 
+    fn decrypt_with_resolver(
+        &self,
+        data_dir_id: Option<Uuid>,
+        resolve_key: impl FnOnce(CiphertextKeyRequest) -> Result<MasterKey, MasterKeyError>,
+    ) -> Result<String, CiphertextReadError> {
+        ParsedCiphertext::for_credential(
+            &self.ciphertext,
+            self.key_version,
+            self.key_id.as_deref(),
+        )?
+        .decrypt(data_dir_id, resolve_key)
+    }
+
+    fn decrypt(&self) -> Result<String, CiphertextReadError> {
+        self.decrypt_with_resolver(None, legacy_ciphertext_key)
+    }
+
     fn validates(&self, validate: impl FnOnce(&str) -> bool) -> ConfigStoreResult<bool> {
-        match decrypt_legacy_credential(&self.ciphertext) {
+        match self.decrypt() {
             Ok(value) => Ok(validate(&value)),
-            Err(error @ LegacyCredentialError::MasterKey(_)) => Err(error.into()),
+            Err(CiphertextReadError::MasterKey(error)) => {
+                Err(LegacyCredentialError::from(error).into())
+            }
             Err(_) => Ok(false),
         }
     }
@@ -643,6 +677,7 @@ impl CredentialStore {
                 source,
                 updated_at,
                 key_version: ENCRYPTION_KEY_VERSION,
+                key_id: None,
                 migration_generation: None,
             },
         );
@@ -1059,6 +1094,7 @@ impl CredentialStore {
                             source: CredentialSource::User,
                             updated_at: Utc::now(),
                             key_version: ENCRYPTION_KEY_VERSION,
+                            key_id: None,
                             migration_generation: None,
                         },
                     );
@@ -1206,6 +1242,7 @@ impl CredentialStore {
                         source: CredentialSource::User,
                         updated_at: Utc::now(),
                         key_version: ENCRYPTION_KEY_VERSION,
+                        key_id: None,
                         migration_generation: None,
                     },
                 );
@@ -1303,6 +1340,7 @@ impl CredentialStore {
                     source: CredentialSource::User,
                     updated_at: Utc::now(),
                     key_version: ENCRYPTION_KEY_VERSION,
+                    key_id: None,
                     migration_generation: None,
                 },
             );
@@ -1431,6 +1469,7 @@ impl CredentialStore {
                         source: CredentialSource::User,
                         updated_at: Utc::now(),
                         key_version: ENCRYPTION_KEY_VERSION,
+                        key_id: None,
                         migration_generation: None,
                     },
                 );
@@ -1580,6 +1619,7 @@ impl CredentialStore {
                             source: CredentialSource::User,
                             updated_at: Utc::now(),
                             key_version: ENCRYPTION_KEY_VERSION,
+                            key_id: None,
                             migration_generation: None,
                         },
                     );
@@ -1797,6 +1837,7 @@ impl CredentialStore {
                                 source: CredentialSource::User,
                                 updated_at: Utc::now(),
                                 key_version: ENCRYPTION_KEY_VERSION,
+                                key_id: None,
                                 migration_generation: None,
                             },
                         );
@@ -1932,6 +1973,7 @@ impl CredentialStore {
                                 source: CredentialSource::User,
                                 updated_at: Utc::now(),
                                 key_version: ENCRYPTION_KEY_VERSION,
+                                key_id: None,
                                 migration_generation: None,
                             },
                         );
@@ -2041,6 +2083,7 @@ impl CredentialStore {
                             source: CredentialSource::User,
                             updated_at: Utc::now(),
                             key_version: ENCRYPTION_KEY_VERSION,
+                            key_id: None,
                             migration_generation: None,
                         },
                     );
@@ -2344,6 +2387,7 @@ impl CredentialStore {
                                     source: CredentialSource::User,
                                     updated_at: Utc::now(),
                                     key_version: ENCRYPTION_KEY_VERSION,
+                                    key_id: None,
                                     migration_generation: None,
                                 },
                             );
@@ -2423,16 +2467,37 @@ impl CredentialStore {
         self.with_transaction_lock(|| self.resolve_unchecked(credential_ref))
     }
 
+    /// Resolve an existing credential with an explicitly opened directory/key
+    /// context. Both generations enforce agreement with the stored selector.
+    /// Use the already-open key context in `resolve_key`, which runs under
+    /// the credential transaction lock.
+    pub fn resolve_with_resolver(
+        &self,
+        credential_ref: &CredentialRef,
+        data_dir_id: Uuid,
+        resolve_key: impl FnOnce(CiphertextKeyRequest) -> Result<MasterKey, MasterKeyError>,
+    ) -> ConfigStoreResult<Option<SecretValue>> {
+        self.with_transaction_lock(|| {
+            self.resolve_entry(credential_ref, |entry| {
+                entry.resolve_with_resolver(Some(data_dir_id), resolve_key)
+            })
+        })
+    }
+
     pub(crate) fn resolve_unchecked(
         &self,
         credential_ref: &CredentialRef,
     ) -> ConfigStoreResult<Option<SecretValue>> {
+        self.resolve_entry(credential_ref, CredentialEntry::resolve)
+    }
+
+    fn resolve_entry(
+        &self,
+        credential_ref: &CredentialRef,
+        read: impl FnOnce(&CredentialEntry) -> ConfigStoreResult<SecretValue>,
+    ) -> ConfigStoreResult<Option<SecretValue>> {
         let document = self.load_document()?;
-        document
-            .entries
-            .get(credential_ref)
-            .map(CredentialEntry::resolve)
-            .transpose()
+        document.entries.get(credential_ref).map(read).transpose()
     }
 
     /// Build, but do not install, a credential document for a cross-file
@@ -2555,12 +2620,11 @@ impl CredentialStore {
             let migration_generation = match document.entries.get(&credential_ref) {
                 Some(entry) if entry.source != CredentialSource::Migrated => continue,
                 Some(entry) => {
-                    let existing =
-                        crate::encryption::decrypt(&entry.ciphertext).map_err(|error| {
-                            legacy_crypto_store_error(error, || {
-                                "existing migrated credential is unavailable".to_string()
-                            })
-                        })?;
+                    let existing = entry.decrypt().map_err(|error| {
+                        legacy_crypto_store_error(error.into_legacy_error(), || {
+                            "existing migrated credential is unavailable".to_string()
+                        })
+                    })?;
                     if existing == secret {
                         continue;
                     }
@@ -2587,6 +2651,7 @@ impl CredentialStore {
                         source: CredentialSource::Migrated,
                         updated_at: Utc::now(),
                         key_version: ENCRYPTION_KEY_VERSION,
+                        key_id: None,
                         migration_generation: Some(migration_generation),
                     },
                 )
@@ -3172,8 +3237,8 @@ fn ensure_required_entries(
                 "provider transaction credential is unavailable".to_string(),
             )
         })?;
-        crate::encryption::decrypt(&entry.ciphertext).map_err(|error| {
-            legacy_crypto_store_error(error, || {
+        entry.decrypt().map_err(|error| {
+            legacy_crypto_store_error(error.into_legacy_error(), || {
                 "provider transaction credential is unavailable".to_string()
             })
         })?;
@@ -3182,6 +3247,8 @@ fn ensure_required_entries(
 }
 
 fn validate_document(document: &CredentialDocument) -> Result<(), String> {
+    // Key and ciphertext agreement is checked when reading an entry.
+    // A structurally sound document remains available for per-entry repair.
     if document
         .entries
         .values()
@@ -3330,6 +3397,107 @@ mod tests {
         let status = store.status_with_crypto_validation(&configured).unwrap();
         assert!(!status.configured);
         assert_eq!(status.source, CredentialSource::Migrated);
+    }
+
+    #[test]
+    fn credential_metadata_version_must_match_the_ciphertext() {
+        let _key = crate::encryption::set_test_encryption_key([0x73; 32]);
+        let dir = TempDir::new().unwrap();
+        let store = CredentialStore::open(dir.path());
+        let reference = credential_ref("provider_instance", "fixture", "api_key").unwrap();
+        store
+            .replace(
+                reference.clone(),
+                "fixture-token",
+                CredentialSource::User,
+                0,
+            )
+            .unwrap();
+
+        let mut document: Value =
+            serde_json::from_slice(&std::fs::read(store.path()).unwrap()).unwrap();
+        let entry = &mut document["data"]["entries"][reference.as_str()];
+        assert_eq!(entry.get("key_version"), Some(&Value::from(1)));
+        assert!(entry.get("key_id").is_none());
+        entry["key_version"] = Value::from(2);
+        let saved = serde_json::to_vec_pretty(&document).unwrap();
+        std::fs::write(store.path(), &saved).unwrap();
+
+        assert!(
+            !store
+                .status_with_crypto_validation(&reference)
+                .unwrap()
+                .configured
+        );
+        assert!(matches!(
+            store.resolve(&reference),
+            Err(ConfigStoreError::Validation(_))
+        ));
+        assert!(std::fs::read(store.path()).unwrap() == saved);
+    }
+
+    #[test]
+    fn versioned_credential_requires_matching_metadata_and_explicit_resolver() {
+        use crate::encryption::{
+            set_test_encryption_key,
+            tests::{FIXTURE_DATA_DIR, FIXTURE_KEY, FIXTURE_KEY_ID, FIXTURE_V2},
+        };
+
+        let _key = set_test_encryption_key(FIXTURE_KEY);
+        let dir = TempDir::new().unwrap();
+        let store = CredentialStore::open(dir.path());
+        let reference = credential_ref("provider_instance", "fixture", "api_key").unwrap();
+        store
+            .replace(
+                reference.clone(),
+                "fixture-token",
+                CredentialSource::User,
+                0,
+            )
+            .unwrap();
+
+        let mut document: Value =
+            serde_json::from_slice(&std::fs::read(store.path()).unwrap()).unwrap();
+        let entry = &mut document["data"]["entries"][reference.as_str()];
+        entry["ciphertext"] = Value::from(FIXTURE_V2);
+        entry["key_version"] = Value::from(2);
+        entry["key_id"] = Value::from(FIXTURE_KEY_ID.to_string());
+        let saved = serde_json::to_vec_pretty(&document).unwrap();
+        std::fs::write(store.path(), &saved).unwrap();
+
+        let resolved = store
+            .resolve_with_resolver(&reference, FIXTURE_DATA_DIR, |request| {
+                assert_eq!(
+                    request,
+                    CiphertextKeyRequest::Versioned {
+                        data_dir_id: FIXTURE_DATA_DIR,
+                        key_id: FIXTURE_KEY_ID,
+                    }
+                );
+                Ok(MasterKey::from_bytes(FIXTURE_KEY))
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved.expose(), "fixture-token");
+        assert!(matches!(
+            store.resolve(&reference),
+            Err(ConfigStoreError::LegacyCredential(
+                LegacyCredentialError::MasterKey(MasterKeyError::KeyUnavailable)
+            ))
+        ));
+        assert!(std::fs::read(store.path()).unwrap() == saved);
+
+        document["data"]["entries"][reference.as_str()]["key_id"] =
+            Value::from(Uuid::from_u128(42).to_string());
+        let mismatched = serde_json::to_vec_pretty(&document).unwrap();
+        std::fs::write(store.path(), &mismatched).unwrap();
+        assert!(matches!(
+            store.resolve_with_resolver(&reference, FIXTURE_DATA_DIR, |_| {
+                panic!("a mismatched selector must fail before key lookup")
+            }),
+            Err(ConfigStoreError::Validation(_))
+        ));
+        assert!(std::fs::read(store.path()).unwrap() == mismatched);
     }
 
     #[test]
