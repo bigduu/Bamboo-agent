@@ -3895,15 +3895,10 @@ pub(super) async fn run_pipeline(
     }
 
     // The exact accepted reply can precede other messages added by hooks.
-    // Bind the accumulated execution counters to it before history is saved.
+    // Bind the completion timestamp and cumulative usage before history is saved.
     let final_reply_id = state.final_reply_id.take();
     if let Some(reply_id) = final_reply_id.filter(|_| completed && !cancel_token.is_cancelled()) {
-        record_turn_stats(
-            session,
-            &reply_id,
-            state.started_at.elapsed(),
-            &state.runtime_state.round,
-        );
+        record_turn_stats(session, &reply_id, &state.runtime_state.round);
     }
 
     // This outer lifecycle fence deliberately catches every return from the
@@ -3924,12 +3919,7 @@ pub(super) async fn run_pipeline(
     result
 }
 
-fn record_turn_stats(
-    session: &mut Session,
-    reply_id: &str,
-    elapsed: Duration,
-    round: &RoundRuntimeState,
-) {
+fn record_turn_stats(session: &mut Session, reply_id: &str, round: &RoundRuntimeState) {
     let Some(reply) = session.messages.iter_mut().rev().find(|message| {
         message.id == reply_id
             && message.role == Role::Assistant
@@ -3943,7 +3933,7 @@ fn record_turn_stats(
         metadata.insert(
             "turn_stats".to_string(),
             serde_json::json!({
-                "duration_ms": elapsed.as_millis() as u64,
+                "completed_at": Utc::now(),
                 "total_tokens": run_tokens_used(round),
             }),
         );
@@ -10072,7 +10062,6 @@ mod tests {
         };
         LoopRunState {
             session_id: session_id.to_string(),
-            started_at: std::time::Instant::now(),
             final_reply_id: None,
             execution_id: "test-execution".to_string(),
             current_inputs: None,
@@ -11473,7 +11462,6 @@ mod tests {
             session.add_message(Message::user(prompt));
             let (tx, _rx) = tokio::sync::mpsc::channel(64);
             let mut state = e2e_loop_state(session_id);
-            state.started_at -= Duration::from_secs(2);
             super::run_pipeline(
                 &mut session,
                 &tx,
@@ -11505,7 +11493,10 @@ mod tests {
         ]) {
             assert_eq!(message.content, content);
             assert_eq!(stats["total_tokens"].as_u64(), Some(tokens));
-            assert!(stats["duration_ms"].as_u64().unwrap() >= 2_000);
+            let completed_at =
+                chrono::DateTime::parse_from_rfc3339(stats["completed_at"].as_str().unwrap())
+                    .unwrap();
+            assert!(completed_at >= message.created_at);
         }
     }
 
@@ -14074,7 +14065,6 @@ mod tests {
 
         let mut state = super::super::startup::LoopRunState {
             session_id: "session-task-eval".to_string(),
-            started_at: std::time::Instant::now(),
             final_reply_id: None,
             execution_id: "task-eval-execution".to_string(),
             current_inputs: None,

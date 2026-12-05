@@ -13,7 +13,6 @@ use bamboo_llm::LLMProvider;
 use bamboo_metrics::MetricsCollector;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::Instant;
 
 use super::super::logging::DebugLogger;
 use crate::runtime::runner::state_bridge;
@@ -146,7 +145,6 @@ pub(super) struct GoldEvaluationState {
 
 pub(super) struct LoopRunState {
     pub(super) session_id: String,
-    pub(super) started_at: Instant,
     pub(super) final_reply_id: Option<String>,
     /// Collision-resistant namespace for metrics emitted by this logical
     /// pipeline execution. Round counters restart on resume/re-execution, so
@@ -179,7 +177,6 @@ pub(super) async fn initialize_loop_state(
     tools: &dyn ToolExecutor,
     event_tx: &tokio::sync::mpsc::Sender<AgentEvent>,
 ) -> super::super::Result<LoopRunState> {
-    let started_at = Instant::now();
     let debug_logger = DebugLogger::new(tracing::enabled!(tracing::Level::DEBUG));
     let session_id = session.id.clone();
     // Take before fallible startup work: failed initialization drops the value.
@@ -388,7 +385,6 @@ pub(super) async fn initialize_loop_state(
     observation.update_current(&mut current_inputs, &session_id, &execution_id);
     Ok(LoopRunState {
         session_id,
-        started_at,
         final_reply_id: None,
         execution_id,
         current_inputs,

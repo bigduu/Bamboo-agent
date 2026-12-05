@@ -626,7 +626,6 @@ fn fixture(session_id: &str) -> (Session, AgentLoopConfig, LoopRunState) {
     };
     let state = LoopRunState {
         session_id: session.id.clone(),
-        started_at: std::time::Instant::now(),
         final_reply_id: None,
         execution_id: "exec-session-execution".into(),
         current_inputs: None,
