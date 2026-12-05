@@ -145,6 +145,7 @@ pub(super) struct GoldEvaluationState {
 
 pub(super) struct LoopRunState {
     pub(super) session_id: String,
+    pub(super) final_reply_id: Option<String>,
     /// Collision-resistant namespace for metrics emitted by this logical
     /// pipeline execution. Round counters restart on resume/re-execution, so
     /// they are only unique within this private run scope.
@@ -384,6 +385,7 @@ pub(super) async fn initialize_loop_state(
     observation.update_current(&mut current_inputs, &session_id, &execution_id);
     Ok(LoopRunState {
         session_id,
+        final_reply_id: None,
         execution_id,
         current_inputs,
         model_name,

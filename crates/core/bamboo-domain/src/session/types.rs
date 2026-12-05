@@ -74,6 +74,18 @@ impl MessagePhase {
     }
 }
 
+/// Timing and token use recorded when the final reply completes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FinalReplyTurnStats {
+    pub completed_at: DateTime<Utc>,
+    pub total_tokens: u64,
+}
+
+impl FinalReplyTurnStats {
+    pub const METADATA_KEY: &'static str = "turn_stats";
+}
+
 /// Message content in a conversation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -170,6 +182,20 @@ fn is_zero_usize(value: &usize) -> bool {
 }
 
 impl Message {
+    /// Validates the one metadata entry accepted on a Worker final reply.
+    pub fn has_only_final_reply_turn_stats(&self) -> bool {
+        self.role == Role::Assistant
+            && self.phase == Some(MessagePhase::FinalAnswer)
+            && self.tool_calls.is_none()
+            && self
+                .metadata
+                .as_ref()
+                .and_then(serde_json::Value::as_object)
+                .filter(|fields| fields.len() == 1)
+                .and_then(|fields| fields.get(FinalReplyTurnStats::METADATA_KEY))
+                .is_some_and(|stats| FinalReplyTurnStats::deserialize(stats).is_ok())
+    }
+
     pub fn user(content: impl Into<String>) -> Self {
         Self {
             id: Uuid::new_v4().to_string(),
