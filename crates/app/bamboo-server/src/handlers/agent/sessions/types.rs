@@ -450,13 +450,21 @@ pub struct ListSessionsQuery {
     /// Optional flattened tree-root filter, applied before pagination.
     #[serde(default)]
     pub root_session_id: Option<String>,
+    /// Match the Session's recorded Project membership before pagination.
+    #[serde(default)]
+    pub project_id: Option<bamboo_domain::ProjectId>,
+    /// Match a category name exactly after trimming. Requires a Project.
+    #[serde(default)]
+    pub category: Option<String>,
+    /// Match uncategorized Roots. Requires a Project and an omitted category.
+    #[serde(default)]
+    pub uncategorized: bool,
 }
 
 #[derive(Debug, Serialize)]
 pub struct ListSessionsResponse {
     pub sessions: Vec<SessionSummary>,
-    /// Total sessions in the index before pagination, so a client can tell how
-    /// many pages remain. (#252)
+    /// Total sessions matching the query before pagination.
     pub total: usize,
     /// The page size actually applied (the server-clamped default/max), so a
     /// client can see the effective bound even when it sent no `limit`.
