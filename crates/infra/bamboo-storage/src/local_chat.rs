@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
 use bamboo_domain::{
-    reasoning::ReasoningEffort, FinalReplyTurnStats, Message, ProviderModelRef, Role, SessionKind,
-    TokenUsage,
+    reasoning::ReasoningEffort, session::history::is_hidden_from_ui, FinalReplyTurnStats, Message,
+    ProviderModelRef, Role, SessionKind, TokenUsage,
 };
 use chrono::{DateTime, Utc};
 use fs2::FileExt;
@@ -88,7 +88,14 @@ pub struct Transcript {
     message_ids: HashSet<String>,
     task_ids: HashSet<Uuid>,
     reply_count: usize,
+    visible_history: Vec<VisibleMessage>,
     position: Position,
+}
+
+#[derive(Debug)]
+enum VisibleMessage {
+    User(usize),
+    Assistant(usize),
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -369,6 +376,10 @@ impl Transcript {
         match record.kind {
             RecordKind::TurnAccepted { input } => {
                 self.message_ids.insert(input.user.id.clone());
+                if !is_hidden_from_ui(&input.user) {
+                    self.visible_history
+                        .push(VisibleMessage::User(self.turns.len()));
+                }
                 self.turns.push(Turn {
                     updated_at: input.user.created_at,
                     input: *input,
@@ -379,7 +390,8 @@ impl Transcript {
             RecordKind::TurnFinished {
                 at, mut outcome, ..
             } => {
-                let turn = self.turns.last_mut().expect("validated finish");
+                let turn_index = self.turns.len() - 1;
+                let turn = &mut self.turns[turn_index];
                 if let Outcome::Completed { assistant, .. } = &mut outcome {
                     self.reply_count += 1;
                     // The final record contains only the text generated after
@@ -392,6 +404,10 @@ impl Transcript {
                                 .get_or_insert_with(String::new)
                                 .insert_str(0, prefix);
                         }
+                    }
+                    if !is_hidden_from_ui(assistant) {
+                        self.visible_history
+                            .push(VisibleMessage::Assistant(turn_index));
                     }
                 }
                 turn.updated_at = at;
@@ -430,6 +446,18 @@ impl Transcript {
                 _ => None,
             };
             std::iter::once(&turn.input.user).chain(reply)
+        })
+    }
+
+    /// Visible message ordinals over the append-only transcript. Only turn
+    /// positions are stored, so a page can seek without cloning the prefix.
+    pub fn visible_messages(&self) -> impl ExactSizeIterator<Item = &Message> {
+        self.visible_history.iter().map(|message| match *message {
+            VisibleMessage::User(index) => &self.turns[index].input.user,
+            VisibleMessage::Assistant(index) => match &self.turns[index].outcome {
+                Some(Outcome::Completed { assistant, .. }) => assistant.as_ref(),
+                _ => unreachable!("visible reply must belong to a completed turn"),
+            },
         })
     }
 

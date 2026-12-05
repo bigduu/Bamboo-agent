@@ -9,13 +9,14 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use bamboo_agent_core::{Message, Role, Session};
+use bamboo_agent_core::{CompressionEvent, Message, Role, Session};
 use bamboo_domain::session::history::{
     history_page_start, is_hidden_from_ui, HistoryScope, SessionHistoryWindow,
     RECENT_HISTORY_MESSAGE_LIMIT,
 };
 
 use bamboo_domain::MessagePart;
+use bamboo_storage::local_chat::Transcript;
 
 use crate::app_state::AppState;
 
@@ -99,6 +100,36 @@ pub struct HistoryQuery {
 struct HistoryPageRequest<'a> {
     limit: usize,
     before: Option<&'a str>,
+}
+
+enum LocalHistory {
+    Page {
+        window: SessionHistoryWindow,
+        start: usize,
+    },
+    Legacy(Box<Session>),
+}
+
+#[derive(Serialize)]
+struct HistoryBody<'a> {
+    session_id: &'a str,
+    messages: Vec<Message>,
+    is_delta: bool,
+    truncated: bool,
+    total_message_count: usize,
+    compression_events: Vec<CompressionEvent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gold_config: Option<bamboo_engine::config::GoldConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    goal_state: Option<serde_json::Value>,
+}
+
+#[derive(Serialize)]
+struct HistoryPageBody<'a> {
+    #[serde(flatten)]
+    history: HistoryBody<'a>,
+    next_before_message_id: Option<String>,
+    history_start_index: usize,
 }
 
 pub(super) enum HistoryPageError {
@@ -239,40 +270,52 @@ pub async fn handler(
         let read = state
             .local_chats
             .read(&session_id, |log, persistence, _| {
-                log.turns.first().map(|first| {
-                    let mut session =
-                        Session::new(session_id.clone(), first.input.model_ref.model.clone());
-                    session.created_at = first.input.user.created_at;
-                    let messages = log.messages();
-                    session.messages = match query.since_message_id.as_deref() {
-                        Some(cursor) if query.require_cursor => messages
-                            .skip_while(|message| message.id != cursor)
-                            .cloned()
-                            .collect(),
-                        _ => messages.cloned().collect(),
-                    };
-                    (session, persistence)
-                })
+                let first = log.turns.first()?;
+                let created_at = first.input.user.created_at;
+                let history = query.page().and_then(|page| match page {
+                    Some(page) => select_local_history_page(&session_id, log, created_at, page),
+                    None => {
+                        let mut session =
+                            Session::new(session_id.clone(), first.input.model_ref.model.clone());
+                        session.created_at = created_at;
+                        session.messages = match query.since_message_id.as_deref() {
+                            Some(cursor) if query.require_cursor => log
+                                .visible_messages()
+                                .skip_while(|message| message.id != cursor)
+                                .cloned()
+                                .collect(),
+                            _ => log.messages().cloned().collect(),
+                        };
+                        Ok(LocalHistory::Legacy(Box::new(session)))
+                    }
+                });
+                Some((history, persistence))
             })
             .await;
-        let (session, persistence) = match read {
+        let (history, persistence) = match read {
             Ok(Some(current)) => current,
             Ok(None) => {
                 return super::local_chat::storage_error(std::io::ErrorKind::NotFound.into())
             }
             Err(error) => return super::local_chat::storage_error(error),
         };
-        return match render_history(&session_id, session, &query) {
-            Ok(body) => {
-                let mut response = history_response(body);
-                response.headers_mut().insert(
-                    header::HeaderName::from_static("bamboo-history-persistence"),
-                    header::HeaderValue::from_static(persistence.as_str()),
-                );
-                response
+        let mut response = match history {
+            Ok(LocalHistory::Page { window, start }) => {
+                history_response(render_history_page(&session_id, window, start))
             }
-            Err(error) => error.response(&session_id),
+            Ok(LocalHistory::Legacy(session)) => {
+                match render_history(&session_id, *session, &query) {
+                    Ok(body) => history_response(body),
+                    Err(error) => return error.response(&session_id),
+                }
+            }
+            Err(error) => return error.response(&session_id),
         };
+        response.headers_mut().insert(
+            header::HeaderName::from_static("bamboo-history-persistence"),
+            header::HeaderValue::from_static(persistence.as_str()),
+        );
+        return response;
     }
     match query.page() {
         Ok(Some(page)) => return read_history_page(&state, &session_id, page).await,
@@ -399,11 +442,54 @@ pub async fn handler(
     }
 }
 
-fn history_response(body: serde_json::Value) -> HttpResponse {
+fn history_response(body: impl Serialize) -> HttpResponse {
     HttpResponse::Ok()
         .insert_header((header::CACHE_CONTROL, "no-store"))
         .insert_header((header::VARY, "Accept"))
         .json(body)
+}
+
+fn select_local_history_page(
+    session_id: &str,
+    log: &Transcript,
+    created_at: DateTime<Utc>,
+    page: HistoryPageRequest<'_>,
+) -> Result<LocalHistory, HistoryPageError> {
+    // A local journal is append-only for its lifetime. Its first input is the
+    // same creation witness used by the legacy history renderer.
+    let scope = HistoryScope {
+        created_at,
+        conversation_revision: 0,
+    };
+    let messages = log.visible_messages();
+    let total = messages.len();
+    let end = match page.before {
+        Some(cursor) => {
+            let end = history_cursor_index(cursor)
+                .filter(|&index| index > 0)
+                .ok_or(HistoryPageError::StaleCursor)?;
+            let boundary = log
+                .visible_messages()
+                .nth(end)
+                .ok_or(HistoryPageError::StaleCursor)?;
+            if history_cursor(session_id, scope, end, boundary) != cursor {
+                return Err(HistoryPageError::StaleCursor);
+            }
+            end
+        }
+        None => total,
+    };
+    // The journal exposes User and Assistant messages, so there is no tool
+    // result group to extend past the nominal left edge of the page.
+    let start = end.saturating_sub(page.limit);
+    let window = SessionHistoryWindow {
+        scope,
+        messages: messages.skip(start).take(end - start).cloned().collect(),
+        total_message_count: total,
+        compression_events: Vec::new(),
+        metadata: Default::default(),
+    };
+    Ok(LocalHistory::Page { window, start })
 }
 
 async fn read_history_page(
@@ -565,7 +651,7 @@ pub(super) fn render_history(
             compression_events: session.compression_events,
             metadata: session.metadata,
         };
-        return Ok(render_history_page(session_id, window, start));
+        return Ok(serde_json::to_value(render_history_page(session_id, window, start)).unwrap());
     }
 
     // Bound a cold fetch: a session that never used the delta cursor would
@@ -582,7 +668,7 @@ pub(super) fn render_history(
         compression_events: session.compression_events,
         metadata: session.metadata,
     };
-    Ok(render_full_history(session_id, window, is_delta, truncated))
+    Ok(serde_json::to_value(render_full_history(session_id, window, is_delta, truncated)).unwrap())
 }
 
 /// A cursor identifies a visible occurrence, including legacy rows with missing
@@ -661,17 +747,18 @@ fn render_history_page(
     session_id: &str,
     window: SessionHistoryWindow,
     oldest_index: usize,
-) -> serde_json::Value {
+) -> HistoryPageBody<'_> {
     let has_older = oldest_index > 0;
     let next = window
         .messages
         .first()
         .filter(|_| has_older)
         .map(|message| history_cursor(session_id, window.scope, oldest_index, message));
-    let mut response = render_full_history(session_id, window, false, has_older);
-    response["next_before_message_id"] = serde_json::json!(next);
-    response["history_start_index"] = serde_json::json!(oldest_index);
-    response
+    HistoryPageBody {
+        history: render_full_history(session_id, window, false, has_older),
+        next_before_message_id: next,
+        history_start_index: oldest_index,
+    }
 }
 
 fn render_full_history(
@@ -679,7 +766,7 @@ fn render_full_history(
     mut window: SessionHistoryWindow,
     is_delta: bool,
     truncated: bool,
-) -> serde_json::Value {
+) -> HistoryBody<'_> {
     // Include the session-level gold config so the frontend can update its
     // local session summary after sync-recovery without an extra round-trip.
     let gold_config = window
@@ -706,30 +793,16 @@ fn render_full_history(
         }
     }
 
-    let mut response = serde_json::json!({
-        "session_id": session_id,
-        "messages": window.messages,
-        "is_delta": is_delta,
-        "truncated": truncated,
-        "total_message_count": window.total_message_count,
-        "compression_events": window.compression_events
-    });
-
-    if let Some(gc) = gold_config {
-        response
-            .as_object_mut()
-            .unwrap()
-            .insert("gold_config".to_string(), serde_json::to_value(gc).unwrap());
+    HistoryBody {
+        session_id,
+        messages: window.messages,
+        is_delta,
+        truncated,
+        total_message_count: window.total_message_count,
+        compression_events: window.compression_events,
+        gold_config,
+        goal_state,
     }
-
-    if let Some(gs) = goal_state {
-        response
-            .as_object_mut()
-            .unwrap()
-            .insert("goal_state".to_string(), gs);
-    }
-
-    response
 }
 
 // Pure cold-fetch-cap unit test — kept in its own module that does NOT import
@@ -818,6 +891,231 @@ mod tests {
     use crate::routes::configure_routes;
     use crate::AppState;
     use bamboo_agent_core::{Message, Session};
+    use bamboo_domain::{ProviderModelRef, TokenUsage};
+    use bamboo_storage::local_chat::{self, Input, Outcome, Store, Transcript, Writer};
+
+    fn append_local_turn(
+        log: &mut Transcript,
+        writer: &mut Writer,
+        session_id: &str,
+        user: Message,
+        outcome: Outcome,
+    ) {
+        let message_id = user.id.clone();
+        let input = Input {
+            user,
+            receipt_digest: "fixture".into(),
+            model_ref: ProviderModelRef::new("fixture", "model"),
+            reasoning_effort: None,
+            system_prompt: String::new(),
+            enhance_prompt: String::new(),
+        };
+        writer
+            .append(&log.accept(session_id, input).unwrap())
+            .unwrap();
+        writer
+            .append(&log.finish(session_id, message_id, outcome).unwrap())
+            .unwrap();
+    }
+
+    fn local_reply(assistant: Message) -> Outcome {
+        Outcome::Completed {
+            assistant: Box::new(assistant),
+            usage: TokenUsage::default(),
+        }
+    }
+
+    #[actix_web::test]
+    async fn local_history_cursor_counts_visible_messages_across_append_and_reopen() {
+        let home = tempdir().unwrap();
+        let store = Store::new(home.path());
+        let id = local_chat::session_id(uuid::Uuid::new_v4());
+        let url = format!("/api/v1/sessions/{id}/history");
+        let mut log = Transcript::default();
+        let mut writer = store.open_writer(&id, log.position()).unwrap();
+        let mut hidden_user = Message::user("hidden user");
+        hidden_user.metadata = Some(serde_json::json!({"hidden_from_ui": true}));
+        append_local_turn(
+            &mut log,
+            &mut writer,
+            &id,
+            hidden_user,
+            local_reply(Message::assistant("first visible reply", None)),
+        );
+        let mut hidden_reply = Message::assistant("hidden reply", None);
+        hidden_reply.metadata = Some(serde_json::json!({"hidden_from_ui": true}));
+        append_local_turn(
+            &mut log,
+            &mut writer,
+            &id,
+            Message::user("second visible message"),
+            local_reply(hidden_reply),
+        );
+        append_local_turn(
+            &mut log,
+            &mut writer,
+            &id,
+            Message::user("cancelled input"),
+            Outcome::Cancelled,
+        );
+        let position = writer.position();
+        drop(writer);
+        store.flush_index().unwrap();
+        let mut legacy = Session::new(&id, "model");
+        legacy.created_at = log.turns[0].input.user.created_at;
+        legacy.messages = log.messages().cloned().collect();
+        let expected = super::render_history(
+            &id,
+            legacy,
+            &super::HistoryQuery {
+                limit: Some(1),
+                ..Default::default()
+            },
+        )
+        .ok()
+        .unwrap();
+        let cursor = {
+            let state = web::Data::new(AppState::new(home.path().to_path_buf()).await.unwrap());
+            let app = test::init_service(
+                App::new()
+                    .app_data(state.clone())
+                    .configure(configure_routes),
+            )
+            .await;
+            let response = test::call_service(
+                &app,
+                test::TestRequest::get()
+                    .uri(&format!("{url}?limit=1"))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response
+                    .headers()
+                    .get("bamboo-history-persistence")
+                    .unwrap(),
+                "saved"
+            );
+            let latest: Value = test::read_body_json(response).await;
+            assert_eq!(latest, expected);
+            assert_eq!(latest["total_message_count"], 3);
+            assert_eq!(latest["history_start_index"], 2);
+            assert_eq!(seqs(&latest["messages"]), ["cancelled input"]);
+            state.shutdown().await;
+            latest["next_before_message_id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+
+        let mut writer = store.open_writer(&id, position).unwrap();
+        append_local_turn(
+            &mut log,
+            &mut writer,
+            &id,
+            Message::user("new question"),
+            local_reply(Message::assistant("new reply", None)),
+        );
+        drop(writer);
+        store.flush_index().unwrap();
+        let state = web::Data::new(AppState::new(home.path().to_path_buf()).await.unwrap());
+        let app = test::init_service(
+            App::new()
+                .app_data(state.clone())
+                .configure(configure_routes),
+        )
+        .await;
+        let page: Value = test::call_and_read_body_json(
+            &app,
+            test::TestRequest::get()
+                .uri(&format!("{url}?limit=2&before_message_id={cursor}"))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(page["total_message_count"], 5);
+        assert_eq!(page["history_start_index"], 0);
+        assert_eq!(
+            seqs(&page["messages"]),
+            ["first visible reply", "second visible message"]
+        );
+        assert!(page["next_before_message_id"].is_null());
+        let response = test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri(&format!("{url}?limit=2&before_message_id={cursor}x"))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body: Value = test::read_body_json(response).await;
+        assert_eq!(body["error"]["code"], "history_cursor_stale");
+        state.shutdown().await;
+    }
+
+    #[actix_web::test]
+    #[ignore = "manual synthetic performance evidence for local history"]
+    async fn benchmark_local_history_first_page() {
+        use std::time::Instant;
+
+        for turns in [100, 1_000, 10_000] {
+            let home = tempdir().unwrap();
+            let store = Store::new(home.path());
+            let id = local_chat::session_id(uuid::Uuid::new_v4());
+            let mut log = Transcript::default();
+            let mut writer = store.open_writer(&id, log.position()).unwrap();
+            for index in 0..turns {
+                let answer = if index < turns - 50 {
+                    "An earlier detailed answer about the current project. ".repeat(72)
+                } else {
+                    "A short recent answer.".into()
+                };
+                append_local_turn(
+                    &mut log,
+                    &mut writer,
+                    &id,
+                    Message::user(format!("Question {index}")),
+                    local_reply(Message::assistant(answer, None)),
+                );
+            }
+            drop(writer);
+            drop(log);
+            store.flush_index().unwrap();
+
+            let state = web::Data::new(AppState::new(home.path().to_path_buf()).await.unwrap());
+            let app = test::init_service(
+                App::new()
+                    .app_data(state.clone())
+                    .configure(configure_routes),
+            )
+            .await;
+            let url = format!("/api/v1/sessions/{id}/history");
+            let mut samples = Vec::with_capacity(50);
+            for _ in 0..=50 {
+                let request = test::TestRequest::get()
+                    .uri(&url)
+                    .insert_header(("accept", "application/json; bamboo-history-limit=100"))
+                    .to_request();
+                let start = Instant::now();
+                let response = test::call_service(&app, request).await;
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = test::read_body(response).await;
+                samples.push(start.elapsed());
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(body["total_message_count"], turns * 2);
+                assert_eq!(body["messages"].as_array().unwrap().len(), 100);
+            }
+            let first_read = samples.remove(0);
+            samples.sort_unstable();
+            println!(
+                "BENCH local_history turns={turns} first_read_us={} p50_us={} p95_us={}",
+                first_read.as_micros(),
+                samples[24].as_micros(),
+                samples[47].as_micros()
+            );
+            state.shutdown().await;
+        }
+    }
 
     async fn app_state_with_session(messages: Vec<Message>) -> (web::Data<AppState>, String) {
         let temp_dir = tempdir().expect("tempdir").keep();
