@@ -265,6 +265,7 @@ async fn background_exec_queued_before_human_takeover_is_retired_with_its_result
             &info,
             ShellCompletionKind::Exec,
             (!legacy).then_some(&owner),
+            None,
         );
         let receipt = inbox
             .deliver_runtime_for_target(&envelope, session.created_at)
@@ -1163,7 +1164,8 @@ async fn background_exec_owned_actor_calls_provider_only_after_exact_receipt() {
         ));
         write_runtime_state(&mut root, &runtime);
         let owner = BackgroundExecWaitOwner::capture(&root, &info.bash_id).unwrap();
-        let mut envelope = shell_completion_envelope(&info, ShellCompletionKind::Exec, Some(&owner));
+        let mut envelope =
+            shell_completion_envelope(&info, ShellCompletionKind::Exec, Some(&owner), None);
         root.metadata
             .insert("runtime.suspend_reason".into(), "waiting_for_bash".into());
         store.save_session(&root).await.unwrap();
@@ -1455,7 +1457,8 @@ async fn background_exec_owned_actor_rejects_missing_stale_and_human_gated_start
             ResumeExecutionPort::get_or_create_event_sender(coordinator.as_ref(), &root.id)
                 .await
                 .subscribe();
-        let envelope = shell_completion_envelope(&info, ShellCompletionKind::Exec, Some(&owner));
+        let envelope =
+            shell_completion_envelope(&info, ShellCompletionKind::Exec, Some(&owner), None);
         let delivery = inbox
             .deliver_runtime_for_target(&envelope, root.created_at)
             .await
@@ -1623,8 +1626,12 @@ async fn background_exec_owned_actor_preserves_existing_runtime_waits() {
         store.save_session(&root).await.unwrap();
         let before = store.load_session(&root.id).await.unwrap().unwrap();
         assert!(before.has_runtime_wait(), "{case}");
-        let envelope =
-            shell_completion_envelope(&fixture_exec_result(&root.id), ShellCompletionKind::Exec, None);
+        let envelope = shell_completion_envelope(
+            &fixture_exec_result(&root.id),
+            ShellCompletionKind::Exec,
+            None,
+            None,
+        );
         let receipt = inbox
             .deliver_runtime_for_target(&envelope, root.created_at)
             .await
@@ -1689,8 +1696,12 @@ async fn background_exec_owned_actor_cannot_pre_admit_managed_work_input() {
     state.status = AgentStatusState::Initializing;
     write_runtime_state(&mut root, &state);
     store.save_session(&root).await.unwrap();
-    let envelope =
-        shell_completion_envelope(&fixture_exec_result(&root.id), ShellCompletionKind::Exec, None);
+    let envelope = shell_completion_envelope(
+        &fixture_exec_result(&root.id),
+        ShellCompletionKind::Exec,
+        None,
+        None,
+    );
     let receipt = inbox
         .deliver_runtime_for_target(&envelope, root.created_at)
         .await
@@ -1799,7 +1810,8 @@ async fn coalesced_background_startup_never_substitutes_an_earlier_ready_input()
         )
         .await
         .unwrap();
-    let runtime = shell_completion_envelope(&info, ShellCompletionKind::Exec, Some(&wait_owner));
+    let runtime =
+        shell_completion_envelope(&info, ShellCompletionKind::Exec, Some(&wait_owner), None);
     let selected = inbox
         .deliver_runtime_for_target(&runtime, root.created_at)
         .await
@@ -1877,8 +1889,12 @@ async fn background_exec_owned_actor_preserves_native_human_receipt_selection() 
     let (_temp, store, inbox, coordinator, _) = actor_exec_fixture().await;
     let mut root = Session::new("exact-native-and-runtime", "model");
     store.save_session(&root).await.unwrap();
-    let runtime =
-        shell_completion_envelope(&fixture_exec_result(&root.id), ShellCompletionKind::Exec, None);
+    let runtime = shell_completion_envelope(
+        &fixture_exec_result(&root.id),
+        ShellCompletionKind::Exec,
+        None,
+        None,
+    );
     let deferred = inbox
         .deliver_runtime_for_target(&runtime, root.created_at)
         .await
