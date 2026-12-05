@@ -1863,16 +1863,28 @@ mod optional_model_e2e {
         assert_eq!(admitted.status(), StatusCode::ACCEPTED);
         let receipt: Value = test::read_body_json(admitted).await;
         let input_id = receipt["message_id"].as_str().unwrap();
-        let after = state.storage.load_session(id).await.unwrap().unwrap();
+        let receipt_id = bamboo_domain::SessionMessageId::parse(input_id).unwrap();
+        let after = tokio::time::timeout(CONCURRENCY_ASSERT_TIMEOUT, async {
+            loop {
+                if state
+                    .session_inbox
+                    .was_admitted(id, &receipt_id)
+                    .await
+                    .unwrap()
+                {
+                    break state.storage.load_session(id).await.unwrap().unwrap();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the Host consumes the selected input");
         assert!(after.root_orchestration_only_enabled());
         assert_eq!(after.root_tool_authority_revision, 1);
-        assert!(after.messages.iter().all(|message| message.id != input_id));
-        assert!(state
-            .session_inbox
-            .inspect(id)
-            .await
-            .unwrap()
-            .activation_pending());
+        assert_eq!(
+            after.messages.iter().filter(|m| m.id == input_id).count(),
+            1
+        );
         assert_eq!(after.selected_skill_ids(), Some(vec!["review".into()]));
     }
 
