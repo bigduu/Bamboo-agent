@@ -1850,14 +1850,20 @@ async fn maybe_suspend_for_background_exec(
         "source": "runtime",
         "exec_session_id": handle,
     });
-    if let Some(owner) = persistence.root_actor_writer() {
-        notice_metadata["run_id"] = serde_json::json!(owner.fence.run_id);
+    let run_id = persistence
+        .root_actor_writer()
+        .map(|owner| owner.fence.run_id.clone())
+        .or_else(|| candidate.host_run_id().map(str::to_owned))
+        .unwrap_or_else(|| waiting_runtime.run_id.clone());
+    if !run_id.is_empty() {
+        notice_metadata["run_id"] = serde_json::json!(run_id);
     }
     notice.metadata = Some(notice_metadata);
     candidate.add_message(notice.clone());
     persistence.save_runtime_session(&mut candidate).await?;
     *session = candidate;
     *runtime = waiting_runtime;
+    job.bind_observation(session.created_at, &run_id).await;
     hook.arrange_bound_exec_self_resume(job, session);
     let _ = event_tx
         .send(AgentEvent::message_appended(&session.id, &notice))
