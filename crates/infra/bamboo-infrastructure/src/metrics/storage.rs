@@ -2289,21 +2289,10 @@ impl MetricsStorage for SqliteMetricsStorage {
             };
 
             let rounds = load_rounds(connection, &session_id)?;
-            let mut statement = connection.prepare_cached(
-                "SELECT input_tokens, cache_read_input_tokens FROM model_call_prefix_cache WHERE session_id = ?1",
-            )?;
-            let mut rows = statement.query(params![session_id])?;
-            let mut cache = SessionPrefixCacheUsage::default();
-            while let Some(row) = rows.next()? {
-                cache.input_tokens += u128::from(durable_token_from_i64("input_tokens", row.get(0)?)?);
-                cache.cache_read_input_tokens +=
-                    u128::from(durable_token_from_i64("cache_read_input_tokens", row.get(1)?)?);
-                cache.measured_calls += 1;
-            }
             Ok(Some(SessionDetail {
                 session,
                 rounds,
-                prefix_cache_usage: (cache.measured_calls > 0).then_some(cache),
+                prefix_cache_usage: load_session_prefix_cache(connection, &session_id)?,
             }))
         })
         .await
@@ -2422,10 +2411,12 @@ impl MetricsStorage for SqliteMetricsStorage {
                     "DELETE FROM round_metrics WHERE started_at < ?1",
                     params![cutoff_str],
                 )?;
-                connection.execute(
-                    "DELETE FROM model_call_prefix_cache WHERE completed_at < ?1",
-                    params![cutoff_str],
-                )?;
+                if has_model_call_prefix_cache_table(connection)? {
+                    connection.execute(
+                        "DELETE FROM model_call_prefix_cache WHERE completed_at < ?1",
+                        params![cutoff_str],
+                    )?;
+                }
 
                 for session_id in affected_sessions {
                     refresh_session_aggregates(connection, &session_id, Utc::now())?;
@@ -3515,6 +3506,39 @@ fn load_tool_breakdown(
 /// - SQL execution fails
 /// - Timestamp parsing fails
 /// - Status values are invalid
+fn has_model_call_prefix_cache_table(connection: &Connection) -> rusqlite::Result<bool> {
+    connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+          WHERE type = 'table' AND name = 'model_call_prefix_cache')",
+        [],
+        |row| row.get(0),
+    )
+}
+
+fn load_session_prefix_cache(
+    connection: &Connection,
+    session_id: &str,
+) -> MetricsResult<Option<SessionPrefixCacheUsage>> {
+    // Existing databases can serve session details before initialization migrates them.
+    if !has_model_call_prefix_cache_table(connection)? {
+        return Ok(None);
+    }
+    let mut statement = connection.prepare_cached(
+        "SELECT input_tokens, cache_read_input_tokens FROM model_call_prefix_cache WHERE session_id = ?1",
+    )?;
+    let mut rows = statement.query(params![session_id])?;
+    let mut cache = SessionPrefixCacheUsage::default();
+    while let Some(row) = rows.next()? {
+        cache.input_tokens += u128::from(durable_token_from_i64("input_tokens", row.get(0)?)?);
+        cache.cache_read_input_tokens += u128::from(durable_token_from_i64(
+            "cache_read_input_tokens",
+            row.get(1)?,
+        )?);
+        cache.measured_calls += 1;
+    }
+    Ok((cache.measured_calls > 0).then_some(cache))
+}
+
 fn load_rounds(connection: &Connection, session_id: &str) -> MetricsResult<Vec<RoundMetrics>> {
     let mut stmt = connection.prepare(LOAD_ROUNDS_SQL)?;
     let mut rows = stmt.query(params![session_id])?;
@@ -4122,6 +4146,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        assert!(detail_before.prefix_cache_usage.is_none());
         for _ in 0..2 {
             storage
                 .init()
