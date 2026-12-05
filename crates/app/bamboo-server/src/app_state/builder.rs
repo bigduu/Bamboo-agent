@@ -1702,6 +1702,9 @@ impl AppState {
             })
         };
 
+        let local_chats =
+            crate::handlers::agent::local_chat::LocalChats::new(&bamboo_home_dir).await;
+
         // Publish the persisted retry policy before the watcher starts, so the
         // first request already uses the operator's values rather than the
         // provider's built-in defaults.
@@ -1729,8 +1732,7 @@ impl AppState {
         super::init::start_session_list_refresh(&session_store, mcp_proxy_shutdown.clone());
         Ok(Self {
             browser,
-            local_chats: crate::handlers::agent::local_chat::LocalChats::new(&bamboo_home_dir)
-                .await,
+            local_chats,
             child_adapter,
             app_data_dir: bamboo_home_dir,
             discussions,
