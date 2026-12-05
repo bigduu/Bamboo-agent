@@ -91,6 +91,13 @@ async fn single_chat_starts_actor_and_replays_only_the_original_input() {
     let chat = format!("{api}/chat");
     let first = json!({"message":FIRST,"model_ref":{"provider":"openai","model":"gpt-4.1-mini"},
         "thinking_mode":"standard","execution":{"run_budget":{"max_tool_calls":3}}});
+    let recovery = http
+        .post(format!("{chat}/recover"))
+        .json(&json!({"message":FIRST,"message_id":"body-only-id"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(recovery.status(), reqwest::StatusCode::BAD_REQUEST);
     let post = || {
         http.post(&chat)
             .header("Idempotency-Key", "single-chat-first")

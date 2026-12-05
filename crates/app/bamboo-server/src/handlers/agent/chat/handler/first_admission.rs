@@ -7,7 +7,7 @@ use bamboo_storage::FileSessionInbox;
 use uuid::Uuid;
 
 use crate::app_state::mutation_idempotency::{
-    self, conflict_response, PreparedMutationIdempotency,
+    conflict_response, PreparedMutationIdempotency, IDEMPOTENCY_KEY_HEADER,
 };
 use crate::app_state::session_create_operations::{
     FirstChatAdmission, SessionCreateOperationRecord, StoredOperationError, StoredOperationStatus,
@@ -37,7 +37,7 @@ pub(super) fn prepare(
     http: &HttpRequest,
     request: &ChatRequest,
 ) -> ResponseResult<Option<PreparedMutationIdempotency>> {
-    mutation_idempotency::prepare(http, "chat", "POST /api/v1/chat", request)
+    crate::app_state::mutation_idempotency::prepare(http, "chat", "POST /api/v1/chat", request)
 }
 
 pub(crate) async fn recover_first_chat(
@@ -49,7 +49,12 @@ pub(crate) async fn recover_first_chat(
     let options = request.execution;
     let request = web::Json(request.input);
     let mut response = if is_first_chat(&request) {
-        match super::super::turn::fingerprint(&http, &request, options.as_ref()) {
+        let identity = if http.headers().contains_key(IDEMPOTENCY_KEY_HEADER) {
+            super::super::turn::fingerprint(&http, &request, options.as_ref())
+        } else {
+            Ok(None)
+        };
+        match identity {
             Ok(Some(prepared)) => {
                 execute(
                     state,
