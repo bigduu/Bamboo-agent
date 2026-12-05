@@ -255,6 +255,9 @@ enum Commands {
     /// Start the Bamboo HTTP server
     Serve(ServeArgs),
 
+    /// Serve Agent Client Protocol v1 over stdin and stdout.
+    Acp(bamboo_agent::headless::acp::AcpArgs),
+
     /// Full-screen terminal client (TUI) over a running server: chat,
     /// sessions, MCP, schedules, skills and config in one keyboard-driven
     /// interface. If a loopback --server-url is unreachable it offers to
@@ -1491,7 +1494,8 @@ async fn run(telemetry: &mut bamboo_infrastructure::telemetry::TelemetryGuard) {
             // display. Matches the standalone `bamboo-tui` binary, which
             // installs none.
         }
-        Some(Commands::SubagentWorker { .. })
+        Some(Commands::Acp(_))
+        | Some(Commands::SubagentWorker { .. })
         | Some(Commands::CodexProviderToken { .. })
         | Some(Commands::Actor { .. })
         | Some(Commands::Broker { .. })
@@ -1620,6 +1624,21 @@ async fn run(telemetry: &mut bamboo_infrastructure::telemetry::TelemetryGuard) {
     };
 
     match command {
+        Commands::Acp(args) => {
+            let data_dir = args
+                .data_dir
+                .clone()
+                .unwrap_or_else(bamboo_config::paths::resolve_bamboo_dir);
+            bamboo_config::paths::init_bamboo_dir(data_dir.clone());
+            // SAFETY: this is process startup, before the ACP runtime starts its tasks.
+            unsafe {
+                std::env::set_var("BAMBOO_DATA_DIR", data_dir.as_os_str());
+            }
+            if let Err(error) = bamboo_agent::headless::acp::serve(args, data_dir).await {
+                eprintln!("ACP failed: {error}");
+                exit_after_telemetry(telemetry, 1);
+            }
+        }
         Commands::Serve(args) => {
             let bamboo_home_dir = args
                 .data_dir

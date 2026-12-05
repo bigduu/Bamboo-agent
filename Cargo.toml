@@ -223,6 +223,7 @@ hex = "0.4"
 rand = "0.10"
 
 # CLI
+agent-client-protocol = { version = "=5.6.1", features = ["stdio", "unstable_end_turn_token_usage"] }
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
 
