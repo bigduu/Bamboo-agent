@@ -223,7 +223,7 @@ function runPublish(t, replies = {}, { mode = 'publish', publishStatus = 0, corr
   const preload = path.join(dir, 'fixture.bash')
   fs.writeFileSync(preload, [
     "curl() {",
-    "  local output next integrity version name queue required deadline",
+    "  local output next integrity version name response_name queue required deadline",
     "  while (( $# > 1 )); do",
     "    if [[ \"$1\" == --output ]]; then output=\"$2\"; fi",
     "    shift",
@@ -243,12 +243,14 @@ function runPublish(t, replies = {}, { mode = 'publish', publishStatus = 0, corr
     "    fi",
     "  fi",
     "  case \"$next\" in",
-    "    match|mismatch|wrong-version|parallel-match|delayed-match)",
+    "    match|mismatch|wrong-version|wrong-name|parallel-match|delayed-match)",
     "      integrity=\"$FIXTURE_INTEGRITY\"",
     "      version=\"$FIXTURE_VERSION\"",
     "      if [[ \"$next\" == mismatch ]]; then integrity='sha512-different'; fi",
     "      if [[ \"$next\" == wrong-version ]]; then version='9999.1.1'; fi",
-    "      printf '{\"name\":\"@bigduu/%s\",\"version\":\"%s\",\"dist\":{\"integrity\":\"%s\"}}\\n' \"$name\" \"$version\" \"$integrity\" > \"$output\"",
+    "      response_name=\"$name\"",
+    "      if [[ \"$next\" == wrong-name ]]; then response_name='bamboo-unexpected'; fi",
+    "      printf '{\"name\":\"@bigduu/%s\",\"version\":\"%s\",\"dist\":{\"integrity\":\"%s\"}}\\n' \"$response_name\" \"$version\" \"$integrity\" > \"$output\"",
     "      if [[ \"$next\" == parallel-match || \"$next\" == delayed-match ]]; then",
     "        printf 'readback-start %s\\n' \"$name\" >> \"$FIXTURE_CALLS\"",
     "        required=4",
@@ -286,14 +288,17 @@ function runPublish(t, replies = {}, { mode = 'publish', publishStatus = 0, corr
     "  printf 'sleep %s\\n' \"$1\" >> \"$FIXTURE_CALLS\"",
     "  SECONDS=$((SECONDS + $1))",
     "}",
+    "export -f curl npm sleep",
   ].join('\n') + '\n')
-  const result = spawnSync('bash', ['scripts/npm-publish.sh', mode, dir, sha256(receipt)], {
-    cwd: root, encoding: 'utf8', timeout: 20_000,
-    env: {
-      ...process.env, BASH_ENV: preload, FIXTURE_CALLS: calls, FIXTURE_VERSION: version,
-      FIXTURE_PUBLISH_STATUS: String(publishStatus), FIXTURE_INTEGRITY: integrity,
-    },
-  })
+  const env = {
+    ...process.env, FIXTURE_CALLS: calls, FIXTURE_VERSION: version,
+    FIXTURE_PUBLISH_STATUS: String(publishStatus), FIXTURE_INTEGRITY: integrity,
+  }
+  delete env.BASH_ENV
+  const result = spawnSync('bash', [
+    '-c', 'source "$1"; shift; source "$@"', 'bamboo-npm-fixture',
+    preload, 'scripts/npm-publish.sh', mode, dir, sha256(receipt),
+  ], { cwd: root, encoding: 'utf8', timeout: 20_000, env })
   assert.ifError(result.error)
   return { status: result.status, log: result.stdout + result.stderr, calls: fs.readFileSync(calls, 'utf8').trim().split('\n').filter(Boolean) }
 }
@@ -362,6 +367,7 @@ test('npm blocks the launcher when a platform worker fails verification', (t) =>
   for (const [response, message] of [
     ['mismatch', /does not match the prepared package and integrity/],
     ['wrong-version', /does not match the prepared package and integrity/],
+    ['wrong-name', /does not match the prepared package and integrity/],
     ['503', /Could not check whether .* is already published.*503/],
   ]) {
     const result = runPublish(t, { [first]: [response] })
