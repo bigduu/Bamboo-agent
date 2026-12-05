@@ -4,7 +4,10 @@ use bamboo_domain::{
     is_matching_session_message, BackgroundExecOutputPreview, BackgroundExecStopReceipt, Session,
     SessionMessageBody, SessionMessageEnvelope, BACKGROUND_EXEC_STOP_RECEIPT_PREFIX,
 };
-use bamboo_tools::tools::exec_command::{observe_background_exec, BackgroundExecObservation};
+use bamboo_tools::tools::exec_command::{
+    observe_background_exec, BackgroundCommandInvocation, BackgroundExecObservation,
+    BACKGROUND_COMMAND_INVOCATION_KEY,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -234,6 +237,13 @@ pub(crate) async fn handler(
         );
     };
 
+    let invocation = notice
+        .metadata
+        .as_ref()
+        .and_then(|meta| meta.get(BACKGROUND_COMMAND_INVOCATION_KEY))
+        .and_then(|value| {
+            serde_json::from_value::<BackgroundCommandInvocation>(value.clone()).ok()
+        });
     let live = observe_background_exec(&id, birth, &run_id, &command_id)
         .await
         .map(Observation::from);
@@ -265,6 +275,7 @@ pub(crate) async fn handler(
             "run_id": run_id,
             "command_id": command_id,
             "observed_at": Utc::now(),
+            "invocation": invocation,
             "observation": observation
         }))
 }
