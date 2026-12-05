@@ -8,6 +8,7 @@
 use async_trait::async_trait;
 use bamboo_agent_core::{Message, Role, Session, SessionKind};
 use bamboo_domain::{ChildContextBinding, MessagePhase};
+use bamboo_storage::local_chat::DELEGATION_LINEAGE_ORIGIN;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -19,7 +20,6 @@ const MAX_PENDING_TERMINAL_SOURCE_BYTES: usize = 8192;
 pub(crate) const CHILD_WAIT_WATCHDOG_SUBSYSTEM: &str = "child_wait_watchdog";
 pub(crate) const CHILD_STOP_UNCONFIRMED_INSTRUCTION: &str = "child_stop_unconfirmed";
 
-use bamboo_storage::local_chat::DELEGATION_LINEAGE_ORIGIN;
 pub const LOCAL_CHAT_DELEGATION_ROLE: &str = "local-chat-text";
 
 pub fn is_local_chat_delegation_parent(session: &Session) -> bool {
