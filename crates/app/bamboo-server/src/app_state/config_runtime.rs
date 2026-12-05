@@ -6845,6 +6845,9 @@ impl AppState {
                     candidate.cluster_fabric = cluster_fabric;
                     Ok((credential_statuses, credential_health))
                 }
+                Err(ConfigStoreError::LegacyCredential(
+                    error @ bamboo_config::config_crypto::LegacyCredentialError::MasterKey(_),
+                )) => return Err(error.into()),
                 Err(error) if revision == expected_revision => {
                     return Err(AppError::InternalError(anyhow::anyhow!(
                         "cluster configuration at revision {revision} could not materialize its exact runtime credentials: {error}"
@@ -11537,6 +11540,92 @@ for line in sys.stdin:
             relevant,
             vec![("cluster-fabric", 1), ("credentials", 2)],
             "the exact cluster event must precede the genuine later credential winner"
+        );
+    }
+
+    #[tokio::test]
+    async fn cluster_reload_retains_the_last_known_good_runtime_while_the_key_is_locked() {
+        let _key = bamboo_config::encryption::set_test_encryption_key([0x7d; 32]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        stop_config_watcher(&mut state);
+        let facade = state.config_facade.as_ref().unwrap();
+        let mut candidate = facade.effective_config();
+        let revision = facade.registry().cluster_fabric.snapshot().revision;
+        let node_id = "reload-node";
+        candidate.cluster_fabric.nodes.push(bamboo_config::Node {
+            id: node_id.to_string(),
+            label: "Previous label".to_string(),
+            placement: bamboo_config::NodePlacement::Ssh(bamboo_config::SshTarget {
+                host: "fixture.invalid".to_string(),
+                port: 22,
+                username: "fixture".to_string(),
+                auth: bamboo_config::SshAuth::Password {
+                    password: String::new(),
+                    password_encrypted: None,
+                },
+                host_key_fingerprint: None,
+            }),
+            trust_level: bamboo_config::TrustLevel::Trusted,
+            deploy: bamboo_config::DeployProfile::default(),
+            state: None,
+            enabled: true,
+        });
+        let revision = bamboo_config::persist_cluster_fabric_credential_transaction_at_revision(
+            dir.path(),
+            &mut candidate,
+            &BTreeMap::from([(
+                node_id.to_string(),
+                bamboo_config::ClusterNodeCredentialIntents {
+                    password: bamboo_config::ClusterCredentialAction::Replace(
+                        "synthetic-ssh-password".to_string(),
+                    ),
+                    ..bamboo_config::ClusterNodeCredentialIntents::clear_all()
+                },
+            )]),
+            revision,
+        )
+        .unwrap();
+        state
+            .reload_ordinary_section_for_test(SectionId::ClusterFabric)
+            .await;
+
+        candidate.cluster_fabric.node_mut(node_id).unwrap().label = "New label".to_string();
+        let next_revision =
+            bamboo_config::persist_cluster_fabric_credential_transaction_at_revision(
+                dir.path(),
+                &mut candidate,
+                &BTreeMap::new(),
+                revision,
+            )
+            .unwrap();
+        assert_eq!(next_revision, revision + 1);
+
+        {
+            let _locked = bamboo_config::encryption::set_test_encryption_key_error(
+                bamboo_config::master_key::MasterKeyError::KeyLocked,
+            );
+            state
+                .reload_ordinary_section_for_test(SectionId::ClusterFabric)
+                .await;
+            let live = state.config.read().await;
+            let node = live.cluster_fabric.node(node_id).unwrap();
+            assert_eq!(node.label, "Previous label");
+            let bamboo_config::NodePlacement::Ssh(target) = &node.placement else {
+                panic!("expected SSH placement");
+            };
+            assert!(
+                matches!(&target.auth, bamboo_config::SshAuth::Password { password, .. } if password == "synthetic-ssh-password")
+            );
+        }
+
+        state
+            .reload_ordinary_section_for_test(SectionId::ClusterFabric)
+            .await;
+        let live = state.config.read().await;
+        assert_eq!(
+            live.cluster_fabric.node(node_id).unwrap().label,
+            "New label"
         );
     }
 

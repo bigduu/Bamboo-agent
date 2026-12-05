@@ -429,7 +429,7 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // and default Server server-other. Feature contexts stay unchanged.
 // #3628 exercises session prefix-cache measurement in default Engine (packages-3)
 // and persistence in default Infrastructure (packages-4). Additive cases are unchanged.
-const FEATURE_SOURCE_SHA256 = "b5ef93801d371cf6e9c8905b87119146a0d0943202da56ce91ce7fad1b5bba5b";
+const FEATURE_SOURCE_SHA256 = "e1c6dfed75f28a1b023d58c4acfb08a41eac52dc334359c959912b8e6539bbc1";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

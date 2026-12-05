@@ -4039,7 +4039,7 @@ impl Config {
                 config.clear_cluster_runtime_credentials();
             }
         } else {
-            config.clear_cluster_runtime_credentials();
+            config.sanitize_cluster_fabric_for_disk();
         }
         // Decrypt the encrypted broker token into in-memory plaintext.
         config.hydrate_broker_token_from_encrypted();
@@ -4315,7 +4315,12 @@ impl Config {
             config.hydrate_legacy_provider_and_proxy_credentials();
             config.hydrate_mcp_secrets_from_encrypted();
             config.hydrate_env_vars_from_encrypted();
-            config.hydrate_cluster_fabric_from_encrypted();
+            if let Err(error) = config.hydrate_cluster_fabric_from_encrypted() {
+                tracing::warn!(
+                    category = error.code(),
+                    "legacy cluster credential hydration unavailable"
+                );
+            }
             config.hydrate_broker_token_from_encrypted();
             config.hydrate_notifications_from_encrypted();
             config.hydrate_connect_platform_tokens_from_encrypted();
