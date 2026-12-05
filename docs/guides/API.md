@@ -188,6 +188,11 @@ POST /api/v1/chat
 
 Submit a message to a new or existing session and start or join its run.
 
+Clients upgrading from `POST /api/v1/execute/{session_id}` or
+`POST /api/v1/sessions/{session_id}/execute` send the turn options in Chat's
+`execution` object. Both former POST routes have been removed. Upgrade the
+server and callers together.
+
 Supply an optional `Idempotency-Key` header when a client may retry after an
 ambiguous timeout. For 10 minutes, an equivalent retry returns the first
 response without appending the message again. Reusing the key with another
@@ -269,7 +274,7 @@ same `message_id` and a still-current expectation returns the existing receipt.
 An Inbox retry by `message_id` with a stale expectation returns the same `409`.
 The execution owner checks the expectation again before writing the queued
 input to the transcript. If the selection is stale, the owner discards that
-input and continues with any eligible siblings. Execute returns
+input and continues with any eligible siblings. Chat returns
 `409 root_chat_mode_conflict` with the discarded `message_id` and `ingress_seq`
 when the selected input is stale or the batch has no usable input. The discarded
 input adds no transcript message and reaches no provider request. Recompose
