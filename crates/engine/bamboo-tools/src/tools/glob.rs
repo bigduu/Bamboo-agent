@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use bamboo_agent_core::{Tool, ToolClass, ToolCtx, ToolError, ToolOutcome, ToolResult};
 use globset::{GlobBuilder, GlobSetBuilder};
 use serde::Deserialize;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use tokio_util::sync::CancellationToken;
 
 use super::{parameter_schema, search_traversal, workspace_state};
@@ -35,6 +35,25 @@ struct GlobArgs {
 }
 
 pub struct GlobTool;
+
+fn literal_search_directory(pattern: &str, root: &Path) -> Option<PathBuf> {
+    // Only complete components before the first metacharacter are required.
+    let literal = pattern.split(['*', '?', '[', '{', '\\']).next()?;
+    let (prefix, _) = literal.rsplit_once('/')?;
+    let directory = Path::new(prefix);
+    // These relative patterns can only match the relative form of a path
+    // from an absolute root. Globset can match lossy path strings.
+    if !root.is_absolute()
+        || prefix.is_empty()
+        || prefix.contains('\u{FFFD}')
+        || !directory
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+    {
+        return None;
+    }
+    Some(root.join(directory))
+}
 
 impl GlobTool {
     pub fn new() -> Self {
@@ -83,7 +102,8 @@ impl GlobTool {
             .clamp(1, MAX_GLOB_MATCHES);
 
         let mut glob_builder = GlobSetBuilder::new();
-        let glob = GlobBuilder::new(parsed.pattern.trim())
+        let pattern = parsed.pattern.trim();
+        let glob = GlobBuilder::new(pattern)
             .literal_separator(false)
             .build()
             .map_err(|e| ToolError::InvalidArguments(format!("Invalid glob pattern: {}", e)))?;
@@ -97,7 +117,18 @@ impl GlobTool {
         let mut scanned_files = 0usize;
         let mut scan_truncated = false;
 
-        for entry in search_traversal::walk(&root, parsed.include_ignored) {
+        let entries = if let Some(directory) = literal_search_directory(pattern, &root) {
+            let cancellation = cancel.clone();
+            // Keep the original walk root so ancestor ignore rules still apply.
+            search_traversal::walk_filtered(&root, parsed.include_ignored, move |path| {
+                cancellation.is_cancelled()
+                    || path.starts_with(&directory)
+                    || directory.starts_with(path)
+            })
+        } else {
+            search_traversal::walk(&root, parsed.include_ignored)
+        };
+        for entry in entries {
             if cancel.is_cancelled() {
                 return Err(ToolError::Execution("Glob cancelled".into()));
             }
@@ -280,13 +311,86 @@ mod tests {
             .collect()
     }
 
+    #[tokio::test]
+    #[ignore = "manual benchmark for directory-scoped Glob requests"]
+    async fn benchmark_glob_directory_prefix() {
+        use std::path::Path;
+        use std::time::Instant;
+
+        async fn measure(label: &str, root: &Path, pattern: &str, expected: usize) {
+            const SAMPLES: usize = 40;
+            let tool = GlobTool::new();
+            let args = json!({"pattern": pattern, "path": root});
+            let mut samples = Vec::with_capacity(SAMPLES);
+            for iteration in 0..=SAMPLES {
+                let args = args.clone();
+                let started = Instant::now();
+                let outcome = tool
+                    .invoke(args, ToolCtx::none("glob-benchmark"))
+                    .await
+                    .unwrap();
+                let elapsed = started.elapsed();
+                let ToolOutcome::Completed(result) = outcome else {
+                    panic!("expected Completed");
+                };
+                let lines = result_lines(&result);
+                assert_eq!(lines.len(), expected);
+                assert!(lines.iter().all(|path| path.ends_with(".rs")));
+                if iteration > 0 {
+                    samples.push(elapsed);
+                }
+            }
+            samples.sort_unstable();
+            let p50 = samples[(SAMPLES - 1) / 2].as_micros();
+            let p95 = samples[(SAMPLES * 95).div_ceil(100) - 1].as_micros();
+            println!("BENCH glob workload={label} matches={expected} p50_us={p50} p95_us={p95}");
+        }
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(3)
+            .unwrap();
+        measure(
+            "bamboo-scoped",
+            root,
+            "crates/engine/bamboo-tools/src/tools/grep/**/thread_cpu.rs",
+            1,
+        )
+        .await;
+        measure("bamboo-anywhere", root, "**/grep/thread_cpu.rs", 1).await;
+
+        for files in [1_000, 10_000, 40_000] {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::create_dir(root.path().join(".git")).unwrap();
+            let selected = root.path().join("services/api/src/routes");
+            std::fs::create_dir_all(&selected).unwrap();
+            for index in 0..12 {
+                std::fs::File::create(selected.join(format!("route-{index}.rs"))).unwrap();
+            }
+            for group in 0..files / 50 {
+                let folder = root.path().join(format!("packages/pkg-{group:03}/src"));
+                std::fs::create_dir_all(&folder).unwrap();
+                for index in 0..50 {
+                    std::fs::File::create(folder.join(format!("module-{index}.rs"))).unwrap();
+                }
+            }
+            measure(
+                &format!("monorepo-{files}"),
+                root.path(),
+                "services/api/src/**/*.rs",
+                12,
+            )
+            .await;
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn glob_keeps_the_runtime_responsive_and_can_cancel_a_blocked_walk() {
         use super::search_traversal::discovery_test::pause_next_discovery;
 
         let dir = tempfile::tempdir().unwrap();
         let (started, release) = pause_next_discovery(dir.path());
-        let args = json!({"pattern": "*.rs", "path": dir.path()});
+        let args = json!({"pattern": "src/**/*.rs", "path": dir.path()});
         let search =
             tokio::spawn(async move { GlobTool::new().invoke(args, ToolCtx::none("t")).await });
         started.await.unwrap();
@@ -312,6 +416,87 @@ mod tests {
         assert!(error
             .to_string()
             .contains(super::SEARCH_SCOPE_TOO_BROAD_ERROR));
+    }
+
+    #[tokio::test]
+    async fn glob_keeps_ignore_rules_and_matches_within_a_literal_directory() {
+        let worktree = tempfile::tempdir().unwrap();
+        let root = worktree.path();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        for (name, content) in [
+            (".gitignore", "src/api/*.rs\nsrc/blocked/\n"),
+            (
+                "src/api/.gitignore",
+                "!keep.rs\n!.hidden.rs\nnested/skip.rs\n",
+            ),
+            ("src/api/ignored.rs", ""),
+            ("src/api/keep.rs", ""),
+            ("src/api/.hidden.rs", ""),
+            ("src/api/nested/keep.rs", ""),
+            ("src/api/nested/skip.rs", ""),
+            ("src/api/target/build.rs", ""),
+            ("src/api-other/other.rs", ""),
+            ("src/blocked/hidden.rs", ""),
+            ("资料/src/guide.rs", ""),
+        ] {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("src/api-other"), root.join("src/api/linked"))
+            .unwrap();
+
+        let visible = [
+            "src/api/.hidden.rs",
+            "src/api/keep.rs",
+            "src/api/nested/keep.rs",
+        ];
+        let all = [
+            "src/api/.hidden.rs",
+            "src/api/ignored.rs",
+            "src/api/keep.rs",
+            "src/api/nested/keep.rs",
+            "src/api/nested/skip.rs",
+        ];
+        let tool = GlobTool::new();
+        for (pattern, include_ignored, expected) in [
+            ("src/api/**/*.rs", false, visible.as_slice()),
+            ("src/api/**/*.rs", true, all.as_slice()),
+            ("src/{api,missing}/**/*.rs", false, visible.as_slice()),
+            ("**/api/**/*.rs", false, visible.as_slice()),
+            ("src/blocked/**/*.rs", false, &[]),
+            ("src/api/linked/**/*.rs", false, &[]),
+            ("src/api/target/**/*.rs", true, &[]),
+            ("资料/**/*.rs", false, &["资料/src/guide.rs"]),
+        ] {
+            let ToolOutcome::Completed(result) = tool
+                .invoke(
+                    json!({"path": root, "pattern": pattern, "include_ignored": include_ignored}),
+                    ToolCtx::none("t"),
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("expected Completed");
+            };
+            let root = bamboo_config::paths::path_to_display_string(root);
+            let mut paths: Vec<_> = result_lines(&result)
+                .into_iter()
+                .map(|name| {
+                    std::path::Path::new(name)
+                        .strip_prefix(&root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                })
+                .collect();
+            paths.sort_unstable();
+            assert_eq!(
+                paths, expected,
+                "{pattern}, include_ignored={include_ignored}"
+            );
+        }
     }
 
     #[tokio::test]
