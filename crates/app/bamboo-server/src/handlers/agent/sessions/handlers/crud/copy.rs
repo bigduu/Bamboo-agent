@@ -38,6 +38,9 @@ async fn duplicate_session(
     source_id: String,
     fork_anchor: Option<&str>,
 ) -> Result<HttpResponse> {
+    if state.local_chats.contains(&source_id).await {
+        return Ok(crate::handlers::agent::local_chat::unsupported_mutation());
+    }
     let new_id = Uuid::new_v4().to_string();
     // SessionStoreV2 owns the cross-process lifecycle/atomic-publication
     // boundary. Pair it with the same per-session lock used by chat/runtime

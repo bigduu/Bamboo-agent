@@ -30,6 +30,9 @@ pub async fn handler(
     req: web::Json<ExecuteRequest>,
 ) -> HttpResponse {
     let session_id = path.into_inner();
+    if state.local_chats.contains(&session_id).await {
+        return bad_request_error_response("Send a message to start a local text chat turn");
+    }
     if let Err(error) = crate::handlers::agent::tickets::require_supervisor_owner(
         &state,
         &http_request,

@@ -261,6 +261,7 @@ pub struct AppState {
 
     /// Concrete session store implementation (for index/list/cleanup APIs).
     pub session_store: Arc<SessionStoreV2>,
+    pub(crate) local_chats: crate::handlers::agent::local_chat::LocalChats,
 
     /// Optional trusted embedding-host consent verifier. Never set by HTTP,
     /// model arguments, access configuration, locality or credential fallback.

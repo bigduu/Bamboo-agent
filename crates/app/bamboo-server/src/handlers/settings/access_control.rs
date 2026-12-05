@@ -288,7 +288,7 @@ pub(crate) fn ensure_password_can_be_cleared(req: &HttpRequest) -> Result<(), Ap
     Ok(())
 }
 
-fn is_local_request(req: &HttpRequest) -> bool {
+pub(crate) fn is_local_request(req: &HttpRequest) -> bool {
     // The managed listener receives Tailnet traffic from the local Tailscale
     // daemon. Its socket address distinguishes it from the desktop listener.
     if server_password_required(req) || crate::server::tailscale::is_ingress(req) {

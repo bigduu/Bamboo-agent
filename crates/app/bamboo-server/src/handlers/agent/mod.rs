@@ -20,6 +20,7 @@ pub mod health;
 pub mod history;
 pub mod ledger;
 pub(crate) mod llm_diagnostics;
+pub(crate) mod local_chat;
 pub mod mcp;
 pub mod messages;
 pub mod metrics;
