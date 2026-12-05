@@ -23,7 +23,8 @@ pub fn configure_routes(cfg: &mut web::ServiceConfig) {
         .configure(bamboo_v1_routes)
         .configure(openai_prefixed_routes)
         .configure(anthropic_routes)
-        .configure(gemini_routes);
+        .configure(gemini_routes)
+        .configure(crate::discussions::http::guest_routes);
 }
 
 /// Configure all routes for production mode.
@@ -38,7 +39,8 @@ pub fn configure_routes_with_rate_limiting(cfg: &mut web::ServiceConfig) {
         .configure(bamboo_v1_routes)
         .configure(openai_prefixed_routes)
         .configure(anthropic_routes)
-        .configure(gemini_routes);
+        .configure(gemini_routes)
+        .configure(crate::discussions::http::guest_routes);
 }
 
 #[cfg(test)]

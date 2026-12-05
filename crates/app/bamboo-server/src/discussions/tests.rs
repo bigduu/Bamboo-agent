@@ -102,6 +102,14 @@ struct Host {
 
 impl Host {
     async fn start(group: Uuid, sessions: &[(&str, &str)]) -> Self {
+        Self::start_with_password(group, sessions, None).await
+    }
+
+    async fn start_with_password(
+        group: Uuid,
+        sessions: &[(&str, &str)],
+        password: Option<&str>,
+    ) -> Self {
         const PROVIDER: &str = "openai";
         const MODEL: &str = "discussion-fixture";
         let home = tempfile::tempdir().unwrap();
@@ -109,15 +117,18 @@ impl Host {
         let mut config = bamboo_llm::Config::from_data_dir(Some(workspace.clone()));
         config.provider = PROVIDER.into();
         let provider: Arc<dyn LLMProvider> = Arc::new(Reviewer { group });
-        let state = web::Data::new(
+        let state = if password.is_some() {
+            Box::pin(AppState::new(home.path().into())).await.unwrap()
+        } else {
             Box::pin(AppState::new_with_provider(
                 home.path().into(),
                 config,
                 provider.clone(),
             ))
             .await
-            .unwrap(),
-        );
+            .unwrap()
+        };
+        let state = web::Data::new(state);
         state.provider_registry.replace_with(ProviderRegistry::new(
             std::collections::HashMap::from([(PROVIDER.into(), provider)]),
             PROVIDER.into(),
@@ -137,13 +148,41 @@ impl Host {
                 .set_permission_mode(SessionPermissionMode::Bypass);
             state.storage.save_session(&session).await.unwrap();
         }
+        if let Some(password) = password {
+            crate::handlers::settings::prepare_startup_access_password(
+                &state,
+                crate::server::StartupPassword::Set(password.to_owned()),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .save(&state)
+            .await
+            .unwrap();
+        }
+        let protected = password.is_some();
+        let static_dir = workspace.join("frontend-fixture");
+        if protected {
+            std::fs::create_dir(&static_dir).unwrap();
+            std::fs::write(
+                static_dir.join("index.html"),
+                "<html>Lotus guest entry</html>",
+            )
+            .unwrap();
+        }
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let app = state.clone();
         let server = HttpServer::new(move || {
-            App::new()
+            let app = App::new()
                 .app_data(app.clone())
-                .configure(crate::routes::configure_routes)
+                .configure(crate::routes::configure_routes);
+            if protected {
+                app.app_data(crate::handlers::settings::RequireAccessPassword)
+                    .service(actix_files::Files::new("/", &static_dir).index_file("index.html"))
+            } else {
+                app
+            }
         })
         .workers(1)
         .disable_signals()
@@ -433,4 +472,266 @@ async fn exercise_discussion() {
         .iter()
         .any(|message| message.content == "PRIVATE REVIEWER CONTEXT"));
     host.server.stop(false).await;
+}
+
+#[test]
+fn discussion_guest_http_authority_is_room_scoped_and_persisted() {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| actix_web::rt::System::new().block_on(exercise_guest_discussion()))
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn expect_status(request: reqwest::RequestBuilder, status: StatusCode) -> reqwest::Response {
+    let response = request.send().await.unwrap();
+    assert_eq!(
+        response.status(),
+        status,
+        "request to {}",
+        response.url().path()
+    );
+    response
+}
+
+async fn exercise_guest_discussion() {
+    let group = Uuid::new_v4();
+    let other = Uuid::new_v4();
+    let host = Host::start_with_password(
+        group,
+        &[
+            ("owner", "private owner context"),
+            ("other", "private rival context"),
+        ],
+        Some("discussion-fixture-password"),
+    )
+    .await;
+    let client = Client::new();
+    let cookie = expect_status(
+        client
+            .post(format!("{}/api/v1/bamboo/access/verify", host.origin))
+            .json(&json!({"password":"discussion-fixture-password"})),
+        StatusCode::OK,
+    )
+    .await
+    .headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let owner_post = |path: &str| client.post(host.owner_url(path)).header("cookie", &cookie);
+    for (id, session, title) in [
+        (group, "owner", "Shared notes"),
+        (other, "other", "Private room"),
+    ] {
+        response_json(owner_post("").json(&json!({
+            "operation_id":id,
+            "title":title,
+            "settings":{"session_id":session,"name":"Owner", "role":"Host"}
+        })))
+        .await;
+    }
+    response_json(owner_post(&format!("/{group}/messages")).json(&json!({
+        "operation_id":Uuid::new_v4(), "text":"Public group history", "mention":null
+    })))
+    .await;
+
+    let url = |id, path: &str| format!("{}/api/guest/v1/discussions/{id}{path}", host.origin);
+    let markdown = expect_status(
+        client
+            .get(format!("{}/?discussion=guest", host.origin))
+            .header("accept", "text/markdown"),
+        StatusCode::OK,
+    )
+    .await;
+    assert!(markdown.headers()["content-type"]
+        .to_str()
+        .unwrap()
+        .starts_with("text/markdown"));
+    let french = expect_status(
+        client
+            .get(format!("{}/?discussion=guest", host.origin))
+            .header("accept", "text/markdown")
+            .header("accept-language", "en;q=0.5, fr-FR"),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(french.headers()["content-language"], "fr");
+    assert!(french.text().await.unwrap().starts_with("# Rejoindre"));
+    let browser_entry = expect_status(
+        client
+            .get(format!("{}/?discussion=guest", host.origin))
+            .header("accept", "text/html"),
+        StatusCode::OK,
+    )
+    .await;
+    assert!(browser_entry
+        .text()
+        .await
+        .unwrap()
+        .contains("Lotus guest entry"));
+
+    let read_share = json!({"read":true,"post":false,"invite":true});
+    let read_only = json!({"read":true,"post":false,"invite":false});
+    let read_post = json!({"read":true,"post":true,"invite":false});
+    let owner_invite = response_json(
+        owner_post(&format!("/{group}/guest-invites")).json(&json!({"permissions":read_share})),
+    )
+    .await;
+    let code = owner_invite["code"].as_str().unwrap();
+    let candidate = |name: &str| {
+        client
+            .post(url(group, "/join"))
+            .json(&json!({"code":code,"name":name,"kind":"human"}))
+    };
+    let (one, two) = tokio::join!(candidate("Reader").send(), candidate("Other reader").send());
+    let mut responses = [one.unwrap(), two.unwrap()];
+    responses.sort_by_key(|response| response.status());
+    assert_eq!(responses[0].status(), StatusCode::CREATED);
+    assert_eq!(responses[1].status(), StatusCode::NOT_FOUND);
+    let [joined, _] = responses;
+    let member: Value = joined.json().await.unwrap();
+    let token = member["token"].as_str().unwrap();
+    let member_id = member["member"]["id"].as_str().unwrap();
+    assert_eq!(member["member"]["role"], "");
+    assert_eq!(member["permissions"], read_share);
+    assert_eq!(member["member"]["guest_kind"], "human");
+
+    let first = host.state.discussions.store.for_guest().unwrap();
+    let second = host.state.discussions.store.for_guest().unwrap();
+    expect_status(
+        client.get(url(group, "")).bearer_auth(token),
+        StatusCode::TOO_MANY_REQUESTS,
+    )
+    .await;
+    drop((first, second));
+
+    let page = response_json(client.get(url(group, "?after=0")).bearer_auth(token)).await;
+    let timeline = serde_json::to_string(&page).unwrap();
+    assert!(timeline.contains("Public group history"));
+    for secret in [
+        "session_id",
+        "session_birth",
+        "local_members",
+        "private owner context",
+        "Private room",
+    ] {
+        assert!(!timeline.contains(secret), "unexpected metadata: {secret}");
+    }
+    expect_status(
+        client.get(url(other, "?after=0")).bearer_auth(token),
+        StatusCode::UNAUTHORIZED,
+    )
+    .await;
+    expect_status(
+        client.get(url(group, "")).bearer_auth(code),
+        StatusCode::UNAUTHORIZED,
+    )
+    .await;
+    expect_status(
+        client
+            .get(format!("{}/api/v1/history/owner", host.origin))
+            .bearer_auth(token)
+            .header("cookie", &cookie),
+        StatusCode::UNAUTHORIZED,
+    )
+    .await;
+    let send = |credential: &str| client.post(url(group, "/messages")).bearer_auth(credential);
+    let post = json!({"operation_id":Uuid::new_v4(),"text":"Agent follow-up","mention":member_id});
+    expect_status(send(token).json(&post), StatusCode::FORBIDDEN).await;
+    let delegate = |permissions: &Value| {
+        client
+            .post(url(group, "/invites"))
+            .bearer_auth(token)
+            .json(&json!({"permissions": permissions}))
+    };
+    expect_status(delegate(&read_share), StatusCode::FORBIDDEN).await;
+    expect_status(delegate(&read_post), StatusCode::FORBIDDEN).await;
+    let new_link: Value = expect_status(delegate(&read_only), StatusCode::CREATED)
+        .await
+        .json()
+        .await
+        .unwrap();
+    let pending: Value = expect_status(delegate(&read_only), StatusCode::CREATED)
+        .await
+        .json()
+        .await
+        .unwrap();
+    let redeem = |invite: &Value| {
+        client
+            .post(url(group, "/join"))
+            .json(&json!({"code":invite["code"],"name":"Reviewer","kind":"agent"}))
+    };
+    let agent: Value = expect_status(redeem(&new_link), StatusCode::CREATED)
+        .await
+        .json()
+        .await
+        .unwrap();
+    let agent_token = agent["token"].as_str().unwrap();
+    let agent_id = agent["member"]["id"].as_str().unwrap();
+    assert_ne!(agent_id, member_id);
+    assert_eq!(agent["member"]["role"], "");
+    assert_eq!(agent["permissions"], read_only);
+    expect_status(
+        client
+            .post(url(group, "/invites"))
+            .bearer_auth(agent_token)
+            .json(&json!({"permissions":read_only})),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+
+    let update = |id: &str| {
+        client
+            .patch(host.owner_url(&format!("/{group}/guests/{id}")))
+            .header("cookie", &cookie)
+    };
+    response_json(update(agent_id).json(&json!({"role":"Reviewer", "permissions":read_post})))
+        .await;
+    let sent = response_json(send(agent_token).json(&post)).await;
+    assert_eq!(sent["author"]["id"], agent_id);
+    assert_eq!(sent["author"]["role"], "Reviewer");
+    assert_eq!(sent["kind"], "agent");
+    assert_eq!(sent, response_json(send(agent_token).json(&post)).await);
+
+    response_json(update(member_id).json(&json!({"role":"", "permissions":read_only}))).await;
+    expect_status(redeem(&pending), StatusCode::NOT_FOUND).await;
+    let reopened = Discussions::new(
+        host._home.path(),
+        host.state.discussions.storage.clone(),
+        host.state.discussions.inbox.clone(),
+        host.state.discussions.activation.clone(),
+    );
+    let saved = reopened
+        .guest_membership(group, agent_token.to_owned())
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(saved).unwrap()["member"]["role"],
+        "Reviewer"
+    );
+    let stored = std::fs::read_to_string(host._home.path().join("discussions-v1.json")).unwrap();
+    assert!(!stored.contains(agent_token));
+    assert!(!stored.contains(code));
+
+    expect_status(
+        client
+            .delete(host.owner_url(&format!("/{group}/guests/{agent_id}")))
+            .header("cookie", &cookie),
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    expect_status(send(agent_token).json(&post), StatusCode::UNAUTHORIZED).await;
+    expect_status(
+        client.get(url(group, "")).bearer_auth(agent_token),
+        StatusCode::UNAUTHORIZED,
+    )
+    .await;
+    let page = response_json(client.get(url(group, "?after=0")).bearer_auth(token)).await;
+    assert_eq!(page["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(page["members"].as_array().unwrap().len(), 2);
+    host.server.stop(true).await;
 }
