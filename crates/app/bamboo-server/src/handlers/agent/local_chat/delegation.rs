@@ -26,9 +26,20 @@ use tokio_util::sync::CancellationToken;
 use super::{blocking, AppState};
 
 const TOOL: &str = "SubAgent";
+pub(super) const DISABLED: &str = "SubAgent is disabled for this chat.";
 const MAX_ASSIGNMENT_BYTES: usize = 8 * 1024;
 const MAX_RESULT_BYTES: usize = 64 * 1024;
 const RECHECK: Duration = Duration::from_secs(5);
+
+pub(super) fn enabled(config: &bamboo_llm::Config) -> bool {
+    !config
+        .disabled_tool_references()
+        .into_iter()
+        .any(|reference| {
+            bamboo_domain::resolve_disabled_tool_reference_name(&reference, |name| name == TOOL)
+                .is_some_and(|name| name == TOOL)
+        })
+}
 
 pub(super) fn tool() -> ToolSchema {
     ToolSchema {
@@ -100,6 +111,9 @@ async fn observe(
     new_assignment: Option<String>,
     cancel: &CancellationToken,
 ) -> anyhow::Result<DelegationResult> {
+    if new_assignment.is_some() && !enabled(&*state.config.read().await) {
+        return Ok(unavailable(DISABLED));
+    }
     // Subscribe before dispatch/lookup so a fast terminal commit cannot be missed.
     let mut events = state.account_sink.subscribe();
     let parent = match state.storage.load_runtime_control_plane(id).await? {
@@ -348,6 +362,7 @@ async fn dispatch(
         .chain(["Read", "Glob", "Grep", "GetFileInfo", "ViewImage", TOOL])
         .map(str::to_owned)
         .collect();
+    anyhow::ensure!(enabled(&*state.config.read().await), "{DISABLED}");
     create_child_action(
         state.child_adapter.as_ref(),
         CreateChildInput {

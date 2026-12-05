@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use actix_web::{http::StatusCode, web, HttpRequest, HttpResponse};
-use bamboo_agent_core::tools::{accumulator::ToolCallAccumulator, ToolCall, ToolSchema};
+use bamboo_agent_core::tools::{accumulator::ToolCallAccumulator, ToolCall};
 use bamboo_agent_core::{AgentEvent, Message};
 use bamboo_compression::{TiktokenTokenCounter, TokenCounter};
 use bamboo_domain::{RootThinkingMode, SessionPermissionMode, TokenUsage};
@@ -523,7 +523,6 @@ async fn complete_turn(
         let system_text = [
             first.input.system_prompt.trim(),
             input.enhance_prompt.trim(),
-            "This chat can delegate one text assignment when the user asks for a subagent. Answer ordinary text questions directly.",
         ]
         .into_iter()
         .filter(|part| !part.is_empty())
@@ -551,27 +550,49 @@ async fn complete_turn(
         request_purpose: Some("local_chat".into()),
         ..Default::default()
     };
-    let limits = state
-        .agent
-        .configured_chat_model_ceilings(&*state.config.read().await, &target.model);
+    let (limits, allow_delegation) = {
+        let config = state.config.read().await;
+        (
+            state
+                .agent
+                .configured_chat_model_ceilings(&config, &target.model),
+            delegation::enabled(&config),
+        )
+    };
+    if !ir.system_text.is_empty() {
+        ir.system_text.push_str("\n\n");
+    }
+    ir.system_text.push_str(if allow_delegation {
+        "This chat can delegate one text assignment when the user asks for a subagent. Answer ordinary text questions directly."
+    } else {
+        "Answer the user's questions directly. SubAgent is disabled for this chat."
+    });
     let (task, assignment) = if let Some(task) = existing {
         (task, None)
     } else {
         let mut first_options = options.clone();
-        first_options.parallel_tool_calls = Some(false);
+        first_options.parallel_tool_calls = allow_delegation.then_some(false);
+        let mode = if allow_delegation {
+            ReplyMode::CanDelegate
+        } else {
+            ReplyMode::Text
+        };
         let first = generate(
             run,
             provider.ok_or("The saved local chat model is unavailable")?,
             &ir,
             &target.model,
             &first_options,
-            &[delegation::tool()],
+            mode,
             limits,
         )
         .await?;
         let Some(call) = first.call else {
             return Ok(completed(run, 0, 0, first.usage));
         };
+        if !delegation::enabled(&*state.config.read().await) {
+            return Err(delegation::DISABLED.into());
+        }
         let assignment = delegation::assignment(&call)?;
         let task = Delegation {
             task_id: Uuid::new_v4(),
@@ -646,8 +667,20 @@ async fn complete_turn(
             matches!(result.status, DelegationStatus::Completed),
         ),
     ]);
+    ir.system_text.push_str(
+        "\n\nThe delegation for this turn has finished. Use its result to answer the user directly.",
+    );
     let provider = provider.ok_or("The saved local chat model is unavailable")?;
-    let last = generate(run, provider, &ir, &target.model, &options, &[], limits).await?;
+    let last = generate(
+        run,
+        provider,
+        &ir,
+        &target.model,
+        &options,
+        ReplyMode::AfterDelegation,
+        limits,
+    )
+    .await?;
     let mut usage = task.usage;
     usage.add_assign(last.usage);
     Ok(completed(run, offset, reasoning_offset, usage))
@@ -679,6 +712,12 @@ struct Generation {
     reasoning_signature: Option<String>,
 }
 
+enum ReplyMode {
+    Text,
+    CanDelegate,
+    AfterDelegation,
+}
+
 fn configured_output_limit(
     ir: &PromptIR,
     limits: Option<(u32, u32)>,
@@ -706,12 +745,15 @@ async fn generate(
     ir: &PromptIR,
     model: &str,
     options: &LLMRequestOptions,
-    tools: &[ToolSchema],
+    mode: ReplyMode,
     limits: Option<(u32, u32)>,
 ) -> Result<Generation, String> {
     let max_output = configured_output_limit(ir, limits)?;
+    // Follow-up requests repeat the schema used by the recorded tool call.
+    // A recorded call and its result do not grant another dispatch.
+    let tool = (!matches!(mode, ReplyMode::Text)).then(delegation::tool);
     let mut chunks = provider
-        .chat_stream_ir(ir, tools, max_output, model, Some(options))
+        .chat_stream_ir(ir, tool.as_slice(), max_output, model, Some(options))
         .await
         .map_err(|error| error.to_string())?;
     let (text_offset, mut output_bytes) = {
@@ -733,14 +775,18 @@ async fn generate(
                 let had_tool_calls = !calls.is_empty();
                 let complete_calls = calls.finalize();
                 if had_tool_calls {
+                    match mode {
+                        ReplyMode::Text => return Err(delegation::DISABLED.into()),
+                        ReplyMode::AfterDelegation => {
+                            return Err(
+                                "The model requested another delegation in the same turn".into()
+                            );
+                        }
+                        ReplyMode::CanDelegate => {}
+                    }
                     let [call]: [ToolCall; 1] = complete_calls.try_into().map_err(|_| {
                         "Local chat allows one complete delegation per turn".to_string()
                     })?;
-                    if tools.is_empty() {
-                        return Err(
-                            "The model requested another delegation in the same turn".into()
-                        );
-                    }
                     generated.call = Some(call);
                 }
                 return if !had_tool_calls && run.progress.borrow().text.len() == text_offset {

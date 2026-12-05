@@ -318,6 +318,7 @@ async fn local_chat_writes_back_one_actor_result_and_reopens_without_dispatching
     .expect("the first host released the journal");
 
     let (state, port, handle, join) = serve(home.path()).await;
+    state.config.write().await.tools.disabled = vec!["default::SubAgent".into()];
     tokio::time::timeout(WAIT, async {
         loop {
             let response = http
@@ -385,7 +386,11 @@ async fn local_chat_writes_back_one_actor_result_and_reopens_without_dispatching
         assert!(turn_calls[1].1["tools"]
             .as_array()
             .is_none_or(Vec::is_empty));
+        let initial_tools = turn_calls[0].1["tools"].as_array().unwrap();
+        assert_eq!(initial_tools.len(), 1);
+        assert_eq!(initial_tools[0]["function"]["name"], "SubAgent");
         for (_, body) in &turn_calls[2..] {
+            assert_eq!(body["tools"], turn_calls[0].1["tools"]);
             let messages = body["messages"].as_array().unwrap();
             assert_eq!(messages[messages.len() - 2]["tool_calls"][0]["id"], CALL);
             assert_eq!(messages.last().unwrap()["tool_call_id"], CALL);
@@ -404,6 +409,56 @@ async fn local_chat_writes_back_one_actor_result_and_reopens_without_dispatching
         .await
         .unwrap()
         .is_none());
+    // The provider still sends a tool call even though the schema is absent.
+    let denied_message_id = uuid::Uuid::new_v4();
+    let denied_id = local_chat::session_id(denied_message_id);
+    http.post(format!("http://127.0.0.1:{port}/api/v1/chat"))
+        .header("Bamboo-Chat-Mode", "local-jsonl")
+        .json(&json!({
+            "message_id":denied_message_id, "message":ROOT_PROMPT,
+            "model_ref":{"provider":"openai","model":MODEL}
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if store
+                .load(&denied_id)
+                .is_ok_and(|log| log.turns.first().is_some_and(|turn| turn.outcome.is_some()))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the host settles the disabled tool call");
+    let denied = records(home.path(), &denied_id);
+    assert_eq!(denied.len(), 2, "no delegation intent or result");
+    assert_eq!(
+        denied[1]["outcome"]["message"],
+        "SubAgent is disabled for this chat."
+    );
+    assert!(state
+        .storage
+        .load_session(&denied_id)
+        .await
+        .unwrap()
+        .is_none());
+    {
+        let calls = upstream.calls.lock().unwrap();
+        let (turn, body) = calls
+            .iter()
+            .rfind(|(turn, _)| *turn != Turn::Background)
+            .unwrap();
+        assert_eq!(*turn, Turn::Request);
+        assert!(body["tools"].as_array().is_none_or(Vec::is_empty));
+    }
+    state.config.write().await.tools.disabled.clear();
+
     // Stop a separate Child while its response is blocked upstream.
     let message_id = uuid::Uuid::new_v4();
     let stopped_id = local_chat::session_id(message_id);
