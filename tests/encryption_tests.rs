@@ -7,6 +7,7 @@
 //! - Edge cases (empty strings, unicode, large data)
 
 use bamboo_config::encryption;
+use bamboo_config::master_key::MasterKeyError;
 use std::ffi::OsString;
 use std::sync::{Mutex, OnceLock};
 use tempfile::TempDir;
@@ -221,9 +222,10 @@ fn test_get_encryption_key_with_invalid_env_var_too_short() {
 
     let _key = EnvVarGuard::set("BAMBOO_CONFIG_ENCRYPTION_KEY", "abcd");
 
-    // Should fall back to alternative methods
-    let key = encryption::get_encryption_key();
-    assert_eq!(key.len(), 32);
+    assert_eq!(
+        encryption::get_encryption_key().unwrap_err(),
+        MasterKeyError::InvalidKey
+    );
 }
 
 #[test]
@@ -235,9 +237,10 @@ fn test_get_encryption_key_with_invalid_env_var_not_hex() {
         "not_valid_hex_12345678901234567890123456789012",
     );
 
-    // Should fall back to alternative methods
-    let key = encryption::get_encryption_key();
-    assert_eq!(key.len(), 32);
+    assert_eq!(
+        encryption::get_encryption_key().unwrap_err(),
+        MasterKeyError::InvalidKey
+    );
 }
 
 #[test]
@@ -245,11 +248,11 @@ fn test_get_encryption_key_stability() {
     let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
     let _key = EnvVarGuard::unset("BAMBOO_CONFIG_ENCRYPTION_KEY");
 
-    let key1 = encryption::get_encryption_key();
-    let key2 = encryption::get_encryption_key();
+    let key1 = encryption::get_encryption_key().unwrap();
+    let key2 = encryption::get_encryption_key().unwrap();
 
     // Should return the same key on successive calls
-    assert_eq!(key1, key2);
+    assert!(key1.as_ref() == key2.as_ref());
 }
 
 #[test]
@@ -257,20 +260,19 @@ fn test_encryption_key_caching() {
     let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
     let _key = EnvVarGuard::unset("BAMBOO_CONFIG_ENCRYPTION_KEY");
 
-    // In test mode there is no KEY_CACHE; use set_test_encryption_key to
-    // exercise the same "first-wins, later env changes are ignored" behaviour.
+    // A test key represents the runtime's already resolved key.
     let initial_key = [17u8; 32];
     let guard = encryption::set_test_encryption_key(initial_key);
-    let key1 = encryption::get_encryption_key();
+    let key1 = encryption::get_encryption_key().unwrap();
 
     let _override = EnvVarGuard::set(
         "BAMBOO_CONFIG_ENCRYPTION_KEY",
         "2222222222222222222222222222222222222222222222222222222222222222",
     );
-    let key2 = encryption::get_encryption_key();
+    let key2 = encryption::get_encryption_key().unwrap();
 
-    assert_eq!(key1, key2);
-    assert_eq!(key1, initial_key.to_vec());
+    assert!(key1.as_ref() == key2.as_ref());
+    assert!(key1.as_ref() == initial_key);
     drop(guard);
 }
 
@@ -307,10 +309,10 @@ fn test_key_persistence_in_temp_dir() {
     let _data_dir = EnvVarGuard::set("BAMBOO_DATA_DIR", dir.path().to_str().unwrap());
 
     // First call creates the key
-    let key1 = encryption::get_encryption_key();
-    assert_eq!(key1.len(), 32);
+    let key1 = encryption::get_encryption_key().unwrap();
+    assert_eq!(key1.as_ref().len(), 32);
 
     // Second call should load from file
-    let key2 = encryption::get_encryption_key();
-    assert_eq!(key1, key2);
+    let key2 = encryption::get_encryption_key().unwrap();
+    assert!(key1.as_ref() == key2.as_ref());
 }
