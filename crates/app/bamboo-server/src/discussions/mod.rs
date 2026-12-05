@@ -14,6 +14,7 @@ use crate::error::AppError;
 
 mod delivery;
 pub(crate) mod guests;
+mod guide;
 pub(crate) mod http;
 mod store;
 #[cfg(test)]

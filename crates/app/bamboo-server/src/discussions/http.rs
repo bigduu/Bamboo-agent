@@ -2,11 +2,7 @@ use actix_web::body::MessageBody;
 use actix_web::dev::{HttpServiceFactory, ServiceRequest, ServiceResponse};
 use actix_web::middleware::DefaultHeaders;
 use actix_web::middleware::{self, Next};
-use actix_web::{
-    error, guard,
-    http::header::{self, Header},
-    web, HttpRequest, HttpResponse,
-};
+use actix_web::{error, guard, http::header, web, HttpRequest, HttpResponse};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -183,7 +179,7 @@ pub(crate) fn guest_routes(cfg: &mut web::ServiceConfig) {
             .wrap(middleware::from_fn(require_guest_transport))
             .wrap(DefaultHeaders::new().add((header::CACHE_CONTROL, "no-store")))
             .app_data(web::JsonConfig::default().limit(16 * 1024))
-            .route("/guide", web::get().to(guide))
+            .route("/guide", web::get().to(super::guide::response))
             .route("/{id}/join", web::post().to(redeem))
             .route("/{id}/membership", web::get().to(guest_membership))
             .route("/{id}/messages", web::post().to(guest_post))
@@ -209,7 +205,7 @@ pub(crate) fn guest_routes(cfg: &mut web::ServiceConfig) {
                         })
             }))
             .wrap(middleware::from_fn(require_guest_transport))
-            .route(web::get().to(guide)),
+            .route(web::get().to(super::guide::response)),
     );
 }
 
@@ -351,34 +347,4 @@ async fn delegate(
         .invite_guest(id.into_inner(), form.permissions, Some(guest_token(&req)?))
         .await?;
     Ok(HttpResponse::Created().json(invitation))
-}
-
-async fn guide(req: HttpRequest) -> HttpResponse {
-    let choice = header::AcceptLanguage::parse(&req)
-        .ok()
-        .and_then(|preferences| {
-            preferences.ranked().into_iter().find_map(|range| {
-                let language = range.to_string().to_ascii_lowercase();
-                match language.as_str() {
-                    "zh-tw" | "zh-hk" | "zh-mo" | "zh-hant" => {
-                        Some(("zh-TW", include_str!("guest-guide.zh-TW.md")))
-                    }
-                    "zh" | "zh-cn" | "zh-sg" | "zh-hans" => {
-                        Some(("zh-CN", include_str!("guest-guide.zh-CN.md")))
-                    }
-                    "fr" | "fr-fr" | "fr-ca" => Some(("fr", include_str!("guest-guide.fr.md"))),
-                    "ja" | "ja-jp" => Some(("ja", include_str!("guest-guide.ja.md"))),
-                    "hi" | "hi-in" => Some(("hi", include_str!("guest-guide.hi.md"))),
-                    "en" | "en-us" | "en-gb" => Some(("en", include_str!("guest-guide.md"))),
-                    _ => None,
-                }
-            })
-        })
-        .unwrap_or(("en", include_str!("guest-guide.md")));
-    HttpResponse::Ok()
-        .insert_header((header::CACHE_CONTROL, "no-store"))
-        .insert_header((header::VARY, "Accept, Accept-Language"))
-        .insert_header((header::CONTENT_LANGUAGE, choice.0))
-        .content_type("text/markdown; charset=utf-8")
-        .body(choice.1)
 }
