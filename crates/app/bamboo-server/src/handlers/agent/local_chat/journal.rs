@@ -31,11 +31,13 @@ pub(crate) struct LocalChats {
     pub(super) runtime: tokio::runtime::Handle,
     stop_flushing: CancellationToken,
     changed: Notify,
+    index_dirty: Arc<Notify>,
 }
 
 #[derive(Default)]
 struct Registry {
     known: HashSet<String>,
+    saved_index: HashMap<String, SessionIndexEntry>,
     chats: HashMap<String, Arc<Slot>>,
 }
 
@@ -110,18 +112,47 @@ impl LocalChats {
         let default_prompt = tokio::task::spawn_blocking(
             bamboo_engine::prompt_defaults::read_global_default_system_prompt_template,
         );
-        let (ownership, known) = match blocking(move || disk.claim_host()).await {
-            Ok((ownership, known)) => (Some(ownership), known),
-            Err(error) => {
-                tracing::warn!(%error, "Local chat store is available for reads only");
-                (None, HashSet::new())
-            }
-        };
+        let (ownership, known, saved_index) =
+            match blocking(move || {
+                let (ownership, known) = disk.claim_host()?;
+                let rows =
+                    if known.is_empty() {
+                        Vec::new()
+                    } else {
+                        disk.list().unwrap_or_else(|error| {
+                    tracing::warn!(%error, "Rebuilding the local chat list from its journals");
+                    known.iter().filter_map(|id| disk.load(id).ok()?.index_entry(id)).collect()
+                })
+                    };
+                let saved_index = rows
+                    .into_iter()
+                    .map(|entry| (entry.id.clone(), entry))
+                    .collect();
+                Ok((ownership, known, saved_index))
+            })
+            .await
+            {
+                Ok((ownership, known, saved_index)) => (Some(ownership), known, saved_index),
+                Err(error) => {
+                    tracing::warn!(%error, "Local chat store is available for reads only");
+                    (None, HashSet::new(), HashMap::new())
+                }
+            };
+        let stop_flushing = CancellationToken::new();
+        let index_dirty = Arc::new(Notify::new());
+        if ownership.is_some() {
+            tokio::spawn(flush_index(
+                store.clone(),
+                index_dirty.clone(),
+                stop_flushing.clone(),
+            ));
+        }
         Self {
             store,
             ownership,
             registry: Mutex::new(Registry {
                 known,
+                saved_index,
                 chats: HashMap::new(),
             }),
             default_prompt: default_prompt
@@ -129,8 +160,9 @@ impl LocalChats {
                 .expect("load local chat default prompt"),
             shutdown: CancellationToken::new(),
             runtime: tokio::runtime::Handle::current(),
-            stop_flushing: CancellationToken::new(),
+            stop_flushing,
             changed: Notify::new(),
+            index_dirty,
         }
     }
 
@@ -173,10 +205,13 @@ impl LocalChats {
     }
 
     pub(super) async fn slot(&self, id: &str, existing: bool) -> io::Result<Arc<Slot>> {
-        let slot = {
+        let (slot, existing) = {
             let mut registry = self.registry.lock();
+            // The caller's preflight may predate admission and eviction of
+            // this same ID. Choose the journal under the slot reservation.
+            let existing = existing || registry.known.contains(id);
             if let Some(slot) = registry.chats.get(id) {
-                Arc::clone(slot)
+                (Arc::clone(slot), existing)
             } else {
                 if registry.chats.len() >= MAX_RESIDENT_CHATS {
                     let oldest = registry
@@ -206,7 +241,7 @@ impl LocalChats {
                 }
                 let slot = Arc::new(OnceCell::new());
                 registry.chats.insert(id.to_owned(), slot.clone());
-                slot
+                (slot, existing)
             }
         };
         let result = slot
@@ -235,7 +270,7 @@ impl LocalChats {
     pub(crate) async fn read<T>(
         &self,
         id: &str,
-        project: impl FnOnce(&Transcript, Persistence) -> T,
+        project: impl FnOnce(&Transcript, Persistence, Option<&Arc<LiveRun>>) -> T,
     ) -> io::Result<T> {
         if self.ownership.is_some() {
             match self.slot(id, true).await {
@@ -244,7 +279,11 @@ impl LocalChats {
                     if chat.deleting {
                         return Err(io::ErrorKind::NotFound.into());
                     }
-                    return Ok(project(&chat.transcript, chat.persistence()));
+                    return Ok(project(
+                        &chat.transcript,
+                        chat.persistence(),
+                        chat.run.as_ref(),
+                    ));
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 Err(error) => return Err(error),
@@ -253,25 +292,21 @@ impl LocalChats {
         let store = self.store.clone();
         let id = id.to_owned();
         let log = blocking(move || store.load(&id)).await?;
-        Ok(project(&log, Persistence::Saved))
+        Ok(project(&log, Persistence::Saved, None))
     }
 
     pub(crate) async fn list(&self) -> Vec<SessionIndexEntry> {
-        let store = self.store.clone();
-        let mut entries: HashMap<_, _> = match blocking(move || store.list()).await {
-            Ok(entries) => entries
-                .into_iter()
-                .map(|entry| (entry.id.clone(), entry))
-                .collect(),
-            Err(error) => {
-                tracing::warn!(%error, "Could not refresh the local chat list index");
-                HashMap::new()
-            }
-        };
-        let registry = self.registry.lock();
-        if self.ownership.is_some() {
-            entries.retain(|id, _| registry.known.contains(id));
+        if self.ownership.is_none() {
+            let store = self.store.clone();
+            return blocking(move || store.list())
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "Could not refresh the local chat list index");
+                    Vec::new()
+                });
         }
+        let registry = self.registry.lock();
+        let mut entries = registry.saved_index.clone();
         for (id, slot) in &registry.chats {
             if let Some(chat) = slot.get() {
                 let chat = chat.lock();
@@ -304,6 +339,7 @@ impl LocalChats {
         let mut registry = self.registry.lock();
         if removed {
             registry.known.remove(id);
+            registry.saved_index.remove(id);
             registry.chats.remove(id);
         } else {
             slot.get().expect("initialized chat").lock().deleting = false;
@@ -357,6 +393,27 @@ pub(super) fn schedule_flush(
             .local_chats
             .runtime
             .spawn(flush(state.clone(), id.to_owned(), slot.clone()));
+    }
+}
+
+async fn flush_index(store: Store, dirty: Arc<Notify>, stop: CancellationToken) {
+    loop {
+        tokio::select! {
+            _ = stop.cancelled() => return,
+            _ = dirty.notified() => {}
+        }
+        tokio::select! {
+            _ = stop.cancelled() => return,
+            _ = tokio::time::sleep(RETRY_DELAY) => {}
+        }
+        let disk = store.clone();
+        if let Err(error) = blocking(move || disk.flush_index()).await {
+            tracing::debug!(%error, "Retrying the local chat index update");
+            tokio::select! {
+                _ = stop.cancelled() => return,
+                _ = tokio::time::sleep(MAX_RETRY_DELAY) => dirty.notify_one(),
+            }
+        }
     }
 }
 
@@ -420,6 +477,13 @@ async fn flush(state: web::Data<AppState>, id: String, slot: Arc<Slot>) {
             continue;
         }
         retry_delay = RETRY_DELAY;
+        state
+            .local_chats
+            .registry
+            .lock()
+            .saved_index
+            .insert(id.clone(), change.index_entry().clone());
+        state.local_chats.index_dirty.notify_one();
         let mut chat = chat.lock();
         chat.durable = writer.as_ref().expect("successful writer").position();
         chat.pending.pop_front();
@@ -450,5 +514,52 @@ async fn flush(state: web::Data<AppState>, id: String, slot: Arc<Slot>) {
                 },
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bamboo_agent_core::Message;
+    use bamboo_domain::ProviderModelRef;
+    use bamboo_storage::local_chat::{session_id, Input};
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn local_chat_reservation_replays_known_journal_after_eviction() {
+        let home = tempfile::tempdir().unwrap();
+        let local = LocalChats::new(home.path()).await;
+        let id = session_id(Uuid::new_v4());
+        let mut log = Transcript::default();
+        let record = log
+            .accept(
+                &id,
+                Input {
+                    user: Message::user("The original question"),
+                    receipt_digest: "receipt".into(),
+                    model_ref: ProviderModelRef::new("openai", "model"),
+                    reasoning_effort: None,
+                    system_prompt: String::new(),
+                    enhance_prompt: String::new(),
+                },
+            )
+            .unwrap();
+        let mut writer = local.store.open_writer(&id, Position::default()).unwrap();
+        writer.append(&record).unwrap();
+        local.remember(&id);
+        drop(local.slot(&id, true).await.unwrap());
+        for _ in 0..MAX_RESIDENT_CHATS {
+            drop(
+                local
+                    .slot(&session_id(Uuid::new_v4()), false)
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert!(!local.registry.lock().chats.contains_key(&id));
+        let stale_reservation = local.slot(&id, false).await.unwrap();
+        let chat = stale_reservation.get().unwrap().lock();
+        assert_eq!(chat.transcript.turns.len(), 1);
+        assert_eq!(chat.transcript.turns[0].input.receipt_digest, "receipt");
     }
 }

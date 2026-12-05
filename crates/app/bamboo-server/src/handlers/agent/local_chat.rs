@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use actix_web::{http::StatusCode, web, HttpRequest, HttpResponse};
 use bamboo_agent_core::{AgentEvent, Message};
+use bamboo_compression::{TiktokenTokenCounter, TokenCounter};
 use bamboo_domain::{RootThinkingMode, SessionPermissionMode, TokenUsage};
 use bamboo_engine::model_config_helper::try_resolve_primary_model;
 use bamboo_llm::{LLMChunk, LLMProvider, LLMRequestOptions, PromptIR, Segment, SegmentRole};
@@ -29,6 +30,7 @@ pub(crate) use journal::{LocalChats, Persistence};
 
 const TRANSPORT_HEADER: &str = "Bamboo-Chat-Mode";
 const TRANSPORT: &str = "local-jsonl";
+const MESSAGE_ID_HEADER: &str = "Bamboo-Chat-Message-Id";
 const TURN_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 
@@ -74,6 +76,13 @@ pub(crate) fn storage_error(error: io::Error) -> HttpResponse {
             )
         }
     }
+}
+
+pub(crate) fn unsupported_mutation() -> HttpResponse {
+    json_error(
+        StatusCode::CONFLICT,
+        "This operation is not supported for local text chats",
+    )
 }
 
 fn plain_text(req: &ChatRequest) -> bool {
@@ -145,10 +154,12 @@ pub(crate) async fn try_send(
             "This chat accepts plain text. Open a new chat with the desired tools or attachments.",
         ));
     }
-    let Some(message_id) = req
-        .message_id
-        .as_deref()
-        .and_then(|raw| Uuid::parse_str(raw).ok().filter(|id| id.to_string() == raw))
+    let message_id = match http.headers().get(MESSAGE_ID_HEADER) {
+        Some(value) => value.to_str().ok(),
+        None => req.message_id.as_deref(),
+    };
+    let Some(message_id) =
+        message_id.and_then(|raw| Uuid::parse_str(raw).ok().filter(|id| id.to_string() == raw))
     else {
         return Some(json_error(
             StatusCode::BAD_REQUEST,
@@ -168,7 +179,7 @@ pub(crate) async fn try_send(
         return None;
     }
     if !state.local_chats.writable() {
-        return Some(storage_error(io::ErrorKind::PermissionDenied.into()));
+        return has_log.then(|| storage_error(io::ErrorKind::PermissionDenied.into()));
     }
 
     if !has_log
@@ -385,11 +396,17 @@ async fn run_turn(
         request_purpose: Some("local_chat".into()),
         ..Default::default()
     };
+    let limits = state
+        .agent
+        .configured_chat_model_ceilings(&*state.config.read().await, &model);
     let mut usage = TokenUsage::default();
     let outcome = tokio::select! {
         biased;
         _ = run.cancel.cancelled() => Outcome::Cancelled,
-        result = tokio::time::timeout(TURN_TIMEOUT, generate(&run, provider.as_ref(), &ir, &model, &options, &mut usage)) => {
+        result = tokio::time::timeout(TURN_TIMEOUT, async {
+            let max_output = configured_output_limit(&ir, limits)?;
+            generate(&run, provider.as_ref(), &ir, &model, &options, max_output, &mut usage).await
+        }) => {
             match result {
                 Ok(Ok(())) => {
                     let progress = run.progress.borrow();
@@ -416,16 +433,38 @@ async fn run_turn(
     schedule_flush(&state, &id, &slot, &mut chat);
 }
 
+fn configured_output_limit(
+    ir: &PromptIR,
+    limits: Option<(u32, u32)>,
+) -> Result<Option<u32>, String> {
+    let Some((context, output)) = limits else {
+        return Ok(None);
+    };
+    let counter = TiktokenTokenCounter::default();
+    let input = ir
+        .segments
+        .iter()
+        .fold(counter.count_text(&ir.system_text), |total, segment| {
+            total.saturating_add(counter.count_messages(&segment.messages))
+        });
+    let available = context.saturating_sub(input).min(output);
+    if available == 0 {
+        return Err("The chat exceeds the configured model context".into());
+    }
+    Ok(Some(available))
+}
+
 async fn generate(
     run: &LiveRun,
     provider: &dyn LLMProvider,
     ir: &PromptIR,
     model: &str,
     options: &LLMRequestOptions,
+    max_output: Option<u32>,
     usage: &mut TokenUsage,
 ) -> Result<(), String> {
     let mut chunks = provider
-        .chat_stream_ir(ir, &[], None, model, Some(options))
+        .chat_stream_ir(ir, &[], max_output, model, Some(options))
         .await
         .map_err(|error| error.to_string())?;
     let mut output_bytes = 0usize;

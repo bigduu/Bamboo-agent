@@ -127,6 +127,10 @@ pub struct Append {
 }
 
 impl Append {
+    pub fn index_entry(&self) -> &SessionIndexEntry {
+        &self.entry
+    }
+
     pub fn created(&self) -> Option<&SessionIndexEntry> {
         (self.record.seq == 1).then_some(&self.entry)
     }
@@ -473,15 +477,8 @@ impl Store {
         Ok(file)
     }
 
-    /// Reconcile log lengths on list reads. Unchanged rows come from SQLite;
-    /// missing or stale projections replay only the affected logs.
-    pub fn list(&self) -> io::Result<Vec<SessionIndexEntry>> {
-        let logs = match fs::read_dir(&self.directory) {
-            Ok(logs) => logs,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error),
-        };
-        let mut db = Connection::open(self.directory.join("index.sqlite3")).map_err(db_error)?;
+    fn index_connection(&self) -> io::Result<Connection> {
+        let db = Connection::open(self.directory.join("index.sqlite3")).map_err(db_error)?;
         db.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
@@ -490,6 +487,43 @@ impl Store {
              );",
         )
         .map_err(db_error)?;
+        Ok(db)
+    }
+
+    /// Apply only the latest queued projection of each chat. The journal keeps
+    /// its own durability boundary and never waits for this secondary index.
+    pub fn flush_index(&self) -> io::Result<()> {
+        let changes = self.pending.lock().unwrap().clone();
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let mut db = self.index_connection()?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        for (id, (bytes, entry)) in &changes {
+            tx.execute(
+                "INSERT INTO chat_list VALUES (?1, ?2, ?3)
+                 ON CONFLICT(id) DO UPDATE SET log_bytes=excluded.log_bytes, summary=excluded.summary",
+                params![id, i64::try_from(*bytes).map_err(invalid)?, serde_json::to_string(entry).map_err(invalid)?],
+            ).map_err(db_error)?;
+        }
+        tx.commit().map_err(db_error)?;
+        let mut pending = self.pending.lock().unwrap();
+        pending
+            .retain(|id, (bytes, _)| changes.get(id).is_none_or(|(written, _)| written != bytes));
+        Ok(())
+    }
+
+    /// Reconcile log lengths on list reads. Unchanged rows come from SQLite;
+    /// missing or stale projections replay only the affected logs.
+    pub fn list(&self) -> io::Result<Vec<SessionIndexEntry>> {
+        let logs = match fs::read_dir(&self.directory) {
+            Ok(logs) => logs,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
+        let mut db = self.index_connection()?;
         // Concurrent sidebar refreshes must not both take a read snapshot and
         // then race to upgrade it after one has projected a new turn.
         let tx = db
