@@ -95,11 +95,10 @@ async fn error_retry_after_scope_revocation_starts_from_current_workspace() {
         json!({"session_id":id,"message":"Inspect the temporary proof", "workspace_path":home.path()}),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "{receipt}");
+    assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
     let input = receipt["message_id"].as_str().unwrap().to_owned();
-    let (status, response) = http(&state, &format!("/api/v1/execute/{id}"), json!({})).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{response}");
-    let first_run_id = response["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(receipt["status"], "started", "{receipt}");
+    let first_run_id = receipt["run_id"].as_str().unwrap().to_owned();
     let terminal = done(&state, id).await;
     provider.inner.state.lock().unwrap().take();
     assert!(provider.inner.changed.load(Ordering::Acquire));
@@ -142,8 +141,13 @@ async fn error_retry_after_scope_revocation_starts_from_current_workspace() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "Retry preparation: {response}");
-    let (status, response) = http(&state, &format!("/api/v1/execute/{id}"), json!({})).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "Retry execute: {response}");
+    let (status, response) = http(
+        &state,
+        "/api/v1/chat",
+        json!({"action":"resume","session_id":id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "Retry resume: {response}");
     assert_ne!(response["run_id"].as_str().unwrap(), first_run_id);
     assert!(matches!(done(&state, id).await, AgentStatus::Completed));
     let stored = state.storage.load_session(id).await.unwrap().unwrap();
