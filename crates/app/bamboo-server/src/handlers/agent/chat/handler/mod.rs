@@ -1261,6 +1261,7 @@ async fn handle_chat(
         }
     };
     let queued = ingress_receipt.is_some();
+    let mut replay = false;
     if queued {
         if req.expected_root_mode.is_none() {
             let receipt = ingress_receipt.as_ref().expect("queued receipt");
@@ -1275,7 +1276,7 @@ async fn handle_chat(
                         .insert("chat.queued_ingress.v1".into(), receipt.id.to_string());
                     crate::handlers::agent::events::mark_pending_turn(&mut session);
                 }
-                Ok(true) => {}
+                Ok(true) => replay = true,
                 Err(error) => {
                     return crate::error::json_error(
                         actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -1537,21 +1538,25 @@ async fn handle_chat(
         tracing::warn!(%session_id, status = %response.status(), "queued chat was accepted but its session metadata was not refreshed");
     }
 
-    created_chat_response(session_id, ingress_receipt.as_ref())
+    created_chat_response(session_id, ingress_receipt.as_ref(), replay)
 }
 
 fn created_chat_response(
     session_id: String,
     receipt: Option<&bamboo_domain::SessionInboxReceipt>,
+    replay: bool,
 ) -> HttpResponse {
-    super::turn::Admission::ready(ChatResponse {
-        message_id: receipt.map(|r| r.id.to_string()),
-        ingress_seq: receipt.map(|r| r.generation),
-        stream_url: format!("/api/v1/events/{}", session_id),
-        session_id,
-        status: "streaming".to_string(),
-        goal_command: None,
-    })
+    super::turn::Admission::ready(
+        ChatResponse {
+            message_id: receipt.map(|r| r.id.to_string()),
+            ingress_seq: receipt.map(|r| r.generation),
+            stream_url: format!("/api/v1/events/{}", session_id),
+            session_id,
+            status: "streaming".to_string(),
+            goal_command: None,
+        },
+        replay,
+    )
 }
 
 /// Additional response payload for `/goal` control commands.
@@ -1743,7 +1748,7 @@ async fn handle_goal_command(
         }),
     };
     if should_resume {
-        super::turn::Admission::ready(chat)
+        super::turn::Admission::ready(chat, false)
     } else {
         HttpResponse::Ok().json(chat)
     }

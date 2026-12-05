@@ -125,12 +125,9 @@ pub(super) struct Admission {
 }
 
 impl Admission {
-    pub(super) fn ready(chat: ChatResponse) -> HttpResponse {
+    pub(super) fn ready(chat: ChatResponse, replay: bool) -> HttpResponse {
         let mut response = HttpResponse::Created().finish();
-        response.extensions_mut().insert(Self {
-            chat,
-            replay: false,
-        });
+        response.extensions_mut().insert(Self { chat, replay });
         response
     }
 }
@@ -259,14 +256,34 @@ pub(super) fn fingerprint(
             &(input, options, birth, "activation-receipt"),
         );
     }
+    // Body-level message IDs can contain Unicode. Derive a bounded transport
+    // key without narrowing the domain's input-ID alphabet or sharing keys
+    // across sessions. Explicit HTTP keys keep their existing namespace.
+    let message_key = if !http.headers().contains_key("Idempotency-Key") && candidate.is_none() {
+        input.message_id.as_ref().map(|id| {
+            let session = input.session_id.as_deref().unwrap_or("");
+            crate::app_state::session_create_operations::key_digest(&format!(
+                "{}:{session}{id}",
+                session.len()
+            ))
+        })
+    } else {
+        None
+    };
+    let scope = if message_key.is_some() {
+        "chat-input"
+    } else {
+        "chat"
+    };
+    let candidate = candidate.or(message_key.as_deref());
     match options {
         Some(execution) => mutation_idempotency::prepare_with_fallback(
             http,
-            "chat",
+            scope,
             target,
             &(input, execution),
             candidate,
         ),
-        None => mutation_idempotency::prepare_with_fallback(http, "chat", target, input, candidate),
+        None => mutation_idempotency::prepare_with_fallback(http, scope, target, input, candidate),
     }
 }
