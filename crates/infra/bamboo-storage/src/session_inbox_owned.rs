@@ -660,7 +660,7 @@ impl OwnedFilesystem {
         .await
     }
 
-    async fn rotate(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+    pub(super) async fn rotate(&self, from: &Path, to: &Path) -> std::io::Result<()> {
         let to = to.to_owned();
         self.job("rotate", from, move |filesystem, from| {
             filesystem.anchor().rename(from, &to)

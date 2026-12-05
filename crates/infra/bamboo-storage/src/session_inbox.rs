@@ -4200,12 +4200,10 @@ impl FileSessionInbox {
             if claims.len() >= limit {
                 break;
             }
-            // Legacy promotion (#2420) resolves new and cur by path.
-            // The retained Inbox lock serializes cooperating writers.
             let cur_path = dir.join("cur").join(&claim_id);
             if !already_claimed {
                 let new_path = dir.join("new").join(&claim_id);
-                match tokio::fs::rename(&new_path, &cur_path).await {
+                match filesystem.rotate(&new_path, &cur_path).await {
                     Ok(()) => {}
                     Err(error) if error.kind() == ErrorKind::NotFound => continue,
                     Err(error) => {
@@ -7412,6 +7410,38 @@ mod tests {
         for queue in ["new", "cur", "corrupt"] {
             assert!(dir.join(queue).symlink_metadata().unwrap().is_dir());
         }
+    }
+
+    #[tokio::test]
+    async fn legacy_claim_retries_after_retained_promotion_fails() {
+        let (_temp, _sessions, inbox) = fixture(SessionInboxLimits::default()).await;
+        let envelope = SessionMessageEnvelope::user_input("session-1", "retry pending delivery");
+        inbox.deliver(&envelope).await.unwrap();
+        authorize_latest(&inbox).await;
+
+        let interrupted = inbox.with_owned_filesystem_hook_for_test(Arc::new(|operation, _| {
+            if operation == "rotate" {
+                return Err(std::io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "injected retained promotion failure",
+                ));
+            }
+            Ok(())
+        }));
+        let error = interrupted.claim("session-1", 1).await.unwrap_err();
+        assert!(
+            matches!(error, SessionInboxError::Storage(ref message)
+                if message.contains("injected retained promotion failure")),
+            "{error}"
+        );
+        let queued = inbox.inspect("session-1").await.unwrap();
+        assert_eq!((queued.pending, queued.claimed), (1, 0));
+
+        let claims = inbox.claim("session-1", 1).await.unwrap();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].envelope.id, envelope.id);
+        let queued = inbox.inspect("session-1").await.unwrap();
+        assert_eq!((queued.pending, queued.claimed), (0, 1));
     }
 
     #[cfg(unix)]

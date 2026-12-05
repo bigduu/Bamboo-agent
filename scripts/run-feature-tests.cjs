@@ -414,7 +414,13 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // Retiring backlinks updates the fingerprint of the same feature-sensitive Rust files.
 // #3569 exercises native Child timeouts, passive stop notices and sibling
 // completion replay in the existing bamboo-engine packages-3 owner.
-const FEATURE_SOURCE_SHA256 = "a1b7f80ce94f3db745ca840c8d3a94f431f09204a11610a29021e76a9e5f6726";
+// #3570 keeps terminal projection tests in default Storage (packages-0)
+// and wake reconciliation tests in server-app-state. The feature contexts stay intact.
+// #2420 adds the retained legacy Inbox promotion retry case to default Storage
+// (packages-0). The feature contexts and additive selections are unchanged.
+// #1066 keeps Skill Store in packages-1, the sticky replay case in packages-3,
+// and the real runner case in default Server Tools packages-4.
+const FEATURE_SOURCE_SHA256 = "0740d659ddc8d0b1c6fbafff62d7ef160db730fe75acf79e9d9903ab39b4ec48";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

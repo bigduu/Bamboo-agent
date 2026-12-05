@@ -635,7 +635,7 @@ impl SessionStoreV2 {
         let observed = self
             .observed_runtime_actor(&path, &latest)
             .await
-            .map_err(io::Error::other)?;
+            .map_err(super::recovery_candidates::terminal_actor_observation_error)?;
         let activation = observed
             .as_ref()
             .and_then(|entry| entry.activation.as_ref());

@@ -12,6 +12,34 @@ use tokio::io::AsyncReadExt;
 
 const MAX_ACTOR_PROBE_BYTES: u64 = 64 * 1024;
 
+#[derive(Debug, thiserror::Error)]
+#[error("Session terminal identity mismatch: {0}")]
+struct RecoveryIdentityMismatch(&'static str);
+
+pub(super) fn terminal_actor_observation_error(error: ActorDirectoryError) -> io::Error {
+    match error {
+        // Actor observation uses InvalidIdentity for a persisted Project ID
+        // that cannot be parsed. Other read and census failures retain their type.
+        ActorDirectoryError::InvalidIdentity => {
+            io::Error::other(RecoveryIdentityMismatch("project_id is malformed"))
+        }
+        error => io::Error::other(error),
+    }
+}
+
+/// Describe a deterministic terminal recovery failure. A scheduler must
+/// confirm the same physical version before deferring its next inspection.
+pub fn terminal_recovery_blocked_detail(error: &io::Error) -> Option<&'static str> {
+    let cause = error.get_ref()?;
+    if let Some(error) = cause.downcast_ref::<RecoveryIdentityMismatch>() {
+        return Some(error.0);
+    }
+    match cause.downcast_ref::<ActorDirectoryError>()? {
+        ActorDirectoryError::RootTerminalFactInvalid(detail) => Some(detail),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TerminalRecoveryVersion {
     directory: PathBuf,
