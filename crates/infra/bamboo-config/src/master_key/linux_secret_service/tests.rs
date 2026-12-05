@@ -137,7 +137,7 @@ fn read_exact(fixture: &Path, key: &MasterKey) {
     let directory = state(fixture, "exact");
     let before = fs::read(directory.join(MASTER_KEY_SELECTION_FILE)).unwrap();
     let first = MasterKeyResolver::open(&directory).unwrap();
-    let second = MasterKeyResolver::open(&directory).unwrap();
+    let second = zruntime::block_on(async { MasterKeyResolver::open(&directory) }).unwrap();
     assert_eq!(first.identity(), second.identity());
     assert!(first.key().as_ref() == key.as_ref());
     assert!(second.key().as_ref() == key.as_ref());

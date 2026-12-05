@@ -1,17 +1,14 @@
 //! Read a single selected key from the Linux session's Secret Service.
 
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, thread, time::Duration};
 
 use secret_service::{
     blocking::{Collection, Item, SecretService},
     EncryptionType, Error as ServiceError,
 };
-use secret_service_zbus::{
-    blocking::{connection::Builder, fdo::DBusProxy},
-    fdo::Error as FdoError,
-    names::BusName,
-    zvariant::OwnedObjectPath,
-    Error as BusError,
+use zbus::{
+    connection::Builder, fdo::DBusProxy, fdo::Error as FdoError, names::BusName, Error as BusError,
+    OwnedObjectPath,
 };
 use zeroize::Zeroizing;
 
@@ -27,23 +24,41 @@ pub(super) fn read(
     collection: &str,
     identity: &MasterKeyIdentity,
 ) -> Result<MasterKey, MasterKeyError> {
-    let service = connect()?;
-    let collection = selected_collection(&service, collection)?;
-    let item = find_item(&collection, identity)?;
-    read_item(&collection, &item, identity)
+    // The resolver is synchronous and may be called from an existing runtime.
+    // Let the blocking Secret Service client drive its own runtime.
+    thread::scope(|scope| {
+        thread::Builder::new()
+            .spawn_scoped(scope, || {
+                let service = connect()?;
+                let collection = selected_collection(&service, collection)?;
+                let item = find_item(&collection, identity)?;
+                read_item(&collection, &item, identity)
+            })
+            .map_err(|_| MasterKeyError::KeyUnavailable)?
+            .join()
+            .map_err(|_| MasterKeyError::KeyUnavailable)?
+    })
 }
 
 fn connect() -> Result<SecretService<'static>, MasterKeyError> {
-    let connection = Builder::session()
-        .map_err(map_bus_error)?
-        .method_timeout(CALL_TIMEOUT)
-        .build()
-        .map_err(map_bus_error)?;
-    let bus = DBusProxy::new(&connection).map_err(map_bus_error)?;
-    let destination = BusName::from_static_str(DESTINATION).expect("valid Secret Service bus name");
-    if !bus.name_has_owner(destination).map_err(map_fdo_error)? {
-        return Err(MasterKeyError::KeyUnavailable);
-    }
+    let connection = zruntime::block_on(async {
+        let connection = Builder::session()
+            .method_timeout(CALL_TIMEOUT)
+            .build()
+            .await
+            .map_err(map_bus_error)?;
+        let bus = DBusProxy::new(&connection).await.map_err(map_bus_error)?;
+        let destination =
+            BusName::from_static_str(DESTINATION).expect("valid Secret Service bus name");
+        if !bus
+            .name_has_owner(destination)
+            .await
+            .map_err(map_fdo_error)?
+        {
+            return Err(MasterKeyError::KeyUnavailable);
+        }
+        Ok(connection)
+    })?;
     SecretService::connect_with_existing(EncryptionType::Dh, connection)
         .map_err(|error| map_service_error(error, MasterKeyError::KeyUnavailable))
 }
