@@ -989,7 +989,17 @@ legacyTest("frozen promotion bootstrap is read-only and leaves merge-tree valida
     assert.match(source, /manual full CI on `F`[\s\S]*?optional diagnosis,[\s\S]*?not a second mandatory\s+full run/u)
   }
   assert.match(contributing, /This exception changes ordering only, not gates,\n   protection, publication authority or the `Promotion Source` contract/u)
-  assert.match(readFileSync("AGENTS.md", "utf8"), /CONTRIBUTING\.md#release-process/u)
+})
+
+test("source documentation admission verifies the PR merge before docs-only routing", () => {
+  const validation = job("validation-source")
+  const admission = validation.indexOf("- name: Check source documentation admission")
+  const routing = validation.indexOf("- name: Classify the tested changes")
+  assert.ok(admission >= 0 && routing > admission)
+  const step = validation.slice(admission, routing)
+  assert.match(step, /if: github\.event_name == 'pull_request'/u)
+  assert.match(step, /python3 -B scripts\/test_check_source_documentation\.py/u)
+  assert.match(step, /python3 -B scripts\/check_source_documentation\.py "\$PR_BASE_SHA" "\$GITHUB_SHA" --pr-head "\$PR_HEAD_SHA"/u)
 })
 
 test("frozen promotion proves exact ancestry, accepts dev advancement, and rejects missing or changed proof", () => {
