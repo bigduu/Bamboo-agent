@@ -157,7 +157,8 @@ async fn local_chat_starts_streams_and_accepts_followups_while_disk_is_locked() 
         .to_string();
         let request = json!({
             "session_id":(turn > 1).then_some(&id), "message":format!("question-{turn}"),
-            "model_ref":{"provider":"openai","model":"gpt-4.1-mini"}
+            "reasoning_effort":(turn == 1).then_some("low"),
+            "model_ref":{"provider":"openai","model":"gpt-4.1-mini","reasoning_effort":(turn == 2).then_some("high")}
         });
         let send = || {
             http.post(chat)
@@ -312,6 +313,10 @@ async fn local_chat_starts_streams_and_accepts_followups_while_disk_is_locked() 
         let finished = &records[index * 2 + 1];
         assert_eq!(accepted["seq"], index * 2 + 1);
         assert_eq!(accepted["input"]["user"]["id"], *message_id);
+        assert_eq!(
+            accepted["input"]["reasoning_effort"],
+            if index == 0 { "low" } else { "high" }
+        );
         assert_eq!(finished["seq"], index * 2 + 2);
         assert_eq!(finished["message_id"], *message_id);
     }
