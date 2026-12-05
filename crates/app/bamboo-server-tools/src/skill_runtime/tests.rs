@@ -2166,3 +2166,214 @@ Synthetic instructions.
     }
     assert!(saved.pending_question.is_none());
 }
+
+#[tokio::test]
+async fn real_sticky_fallback_runner_discovers_only_pinned_instruction_skills() {
+    use bamboo_agent_core::storage::AttachmentReader;
+    use bamboo_agent_core::tools::FunctionCall;
+    use bamboo_agent_core::Message;
+    use bamboo_domain::CapabilityLoadingMode;
+    use bamboo_engine::{Agent, ExecuteRequestBuilder};
+    use bamboo_llm::{LLMChunk, LLMProvider, LLMStream};
+    use futures::stream;
+    use tokio::sync::Mutex;
+    use tokio_util::sync::CancellationToken;
+
+    struct NoAttachments;
+    #[async_trait::async_trait]
+    impl AttachmentReader for NoAttachments {
+        async fn read_attachment(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> std::io::Result<Option<(Vec<u8>, String)>> {
+            Ok(None)
+        }
+    }
+
+    type ProviderRequest = (Vec<Message>, Vec<ToolSchema>);
+    struct RecordingProvider {
+        requests: Mutex<Vec<ProviderRequest>>,
+    }
+    #[async_trait::async_trait]
+    impl LLMProvider for RecordingProvider {
+        async fn capability_loading_mode(&self, _: &str, _: Option<&str>) -> CapabilityLoadingMode {
+            CapabilityLoadingMode::StickyFallback
+        }
+
+        async fn chat_stream(
+            &self,
+            messages: &[Message],
+            tools: &[ToolSchema],
+            _: Option<u32>,
+            _: &str,
+        ) -> bamboo_llm::provider::Result<LLMStream> {
+            let mut requests = self.requests.lock().await;
+            let round = requests.len();
+            requests.push((messages.to_vec(), tools.to_vec()));
+            let request = match round {
+                0 => (
+                    "later-search",
+                    "discover_capabilities",
+                    serde_json::json!({
+                        "query":"zircon schematics", "kinds":["skill"], "limit":1
+                    }),
+                ),
+                1 => (
+                    "pinned-search",
+                    "discover_capabilities",
+                    serde_json::json!({
+                        "query":"cranberry ledgers", "kinds":["skill"], "limit":1
+                    }),
+                ),
+                2 => (
+                    "skill-load",
+                    "load_skill",
+                    serde_json::json!({
+                        "skill_id":"startup-cranberry"
+                    }),
+                ),
+                3 => {
+                    return Ok(Box::pin(stream::iter([
+                        Ok(LLMChunk::Token("Finished the discovery probe.".to_string())),
+                        Ok(LLMChunk::Done),
+                    ])))
+                }
+                _ => panic!("unexpected provider round {round}"),
+            };
+            Ok(Box::pin(stream::iter([
+                Ok(LLMChunk::ToolCalls(vec![ToolCall {
+                    id: request.0.into(),
+                    tool_type: "function".into(),
+                    function: FunctionCall {
+                        name: request.1.into(),
+                        arguments: request.2.to_string(),
+                    },
+                }])),
+                Ok(LLMChunk::Done),
+            ])))
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let skills_dir = directory.path().join("skills");
+    for (id, description, instructions) in [
+        (
+            "startup-cranberry",
+            "Review cranberry ledgers",
+            "STARTUP_CRANBERRY_BODY",
+        ),
+        (
+            "later-zircon",
+            "Render zircon schematics",
+            "LATER_ZIRCON_BODY",
+        ),
+    ] {
+        let root = skills_dir.join(id);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("SKILL.md"),
+            format!("---\nname: {id}\ndescription: {description}\nmetadata:\n  invocation_policy:\n    automatic: true\n    explicit: true\n---\n{instructions}\n"),
+        )
+        .unwrap();
+    }
+    let manager = Arc::new(SkillManager::with_config(SkillStoreConfig {
+        skills_dir,
+        ..Default::default()
+    }));
+    manager.initialize().await.unwrap();
+    let storage: Arc<dyn Storage> = Arc::new(TestStorage::default());
+    let locked = Arc::new(bamboo_storage::LockedSessionStore::new(storage.clone()));
+    let repo = bamboo_engine::SessionRepository::new(Default::default(), storage.clone(), locked);
+    let config = Arc::new(RwLock::new(Config::default()));
+    let tools = Arc::new(
+        bamboo_tools::BuiltinToolExecutorBuilder::new()
+            .with_tool(LoadSkillTool::new(
+                manager.clone(),
+                config.clone(),
+                repo.clone(),
+            ))
+            .unwrap()
+            .build(),
+    );
+    let provider = Arc::new(RecordingProvider {
+        requests: Mutex::new(Vec::new()),
+    });
+    let metrics = bamboo_metrics::MetricsCollector::spawn(
+        Arc::new(bamboo_metrics::SqliteMetricsStorage::new(
+            directory.path().join("metrics.db"),
+        )),
+        7,
+    );
+    let agent = Agent::builder()
+        .storage(storage)
+        .persistence(Arc::new(repo.clone()))
+        .attachment_reader(Arc::new(NoAttachments))
+        .skill_manager(manager)
+        .metrics_collector(metrics)
+        .config(config)
+        .provider(provider.clone())
+        .default_tools(tools)
+        .build()
+        .unwrap();
+    let prompt = "Review cranberry ledgers";
+    let mut session = Session::new("sticky-late-instruction", "test-model");
+    session.add_message(Message::system("system"));
+    session.add_message(Message::user(prompt));
+    repo.save(&mut session).await.unwrap();
+    let (events, _receiver) = tokio::sync::mpsc::channel(128);
+    agent
+        .execute(
+            &mut session,
+            ExecuteRequestBuilder::new(prompt, events, CancellationToken::new())
+                .model("test-model")
+                .build(),
+        )
+        .await
+        .unwrap();
+
+    let requests = provider.requests.lock().await;
+    assert_eq!(requests.len(), 4);
+    let initial = serde_json::to_string(&requests[0].0).unwrap();
+    assert!(
+        initial.contains("startup-cranberry"),
+        "startup selection was missing"
+    );
+    assert!(
+        !initial.contains("later-zircon"),
+        "later Skill was already selected"
+    );
+    assert!(requests[0]
+        .1
+        .iter()
+        .any(|tool| tool.function.name == "discover_capabilities"));
+    let unpinned = requests[1]
+        .0
+        .iter()
+        .find(|message| message.tool_call_id.as_deref() == Some("later-search"))
+        .expect("unpinned discovery result");
+    assert_eq!(unpinned.tool_success, Some(true));
+    assert!(unpinned.content.contains(r#""tools":[]"#));
+    let advertised = requests[2]
+        .0
+        .iter()
+        .find(|message| message.tool_call_id.as_deref() == Some("pinned-search"))
+        .expect("pinned discovery result");
+    assert_eq!(advertised.tool_success, Some(true));
+    assert!(advertised.content.contains("startup-cranberry"));
+    assert!(!advertised.content.contains("later-zircon"));
+    let loaded = requests[3]
+        .0
+        .iter()
+        .find(|message| message.tool_call_id.as_deref() == Some("skill-load"))
+        .expect("load result");
+    assert_eq!(
+        loaded.tool_success,
+        Some(true),
+        "provider received {}",
+        loaded.content
+    );
+    let continuation = serde_json::to_string(&requests[3].0).unwrap();
+    assert!(continuation.contains("STARTUP_CRANBERRY_BODY"));
+    assert!(!continuation.contains("LATER_ZIRCON_BODY"));
+}
