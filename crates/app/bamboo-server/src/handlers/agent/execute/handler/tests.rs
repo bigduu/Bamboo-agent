@@ -88,6 +88,52 @@ fn execute_response_payload_formats_status_and_events_url() {
     assert!(payload.sync.is_some());
 }
 
+#[actix_web::test]
+async fn single_chat_no_work_distinguishes_new_input_from_idle_resume_and_sync_mismatch() {
+    use super::{response::completed_response, ExecuteOrigin};
+    use crate::handlers::agent::chat::ChatResponse;
+
+    let input = ChatResponse {
+        message_id: Some("new-input".into()),
+        ingress_seq: Some(2),
+        session_id: "session".into(),
+        stream_url: "/api/v1/events/session".into(),
+        status: "accepted".into(),
+        goal_command: None,
+    };
+    let snapshot = ServerExecuteSnapshot {
+        message_count: 2,
+        last_message_id: Some("previous-answer".into()),
+        has_pending_question: false,
+        pending_question_tool_call_id: None,
+        has_pending_user_message: false,
+    };
+    let mismatch = bamboo_engine::session_app::types::ExecuteSyncReason::MessageCountMismatch;
+    for (origin, reason, expected) in [
+        (ExecuteOrigin::Chat(&input), None, "queued"),
+        (ExecuteOrigin::Http, None, "completed"),
+        (ExecuteOrigin::Chat(&input), Some(mismatch), "completed"),
+    ] {
+        let response = completed_response(
+            origin,
+            "session",
+            super::server_snapshot_to_sync_info(&snapshot, reason),
+        );
+        assert_eq!(response.status(), actix_web::http::StatusCode::OK);
+        let bytes = actix_web::body::to_bytes(response.into_body())
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["status"], expected);
+        assert_eq!(body["sync"]["need_sync"], reason.is_some());
+        assert!(body.get("run_id").is_none());
+        if matches!(origin, ExecuteOrigin::Chat(_)) {
+            assert_eq!(body["message_id"], "new-input");
+            assert_eq!(body["ingress_seq"], 2);
+        }
+    }
+}
+
 #[test]
 fn evaluate_client_sync_accepts_matching_snapshot() {
     let server_snapshot = ServerExecuteSnapshot {
@@ -375,8 +421,8 @@ mod idempotency_e2e {
         let first = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{id}"))
-                .set_json(serde_json::json!({}))
+                .uri("/api/v1/chat")
+                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{}}))
                 .to_request(),
         )
         .await;
@@ -430,10 +476,10 @@ mod idempotency_e2e {
         assert_eq!(waiting["status"], "unavailable");
         let retry = |run: &str| {
             test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{id}"))
+                .uri("/api/v1/chat")
                 .insert_header(("Bamboo-Run-Id", run))
                 .insert_header(("Idempotency-Key", "live-retry-no-offer-key"))
-                .set_json(serde_json::json!({"upstream_retry":{"mode":"until_cancelled"}}))
+                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"upstream_retry":{"mode":"until_cancelled"}}}))
                 .to_request()
         };
         let response = test::call_service(&app, retry(&run_id)).await;
@@ -500,9 +546,11 @@ mod idempotency_e2e {
             let response = test::call_service(
                 &app,
                 test::TestRequest::post()
-                    .uri(&format!("/api/v1/execute/{id}"))
+                    .uri("/api/v1/chat")
                     .insert_header(("Bamboo-Run-Id", run))
-                    .set_json(payload)
+                    .set_json(
+                        serde_json::json!({"action":"resume","session_id":id,"execution":payload}),
+                    )
                     .to_request(),
             )
             .await;
@@ -539,9 +587,11 @@ mod idempotency_e2e {
         .await;
         let request = || {
             test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{session_id}"))
+                .uri("/api/v1/chat")
                 .insert_header(("Idempotency-Key", "execute-retry-733"))
-                .set_json(serde_json::json!({}))
+                .set_json(
+                    serde_json::json!({"action":"resume","session_id":session_id,"execution":{}}),
+                )
                 .to_request()
         };
 
@@ -603,10 +653,12 @@ mod idempotency_e2e {
         let response = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{session_id}"))
-                .set_json(serde_json::json!({
-                    "model_ref": {"provider": "openai", "model": "gpt-work"}
-                }))
+                .uri("/api/v1/chat")
+                .set_json(
+                    serde_json::json!({"action":"resume","session_id":session_id,"execution":{
+                        "model_ref": {"provider": "openai", "model": "gpt-work"}
+                    }}),
+                )
                 .to_request(),
         )
         .await;
@@ -673,8 +725,10 @@ mod idempotency_e2e {
         let response = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{session_id}"))
-                .set_json(serde_json::json!({}))
+                .uri("/api/v1/chat")
+                .set_json(
+                    serde_json::json!({"action":"resume","session_id":session_id,"execution":{}}),
+                )
                 .to_request(),
         )
         .await;
@@ -739,10 +793,12 @@ mod idempotency_e2e {
         let response = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{session_id}"))
-                .set_json(serde_json::json!({
-                    "model_ref": {"provider": "missing-instance", "model": "unknown-model"}
-                }))
+                .uri("/api/v1/chat")
+                .set_json(
+                    serde_json::json!({"action":"resume","session_id":session_id,"execution":{
+                        "model_ref": {"provider": "missing-instance", "model": "unknown-model"}
+                    }}),
+                )
                 .to_request(),
         )
         .await;

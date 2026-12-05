@@ -192,25 +192,13 @@ async fn assert_execution_completed(state: &web::Data<AppState>, chat: &Value) {
 
 async fn assert_native_chat(state: &web::Data<AppState>, instance: Option<&str>, message: &str) {
     let mut chat_payload = json!({"message": message});
-    let mut execute_payload = json!({});
     if let Some(instance) = instance {
-        let model_ref = json!({"provider": instance, "model": MODEL});
-        chat_payload["model_ref"] = model_ref.clone();
-        execute_payload["model_ref"] = model_ref;
+        chat_payload["model_ref"] = json!({"provider": instance, "model": MODEL});
     }
     let (status, chat) = request(state, Method::POST, "/api/v1/chat", Some(chat_payload)).await;
-    assert_eq!(status, StatusCode::CREATED);
-    let execution = request(
-        state,
-        Method::POST,
-        &format!("/api/v1/execute/{}", chat["session_id"].as_str().unwrap()),
-        Some(execute_payload),
-    )
-    .await;
-    assert!(
-        execution.0.is_success(),
-        "synthetic native execution must start"
-    );
+    assert_eq!(status, StatusCode::ACCEPTED, "{chat}");
+    assert_eq!(chat["status"], "started");
+    assert!(chat["run_id"].is_string());
     assert_execution_completed(state, &chat).await;
 }
 
@@ -426,18 +414,11 @@ async fn default_disable_retries_preserve_durable_live_and_restart_state() {
         })),
     )
     .await;
-    let execution = request(
-        &state,
-        Method::POST,
-        &format!("/api/v1/execute/{}", chat.1["session_id"].as_str().unwrap()),
-        Some(json!({"model_ref": {"provider": DEFAULT_ID, "model": MODEL}})),
-    )
-    .await;
     eprintln!(
-        "default-disable retries: statuses={statuses:?}, revision_before={}, revision_after={}, live_enabled={}, durable_changed={}, subsequent_chat={}, execution={}",
+        "default-disable retries: statuses={statuses:?}, revision_before={}, revision_after={}, live_enabled={}, durable_changed={}, subsequent_chat={}",
         before.1["revision"], after.1["revision"],
         state.config.read().await.provider_instances[DEFAULT_ID].enabled,
-        durable_documents(data_dir.path()) != durable_before, chat.0, execution.0
+        durable_documents(data_dir.path()) != durable_before, chat.0
     );
     assert!(statuses
         .iter()
@@ -463,13 +444,10 @@ async fn default_disable_retries_preserve_durable_live_and_restart_state() {
     );
     assert_eq!(
         chat.0,
-        StatusCode::CREATED,
-        "subsequent native chat must remain available"
+        StatusCode::ACCEPTED,
+        "subsequent native chat must start execution"
     );
-    assert!(
-        execution.0.is_success(),
-        "native execution must remain available"
-    );
+    assert_eq!(chat.1["status"], "started");
     assert_execution_completed(&state, &chat.1).await;
     assert_provider_responds(&state, DEFAULT_ID).await;
     let provider_events = bamboo_engine::events::journal::read_since(state.account_sink.events_dir(), event_seq_before)

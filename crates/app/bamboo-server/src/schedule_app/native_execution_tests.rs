@@ -632,8 +632,8 @@ async fn scheduled_quiet_command_releases_the_occurrence_after_human_takeover() 
     let response = test::call_service(
         &app,
         test::TestRequest::post()
-            .uri(&format!("/api/v1/sessions/{id}/execute"))
-            .set_json(json!({"model":SCHEDULED_SHELL_MODEL}))
+            .uri("/api/v1/chat")
+            .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":SCHEDULED_SHELL_MODEL}}))
             .to_request(),
     )
     .await;

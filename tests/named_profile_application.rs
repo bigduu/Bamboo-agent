@@ -463,13 +463,6 @@ async fn fixture(case: Case) {
         "chat: {}",
         created.text().await.unwrap()
     );
-    let executed = client
-        .post(format!("{base}/execute/native-root"))
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap();
-    assert!(executed.status().is_success());
     let store = SessionStoreV2::new(data.clone()).await.unwrap();
     let mut seen_wait = false;
     let parent = tokio::time::timeout(Duration::from_secs(60), async {
@@ -1301,17 +1294,6 @@ async fn actual_implementer_reviewer_bounded_handoff_and_correction() {
         created.status().is_success(),
         "chat: {}",
         created.text().await.unwrap()
-    );
-    let executed = client
-        .post(format!("{base}/execute/{HANDOFF_ROOT}"))
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap();
-    assert!(
-        executed.status().is_success(),
-        "execute: {}",
-        executed.text().await.unwrap()
     );
     let parent = tokio::time::timeout(Duration::from_secs(90), async {
         loop {

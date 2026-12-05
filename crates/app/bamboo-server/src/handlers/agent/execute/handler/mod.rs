@@ -53,7 +53,7 @@ pub async fn handler(
     if continuation.is_some() && selected.is_some() {
         return bad_request_error_response("A continuation cannot select a new input receipt");
     }
-    let target = format!("POST /api/v1/execute/{session_id}");
+    let target = format!("POST /api/v1/chat resume {session_id}");
     let prepared = match if let Some(receipt) = selected.as_ref() {
         crate::app_state::mutation_idempotency::prepare(
             &http_request,
@@ -202,9 +202,77 @@ pub async fn handle_execute(
 
 /// Identifies the genuine execute entrypoint without relying on client posture.
 #[derive(Clone, Copy)]
-pub(super) enum ExecuteOrigin {
+pub(super) enum ExecuteOrigin<'a> {
     Http,
     InProcess,
+    Chat(&'a crate::handlers::agent::chat::ChatResponse),
+}
+
+impl ExecuteOrigin<'_> {
+    fn is_http(self) -> bool {
+        !matches!(self, Self::InProcess)
+    }
+}
+
+/// Start an admitted chat directly in the Host. Replays of a durable first
+/// input may select that exact pending receipt only, never the latest turn.
+pub(crate) async fn start_chat_turn(
+    state: web::Data<AppState>,
+    chat: &crate::handlers::agent::chat::ChatResponse,
+    execution: ExecuteRequest,
+    replay: bool,
+    birth: Option<chrono::DateTime<chrono::Utc>>,
+) -> HttpResponse {
+    let selected = if replay || birth.is_some() {
+        let Some((id, generation)) = chat
+            .message_id
+            .as_ref()
+            .and_then(|id| bamboo_domain::SessionMessageId::parse(id.clone()).ok())
+            .zip(chat.ingress_seq)
+        else {
+            return bad_request_error_response(
+                "Exact turn selection requires a durable input receipt",
+            );
+        };
+        if replay {
+            match state
+                .session_inbox
+                .was_admitted(&chat.session_id, &id)
+                .await
+            {
+                Ok(true) => {
+                    return HttpResponse::Ok().json(serde_json::json!({
+                        "status": "accepted", "session_id": chat.session_id, "message_id": id,
+                        "ingress_seq": generation, "stream_url": chat.stream_url
+                    }))
+                }
+                Ok(false) => {}
+                Err(error) => return internal_server_error_response(error.to_string()),
+            }
+        }
+        let created_at = match birth {
+            Some(birth) => birth,
+            None => match state.storage.load_session(&chat.session_id).await {
+                Ok(Some(session)) => session.created_at,
+                Ok(None) => return HttpResponse::NotFound().finish(),
+                Err(error) => return internal_server_error_response(error.to_string()),
+            },
+        };
+        Some(receipt::Selection {
+            receipt: bamboo_domain::SessionInboxReceipt { id, generation },
+            created_at,
+        })
+    } else {
+        None
+    };
+    Box::pin(handle_execute_inner(
+        state,
+        chat.session_id.clone(),
+        web::Json(execution),
+        selected,
+        ExecuteOrigin::Chat(chat),
+    ))
+    .await
 }
 
 struct RestoredFreshAdmission {
@@ -226,10 +294,10 @@ async fn handle_execute_inner(
     session_id: String,
     req: web::Json<ExecuteRequest>,
     selected: Option<receipt::Selection>,
-    origin: ExecuteOrigin,
+    origin: ExecuteOrigin<'_>,
 ) -> HttpResponse {
     if req.resume_interrupted
-        && (!matches!(origin, ExecuteOrigin::Http)
+        && (!origin.is_http()
             || selected.is_some()
             || req.upstream_retry.is_some()
             || req.live_bootstrap_resume
@@ -381,7 +449,7 @@ async fn handle_reserved_execute(
     startup_guard: &mut crate::handlers::agent::events::ExecuteStartupGuard,
     admission_reservation: &mut Option<SessionExecutionReservation>,
     source: ExecuteAdmissionSource,
-    origin: ExecuteOrigin,
+    origin: ExecuteOrigin<'_>,
 ) -> HttpResponse {
     let (restored, interrupted_expected) = match source {
         ExecuteAdmissionSource::Ordinary => (None, None),
@@ -466,6 +534,7 @@ async fn handle_reserved_execute(
                 .collector()
                 .execute_sync_mismatch(reason.as_str(), chrono::Utc::now());
             return completed_response(
+                origin,
                 &session_id,
                 server_snapshot_to_sync_info(&snapshot, Some(reason)),
             );
@@ -787,7 +856,7 @@ async fn handle_reserved_execute(
             server_snapshot,
         } => {
             let sync_info = server_snapshot_to_sync_info(&server_snapshot, None);
-            already_running_response(&session_id, sync_info, None)
+            already_running_response(origin, &session_id, sync_info, None)
         }
 
         bamboo_engine::session_app::types::ExecutePreparationOutcome::NoPendingMessage {
@@ -875,6 +944,7 @@ async fn handle_reserved_execute(
                             == Some(run_id.as_str())
                     {
                         return already_running_response(
+                            origin,
                             &session_id,
                             build_sync_info_from_session(&latest),
                             Some(run_id.clone()),
@@ -919,6 +989,7 @@ async fn handle_reserved_execute(
                     return continuous_retry_resume_not_prepared(&session_id);
                 }
                 return completed_response(
+                    origin,
                     &session_id,
                     server_snapshot_to_sync_info(&latest_snapshot, None),
                 );
@@ -928,7 +999,7 @@ async fn handle_reserved_execute(
                 session_id
             );
             let sync_info = server_snapshot_to_sync_info(&server_snapshot, None);
-            completed_response(&session_id, sync_info)
+            completed_response(origin, &session_id, sync_info)
         }
 
         bamboo_engine::session_app::types::ExecutePreparationOutcome::SyncMismatch {
@@ -974,7 +1045,7 @@ async fn handle_reserved_execute(
                 .collector()
                 .execute_sync_mismatch(reason.as_str(), chrono::Utc::now());
             let sync_info = server_snapshot_to_sync_info(&server_snapshot, Some(reason));
-            completed_response(&session_id, sync_info)
+            completed_response(origin, &session_id, sync_info)
         }
 
         bamboo_engine::session_app::types::ExecutePreparationOutcome::ModelRequired => {

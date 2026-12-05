@@ -45,16 +45,9 @@ async fn actual_supervisor_work_tools_return_before_held_native_worker_finishes(
         }
         None
     });
-    post(&f.client, &f.base, "/chat", &json!({"session_id":DEFAULT_SUPERVISOR_SESSION_ID,"thread_id":"ticket-supervisor-tools-e2e",
+    let executed = post(&f.client, &f.base, "/chat", &json!({"session_id":DEFAULT_SUPERVISOR_SESSION_ID,"thread_id":"ticket-supervisor-tools-e2e",
         "message":"TICKET_SUPERVISOR_E2E create and start one Work then reply without waiting for the Worker.", "model":"ticket-model","provider":"openai",
         "model_ref":{"provider":"openai","model":"ticket-model"}})).await;
-    let executed = post(
-        &f.client,
-        &f.base,
-        &format!("/execute/{DEFAULT_SUPERVISOR_SESSION_ID}"),
-        &json!({}),
-    )
-    .await;
     assert_eq!(executed["status"], "started");
     let store = SessionStoreV2::new(f.data.clone()).await.unwrap();
     let root = tokio::time::timeout(Duration::from_secs(25), async {
@@ -110,16 +103,9 @@ async fn actual_supervisor_work_tools_return_before_held_native_worker_finishes(
         overview["data"]["needs_acceptance"], 0,
         "held Worker has not submitted"
     );
-    post(&f.client, &f.base, "/chat", &json!({"session_id":DEFAULT_SUPERVISOR_SESSION_ID,"thread_id":"ticket-supervisor-tools-e2e",
+    let next = post(&f.client, &f.base, "/chat", &json!({"session_id":DEFAULT_SUPERVISOR_SESSION_ID,"thread_id":"ticket-supervisor-tools-e2e",
         "message":"TICKET_SUPERVISOR_E2E keep working on my next message while that Worker is held.",
         "model":"ticket-model","provider":"openai"})).await;
-    let next = post(
-        &f.client,
-        &f.base,
-        &format!("/execute/{DEFAULT_SUPERVISOR_SESSION_ID}"),
-        &json!({}),
-    )
-    .await;
     assert_eq!(next["status"], "started");
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {

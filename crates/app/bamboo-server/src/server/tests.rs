@@ -30,6 +30,38 @@ use crate::{routes::configure_routes, AppState};
 use bamboo_config::TlsConfig;
 
 mod local_chat_delegation;
+mod single_chat;
+
+async fn serve_chat_host(
+    home: &std::path::Path,
+) -> (
+    web::Data<AppState>,
+    u16,
+    actix_web::dev::ServerHandle,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
+    let state = AppState::new(home.to_path_buf())
+        .await
+        .unwrap()
+        .into_http_data();
+    let (listener, port) = test_listener();
+    let server = build_h1_server(
+        {
+            let state = state.clone();
+            move || {
+                App::new()
+                    .app_data(state.clone())
+                    .configure(configure_routes)
+            }
+        },
+        vec![listener],
+        1,
+        None,
+    )
+    .unwrap();
+    let handle = server.handle();
+    (state, port, handle, tokio::spawn(server))
+}
 
 #[test]
 fn test_web_service_lifecycle() {

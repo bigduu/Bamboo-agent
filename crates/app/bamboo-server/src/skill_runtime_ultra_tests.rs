@@ -97,11 +97,10 @@ async fn reserve_root(
         request["thinking_mode"] = "ultra".into();
     }
     let (status, body) = http(state, "/api/v1/chat", request).await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let root = state.storage.load_session(id).await.unwrap().unwrap();
     assert!(registered_main(&root));
-    let (status, body) = http(state, &format!("/api/v1/execute/{id}"), json!({})).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["status"], "started", "{body}");
     tokio::time::timeout(
         std::time::Duration::from_secs(30),
         provider.entered.notified(),
@@ -207,7 +206,7 @@ async fn native_http_ultra_executes_the_selected_skill() {
     state.storage.save_session(&root).await.unwrap();
     let (status, receipt) = http(
         &state,
-        "/api/v1/chat",
+        "/__test/chat/admit",
         json!({
             "session_id":id,"message":"Use the selected Skill","workspace_path":home.path(),
             "workflow_selection":selection(&state,"native-proof").await,
@@ -233,7 +232,12 @@ async fn native_http_ultra_executes_the_selected_skill() {
     );
     assert!(provider.trace.lock().unwrap().requests.is_empty());
 
-    let (status, body) = http(&state, &format!("/api/v1/execute/{id}"), json!({})).await;
+    let (status, body) = http(
+        &state,
+        "/api/v1/chat",
+        json!({"action":"resume","session_id":id}),
+    )
+    .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert!(matches!(done(&state, id).await, AgentStatus::Completed));
     let trace = provider.trace.lock().unwrap();

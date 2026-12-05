@@ -279,13 +279,6 @@ impl LiveHost {
             "model_ref":{"provider":"openai","model":self.bridge.model},
             "in_reply_to":"untrusted-optional-reference"});
         let admitted = post(&self.client, &self.base, "/chat", &request).await;
-        post(
-            &self.client,
-            &self.base,
-            &format!("/execute/{DEFAULT_SUPERVISOR_SESSION_ID}"),
-            &json!({}),
-        )
-        .await;
         let store = SessionStoreV2::new(self.data.clone()).await.unwrap();
         let waited = tokio::time::timeout(Duration::from_secs(240), async {
             loop {

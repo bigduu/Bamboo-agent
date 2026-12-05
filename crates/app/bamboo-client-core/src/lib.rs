@@ -87,6 +87,8 @@ pub struct ChatRequest {
     /// provider/session default instead of inventing a client-side level.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution: Option<TurnOptions>,
 }
 
 /// An image attachment accepted by the chat endpoint used by the web composer.
@@ -119,6 +121,8 @@ pub struct ChatResponse {
     pub session_id: String,
     pub stream_url: String,
     pub status: String,
+    pub run_id: Option<String>,
+    pub start_error: Option<TurnStartError>,
 }
 
 #[cfg(test)]
@@ -140,6 +144,7 @@ mod chat_request_tests {
             model: Some("gpt-5".to_string()),
             provider: Some("openai".to_string()),
             reasoning_effort: Some(super::ReasoningEffort::High),
+            execution: None,
         })
         .unwrap();
         assert_eq!(value["project_id"], "project-client");
@@ -150,10 +155,10 @@ mod chat_request_tests {
     }
 }
 
-// ── Execute ──
+// ── Per-turn options ──
 
 #[derive(Serialize, Clone, Debug)]
-pub struct ExecuteRequest {
+pub struct TurnOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -163,12 +168,12 @@ pub struct ExecuteRequest {
 }
 
 #[cfg(test)]
-mod execute_request_tests {
-    use super::ExecuteRequest;
+mod turn_options_tests {
+    use super::TurnOptions;
 
     #[test]
-    fn execute_request_keeps_provider_paired_with_model() {
-        let value = serde_json::to_value(ExecuteRequest {
+    fn turn_options_keep_provider_paired_with_model() {
+        let value = serde_json::to_value(TurnOptions {
             model: Some("shared".to_string()),
             provider: Some("provider-b".to_string()),
             reasoning_effort: Some(super::ReasoningEffort::Xhigh),
@@ -181,10 +186,8 @@ mod execute_request_tests {
 }
 
 #[derive(Deserialize, Debug, Clone)]
-pub struct ExecuteResponse {
-    pub session_id: String,
-    pub status: String,
-    pub events_url: String,
+pub struct TurnStartError {
+    pub message: String,
 }
 
 // ── SSE events ──

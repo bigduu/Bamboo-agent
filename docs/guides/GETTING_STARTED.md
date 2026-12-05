@@ -174,7 +174,7 @@ and MCP.
 
 ### b) HTTP server + curl
 
-With the server running, create the session and subscribe in terminal A:
+With the server running, submit a message and observe the resulting turn.
 
 ```bash
 SID=$(curl -s http://127.0.0.1:9562/api/v1/chat \
@@ -186,19 +186,15 @@ printf 'Session: %s\n' "$SID"
 curl -iNfsS "http://127.0.0.1:9562/api/v1/events/$SID"
 ```
 
-Keep terminal A open. Wait for its HTTP 200 response headers, then copy the
-printed session ID into terminal B and start execution:
+Chat starts the turn and returns the session ID. A short reply can finish before
+the event subscription opens. Read the session's history for the complete reply.
 
 ```bash
-SID="<session-id printed in terminal A>"
-curl -fsS -X POST "http://127.0.0.1:9562/api/v1/execute/$SID" \
-  -H 'Content-Type: application/json' -d '{}'
+curl -fsS "http://127.0.0.1:9562/api/v1/sessions/$SID/history" | jq '.messages'
 ```
 
-`chat` admits the input. `execute` starts the agent loop and `events` streams
-the events. Subscribe before executing to receive the live response. See
-the [API reference](./API.md#create-chat-message) for the input receipt and
-transcript behavior.
+Per-turn options and startup receipts are described in the
+[API reference](./API.md#create-chat-message).
 
 ### c) In-process Rust SDK (no server)
 

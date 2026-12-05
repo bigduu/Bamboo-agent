@@ -463,6 +463,10 @@ async fn workflow_chat_rejects_scope_change_until_physical_drain() {
     let app = test::init_service(
         App::new()
             .app_data(fixture.state.clone())
+            .route(
+                "/__test/chat/admit",
+                web::post().to(crate::handlers::agent::chat::handler),
+            )
             .configure(crate::routes::configure_routes),
     )
     .await;
@@ -476,7 +480,7 @@ async fn workflow_chat_rejects_scope_change_until_physical_drain() {
     let plain = test::call_service(
         &app,
         test::TestRequest::post()
-            .uri("/api/v1/chat")
+            .uri("/__test/chat/admit")
             .set_json(json!({"session_id":fixture.session.id,"model":"test-model","message":"Same-scope follow-up"}))
             .to_request(),
     )
@@ -533,7 +537,7 @@ async fn workflow_chat_rejects_scope_change_until_physical_drain() {
     let response = test::call_service(
         &app,
         test::TestRequest::post()
-            .uri("/api/v1/chat")
+            .uri("/__test/chat/admit")
             .set_json(json!({"session_id":fixture.session.id,"model":"test-model","message":"Change after drain","workspace_path":fixture.next_workspace}))
             .to_request(),
     )

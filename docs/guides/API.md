@@ -186,7 +186,12 @@ No delete/prune/force operation or runtime-child GC is invoked by these endpoint
 POST /api/v1/chat
 ```
 
-Create a new chat session or add a message to an existing session.
+Submit a message to a new or existing session and start or join its run.
+
+Clients upgrading from `POST /api/v1/execute/{session_id}` or
+`POST /api/v1/sessions/{session_id}/execute` send the turn options in Chat's
+`execution` object. Both former POST routes have been removed. Upgrade the
+server and callers together.
 
 Supply an optional `Idempotency-Key` header when a client may retry after an
 ambiguous timeout. For 10 minutes, an equivalent retry returns the first
@@ -203,7 +208,8 @@ bounded; omitting the header preserves the normal behavior.
   "model": "claude-sonnet-4-6",
   "system_prompt": "You are a helpful assistant",
   "enhance_prompt": "Additional instructions",
-  "workspace_path": "/path/to/workspace"
+  "workspace_path": "/path/to/workspace",
+  "execution": {"skill_mode": "code", "no_human_approver": false}
 }
 ```
 
@@ -268,7 +274,7 @@ same `message_id` and a still-current expectation returns the existing receipt.
 An Inbox retry by `message_id` with a stale expectation returns the same `409`.
 The execution owner checks the expectation again before writing the queued
 input to the transcript. If the selection is stale, the owner discards that
-input and continues with any eligible siblings. Execute returns
+input and continues with any eligible siblings. Chat returns
 `409 root_chat_mode_conflict` with the discarded `message_id` and `ingress_seq`
 when the selected input is stale or the batch has no usable input. The discarded
 input adds no transcript message and reaches no provider request. Recompose
@@ -279,28 +285,49 @@ the turn, including interruptions and durable waits. A mode operation that
 would change that mode returns `409 root_chat_mode_pinned` with the input's
 `message_id`. The execution owner's terminal checkpoint releases the pin
 after confirmed Inbox admission and with no remaining wait. If startup fails
-after admission, retry Execute for that turn in its pinned mode.
+after admission, resume the existing session in its pinned mode.
 
-**Response:** `201 Created`
+A successful submission returns the session and stream URL. Actor execution
+reports `started`, `already_running`, `queued` or `completed`. Local JSONL
+execution reports `local_started`. A startup failure after admission returns
+`start_failed` with `start_error.message` and the original input receipt.
 
 ```json
 {
   "session_id": "uuid-string",
-  "stream_url": "/api/v1/events/session-id",
-  "status": "streaming"
+  "stream_url": "/api/v1/events/uuid-string",
+  "status": "started",
+  "run_id": "run-uuid",
+  "message_id": "message-uuid",
+  "ingress_seq": 1
 }
 ```
 
-For accepted native chat input, `message_id` and `ingress_seq` identify the
-admitted message and its inbox order. The serialized inbox envelope requires
-semantic content and has a 256 KiB limit. Attachments retain their original
-content. Once the consumer checkpoints and acknowledges the input, the server
-shows the message in history and emits `MessageAppended`. An active run may
-consume the input before the client calls `execute`.
+HTTP 200 with `status: "queued"` acknowledges a new input whose activation
+is owned in the background. It includes the stable `message_id` and can omit
+`run_id`. Follow this input with read-only
+`GET /api/v1/sessions/{id}/history?since_message_id={message_id}&require_cursor=true`.
+While the cursor is missing, this request returns HTTP 200 with
+`cursor_found: false`, `is_delta: false`, an empty `messages` array,
+`truncated: false` and `total_message_count: 0`. Once the cursor is visible,
+the existing delta response applies. A history reader that omits
+`require_cursor` keeps the full-snapshot fallback for an unknown cursor. Wait for a
+non-truncated delta from the same session with `is_delta: true`. Read assistant
+text following that cursor up to the next user message, including an image-only
+user message as a boundary. Tool-call progress can precede the reply. Use a
+deadline or cancellation for the wait. An `accepted` replay with a message ID can
+be observed with the same cursor. An `accepted` control response without an input
+ID acknowledges that control. Session-wide terminal events may belong
+to earlier work. A queued input is already admitted and requires no further
+POST. An explicit resume of an idle session can still return `completed`.
 
-For an idle session, connect to the returned SSE URL, then call
-`POST /api/v1/execute/{session_id}`. The [HTTP quickstart](./GETTING_STARTED.md#b-http-server--curl)
-shows the order.
+For native input, `message_id` and `ingress_seq` identify the admitted message
+and its inbox order. The serialized inbox envelope requires semantic content
+and has a 256 KiB limit. Attachments retain their original content. Once the
+consumer checkpoints and acknowledges the input, it becomes visible in history.
+Subscribe to `stream_url` after submission. A fast reply that completed before
+subscription can be read from session history. [HTTP quickstart](./GETTING_STARTED.md#b-http-server--curl)
+
 
 ---
 
@@ -392,43 +419,23 @@ no operation ID, so its terminal result cannot be proven here.
 
 ### Agent Execution
 
-#### Execute Agent
+#### Resume an Existing Session
+
+Use the same Chat endpoint to start pending work in an existing session without
+creating another message. Both message submissions and explicit resumes take
+an optional `execution` object and an optional `Idempotency-Key` header. An
+equivalent retry within the process's replay window returns the original result.
 
 ```http
-POST /api/v1/execute/{session_id}
+POST /api/v1/chat
+Content-Type: application/json
+
+{"action":"resume","session_id":"session-id","execution":{"model":"claude-sonnet-4-6"}}
 ```
 
-Start the agent execution loop for a session.
+The resume response contains `session_id`, `status`, `events_url`, and the
+`run_id` when one is assigned. An already settled session can return `completed`.
 
-`Idempotency-Key` has the same optional 10-minute replay contract as chat. An
-equivalent retry returns the original status, body, and `run_id` without
-starting another run. The canonical nested route
-`POST /api/v1/sessions/{session_id}/execute` shares the same receipt.
-
-**Path Parameters:**
-
-- `session_id` - Session identifier from `/api/v1/chat`
-
-**Request Body:**
-
-```json
-{
-  "model": "claude-sonnet-4-6"
-}
-```
-
-**Response:** `202 Accepted`
-
-```json
-{
-  "session_id": "session-id",
-  "status": "started",
-  "events_url": "/api/v1/events/session-id"
-}
-```
-
-The `model` field is an optional compatibility fallback. Send an empty JSON
-object to use the session's model or the server's configured default.
 
 ---
 
@@ -474,7 +481,7 @@ eventSource.onmessage = (event) => {
   const data = JSON.parse(event.data);
   console.log('Event:', data);
 
-  if (data.type === 'Complete' || data.type === 'Error') {
+  if (data.type === 'complete' || data.type === 'error') {
     eventSource.close();
   }
 };
@@ -962,32 +969,23 @@ curl -X POST http://localhost:9562/api/v1/chat \
   }'
 ```
 
-Response includes `session_id` and `stream_url`.
+The turn starts immediately. The response includes `session_id`, `stream_url`
+and the assigned `run_id` when available.
 
-### 2. Start Agent Execution
-
-```bash
-curl -X POST http://localhost:9562/api/v1/execute/{session_id} \
-  -H "Content-Type: application/json" \
-  -d '{"model": "claude-sonnet-4-6"}'
-```
-
-Response includes `events_url`.
-
-### 3. Subscribe to Events
+### 2. Subscribe to Events
 
 ```javascript
 const eventSource = new EventSource('/api/v1/events/{session_id}');
 eventSource.onmessage = (event) => {
   const data = JSON.parse(event.data);
   console.log(data);
-  if (data.type === 'Complete' || data.type === 'Error') {
+  if (data.type === 'complete' || data.type === 'error') {
     eventSource.close();
   }
 };
 ```
 
-### 4. Handle Interactive Questions (Optional)
+### 3. Handle Interactive Questions (Optional)
 
 If the agent asks a question:
 
@@ -1001,7 +999,7 @@ curl -X POST http://localhost:9562/api/v1/sessions/{session_id}/respond \
   -d '{"response": "Use async/await"}'
 ```
 
-### 5. Stop or Delete (Optional)
+### 4. Stop or Delete (Optional)
 
 ```bash
 # Stop execution
