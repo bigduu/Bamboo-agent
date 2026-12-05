@@ -301,8 +301,12 @@ execution reports `local_started`. A startup failure after admission returns
 HTTP 200 with `status: "queued"` acknowledges a new input whose activation
 is owned in the background. It includes the stable `message_id` and can omit
 `run_id`. Follow this input with read-only
-`GET /api/v1/sessions/{id}/history?since_message_id={message_id}`.
-An unknown cursor returns a full snapshot with `is_delta: false`. Wait for a
+`GET /api/v1/sessions/{id}/history?since_message_id={message_id}&require_cursor=true`.
+While the cursor is missing, this request returns HTTP 200 with
+`cursor_found: false`, `is_delta: false`, an empty `messages` array,
+`truncated: false` and `total_message_count: 0`. Once the cursor is visible,
+the existing delta response applies. A history reader that omits
+`require_cursor` keeps the full-snapshot fallback for an unknown cursor. Wait for a
 non-truncated delta from the same session with `is_delta: true`. Read assistant
 text following that cursor up to the next user message, including an image-only
 user message as a boundary. Tool-call progress can precede the reply. Use a

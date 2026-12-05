@@ -30,7 +30,8 @@ can return `completed` without a run ID.
 A `queued` receipt and an `accepted` input replay carry the admitted `message_id`. Its worker may take
 ownership before a run ID is available. Poll `replyTo` (Python `reply_to`, Go
 `ReplyTo`) with the session and message IDs until it returns text or your
-deadline expires. This read uses the exact input cursor, waits for a visible
+deadline expires. This read requests `require_cursor=true`, so a missing input returns an empty
+result without transferring older messages. Once the cursor exists, it checks for a visible
 assistant reply, and stops at the next user. A session-wide completion can
 describe an older input. Resubmitting the message would start another mutation.
 

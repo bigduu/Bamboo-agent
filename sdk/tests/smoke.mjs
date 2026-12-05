@@ -93,7 +93,7 @@ const queuedFixture = createServer(async (req, res) => {
   }
   const url = new URL(req.url, "http://localhost");
   const session = /^\/api\/v1\/sessions\/([^/]+)\/history$/.exec(url.pathname)?.[1];
-  if (req.method !== "GET" || !queuedReads.has(session) || url.searchParams.get("since_message_id") !== "input /🙂") {
+  if (req.method !== "GET" || !queuedReads.has(session) || url.searchParams.get("since_message_id") !== "input /🙂" || url.searchParams.get("require_cursor") !== "true") {
     res.writeHead(404).end();
     return;
   }
@@ -102,6 +102,7 @@ const queuedFixture = createServer(async (req, res) => {
   const assistant = content => ({role:"assistant", content});
   const successor = [{role:"user", content:""}, assistant("later answer")];
   const cases = [
+    { is_delta:false, cursor_found:false, total_message_count:0, messages:[] },
     { is_delta:false, messages:[assistant("earlier answer")] },
     { is_delta:true, messages:[{...assistant("progress"), phase:"commentary"}, {...assistant("calling"), tool_calls:[{}]}] },
     { is_delta:true, messages:successor },

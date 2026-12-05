@@ -30918,6 +30918,7 @@ mod question_tests {
         app.begin_chat_turn("queued".into(), 0);
         let server = tokio::spawn(async move {
             for payload in [
+                r#"{"session_id":"s1","cursor_found":false,"is_delta":false,"truncated":false,"total_message_count":0,"messages":[]}"#,
                 r#"{"session_id":"s1","is_delta":false,"messages":[{"id":"prior","role":"assistant","content":"older"}]}"#,
                 r#"{"session_id":"s1","is_delta":true,"messages":[{"id":"tool","role":"assistant","content":"working","tool_calls":[{"id":"tool","function":{"name":"run","arguments":"{}"}}]}]}"#,
                 r#"{"session_id":"s1","is_delta":true,"messages":[{"id":"answer","role":"assistant","content":"queued answer"},{"id":"later","role":"user","content":""},{"id":"other","role":"assistant","content":"successor answer"}]}"#,
@@ -30925,7 +30926,7 @@ mod question_tests {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 assert_eq!(
                     read_test_http_path(&mut socket).await,
-                    "/api/v1/history/s1?since_message_id=input-1"
+                    "/api/v1/history/s1?since_message_id=input-1&require_cursor=true"
                 );
                 respond_test_http(&mut socket, "application/json", payload).await;
                 if payload.contains("tool_calls") {
@@ -30967,7 +30968,7 @@ mod question_tests {
         let server = tokio::spawn(async move {
             for (path, body) in [
                 (
-                    "/api/v1/history/s1?since_message_id=input-1",
+                    "/api/v1/history/s1?since_message_id=input-1&require_cursor=true",
                     r#"{"session_id":"s1","is_delta":true,"messages":[{"role":"assistant","tool_calls":[{"id":"ask-this","function":{"name":"ask_user","arguments":"{}"}}]}]}"#,
                 ),
                 (
@@ -31034,7 +31035,7 @@ mod question_tests {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 assert_eq!(
                     read_test_http_path(&mut socket).await,
-                    "/api/v1/history/s1?since_message_id=input-1"
+                    "/api/v1/history/s1?since_message_id=input-1&require_cursor=true"
                 );
                 respond_test_http(&mut socket, "application/json", r#"{"session_id":"s1","is_delta":true,"messages":[{"id":"a","role":"assistant","content":"original receipt answer"}]}"#).await;
             });
@@ -32571,7 +32572,9 @@ mod question_tests {
                 let path = request.split_whitespace().nth(1).unwrap();
                 if path == "/api/v1/events/fast" {
                     respond_test_http(&mut socket, "text/event-stream", "data: {\"type\":\"complete\",\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\n").await;
-                } else if path == "/api/v1/history/fast?since_message_id=input-1" {
+                } else if path
+                    == "/api/v1/history/fast?since_message_id=input-1&require_cursor=true"
+                {
                     respond_test_http(&mut socket, "application/json", r#"{"session_id":"fast","is_delta":true,"messages":[{"id":"final","role":"assistant","content":"完整回复"},{"id":"other","role":"user","content":"later"},{"id":"next","role":"assistant","content":"other reply"}]}"#).await;
                     break;
                 } else {

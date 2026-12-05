@@ -120,7 +120,7 @@ class Smoke {
             var probe = new BambooClient(URI.create(fixtureUrl));
             var queued = probe.chat(Map.of("message", "java"));
             require(BambooClient.CHAT_QUEUED.equals(queued.path("status").asText()) && !queued.has("run_id"), "Queued response");
-            for (String expected : new String[]{null, null, null, null, "queued answer"}) {
+            for (String expected : new String[]{null, null, null, null, null, "queued answer"}) {
                 require(java.util.Objects.equals(expected, probe.replyTo(queued.path("session_id").asText(),
                         queued.path("message_id").asText())), "Queued input cursor boundary");
             }

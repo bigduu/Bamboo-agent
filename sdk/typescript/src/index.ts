@@ -215,7 +215,7 @@ export class BambooClient {
   /** Read the visible reply after an admitted input. Undefined means it is not visible yet. */
   async replyTo(id: string, inputId: string, options: RequestOptions = {}): Promise<string | undefined> {
     if (!inputId) throw new Error("A Bamboo input ID is required");
-    const query = new URLSearchParams({ since_message_id: inputId });
+    const query = new URLSearchParams({ since_message_id: inputId, require_cursor: "true" });
     const history = await this.#json<History>(`${sessionPath(id)}/history?${query}`, { signal: options.signal });
     if (history.session_id !== id || history.is_delta !== true || history.truncated) return;
     for (const message of history.messages) {

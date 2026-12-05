@@ -141,7 +141,8 @@ Use `submit --watch` to submit Chat, print its `execution_receipt`, then observe
 the session. A matching ExecutionStarted confirms live observation of a new run.
 A different ExecutionStarted ends observation with `session_generation_changed`.
 A queued Supervisor input or an accepted replay returns its message ID. With `--watch`, the CLI
-checks that input’s history cursor until an assistant reply appears or the
+checks that input’s history cursor with `require_cursor=true`. A missing cursor
+returns an empty response. The CLI watches until an assistant reply appears or the
 command deadline expires. It returns `stream_end=input_reply`. The
 `--include-output` flag controls whether the reply text is printed.
 A running Supervisor with an acknowledged run ID can emit session-scoped events immediately.

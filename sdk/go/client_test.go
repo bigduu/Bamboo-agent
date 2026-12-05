@@ -152,7 +152,7 @@ func TestQueuedReplyCursor(t *testing.T) {
 	if err != nil || queued.Status != ChatQueued || queued.RunID != "" {
 		t.Fatalf("queued = %#v, %v", queued, err)
 	}
-	for _, want := range []string{"", "", "", "", "queued answer"} {
+	for _, want := range []string{"", "", "", "", "", "queued answer"} {
 		if got, err := client.ReplyTo(ctx, queued.SessionID, queued.MessageID); err != nil || got != want {
 			t.Fatalf("queued reply = %q, %v; want %q", got, err, want)
 		}

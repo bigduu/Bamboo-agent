@@ -157,7 +157,7 @@ class BambooClient:
         """Read the visible reply after an admitted input, or None while pending."""
         if not input_id:
             raise ValueError("A Bamboo input ID is required")
-        result = self._json(_session_path(session_id) + "/history?since_message_id=" + quote(input_id, safe=""))
+        result = self._json(_session_path(session_id) + "/history?require_cursor=true&since_message_id=" + quote(input_id, safe=""))
         if result.get("session_id") != session_id or result.get("is_delta") is not True or result.get("truncated"):
             return None
         for message in result["messages"]:

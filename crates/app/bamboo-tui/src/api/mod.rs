@@ -846,19 +846,14 @@ impl BambooClient {
         text: &str,
         require_delta: bool,
     ) -> Result<Vec<HistoryMessage>> {
-        let query = match input {
-            Some(id) => ("since_message_id", id),
-            None => ("limit", "100"),
-        };
-        let history: HistoryResponse = self
+        let request = self
             .client
-            .get(self.url(&format!("/api/v1/history/{session_id}")))
-            .query(&[query])
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+            .get(self.url(&format!("/api/v1/history/{session_id}")));
+        let request = match input {
+            Some(id) => request.query(&[("since_message_id", id), ("require_cursor", "true")]),
+            None => request.query(&[("limit", "100")]),
+        };
+        let history: HistoryResponse = request.send().await?.error_for_status()?.json().await?;
         anyhow::ensure!(history.session_id == session_id, "History session mismatch");
         if require_delta && (!history.is_delta || history.truncated) {
             return Ok(Vec::new());

@@ -293,7 +293,7 @@ async function submit(c, o, ctx) {
 }
 async function inputHistory(c, sid, inputId, queued) {
   // An image-only successor User also ends this input's response.
-  const query = new URLSearchParams({ since_message_id: inputId });
+  const query = new URLSearchParams({ since_message_id: inputId, require_cursor: "true" });
   const { data } = await c.json(`/history/${encodeURIComponent(sid)}?${query}`, 'GET', undefined, undefined, false, MAX_STREAM);
   if (data.session_id !== sid || !Array.isArray(data.messages)) fail('input_history_unavailable');
   if (queued && data.is_delta === false) return { messages: [], hasReply: false };

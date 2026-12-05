@@ -90,7 +90,7 @@ public final class BambooClient {
     /** Read the visible reply to a submitted input. Returns null while it is pending. */
     public String replyTo(String sessionId, String inputId) throws IOException, InterruptedException {
         if (inputId == null || inputId.isEmpty()) throw new IllegalArgumentException("A Bamboo input ID is required");
-        String path = sessionPath(sessionId) + "/history?since_message_id=" + URLEncoder.encode(inputId, StandardCharsets.UTF_8);
+        String path = sessionPath(sessionId) + "/history?require_cursor=true&since_message_id=" + URLEncoder.encode(inputId, StandardCharsets.UTF_8);
         JsonNode result = json("GET", path, null, Map.of());
         if (!sessionId.equals(result.path("session_id").asText()) || !result.path("is_delta").asBoolean()
                 || result.path("truncated").asBoolean()) return null;

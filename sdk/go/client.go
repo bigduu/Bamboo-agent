@@ -169,7 +169,7 @@ func (c *Client) ReplyTo(ctx context.Context, sessionID, inputID string) (string
 		Truncated bool      `json:"truncated"`
 		Messages  []message `json:"messages"`
 	}
-	query := url.Values{"since_message_id": {inputID}}
+	query := url.Values{"since_message_id": {inputID}, "require_cursor": {"true"}}
 	result, err := requestJSON[history](ctx, c, http.MethodGet, path+"/history?"+query.Encode(), nil, nil)
 	if err != nil || result.SessionID != sessionID || !result.IsDelta || result.Truncated {
 		return "", err

@@ -211,7 +211,7 @@ test('Supervisor receipts without a live run read the submitted input without ob
       if (c.path === '/api/v1/chat') {
         json(res, { session_id: SUP, status, message_id: 'original', ingress_seq: 4 }); return true;
       }
-      if (c.path === `/api/v1/history/${SUP}?since_message_id=original`) {
+      if (c.path === `/api/v1/history/${SUP}?since_message_id=original&require_cursor=true`) {
         json(res, { session_id: SUP, is_delta: true, truncated: false, messages: [
           { id: 'a', role: 'assistant', content: 'original reply' },
           { id: 'next', role: 'user', content: '', content_parts: [{type:'image_url'}] },
@@ -236,16 +236,20 @@ test('queued Supervisor follows the input until its reply, including metadata-on
       if (c.path === '/api/v1/chat') {
         json(res, { status: 'queued', session_id: SUP, message_id: 'queued-input', ingress_seq: 5 }); return true;
       }
-      if (c.path === `/api/v1/history/${SUP}?since_message_id=queued-input`) {
+      if (c.path === `/api/v1/history/${SUP}?since_message_id=queued-input&require_cursor=true`) {
         reads++;
-        const messages = reads === 1 ? [{ role:'assistant', id:'previous', content:SECRET }] :
-          reads === 2 ? [{ role:'assistant', id:'comment', content:'progress', phase:'commentary' }, { role:'assistant', id:'tool', content:'working', tool_calls:[{}] }] :
+        if (reads === 1) {
+          json(res, { session_id: SUP, cursor_found: false, is_delta: false, truncated: false, total_message_count: 0, messages: [] });
+          return true;
+        }
+        const messages = reads === 2 ? [{ role:'assistant', id:'previous', content:SECRET }] :
+          reads === 3 ? [{ role:'assistant', id:'comment', content:'progress', phase:'commentary' }, { role:'assistant', id:'tool', content:'working', tool_calls:[{}] }] :
           [{ role:'assistant', id:'reply', content:'queued reply' }, { role:'user', id:'next', content:'' }, { role:'assistant', id:'other', content:SECRET }];
-        json(res, { session_id: SUP, is_delta: reads > 1, messages }); return true;
+        json(res, { session_id: SUP, is_delta: reads > 2, messages }); return true;
       }
     });
     const r = await cli(f, ['submit', '--supervisor', '--prompt-file', f.prompt, '--watch', ...(include ? ['--include-output'] : [])]);
-    assert.equal(r.code, 0, r.stdout); assert.equal(reads, 3);
+    assert.equal(r.code, 0, r.stdout); assert.equal(reads, 4);
     assert.equal(last(r).stream_end, 'input_reply'); assert.equal(last(r).run_id, undefined);
     if (include) assert.deepEqual(last(r).output.messages, [{ id:'reply', content:'queued reply' }]);
     else assert.equal(last(r).output, undefined);
@@ -313,7 +317,7 @@ test('late Supervisor subscription recovers only the visible input-scoped histor
         res.writeHead(200, { 'Content-Type': 'text/event-stream' });
         res.end(`data: {"type":"token","content":"${SECRET}"}\n\ndata: {"type":"complete"}\n\n`); return true;
       }
-      if (c.path === `/api/v1/history/${SUP}?since_message_id=bounded`) {
+      if (c.path === `/api/v1/history/${SUP}?since_message_id=bounded&require_cursor=true`) {
         json(res, { session_id: SUP, is_delta: delta, truncated, messages: [{ id: 'm', role: 'assistant', content: 'fast' }, { id: 'u', role: 'user', content: SECRET }, { id: 'su', role: 'assistant', content: SECRET }] }); return true;
       }
     });
