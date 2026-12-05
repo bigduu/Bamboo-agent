@@ -816,6 +816,8 @@ mod tests {
         .unwrap();
         let mut state = crate::runtime::runner::loop_execution::startup::LoopRunState {
             session_id: session.id.clone(),
+            started_at: std::time::Instant::now(),
+            final_reply_id: None,
             execution_id: "queued-gold-fixture-run".into(),
             current_inputs: None,
             model_name: "model".into(),
@@ -1432,6 +1434,8 @@ mod tests {
 
         let mut state = crate::runtime::runner::loop_execution::startup::LoopRunState {
             session_id: "session-gold-eval".to_string(),
+            started_at: std::time::Instant::now(),
+            final_reply_id: None,
             execution_id: "gold-eval-execution".to_string(),
             current_inputs: None,
             model_name: "model".to_string(),

@@ -2832,6 +2832,7 @@ async fn handle_no_tool_calls_with_native(
     cancel_token: &CancellationToken,
     goal_no_progress_limit: bool,
     deferred_usage: Option<&mut Option<TokenUsage>>,
+    final_reply_id: &mut Option<String>,
 ) -> Result<TurnOutcome, AgentError> {
     // The Gold judge reads the recent transcript, so when the goal loop is active
     // the assistant's final turn must be in the session BEFORE the gate runs
@@ -2899,6 +2900,9 @@ async fn handle_no_tool_calls_with_native(
         crate::runtime::counted_loop::TerminalDecision::Stop => {
             if let Some(message) = buffered_candidate.as_ref() {
                 publish_buffered_message(event_tx, message).await;
+            }
+            if !private_delivery {
+                *final_reply_id = Some(answer_id);
             }
             record_no_tool_calls_round_completed(
                 metrics_collector,
@@ -3161,6 +3165,7 @@ async fn handle_no_tool_calls_with_native(
     }
     if !private_delivery {
         record_root_final_message_candidate(session, config, &answer_id);
+        *final_reply_id = Some(answer_id);
     }
     let usage = to_event_token_usage(
         complete_usage.prompt_tokens,
@@ -3286,6 +3291,7 @@ async fn handle_no_tool_calls(
         &CancellationToken::new(),
         false,
         None,
+        &mut None,
     )
     .await
 }
@@ -3846,6 +3852,7 @@ pub(super) async fn run_pipeline(
     state: &mut LoopRunState,
 ) -> super::super::Result<bool> {
     state.terminal_usage_after_task = None;
+    state.final_reply_id = None;
     let mut delivery = DeliveryReplies::default();
     let result = boxed_pipeline_inner(
         session,
@@ -3868,10 +3875,10 @@ pub(super) async fn run_pipeline(
     } else {
         result
     };
-    let final_delivery = delivery.private_reply
-        && result.is_ok()
+    let completed = result.is_ok()
         && state.runtime_state.suspension.is_none()
         && !session.metadata.contains_key("runtime.suspend_reason");
+    let final_delivery = delivery.private_reply && completed;
     if let Some(mut reply) = delivery.into_message() {
         session.metadata.remove("responses.previous_response_id");
         if !final_delivery {
@@ -3880,10 +3887,23 @@ pub(super) async fn run_pipeline(
         session.add_message(reply.clone());
         if final_delivery {
             record_root_final_message_candidate(session, config, &reply.id);
+            state.final_reply_id = Some(reply.id.clone());
         }
         // The existing Host save publishes durable history. Until that fence
         // succeeds this reply uses the regular provisional message stream.
         publish_buffered_message(event_tx, &reply).await;
+    }
+
+    // The exact accepted reply can precede other messages added by hooks.
+    // Bind the accumulated execution counters to it before history is saved.
+    let final_reply_id = state.final_reply_id.take();
+    if let Some(reply_id) = final_reply_id.filter(|_| completed && !cancel_token.is_cancelled()) {
+        record_turn_stats(
+            session,
+            &reply_id,
+            state.started_at.elapsed(),
+            &state.runtime_state.round,
+        );
     }
 
     // This outer lifecycle fence deliberately catches every return from the
@@ -3902,6 +3922,32 @@ pub(super) async fn run_pipeline(
     abort_in_flight_evaluations(state, event_tx, reason).await;
     state.current_inputs = None;
     result
+}
+
+fn record_turn_stats(
+    session: &mut Session,
+    reply_id: &str,
+    elapsed: Duration,
+    round: &RoundRuntimeState,
+) {
+    let Some(reply) = session.messages.iter_mut().rev().find(|message| {
+        message.id == reply_id
+            && message.role == Role::Assistant
+            && message.phase == Some(bamboo_domain::MessagePhase::FinalAnswer)
+            && !message.content.trim().is_empty()
+    }) else {
+        return;
+    };
+    let metadata = reply.metadata.get_or_insert_with(|| serde_json::json!({}));
+    if let Some(metadata) = metadata.as_object_mut() {
+        metadata.insert(
+            "turn_stats".to_string(),
+            serde_json::json!({
+                "duration_ms": elapsed.as_millis() as u64,
+                "total_tokens": run_tokens_used(round),
+            }),
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4681,6 +4727,7 @@ async fn run_pipeline_inner(
                     publish_buffered_message(event_tx, &message).await;
                     session.add_message(message);
                     record_root_final_message_candidate(session, config, &answer_id);
+                    state.final_reply_id = Some(answer_id);
                 }
                 record_no_tool_calls_round_completed(
                     state.metrics_collector.as_ref(), &round_id, &state.session_id,
@@ -5089,6 +5136,7 @@ async fn run_pipeline_inner(
                         >= MAX_NO_TOOL_CALL_CONTINUATIONS - 1,
                     (delivery.pending() || (ordinary_root && state.task_context.is_some()))
                         .then_some(&mut state.terminal_usage_after_task),
+                    &mut state.final_reply_id,
                 )
                 .await
                 {
@@ -10024,6 +10072,8 @@ mod tests {
         };
         LoopRunState {
             session_id: session_id.to_string(),
+            started_at: std::time::Instant::now(),
+            final_reply_id: None,
             execution_id: "test-execution".to_string(),
             current_inputs: None,
             model_name: "model".to_string(),
@@ -11399,6 +11449,63 @@ mod tests {
                 ledger_agenda: false,
             },
             ..AgentLoopConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn pipeline_persists_completed_turn_stats_for_each_execution() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = bamboo_storage::SessionStoreV2::new(directory.path().into())
+            .await
+            .unwrap();
+        let session_id = "completed-turn-stats";
+        let mut session = Session::new(session_id, "model");
+        let tool_run: Arc<dyn LLMProvider> = Arc::new(BilledRetryProvider {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let text_run: Arc<dyn LLMProvider> = Arc::new(CanonicalUsageProvider {
+            prompt_tokens: 7,
+            completion_tokens: 2,
+            content: Some("follow-up answer"),
+        });
+
+        for (provider, prompt) in [(tool_run, "Run the tool"), (text_run, "Follow up")] {
+            session.add_message(Message::user(prompt));
+            let (tx, _rx) = tokio::sync::mpsc::channel(64);
+            let mut state = e2e_loop_state(session_id);
+            state.started_at -= Duration::from_secs(2);
+            super::run_pipeline(
+                &mut session,
+                &tx,
+                provider,
+                Arc::new(AlwaysOkExecutor),
+                &tokio_util::sync::CancellationToken::new(),
+                &mut canonical_usage_pipeline_config(),
+                &mut state,
+            )
+            .await
+            .unwrap();
+        }
+
+        storage.save_session(&session).await.unwrap();
+        let saved = storage.load_session(session_id).await.unwrap().unwrap();
+        assert!(saved
+            .messages
+            .iter()
+            .any(|message| message.role == bamboo_domain::Role::Tool));
+        let replies: Vec<_> = saved
+            .messages
+            .iter()
+            .filter_map(|message| Some((message, message.metadata.as_ref()?.get("turn_stats")?)))
+            .collect();
+        assert_eq!(replies.len(), 2);
+        for ((message, stats), (content, tokens)) in replies.into_iter().zip([
+            ("second billed attempt completed", 38),
+            ("follow-up answer", 9),
+        ]) {
+            assert_eq!(message.content, content);
+            assert_eq!(stats["total_tokens"].as_u64(), Some(tokens));
+            assert!(stats["duration_ms"].as_u64().unwrap() >= 2_000);
         }
     }
 
@@ -13967,6 +14074,8 @@ mod tests {
 
         let mut state = super::super::startup::LoopRunState {
             session_id: "session-task-eval".to_string(),
+            started_at: std::time::Instant::now(),
+            final_reply_id: None,
             execution_id: "task-eval-execution".to_string(),
             current_inputs: None,
             model_name: "model".to_string(),
