@@ -4,6 +4,7 @@ use bamboo_domain::{SessionMessageEnvelope, SupervisedRootOutcomeResult};
 pub(super) const INPUT: &str = "Verify the held background command and report its result.";
 const SNAPSHOT_FAILURE: &str = "Keep the failed command's output available.";
 const LIVE_OUTPUT: &str = "checking-build";
+const EARLY_OUTPUT: &str = "building-artifact";
 const FAILED_OUTPUT: &str = "build-step-failed";
 const COMMAND: &str = "start-managed-background-exec";
 const COMMAND_WAIT: &str = "wait-for-managed-background-exec";
@@ -62,14 +63,14 @@ pub(super) async fn stream(probe: &Probe, messages: &[Message]) -> Result<LLMStr
         let receipt: Value = serde_json::from_str(&receipt.content).unwrap();
         assert_eq!(receipt["status"], "wait_requested");
         let result: Value = serde_json::from_str(data["result"].as_str().unwrap()).unwrap();
-        assert_eq!(
-            result["output"],
-            if snapshot_failure {
-                FAILED_OUTPUT
-            } else {
-                OUTPUT
-            }
-        );
+        if snapshot_failure {
+            let output = result["output"].as_str().unwrap();
+            assert!(output.starts_with(EARLY_OUTPUT));
+            assert!(!output.contains(FAILED_OUTPUT));
+            assert!(result["output_omitted_bytes"].as_u64().unwrap() > 0);
+        } else {
+            assert_eq!(result["output"], OUTPUT);
+        }
         assert_eq!(receipt["session_id"], data["exec_session_id"]);
         if snapshot_failure {
             return Err(LLMError::RequestFailed(
@@ -114,7 +115,9 @@ pub(super) async fn stream(probe: &Probe, messages: &[Message]) -> Result<LLMStr
                 "Write",
                 json!({
                     "file_path": home.join("source-workspace").join(SCRIPT_NAME),
-                    "content": format!("printf {LIVE_OUTPUT}\n{wait}\nprintf {FAILED_OUTPUT} >&2\nexit 7\n"),
+                    "content": format!(
+                        "printf {LIVE_OUTPUT}\n{wait}\nprintf '{EARLY_OUTPUT}%9000s{FAILED_OUTPUT}' '' >&2\nexit 7\n"
+                    ),
                 }),
             )])
         } else {
@@ -283,8 +286,21 @@ pub(in crate::app_state) async fn exercise_exact_background_snapshot() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    // Pull the ordinary cursor to evict the registry capture. The saved
-    // terminal result must still be readable under the original Run.
+    let preview: Value =
+        test::call_and_read_body_json(&app, read(ROOT_A, &run, birth, local)).await;
+    let observation = &preview["observation"];
+    let output = observation["output"].as_str().unwrap();
+    assert!(output.ends_with(FAILED_OUTPUT));
+    assert!(!output.contains(EARLY_OUTPUT));
+    assert!(output.len() <= 8 * 1024);
+    assert_eq!(observation["status"], "failed");
+    assert_eq!(observation["exit_code"], 7);
+    assert_eq!(observation["output_truncated"], true);
+    assert!(observation["last_output_at"].is_string());
+    assert!(observation["finished_at"].is_string());
+
+    // Evict the capture through the ordinary cursor. The exact Run must
+    // still expose the same recent output and terminal diagnostics.
     let tools = bamboo_tools::BuiltinToolExecutor::new();
     let mut ctx = bamboo_agent_core::ToolCtx::none("snapshot-cursor-check");
     ctx.session_id = Some(Arc::from(ROOT_A));
@@ -298,16 +314,16 @@ pub(in crate::app_state) async fn exercise_exact_background_snapshot() {
     else {
         panic!("expected the ordinary terminal result");
     };
-    assert_eq!(
-        serde_json::from_str::<Value>(&result.result).unwrap()["output"],
-        FAILED_OUTPUT
-    );
+    let pulled: Value = serde_json::from_str(&result.result).unwrap();
+    assert!(pulled["output"].as_str().unwrap().starts_with(EARLY_OUTPUT));
+    assert!(pulled["output_omitted_bytes"].as_u64().unwrap() > 0);
+    assert!(bamboo_tools::tools::exec_command::observe_background_exec(
+        ROOT_A, birth, &run, &handle
+    )
+    .await
+    .is_none());
     let data: Value = test::call_and_read_body_json(&app, read(ROOT_A, &run, birth, local)).await;
-    let observation = &data["observation"];
-    assert_eq!(observation["status"], "failed");
-    assert_eq!(observation["exit_code"], 7);
-    assert_eq!(observation["output"], FAILED_OUTPUT);
-    assert!(observation["finished_at"].is_string());
+    assert_eq!(data["observation"], *observation);
     assert_eq!(data["invocation"]["command"], SCRIPT_COMMAND);
     assert_eq!(data["invocation"]["script"]["content"], recorded_script);
     f.state.shutdown().await;

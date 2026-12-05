@@ -1317,31 +1317,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lost_live_scope_rejects_reply_and_restart_expires_pending_request() {
-        use bamboo_server_tools::{ParentRequestReplyPort, ParentRequestReplyState};
+    async fn lost_live_scope_rejects_reply_and_keeps_request_pending() {
+        use bamboo_server_tools::ParentRequestReplyPort;
         let mut f = Fixture::new().await;
         f.reviewer.explicit_reply_window = Duration::from_secs(30);
-        let generation = f.body["permission_request"]["request_generation"]
-            .as_str()
-            .unwrap();
-        let short_scope = ChildApprovalScope::new(
-            "approval-parent",
-            "approval-child",
-            (
-                0,
-                "fixture-run",
-                1,
-                "fixture-reply",
-                chrono::Utc::now() + chrono::Duration::seconds(1),
-            ),
-            f.router.clone(),
-            tokio_util::sync::CancellationToken::new(),
-            Arc::new(std::sync::atomic::AtomicU64::new(1)),
-        );
-        f.scopes
-            .lock()
-            .unwrap()
-            .insert(generation.into(), short_scope);
         let mut review = Box::pin(f.scoped(&f.body));
         let envelope = tokio::select! {
             _ = &mut review => panic!("review finished before scope loss"),
@@ -1350,36 +1329,7 @@ mod tests {
         drop(review);
         f.reviewer.shutdown.cancel(); // Simulate process exit; its timer cannot settle the request.
         assert!(f.reviewer.live_reviews.lock().unwrap().is_empty());
-        assert!(f
-            .reviewer
-            .resolve(
-                "approval-parent",
-                envelope.id.as_str(),
-                ParentRequestOption::ApproveOnce
-            )
-            .await
-            .is_err());
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let cold = Arc::new(
-            bamboo_storage::SessionStoreV2::new(f.home.path().into())
-                .await
-                .unwrap(),
-        );
-        let report = super::super::parent_permission_reconcile::reconcile_startup(
-            &cold,
-            &f.reviewer.sessions,
-            &tokio_util::sync::CancellationToken::new(),
-        )
-        .await;
-        assert_eq!(report.denied, 1);
-        let parent = cold.load_session("approval-parent").await.unwrap().unwrap();
-        assert_eq!(
-            super::super::parent_permission_outcome::state(&parent, &envelope),
-            Ok(super::super::parent_permission_outcome::State::Terminal(
-                false
-            ))
-        );
-        let stale = f
+        let rejection = f
             .reviewer
             .resolve(
                 "approval-parent",
@@ -1387,9 +1337,31 @@ mod tests {
                 ParentRequestOption::ApproveOnce,
             )
             .await
-            .unwrap();
-        assert_eq!(stale.state, ParentRequestReplyState::AlreadyResolved);
-        assert_eq!(stale.decision, ParentRequestOption::Deny);
+            .unwrap_err();
+        assert_eq!(
+            rejection,
+            "ParentRequest has no current live Child approval scope"
+        );
+        let cold = Arc::new(
+            bamboo_storage::SessionStoreV2::new(f.home.path().into())
+                .await
+                .unwrap(),
+        );
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let report = super::super::parent_permission_reconcile::reconcile_startup(
+            &cold,
+            &f.reviewer.sessions,
+            &shutdown,
+        )
+        .await;
+        shutdown.cancel();
+        assert_eq!(report.errors, 0);
+        assert_eq!(report.denied, 0);
+        let parent = cold.load_session("approval-parent").await.unwrap().unwrap();
+        assert_eq!(
+            super::super::parent_permission_outcome::state(&parent, &envelope),
+            Ok(super::super::parent_permission_outcome::State::Pending)
+        );
     }
 
     #[tokio::test]

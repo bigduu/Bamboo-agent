@@ -6,7 +6,7 @@ use bamboo_domain::{
 };
 use bamboo_tools::tools::exec_command::{
     observe_background_exec, BackgroundCommandInvocation, BackgroundExecObservation,
-    BACKGROUND_COMMAND_INVOCATION_KEY,
+    BackgroundExecOutputPreview, BACKGROUND_COMMAND_INVOCATION_KEY,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -41,10 +41,9 @@ impl CommandStatus {
 struct Observation {
     status: CommandStatus,
     exit_code: Option<i32>,
-    output: String,
-    output_truncated: bool,
+    #[serde(flatten)]
+    preview: BackgroundExecOutputPreview,
     error: Option<String>,
-    last_output_at: Option<DateTime<Utc>>,
     finished_at: Option<DateTime<Utc>>,
 }
 
@@ -53,10 +52,8 @@ impl From<BackgroundExecObservation> for Observation {
         Self {
             status: CommandStatus::from_capture(value.status, value.exit_code),
             exit_code: value.exit_code,
-            output: value.output,
-            output_truncated: value.output_truncated,
+            preview: value.preview,
             error: value.error,
-            last_output_at: value.last_output_at,
             finished_at: None,
         }
     }
@@ -67,10 +64,12 @@ impl Observation {
         Self {
             status: CommandStatus::Unconfirmed,
             exit_code: None,
-            output: String::new(),
-            output_truncated: false,
+            preview: BackgroundExecOutputPreview {
+                output: String::new(),
+                output_truncated: false,
+                last_output_at: None,
+            },
             error: None,
-            last_output_at: None,
             finished_at: None,
         }
     }
@@ -127,10 +126,15 @@ fn retained_completion(
         Some(Observation {
             status,
             exit_code: result.exit_code,
-            output: result.output,
-            output_truncated: result.output_omitted_bytes > 0,
+            preview: data
+                .get("output_preview")
+                .and_then(|preview| BackgroundExecOutputPreview::deserialize(preview).ok())
+                .unwrap_or_else(|| BackgroundExecOutputPreview {
+                    output: result.output,
+                    output_truncated: result.output_omitted_bytes > 0,
+                    last_output_at: None,
+                }),
             error: result.error,
-            last_output_at: None,
             finished_at: Some(envelope.created_at),
         })
     })

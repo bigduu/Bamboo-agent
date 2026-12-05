@@ -80,6 +80,14 @@ impl Default for CapturedOutput {
 }
 
 impl CapturedOutput {
+    fn background_preview(&self) -> BackgroundExecOutputPreview {
+        BackgroundExecOutputPreview {
+            output: String::from_utf8_lossy(&self.preview).into_owned(),
+            output_truncated: self.preview_truncated,
+            last_output_at: self.last_output_time,
+        }
+    }
+
     fn reset_poll_advisory(&mut self) {
         self.consecutive_empty_polls = 0;
         self.pending_empty_poll = None;
@@ -565,15 +573,20 @@ pub fn exec_wait_target_is_ready(owner: &str, handle: &str) -> bool {
     })
 }
 
-/// Bounded observation of an explicitly handed-off command. Reading the preview
-/// does not advance the tool's ordinary output cursor.
+/// The bounded recent output shared by the live and retained observations.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct BackgroundExecOutputPreview {
+    pub output: String,
+    pub output_truncated: bool,
+    pub last_output_at: Option<DateTime<Utc>>,
+}
+
+/// Reading the preview does not advance the tool's ordinary output cursor.
 #[derive(Debug)]
 pub struct BackgroundExecObservation {
     pub status: &'static str,
     pub exit_code: Option<i32>,
-    pub last_output_at: Option<DateTime<Utc>>,
-    pub output: String,
-    pub output_truncated: bool,
+    pub preview: BackgroundExecOutputPreview,
     pub error: Option<String>,
 }
 
@@ -601,9 +614,7 @@ pub async fn observe_background_exec(
     Some(BackgroundExecObservation {
         status,
         exit_code,
-        last_output_at: output.last_output_time,
-        output: String::from_utf8_lossy(&output.preview).into_owned(),
-        output_truncated: output.preview_truncated,
+        preview: output.background_preview(),
         error: output.error.clone(),
     })
 }
@@ -624,6 +635,11 @@ impl BackgroundExecJob {
 
     pub fn session_id(&self) -> &str {
         self.shell.session_id.as_deref().expect("validated owner")
+    }
+
+    pub async fn output_preview(&self) -> BackgroundExecOutputPreview {
+        let state = self.shell.polled.as_ref().expect("validated exec capture");
+        state.output.lock().await.background_preview()
     }
 
     /// Check terminal containment cleanup without signaling or reading output.
