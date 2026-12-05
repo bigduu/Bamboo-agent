@@ -32,6 +32,7 @@ pub(super) fn is_first_chat(request: &ChatRequest) -> bool {
         && paced_loop::parse_chat_command(&request.message).is_none()
 }
 
+#[cfg(test)]
 pub(super) fn prepare(
     http: &HttpRequest,
     request: &ChatRequest,
@@ -42,11 +43,24 @@ pub(super) fn prepare(
 pub(crate) async fn recover_first_chat(
     state: web::Data<AppState>,
     http: HttpRequest,
-    request: web::Json<ChatRequest>,
+    request: web::Json<super::super::turn::Send>,
 ) -> HttpResponse {
+    let request = request.into_inner();
+    let options = request.execution;
+    let request = web::Json(request.input);
     let mut response = if is_first_chat(&request) {
-        match prepare(&http, &request) {
-            Ok(Some(prepared)) => execute(state, request, http, prepared, Action::Recover).await,
+        match super::super::turn::fingerprint(&http, &request, options.as_ref()) {
+            Ok(Some(prepared)) => {
+                execute(
+                    state,
+                    request,
+                    http,
+                    prepared,
+                    Action::Recover,
+                    super::super::turn::Delivery::AdmissionOnly,
+                )
+                .await
+            }
             Ok(None) => typed_error(
                 StatusCode::BAD_REQUEST,
                 "first_chat_key_required",
@@ -82,16 +96,34 @@ pub(super) async fn execute(
     http: HttpRequest,
     prepared: PreparedMutationIdempotency,
     action: Action,
+    delivery: super::super::turn::Delivery,
 ) -> HttpResponse {
     // The worker-local task owns the request and the durable claim even when
     // the caller drops its response future.
     let owned = actix_web::rt::spawn(async move {
         let cache = state.mutation_idempotency.clone();
-        cache
-            .execute_durable(&prepared, || {
-                execute_owned(state, request, http, &prepared, action)
-            })
-            .await
+        let key = prepared.clone();
+        let remember_run = action == Action::Admit
+            && matches!(delivery, super::super::turn::Delivery::Start { .. });
+        let operation = || async {
+            let activate_via_coordinator =
+                matches!(delivery, super::super::turn::Delivery::AdmissionOnly);
+            let response = execute_owned(
+                state.clone(),
+                request,
+                http,
+                &prepared,
+                action,
+                activate_via_coordinator,
+            )
+            .await;
+            delivery.finish(state, response).await
+        };
+        if remember_run {
+            cache.execute_successful(key, operation).await
+        } else {
+            cache.execute_durable(&key, operation).await
+        }
     });
     match owned.await {
         Ok(response) => response,
@@ -105,6 +137,7 @@ async fn execute_owned(
     http: HttpRequest,
     prepared: &PreparedMutationIdempotency,
     action: Action,
+    activate_via_coordinator: bool,
 ) -> HttpResponse {
     let store = &state.session_create_operations;
     let key = &prepared.key_digest;
@@ -183,6 +216,7 @@ async fn execute_owned(
                     id: admission.input_id.clone(),
                     generation,
                 },
+                true,
             );
         }
         StoredOperationStatus::Failed => {
@@ -214,7 +248,7 @@ async fn execute_owned(
         .probe_root_session_from_disk(&operation.session_id)
         .await
     {
-        Ok(Some(_)) => return reconcile_committed(&state, &mut operation, action).await,
+        Ok(Some(_)) => return reconcile_committed(&state, &mut operation, action, true).await,
         Ok(None) if admission.input_digest.is_some() => {
             return unconfirmed("the Session disappeared after its input was prepared");
         }
@@ -228,6 +262,7 @@ async fn execute_owned(
         &http,
         operation.session_id.clone(),
         Some(&mut operation),
+        activate_via_coordinator,
     )
     .await;
     let status = response.status();
@@ -238,7 +273,7 @@ async fn execute_owned(
                 .as_ref()
                 .is_some_and(|chat| chat.input_digest.is_some()))
     {
-        return reconcile_committed(&state, &mut operation, action).await;
+        return reconcile_committed(&state, &mut operation, action, false).await;
     }
     if status.is_client_error() {
         operation.mark_failed(StoredOperationError {
@@ -281,9 +316,10 @@ async fn reconcile_committed(
     state: &AppState,
     operation: &mut SessionCreateOperationRecord,
     action: Action,
+    replay: bool,
 ) -> HttpResponse {
     match complete(state, operation).await {
-        Ok(receipt) => committed_response(action, &operation.session_id, &receipt),
+        Ok(receipt) => committed_response(action, &operation.session_id, &receipt, replay),
         Err(response) => *response,
     }
 }
@@ -324,9 +360,19 @@ fn committed_response(
     action: Action,
     session_id: &str,
     receipt: &SessionInboxReceipt,
+    replay: bool,
 ) -> HttpResponse {
     match action {
-        Action::Admit => created_chat_response(session_id.into(), Some(receipt)),
+        Action::Admit => {
+            let mut response = created_chat_response(session_id.into(), Some(receipt));
+            if let Some(admission) = response
+                .extensions_mut()
+                .get_mut::<super::super::turn::Admission>()
+            {
+                admission.replay = replay;
+            }
+            response
+        }
         Action::Recover => HttpResponse::Ok().json(serde_json::json!({
             "status": "committed",
             "session_id": session_id,

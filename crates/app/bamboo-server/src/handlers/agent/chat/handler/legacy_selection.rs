@@ -487,6 +487,7 @@ pub(super) async fn commit_selected_input(
     workflow_changed: bool,
     queued_input: Option<bamboo_domain::SessionMessageEnvelope>,
     queued: bool,
+    activate_via_coordinator: bool,
     mode: Option<bamboo_domain::RootChatModePrecondition>,
     persistence_guard: bamboo_storage::session_merge::SessionLockGuard,
     workflow_commit_guard: Option<
@@ -565,6 +566,11 @@ pub(super) async fn commit_selected_input(
         drop(_workflow_commit_guard);
         drop(_persistence_guard);
         if let Some(admission) = admission {
+            // A Chat submission starts the turn with its own options and receipt.
+            // An admission-only producer still schedules through the coordinator.
+            if !activate_via_coordinator {
+                return Ok(receipt);
+            }
             if let Err(error) = commit_state
                 .session_messenger
                 .activate_prepared(&admission)

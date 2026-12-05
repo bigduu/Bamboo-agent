@@ -1,0 +1,193 @@
+use super::*;
+use actix_web::HttpServer;
+use std::sync::Mutex;
+
+const FIRST: &str = "Single chat first turn";
+const FOLLOW: &str = "Single chat follow-up";
+
+async fn model(body: web::Json<Value>, calls: web::Data<Mutex<Vec<String>>>) -> HttpResponse {
+    let contents = body["messages"].as_array().unwrap();
+    let latest = contents.iter().rev().find(|v| v["role"] == "user").unwrap();
+    let prompt = latest["content"].as_str().unwrap_or_default();
+    if [FIRST, FOLLOW].contains(&prompt) {
+        if prompt == FOLLOW {
+            assert!(contents
+                .iter()
+                .any(|v| v["role"] == "assistant" && v["content"] == "answer to first"));
+        }
+        calls.lock().unwrap().push(prompt.into());
+    }
+    let text = if prompt == FIRST {
+        "answer to first"
+    } else {
+        "answer to follow-up"
+    };
+    let frame = json!({"id":"fixture","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"content":text}}]});
+    HttpResponse::Ok()
+        .content_type("text/event-stream")
+        .body(format!("data: {frame}\n\ndata: [DONE]\n\n"))
+}
+
+async fn wait_for_reply(http: &reqwest::Client, api: &str, id: &str, expected: &str) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let history: Value = http
+                .get(format!("{api}/sessions/{id}/history?limit=6"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if history["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["role"] == "assistant" && m["content"] == expected)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("one Chat POST completes the model turn");
+}
+
+#[actix_web::test]
+async fn single_chat_starts_actor_and_replays_only_the_original_input() {
+    let calls = web::Data::new(Mutex::new(Vec::<String>::new()));
+    let (listener, upstream) = test_listener();
+    let log = calls.clone();
+    let provider = HttpServer::new(move || {
+        App::new()
+            .app_data(log.clone())
+            .route("/v1/chat/completions", web::post().to(model))
+    })
+    .workers(1)
+    .disable_signals()
+    .listen(listener)
+    .unwrap()
+    .run();
+    let provider_handle = provider.handle();
+    let provider_task = tokio::spawn(provider);
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("config.json"), json!({
+        "provider":"openai","default_provider_instance":"openai",
+        "provider_instances":{"openai":{"provider_type":"openai","enabled":true,"api_key":"fixture",
+            "base_url":format!("http://127.0.0.1:{upstream}/v1"),"model":"gpt-4.1-mini","runtime_models":["gpt-4.1-mini"]}},
+        "defaults":{"chat":{"provider":"openai","model":"gpt-4.1-mini"}},
+        "features":{"provider_model_ref":true,"chat_ultra_by_default":false}
+    }).to_string()).unwrap();
+    let (_state, port, handle, host) = serve_chat_host(home.path()).await;
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+    let api = format!("http://127.0.0.1:{port}/api/v1");
+    let chat = format!("{api}/chat");
+    let first = json!({"message":FIRST,"model_ref":{"provider":"openai","model":"gpt-4.1-mini"},
+        "thinking_mode":"standard","execution":{"run_budget":{"max_tool_calls":3}}});
+    let post = || {
+        http.post(&chat)
+            .header("Idempotency-Key", "single-chat-first")
+            .json(&first)
+            .send()
+    };
+    let (one, two) = tokio::join!(post(), post());
+    let one: Value = one
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let two: Value = two
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(one["session_id"], two["session_id"], "{one} {two}");
+    assert_eq!(
+        one, two,
+        "both simultaneous calls return the same run receipt"
+    );
+    assert!(
+        one["run_id"].is_string() || two["run_id"].is_string(),
+        "{one} {two}"
+    );
+    let id = one["session_id"].as_str().unwrap();
+    wait_for_reply(&http, &api, id, "answer to first").await;
+    let changed = http.post(&chat).header("Idempotency-Key","single-chat-first")
+        .json(&json!({"execution":{"no_human_approver":true},"message":FIRST,"model_ref":first["model_ref"],"thinking_mode":"standard"}))
+        .send().await.unwrap();
+    assert_eq!(changed.status(), reqwest::StatusCode::CONFLICT);
+    let follow: Value = http
+        .post(&chat)
+        .json(&json!({"session_id":id,"message":FOLLOW}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(follow["status"], "started", "{follow}");
+    wait_for_reply(&http, &api, id, "answer to follow-up").await;
+    for path in [
+        format!("{api}/execute/{id}"),
+        format!("{api}/sessions/{id}/execute"),
+    ] {
+        let old = http.post(path).json(&json!({})).send().await.unwrap();
+        assert!(
+            matches!(old.status().as_u16(), 404 | 405),
+            "retired POST returned {}",
+            old.status()
+        );
+    }
+    let resume: Value = http
+        .post(&chat)
+        .json(&json!({"action":"resume","session_id":id}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resume["status"], "completed", "{resume}");
+    assert!(http
+        .post(&chat)
+        .json(&json!({"action":"resume","session_id":id,"message":"unexpected"}))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .is_client_error());
+    stop_server(handle, host).await;
+    let (_, port, handle, host) = serve_chat_host(home.path()).await;
+    let replay: Value = http
+        .post(format!("http://127.0.0.1:{port}/api/v1/chat"))
+        .header("Idempotency-Key", "single-chat-first")
+        .json(&first)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(replay["status"], "accepted", "{replay}");
+    assert_eq!(replay["message_id"], one["message_id"]);
+    assert_eq!(*calls.lock().unwrap(), [FIRST, FOLLOW]);
+    stop_server(handle, host).await;
+    stop_server(provider_handle, provider_task).await;
+}

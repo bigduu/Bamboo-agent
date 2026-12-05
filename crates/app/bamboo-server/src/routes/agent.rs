@@ -237,7 +237,7 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
             "/browser/sessions/{session_id}/screenshot",
             web::get().to(agent::browser::screenshot),
         )
-        .route("/chat", web::post().to(agent::chat::handler))
+        .route("/chat", web::post().to(agent::chat::submit))
         .route(
             "/chat/recover",
             web::post().to(agent::chat::recover_first_chat),
@@ -577,10 +577,6 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
             web::get().to(agent::execute::retry_waiting_handler),
         )
         .route(
-            "/sessions/{session_id}/execute",
-            web::post().to(agent::execute::handler),
-        )
-        .route(
             "/sessions/{session_id}/events",
             web::get().to(agent::events::handler),
         )
@@ -636,10 +632,6 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
         .route(
             "/execute/{session_id}/retry",
             web::get().to(agent::execute::retry_waiting_handler),
-        )
-        .route(
-            "/execute/{session_id}",
-            web::post().to(agent::execute::handler),
         )
         .route(
             "/events/{session_id}",

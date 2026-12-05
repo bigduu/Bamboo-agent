@@ -1,4 +1,5 @@
-use actix_web::HttpResponse;
+use super::ExecuteOrigin;
+use actix_web::{http::StatusCode, HttpResponse};
 
 use super::super::{ExecuteResponse, ExecuteSyncInfo};
 
@@ -14,39 +15,67 @@ pub(super) fn internal_server_error_response(message: impl Into<String>) -> Http
     }))
 }
 
-pub(super) fn completed_response(session_id: &str, sync: ExecuteSyncInfo) -> HttpResponse {
-    HttpResponse::Ok().json(execute_response_payload(
-        session_id,
-        "completed",
-        Some(sync),
-        None,
-    ))
+pub(super) fn completed_response(
+    origin: ExecuteOrigin<'_>,
+    session_id: &str,
+    sync: ExecuteSyncInfo,
+) -> HttpResponse {
+    reply(
+        origin,
+        StatusCode::OK,
+        execute_response_payload(session_id, "completed", Some(sync), None),
+    )
 }
 
 pub(super) fn already_running_response(
+    origin: ExecuteOrigin<'_>,
     session_id: &str,
     sync: ExecuteSyncInfo,
     run_id: Option<String>,
 ) -> HttpResponse {
-    HttpResponse::Ok().json(execute_response_payload(
-        session_id,
-        "already_running",
-        Some(sync),
-        run_id,
-    ))
+    reply(
+        origin,
+        StatusCode::OK,
+        execute_response_payload(session_id, "already_running", Some(sync), run_id),
+    )
 }
 
 pub(super) fn started_response(
+    origin: ExecuteOrigin<'_>,
     session_id: &str,
     sync: ExecuteSyncInfo,
     run_id: String,
 ) -> HttpResponse {
-    HttpResponse::Accepted().json(execute_response_payload(
-        session_id,
-        "started",
-        Some(sync),
-        Some(run_id),
-    ))
+    reply(
+        origin,
+        StatusCode::ACCEPTED,
+        execute_response_payload(session_id, "started", Some(sync), Some(run_id)),
+    )
+}
+
+fn reply(origin: ExecuteOrigin<'_>, status: StatusCode, run: ExecuteResponse) -> HttpResponse {
+    #[derive(serde::Serialize)]
+    struct Submitted<'a> {
+        #[serde(flatten)]
+        run: &'a ExecuteResponse,
+        stream_url: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        message_id: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ingress_seq: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        goal_command: Option<&'a crate::handlers::agent::chat::GoalCommandResponse>,
+    }
+    match origin {
+        ExecuteOrigin::Chat(chat) => HttpResponse::build(status).json(Submitted {
+            run: &run,
+            stream_url: &chat.stream_url,
+            message_id: chat.message_id.as_deref(),
+            ingress_seq: chat.ingress_seq,
+            goal_command: chat.goal_command.as_ref(),
+        }),
+        _ => HttpResponse::build(status).json(run),
+    }
 }
 
 pub(super) fn execute_response_payload(

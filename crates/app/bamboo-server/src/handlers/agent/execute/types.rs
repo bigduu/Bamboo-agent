@@ -105,7 +105,7 @@ pub struct ExecuteResponse {
 ///   "model": "claude-3-opus"
 /// }
 /// ```
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct ExecuteRequest {
     /// Optional model compatibility fallback for execution.
     #[serde(default)]
@@ -158,6 +158,33 @@ pub struct ExecuteRequest {
     /// Resume the previous interrupted run from its saved context.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub resume_interrupted: bool,
+}
+
+impl ExecuteRequest {
+    pub(crate) fn allows_local_chat(&self, input: &super::super::chat::ChatRequest) -> bool {
+        self.skill_mode.is_none()
+            && self.client_sync.is_none()
+            && !self.no_human_approver
+            && self.run_budget.is_none()
+            && self.upstream_retry.is_none()
+            // Live bootstrap offers apply only when negotiation selects the Actor.
+            && !self.resume_interrupted
+            && self
+                .model
+                .as_ref()
+                .is_none_or(|v| input.model.as_ref() == Some(v))
+            && self
+                .provider
+                .as_ref()
+                .is_none_or(|v| input.provider.as_ref() == Some(v))
+            && self
+                .model_ref
+                .as_ref()
+                .is_none_or(|v| input.model_ref.as_ref() == Some(v))
+            && self
+                .reasoning_effort
+                .is_none_or(|v| input.reasoning_effort == Some(v))
+    }
 }
 
 #[cfg(test)]

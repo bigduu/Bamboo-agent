@@ -184,7 +184,7 @@ async function mockHost(t, mode, options = {}) {
       authorityConflict = false;
       return send(409, { error: { code: options.otherAuthorityConflict ? 'session_execution_conflict' : 'session_authority_unavailable' } });
     }
-    if (req.url === '/api/v1/bootstrap') return send(200, { server: { product: 'bamboo' }, api: { name: 'bamboo.agent' }, capabilities: ['http.native_receipt_run.v1'] });
+    if (req.url === '/api/v1/bootstrap') return send(200, { server: { product: 'bamboo' }, api: { name: 'bamboo.agent' }, capabilities: ['http.single_chat_turn.v1'] });
     if (req.url === '/api/v1/sessions') return send(200, { sessions: [...sessions.values()] });
     if (req.url === '/api/v1/supervisor/default/scope') return send(200, scope);
     if (req.url === '/api/v1/tickets/scope') return send(200, {
@@ -204,16 +204,19 @@ async function mockHost(t, mode, options = {}) {
         }
         return send(403, { code: 'scope_denied', error: { message: options.wrongDenial ? 'unrelated access error' : 'Supervisor orchestration authority required' } });
       }
-      sessions.get(body.session_id).message_count++; return send(201, { session_id: body.session_id });
+      const s = sessions.get(body.session_id);
+      s.message_count++;
+      s.is_running = true;
+      send(202, { status: 'started', session_id: s.id, run_id: 'synthetic-run', message_id: randomUUID(), ingress_seq: s.message_count });
+      (s.id === sup.id ? driveSupervisor() : driveOrdinary()).catch(e => {
+        errors.push(e); Object.assign(s, { is_running: false, last_run_status: 'failed' });
+      });
+      return;
     }
-    const match = /^\/api\/v1\/sessions\/([^/]+)(\/history|\/execute)?$/.exec(req.url);
+    const match = /^\/api\/v1\/sessions\/([^/]+)(\/history)?$/.exec(req.url);
     if (match && sessions.has(match[1])) {
       const s = sessions.get(match[1]);
       if (match[2] === '/history') return send(200, { messages: histories.get(s.id), truncated: false });
-      if (match[2] === '/execute') {
-        s.is_running = true; send(202, { status: 'started', session_id: s.id, run_id: 'synthetic-run' });
-        (s.id === sup.id ? driveSupervisor() : driveOrdinary()).catch(e => { errors.push(e); Object.assign(s, { is_running: false, last_run_status: 'failed' }); }); return;
-      }
       return send(200, { session: s });
     }
     send(404, {});
@@ -230,7 +233,8 @@ test('FRAMEWORK HTTP: both modes create one Root, replay one input, share Child 
   assert.deepEqual(a.errors, []); assert.deepEqual(b.errors, []);
   for (const f of [a, b]) {
     assert.equal([...f.sessions.values()].filter(s => s.kind === 'root').length, 3);
-    assert.ok(f.calls.every(c => c.method === 'GET' || c.url === '/api/v1/chat' || c.url.endsWith('/execute')));
+    assert.ok(f.calls.every(c => c.method === 'GET' || c.url === '/api/v1/chat'));
+    assert.equal(f.calls.filter(c => c.method === 'POST').length, f === a ? 3 : 2);
   }
 });
 test('FRAMEWORK HTTP: plain Standard 403 is a regression rather than a successful Work refusal', { timeout: 10000 }, async t => {

@@ -85,37 +85,6 @@ async fn mock_model(body: web::Json<Value>, upstream: web::Data<Upstream>) -> Ht
         .streaming(frames)
 }
 
-async fn serve(
-    home: &std::path::Path,
-) -> (
-    web::Data<AppState>,
-    u16,
-    actix_web::dev::ServerHandle,
-    tokio::task::JoinHandle<std::io::Result<()>>,
-) {
-    let state = AppState::new(home.to_path_buf())
-        .await
-        .unwrap()
-        .into_http_data();
-    let (listener, port) = test_listener();
-    let server = build_h1_server(
-        {
-            let state = state.clone();
-            move || {
-                App::new()
-                    .app_data(state.clone())
-                    .configure(configure_routes)
-            }
-        },
-        vec![listener],
-        1,
-        None,
-    )
-    .unwrap();
-    let handle = server.handle();
-    (state, port, handle, tokio::spawn(server))
-}
-
 fn records(home: &std::path::Path, id: &str) -> Vec<Value> {
     std::fs::read_to_string(home.join("local-chats").join(format!("{id}.jsonl")))
         .unwrap()
@@ -164,7 +133,7 @@ async fn local_chat_writes_back_one_actor_result_and_reopens_without_dispatching
     )
     .unwrap();
 
-    let (state, port, handle, join) = serve(home.path()).await;
+    let (state, port, handle, join) = serve_chat_host(home.path()).await;
     let http = reqwest::Client::builder()
         .no_proxy()
         .timeout(WAIT)
@@ -317,7 +286,7 @@ async fn local_chat_writes_back_one_actor_result_and_reopens_without_dispatching
     .await
     .expect("the first host released the journal");
 
-    let (state, port, handle, join) = serve(home.path()).await;
+    let (state, port, handle, join) = serve_chat_host(home.path()).await;
     state.config.write().await.tools.disabled = vec!["default::SubAgent".into()];
     tokio::time::timeout(WAIT, async {
         loop {
@@ -561,7 +530,7 @@ async fn local_chat_settles_recovered_delegation_without_the_saved_model() {
     writer.append(&intent).unwrap();
     drop(writer);
 
-    let (state, port, handle, join) = serve(home.path()).await;
+    let (state, port, handle, join) = serve_chat_host(home.path()).await;
     let http = reqwest::Client::builder()
         .no_proxy()
         .timeout(WAIT)

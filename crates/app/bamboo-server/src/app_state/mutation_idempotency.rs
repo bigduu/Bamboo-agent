@@ -1,6 +1,6 @@
 //! Process-local idempotency for short-lived mutating HTTP requests.
 //!
-//! `POST /chat` and `POST /execute` have durable side effects but return small,
+//! Chat submissions and continuations have durable side effects but return small,
 //! self-contained JSON responses. A client can therefore safely retry an
 //! ambiguous request when it supplies an `Idempotency-Key`: the first request
 //! owns the key, concurrent duplicates wait for it, and completed responses
@@ -29,6 +29,13 @@ const DEFAULT_TTL: Duration = Duration::from_secs(10 * 60);
 const DEFAULT_CAPACITY: usize = 1_024;
 const MAX_CACHED_RESPONSE_BYTES: usize = 256 * 1_024;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplayPolicy {
+    Cached,
+    RevalidateOk,
+    SuccessfulOnly,
+}
+
 #[derive(Clone)]
 pub(crate) struct PreparedMutationIdempotency {
     pub(crate) key_digest: String,
@@ -52,12 +59,28 @@ pub(crate) fn prepare<T: Serialize + ?Sized>(
     target: &str,
     payload: &T,
 ) -> ResponseResult<Option<PreparedMutationIdempotency>> {
-    let Some(value) = request.headers().get(IDEMPOTENCY_KEY_HEADER) else {
+    prepare_with_fallback(request, scope, target, payload, None)
+}
+
+pub(crate) fn prepare_with_fallback<T: Serialize + ?Sized>(
+    request: &HttpRequest,
+    scope: &str,
+    target: &str,
+    payload: &T,
+    fallback: Option<&str>,
+) -> ResponseResult<Option<PreparedMutationIdempotency>> {
+    let explicit = request
+        .headers()
+        .get(IDEMPOTENCY_KEY_HEADER)
+        .map(|value| {
+            value.to_str().map_err(|_| {
+                invalid_key_response("Idempotency-Key must contain only visible ASCII characters")
+            })
+        })
+        .transpose()?;
+    let Some(raw_key) = explicit.or(fallback) else {
         return Ok(None);
     };
-    let raw_key = value.to_str().map_err(|_| {
-        invalid_key_response("Idempotency-Key must contain only visible ASCII characters")
-    })?;
     validate_key(raw_key).map_err(invalid_key_response)?;
 
     // Domain-separate mutation families while retaining the existing key
@@ -264,7 +287,8 @@ impl MutationIdempotencyStore {
         F: FnOnce() -> Fut,
         Fut: Future<Output = HttpResponse>,
     {
-        self.execute_with_policy(prepared, operation, false).await
+        self.execute_with_policy(prepared, operation, ReplayPolicy::Cached)
+            .await
     }
 
     /// Preserve key/fingerprint conflict handling while rechecking a
@@ -278,14 +302,30 @@ impl MutationIdempotencyStore {
         F: FnOnce() -> Fut,
         Fut: Future<Output = HttpResponse>,
     {
-        self.execute_with_policy(prepared, operation, true).await
+        self.execute_with_policy(prepared, operation, ReplayPolicy::RevalidateOk)
+            .await
+    }
+
+    /// Remember a finished first-turn receipt. An indeterminate durable
+    /// admission must be inspected again when the caller retries.
+    pub(crate) async fn execute_successful<F, Fut>(
+        self: &Arc<Self>,
+        prepared: PreparedMutationIdempotency,
+        operation: F,
+    ) -> HttpResponse
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = HttpResponse>,
+    {
+        self.execute_with_policy(prepared, operation, ReplayPolicy::SuccessfulOnly)
+            .await
     }
 
     async fn execute_with_policy<F, Fut>(
         self: &Arc<Self>,
         prepared: PreparedMutationIdempotency,
         operation: F,
-        revalidate: bool,
+        policy: ReplayPolicy,
     ) -> HttpResponse
     where
         F: FnOnce() -> Fut,
@@ -302,7 +342,7 @@ impl MutationIdempotencyStore {
                 }
                 // A prior refusal or unknown result must not authorize a
                 // later offer merely because the same key was retried.
-                if !revalidate || entry.response.status != StatusCode::OK {
+                if policy != ReplayPolicy::RevalidateOk || entry.response.status != StatusCode::OK {
                     tracing::debug!(
                         target: "bamboo.mutation_idempotency",
                         correlation_id = %correlation_id(&prepared.key_digest),
@@ -318,7 +358,7 @@ impl MutationIdempotencyStore {
         };
 
         let response = operation().await;
-        if existing {
+        if existing || (policy == ReplayPolicy::SuccessfulOnly && !response.status().is_success()) {
             // Keep the original key fingerprint, expiry and capacity slot.
             // Only the state-dependent response is rechecked.
             return response;
