@@ -4496,7 +4496,8 @@ mod tests {
         };
         let host = CancellationToken::new();
         let admission = MemoryMaintenanceAdmission::for_host(&host);
-        spawn_auto_dream_task_inner(ctx, None, admission.clone());
+        let ledger = ledger_store_for_context(&ctx);
+        spawn_auto_dream_task_inner(ctx, None, admission.clone(), ledger);
 
         tokio::time::timeout(Duration::from_secs(10), async {
             paused.reached.wait().await;
