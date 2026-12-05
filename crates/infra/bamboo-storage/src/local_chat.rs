@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
 use bamboo_domain::{
-    reasoning::ReasoningEffort, Message, ProviderModelRef, Role, SessionKind, TokenUsage,
+    reasoning::ReasoningEffort, FinalReplyTurnStats, Message, ProviderModelRef, Role, SessionKind,
+    TokenUsage,
 };
 use chrono::{DateTime, Utc};
 use fs2::FileExt;
@@ -207,12 +208,32 @@ impl Transcript {
         )
     }
 
-    pub fn finish(&mut self, id: &str, message_id: String, outcome: Outcome) -> io::Result<Append> {
+    pub fn finish(
+        &mut self,
+        id: &str,
+        message_id: String,
+        mut outcome: Outcome,
+    ) -> io::Result<Append> {
+        let at = Utc::now();
+        if let Outcome::Completed { assistant, usage } = &mut outcome {
+            let metadata = assistant
+                .metadata
+                .get_or_insert_with(|| serde_json::json!({}));
+            if let Some(metadata) = metadata.as_object_mut() {
+                metadata.insert(
+                    FinalReplyTurnStats::METADATA_KEY.into(),
+                    serde_json::json!(FinalReplyTurnStats {
+                        completed_at: at,
+                        total_tokens: usage.total_tokens,
+                    }),
+                );
+            }
+        }
         self.stage(
             id,
             RecordKind::TurnFinished {
                 message_id,
-                at: Utc::now(),
+                at,
                 outcome,
             },
         )
@@ -827,6 +848,40 @@ mod tests {
             assistant: Box::new(Message::assistant(text, None)),
             usage: TokenUsage::default(),
         }
+    }
+
+    #[test]
+    fn local_chat_reopens_legacy_reply_without_turn_stats() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Store::new(home.path());
+        let user = input("Legacy question");
+        let message_id = user.user.id.clone();
+        let id = session_id(Uuid::parse_str(&message_id).unwrap());
+        let mut transcript = Transcript::default();
+        let mut writer = store.open_writer(&id, transcript.position()).unwrap();
+        writer
+            .append(&transcript.accept(&id, user).unwrap())
+            .unwrap();
+        writer
+            .append(
+                &transcript
+                    .stage(
+                        &id,
+                        RecordKind::TurnFinished {
+                            message_id,
+                            at: Utc::now(),
+                            outcome: completed("Legacy reply"),
+                        },
+                    )
+                    .unwrap(),
+            )
+            .unwrap();
+        drop(writer);
+
+        let reopened = store.load(&id).unwrap();
+        let reply = reopened.messages().last().unwrap();
+        assert_eq!(reply.content, "Legacy reply");
+        assert!(reply.metadata.is_none());
     }
 
     #[test]
