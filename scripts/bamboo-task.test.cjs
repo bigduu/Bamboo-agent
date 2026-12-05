@@ -212,9 +212,9 @@ test('Supervisor receipts without a live run read the submitted input without ob
         json(res, { session_id: SUP, status, message_id: 'original', ingress_seq: 4 }); return true;
       }
       if (c.path === `/api/v1/history/${SUP}?since_message_id=original`) {
-        json(res, { session_id: SUP, is_delta: true, messages: [
+        json(res, { session_id: SUP, is_delta: true, truncated: false, messages: [
           { id: 'a', role: 'assistant', content: 'original reply' },
-          { id: 'next', role: 'user', content: SECRET },
+          { id: 'next', role: 'user', content: '', content_parts: [{type:'image_url'}] },
           { id: 'other', role: 'assistant', content: SECRET },
         ] }); return true;
       }
@@ -227,6 +227,26 @@ test('Supervisor receipts without a live run read the submitted input without ob
     assert.ok(!f.calls.some(c => c.path.endsWith('/events')));
     privateSafe(r);
   }
+});
+
+test('Supervisor input-history recovery bounds a large response after admission', async t => {
+  const f = await fixture(t, (c, res) => {
+    if (c.path === '/api/v1/chat') {
+      json(res, { session_id: SUP, status: 'completed', message_id: 'original', ingress_seq: 4 }); return true;
+    }
+    if (c.path.startsWith(`/api/v1/history/${SUP}?`)) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      const chunk = Buffer.alloc(1024 * 1024, 0x20);
+      for (let i = 0; i < 17; i++) res.write(chunk);
+      res.end();
+      return true;
+    }
+  });
+  const r = await cli(f, ['submit', '--supervisor', '--prompt-file', f.prompt, '--watch', '--include-output']);
+  assert.equal(r.code, 7);
+  assert.equal(last(r).admission.chat, 'accepted');
+  assert.equal(last(r).error.code, 'response_too_large');
+  privateSafe(r);
 });
 
 test('denied watch subscription retains the acknowledged run and input', async t => {
@@ -254,19 +274,19 @@ test('late ordinary subscription uses the birth-fenced exact output, even if ses
 });
 
 test('late Supervisor subscription recovers only the visible input-scoped history delta', async t => {
-  for (const delta of [true, false]) {
+  for (const [delta, truncated] of [[true, false], [true, true], [false, false]]) {
     const f = await fixture(t, (c, res) => {
       if (c.path.endsWith('/events')) {
         res.writeHead(200, { 'Content-Type': 'text/event-stream' });
         res.end(`data: {"type":"token","content":"${SECRET}"}\n\ndata: {"type":"complete"}\n\n`); return true;
       }
       if (c.path === `/api/v1/history/${SUP}?since_message_id=bounded`) {
-        json(res, { session_id: SUP, is_delta: delta, messages: [{ id: 'm', role: 'assistant', content: 'fast' }, { id: 'u', role: 'user', content: SECRET }, { id: 'su', role: 'assistant', content: SECRET }] }); return true;
+        json(res, { session_id: SUP, is_delta: delta, truncated, messages: [{ id: 'm', role: 'assistant', content: 'fast' }, { id: 'u', role: 'user', content: SECRET }, { id: 'su', role: 'assistant', content: SECRET }] }); return true;
       }
     });
     const r = await cli(f, ['submit', '--supervisor', '--request-id', 'bounded', '--prompt-file', f.prompt, '--watch', '--include-output']);
-    assert.equal(r.code, delta ? 0 : 7);
-    if (delta) { assert.equal(last(r).observation_scope, 'session'); assert.deepEqual(last(r).output.messages, [{id:'m',content:'fast'}]); }
+    assert.equal(r.code, delta && !truncated ? 0 : 7);
+    if (delta && !truncated) { assert.equal(last(r).observation_scope, 'session'); assert.deepEqual(last(r).output.messages, [{id:'m',content:'fast'}]); }
     else assert.equal(last(r).error.code, 'input_history_unavailable');
     privateSafe(r);
   }
@@ -506,7 +526,7 @@ test('stream timeout/interrupt close observer without sending any stop or execut
 
 test('timeout after chat may have been admitted is unknown, includes request ID, never retries', async t => {
   const f = await fixture(t, (c, res) => { if (c.path === '/api/v1/chat') return true; });
-  const r = await cli(f, [...submit(f), '--timeout-ms', '200']); assert.equal(r.code, 7); assert.equal(last(r).admission.chat, 'unknown');
+  const r = await cli(f, [...submit(f), '--timeout-ms', '2000']); assert.equal(r.code, 7); assert.equal(last(r).admission.chat, 'unknown');
   assert.equal(last(r).error.cause_exit_code, 124); assert.equal(posts(f).length, 1); privateSafe(r);
 });
 

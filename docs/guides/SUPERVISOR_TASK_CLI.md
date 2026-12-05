@@ -127,8 +127,9 @@ backend intentionally rejects this exact-output interface for Supervisor.
 The exact-output endpoint returns its complete retained snapshot even for
 metadata-only status. The client reads and validates that snapshot in memory;
 it imposes no additional output byte cap or truncation. Available memory must
-accommodate the retained output, and the command timeout still applies. Other
-JSON control responses retain a 1 MiB limit. Visible text is printed only with
+accommodate the retained output, and the command timeout still applies. The
+Supervisor history fallback uses a 16 MiB limit. Other JSON control responses
+retain a 1 MiB limit. Visible text is printed only with
 `--include-output`.
 
 Events are bounded NDJSON over **session** SSE. Each record says
@@ -146,8 +147,8 @@ for the submitted message.
 For a new run whose start was missed, the ordinary Root client reads the exact
 run output using its original birth. For Supervisor, `--include-output` reads
 assistant text following the admitted input up to the next user message. The
-CLI requires the server to recognize that exact cursor and labels this history
-as session-scoped. Tokens that arrived before subscription can thus be recovered.
+CLI requires a complete delta for that exact cursor and labels this history
+as session-scoped. Image-only user messages also end the selected turn. Tokens that arrived before subscription can thus be recovered.
 A session boundary can precede the completion of other work in the same session.
 
 A stream ends at a session terminal, clarification pause, clean EOF, event limit

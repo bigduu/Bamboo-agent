@@ -269,9 +269,10 @@ async function submit(c, o, ctx) {
     if (o.supervisor) {
       if (o['include-output']) {
         ctx.phase = 'input_history';
+        // The text projection omits image-only Users, which are still turn boundaries.
         const query = new URLSearchParams({ since_message_id: turn.message_id });
-        const { data } = await c.json(`/history/${encodeURIComponent(sid)}?${query}`, 'GET', undefined, undefined, false, Infinity);
-        if (data.session_id !== sid || data.is_delta !== true || !Array.isArray(data.messages)) fail('input_history_unavailable');
+        const { data } = await c.json(`/history/${encodeURIComponent(sid)}?${query}`, 'GET', undefined, undefined, false, MAX_STREAM);
+        if (data.session_id !== sid || data.is_delta !== true || data.truncated === true || !Array.isArray(data.messages)) fail('input_history_unavailable');
         const messages = [];
         for (const message of data.messages) {
           if (message.role === 'user') break;
