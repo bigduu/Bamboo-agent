@@ -6884,6 +6884,7 @@ impl App {
             | AppEvent::ChatStarted { context_id, .. }
             | AppEvent::ChatTurnHistory { context_id, .. }
             | AppEvent::QueuedChatReply { context_id, .. }
+            | AppEvent::QueuedChatQuestion { context_id, .. }
             | AppEvent::LoopChatFinished { context_id, .. }
             | AppEvent::SessionLoopDiscovered { context_id, .. }
             | AppEvent::SessionLoopObserved { context_id, .. } => Some(Some(*context_id)),
@@ -7813,6 +7814,20 @@ impl App {
                 stream_epoch,
                 result,
             } => self.handle_loop_observation(session_id, watch_token, stream_epoch, result),
+            AppEvent::QueuedChatQuestion {
+                session_id,
+                local_input,
+                input,
+                pending,
+                ..
+            } => {
+                if self.chat.session_id.as_deref() == Some(&session_id)
+                    && self.chat.queued_chat_input.as_deref() == Some(&local_input)
+                {
+                    self.chat.late_chat_input = Some((local_input, Some(input)));
+                    self.show_confirmed_pending_question(session_id, &pending);
+                }
+            }
             AppEvent::QueuedChatReply {
                 session_id,
                 local_input,
@@ -8137,19 +8152,7 @@ impl App {
                 }
                 match result {
                     Ok(pending) if pending.has_pending_question => {
-                        self.stash_question_drafts();
-                        self.supersede_pending_answer();
-                        let question = self.question_from_pending(session_id.clone(), &pending);
-                        self.pending_question = Some(question);
-                        self.chat.note_update();
-                        // Ctrl+Q may recover a server-side pause after the old
-                        // event stream was detached. Treat it as an active run
-                        // again so Ctrl+C routes to STOP (instead of quitting
-                        // the TUI), and subscribe before any answer can resume.
-                        self.attach_stream(session_id);
-                        self.chat.streaming = true;
-                        self.chat.run_status.restore_summary(false, true, None);
-                        self.status_message = "Question reopened".to_string();
+                        self.show_confirmed_pending_question(session_id, &pending);
                     }
                     Ok(_) => {
                         self.notify(NoticeLevel::Info, "No pending question on the server");
@@ -11611,6 +11614,19 @@ impl App {
             .retain(|key| &key.identity != identity);
     }
 
+    fn show_confirmed_pending_question(&mut self, session_id: String, pending: &PendingQuestion) {
+        self.chat.queued_chat_input = None;
+        self.stash_question_drafts();
+        self.supersede_pending_answer();
+        self.pending_question = Some(self.question_from_pending(session_id.clone(), pending));
+        self.chat.note_update();
+        // An answer can start the successor before its HTTP response returns.
+        self.attach_stream(session_id);
+        self.chat.streaming = true;
+        self.chat.run_status.restore_summary(false, true, None);
+        self.status_message = "Question reopened".to_string();
+    }
+
     fn question_from_pending(
         &mut self,
         session_id: String,
@@ -12795,6 +12811,10 @@ impl App {
     /// Returns whether the connection was opened; on failure it has already
     /// `notify`'d.
     fn attach_stream(&mut self, session_id: String) -> bool {
+        // A background refresh cannot replace observation of a particular queued input.
+        if self.chat.queued_chat_input.is_some() {
+            return false;
+        }
         self.detach_stream();
         let stream_epoch = self.sse_epoch;
         let (sse_tx, sse_rx) = mpsc::channel(SESSION_SSE_CHANNEL_CAPACITY);
@@ -15124,6 +15144,30 @@ impl App {
                             result: Ok(crate::history::map_history(messages)),
                         });
                         return;
+                    }
+                    Ok(messages)
+                        if messages.iter().any(|m| {
+                            m.tool_calls.as_ref().is_some_and(|calls| !calls.is_empty())
+                        }) =>
+                    {
+                        if let Ok(pending) = client.get_pending_question(&session_id).await {
+                            let own_question = pending.tool_call_id.as_ref().is_some_and(|id| {
+                                messages
+                                    .iter()
+                                    .flat_map(|m| m.tool_calls.iter().flatten())
+                                    .any(|call| &call.id == id)
+                            });
+                            if pending.has_pending_question && own_question {
+                                let _ = tx.send(AppEvent::QueuedChatQuestion {
+                                    context_id,
+                                    session_id,
+                                    local_input,
+                                    input,
+                                    pending: Box::new(pending),
+                                });
+                                return;
+                            }
+                        }
                     }
                     Err(error)
                         if error.downcast_ref::<reqwest::Error>().is_some_and(|e| {
@@ -30884,6 +30928,14 @@ mod question_tests {
                     "/api/v1/history/s1?since_message_id=input-1"
                 );
                 respond_test_http(&mut socket, "application/json", payload).await;
+                if payload.contains("tool_calls") {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    assert_eq!(
+                        read_test_http_path(&mut socket).await,
+                        "/api/v1/respond/s1/pending"
+                    );
+                    respond_test_http(&mut socket,"application/json", r#"{"has_pending_question":true,"tool_call_id":"older","question":"Previous turn?"}"#).await;
+                }
             }
         });
         let mut receipt = test_chat_start("s1", "queued").response;
@@ -30903,6 +30955,52 @@ mod question_tests {
     }
 
     #[tokio::test]
+    async fn queued_input_reopens_its_own_pending_question() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut app = App::new(BambooClient::new(&format!(
+            "http://{}",
+            listener.local_addr().unwrap()
+        )));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        app.event_tx = Some(tx);
+        app.begin_chat_turn("queued".into(), 0);
+        let server = tokio::spawn(async move {
+            for (path, body) in [
+                (
+                    "/api/v1/history/s1?since_message_id=input-1",
+                    r#"{"session_id":"s1","is_delta":true,"messages":[{"role":"assistant","tool_calls":[{"id":"ask-this","function":{"name":"ask_user","arguments":"{}"}}]}]}"#,
+                ),
+                (
+                    "/api/v1/respond/s1/pending",
+                    r#"{"has_pending_question":true,"tool_call_id":"ask-this","question":"Choose a plan","options":["A","B"]}"#,
+                ),
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                assert_eq!(read_test_http_path(&mut socket).await, path);
+                respond_test_http(&mut socket, "application/json", body).await;
+            }
+        });
+        app.accept_chat_start(test_chat_start("s1", "queued").response);
+        let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        app.handle_event(event).await.unwrap();
+        assert!(app.chat.streaming);
+        assert!(app.chat.queued_chat_input.is_none());
+        assert!(app.sse_task.is_some());
+        assert_eq!(
+            app.pending_question
+                .as_ref()
+                .unwrap()
+                .tool_call_id
+                .as_deref(),
+            Some("ask-this")
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn stop_while_waiting_for_a_queued_reply_only_detaches_the_observer() {
         let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
         let (tx, _rx) = mpsc::unbounded_channel();
@@ -30910,6 +31008,7 @@ mod question_tests {
         app.begin_chat_turn("queued".into(), 0);
         app.accept_chat_start(test_chat_start("s1", "queued").response);
         assert!(app.chat.queued_chat_input.is_some());
+        assert!(!app.attach_stream("s1".into()));
         app.stop_streaming();
         assert!(!app.chat.streaming);
         assert!(app.sse_task.is_none());
