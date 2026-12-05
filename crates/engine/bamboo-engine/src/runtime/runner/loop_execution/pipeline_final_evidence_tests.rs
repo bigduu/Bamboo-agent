@@ -286,6 +286,7 @@ fn fixture(enabled: bool) -> (Session, AgentLoopConfig, LoopRunState) {
     };
     let state = LoopRunState {
         session_id: session.id.clone(),
+        final_reply_id: None,
         execution_id: "final-evidence-execution".into(),
         current_inputs: None,
         model_name: "model".into(),
