@@ -140,6 +140,24 @@ pub struct BackgroundExecStopReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_run_id: Option<String>,
     pub confirmed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_output: Option<BackgroundExecTerminalOutput>,
+}
+
+/// The bounded recent output shared by live and retained command observations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundExecOutputPreview {
+    pub output: String,
+    pub output_truncated: bool,
+    pub last_output_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundExecTerminalOutput {
+    pub preview: BackgroundExecOutputPreview,
+    pub exit_code: Option<i32>,
+    pub error: Option<String>,
+    pub confirmed_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -279,6 +297,7 @@ mod tests {
             run_id: Some("original-run".into()),
             native_run_id: None,
             confirmed: false,
+            terminal_output: None,
         };
         session
             .metadata
@@ -329,6 +348,7 @@ mod tests {
             run_id: None,
             native_run_id: None,
             confirmed: true,
+            terminal_output: None,
         };
         session
             .metadata

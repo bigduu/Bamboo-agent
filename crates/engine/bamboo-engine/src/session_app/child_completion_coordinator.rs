@@ -51,9 +51,9 @@ use bamboo_domain::session::runtime_state::{
     AgentRuntimeState, AgentStatusState, ChildWaitPolicy, WaitingForBashState,
     WaitingForChildrenState,
 };
+use bamboo_domain::{BackgroundExecOutputPreview, BackgroundExecTerminalOutput};
 use bamboo_llm::{Config, ProviderModelRouter, ProviderRegistry};
 use bamboo_storage::LockedSessionStore;
-use bamboo_tools::tools::exec_command::BackgroundExecOutputPreview;
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use tokio::sync::{broadcast, RwLock};
@@ -4410,7 +4410,7 @@ impl ChildCompletionCoordinator {
         let coordinator = self.clone();
         tokio::spawn(async move {
             let info = job.completion().await;
-            let output_preview = job.output_preview().await;
+            let terminal_output = job.terminal_output().await;
             let stop_confirmed = job.stop_confirmed().await;
             drop(job);
             coordinator
@@ -4419,7 +4419,7 @@ impl ChildCompletionCoordinator {
                     ShellCompletionKind::Exec,
                     Some(session_created_at),
                     expected_wait_owner,
-                    Some(output_preview),
+                    terminal_output,
                     stop_confirmed,
                 )
                 .await;
@@ -4687,7 +4687,7 @@ impl ChildCompletionCoordinator {
         kind: ShellCompletionKind,
         expected_birth: Option<chrono::DateTime<Utc>>,
         expected_wait_owner: Option<BackgroundExecWaitOwner>,
-        output_preview: Option<BackgroundExecOutputPreview>,
+        terminal_output: Option<BackgroundExecTerminalOutput>,
         stop_confirmed: bool,
     ) {
         // A background shell completes outside the originating tool call, so
@@ -4736,7 +4736,11 @@ impl ChildCompletionCoordinator {
         if kind == ShellCompletionKind::Exec && has_background_exec_stop(&session, &info.bash_id) {
             if stop_confirmed {
                 if let Err(error) = self
-                    .finish_background_exec_stop_from_monitor(&session, &info.bash_id)
+                    .finish_background_exec_stop_from_monitor(
+                        &session,
+                        &info.bash_id,
+                        terminal_output,
+                    )
                     .await
                 {
                     tracing::warn!(session_id = %session.id, %error, "background exec stop confirmation could not be saved");
@@ -4796,7 +4800,7 @@ impl ChildCompletionCoordinator {
                             &info,
                             kind,
                             wait_owner.as_ref(),
-                            output_preview.as_ref(),
+                            terminal_output.as_ref().map(|output| &output.preview),
                         ),
                         expected_birth.unwrap_or(session.created_at),
                     )
