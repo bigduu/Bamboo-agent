@@ -370,31 +370,38 @@ impl CompleteCapabilityDiscovery {
             workflow_gateway_available: catalog_names.contains("workflow_run"),
             ..Default::default()
         };
-        let commands = match crate::runtime::runner::session_setup::skill_context::resolve_skill_store_for_session(
+        let (skill_catalog, workflow_catalog) = match crate::runtime::runner::session_setup::skill_context::resolve_skill_store_for_session(
             config, session,
         )
         .await
         .map_err(AgentError::Tool)?
         {
             Some(store) => {
-                crate::capability_discovery::CapabilityDiscoveryIndex::from_resolved_classified_store(
-                    &[],
-                    store.as_ref(),
-                    &eligibility,
-                )
-                .await
+                // The legacy load gateway checks the runner's immutable pin.
+                // Use that same public metadata for its discovery results.
+                let skills = match store.pinned_activation_catalog(&session.id).await {
+                    Some((catalog, descriptor))
+                        if instruction_discovery_fingerprint(session).is_some()
+                            && bamboo_skills::runtime_metadata::validate_pinned_activation_metadata(
+                                &session.metadata,
+                                Some(&descriptor),
+                                None,
+                            ) == Ok(true) =>
+                    {
+                        catalog
+                    }
+                    _ => Default::default(),
+                };
+                (skills, store.executable_workflow_catalog_snapshot().await)
             }
-            None => {
-                let empty_skills = bamboo_skills::WorkflowCatalogSnapshot::default();
-                let empty_workflows = bamboo_skills::WorkflowCatalogSnapshot::default();
-                crate::capability_discovery::CapabilityDiscoveryIndex::from_snapshots(
-                    Vec::new(),
-                    &empty_skills,
-                    &empty_workflows,
-                    &eligibility,
-                )
-            }
+            None => Default::default(),
         };
+        let commands = crate::capability_discovery::CapabilityDiscoveryIndex::from_snapshots(
+            [],
+            &skill_catalog,
+            &workflow_catalog,
+            &eligibility,
+        );
         Ok(Self {
             catalog,
             tools,
@@ -556,7 +563,54 @@ fn legacy_scoped_gateway(name: &str) -> bool {
     matches!(name, "load_skill" | "workflow_run")
 }
 
-fn sticky_definition_is_current(session: &Session, result: &Message, name: &str) -> bool {
+fn scoped_instruction_definition(definition: &serde_json::Value) -> bool {
+    sticky_definition_name(definition) == Some("load_skill")
+        && definition["function"]["parameters"]["properties"]["skill_id"]["enum"].is_array()
+}
+
+fn instruction_discovery_fingerprint(session: &Session) -> Option<String> {
+    use bamboo_skills::runtime_metadata::{
+        SKILL_RUNTIME_ACTIVATION_ERROR_KEY, SKILL_RUNTIME_ACTIVATION_GENERATION_KEY,
+        SKILL_RUNTIME_SELECTED_CATALOG_KEY, SKILL_RUNTIME_SELECTED_SKILL_REVISIONS_KEY,
+    };
+    use sha2::{Digest, Sha256};
+
+    // Failed restoration can preserve the previous publication for diagnostics.
+    if session
+        .metadata
+        .contains_key(SKILL_RUNTIME_ACTIVATION_ERROR_KEY)
+    {
+        return None;
+    }
+    let publication = [
+        session
+            .metadata
+            .get(SKILL_RUNTIME_ACTIVATION_GENERATION_KEY)?,
+        session
+            .metadata
+            .get(SKILL_RUNTIME_SELECTED_SKILL_REVISIONS_KEY)?,
+        session.metadata.get(SKILL_RUNTIME_SELECTED_CATALOG_KEY)?,
+    ];
+    let identity = serde_json::to_vec(&publication).ok()?;
+    Some(hex::encode(Sha256::digest(identity)))
+}
+
+fn sticky_definition_is_current(
+    session: &Session,
+    result: &Message,
+    name: &str,
+    definition: &serde_json::Value,
+    instruction_fingerprint: Option<&str>,
+) -> bool {
+    if scoped_instruction_definition(definition) {
+        return instruction_fingerprint.is_some_and(|expected| {
+            result
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata["instruction_catalog_fingerprint"].as_str())
+                == Some(expected)
+        });
+    }
     // Compaction already resets native discovery replay. Use the saved event
     // to give compact_context the same boundary for sticky discovery.
     name != "compact_context"
@@ -575,6 +629,7 @@ fn latest_sticky_fallback_definitions<'a>(
     results: &'a [(&Message, Vec<serde_json::Value>)],
 ) -> BTreeMap<&'a str, &'a serde_json::Value> {
     let mut loaded = BTreeMap::new();
+    let instruction_fingerprint = instruction_discovery_fingerprint(session);
     for (message, definitions) in results {
         let Some(first_loads) = message
             .metadata
@@ -587,7 +642,13 @@ fn latest_sticky_fallback_definitions<'a>(
             let Some(name) = sticky_definition_name(definition) else {
                 continue;
             };
-            if !sticky_definition_is_current(session, message, name) {
+            if !sticky_definition_is_current(
+                session,
+                message,
+                name,
+                definition,
+                instruction_fingerprint.as_deref(),
+            ) {
                 continue;
             }
             // V1 records only mark first admission. A later successful
@@ -622,8 +683,8 @@ pub(in crate::runtime::runner) fn validated_sticky_fallback_loaded_tool_names(
 
 /// Project validated discovery history against the current request catalog.
 /// Keep persisted call/result pairs intact and hide obsolete definitions from
-/// the provider. Deliberately narrowed legacy command gateways remain paired
-/// with the command IDs and revisions advertised by their original result.
+/// the provider. Scoped Skill definitions require the same pinned publication.
+/// Scoped Workflow definitions retain the IDs and revisions of their result.
 pub(in crate::runtime::runner) fn projected_sticky_fallback_results(
     session: &Session,
     eligible: &[bamboo_agent_core::tools::ToolSchema],
@@ -635,6 +696,7 @@ pub(in crate::runtime::runner) fn projected_sticky_fallback_results(
         return BTreeMap::new();
     }
     let latest = latest_sticky_fallback_definitions(session, &history);
+    let instruction_fingerprint = instruction_discovery_fingerprint(session);
     let eligible_definitions = eligible
         .iter()
         .filter(|tool| {
@@ -682,7 +744,13 @@ pub(in crate::runtime::runner) fn projected_sticky_fallback_results(
                     let Some(name) = sticky_definition_name(definition) else {
                         return false;
                     };
-                    if !sticky_definition_is_current(session, message, name) {
+                    if !sticky_definition_is_current(
+                        session,
+                        message,
+                        name,
+                        definition,
+                        instruction_fingerprint.as_deref(),
+                    ) {
                         return false;
                     }
                     let Some(current) = eligible_definitions.get(name) else {
@@ -738,6 +806,7 @@ fn sticky_fallback_definition_delta(
 ) -> Result<Vec<serde_json::Value>, serde_json::Error> {
     let history = validated_sticky_fallback_results(session);
     let latest = latest_sticky_fallback_definitions(session, &history);
+    let instruction_fingerprint = instruction_discovery_fingerprint(session);
     let mut definitions = schemas
         .iter()
         .map(serde_json::to_value)
@@ -747,9 +816,16 @@ fn sticky_fallback_definition_delta(
             return true;
         };
         if legacy_scoped_gateway(name) {
-            return !history
-                .iter()
-                .any(|(_, previous)| previous.contains(definition));
+            return !history.iter().any(|(result, previous)| {
+                previous.contains(definition)
+                    && sticky_definition_is_current(
+                        session,
+                        result,
+                        name,
+                        definition,
+                        instruction_fingerprint.as_deref(),
+                    )
+            });
         }
         latest.get(name).copied() != Some(definition)
     });
@@ -870,8 +946,12 @@ async fn commit_sticky_fallback_discovery_round(
             }
             Err(error) => Err(error.clone()),
         };
+        let mut instruction_fingerprint = None;
         let (content, success, new_names) = match definitions {
             Ok(definitions) => {
+                if definitions.iter().any(scoped_instruction_definition) {
+                    instruction_fingerprint = instruction_discovery_fingerprint(session);
+                }
                 let history = validated_sticky_fallback_results(session);
                 let already_loaded = latest_sticky_fallback_definitions(session, &history);
                 let mut canonical_new_names = Vec::new();
@@ -916,6 +996,11 @@ async fn commit_sticky_fallback_discovery_round(
                 )
             });
         let mut result = sticky_fallback_tool_result(&call.id, content, success, &new_names);
+        if let (Some(fingerprint), Some(metadata)) =
+            (instruction_fingerprint, result.metadata.as_mut())
+        {
+            metadata["instruction_catalog_fingerprint"] = serde_json::json!(fingerprint);
+        }
         if let (Some(event), Some(metadata)) =
             (session.compression_events.last(), result.metadata.as_mut())
         {
@@ -6327,6 +6412,11 @@ mod tests {
 
     #[test]
     fn sticky_skill_a_then_b_keeps_each_complete_definition_and_repeats_b_as_empty() {
+        use bamboo_skills::runtime_metadata::{
+            SKILL_RUNTIME_ACTIVATION_GENERATION_KEY, SKILL_RUNTIME_SELECTED_CATALOG_KEY,
+            SKILL_RUNTIME_SELECTED_SKILL_REVISIONS_KEY,
+        };
+
         fn scoped_skill(
             skill_id: &str,
             display_name: &str,
@@ -6391,12 +6481,15 @@ mod tests {
                 "tools":[serde_json::to_value(schema).unwrap()]
             }))
             .unwrap();
-            session.add_message(sticky_fallback_tool_result(
+            let mut result = sticky_fallback_tool_result(
                 call_id,
                 format!("<loaded_tools>{payload}</loaded_tools>"),
                 true,
                 canonical_new_names,
-            ));
+            );
+            result.metadata.as_mut().unwrap()["instruction_catalog_fingerprint"] =
+                serde_json::json!(super::instruction_discovery_fingerprint(session).unwrap());
+            session.add_message(result);
         }
 
         let skill_a = scoped_skill(
@@ -6414,6 +6507,17 @@ mod tests {
             bamboo_domain::CapabilitySource::User,
         );
         let mut session = Session::new("sticky-skill-delta", "chat-model");
+        session.metadata.extend([
+            (SKILL_RUNTIME_ACTIVATION_GENERATION_KEY.into(), "1".into()),
+            (
+                SKILL_RUNTIME_SELECTED_SKILL_REVISIONS_KEY.into(),
+                r#"{"skill-a":3,"skill-b":5}"#.into(),
+            ),
+            (
+                SKILL_RUNTIME_SELECTED_CATALOG_KEY.into(),
+                r#"[{"id":"skill-a","revision":3},{"id":"skill-b","revision":5}]"#.into(),
+            ),
+        ]);
         append_sticky_definition(
             &mut session,
             "skill-search-a",
@@ -7914,6 +8018,118 @@ mod tests {
             validated_sticky_fallback_loaded_tool_names(&resumed, &tools),
             vec!["ReadArchive"]
         );
+    }
+
+    #[test]
+    fn scoped_instruction_discovery_requires_the_same_pinned_publication() {
+        use bamboo_skills::runtime_metadata::{
+            SKILL_RUNTIME_ACTIVATION_ERROR_KEY, SKILL_RUNTIME_ACTIVATION_GENERATION_KEY,
+            SKILL_RUNTIME_SELECTED_CATALOG_KEY, SKILL_RUNTIME_SELECTED_SKILL_REVISIONS_KEY,
+        };
+
+        let eligible = loading_test_schema("load_skill");
+        let mut scoped = eligible.clone();
+        scoped.function.parameters = serde_json::json!({
+            "type":"object", "properties":{"skill_id":{"enum":["review-helper"]}}
+        });
+        let definition = serde_json::to_value(&scoped).unwrap();
+        let body = format!(
+            "<loaded_tools>{}</loaded_tools>",
+            serde_json::json!({"tools":[definition.clone()]})
+        );
+        let mode = CapabilityLoadingMode::StickyFallback;
+        let mut session = Session::new("instruction-replay", "chat-model");
+        session.metadata.extend([
+            (SKILL_RUNTIME_ACTIVATION_GENERATION_KEY.into(), "1".into()),
+            (
+                SKILL_RUNTIME_SELECTED_SKILL_REVISIONS_KEY.into(),
+                r#"{"review-helper":7}"#.into(),
+            ),
+            (
+                SKILL_RUNTIME_SELECTED_CATALOG_KEY.into(),
+                r#"[{"id":"review-helper","revision":7}]"#.into(),
+            ),
+        ]);
+        session.add_message(Message::assistant(
+            "",
+            Some(vec![activation_call(
+                "skill-search",
+                bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME,
+                r#"{"query":"review","kinds":["skill"]}"#,
+            )]),
+        ));
+        let result = super::sticky_fallback_tool_result(
+            "skill-search",
+            body.clone(),
+            true,
+            &["load_skill".into()],
+        );
+        let result_id = result.id.clone();
+        session.add_message(result);
+
+        let projection = |session: &Session| {
+            super::projected_sticky_fallback_results(
+                session,
+                std::slice::from_ref(&eligible),
+                &[],
+                mode,
+            )
+        };
+        assert!(validated_sticky_fallback_loaded_tool_names(
+            &session,
+            std::slice::from_ref(&eligible)
+        )
+        .is_empty());
+        assert!(projection(&session)[&result_id].1.contains("unavailable"));
+        assert_eq!(
+            super::sticky_fallback_definition_delta(&session, std::slice::from_ref(&scoped))
+                .unwrap(),
+            [definition.clone()],
+            "unbound historical discovery must permit current rediscovery",
+        );
+
+        let identity = super::instruction_discovery_fingerprint(&session).unwrap();
+        session
+            .messages
+            .last_mut()
+            .unwrap()
+            .metadata
+            .as_mut()
+            .unwrap()["instruction_catalog_fingerprint"] = serde_json::json!(identity);
+        assert_eq!(
+            validated_sticky_fallback_loaded_tool_names(&session, std::slice::from_ref(&eligible)),
+            ["load_skill"],
+        );
+        assert!(projection(&session).is_empty());
+        assert!(
+            super::sticky_fallback_definition_delta(&session, std::slice::from_ref(&scoped))
+                .unwrap()
+                .is_empty()
+        );
+
+        session.metadata.insert(
+            SKILL_RUNTIME_ACTIVATION_ERROR_KEY.into(),
+            "restoration failed".into(),
+        );
+        assert!(validated_sticky_fallback_loaded_tool_names(
+            &session,
+            std::slice::from_ref(&eligible)
+        )
+        .is_empty());
+        assert!(projection(&session)[&result_id].1.contains("unavailable"));
+        session.metadata.remove(SKILL_RUNTIME_ACTIVATION_ERROR_KEY);
+
+        session.metadata.insert(
+            SKILL_RUNTIME_SELECTED_CATALOG_KEY.into(),
+            r#"[{"id":"review-helper","revision":7,"content_digest":"changed"}]"#.into(),
+        );
+        assert!(validated_sticky_fallback_loaded_tool_names(
+            &session,
+            std::slice::from_ref(&eligible)
+        )
+        .is_empty());
+        assert!(projection(&session)[&result_id].1.contains("unavailable"));
+        assert_eq!(session.messages.last().unwrap().content, body);
     }
 
     #[tokio::test]
