@@ -603,14 +603,17 @@ async fn root_chat_receipt_actual_http_retry_conflict_selected_cancel_and_siblin
     assert_eq!(status, StatusCode::ACCEPTED, "{raw}");
     let run = raw["run_id"].as_str().unwrap().to_owned();
     assert_eq!(
-        headers["bamboo-input-id"],
+        headers.get("bamboo-input-id").unwrap(),
         raw["message_id"].as_str().unwrap()
     );
     assert_eq!(
-        headers["bamboo-ingress-seq"].to_str().unwrap(),
+        headers.get("bamboo-ingress-seq").unwrap().to_str().unwrap(),
         raw["ingress_seq"].to_string()
     );
-    assert_eq!(headers["bamboo-output-scope"], "activation-receipt");
+    assert_eq!(
+        headers.get("bamboo-output-scope").unwrap(),
+        "activation-receipt"
+    );
     assert!(raw["ingress_seq"].as_u64().unwrap() > sibling["ingress_seq"].as_u64().unwrap());
     assert_ne!(raw["message_id"], sibling["message_id"]);
     assert!(!deferred.requests.lock().unwrap().iter().any(
@@ -620,7 +623,10 @@ async fn root_chat_receipt_actual_http_retry_conflict_selected_cancel_and_siblin
         request_headers(&state, "/api/v1/chat", chat_body.clone(), &chat_headers).await;
     assert_eq!(status, StatusCode::ACCEPTED);
     assert_eq!(retry, raw);
-    assert_eq!(retry_headers["bamboo-input-id"], headers["bamboo-input-id"]);
+    assert_eq!(
+        retry_headers.get("bamboo-input-id").unwrap(),
+        headers.get("bamboo-input-id").unwrap()
+    );
     let (status, _, _) = request_headers(
         &state,
         "/api/v1/chat",
