@@ -88,6 +88,52 @@ fn execute_response_payload_formats_status_and_events_url() {
     assert!(payload.sync.is_some());
 }
 
+#[actix_web::test]
+async fn single_chat_no_work_distinguishes_new_input_from_idle_resume_and_sync_mismatch() {
+    use super::{response::completed_response, ExecuteOrigin};
+    use crate::handlers::agent::chat::ChatResponse;
+
+    let input = ChatResponse {
+        message_id: Some("new-input".into()),
+        ingress_seq: Some(2),
+        session_id: "session".into(),
+        stream_url: "/api/v1/events/session".into(),
+        status: "accepted".into(),
+        goal_command: None,
+    };
+    let snapshot = ServerExecuteSnapshot {
+        message_count: 2,
+        last_message_id: Some("previous-answer".into()),
+        has_pending_question: false,
+        pending_question_tool_call_id: None,
+        has_pending_user_message: false,
+    };
+    let mismatch = bamboo_engine::session_app::types::ExecuteSyncReason::MessageCountMismatch;
+    for (origin, reason, expected) in [
+        (ExecuteOrigin::Chat(&input), None, "queued"),
+        (ExecuteOrigin::Http, None, "completed"),
+        (ExecuteOrigin::Chat(&input), Some(mismatch), "completed"),
+    ] {
+        let response = completed_response(
+            origin,
+            "session",
+            super::server_snapshot_to_sync_info(&snapshot, reason),
+        );
+        assert_eq!(response.status(), actix_web::http::StatusCode::OK);
+        let bytes = actix_web::body::to_bytes(response.into_body())
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["status"], expected);
+        assert_eq!(body["sync"]["need_sync"], reason.is_some());
+        assert!(body.get("run_id").is_none());
+        if matches!(origin, ExecuteOrigin::Chat(_)) {
+            assert_eq!(body["message_id"], "new-input");
+            assert_eq!(body["ingress_seq"], 2);
+        }
+    }
+}
+
 #[test]
 fn evaluate_client_sync_accepts_matching_snapshot() {
     let server_snapshot = ServerExecuteSnapshot {

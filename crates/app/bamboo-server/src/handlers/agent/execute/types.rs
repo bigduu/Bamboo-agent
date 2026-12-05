@@ -64,7 +64,7 @@ pub struct ExecuteSyncInfo {
 /// # Fields
 ///
 /// * `session_id` - The session identifier
-/// * `status` - Execution status ("started", "completed", "already_running")
+/// * `status` - Execution status ("started", "already_running", "queued", "completed")
 /// * `events_url` - URL endpoint to subscribe to agent events (SSE)
 /// * `run_id` - Unique identifier for this execution run (present when started/already_running)
 #[derive(Serialize, Deserialize)]
