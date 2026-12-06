@@ -151,12 +151,33 @@ pub(crate) fn apply_transition(
     }
     latest.updated_at = Utc::now();
     if !runtime_only {
-        for message in &updated.messages {
-            if !expected.messages.iter().any(|old| old.id == message.id)
-                && !latest.messages.iter().any(|old| old.id == message.id)
-            {
-                latest.messages.push(message.clone());
+        // IDs in the common prefix are already known. Track the remaining
+        // candidates without building an index of the entire transcript.
+        let common_prefix = |messages: &[Message]| {
+            expected
+                .messages
+                .iter()
+                .zip(messages)
+                .take_while(|(old, new)| old.id == new.id)
+                .count()
+        };
+        let candidates = &updated.messages[common_prefix(&updated.messages)..];
+        let mut new_ids: HashSet<_> = candidates
+            .iter()
+            .map(|message| message.id.as_str())
+            .collect();
+        if !new_ids.is_empty() {
+            // The durable prefix shared with expected is already covered.
+            let durable_tail = &latest.messages[common_prefix(&latest.messages)..];
+            for message in expected.messages.iter().chain(durable_tail) {
+                new_ids.remove(message.id.as_str());
             }
+            latest.messages.extend(
+                candidates
+                    .iter()
+                    .filter(|message| new_ids.remove(message.id.as_str()))
+                    .cloned(),
+            );
         }
     }
     Ok(())
@@ -234,6 +255,56 @@ mod incremental_wait_tests {
                 .waiting_for_children
         );
         assert_eq!(fs::read(main_path).await?, original_main);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn full_child_wait_preserves_durable_messages_and_new_result_order() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = SessionStoreV2::new(temp.path().into()).await?;
+
+        for reordered in [false, true] {
+            let first = Message::user("existing input");
+            let second = Message::assistant("existing answer", None);
+            let concurrent = Message::user("committed while waiting");
+            let first_result = Message::assistant("first Child result", None);
+            let second_result = Message::assistant("second Child result", None);
+
+            let mut expected = Session::new(format!("full-child-wait-{reordered}"), "model");
+            expected.messages = vec![first.clone(), second.clone()];
+            store.save_session(&expected).await?;
+
+            let mut latest = expected.clone();
+            latest.messages.push(concurrent.clone());
+            store.save_session(&latest).await?;
+
+            let mut updated = expected.clone();
+            if reordered {
+                updated.messages.swap(0, 1);
+            }
+            let mut stale_concurrent = concurrent.clone();
+            stale_concurrent.content = "stale copy of the concurrent message".into();
+            let mut duplicate_result = first_result.clone();
+            duplicate_result.content = "duplicate Child result".into();
+            updated.messages.extend([
+                stale_concurrent,
+                first_result.clone(),
+                duplicate_result,
+                second_result.clone(),
+            ]);
+
+            assert!(
+                store
+                    .compare_exchange_child_wait(&expected, &mut updated, false, Arc::new(|_| {}))
+                    .await?
+            );
+
+            let wanted =
+                serde_json::to_value([first, second, concurrent, first_result, second_result])?;
+            assert_eq!(serde_json::to_value(&updated.messages)?, wanted);
+            let durable = store.load_session(&expected.id).await?.unwrap();
+            assert_eq!(serde_json::to_value(&durable.messages)?, wanted);
+        }
         Ok(())
     }
 
