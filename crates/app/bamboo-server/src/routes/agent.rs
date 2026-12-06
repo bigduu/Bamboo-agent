@@ -307,6 +307,7 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
         )
         .route("/sessions", web::get().to(agent::sessions::list_sessions))
         .route("/sessions", web::post().to(agent::sessions::create_session))
+        .service(agent::sessions::content_search::resource())
         .route(
             "/session-create-operations/{key}",
             web::get().to(agent::sessions::get_session_create_operation),

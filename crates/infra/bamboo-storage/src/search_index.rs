@@ -13,6 +13,9 @@ mod delta;
 #[cfg(test)]
 mod incremental_tests;
 mod schema;
+mod visible;
+
+pub use visible::{visible_message_preview, VisibleMessageSearchCandidate};
 
 const INDEX_RECENT_DAYS: i64 = 7;
 const PURGE_OLDER_THAN_DAYS: i64 = 10;
@@ -232,6 +235,20 @@ impl SessionSearchIndex {
         task::spawn_blocking(move || search_db(&db_path, &query, limit))
             .await
             .map_err(|error| to_io_error(format!("session search query join error: {error}")))?
+    }
+
+    /// Select visible user and assistant message candidates within a
+    /// caller-selected corpus. The Host validates candidates against storage.
+    pub async fn search_visible_message_candidates(
+        &self,
+        query: String,
+        allowed_sessions: HashSet<String>,
+        limit: usize,
+    ) -> std::io::Result<Vec<VisibleMessageSearchCandidate>> {
+        let db_path = self.db_path.clone();
+        task::spawn_blocking(move || visible::search(&db_path, &query, allowed_sessions, limit))
+            .await
+            .map_err(|error| to_io_error(format!("visible message search join error: {error}")))?
     }
 
     /// Search message content in exactly one Session.
