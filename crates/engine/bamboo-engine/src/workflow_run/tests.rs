@@ -171,14 +171,19 @@ async fn repository_truncates_torn_tail_before_next_commit() {
         .await
         .unwrap();
     let journal_path = directory.path().join("run-2/journal.jsonl");
+    let committed = tokio::fs::read(&journal_path).await.unwrap();
     let mut journal = tokio::fs::OpenOptions::new()
         .append(true)
         .open(&journal_path)
         .await
         .unwrap();
-    journal.write_all(br#"{"partial":"#).await.unwrap();
+    let mut torn_record = br#"{"partial":"#.to_vec();
+    torn_record.resize(32 * 1024 + 1, 0xff);
+    journal.write_all(&torn_record).await.unwrap();
     journal.sync_all().await.unwrap();
+    drop(journal);
     repository.load("run-2").await.unwrap();
+    assert_eq!(tokio::fs::read(&journal_path).await.unwrap(), committed);
 
     let second = snapshot("run-2", WorkflowRunStatus::Running, 2);
     repository
@@ -196,6 +201,44 @@ async fn repository_truncates_torn_tail_before_next_commit() {
             .collect::<Vec<_>>(),
         vec![1, 2]
     );
+}
+
+#[tokio::test]
+async fn repository_recovery_still_rejects_divergent_committed_entries() {
+    let directory = tempfile::tempdir().unwrap();
+    let repository = FileWorkflowRunRepository::new(directory.path().to_path_buf()).unwrap();
+    let run_id = "divergent";
+    let first = snapshot(run_id, WorkflowRunStatus::Queued, 1);
+    repository
+        .create(
+            &first,
+            &run_event(run_id, 1, WorkflowRunEventKind::RunQueued),
+        )
+        .await
+        .unwrap();
+
+    let journal_path = directory.path().join(run_id).join("journal.jsonl");
+    let original = tokio::fs::read(&journal_path).await.unwrap();
+    for event in [
+        run_event("another-run", 2, WorkflowRunEventKind::RunStarted),
+        run_event(run_id, 3, WorkflowRunEventKind::RunStarted),
+    ] {
+        let mut committed = original.clone();
+        serde_json::to_writer(&mut committed, &event).unwrap();
+        committed.push(b'\n');
+        let mut bytes = committed.clone();
+        bytes.extend_from_slice(b"torn");
+        tokio::fs::write(&journal_path, bytes).await.unwrap();
+
+        let error = repository.load(run_id).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(
+            error.to_string(),
+            "workflow journal identity or sequence divergence"
+        );
+        assert_eq!(tokio::fs::read(&journal_path).await.unwrap(), committed);
+        assert!(repository.events_since(run_id, u64::MAX).await.is_err());
+    }
 }
 
 #[tokio::test]
