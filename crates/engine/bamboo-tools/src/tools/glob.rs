@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use bamboo_agent_core::{Tool, ToolClass, ToolCtx, ToolError, ToolOutcome, ToolResult};
 use globset::{GlobBuilder, GlobSetBuilder};
 use serde::Deserialize;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use tokio_util::sync::CancellationToken;
 
 use super::{parameter_schema, search_traversal, workspace_state};
@@ -35,25 +35,6 @@ struct GlobArgs {
 }
 
 pub struct GlobTool;
-
-fn literal_search_directory(pattern: &str, root: &Path) -> Option<PathBuf> {
-    // Only complete components before the first metacharacter are required.
-    let literal = pattern.split(['*', '?', '[', '{', '\\']).next()?;
-    let (prefix, _) = literal.rsplit_once('/')?;
-    let directory = Path::new(prefix);
-    // These relative patterns can only match the relative form of a path
-    // from an absolute root. Globset can match lossy path strings.
-    if !root.is_absolute()
-        || prefix.is_empty()
-        || prefix.contains('\u{FFFD}')
-        || !directory
-            .components()
-            .all(|component| matches!(component, Component::Normal(_)))
-    {
-        return None;
-    }
-    Some(root.join(directory))
-}
 
 impl GlobTool {
     pub fn new() -> Self {
@@ -117,17 +98,7 @@ impl GlobTool {
         let mut scanned_files = 0usize;
         let mut scan_truncated = false;
 
-        let entries = if let Some(directory) = literal_search_directory(pattern, &root) {
-            let cancellation = cancel.clone();
-            // Keep the original walk root so ancestor ignore rules still apply.
-            search_traversal::walk_filtered(&root, parsed.include_ignored, move |path| {
-                cancellation.is_cancelled()
-                    || path.starts_with(&directory)
-                    || directory.starts_with(path)
-            })
-        } else {
-            search_traversal::walk(&root, parsed.include_ignored)
-        };
+        let entries = search_traversal::walk(&root, parsed.include_ignored, Some(pattern), cancel);
         for entry in entries {
             if cancel.is_cancelled() {
                 return Err(ToolError::Execution("Glob cancelled".into()));
