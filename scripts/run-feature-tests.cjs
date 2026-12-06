@@ -486,8 +486,8 @@ const AGENT_INTEGRATION_OVERRIDES = new Map([
   ["ticket_runtime", 0],
   ["ticket_runtime_files", 0],
   ["actor_recovery", 1],
-  ["actor_dispatch", 2],
-  // Run local Actor coverage alongside the shard that owns native Shell verification.
+  // The two longest Actor harnesses have separate runners.
+  ["actor_dispatch", 3],
   ["local_actor", 2],
 ]);
 function packageShard(name) {
