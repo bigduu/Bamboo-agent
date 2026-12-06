@@ -73,193 +73,23 @@ original archive and signed checksum cannot be confirmed, stop for recovery;
 do not rebuild it. A product fix goes through a feature branch and a new `dev`
 acceptance before a new release cut.
 
-### Fixed v2026.10.19 crate recovery
+### Completed fixed crate recoveries
 
-Issue #2371 handles only publisher [40613036533/attempt 1](https://github.com/bigduu/Bamboo-agent/actions/runs/40613036533), frozen source
-`4786b7db862cabbebce49e288da62b284ccf5b72`, version `2026.10.19` and draft
-Release `426156779`. The server upload failed with an indeterminate transport or
-response error after its archive and signed checksum were retained. Preserve all
-27 crate originals/checksums, the sealed `@bigduu/lotus-next@2026.10.24` frontend
-and all three successful native attempt-1 artifacts. A missing registry response
-does not authorize repackaging an existing original.
+These one-use recovery controllers completed before their versions were
+published. The original runs identify the controllers and their source.
 
-After normal protected-Dev review and CI admission, select the exact reviewed
-controller commit and use the single-input recovery workflow:
+| Published release | Original recovery run |
+| --- | --- |
+| [v2026.10.11](https://github.com/bigduu/Bamboo-agent/releases/tag/v2026.10.11) | [Run 38423607573](https://github.com/bigduu/Bamboo-agent/actions/runs/38423607573) |
+| [v2026.10.19](https://github.com/bigduu/Bamboo-agent/releases/tag/v2026.10.19) | [Run 40630148268](https://github.com/bigduu/Bamboo-agent/actions/runs/40630148268) |
+| [v2026.11.22](https://github.com/bigduu/Bamboo-agent/releases/tag/v2026.11.22) | [Run 43716612383](https://github.com/bigduu/Bamboo-agent/actions/runs/43716612383) |
+| [v2026.11.31](https://github.com/bigduu/Bamboo-agent/releases/tag/v2026.11.31) | [Run 44445170215](https://github.com/bigduu/Bamboo-agent/actions/runs/44445170215) |
+| [v2026.11.43](https://github.com/bigduu/Bamboo-agent/releases/tag/v2026.11.43) | [Run 45466432507](https://github.com/bigduu/Bamboo-agent/actions/runs/45466432507) |
+| [v2026.11.47](https://github.com/bigduu/Bamboo-agent/releases/tag/v2026.11.47) | [Run 45620056529](https://github.com/bigduu/Bamboo-agent/actions/runs/45620056529) |
+| [v2026.11.48](https://github.com/bigduu/Bamboo-agent/releases/tag/v2026.11.48) | [Run 45735010234](https://github.com/bigduu/Bamboo-agent/actions/runs/45735010234) |
+| [v2026.11.58](https://github.com/bigduu/Bamboo-agent/releases/tag/v2026.11.58) | [Run 46374314500](https://github.com/bigduu/Bamboo-agent/actions/runs/46374314500) |
 
-```bash
-gh workflow run recover-frozen-crate-release.yml -R bigduu/Bamboo-agent --ref dev \
-  -f "expected_controller_sha=$REVIEWED_CONTROLLER_SHA"
-```
-
-The workflow checks out controller and product separately, preserving its real
-runner/run/attempt identity. Authorization uses the read-only `github.token`.
-Restoration uses the existing release token to read the private draft because
-draft visibility with `contents: read` is not established. It authenticates the
-original state and writes only the sealed frontend locally, with no external
-write, npm download or repack.
-The existing Cargo sandbox then owns metadata and verification compilation after
-temporary version stamping and the original external-lock check. Only the final
-publish step executes external writes and receives the Cargo registry token.
-
-The controller reuses the retained server archive, or verifies its existing
-registry version. Only `bamboo-client-core`, `bamboo-tui` and `bamboo-agent` may be
-compiled for the first time, after proving they never began in the original run.
-Each verified original is persisted before its signed checksum and registry
-upload. Unknown, changed, pending or missing prior originals stop recovery.
-
-Success requires authenticated remote readback of `recovery2371.completed=true`
-with no pending write, while the Release remains draft, `receipt.completed=false`
-and `publisherRunId=40613036533`. This workflow does not allocate a version,
-retag, publish native assets or finalize the Release. Once that readback passes,
-retry the original publisher's failed crate job and its dependent finalizer;
-they reuse the three successful native attempt-1 outputs. Do not rerun all jobs
-or treat a local/policy check as completed production recovery.
-
-### Fixed v2026.11.22 crate recovery
-
-Issue #2762 binds draft 446034086 and source
-`13336567999504a8c7deb89fba94f7907b04c3ee` to [publisher 43712198357](https://github.com/bigduu/Bamboo-agent/actions/runs/43712198357).
-Attempt 1 received HTTP 503 during the readback of the eighth crate,
-`bamboo-infrastructure`, after retaining its original archive and checksum.
-The fixed controller verifies the failed job log, eight published checksums,
-the sealed frontend and all five native transports from attempt 1. It
-applies bounded backoff to transient registry reads. The signed checkpoint
-tracks first verification and archive retention for the remaining 22 crates.
-
-Dispatch this controller after its reviewed PR merges into protected Dev:
-
-```bash
-gh workflow run recover-crate-2026-11-22.yml -R bigduu/Bamboo-agent --ref dev \
-  -f "expected_controller_sha=$REVIEWED_CONTROLLER_SHA"
-```
-
-The recovery succeeds when authenticated readback shows
-`recovery20261122.completed=true`, no pending compilation, `receipt.completed=false`,
-the original draft and `publisherRunId=43712198357`. Retry only the failed jobs
-of that publisher after the recovery completes. Its finalizer uses the
-attempt-1 native outputs and publishes the v3 manifest for the same tag and
-source. The procedure requires the original retained transports and their
-unexpired identities.
-
-### Fixed v2026.11.31 crate recovery
-
-Issue #2840 binds draft 450766353 and source
-`1387680f8ce96d808ba48b7b570fba5dded4e021` to [publisher 44437436231](https://github.com/bigduu/Bamboo-agent/actions/runs/44437436231).
-The attempt-1 registry read terminated with an incomplete HTTP response body.
-The original publisher retains the crate archive and signs its checksum before
-it reads the registry again. The signed prefix ends at `bamboo-sdk`. The fixed
-controller binds that failure, the 26 original crate checksums, the sealed
-frontend and five original native transports. It retries bounded registry reads
-through full body consumption and verifies the exact Cargo download path.
-The four crates starting with `bamboo-server` use the existing signed
-first-compilation checkpoint.
-
-Dispatch after the reviewed controller merges into protected Dev:
-
-```bash
-gh workflow run recover-crate-2026-11-31.yml -R bigduu/Bamboo-agent --ref dev \
-  -f "expected_controller_sha=$REVIEWED_CONTROLLER_SHA"
-```
-
-Verify signed readback of `recovery20261131.completed=true` with no pending
-compilation, `receipt.completed=false` and `publisherRunId=44437436231`. Retry
-only the original run's failed jobs. The original pipeline publishes its
-retained v3 executables with the existing draft, source and tag.
-
-### Fixed v2026.11.43 crate recovery
-
-Issue #3053 binds draft 457147104 and source
-`d9a04783cc9eff82e406a78e291136537eff10c6` to [publisher 45451853467](https://github.com/bigduu/Bamboo-agent/actions/runs/45451853467).
-The first 24 crates were verified in the registry. The publisher retained and
-recorded the `bamboo-projects` archive before its upload returned HTTP 500.
-Recovery checks the registry before uploading that original again. It preserves
-the signed crate prefix, sealed frontend and all five original native transports.
-The six crates from `bamboo-server-tools` through `bamboo-agent` use the existing
-signed first-compilation checkpoint.
-
-Dispatch after the reviewed controller merges into protected Dev.
-
-```bash
-gh workflow run recover-crate-2026-11-43.yml -R bigduu/Bamboo-agent --ref dev \
-  -f "expected_controller_sha=$REVIEWED_CONTROLLER_SHA"
-```
-
-Require authenticated remote readback with `recovery20261143.completed=true`,
-no pending compilation, `receipt.completed=false` and
-`publisherRunId=45451853467`. Retry the original failed jobs to finalize the
-same version with the retained native outputs.
-
-### Fixed v2026.11.47 crate recovery
-
-Issue #3078 binds draft 458057047 and source
-`f8f9b0bc98025ae3acd0c771dc98b96e33c1bfba` to the original
-[publisher 45610087197, attempt 1](https://github.com/bigduu/Bamboo-agent/actions/runs/45610087197/attempts/1).
-The first 26 crates were verified in the registry. The publisher retained and
-recorded the `bamboo-sdk` archive before its upload returned HTTP 500.
-Recovery checks the registry before uploading that original again. It preserves
-the signed crate prefix, sealed frontend and all five original native transports.
-The four crates from `bamboo-server` through `bamboo-agent` use the existing
-signed first-compilation checkpoint.
-
-Dispatch after the reviewed controller merges into protected Dev.
-
-```bash
-gh workflow run recover-crate-2026-11-47.yml -R bigduu/Bamboo-agent --ref dev \
-  -f "expected_controller_sha=$REVIEWED_CONTROLLER_SHA"
-```
-
-Require authenticated remote readback with `recovery20261147.completed=true`,
-no pending compilation, `receipt.completed=false`, and
-`publisherRunId=45610087197`. Retry the original failed jobs to complete the
-same version using its retained native outputs.
-
-### Fixed v2026.11.48 crate recovery
-
-Issue #3115 binds draft 458800022 and source
-`e54b55afdc40fbd9231550852c3f6b64a5029351` to the original
-[publisher 45729058776, attempt 1](https://github.com/bigduu/Bamboo-agent/actions/runs/45729058776/attempts/1).
-The first five crates were verified in the registry. The publisher retained
-and recorded the `bamboo-config` archive before its upload returned HTTP 500.
-Recovery checks the registry before uploading that original again. It preserves
-the signed crate prefix, sealed Lotus Next 2026.11.33 frontend and the five
-original native transports. The 25 crates from `bamboo-compression` through
-`bamboo-agent` use the existing signed first-compilation checkpoint.
-
-Dispatch after the reviewed controller merges into protected Dev.
-
-```bash
-gh workflow run recover-crate-2026-11-48.yml -R bigduu/Bamboo-agent --ref dev \
-  -f "expected_controller_sha=$REVIEWED_CONTROLLER_SHA"
-```
-
-Require authenticated remote readback with `recovery20261148.completed=true`,
-no pending compilation, `receipt.completed=false`, and
-`publisherRunId=45729058776`. Retry the original failed jobs to complete the
-same version using its retained native outputs.
-
-### Fixed v2026.11.58 crate recovery
-
-Issue #3362 binds draft 462989645 and source
-`f37c1bd97dfed7d7aa7d56bdd28ea617a6da9e18` to the original
-[publisher 46366205752 attempt 1](https://github.com/bigduu/Bamboo-agent/actions/runs/46366205752/attempts/1).
-The registry returned HTTP 500 while uploading the retained
-`bamboo-litellm-llms-types` archive. The recovery authenticates the eight
-published crate checksums, the retained archive, the sealed Lotus Next
-2026.11.41 frontend and all five original native transports. The 22 unstarted
-crates from `bamboo-llm` through `bamboo-agent` use the existing signed
-first-compilation checkpoint.
-
-Dispatch after the reviewed controller merges into protected Dev.
-
-```bash
-gh workflow run recover-crate-2026-11-58.yml -R bigduu/Bamboo-agent --ref dev \
-  -f "expected_controller_sha=$REVIEWED_CONTROLLER_SHA"
-```
-
-Require authenticated readback with `recovery20261158.completed=true`, no
-pending compilation, `receipt.completed=false`, and
-`publisherRunId=46366205752`. Retry only the original publisher's failed jobs
-to finalize the same release with its retained native outputs.
+The [archived recovery guide](https://github.com/bigduu/Bamboo-agent/blob/ad34df949489693df124b4c54286fee931c4839c/docs/releases/ci-publication-flow.md#fixed-v20261019-crate-recovery) retains the original version-specific inputs and receipt requirements.
 
 ## Main and consumers
 
