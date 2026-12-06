@@ -33,6 +33,96 @@ pub(super) fn message(caller: &Session, target: &Session) -> SessionMessageEnvel
     }
 }
 
+#[tokio::test]
+async fn remote_parent_queue_holds_the_source_actor_and_replays_across_replacement() {
+    use bamboo_domain::{
+        ActorActivationClaim, ActorActivationFinish, ActorDirectoryPort, ActorPlacementClass,
+        ActorPlacementRef, ActorSession,
+    };
+
+    let home = tempfile::tempdir().unwrap();
+    let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let parent = Session::new("parent", "model");
+    let child = Session::new_child_of("child", &parent, "model", "short");
+    store.save_session(&parent).await.unwrap();
+    store.save_session(&child).await.unwrap();
+    let inbox = FileSessionInbox::new(store.clone(), SessionInboxLimits::default());
+    let original = SessionCallerReference::from(&child);
+    let source = ActorSession::from_session(&child).unwrap();
+    let target = ActorSession::from_session(&parent).unwrap();
+    let sent = message(&child, &parent);
+    let mut claim = ActorActivationClaim {
+        actor_id: child.id.clone(),
+        run_id: "first-run".into(),
+        lease_owner: "first-owner".into(),
+        lease_expires_at: Utc::now() + chrono::Duration::minutes(1),
+        inbox_generation: 0,
+        placement_ref: Some(ActorPlacementRef {
+            class: ActorPlacementClass::Remote,
+            lease_id: "first-slot".into(),
+            slot_epoch: Some(1),
+        }),
+        now: Utc::now(),
+    };
+    let first = store.claim_activation(&claim).await.unwrap().fence();
+    store.start_activation(&first, Utc::now()).await.unwrap();
+    let first_slot = claim.placement_ref.clone().unwrap();
+    let receipt = inbox
+        .deliver_remote_peer_to_parent(&original, &sent, &source, &target, &first, &first_slot)
+        .await
+        .unwrap();
+    assert!(receipt.pending);
+    store
+        .finish_activation_observed(&first, Utc::now(), ActorActivationFinish::Cancelled)
+        .await
+        .unwrap();
+    claim.run_id = "replacement-run".into();
+    claim.lease_owner = "replacement-owner".into();
+    claim.placement_ref = Some(ActorPlacementRef {
+        class: ActorPlacementClass::Remote,
+        lease_id: "replacement-slot".into(),
+        slot_epoch: Some(2),
+    });
+    claim.now = Utc::now();
+    let replacement = store.claim_activation(&claim).await.unwrap().fence();
+    store
+        .start_activation(&replacement, Utc::now())
+        .await
+        .unwrap();
+    let mut unsent = sent.clone();
+    let operation = "later-operation";
+    unsent.correlation_id = Some(operation.into());
+    unsent.id = bamboo_domain::session_peer_message_id(
+        &child.id,
+        child.created_at,
+        &parent.id,
+        parent.created_at,
+        operation,
+    );
+    unsent.thread_id = Some(unsent.id.to_string());
+    assert!(inbox
+        .deliver_remote_peer_to_parent(&original, &unsent, &source, &target, &first, &first_slot)
+        .await
+        .is_err());
+    assert_eq!(
+        inbox
+            .deliver_remote_peer_to_parent(
+                &original,
+                &sent,
+                &source,
+                &target,
+                &replacement,
+                claim.placement_ref.as_ref().unwrap(),
+            )
+            .await
+            .unwrap(),
+        receipt
+    );
+    let backlog = inbox.inspect(&parent.id).await.unwrap();
+    assert_eq!(backlog.pending, 1);
+    assert!(!backlog.activation_pending());
+}
+
 fn ancestor(session: &Session) -> ActorAncestorObservation {
     ActorAncestorObservation {
         actor_id: session.id.clone(),

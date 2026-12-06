@@ -5417,6 +5417,59 @@ impl SessionInboxPort for FileSessionInbox {
             .await
     }
 
+    async fn deliver_remote_peer_to_parent(
+        &self,
+        caller: &bamboo_domain::SessionCallerReference,
+        envelope: &SessionMessageEnvelope,
+        source: &bamboo_domain::ActorSession,
+        parent: &bamboo_domain::ActorSession,
+        fence: &bamboo_domain::ActorActivationFence,
+        placement: &bamboo_domain::ActorPlacementRef,
+    ) -> Result<SessionInboxDeliveryReceipt, SessionInboxError> {
+        let invalid = |message: &str| SessionInboxError::InvalidClaim(message.into());
+        Self::validate_peer_route(envelope, source, parent, None)?;
+        let operation = envelope
+            .correlation_id
+            .as_deref()
+            .ok_or_else(|| invalid("remote peer message requires its stable operation id"))?;
+        SessionMessageId::parse(operation).map_err(|error| invalid(&error.to_string()))?;
+        let id = bamboo_domain::session_peer_message_id(
+            &source.actor_id,
+            source.session_created_at,
+            &parent.actor_id,
+            parent.session_created_at,
+            operation,
+        );
+        if envelope.id != id
+            || envelope.thread_id.as_deref() != Some(id.as_str())
+            || envelope.attempt.is_some()
+            || !matches!(&envelope.body, bamboo_domain::SessionMessageBody::Content(content)
+                if content.parts.is_empty()
+                    && content.skill_request.is_none()
+                    && !content.text.trim().is_empty()
+                    && !content.text.contains('\0')
+                    && content.text.len() <= bamboo_domain::MAX_SESSION_PEER_MESSAGE_BYTES)
+        {
+            return Err(invalid(
+                "remote peer message must be bounded text with its canonical identity",
+            ));
+        }
+        let (authority, gate) = self
+            .sessions
+            .lock_remote_peer_to_parent(caller, source, parent, fence, placement)
+            .await
+            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+        self.deliver_with_lifecycle_held_state(
+            envelope,
+            InboxAuthority::Unscoped { _guard: authority },
+            Some(&gate),
+            Some(SessionInboxActivationIntent::with_delivery(
+                SessionMessageDeliveryIntent::QueueOnly,
+            )),
+        )
+        .await
+    }
+
     async fn deliver_stopped_child_steering(
         &self,
         envelope: &SessionMessageEnvelope,

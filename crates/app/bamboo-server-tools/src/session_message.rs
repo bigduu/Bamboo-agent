@@ -9,6 +9,7 @@ use bamboo_agent_core::tools::{
 };
 use bamboo_domain::{SessionInboxError, SessionMessageDeliveryIntent};
 use bamboo_engine::{SessionMessenger, SessionMessengerError, SessionPeerDeliveryReceipt};
+use bamboo_subagent::proto::RemotePeerSendRequest;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -75,34 +76,64 @@ impl SessionMessageTool {
     }
 }
 
-/// The read-only Session message surface of a scoped remote Worker Run.
-pub struct SessionPeerDiscoveryTool {
+/// The Session message surface bound to a scoped remote Worker Run.
+pub struct RemoteSessionMessageTool {
     host: bamboo_subagent::executor::HostBridge,
     session_id: String,
+    send_to_parent: bool,
 }
 
-impl SessionPeerDiscoveryTool {
-    pub fn new(host: bamboo_subagent::executor::HostBridge, session_id: String) -> Self {
-        Self { host, session_id }
+impl RemoteSessionMessageTool {
+    pub fn new(
+        host: bamboo_subagent::executor::HostBridge,
+        session_id: String,
+        send_to_parent: bool,
+    ) -> Self {
+        Self {
+            host,
+            session_id,
+            send_to_parent,
+        }
     }
 
-    fn validate_request(&self, args: &Value, ctx: &ToolCtx) -> Result<(), ToolError> {
+    fn request(
+        &self,
+        args: &Value,
+        ctx: &ToolCtx,
+    ) -> Result<Option<RemotePeerSendRequest>, ToolError> {
         if ctx.session_id() != Some(self.session_id.as_str()) {
             return Err(ToolError::Execution(
                 "session_message requires the active Worker Session".into(),
             ));
         }
-        if args != &json!({"action":"list_targets"}) {
-            return Err(ToolError::InvalidArguments(
-                "expected session_message list_targets".into(),
-            ));
+        match serde_json::from_value(args.clone()) {
+            Ok(SessionMessageArgs::ListTargets) => Ok(None),
+            Ok(SessionMessageArgs::Send {
+                target_session_id,
+                operation_id,
+                message,
+                target_ref: None,
+                delivery_intent: Some(SessionMessageDeliveryIntent::QueueOnly),
+            }) if self.send_to_parent && !ctx.plan_read_only => {
+                let request = RemotePeerSendRequest {
+                    target_session_id,
+                    operation_id,
+                    message,
+                };
+                request
+                    .validate()
+                    .map_err(|error| ToolError::InvalidArguments(error.into()))?;
+                Ok(Some(request))
+            }
+            _ => Err(ToolError::InvalidArguments(
+                "unsupported remote session_message arguments".into(),
+            )),
         }
-        Ok(())
     }
 }
 
 #[async_trait]
-impl FrameworkSessionToolGuard for SessionPeerDiscoveryTool {
+impl FrameworkSessionToolGuard for RemoteSessionMessageTool {
     async fn check(
         &self,
         _: FrameworkSessionToolKind,
@@ -110,21 +141,43 @@ impl FrameworkSessionToolGuard for SessionPeerDiscoveryTool {
         args: &Value,
         ctx: &ToolCtx,
     ) -> Result<(), ToolError> {
-        self.validate_request(args, ctx)
+        self.request(args, ctx).map(|_| ())
     }
 }
 
 #[async_trait]
-impl Tool for SessionPeerDiscoveryTool {
+impl Tool for RemoteSessionMessageTool {
     fn name(&self) -> &str {
         "session_message"
     }
 
+    fn execution_contract(&self) -> Option<&'static str> {
+        self.send_to_parent
+            .then_some(SCOPED_SESSION_SEND_EXECUTION_CONTRACT)
+    }
+
     fn description(&self) -> &str {
+        if self.send_to_parent {
+            return "List authorized logical Session peers, or queue collaboration text to your direct parent. For send, provide the parent's logical Session ID, an operation_id, message and delivery_intent=queue_only. Reuse the same operation id and arguments if the result is uncertain. A receipt confirms durable admission. The parent's next safe point can consume the message.";
+        }
         "List authorized logical Session peers in the current task tree. The listing contains their logical IDs and bounded status metadata."
     }
 
     fn parameters_schema(&self) -> Value {
+        if self.send_to_parent {
+            return json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "action": { "type": "string", "enum": ["list_targets", "send"] },
+                    "target_session_id": { "type":"string", "minLength":1, "maxLength":256 },
+                    "operation_id": { "type":"string", "minLength":1, "maxLength":256 },
+                    "message": { "type":"string", "minLength":1, "maxLength":16384 },
+                    "delivery_intent": { "type":"string", "enum":["queue_only"] },
+                },
+                "required": ["action"]
+            });
+        }
         json!({
             "type": "object",
             "additionalProperties": false,
@@ -133,12 +186,30 @@ impl Tool for SessionPeerDiscoveryTool {
         })
     }
 
-    fn classify(&self, _args: &Value) -> ToolClass {
-        ToolClass::READONLY_PARALLEL
+    fn classify(&self, args: &Value) -> ToolClass {
+        if args.get("action").and_then(Value::as_str) == Some("list_targets") {
+            ToolClass::READONLY_PARALLEL
+        } else {
+            ToolClass::MUTATING_SERIAL
+        }
     }
 
     async fn invoke(&self, args: Value, ctx: ToolCtx) -> Result<ToolOutcome, ToolError> {
-        self.validate_request(&args, &ctx)?;
+        if let Some(request) = self.request(&args, &ctx)? {
+            let receipt = self
+                .host
+                .queue_peer_message(request)
+                .await
+                .map_err(ToolError::Execution)?;
+            return delivery_outcome(Ok(SessionPeerDeliveryReceipt {
+                delivery: bamboo_domain::SessionInboxReceipt {
+                    id: receipt.message_id,
+                    generation: receipt.inbox_generation,
+                },
+                activation: None,
+                active_delivery_notified: receipt.active_delivery_notified,
+            }));
+        }
         let peers = self
             .host
             .list_peer_targets()
@@ -766,8 +837,12 @@ mod tests {
         use bamboo_subagent::executor::{HostBridge, HostRequestKind};
 
         let (bridge, mut requests) = HostBridge::channel();
-        let tool = Arc::new(SessionPeerDiscoveryTool::new(bridge, "worker".into()));
-        let tools = crate::framework_session_tools::assemble_remote_peer_discovery(
+        let tool = Arc::new(RemoteSessionMessageTool::new(
+            bridge,
+            "worker".into(),
+            false,
+        ));
+        let tools = crate::framework_session_tools::assemble_remote_session_message(
             Arc::new(bamboo_tools::BuiltinToolExecutor::new()),
             tool.clone(),
         );

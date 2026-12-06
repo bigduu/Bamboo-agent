@@ -76,7 +76,15 @@ for an ordinary Child activation. Add `session_message` to the placement's
 `peer_targets_request` from the Worker to its Host and `peer_targets_reply` on
 the reverse route. The Host resolves the live logical tree under the current
 Actor lease. Workers receive the same bounded member metadata as a local
-listing. Send, reply, and steer require a runtime that owns peer delivery.
+listing.
+
+For an ordinary remote Child to queue peer text to its direct parent, also
+require and advertise `session_message.send` and allow `peer_message_request`
+and `peer_message_reply` in the corresponding broker directions. Use
+`session_message send` with `delivery_intent: "queue_only"` and the parent's
+logical ID. The active Host policy must authorize the operation. The Host
+retains the source Actor fence through Inbox publication. Exact retries keep
+their original receipt and an idle parent stays idle until an independent turn.
 
 SDK callers enable the delivery plane with
 `AgentBuilder::session_delivery(router)` and
