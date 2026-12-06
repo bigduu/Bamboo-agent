@@ -54,9 +54,9 @@ receipt. Priority and deadline do not participate in the current claim comparato
 Like any ordinary update, changing `updated_seq` can affect its existing oldest-update
 ordering; no priority-based scheduling policy is enabled here. These edits do not
 steer a Worker, replace a contract, invalidate submitted evidence, grant tools,
-move Sprint membership, clear a resource claim or mark work complete. Inspect and Project board return the same
-Ticket fields. Priority-based sorting remains separate query work. Clients must
-not label an absent deadline as overdue.
+move Sprint membership, clear a resource claim or mark work complete. Inspect and
+Project board return the same Ticket fields. Clients must not label an absent
+deadline as overdue.
 
 ## Fixed-as-of overdue board filter
 
@@ -81,6 +81,32 @@ keeps its original Ticket/planning snapshot while metadata changes. Omitting or
 sending null preserves the previous request serialization and cursor identity.
 This is a read-only selection and does not change priority, deadlines, receipts,
 claims, assignment identity, Sprint membership or scheduling.
+
+## Project board planning queries
+
+A Host with `project_board_planning_v1: true` on the Project board response
+supports the optional `order` and `priority` request fields:
+
+```json
+{"project_id":"project-a","limit":25,"order":"expected_completion","priority":"high","overdue_as_of":"2026-12-01T18:00:00+08:00"}
+```
+
+- `updated` orders by latest Ticket update sequence first.
+- `priority` orders critical, high, medium, then low.
+- `expected_completion` orders by earliest desired deadline instant first and
+  places unset deadlines last.
+
+Equal sort keys retain Ticket ID order. Omitting `order` or sending null retains
+the existing Ticket ID order. `priority` matches one of the four canonical
+values, including the default medium value on older Tickets. Omission or null
+includes all priorities.
+
+Filtering and ordering use the selected snapshot before pagination. Priority
+filters compose with Project, Sprint, archive, cancelled and overdue filters.
+Counts describe the entire filtered snapshot under the board's existing
+visibility rules. Cursor continuations must send the same order and priority;
+changing or clearing either starts a fresh query. Omitting both preserves the
+previous cursor identity.
 
 The first explicit planning mutation, including a reset to medium/null, advances
 the snapshot to schema 7 so schema-6 writers fail closed. This writer knows and

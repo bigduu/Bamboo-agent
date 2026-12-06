@@ -220,6 +220,8 @@ fn project_board_request(
         include_archived: false,
         sprint_filter: None,
         overdue_as_of: None,
+        order: None,
+        priority: None,
         limit: 24,
         cursor,
         fixed_commit,
