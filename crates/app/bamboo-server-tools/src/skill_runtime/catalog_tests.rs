@@ -1289,6 +1289,22 @@ async fn skills_read_tiny_indivisible_empty_eof_handles_and_flat_schema() {
     let tool = reader(&fixture);
     assert_eq!(tool.name(), "skills_read");
     assert_eq!(tool.parameters_schema()["additionalProperties"], false);
+    let package_path = fixture._directory.path().join("skills/catalog-0");
+    let error = read_page(
+        &tool,
+        &fixture.ctx,
+        &package_path.to_string_lossy(),
+        "SKILL.md",
+        None,
+    )
+    .await
+    .expect_err("a package path does not select a Skill");
+    assert!(
+        error
+            .to_string()
+            .contains("Use a package identifier returned by skills_list"),
+        "{error}"
+    );
     for args in [
         json!({}),
         json!({"package":"catalog-0","scope":"Global"}),
@@ -1555,7 +1571,8 @@ async fn skills_read_cursor_rejects_current_raw_physical_policy_mode_and_project
             .await
             .as_mut()
             .unwrap()
-            .response_bytes = 350;
+            // Fit a catalog entry while forcing the raw file to span multiple pages.
+            .response_bytes = 1_024;
         let tool = reader(&fixture);
         let (_, page) = read_page(&tool, &fixture.ctx, "catalog-0", "references/raw.txt", None)
             .await
@@ -1623,18 +1640,31 @@ async fn skills_read_cursor_rejects_current_raw_physical_policy_mode_and_project
             }
             _ => unreachable!(),
         }
+        let result = read_page(
+            &tool,
+            &fixture.ctx,
+            "catalog-0",
+            "references/raw.txt",
+            Some(cursor),
+        )
+        .await;
         assert!(
-            read_page(
-                &tool,
-                &fixture.ctx,
-                "catalog-0",
-                "references/raw.txt",
-                Some(cursor)
-            )
-            .await
-            .is_err(),
+            result.is_err(),
             "old cursor must reject {change}, including byte-identical physical replacement"
         );
+        if change == "raw" {
+            let error = result.unwrap_err();
+            assert!(
+                error.to_string().contains("Run skills_list again"),
+                "{error}"
+            );
+            let (_, catalog) = fixture.page(None, 1).await.unwrap();
+            let package = catalog["skills"][0]["package"].as_str().unwrap();
+            let (_, fresh) = read_page(&tool, &fixture.ctx, package, "references/raw.txt", None)
+                .await
+                .unwrap();
+            assert_eq!(fresh["contents"], "changed raw data");
+        }
     }
 }
 
@@ -1702,18 +1732,16 @@ async fn skills_read_eviction_during_final_probe_never_revives_the_old_cursor() 
         .await
         .unwrap();
     assert_ne!(replacement["next_cursor"].as_str(), Some(cursor));
-    assert!(
-        read_page(
-            &tool,
-            &fixture.ctx,
-            "catalog-0",
-            "references/raw.txt",
-            Some(cursor)
-        )
-        .await
-        .is_err(),
-        "identical reread must not resurrect an evicted cursor"
-    );
+    let stale = read_page(
+        &tool,
+        &fixture.ctx,
+        "catalog-0",
+        "references/raw.txt",
+        Some(cursor),
+    )
+    .await
+    .expect_err("identical reread must not resurrect an evicted cursor");
+    assert!(stale.to_string().contains("without a cursor"), "{stale}");
 }
 
 #[cfg(windows)]
