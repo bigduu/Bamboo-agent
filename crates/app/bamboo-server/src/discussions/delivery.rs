@@ -59,7 +59,8 @@ impl PendingPage {
                 .iter()
                 .filter(|message| {
                     message.post.recipients().any(|id| id == binding.member.id)
-                        || (binding.auto_participate && plain_owner_message(message))
+                        || (binding.follows_group_message(message.sequence)
+                            && plain_owner_message(message))
                 })
                 .cloned()
                 .collect(),
@@ -215,7 +216,7 @@ impl Discussions {
                 message_data(&binding, message),
                 binding.wake_on_mention || binding.auto_participate,
             ),
-            Delivery::GroupMessage(message) if binding.auto_participate => (
+            Delivery::GroupMessage(message) if binding.follows_group_message(message.sequence) => (
                 SessionMessageId::stable("discussion-participation-message:v1", &json!([group_id, member_id, message.sequence])),
                 message.created_at,
                 PARTICIPATION_INSTRUCTION,
@@ -256,5 +257,77 @@ impl Discussions {
                 .map_err(internal)?;
         }
         Ok(wake)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::discussions::{Member, Post};
+    use uuid::Uuid;
+
+    #[test]
+    fn opted_in_peer_receives_new_owner_messages_and_old_explicit_mentions_only() {
+        let receiver = Member {
+            id: Uuid::new_v4(),
+            name: "Implementer".into(),
+            role: "Build".into(),
+            guest_kind: None,
+        };
+        let binding = Binding {
+            group_id: Uuid::new_v4(),
+            title: Some("Collaboration".into()),
+            member: receiver.clone(),
+            session_id: "implementer".into(),
+            session_birth: Utc::now(),
+            wake_on_mention: false,
+            delivery_cursor: 0,
+            auto_participate: true,
+            participation_after: 2,
+            participation_start: None,
+        };
+        let sender = Member {
+            id: Uuid::new_v4(),
+            name: "Reviewer".into(),
+            role: "Review".into(),
+            guest_kind: None,
+        };
+        let post = |sequence, kind, mention, guest_kind| Message {
+            sequence,
+            created_at: Utc::now(),
+            author: Member {
+                guest_kind,
+                ..sender.clone()
+            },
+            kind,
+            post: Post {
+                operation_id: Uuid::new_v4(),
+                text: "Update".into(),
+                mention,
+                mentions: Vec::new(),
+            },
+            mention_name: None,
+            mention_role: None,
+            mention_members: Vec::new(),
+        };
+        let group = Group {
+            name: "Collaboration".into(),
+            guests: Default::default(),
+            messages: vec![
+                post(1, AuthorKind::Human, None, None),
+                post(2, AuthorKind::Human, Some(receiver.id), None),
+                post(3, AuthorKind::Agent, None, None),
+                post(4, AuthorKind::Human, None, Some(AuthorKind::Human)),
+                post(5, AuthorKind::Human, None, None),
+            ],
+        };
+        let page = PendingPage::for_binding(&binding, &group).unwrap();
+        let sequences: Vec<_> = page
+            .messages
+            .iter()
+            .map(|message| message.sequence)
+            .collect();
+        assert_eq!(sequences, [2, 5]);
+        assert_eq!(page.cursor, 5);
     }
 }

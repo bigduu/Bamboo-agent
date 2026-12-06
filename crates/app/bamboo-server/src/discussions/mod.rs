@@ -101,6 +101,8 @@ pub(super) struct Binding {
     delivery_cursor: u64,
     #[serde(default)]
     auto_participate: bool,
+    #[serde(default)]
+    participation_after: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     participation_start: Option<ParticipationStart>,
 }
@@ -141,6 +143,10 @@ struct LocalMemberSession {
 }
 
 impl Binding {
+    fn follows_group_message(&self, sequence: u64) -> bool {
+        self.auto_participate && sequence > self.participation_after
+    }
+
     fn matches_session(&self, session_id: &str, birth: DateTime<Utc>) -> bool {
         self.session_id == session_id && self.session_birth == birth
     }
@@ -421,6 +427,7 @@ impl Discussions {
             wake_on_mention: settings.wake_on_mention,
             delivery_cursor: 0,
             auto_participate: settings.auto_participate,
+            participation_after: 0,
             participation_start: settings.auto_participate.then(ParticipationStart::new),
         })
     }
@@ -482,6 +489,7 @@ impl Discussions {
                 let mut binding = proposed.clone();
                 binding.title = Some(group.name.clone());
                 binding.delivery_cursor = group.messages.len() as u64;
+                binding.participation_after = binding.delivery_cursor;
                 state.local_members.entry(id).or_default().push(binding);
                 group_summary(state, id)
             })
@@ -500,6 +508,12 @@ impl Discussions {
         let _membership = self.membership.lock().await;
         self.store
             .update(move |state| {
+                let sequence = state
+                    .groups
+                    .get(&id)
+                    .ok_or_else(binding_unavailable)?
+                    .messages
+                    .len() as u64;
                 let binding = state
                     .group_bindings_mut(id)
                     .find(|binding| binding.member.id == member_id)
@@ -509,6 +523,7 @@ impl Discussions {
                     auto_participate.filter(|enabled| *enabled != binding.auto_participate)
                 {
                     binding.auto_participate = enabled;
+                    binding.participation_after = sequence;
                     binding.participation_start = enabled.then(ParticipationStart::new);
                 }
                 group_summary(state, id)
