@@ -3,9 +3,10 @@ use chrono::{DateTime, Utc};
 
 use super::image_fallback::resolve_image_fallback;
 use super::{ExecuteRequest, ExecuteSyncInfo, ExecuteSyncReason};
-use crate::app_state::AppState;
+use crate::app_state::{AgentStatus, AppState};
 use crate::handlers::agent::chat::{ChatResponse, HttpExecuteAdmission};
-use bamboo_domain::SessionActivationPort;
+use bamboo_domain::session::runtime_metadata_access::QUEUED_CHAT_INGRESS_KEY;
+use bamboo_domain::{SessionActivationPort, SessionMessageId};
 use bamboo_engine::execution::SessionExecutionReservation;
 use bamboo_engine::model_areas::resolve_global_area_models;
 use bamboo_engine::model_config_helper::{
@@ -333,22 +334,32 @@ async fn root_reservation_changed(
     session_id: &str,
     req: &ExecuteRequest,
     origin: ExecuteOrigin<'_>,
+    session_created_at: DateTime<Utc>,
 ) -> HttpResponse {
-    let retry = || {
-        crate::error::json_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Root admission changed before ownership; retry execute",
+    if matches!(origin, ExecuteOrigin::Http)
+        && !req.live_bootstrap_resume
+        && !matches!(
+            req.upstream_retry,
+            Some(bamboo_llm::retry::UpstreamRetry::UntilCancelled)
         )
-    };
+    {
+        return Box::pin(recheck_plain_root_resume(
+            state,
+            session_id,
+            req,
+            session_created_at,
+        ))
+        .await;
+    }
     let ExecuteOrigin::Chat {
         input,
         admitted_birth: Some(admitted_birth),
     } = origin
     else {
-        return retry();
+        return root_reservation_retry_response();
     };
     if input.message_id.is_none() || input.ingress_seq.unwrap_or_default() == 0 {
-        return retry();
+        return root_reservation_retry_response();
     }
     let session = match state.storage.load_session(session_id).await {
         Ok(Some(session))
@@ -357,7 +368,7 @@ async fn root_reservation_changed(
         {
             session
         }
-        Ok(_) => return retry(),
+        Ok(_) => return root_reservation_retry_response(),
         Err(error) => return internal_server_error_response(error.to_string()),
     };
     if let Some(response) = execution_block(&session) {
@@ -367,20 +378,164 @@ async fn root_reservation_changed(
     // wake reconciliation can deliver it. An unscoped HTTP wake could target
     // a replacement Session created after this lifetime check.
     let snapshot = bamboo_engine::session_app::types::ServerExecuteSnapshot::from_session(&session);
+    response::yielded_response(
+        origin,
+        session_id,
+        rechecked_execute_sync(state, req, &snapshot),
+    )
+}
+
+fn root_reservation_retry_response() -> HttpResponse {
+    crate::error::json_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Root admission changed before ownership; retry execute",
+    )
+}
+
+async fn recheck_plain_root_resume(
+    state: &AppState,
+    session_id: &str,
+    req: &ExecuteRequest,
+    session_created_at: DateTime<Utc>,
+) -> HttpResponse {
+    // Inbox precedes Main: a consumer checkpoints the input before ACKing it.
+    let Ok(backlog) = state.session_inbox.inspect(session_id).await else {
+        return root_reservation_retry_response();
+    };
+    let Ok(Some(session)) = state.storage.load_session(session_id).await else {
+        return root_reservation_retry_response();
+    };
+    if session.created_at != session_created_at || !crate::skill_runtime::registered_main(&session)
+    {
+        return root_reservation_retry_response();
+    }
+    if let Some(response) = execution_block(&session) {
+        return response;
+    }
+
+    let (attached_run, runner_busy) = {
+        let runners = state.agent_runners.read().await;
+        runners.get(session_id).map_or((None, false), |runner| {
+            let resetting = runner.root_reset_admission_reserved();
+            let running = matches!(runner.status, AgentStatus::Running);
+            let attached = running
+                && !resetting
+                && runner
+                    .root_conversation_observation()
+                    .is_some_and(|run| run.matches(&session));
+            (
+                attached.then(|| (runner.run_id.clone(), runner.cancel_token.is_cancelled())),
+                resetting || running || matches!(runner.status, AgentStatus::Pending),
+            )
+        })
+    };
+    let router = &state.session_activation_router;
+    let owner = router.current_run_id(session_id).await;
+    let owner_is_active = match owner.as_deref() {
+        Some(run_id) => router.owns_run(session_id, run_id).await,
+        None => false,
+    };
+    let snapshot = bamboo_engine::session_app::types::ServerExecuteSnapshot::from_session(&session);
+    if let Some((run_id, false)) = attached_run
+        .as_ref()
+        .filter(|(run_id, _)| owner_is_active && owner.as_ref() == Some(run_id))
+    {
+        let mut sync = rechecked_execute_sync(state, req, &snapshot);
+        if sync.need_sync {
+            return completed_response(ExecuteOrigin::Http, session_id, sync);
+        }
+        sync.has_pending_user_message = false;
+        return already_running_response(
+            ExecuteOrigin::Http,
+            session_id,
+            sync,
+            Some(run_id.clone()),
+        );
+    }
+
+    let run_status = session.last_run_status();
+    // The exact terminal run can still be publishing history after saving Main.
+    let terminal_handoff = match owner.as_deref() {
+        Some(run_id) if !owner_is_active => state
+            .session_store
+            .has_root_terminal_checkpoint_for_run(&session, run_id)
+            .await
+            .unwrap_or(false),
+        _ => false,
+    };
+    let runner_is_finishing = terminal_handoff
+        && attached_run
+            .as_ref()
+            .is_some_and(|(run_id, _)| owner.as_ref() == Some(run_id));
+    if (runner_busy && !runner_is_finishing)
+        || backlog.pending != 0
+        || backlog.claimed != 0
+        || snapshot.has_pending_user_message
+        || session.has_pending_injected_messages()
+        || session.has_runtime_wait()
+    {
+        return root_reservation_retry_response();
+    }
+    if matches!(
+        run_status.as_deref(),
+        Some("pending" | "running" | "suspended")
+    ) || session.agent_runtime_state.as_ref().is_some_and(|runtime| {
+        matches!(
+            runtime.status,
+            bamboo_domain::AgentStatusState::Initializing
+                | bamboo_domain::AgentStatusState::Running
+                | bamboo_domain::AgentStatusState::Finalizing
+        )
+    }) {
+        return root_reservation_retry_response();
+    }
+
+    let owner_is_settled = if owner.is_some() {
+        terminal_handoff
+    } else {
+        !router.has_activation_owner_or_reservation(session_id).await
+    };
+    if !owner_is_settled {
+        return root_reservation_retry_response();
+    }
+    // Coordinator-owned admission can leave the legacy projection on Main.
+    // Its exact durable ACK establishes that this marker no longer owns work.
+    if let Some(id) = session.metadata.get(QUEUED_CHAT_INGRESS_KEY) {
+        let Ok(id) = SessionMessageId::parse(id) else {
+            return root_reservation_retry_response();
+        };
+        if !matches!(
+            state.session_inbox.was_admitted(session_id, &id).await,
+            Ok(true)
+        ) {
+            return root_reservation_retry_response();
+        }
+    }
+    if state.session_inbox.inspect(session_id).await.ok() != Some(backlog) {
+        return root_reservation_retry_response();
+    }
+    completed_response(
+        ExecuteOrigin::Http,
+        session_id,
+        rechecked_execute_sync(state, req, &snapshot),
+    )
+}
+
+fn rechecked_execute_sync(
+    state: &AppState,
+    req: &ExecuteRequest,
+    snapshot: &bamboo_engine::session_app::types::ServerExecuteSnapshot,
+) -> ExecuteSyncInfo {
     let client_sync = execution_client_sync(req);
     let reason =
-        bamboo_engine::session_app::execute::evaluate_client_sync(client_sync.as_ref(), &snapshot);
+        bamboo_engine::session_app::execute::evaluate_client_sync(client_sync.as_ref(), snapshot);
     if let Some(reason) = reason {
         state
             .metrics_service
             .collector()
             .execute_sync_mismatch(reason.as_str(), Utc::now());
     }
-    response::yielded_response(
-        origin,
-        session_id,
-        server_snapshot_to_sync_info(&snapshot, reason),
-    )
+    server_snapshot_to_sync_info(snapshot, reason)
 }
 
 struct RestoredFreshAdmission {
@@ -573,9 +728,15 @@ async fn handle_reserved_execute(
                 .await
             {
                 Ok(HttpExecuteAdmission::Checked(admission)) => admission,
-                Ok(HttpExecuteAdmission::RootReservationChanged) => {
-                    return Box::pin(root_reservation_changed(&state, &session_id, &req, origin))
-                        .await;
+                Ok(HttpExecuteAdmission::RootReservationChanged { session_created_at }) => {
+                    return Box::pin(root_reservation_changed(
+                        &state,
+                        &session_id,
+                        &req,
+                        origin,
+                        session_created_at,
+                    ))
+                    .await;
                 }
                 Err(response) => return *response,
             },

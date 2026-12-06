@@ -1980,18 +1980,24 @@ test('hover and straight drag change the shared page and reject stale coordinate
       x: 60, y: 120, to_x: 270, to_y: 120, expected_epoch: dropReady.result.page_epoch,
     })).code, 'stale_epoch');
 
-    const downReady = await call('navigate', { url: url + 'navigate-on-down', expected_epoch: dropNav.result.page_epoch });
-    assert.equal(downReady.ok, true);
-    const downNav = await call('drag_at', {
-      x: 60, y: 120, to_x: 270, to_y: 120, expected_epoch: downReady.result.page_epoch,
-    });
-    assert.equal(downNav.ok, true);
-    assert.match(downNav.result.url, /\/after-down$/);
-    assert.notEqual(downNav.result.page_epoch, downReady.result.page_epoch);
-    assert.equal((await call('click_selector', { selector: '#probe', expected_epoch: downNav.result.page_epoch })).ok, true);
-    assert.match((await call('dom')).result.html, /<output>clicked<\/output>/);
+    let afterDownEpoch = dropNav.result.page_epoch;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      const downReady = await call('navigate', { url: url + 'navigate-on-down', expected_epoch: afterDownEpoch });
+      assert.equal(downReady.ok, true);
+      const downStarted = performance.now();
+      const downNav = await call('drag_at', {
+        x: 60, y: 120, to_x: 270, to_y: 120, expected_epoch: downReady.result.page_epoch,
+      });
+      const elapsed = Math.round(performance.now() - downStarted);
+      assert.equal(downNav.ok, true, `pointer-down drag ${attempt} failed after ${elapsed} ms with ${downNav.code}\n${downNav.error}`);
+      assert.match(downNav.result.url, /\/after-down$/);
+      afterDownEpoch = downNav.result.page_epoch;
+      assert.notEqual(afterDownEpoch, downReady.result.page_epoch);
+      assert.equal((await call('click_selector', { selector: '#probe', expected_epoch: afterDownEpoch })).ok, true);
+      assert.match((await call('dom')).result.html, /<output>clicked<\/output>/);
+    }
 
-    const moveReady = await call('navigate', { url: url + 'navigate-on-move', expected_epoch: downNav.result.page_epoch });
+    const moveReady = await call('navigate', { url: url + 'navigate-on-move', expected_epoch: afterDownEpoch });
     assert.equal(moveReady.ok, true);
     const moveStarted = performance.now();
     const moveNav = await call('drag_at', {
@@ -2243,6 +2249,98 @@ test('hover and straight drag change the shared page and reject stale coordinate
     host.kill();
     fixture.close();
     await once(fixture, 'close');
+  }
+});
+
+test('a stalled mouse release returns a timeout and retires the affected tab', async () => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'bamboo-drag-release-'));
+  const preload = path.join(scratch, 'stall-release.cjs');
+  // Preserve real Chromium navigation while holding the release acknowledgment.
+  fs.writeFileSync(preload, `
+    const { chromium } = require(${JSON.stringify(require.resolve('playwright-core'))});
+    const launch = chromium.launch.bind(chromium);
+    chromium.launch = async (...args) => {
+      const browser = await launch(...args);
+      const newContext = browser.newContext.bind(browser);
+      browser.newContext = async (...args) => {
+        const context = await newContext(...args);
+        const newPage = context.newPage.bind(context);
+        context.newPage = async (...args) => {
+          const page = await newPage(...args);
+          const release = page.mouse.up.bind(page.mouse);
+          page.mouse.up = options => {
+            if (/\\/(navigate-on-down|after-down)$/.test(page.url())) return new Promise(() => {});
+            return release(options);
+          };
+          return page;
+        };
+        return context;
+      };
+      return browser;
+    };
+  `);
+  let destinationRequests = 0;
+  const fixture = http.createServer((request, response) => {
+    response.setHeader('content-type', 'text/html; charset=utf-8');
+    if (request.url === '/navigate-on-down') {
+      response.end(`<button style="position:absolute;left:20px;top:80px;width:80px;height:80px"
+        onmousedown="location.href='/after-down'">Drag source</button>`);
+    } else if (request.url === '/after-down') {
+      destinationRequests++;
+      response.end('<main>After down navigation</main>');
+    } else {
+      response.end(`<button id="probe" onclick="document.querySelector('output').textContent='clicked'">Probe</button>
+        <output>idle</output>`);
+    }
+  });
+  fixture.listen(0, '127.0.0.1');
+  await once(fixture, 'listening');
+  const url = `http://127.0.0.1:${fixture.address().port}`;
+  const host = spawn(process.env.BAMBOO_BROWSER_NODE || process.execPath,
+    ['--require', preload, path.join(__dirname, 'host.cjs')], { stdio: ['pipe', 'pipe', 'inherit'] });
+  const hostClosed = once(host, 'close');
+  const call = createHostRpc(host);
+  try {
+    const initial = await call('state');
+    assert.equal(initial.ok, true);
+    const survivor = await call('navigate', { url, expected_epoch: initial.result.page_epoch });
+    assert.equal(survivor.ok, true);
+    const victim = await call('tab_create', {
+      url: url + '/navigate-on-down', expected_epoch: survivor.result.page_epoch,
+    });
+    assert.equal(victim.ok, true);
+    const start = performance.now();
+    const drag = await call('drag_at', {
+      x: 60, y: 120, to_x: 270, to_y: 120, expected_epoch: victim.result.page_epoch,
+    });
+    const elapsed = Math.round(performance.now() - start);
+    assert.equal(drag.code, 'navigation_timeout', JSON.stringify(drag));
+    assert.match(drag.error, /releasing the button/);
+    assert.ok(elapsed >= 20_000 && elapsed < 28_000, `pointer release took ${elapsed} ms`);
+    assert.equal(destinationRequests, 1);
+    assert.equal(host.exitCode, null);
+
+    const surviving = await call('state');
+    assert.equal(surviving.ok, true);
+    assert.equal(surviving.result.active_tab_id, survivor.result.active_tab_id);
+    assert.deepEqual(surviving.result.tabs.map(tab => tab.tab_id), [survivor.result.active_tab_id]);
+    assert.notEqual(surviving.result.page_epoch, victim.result.page_epoch);
+    assert.equal((await call('click_selector', {
+      selector: '#probe', expected_epoch: surviving.result.page_epoch,
+    })).ok, true);
+    assert.match((await call('dom')).result.html, /<output>clicked<\/output>/);
+    assert.equal((await call('close')).ok, true);
+    await hostClosed;
+  } finally {
+    if (host.exitCode === null && host.signalCode === null) {
+      host.stdin.end();
+      host.kill();
+    }
+    await hostClosed;
+    const fixtureClosed = once(fixture, 'close');
+    fixture.close();
+    await fixtureClosed;
+    fs.rmSync(scratch, { recursive: true, force: true });
   }
 });
 

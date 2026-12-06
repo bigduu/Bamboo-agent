@@ -121,6 +121,35 @@ pub struct HistoryCommitAcknowledger {
 
 type ChildHistorySource = Arc<Mutex<Option<(String, String)>>>;
 
+#[cfg(feature = "test-utils")]
+type HistoryCommitPause = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
+#[cfg(feature = "test-utils")]
+static HISTORY_COMMIT_PAUSES: std::sync::LazyLock<Mutex<HashMap<String, HistoryCommitPause>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Pause the next history publication for this Session after its Main save.
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub fn pause_history_commit_for_test(
+    session_id: &str,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (reached, entered) = tokio::sync::oneshot::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    assert!(HISTORY_COMMIT_PAUSES
+        .lock()
+        .unwrap()
+        .insert(session_id.to_owned(), (reached, resume))
+        .is_none());
+    (entered, release)
+}
+
 /// Create the acknowledgment pair shared by an event producer and forwarder.
 pub fn history_commit_barrier() -> (HistoryCommitAcknowledger, HistoryCommitBarrier) {
     let (revision_tx, revision_rx) = watch::channel(0);
@@ -168,6 +197,14 @@ impl HistoryCommitBarrier {
         event_tx: &mpsc::Sender<AgentEvent>,
         session_id: String,
     ) -> bool {
+        #[cfg(feature = "test-utils")]
+        {
+            let pause = HISTORY_COMMIT_PAUSES.lock().unwrap().remove(&session_id);
+            if let Some((reached, resume)) = pause {
+                let _ = reached.send(());
+                let _ = resume.await;
+            }
+        }
         self.send_and_wait_with_child_source(event_tx, session_id, None)
             .await
     }
