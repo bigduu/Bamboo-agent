@@ -190,6 +190,15 @@ async fn background_message_summary_keeps_rounds_running_and_commits_only_its_pr
     tokio::time::timeout(Duration::from_secs(5), summary.started.notified())
         .await
         .expect("the compression model did not receive the checkpoint");
+    let AgentEvent::TokenBudgetUpdated { usage } = received.try_recv().unwrap() else {
+        panic!("publish context pressure before starting the background summary");
+    };
+    let pressure = usage.context_pressure.expect("preflight pressure");
+    assert_eq!(
+        usage.total_tokens, 0,
+        "the request has its own budget update"
+    );
+    assert!(pressure.estimated_input_tokens > 0);
     assert_eq!(main_requests.lock().unwrap().len(), 1);
     assert!(session.compression_events.is_empty());
     assert!(session.force_manual_compression.is_none());
