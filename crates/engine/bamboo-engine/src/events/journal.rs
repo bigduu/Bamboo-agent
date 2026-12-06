@@ -45,6 +45,7 @@ pub const ROTATE_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
 const FILE_PREFIX: &str = "events-";
 const FILE_SUFFIX: &str = ".jsonl";
 const SEQ_PAD_WIDTH: usize = 20;
+const CURSOR_TAIL_BYTES: u64 = 8 * 1024;
 
 fn file_name_for(start_seq: u64) -> String {
     format!("{FILE_PREFIX}{start_seq:0SEQ_PAD_WIDTH$}{FILE_SUFFIX}")
@@ -317,6 +318,51 @@ pub(super) fn read_account_entries_since(
     read_since_rows(dir, since, |entry: &AccountJournalEntry| entry.change.seq)
 }
 
+fn decode_rows<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+) -> impl DoubleEndedIterator<Item = T> + '_ {
+    bytes.split(|byte| *byte == b'\n').filter_map(|line| {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            return None;
+        }
+        serde_json::from_slice(line).ok()
+    })
+}
+
+/// Try a bounded read near the end of a segment. On a miss, rewind for the
+/// ordinary scan. The segment can be appended while a reader holds it open.
+fn read_cursor_tail<T: serde::de::DeserializeOwned>(
+    file: &mut File,
+    since: u64,
+    seq: &impl Fn(&T) -> u64,
+) -> io::Result<Option<Vec<T>>> {
+    let len = file.metadata()?.len();
+    if len <= CURSOR_TAIL_BYTES {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(len - CURSOR_TAIL_BYTES))?;
+    let mut bytes = Vec::with_capacity(CURSOR_TAIL_BYTES as usize);
+    (&mut *file)
+        .take(CURSOR_TAIL_BYTES)
+        .read_to_end(&mut bytes)?;
+
+    // The seek may land inside a row. Once a complete row reaches the
+    // cursor, the segment's increasing sequences rule out earlier matches.
+    if let Some(end_of_first_line) = bytes.iter().position(|byte| *byte == b'\n') {
+        let mut tail = Vec::new();
+        for row in decode_rows::<T>(&bytes[end_of_first_line + 1..]).rev() {
+            if seq(&row) <= since {
+                tail.reverse();
+                return Ok(Some(tail));
+            }
+            tail.push(row);
+        }
+    }
+    file.rewind()?;
+    Ok(None)
+}
+
 fn read_since_rows<T: serde::de::DeserializeOwned>(
     dir: &Path,
     since: u64,
@@ -324,7 +370,7 @@ fn read_since_rows<T: serde::de::DeserializeOwned>(
 ) -> io::Result<Vec<T>> {
     let files = list_journal_files(dir)?;
     let mut out = Vec::new();
-    for (idx, (_start, path)) in files.iter().enumerate() {
+    for (idx, (start, path)) in files.iter().enumerate() {
         // Skip a file only when the *next* file's start-seq proves this whole
         // file precedes `since` (i.e. every event here is <= since).
         if let Some((next_start, _)) = files.get(idx + 1) {
@@ -332,18 +378,16 @@ fn read_since_rows<T: serde::de::DeserializeOwned>(
                 continue;
             }
         }
-        let contents = std::fs::read(path)?;
-        for line in contents.split(|byte| *byte == b'\n') {
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
-            if line.is_empty() {
+        let mut file = File::open(path)?;
+        if *start <= since {
+            if let Some(tail) = read_cursor_tail(&mut file, since, &seq)? {
+                out.extend(tail);
                 continue;
             }
-            if let Ok(entry) = serde_json::from_slice::<T>(line) {
-                if seq(&entry) > since {
-                    out.push(entry);
-                }
-            }
         }
+        let mut contents = Vec::new();
+        file.read_to_end(&mut contents)?;
+        out.extend(decode_rows::<T>(&contents).filter(|entry| seq(entry) > since));
     }
     Ok(out)
 }
@@ -400,6 +444,47 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "release-mode benchmark for account feed cursor replay"]
+    fn benchmark_account_feed_resume() {
+        use std::time::Instant;
+
+        fn measure(dir: &Path, total: u64, since: u64, workload: &str) {
+            const SAMPLES: usize = 40;
+            let mut samples = Vec::with_capacity(SAMPLES);
+            for iteration in 0..=SAMPLES {
+                let start = Instant::now();
+                let events = read_since(dir, since).unwrap();
+                let elapsed = start.elapsed();
+                assert!(events.iter().map(|event| event.seq).eq(since + 1..=total));
+                if iteration != 0 {
+                    samples.push(elapsed);
+                }
+            }
+            samples.sort_unstable();
+            println!(
+                "BENCH account-feed workload={workload} events={total} p50_us={} p95_us={}",
+                samples[(SAMPLES - 1) / 2].as_micros(),
+                samples[(SAMPLES * 95).div_ceil(100) - 1].as_micros(),
+            );
+        }
+
+        for total in [1_000, 20_000, 50_000] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut journal, _) = EventJournal::open(dir.path().to_path_buf()).unwrap();
+            for seq in 1..=total {
+                journal.append(&ev(seq)).unwrap();
+            }
+            drop(journal);
+            assert_eq!(list_journal_files(dir.path()).unwrap().len(), 1);
+            measure(dir.path(), total, total - 8, "near-tail");
+            measure(dir.path(), total, total, "caught-up");
+            if total == 50_000 {
+                measure(dir.path(), total, 1_000, "older-cursor");
+            }
+        }
+    }
+
+    #[test]
     fn round_trips_and_reads_since() {
         let dir = tempfile::tempdir().unwrap();
         let (mut j, max) = EventJournal::open(dir.path().to_path_buf()).unwrap();
@@ -418,6 +503,65 @@ mod tests {
 
         let none = read_since(dir.path(), 5).unwrap();
         assert!(none.is_empty());
+    }
+
+    #[test]
+    fn large_segment_resume_preserves_order_and_account_entry_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut journal, _) = EventJournal::open(dir.path().to_path_buf()).unwrap();
+        for seq in 1..=512 {
+            journal.append(&ev(seq)).unwrap();
+        }
+        drop(journal);
+
+        let path = dir.path().join(file_name_for(1));
+        let mut file = OpenOptions::new().append(true).open(path).unwrap();
+        assert!(file.metadata().unwrap().len() > CURSOR_TAIL_BYTES);
+        file.write_all(b"invalid row\n").unwrap();
+        let marked = AccountJournalEntry {
+            change: ev(513),
+            child_completion_id: Some("completed-child".into()),
+        };
+        serde_json::to_writer(&mut file, &marked).unwrap();
+        file.write_all(b"\r\n{\"seq\":514,").unwrap();
+        drop(file);
+
+        let (mut journal, max) = EventJournal::open(dir.path().to_path_buf()).unwrap();
+        assert_eq!(max, 513);
+        journal.append(&ev(514)).unwrap();
+        journal.append(&ev(515)).unwrap();
+        drop(journal);
+
+        let tail = read_since(dir.path(), 509).unwrap();
+        assert!(tail.iter().map(|event| event.seq).eq(510..=515));
+        let entries = read_account_entries_since(dir.path(), 512).unwrap();
+        assert!(entries.iter().map(|entry| entry.change.seq).eq(513..=515));
+        assert_eq!(
+            entries[0].child_completion_id.as_deref(),
+            Some("completed-child")
+        );
+        let older = read_since(dir.path(), 2).unwrap();
+        assert!(older.iter().map(|event| event.seq).eq(3..=515));
+    }
+
+    #[test]
+    fn tail_resume_falls_back_for_a_row_larger_than_the_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut journal, _) = EventJournal::open(dir.path().to_path_buf()).unwrap();
+        journal.append(&ev(1)).unwrap();
+        let id = "x".repeat(CURSOR_TAIL_BYTES as usize);
+        let mut event = ev(2);
+        event.event = AgentEvent::SessionDeleted {
+            session_id: id.clone(),
+        };
+        event.session_id = Some(id.clone());
+        journal.append(&event).unwrap();
+        drop(journal);
+
+        let tail = read_since(dir.path(), 1).unwrap();
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].seq, 2);
+        assert_eq!(tail[0].session_id.as_deref(), Some(id.as_str()));
     }
 
     #[test]
