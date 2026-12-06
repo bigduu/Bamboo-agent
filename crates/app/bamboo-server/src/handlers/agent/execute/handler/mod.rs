@@ -90,6 +90,7 @@ pub async fn handler(
                 req,
                 selected,
                 ExecuteOrigin::Http,
+                &mut None,
             ))
             .await
         }
@@ -200,6 +201,7 @@ pub async fn handle_execute(
         req,
         None,
         ExecuteOrigin::InProcess,
+        &mut None,
     ))
     .await
 }
@@ -230,6 +232,7 @@ pub(crate) async fn start_chat_turn(
     replay: bool,
     birth: Option<DateTime<Utc>>,
     admitted_birth: Option<DateTime<Utc>>,
+    mut owner: Option<SessionExecutionReservation>,
 ) -> HttpResponse {
     let selected = if replay || birth.is_some() {
         let Some((id, generation)) = chat
@@ -283,8 +286,10 @@ pub(crate) async fn start_chat_turn(
         web::Json(execution),
         selected,
         origin,
+        &mut owner,
     ))
     .await;
+    abandon_admission_reservation(&mut owner).await;
     let queued = response
         .extensions()
         .get::<response::QueuedChatHandoff>()
@@ -558,6 +563,7 @@ async fn handle_execute_inner(
     req: web::Json<ExecuteRequest>,
     selected: Option<receipt::Selection>,
     origin: ExecuteOrigin<'_>,
+    prepared_owner: &mut Option<SessionExecutionReservation>,
 ) -> HttpResponse {
     if req.resume_interrupted
         && (!origin.is_http()
@@ -607,13 +613,15 @@ async fn handle_execute_inner(
     }
     // A resync handoff contains the original non-clonable reservation and
     // freshly admitted input. Never recreate it from history or a receipt.
-    let handoff = if selected.is_none() {
+    let handoff = if selected.is_none() && prepared_owner.is_none() {
         state.fresh_sync.take(state.get_ref(), &session_id).await
     } else {
         None
     };
     let mut restored = None;
-    let selected_reservation = if let Some(handoff) = handoff {
+    let selected_reservation = if prepared_owner.is_some() {
+        Ok(prepared_owner.take())
+    } else if let Some(handoff) = handoff {
         let crate::app_state::fresh_sync::FreshSyncHandoff {
             reservation,
             inputs,
