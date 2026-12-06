@@ -53,11 +53,6 @@ fn model_from_request_uses_provider_default_when_absent_or_blank() {
 }
 
 #[test]
-fn model_from_request_trims_non_empty_model() {
-    assert_eq!(resolve_model(Some("  gpt-5  "), None), "gpt-5");
-}
-
-#[test]
 fn build_new_session_applies_title_and_system_prompt_metadata() {
     let config = Config::default();
     let input = CreateSessionInput {

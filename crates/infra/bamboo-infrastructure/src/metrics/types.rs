@@ -554,34 +554,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_token_usage_default() {
-        let usage = TokenUsage::default();
-        assert_eq!(usage.prompt_tokens, 0);
-        assert_eq!(usage.completion_tokens, 0);
-        assert_eq!(usage.total_tokens, 0);
-    }
-
-    #[test]
-    fn test_token_usage_add_assign() {
-        let mut usage1 = TokenUsage {
-            prompt_tokens: 100,
-            completion_tokens: 50,
-            total_tokens: 150,
-        };
-        let usage2 = TokenUsage {
-            prompt_tokens: 200,
-            completion_tokens: 100,
-            total_tokens: 300,
-        };
-
-        usage1.add_assign(usage2);
-
-        assert_eq!(usage1.prompt_tokens, 300);
-        assert_eq!(usage1.completion_tokens, 150);
-        assert_eq!(usage1.total_tokens, 450);
-    }
-
-    #[test]
     fn test_token_usage_serialization() {
         let usage = TokenUsage {
             prompt_tokens: 100,

@@ -10,6 +10,7 @@ use bamboo_domain::{
     SessionPermissionMode, TokenBudget,
 };
 use bamboo_storage::SessionStoreV2;
+use futures::{stream, StreamExt};
 use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
@@ -646,7 +647,7 @@ fn real_cli_required_packet_success_and_preprovider_failure_boundaries() {
         .stack_size(32 * 1024 * 1024)
         .spawn(|| {
             actix_web::rt::System::new().block_on(async {
-                for case in [
+                stream::iter([
                     Case::Complete,
                     Case::TypedReport,
                     Case::LargeProse,
@@ -654,9 +655,9 @@ fn real_cli_required_packet_success_and_preprovider_failure_boundaries() {
                     Case::HugeGuidance,
                     Case::Overflow,
                     Case::UnsupportedStartup,
-                ] {
-                    fixture(case).await;
-                }
+                ])
+                .for_each_concurrent(2, |case| Box::pin(fixture(case)))
+                .await;
             })
         })
         .unwrap()

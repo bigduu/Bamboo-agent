@@ -1,6 +1,5 @@
 //! Real CLI Host → default current_exe worker. Only the model endpoint is fake.
-#![cfg(unix)]
-#[path = "support/listener_discovery.rs"]
+#[path = "../support/listener_discovery.rs"]
 mod listener_discovery;
 
 use actix_web::{web, App, HttpResponse, HttpServer};
@@ -444,7 +443,16 @@ fn start(data: &Path) -> Host {
     let log = std::fs::File::create(data.join("host.log")).unwrap();
     Host(
         Command::new(env!("CARGO_BIN_EXE_bamboo"))
-            .args(["serve", "--bind", "127.0.0.1", "--port", "0", "--data-dir"])
+            .args([
+                "serve",
+                "--workers",
+                crate::HOST_HTTP_WORKERS,
+                "--bind",
+                "127.0.0.1",
+                "--port",
+                "0",
+                "--data-dir",
+            ])
             .arg(data)
             .current_dir(data)
             .env("HOME", data.join("home"))
@@ -780,5 +788,5 @@ async fn fixture(role: Option<&'static str>, fast_grandchild: bool) {
         }
     }
     drop(host);
-    provider_handle.stop(true).await;
+    provider_handle.stop(false).await;
 }

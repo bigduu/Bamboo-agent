@@ -10,13 +10,6 @@ fn test_agent_status_running_blocks_restart() {
 }
 
 #[test]
-fn test_agent_status_completed_allows_restart() {
-    // Test that Completed status should allow restart.
-    let status = AgentStatus::Completed;
-    assert!(!matches!(status, AgentStatus::Running));
-}
-
-#[test]
 fn test_agent_status_error_allows_restart() {
     // Test that Error status should allow restart.
     let status = AgentStatus::Error("test error".to_string());

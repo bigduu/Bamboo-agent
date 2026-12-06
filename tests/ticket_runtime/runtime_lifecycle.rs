@@ -1,10 +1,7 @@
 //! Actual isolated Host/native processes; controlled HTTP provider only.
-#![cfg(unix)]
-#[path = "support/ticket_runtime.rs"]
-mod fixture;
+use crate::fixture::{command, get, post, Fixture};
 use bamboo_domain::{Session, Storage};
 use bamboo_storage::SessionStoreV2;
-use fixture::{command, get, post, Fixture};
 use serde_json::{json, Value};
 use std::time::Duration;
 use std::{os::unix::process::ExitStatusExt, path::Path, sync::atomic::Ordering};

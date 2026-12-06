@@ -1,12 +1,31 @@
 //! Real local Host/native Worker processes with a controlled HTTP provider.
 //! This is Runtime acceptance; it makes no real-model semantic-quality claim.
-#![cfg(unix)]
-#[path = "support/ticket_runtime.rs"]
-mod fixture;
+use crate::fixture;
+use crate::fixture::{command, get, post, Fixture, Probe};
 use bamboo_engine::ticket_worker_plan::tickets::content_hash;
-use fixture::{command, get, post, Fixture, Probe};
 use serde_json::{json, Value};
 use std::{sync::atomic::Ordering, time::Duration};
+
+#[test]
+fn startup_log_rejects_previous_launch_and_foreign_listener() {
+    let base = "http://127.0.0.1:46443/api/v1";
+    let old = b"Unified server running on http://127.0.0.1:46443\n";
+    assert!(!fixture::listener_started(old, old.len() as u64, base));
+    assert!(!fixture::listener_started(
+        b"Unified server running on http://127.0.0.1:46444\n",
+        0,
+        base
+    ));
+    assert!(!fixture::listener_started(
+        b"Failed to bind listener\n",
+        0,
+        base
+    ));
+    assert!(!fixture::listener_started(old, u64::MAX, base));
+    let mut appended = old.to_vec();
+    appended.extend_from_slice(b"INFO Unified server running on http://127.0.0.1:46443\n");
+    assert!(fixture::listener_started(&appended, old.len() as u64, base));
+}
 
 #[actix_web::test]
 async fn actual_ticket_native_worker_create_plan_submit_accept_restart() {

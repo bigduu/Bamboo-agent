@@ -3,7 +3,7 @@
 use actix_web::{web, App, HttpResponse, HttpServer};
 use serde_json::{json, Value};
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
@@ -189,7 +189,7 @@ async fn wait_for_host(
     });
 }
 
-fn listener_started(log: &[u8], start: u64, base: &str) -> bool {
+pub(super) fn listener_started(log: &[u8], start: u64, base: &str) -> bool {
     let Ok(start) = usize::try_from(start) else {
         return false;
     };
@@ -203,23 +203,6 @@ fn listener_started(log: &[u8], start: u64, base: &str) -> bool {
     String::from_utf8_lossy(current)
         .lines()
         .any(|line| line.ends_with(&expected))
-}
-
-#[test]
-fn startup_log_rejects_previous_launch_and_foreign_listener() {
-    let base = "http://127.0.0.1:46443/api/v1";
-    let old = b"Unified server running on http://127.0.0.1:46443\n";
-    assert!(!listener_started(old, old.len() as u64, base));
-    assert!(!listener_started(
-        b"Unified server running on http://127.0.0.1:46444\n",
-        0,
-        base
-    ));
-    assert!(!listener_started(b"Failed to bind listener\n", 0, base));
-    assert!(!listener_started(old, u64::MAX, base));
-    let mut appended = old.to_vec();
-    appended.extend_from_slice(b"INFO Unified server running on http://127.0.0.1:46443\n");
-    assert!(listener_started(&appended, old.len() as u64, base));
 }
 
 pub type ControlledResponse = fn(&Value, &Probe) -> Option<(Value, &'static str)>;
@@ -673,9 +656,12 @@ impl Fixture {
     }
     async fn with_backend(fault: Option<(&str, &str)>, legacy_worker: bool) -> Self {
         let _startup = HOST_STARTUP.lock().await;
+        let fixture_tmpdir = std::env::var_os("BAMBOO_TICKET_FIXTURE_TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
         let temp = tempfile::Builder::new()
             .prefix("bamboo-1481-ticket-lifecycle-")
-            .tempdir_in("/tmp")
+            .tempdir_in(fixture_tmpdir)
             .unwrap()
             .keep();
         let data = temp.canonicalize().unwrap().join("host");
@@ -767,7 +753,7 @@ impl Fixture {
     pub async fn finish(mut self) {
         drop(self.host.take());
         self.probe.release.notify_waiters();
-        self.provider.stop(true).await;
+        self.provider.stop(false).await;
         std::fs::remove_dir_all(&self.temp).unwrap();
     }
 }

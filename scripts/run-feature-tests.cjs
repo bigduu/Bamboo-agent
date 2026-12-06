@@ -432,7 +432,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #3637 exercises the native Child round-trip and cold Local Chat recovery in
 // server-other. Journal cases use default Storage (packages-0), whose existing
 // V2 cleanup coverage also protects the Actor lineage. Additive cases are unchanged.
-const FEATURE_SOURCE_SHA256 = "37bab63b51a4f4d6b2f12363e0ac506281819345bd37b308ad52d5f81df2d556";
+// Ticket fixtures use the local full-suite runner scratch directory.
+// Agent shard zero owns the default and additive Ticket fixture selections.
+const FEATURE_SOURCE_SHA256 = "5fe2960afb3f39faf4e6f915f1897c9001cc645f6331234d075c5218e6d13d17";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
@@ -463,7 +465,6 @@ const FEATURE_CONTEXTS = [
     { name: "env_cache_isolation", kind: "test", added: ["scoped_env_cache_survives_parallel_global_publication_and_restores_nested_state"] }] },
   { package: "bamboo-agent", features: ["ticket-runtime-fixtures"], targets: [
     { name: "ticket_runtime_publication", kind: "test", added: [
-      "fixture::startup_log_rejects_previous_launch_and_foreign_listener",
       "actual_intent_exit_before_or_after_head_never_launches_unpublished_or_unknown_work",
       "actual_admission_exit_retains_exact_prepared_run_without_worker_execution",
       "actual_result_exit_recovers_submission_before_broker_ack_without_reexecution"] },
@@ -486,14 +487,12 @@ const FEATURE_SHARDS = ["agent-core", "agent-tests-0", "agent-tests-1", "agent-t
 const AGENT_INTEGRATION_OVERRIDES = new Map([
   // The additive Ticket owner needs both default catalogs in the same job.
   ["ticket_runtime_publication", 0],
+  ["ticket_runtime", 0],
   ["ticket_runtime_files", 0],
-  // Spread the slowest default Actor and Broker harnesses across the existing jobs.
-  ["ordinary_root_actor_writer", 1],
-  ["ordinary_root_inbox_lifecycle", 1],
-  ["compact_subagent_facade", 2],
-  ["remote_broker_activation", 2],
-  ["local_zero_tool_actor", 3],
-  ["native_tool_ceiling", 3],
+  // Keep each consolidated Actor harness on the original shard for its cases.
+  ["actor_recovery", 1],
+  ["actor_dispatch", 2],
+  ["local_actor", 3],
 ]);
 function packageShard(name) {
   if (name === "bamboo-agent") return "agent";

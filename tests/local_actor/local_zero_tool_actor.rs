@@ -1,8 +1,7 @@
 //! Real serve/SubAgent/Host with explicit legacy Worker and native Tokio fixtures.
 //! Only the provider is simulated; native Tokio fixtures never select a Worker.
 //! Explicit Ultra + a normally selected deny-all profile opts in; no manual claim.
-#![cfg(unix)]
-#[path = "support/listener_discovery.rs"]
+#[path = "../support/listener_discovery.rs"]
 mod listener_discovery;
 
 use actix_web::{web, App, HttpResponse, HttpServer};
@@ -1557,7 +1556,7 @@ async fn fixture_with_followups(
     std::fs::write(data.join("config.json"),serde_json::to_vec(&json!({"provider":"openai","features":{"provider_model_ref":true},"providers":{"openai":{"api_key":"fixture","base_url":provider_url,"model":"plain-root","runtime_models":["plain-root","plain-child"]}},"defaults":{"chat":{"provider":"openai","model":"plain-root"}},"subagents":{"runtime":"actor","executor":"bamboo_runtime","worker_bin":env!("CARGO_BIN_EXE_bamboo"),"worker_args":["subagent-worker"],"max_concurrent":1}})).unwrap()).unwrap();
     let client = fixture_http_client();
     let (mut host, address) = start_initial_host(&data, &client).await;
-    let base = format!("http://{address}/api/v1");
+    let mut base = format!("http://{address}/api/v1");
     drop(listener_admission);
     let response = client.post(format!("{base}/chat")).json(&json!({"session_id":"plain-root","message":"Delegate one plain answer","model":"plain-root","provider":"openai","model_ref":{"provider":"openai","model":"plain-root"},"thinking_mode":if ultra {"ultra"} else {"standard"},"permission_mode":"bypass","workspace_path":workspace,"project_id":project.id})).send().await.unwrap();
     assert!(
@@ -1713,26 +1712,15 @@ async fn fixture_with_followups(
             bounded_diagnostic(&provider_host_phase(&probe).await.to_string(), 2048)
         );
         assert_eq!(probe.child_calls.load(Ordering::SeqCst), 1);
-        let restart_admission = FIXTURE_LISTENER_ADMISSION.lock().await;
         drop(host); // Actual kill/wait; absence of Host is not our pre-release proof.
         drop(fault);
         probe.release.store(false, Ordering::SeqCst);
         let delay = (deadline - chrono::Utc::now()).to_std().unwrap_or_default();
         tokio::time::sleep(delay + Duration::from_millis(10)).await;
-        host = start(&data, address.port());
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while !client
-                .get(format!("{base}/health"))
-                .send()
-                .await
-                .is_ok_and(|r| r.status().is_success())
-            {
-                assert!(host.0.try_wait().unwrap().is_none());
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
-        .await
-        .unwrap();
+        let restart_admission = FIXTURE_LISTENER_ADMISSION.lock().await;
+        let (restarted, address) = start_initial_host(&data, &client).await;
+        host = restarted;
+        base = format!("http://{address}/api/v1");
         drop(restart_admission);
         let cold_cut = SessionStoreV2::new(data.clone())
             .await
@@ -2030,7 +2018,7 @@ async fn fixture_with_followups(
             original_activation.unwrap(),
         )
         .await;
-        handle.stop(true).await;
+        handle.stop(false).await;
         return;
     }
     let child_calls = probe.child_calls.load(Ordering::SeqCst);
@@ -2367,7 +2355,7 @@ async fn fixture_with_followups(
             if retry || recovery { 2 } else { 1 }
         );
     }
-    handle.stop(true).await;
+    handle.stop(false).await;
 }
 #[actix_web::test]
 async fn actual_zero_tool_child_uses_host_actor_commit_and_preserves_legacy() {
@@ -3148,7 +3136,7 @@ async fn root_catalog_fixture() {
             "host_killed_and_waited": true
         })
     );
-    provider_handle.stop(true).await;
+    provider_handle.stop(false).await;
 }
 
 #[actix_web::test]
@@ -4169,7 +4157,7 @@ async fn message_only_fixture(
         "message-only native evidence: {}",
         json!({"execution_kind":execution.as_str(),"call_id":MESSAGE_ONLY_CALL,"caller_keys":["message"],"actor_id":id,"root_provider_calls":probe.root_calls.load(Ordering::SeqCst),"child_provider_calls":probe.child_calls.load(Ordering::SeqCst),"actual_runs":runs.len(),"default_role":"worker","cold_answer":cold.messages.last().unwrap().content,"host_killed_and_waited":true})
     );
-    handle.stop(true).await;
+    handle.stop(false).await;
 }
 
 #[actix_web::test]
@@ -4211,4 +4199,4 @@ async fn actual_message_only_tokio_actor_browser_fixture() {
     .await;
 }
 
-include!("support/completed_cold_batch_native.rs");
+include!("../support/completed_cold_batch_native.rs");
