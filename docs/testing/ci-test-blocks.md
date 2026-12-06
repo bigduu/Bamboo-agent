@@ -46,10 +46,8 @@ Ordinary cases in existing ungated targets join default execution automatically.
 
 Supervisor role/current-user cases remain ordinary tests in their existing
 Domain, Engine, Server, Storage, Tickets and server-tools Cargo targets. They
-join that default catalog without another automatic Linux producer. The retained
-`supervisor-role-acceptance.yml` is a manual API-only diagnostic bound to the
-exact dispatch SHA; it does not supply feature admission. Original feature-head
-receipts, including `447a1e13`, retain their original source and configuration.
+join that default catalog. Original feature-head receipts, including
+`447a1e13`, retain their original source and configuration.
 
 The original serial storage selectors retain --test-threads=1, including their
 matching session-merge regression. The Cargo invocation excludes those qualified
@@ -96,7 +94,8 @@ ordinary Linux PR Cargo-test producers, including tests hidden behind supported
 repository wrappers. Native OS, containment boundaries, explicit manual
 diagnostics and pinned legacy routes retain named scoped exceptions.
 
-Mac/Windows TLS and recorder diagnostics run only on manual dispatch.
+Manual CI with native diagnostics enabled runs macOS and Windows TLS and
+recorder diagnostics, plus the 41-case Windows Actor acceptance.
 The macOS TLS guard deliberately uses a dev profile for compact-unwind checks.
 Native consolidation needs one owner/target per OS and compatible configuration;
 this slice does not establish ecosystem-wide zero duplicate compilation.
