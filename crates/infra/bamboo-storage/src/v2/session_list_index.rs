@@ -64,13 +64,13 @@ pub(super) struct Write<T> {
 
 enum Change {
     Entry(String, Option<Box<SessionIndexEntry>>, bool),
-    Snapshot(SessionsIndex),
+    Snapshot(Box<SessionsIndex>),
 }
 
 enum Export {
     Clean,
     Busy,
-    Snapshot(i64, SessionsIndex),
+    Snapshot(i64, Box<SessionsIndex>),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -189,6 +189,8 @@ fn load_snapshot(connection: &Connection, header: &Header) -> io::Result<Session
         sessions,
         projected_at: Default::default(),
         project_categories: Default::default(),
+        project_activity: Default::default(),
+        active_runs: Default::default(),
     })
 }
 
@@ -482,7 +484,7 @@ impl Database {
                 }
                 let mut index = load_snapshot(&tx, &current)?;
                 index.retain_projections(&cache.blocking_read());
-                Ok(Export::Snapshot(current.generation, index))
+                Ok(Export::Snapshot(current.generation, Box::new(index)))
             })
             .await?;
         let (generation, index) = match export {
@@ -520,7 +522,7 @@ impl SessionListIndex {
         let (connection, index) = tokio::task::spawn_blocking(move || {
             let _claim = claim;
             let (connection, mut index) = open_index(&home)?;
-            index.rebuild_project_categories();
+            index.rebuild_derived_indexes();
             Ok::<_, io::Error>((connection, index))
         })
         .await
@@ -667,6 +669,12 @@ impl SessionListIndex {
                 cached.root_project_category(),
                 entry.root_project_category(),
             );
+            index
+                .project_activity
+                .replace(cached.project_activity(), entry.project_activity());
+            index
+                .active_runs
+                .replace(&id, cached.recovery_status(), entry.recovery_status());
             *cached = entry;
         }
         if !newer_projection {
@@ -684,16 +692,28 @@ impl SessionListIndex {
     ) -> Option<T> {
         let cache = &mut *self.cache.write().await;
         let entry = cache.sessions.get_mut(id)?;
-        let previous = entry
+        let previous_project = entry.project_id.clone();
+        let previous_activity = entry.last_activity_at;
+        let previous_status = entry.recovery_status();
+        let previous_category = entry
             .root_project_category()
-            .map(|(project, category)| (project.to_owned(), category.to_owned()));
+            .map(|(_, category)| category.to_owned());
         let result = edit(entry);
         cache.project_categories.replace(
-            previous
-                .as_ref()
-                .map(|(project, category)| (project.as_str(), category.as_str())),
+            previous_project
+                .as_deref()
+                .zip(previous_category.as_deref()),
             entry.root_project_category(),
         );
+        cache.project_activity.replace(
+            previous_project
+                .as_deref()
+                .map(|project| (project, previous_activity)),
+            entry.project_activity(),
+        );
+        cache
+            .active_runs
+            .replace(id, previous_status, entry.recovery_status());
         // A partial edit can race a directory notification for another
         // field. Reject old in-flight reads and let the next refresh hydrate
         // the entire row, regardless of the notification's mtime.
@@ -792,7 +812,7 @@ impl SessionListIndex {
                     write_entry(tx, id, entry)?;
                 }
             }
-            Ok((result, Change::Snapshot(index)))
+            Ok((result, Change::Snapshot(Box::new(index))))
         })
         .await
     }
@@ -863,6 +883,25 @@ impl SessionListIndex {
                                 .as_deref()
                                 .and_then(SessionIndexEntry::root_project_category),
                         );
+                        index.project_activity.replace(
+                            index
+                                .sessions
+                                .get(&id)
+                                .and_then(SessionIndexEntry::project_activity),
+                            entry
+                                .as_deref()
+                                .and_then(SessionIndexEntry::project_activity),
+                        );
+                        index.active_runs.replace(
+                            &id,
+                            index
+                                .sessions
+                                .get(&id)
+                                .and_then(SessionIndexEntry::recovery_status),
+                            entry
+                                .as_deref()
+                                .and_then(SessionIndexEntry::recovery_status),
+                        );
                         if let Some(entry) = entry {
                             index
                                 .projected_at
@@ -873,7 +912,7 @@ impl SessionListIndex {
                             index.projected_at.remove(&id);
                         }
                     }
-                    Change::Snapshot(snapshot) => index.replace_cached_snapshot(snapshot),
+                    Change::Snapshot(snapshot) => index.replace_cached_snapshot(*snapshot),
                 }
                 index.updated_at = current.updated_at;
                 state.cached_generation = current.generation;
@@ -915,9 +954,10 @@ mod tests {
         ActorDirectoryPort, Message, ProjectId, Session, SessionPresentationMutation, Storage,
         SESSION_CATEGORY_METADATA_KEY,
     };
-    use std::collections::BTreeMap;
+    use chrono::TimeZone;
+    use std::collections::{BTreeMap, HashMap};
 
-    use super::super::SessionStoreV2;
+    use super::super::{ProjectSessionSummary, SessionStoreV2};
     use super::*;
 
     async fn generation(store: &SessionStoreV2) -> io::Result<i64> {
@@ -926,6 +966,126 @@ mod tests {
             .database
             .run(|state| Ok(header(&state.connection)?.generation))
             .await
+    }
+
+    #[tokio::test]
+    #[ignore = "release benchmark for recovery candidates in a large session catalog"]
+    async fn benchmark_recovery_candidates() -> io::Result<()> {
+        const SAMPLES: usize = 200;
+        for size in [1_000, 20_000, 100_000] {
+            let home = tempfile::tempdir()?;
+            let store = SessionStoreV2::new(home.path().to_path_buf()).await?;
+            store
+                .update_index(move |index| {
+                    index.sessions.reserve(size);
+                    for number in 0..size {
+                        let id = format!("session-{number}");
+                        let status = match number {
+                            0..=3 => "suspended",
+                            4..=7 => "running",
+                            _ => "completed",
+                        };
+                        index.sessions.insert(
+                            id.clone(),
+                            SessionIndexEntry {
+                                rel_path: format!("sessions/{id}"),
+                                root_session_id: id.clone(),
+                                id,
+                                last_run_status: Some(status.to_owned()),
+                                ..SessionIndexEntry::default()
+                            },
+                        );
+                    }
+                    Ok(())
+                })
+                .await?;
+
+            for (status, range) in [("suspended", 0..4), ("running", 4..8)] {
+                let expected: Vec<_> = range
+                    .map(|number| (format!("session-{number}"), None))
+                    .collect();
+                let mut samples = Vec::with_capacity(SAMPLES);
+                for _ in 0..SAMPLES {
+                    let start = Instant::now();
+                    let mut entries = store.list_sessions_by_run_status(status).await?;
+                    samples.push(start.elapsed());
+                    entries.sort_unstable();
+                    assert_eq!(entries, expected);
+                }
+                samples.sort_unstable();
+                eprintln!(
+                    "BENCH recovery-candidates status={status} sessions={size} p50_ns={} p95_ns={}",
+                    samples[(SAMPLES - 1) / 2].as_nanos(),
+                    samples[(SAMPLES * 95).div_ceil(100) - 1].as_nanos()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "release benchmark for project summaries over a large Session index"]
+    async fn benchmark_project_session_summaries() -> io::Result<()> {
+        const PROJECTS: [&str; 4] = ["gui", "infra", "support", "tools"];
+        const SAMPLES: usize = 200;
+        let project_ids = PROJECTS.map(|id| ProjectId::parse(id).unwrap());
+        for size in [1_000, 20_000, 100_000] {
+            let home = tempfile::tempdir()?;
+            let store = SessionStoreV2::new(home.path().to_path_buf()).await?;
+            store
+                .update_index(move |index| {
+                    index.sessions.reserve(size);
+                    for number in 0..size {
+                        let id = format!("session-{number}");
+                        index.sessions.insert(
+                            id.clone(),
+                            SessionIndexEntry {
+                                rel_path: format!("sessions/{id}"),
+                                root_session_id: id.clone(),
+                                id,
+                                project_id: PROJECTS.get(number % 5).map(|name| name.to_string()),
+                                last_activity_at: Utc.timestamp_opt(number as i64, 0).unwrap(),
+                                ..SessionIndexEntry::default()
+                            },
+                        );
+                    }
+                    Ok(())
+                })
+                .await?;
+            let expected: HashMap<_, _> = PROJECTS
+                .iter()
+                .enumerate()
+                .map(|(index, id)| {
+                    (
+                        id.to_string(),
+                        ProjectSessionSummary {
+                            session_count: size / 5,
+                            last_activity_at: Some(
+                                Utc.timestamp_opt((size - 5 + index) as i64, 0).unwrap(),
+                            ),
+                        },
+                    )
+                })
+                .collect();
+            assert_eq!(
+                store.project_session_summaries(&project_ids).await,
+                expected
+            );
+            let mut samples = Vec::with_capacity(SAMPLES);
+            for _ in 0..SAMPLES {
+                let start = Instant::now();
+                let summaries = store.project_session_summaries(&project_ids).await;
+                samples.push(start.elapsed());
+                assert_eq!(summaries, expected);
+            }
+            samples.sort_unstable();
+            eprintln!(
+                "BENCH project-overview sessions={size} p50_ns={} p95_ns={}",
+                samples[(SAMPLES - 1) / 2].as_nanos(),
+                samples[(SAMPLES * 95).div_ceil(100) - 1].as_nanos()
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -990,6 +1150,106 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn project_summaries_follow_activity_and_membership_changes() -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let store = SessionStoreV2::new(home.path().to_owned()).await?;
+        let projects = ["left", "right", "empty"].map(|id| ProjectId::parse(id).unwrap());
+        let [earlier, recent, newest] =
+            [1, 2, 3].map(|second| Utc.timestamp_opt(second, 0).unwrap());
+        let summary = |session_count, timestamp| ProjectSessionSummary {
+            session_count,
+            last_activity_at: Some(timestamp),
+        };
+        let empty = ProjectSessionSummary::default();
+        let expected = |left, right| {
+            HashMap::from([
+                ("left".to_owned(), left),
+                ("right".to_owned(), right),
+                ("empty".to_owned(), empty),
+            ])
+        };
+
+        for (id, kind, timestamp) in [
+            ("older", SessionKind::Root, earlier),
+            ("recent", SessionKind::Root, recent),
+            ("moving", SessionKind::Child, recent),
+        ] {
+            let entry = SessionIndexEntry {
+                id: id.into(),
+                kind,
+                root_session_id: if kind == SessionKind::Child {
+                    "older".into()
+                } else {
+                    id.into()
+                },
+                project_id: Some("left".into()),
+                last_activity_at: timestamp,
+                ..SessionIndexEntry::default()
+            };
+            store
+                .update_index_entry(id, None, move |slot| {
+                    *slot = Some(entry);
+                    Ok(())
+                })
+                .await?;
+        }
+        assert_eq!(
+            store.project_session_summaries(&projects).await,
+            expected(summary(3, recent), empty)
+        );
+
+        let mut moving = store.get_index_entry("moving").await.unwrap();
+        moving.last_activity_at = newest;
+        assert!(store
+            .session_list_index
+            .publish_existing(moving, false, SystemTime::now(), false)
+            .await
+            .is_none());
+        assert_eq!(
+            store.project_session_summaries(&projects).await,
+            expected(summary(3, newest), empty)
+        );
+
+        store
+            .session_list_index
+            .edit_cached("moving", |entry| entry.last_activity_at = recent)
+            .await
+            .unwrap();
+        store
+            .update_index_entry("recent", None, |slot| {
+                *slot = None;
+                Ok(())
+            })
+            .await?;
+        assert_eq!(
+            store.project_session_summaries(&projects).await,
+            expected(summary(2, recent), empty)
+        );
+
+        store
+            .session_list_index
+            .edit_cached("moving", |entry| entry.project_id = Some("right".into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.project_session_summaries(&projects).await,
+            expected(summary(1, earlier), summary(1, recent))
+        );
+
+        store
+            .update_index(|index| {
+                index.sessions.remove("older");
+                Ok(())
+            })
+            .await?;
+        assert_eq!(
+            store.project_session_summaries(&projects).await,
+            expected(empty, summary(1, recent))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn project_category_counts_follow_runtime_moves_and_peer_deletion() -> io::Result<()> {
         let home = tempfile::tempdir()?;
         let writer = SessionStoreV2::new(home.path().to_owned()).await?;
@@ -1033,6 +1293,66 @@ mod tests {
             .project_session_category_counts(&right)
             .await
             .is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recovery_candidates_follow_status_changes_and_peer_deletion() -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let writer = SessionStoreV2::new(home.path().to_owned()).await?;
+        let mut root = Session::new("recovery-root", "model");
+        root.set_last_run_status("running");
+        writer.save_session(&root).await?;
+        let mut child = Session::new_child_of("recovery-child", &root, "model", "fixture");
+        child.set_last_run_status("suspended");
+        writer.save_session(&child).await?;
+
+        let peer = SessionStoreV2::new(home.path().to_owned()).await?;
+        let root_row = (root.id.clone(), None);
+        let child_row = (child.id.clone(), Some(root.id.clone()));
+        assert_eq!(
+            peer.list_sessions_by_run_status("suspended").await?,
+            vec![child_row.clone()]
+        );
+
+        child.set_last_run_status("running");
+        child.metadata_version += 1;
+        child.updated_at = Utc::now();
+        writer.save_session(&child).await?;
+        assert!(writer
+            .list_sessions_by_run_status("suspended")
+            .await?
+            .is_empty());
+        let mut running = writer.list_sessions_by_run_status("running").await?;
+        running.sort_unstable();
+        assert_eq!(running, vec![child_row.clone(), root_row.clone()]);
+
+        writer
+            .session_list_index
+            .edit_cached(&child.id, |entry| {
+                entry.last_run_status = Some("completed".into());
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            writer.list_sessions_by_run_status("running").await?,
+            vec![root_row.clone()]
+        );
+        assert_eq!(
+            writer.list_sessions_by_run_status("completed").await?,
+            vec![child_row]
+        );
+
+        assert!(writer.delete_session(&child.id).await?);
+        peer.refresh_session_list_snapshot().await?;
+        assert!(peer
+            .list_sessions_by_run_status("suspended")
+            .await?
+            .is_empty());
+        assert_eq!(
+            peer.list_sessions_by_run_status("running").await?,
+            vec![root_row]
+        );
         Ok(())
     }
 

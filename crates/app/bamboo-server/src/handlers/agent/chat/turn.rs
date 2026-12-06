@@ -5,6 +5,7 @@ use crate::app_state::{mutation_idempotency, AppState};
 use crate::error::{json_error, ResponseResult};
 use crate::handlers::agent::execute::{self, ExecuteRequest};
 use actix_web::{http::StatusCode, web, HttpRequest, HttpResponse};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize)]
@@ -125,14 +126,23 @@ pub(super) enum Delivery {
 /// Kept typed between admission and activation, including durable first-chat
 /// reconciliation. The external response is serialized after the run decision.
 pub(super) struct Admission {
-    pub(super) chat: ChatResponse,
-    pub(super) replay: bool,
+    chat: ChatResponse,
+    replay: bool,
+    admitted_birth: Option<DateTime<Utc>>,
 }
 
 impl Admission {
-    pub(super) fn ready(chat: ChatResponse, replay: bool) -> HttpResponse {
+    pub(super) fn ready(
+        chat: ChatResponse,
+        replay: bool,
+        admitted_birth: Option<DateTime<Utc>>,
+    ) -> HttpResponse {
         let mut response = HttpResponse::Created().finish();
-        response.extensions_mut().insert(Self { chat, replay });
+        response.extensions_mut().insert(Self {
+            chat,
+            replay,
+            admitted_birth,
+        });
         response
     }
 }
@@ -151,7 +161,12 @@ impl Delivery {
         mut response: HttpResponse,
     ) -> HttpResponse {
         let admission = response.extensions_mut().remove::<Admission>();
-        let Some(Admission { mut chat, replay }) = admission else {
+        let Some(Admission {
+            mut chat,
+            replay,
+            admitted_birth,
+        }) = admission
+        else {
             return response;
         };
         let Self::Start { execution, birth } = self else {
@@ -161,7 +176,8 @@ impl Delivery {
             goal.should_execute = false;
         }
         let execution = execution.map(|options| *options).unwrap_or_default();
-        let result = execute::start_chat_turn(state, &chat, execution, replay, birth).await;
+        let result =
+            execute::start_chat_turn(state, &chat, execution, replay, birth, admitted_birth).await;
         if result.status().is_success() {
             return result;
         }

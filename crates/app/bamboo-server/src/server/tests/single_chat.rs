@@ -5,7 +5,17 @@ use std::sync::Mutex;
 const FIRST: &str = "Single chat first turn";
 const FOLLOW: &str = "Single chat follow-up";
 
-async fn model(body: web::Json<Value>, calls: web::Data<Mutex<Vec<String>>>) -> HttpResponse {
+#[derive(Default)]
+struct FollowupGate {
+    entered: Notify,
+    release: Notify,
+}
+
+async fn model(
+    body: web::Json<Value>,
+    calls: web::Data<Mutex<Vec<String>>>,
+    gate: Option<web::Data<FollowupGate>>,
+) -> HttpResponse {
     let contents = body["messages"].as_array().unwrap();
     let latest = contents.iter().rev().find(|v| v["role"] == "user").unwrap();
     let prompt = latest["content"].as_str().unwrap_or_default();
@@ -16,6 +26,10 @@ async fn model(body: web::Json<Value>, calls: web::Data<Mutex<Vec<String>>>) -> 
                 .any(|v| v["role"] == "assistant" && v["content"] == "answer to first"));
         }
         calls.lock().unwrap().push(prompt.into());
+    }
+    if let Some(gate) = gate.filter(|_| prompt == FOLLOW) {
+        gate.entered.notify_one();
+        gate.release.notified().await;
     }
     let text = if prompt == FIRST {
         "answer to first"
@@ -56,15 +70,28 @@ async fn wait_for_reply(http: &reqwest::Client, api: &str, id: &str, expected: &
     .expect("one Chat POST completes the model turn");
 }
 
-#[actix_web::test]
-async fn single_chat_starts_actor_and_replays_only_the_original_input() {
+struct ChatFixture {
+    home: tempfile::TempDir,
+    state: web::Data<AppState>,
+    api: String,
+    http: reqwest::Client,
+    calls: web::Data<Mutex<Vec<String>>>,
+    handle: actix_web::dev::ServerHandle,
+    host: tokio::task::JoinHandle<std::io::Result<()>>,
+    provider_handle: actix_web::dev::ServerHandle,
+    provider_task: tokio::task::JoinHandle<std::io::Result<()>>,
+}
+
+async fn chat_fixture(gate: Option<web::Data<FollowupGate>>) -> ChatFixture {
     let calls = web::Data::new(Mutex::new(Vec::<String>::new()));
     let (listener, upstream) = test_listener();
     let log = calls.clone();
     let provider = HttpServer::new(move || {
-        App::new()
-            .app_data(log.clone())
-            .route("/v1/chat/completions", web::post().to(model))
+        let mut app = App::new().app_data(log.clone());
+        if let Some(gate) = &gate {
+            app = app.app_data(gate.clone());
+        }
+        app.route("/v1/chat/completions", web::post().to(model))
     })
     .workers(1)
     .disable_signals()
@@ -81,13 +108,69 @@ async fn single_chat_starts_actor_and_replays_only_the_original_input() {
         "defaults":{"chat":{"provider":"openai","model":"gpt-4.1-mini"}},
         "features":{"provider_model_ref":true,"chat_ultra_by_default":false}
     }).to_string()).unwrap();
-    let (_state, port, handle, host) = serve_chat_host(home.path()).await;
+    let (state, port, handle, host) = serve_chat_host(home.path()).await;
     let http = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(30))
         .build()
         .unwrap();
     let api = format!("http://127.0.0.1:{port}/api/v1");
+    ChatFixture {
+        home,
+        state,
+        api,
+        http,
+        calls,
+        handle,
+        host,
+        provider_handle,
+        provider_task,
+    }
+}
+
+async fn wait_for_idle_root(state: &AppState, id: &str) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let busy = state
+                .agent_runners
+                .read()
+                .await
+                .get(id)
+                .is_some_and(|runner| {
+                    matches!(
+                        runner.status,
+                        crate::app_state::AgentStatus::Pending
+                            | crate::app_state::AgentStatus::Running
+                    )
+                });
+            if !busy
+                && !state
+                    .session_activation_router
+                    .has_activation_owner_or_reservation(id)
+                    .await
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the Root turn retires");
+}
+
+#[actix_web::test]
+async fn single_chat_starts_actor_and_replays_only_the_original_input() {
+    let ChatFixture {
+        home,
+        api,
+        http,
+        calls,
+        handle,
+        host,
+        provider_handle,
+        provider_task,
+        ..
+    } = chat_fixture(None).await;
     let chat = format!("{api}/chat");
     let first = json!({"message":FIRST,"model_ref":{"provider":"openai","model":"gpt-4.1-mini"},
         "thinking_mode":"standard","execution":{"run_budget":{"max_tool_calls":3}}});
@@ -219,6 +302,141 @@ async fn single_chat_starts_actor_and_replays_only_the_original_input() {
         .unwrap();
     assert_eq!(replay["status"], "accepted", "{replay}");
     assert_eq!(replay["message_id"], one["message_id"]);
+    assert_eq!(*calls.lock().unwrap(), [FIRST, FOLLOW]);
+    stop_server(handle, host).await;
+    stop_server(provider_handle, provider_task).await;
+}
+
+#[actix_web::test]
+async fn single_chat_followup_yields_to_a_root_successor() {
+    use crate::handlers::agent::execute::{checked_selection_probe, selection_probe};
+    use bamboo_domain::{SessionActivationPort, SessionMessageId};
+    use bamboo_engine::execution::{reserve_session_execution, SessionExecutionReserveOutcome};
+
+    let gate = web::Data::new(FollowupGate::default());
+    let ChatFixture {
+        home: _home,
+        state,
+        api,
+        http,
+        calls,
+        handle,
+        host,
+        provider_handle,
+        provider_task,
+    } = chat_fixture(Some(gate.clone())).await;
+    let chat = format!("{api}/chat");
+    let first = http
+        .post(&chat)
+        .json(&json!({"message":FIRST,"model_ref":{"provider":"openai","model":"gpt-4.1-mini"},"thinking_mode":"standard"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let id = first["session_id"].as_str().unwrap();
+    wait_for_reply(&http, &api, id, "answer to first").await;
+    wait_for_idle_root(&state, id).await;
+
+    // Hold an actual Root writer through the first selection, then give
+    // its admitted follow-up to the real coordinator during the second.
+    let sender = state.get_session_event_sender(id).await;
+    let SessionExecutionReserveOutcome::Reserved(mut predecessor) = reserve_session_execution(
+        &state.agent,
+        &state.agent_runners,
+        &state.session_event_senders,
+        id,
+        &sender,
+    )
+    .await
+    else {
+        panic!("idle Root must reserve its writer");
+    };
+    let session = state.storage.load_session(id).await.unwrap().unwrap();
+    predecessor
+        .bind_root_actor(&state.agent, &session)
+        .await
+        .unwrap();
+    let (_probe, initial_selection, continue_selection) = selection_probe(id);
+    let (second_selection, continue_reservation) = checked_selection_probe(id);
+    let input =
+        json!({"session_id":id,"message":FOLLOW,"message_id":"follow-through-root-handoff"});
+    let submit = || http.post(&chat).json(&input).send();
+
+    let transition = async {
+        assert!(!initial_selection.await.unwrap());
+        let hold = state
+            .session_activation_router
+            .hold_admissions_for_update()
+            .await
+            .expect("the fixture can delay automatic admission between observations");
+        predecessor.abandon().await;
+        continue_selection.send(()).unwrap();
+        assert!(!second_selection.await.unwrap());
+        let inbox = state.session_inbox.inspect(id).await.unwrap();
+        assert_eq!(inbox.pending, 1);
+        assert!(inbox.activation_pending());
+        drop(hold);
+        state
+            .session_activation_router
+            .request_activation(id, inbox.activation_generation)
+            .await
+            .unwrap();
+        gate.entered.notified().await;
+        continue_reservation.send(()).unwrap();
+        inbox.activation_generation
+    };
+    let (response, generation) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(submit(), transition)
+    })
+    .await
+    .expect("the HTTP admission and successor both reach their gates");
+    let admitted: Value = response
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let replay: Value = submit()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    gate.release.notify_one();
+    assert_eq!(admitted["status"], "queued", "{admitted}");
+    assert_eq!(admitted["ingress_seq"], generation);
+    assert_eq!(admitted["message_id"], "follow-through-root-handoff");
+    assert!(admitted.get("run_id").is_none(), "{admitted}");
+    assert_eq!(
+        admitted, replay,
+        "a retry replays the same accepted receipt"
+    );
+    wait_for_reply(&http, &api, id, "answer to follow-up").await;
+    wait_for_idle_root(&state, id).await;
+    let saved = state.storage.load_session(id).await.unwrap().unwrap();
+    assert_eq!(
+        saved
+            .messages
+            .iter()
+            .filter(|m| m.role == bamboo_agent_core::Role::User
+                && m.id == "follow-through-root-handoff")
+            .count(),
+        1
+    );
+    let input_id = SessionMessageId::parse("follow-through-root-handoff").unwrap();
+    assert!(state
+        .session_inbox
+        .was_admitted(id, &input_id)
+        .await
+        .unwrap());
+    assert_eq!(state.session_inbox.inspect(id).await.unwrap().pending, 0);
     assert_eq!(*calls.lock().unwrap(), [FIRST, FOLLOW]);
     stop_server(handle, host).await;
     stop_server(provider_handle, provider_task).await;

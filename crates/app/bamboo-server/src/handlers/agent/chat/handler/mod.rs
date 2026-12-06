@@ -30,6 +30,7 @@ use legacy_selection::{
 mod ingress;
 #[cfg(test)]
 pub(crate) use ingress::admit_for_execute;
+pub(crate) use ingress::HttpExecuteAdmission;
 mod request;
 
 /// Publish the validated workspace after its session checkpoint is durable.
@@ -1438,6 +1439,7 @@ async fn handle_chat(
         bamboo_engine::runner::refresh_prompt_snapshot(&mut session);
     }
 
+    let admitted_birth = session.created_at;
     let commit = if let Some(envelope) = native_input {
         if let Err(response) = first_admission::bind_input(&state, first_chat, &envelope).await {
             if let Some(staging) = staged_workflow_activation.as_mut() {
@@ -1544,13 +1546,19 @@ async fn handle_chat(
         tracing::warn!(%session_id, status = %response.status(), "queued chat was accepted but its session metadata was not refreshed");
     }
 
-    created_chat_response(session_id, ingress_receipt.as_ref(), replay)
+    created_chat_response(
+        session_id,
+        ingress_receipt.as_ref(),
+        replay,
+        Some(admitted_birth),
+    )
 }
 
 fn created_chat_response(
     session_id: String,
     receipt: Option<&bamboo_domain::SessionInboxReceipt>,
     replay: bool,
+    admitted_birth: Option<chrono::DateTime<chrono::Utc>>,
 ) -> HttpResponse {
     super::turn::Admission::ready(
         ChatResponse {
@@ -1562,6 +1570,7 @@ fn created_chat_response(
             goal_command: None,
         },
         replay,
+        admitted_birth,
     )
 }
 
@@ -1754,7 +1763,7 @@ async fn handle_goal_command(
         }),
     };
     if should_resume {
-        super::turn::Admission::ready(chat, false)
+        super::turn::Admission::ready(chat, false, None)
     } else {
         HttpResponse::Ok().json(chat)
     }
