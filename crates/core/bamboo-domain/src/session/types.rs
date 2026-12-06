@@ -1792,6 +1792,7 @@ mod tests {
             budget_limit: 800,
             truncation_occurred: false,
             segments_removed: 0,
+            context_pressure: None,
             prompt_cached_tool_outputs: 0,
             prompt_cached_tool_tokens_saved: 0,
             thinking_tokens: 0,
