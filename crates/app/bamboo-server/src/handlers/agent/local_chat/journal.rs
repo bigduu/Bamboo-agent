@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use actix_web::web;
 use bamboo_agent_core::AgentEvent;
-use bamboo_storage::local_chat::{Append, Position, Store, Transcript};
+use bamboo_storage::local_chat::{Append, MessageSearchHit, Position, Store, Transcript};
 use bamboo_storage::SessionIndexEntry;
 use parking_lot::Mutex;
 use tokio::sync::{Notify, OnceCell};
@@ -319,6 +319,16 @@ impl LocalChats {
         let id = id.to_owned();
         let log = blocking(move || store.load(&id)).await?;
         Ok(project(&log, Persistence::Saved, None))
+    }
+
+    pub(crate) async fn search_messages(
+        &self,
+        query: String,
+        session_id: Option<String>,
+        limit: usize,
+    ) -> io::Result<Vec<MessageSearchHit>> {
+        let store = self.store.clone();
+        blocking(move || store.search_messages_scoped(&query, session_id.as_deref(), limit)).await
     }
 
     pub(crate) async fn list(&self) -> Vec<SessionIndexEntry> {
