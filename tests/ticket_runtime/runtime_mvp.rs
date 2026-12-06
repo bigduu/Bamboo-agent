@@ -1,7 +1,7 @@
 //! Real local Host/native Worker processes with a controlled HTTP provider.
 //! This is Runtime acceptance; it makes no real-model semantic-quality claim.
 use crate::fixture;
-use crate::fixture::{command, get, post, Fixture, Probe};
+use crate::fixture::{command, dispatch_with_settings_retry, get, post, Fixture, Probe};
 use bamboo_engine::ticket_worker_plan::tickets::content_hash;
 use serde_json::{json, Value};
 use std::{sync::atomic::Ordering, time::Duration};
@@ -25,6 +25,53 @@ fn startup_log_rejects_previous_launch_and_foreign_listener() {
     let mut appended = old.to_vec();
     appended.extend_from_slice(b"INFO Unified server running on http://127.0.0.1:46443\n");
     assert!(fixture::listener_started(&appended, old.len() as u64, base));
+}
+
+#[actix_web::test]
+async fn dispatch_retries_the_identical_command_after_a_settings_lock() {
+    use actix_web::{web, App, HttpResponse, HttpServer};
+    use std::sync::Mutex;
+
+    let observed = web::Data::new(Mutex::new(Vec::<Value>::new()));
+    let requests = observed.clone();
+    let server = HttpServer::new(move || {
+        App::new().app_data(requests.clone()).route(
+            "/tickets/dispatch",
+            web::post().to(
+                |requests: web::Data<Mutex<Vec<Value>>>, body: web::Json<Value>| async move {
+                    let mut requests = requests.lock().unwrap();
+                    requests.push(body.into_inner());
+                    if requests.len() == 1 {
+                        HttpResponse::Locked().json(json!({"error":{
+                            "message":"resource_blocked: Retry the dispatch after Work settings finish updating.",
+                            "type":"api_error"
+                        }}))
+                    } else {
+                        HttpResponse::Ok().json(json!({"status":"accepted_for_dispatch"}))
+                    }
+                },
+            ),
+        )
+    })
+    .workers(1)
+    .bind(("127.0.0.1", 0))
+    .unwrap();
+    let base = format!("http://{}", server.addrs()[0]);
+    let server = server.run();
+    let handle = server.handle();
+    actix_web::rt::spawn(server);
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap();
+    let request = json!({"operation_id":"retry-start","expected_seq":19,"expected_epoch":1,
+        "operations":[{"op":"start","work_id":"work","temp_id":"assignment","workspace":null}]});
+
+    let response = dispatch_with_settings_retry(&client, &base, &request).await;
+    assert_eq!(response["status"], "accepted_for_dispatch");
+    assert_eq!(*observed.lock().unwrap(), vec![request.clone(), request]);
+    handle.stop(false).await;
 }
 
 #[actix_web::test]
@@ -198,7 +245,7 @@ async fn actual_native_work_verifies_its_artifact_and_returns_for_rework_before_
             json!([{"op":"start","work_id":work,"temp_id":"assignment","workspace":null}]),
         )
         .await;
-        let started = post(&client, &base, "/tickets/dispatch", &dispatch).await;
+        let started = dispatch_with_settings_retry(&client, &base, &dispatch).await;
         assert_eq!(started["status"], "accepted_for_dispatch", "{started}");
         assert_eq!(started["errors"], json!([]), "{started}");
         let proof = tokio::time::timeout(Duration::from_secs(60), async {
@@ -226,9 +273,16 @@ async fn actual_native_work_verifies_its_artifact_and_returns_for_rework_before_
             })
         );
         assert_eq!(proof["ticket"]["accepted_submission"], Value::Null);
-        let assignment = proof["assignments"]
-            .as_array()
-            .unwrap()
+        let assignments = proof["assignments"].as_array().unwrap();
+        assert_eq!(
+            assignments
+                .iter()
+                .filter(|attempt| attempt["generation"] == generation)
+                .count(),
+            1,
+            "one Assignment for dispatch generation {generation}"
+        );
+        let assignment = assignments
             .iter()
             .find(|attempt| attempt["id"] == submission["assignment_id"])
             .expect("submission's exact Assignment");
