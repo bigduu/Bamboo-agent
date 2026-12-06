@@ -715,6 +715,7 @@ pub fn apply_retrieval_window_plan_with_event_id(
         thinking_tokens: 0,
         cache_read_input_tokens: previous_cache_read_input_tokens,
         provider_prompt_usage: previous_provider_prompt_usage,
+        context_pressure: current_budget.context_pressure(plan.projected_active_tokens_after),
     });
     session.reset_model_context_epoch(ModelContextResetReason::Compression);
     session.updated_at = Utc::now();
