@@ -36,11 +36,16 @@ fn parse_instant(value: &str, field: &str) -> Result<chrono::DateTime<chrono::Fi
     chrono::DateTime::parse_from_rfc3339(value).map_err(|_| invalid())
 }
 
+pub(crate) fn expected_completion_instant(
+    deadline: Option<&str>,
+) -> Result<Option<chrono::DateTime<chrono::FixedOffset>>> {
+    deadline
+        .map(|value| parse_instant(value, "expected completion"))
+        .transpose()
+}
+
 fn validate_deadline(deadline: Option<&str>) -> Result<()> {
-    if let Some(value) = deadline {
-        let _instant = parse_instant(value, "expected completion")?;
-    }
-    Ok(())
+    expected_completion_instant(deadline).map(|_| ())
 }
 
 pub(crate) fn overdue_instant(value: &str) -> Result<chrono::DateTime<chrono::FixedOffset>> {
@@ -57,10 +62,10 @@ pub(crate) fn is_overdue_at(
     ) {
         return Ok(false);
     }
-    match ticket.expected_completion_at.as_deref() {
-        Some(value) => Ok(&parse_instant(value, "expected completion")? < as_of),
-        None => Ok(false),
-    }
+    Ok(
+        expected_completion_instant(ticket.expected_completion_at.as_deref())?
+            .is_some_and(|deadline| deadline < *as_of),
+    )
 }
 
 pub(crate) fn set(
