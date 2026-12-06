@@ -350,11 +350,12 @@ async fn exercise_proactive_participation() {
     let quiet = host
         .state
         .session_inbox
-        .claim("implementer", 8)
+        .inspect("implementer")
         .await
         .unwrap();
-    assert!(
-        quiet.is_empty(),
+    assert_eq!(
+        quiet.pending + quiet.claimed,
+        0,
         "the opted-out Agent stays idle through owner messages and peer progress"
     );
 
@@ -402,21 +403,24 @@ async fn exercise_proactive_participation() {
     })))
     .await;
     let mention_sequence = mention["sequence"].as_u64().unwrap();
+    let reviewer_id = Uuid::parse_str(reviewer).unwrap();
+    let reviewer_cursor = || {
+        host.state.discussions.store.read(move |state| {
+            Ok(state
+                .group_bindings(group)
+                .find(|binding| binding.member.id == reviewer_id)
+                .unwrap()
+                .delivery_cursor)
+        })
+    };
     host.state.discussions.poll().await.unwrap();
-    let queued = host.state.session_inbox.claim("reviewer", 8).await.unwrap();
-    assert_eq!(queued.len(), 1);
-    host.state
-        .session_inbox
-        .ack("reviewer", &queued[0])
-        .await
-        .unwrap();
+    assert_eq!(reviewer_cursor().await.unwrap(), mention_sequence);
 
     // Simulate an Inbox receipt surviving its cursor checkpoint across a setting change.
     response_json(client.patch(format!("{add_url}/{reviewer}")).json(&json!({
         "role":"Review boundary cases","auto_participate":true
     })))
     .await;
-    let reviewer_id = Uuid::parse_str(reviewer).unwrap();
     host.state
         .discussions
         .store
@@ -435,20 +439,7 @@ async fn exercise_proactive_participation() {
     })))
     .await;
     host.state.discussions.poll().await.unwrap();
-    let cursor = host
-        .state
-        .discussions
-        .store
-        .read(move |state| {
-            Ok(state
-                .group_bindings(group)
-                .find(|binding| binding.member.id == reviewer_id)
-                .unwrap()
-                .delivery_cursor)
-        })
-        .await
-        .unwrap();
-    assert!(cursor >= fresh["sequence"].as_u64().unwrap());
+    assert!(reviewer_cursor().await.unwrap() >= fresh["sequence"].as_u64().unwrap());
     host.server.stop(true).await;
 }
 
