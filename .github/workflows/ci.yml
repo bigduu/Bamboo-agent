@@ -723,7 +723,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 180
     env:
-      CARGO_BUILD_JOBS: '1'
+      CARGO_BUILD_JOBS: '2'
       CARGO_INCREMENTAL: '0'
       CARGO_TARGET_DIR: ${{ github.workspace }}/target/grouped-default
       CARGO_TERM_COLOR: never
@@ -1233,7 +1233,7 @@ jobs:
       matrix:
         check: ${{ fromJSON(needs.validation-source.outputs.targeted_tests) }}
     env:
-      CARGO_BUILD_JOBS: '1'
+      CARGO_BUILD_JOBS: ${{ matrix.check == 'planner-lint' && '2' || '1' }}
       CARGO_TARGET_DIR: ${{ github.workspace }}/${{ matrix.check == 'release-cargo-isolation' && 'target' || 'target/grouped-default' }}
       BAMBOO_FRONTEND_BUILD_MODE: ${{ (matrix.check == 'observer-lint' || matrix.check == 'planner-lint') && 'api-only' || 'embedded' }}
     steps:
