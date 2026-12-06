@@ -38,6 +38,9 @@ for the current session; `/goal <objective>` sets and advances a goal, and contr
 commands such as `/goal off` and `/goal clear` follow the server's response without
 starting an unwanted execution.
 
+If a previously used Root chat is busy or waiting for input, finish the run or
+resolve the pending input before retrying `/goal <objective>`.
+
 ## Run a prompt in the current chat
 
 In an ordinary Root chat, send `/loop Check the build and report changes` for an
