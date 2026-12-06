@@ -568,8 +568,8 @@ fn publish_compaction_pressure(
         return;
     };
     pressure.usage_percent = usage_percent;
-    // The display update shares the progress queue. The summary already owns
-    // its lifecycle slots, and this update leaves model-call counters intact.
+    // This display update shares the progress queue and leaves model-call
+    // counters intact.
     let mut usage = session.token_usage.clone().unwrap_or_default();
     usage.context_pressure = Some(pressure);
     let _ = tx.try_send(AgentEvent::TokenBudgetUpdated { usage });
@@ -2920,6 +2920,13 @@ async fn maybe_apply_summary_context_compression_with_budget(
         merge_compression_instructions(compression_instructions, hook_compression_instructions);
 
     if let Some(jobs) = background_jobs.filter(|_| can_schedule_background) {
+        publish_compaction_pressure(
+            session,
+            event_tx,
+            budget,
+            preflight.active_tokens,
+            usage_percent,
+        );
         Box::pin(background_summary::start(
             jobs,
             session,
