@@ -606,8 +606,9 @@ where
                         let _ = reply.send(serde_json::json!({ "page": page }));
                     }
                 }
-                // Peer discovery is enabled only on scoped broker Runs.
-                Ok(ParentFrame::PeerTargetsReply { .. }) => {}
+                // Remote peer operations use the scoped broker link.
+                Ok(ParentFrame::PeerTargetsReply { .. } | ParentFrame::PeerMessageReply { .. }) => {
+                }
                 Ok(ParentFrame::SubAgentReply { id, result }) => {
                     if let Some(reply) = pending.lock().recover_poison().remove(&id) {
                         let _ = reply.send(result);
@@ -824,7 +825,10 @@ fn start_run<E: ChildExecutor + ?Sized>(
             ids: Vec::new(),
         };
         while let Some(req) = req_rx.recv().await {
-            if req.kind == HostRequestKind::PeerTargets {
+            if matches!(
+                req.kind,
+                HostRequestKind::PeerTargets | HostRequestKind::PeerSend
+            ) {
                 let _ = req.reply.send(serde_json::Value::Null);
                 continue;
             }
@@ -862,7 +866,9 @@ fn start_run<E: ChildExecutor + ?Sized>(
                         .get("assistant_message_id")
                         .and_then(|id| serde_json::from_value(id.clone()).ok()),
                 },
-                HostRequestKind::PeerTargets => unreachable!("broker-only request"),
+                HostRequestKind::PeerTargets | HostRequestKind::PeerSend => {
+                    unreachable!("broker-only request")
+                }
             };
             if out_req.send(frame).await.is_err() {
                 break;
@@ -1331,6 +1337,7 @@ mod tests {
                 execution_epoch: 1,
                 forwarded_idle_drafts: false,
                 session_peer_discovery: false,
+                session_peer_send: false,
                 initial_session_messages: Vec::new(),
                 secrets: Default::default(),
             }))
@@ -1350,6 +1357,7 @@ mod tests {
                 ChildFrame::ApprovalRequest { .. }
                 | ChildFrame::OwnedTreeRequest { .. }
                 | ChildFrame::PeerTargetsRequest { .. }
+                | ChildFrame::PeerMessageRequest { .. }
                 | ChildFrame::SubAgentRequest { .. } => {}
                 ChildFrame::SessionMessageAdmitted { confirmation } => {
                     panic!(
@@ -1407,6 +1415,7 @@ mod tests {
                 execution_epoch: 0,
                 forwarded_idle_drafts: false,
                 session_peer_discovery: false,
+                session_peer_send: false,
                 initial_session_messages: Vec::new(),
                 secrets: Default::default(),
             }))
@@ -1476,6 +1485,7 @@ mod tests {
                 execution_epoch: 0,
                 forwarded_idle_drafts: false,
                 session_peer_discovery: false,
+                session_peer_send: false,
                 initial_session_messages: Vec::new(),
                 secrets: Default::default(),
             }))
@@ -1604,6 +1614,7 @@ mod tests {
                 execution_epoch: 0,
                 forwarded_idle_drafts: false,
                 session_peer_discovery: false,
+                session_peer_send: false,
                 initial_session_messages: Vec::new(),
                 secrets: Default::default(),
             }))
@@ -1695,6 +1706,7 @@ mod tests {
                 execution_epoch: 0,
                 forwarded_idle_drafts: false,
                 session_peer_discovery: false,
+                session_peer_send: false,
                 initial_session_messages: Vec::new(),
                 secrets: Default::default(),
             }))
@@ -1790,6 +1802,7 @@ mod tests {
                 execution_epoch: 0,
                 forwarded_idle_drafts: false,
                 session_peer_discovery: false,
+                session_peer_send: false,
                 initial_session_messages: Vec::new(),
                 secrets: Default::default(),
             }))
@@ -1850,6 +1863,7 @@ mod tests {
                     execution_epoch: 0,
                     forwarded_idle_drafts: false,
                     session_peer_discovery: false,
+                    session_peer_send: false,
                     initial_session_messages: Vec::new(),
                     secrets: Default::default(),
                 }))
@@ -1874,6 +1888,7 @@ mod tests {
                     execution_epoch: 0,
                     forwarded_idle_drafts: false,
                     session_peer_discovery: false,
+                    session_peer_send: false,
                     initial_session_messages: Vec::new(),
                     secrets: Default::default(),
                 }))
@@ -1922,6 +1937,7 @@ mod tests {
                 ChildFrame::ApprovalRequest { .. }
                 | ChildFrame::OwnedTreeRequest { .. }
                 | ChildFrame::PeerTargetsRequest { .. }
+                | ChildFrame::PeerMessageRequest { .. }
                 | ChildFrame::SubAgentRequest { .. } => {}
                 ChildFrame::SessionMessageAdmitted { confirmation } => {
                     panic!(
@@ -2002,6 +2018,7 @@ mod tests {
                 execution_epoch: 0,
                 forwarded_idle_drafts: false,
                 session_peer_discovery: false,
+                session_peer_send: false,
                 initial_session_messages: Vec::new(),
                 secrets: Default::default(),
             }))
@@ -2033,6 +2050,7 @@ mod tests {
                 execution_epoch: 0,
                 forwarded_idle_drafts: false,
                 session_peer_discovery: false,
+                session_peer_send: false,
                 initial_session_messages: Vec::new(),
                 secrets: Default::default(),
             }))

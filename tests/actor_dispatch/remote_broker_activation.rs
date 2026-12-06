@@ -5,10 +5,11 @@ use bamboo_broker::{client_config_trusting_cert, BrokerClient};
 use bamboo_domain::{
     ActorActivation, ActorActivationClaim, ActorActivationFinish, ActorActivationStatus,
     ActorDirectoryEntry, ActorDirectoryError, ActorDirectoryPort, HostRegistryError, Session,
-    WorkerSlotLease,
+    SessionInboxLimits, SessionInboxPort, SessionMessageEnvelope, SessionMessageKind,
+    SessionMessageSource, WorkerSlotLease,
 };
 use bamboo_storage::v2::{BrokerTerminalReceipt, FileHostRegistry};
-use bamboo_storage::{RootChildBudget, SessionStoreV2};
+use bamboo_storage::{FileSessionInbox, RootChildBudget, SessionStoreV2};
 use bamboo_subagent::{
     provision::{ChildIdentity, ExecutorSpec, ModelRefSpec, ScopedCredential},
     AgentRef, BusEndpoint, InboxKind, ProvisionSpec,
@@ -133,6 +134,8 @@ struct Probe {
     nested_draft: AtomicBool,
     nested_draft_id: Mutex<Option<String>>,
     peer_probe_result: Mutex<Option<String>>,
+    peer_send: bool,
+    peer_send_results: Mutex<Option<(String, String)>>,
     operation: AtomicUsize,
     turn: AtomicUsize,
     step: AtomicUsize,
@@ -145,6 +148,23 @@ impl Drop for HeldResponse {
     }
 }
 const STALE_OUTPUT: &str = "CANCELLED_OWNER_MUST_NOT_REACH_SUCCESSOR";
+const PEER_TEXT: &str = "Queued peer observation from the remote Worker";
+
+fn completion_response(delta: Value, finish: &str) -> HttpResponse {
+    let event = json!({"id":"remote-native","object":"chat.completion.chunk","choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
+    HttpResponse::Ok()
+        .content_type("text/event-stream")
+        .body(format!("data: {event}\n\ndata: [DONE]\n\n"))
+}
+
+fn tool_call_response(id: &str, name: &str, args: Value) -> (Value, &'static str) {
+    (
+        json!({"tool_calls":[{"index":0,"id":id,"type":"function",
+            "function":{"name":name,"arguments":args.to_string()}}]}),
+        "tool_calls",
+    )
+}
+
 async fn response(body: web::Json<Value>, p: web::Data<Probe>) -> HttpResponse {
     let body = body.into_inner();
     assert!(!body.to_string().contains(STALE_OUTPUT));
@@ -172,7 +192,7 @@ async fn response(body: web::Json<Value>, p: web::Data<Probe>) -> HttpResponse {
                     yield Ok(web::Bytes::from(format!("data: {end}\n\ndata: [DONE]\n\n")));
                 });
         }
-        if p.nested_draft.load(Ordering::SeqCst) {
+        if p.nested_draft.load(Ordering::SeqCst) || p.peer_send {
             let messages = body["messages"].as_array().unwrap();
             let tool_result = |id: &str| {
                 messages
@@ -187,69 +207,109 @@ async fn response(body: web::Json<Value>, p: web::Data<Probe>) -> HttpResponse {
                     .iter()
                     .any(|tool| tool["function"]["name"] == name)
             };
-            if let Some(content) = tool_result("worker-idle-draft") {
+            if p.nested_draft.load(Ordering::SeqCst) {
+                let Some(content) = tool_result("worker-idle-draft") else {
+                    assert!(declares("SubAgent"));
+                    let (delta, finish) = tool_call_response(
+                        "worker-idle-draft",
+                        "SubAgent",
+                        json!({
+                            "action":"create", "title":"Forwarded idle draft",
+                            "responsibility":"Keep this draft idle",
+                            "prompt":"Prepare the next review", "auto_run":false
+                        }),
+                    );
+                    return completion_response(delta, finish);
+                };
                 let created: Value = serde_json::from_str(content).unwrap_or_else(|error| {
                     panic!("forwarded draft did not return a result: {error}; {content}")
                 });
                 assert_eq!(created["status"], "created");
                 *p.nested_draft_id.lock().unwrap() =
                     Some(created["child_session_id"].as_str().unwrap().to_owned());
-                let declared = declares("session_message");
-                let result = tool_result("worker-peer-list").map(str::to_owned).or_else(|| {
-                    if declared {
-                        None
-                    } else {
-                        tool_result("worker-peer-discover").map(|result| {
-                            format!("Worker capability discovery did not expose session_message: {result}")
-                        })
-                    }
-                });
-                if let Some(result) = result {
-                    *p.peer_probe_result.lock().unwrap() = Some(result);
-                    return HttpResponse::Ok()
-                        .content_type("text/event-stream")
-                        .streaming(async_stream::stream! {
-                            while p.nested_draft.load(Ordering::SeqCst) {
-                                yield Ok::<_, std::io::Error>(web::Bytes::from_static(b": held\n\n"));
-                                tokio::time::sleep(Duration::from_millis(20)).await;
-                            }
-                        });
-                }
-                let (id, name, args) = if declared {
-                    (
-                        "worker-peer-list",
-                        "session_message",
-                        json!({"action":"list_targets"}),
-                    )
+            }
+            let declared = declares("session_message");
+            let result = tool_result("worker-peer-list").map(str::to_owned).or_else(|| {
+                if declared {
+                    None
                 } else {
-                    assert!(declares("discover_capabilities"));
-                    (
-                        "worker-peer-discover",
-                        "discover_capabilities",
-                        json!({"query":"session_message","limit":1}),
-                    )
-                };
-                (
-                    json!({"tool_calls":[{"index":0,"id":id,"type":"function",
-                        "function":{"name":name,"arguments":args.to_string()}}]}),
-                    "tool_calls",
+                    tool_result("worker-peer-discover").map(|result| {
+                        format!("Worker capability discovery did not expose session_message: {result}")
+                    })
+                }
+            });
+            if let Some(result) = result {
+                *p.peer_probe_result.lock().unwrap() = Some(result);
+                if p.peer_send {
+                    if let (Some(first), Some(retry)) = (
+                        tool_result("worker-peer-send"),
+                        tool_result("worker-peer-send-retry"),
+                    ) {
+                        *p.peer_send_results.lock().unwrap() =
+                            Some((first.to_owned(), retry.to_owned()));
+                        return completion_response(
+                            json!({"content":"REMOTE_NATIVE_REPLY"}),
+                            "stop",
+                        );
+                    }
+                    let id = if tool_result("worker-peer-send").is_some() {
+                        "worker-peer-send-retry"
+                    } else {
+                        "worker-peer-send"
+                    };
+                    let (delta, finish) = tool_call_response(
+                        id,
+                        "session_message",
+                        json!({
+                            "action":"send","target_session_id":"remote-root","delivery_intent":"queue_only",
+                            "operation_id":"worker-parent-observation","message":PEER_TEXT,
+                        }),
+                    );
+                    return completion_response(delta, finish);
+                }
+                return HttpResponse::Ok()
+                    .content_type("text/event-stream")
+                    .streaming(async_stream::stream! {
+                        while p.nested_draft.load(Ordering::SeqCst) {
+                            yield Ok::<_, std::io::Error>(web::Bytes::from_static(b": held\n\n"));
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                    });
+            }
+            if declared {
+                tool_call_response(
+                    "worker-peer-list",
+                    "session_message",
+                    json!({"action":"list_targets"}),
                 )
             } else {
-                assert!(declares("SubAgent"));
-                let args = json!({
-                    "action":"create", "title":"Forwarded idle draft",
-                    "responsibility":"Keep this draft idle",
-                    "prompt":"Prepare the next review", "auto_run":false
-                });
-                (
-                    json!({"tool_calls":[{"index":0,"id":"worker-idle-draft","type":"function",
-                        "function":{"name":"SubAgent","arguments":args.to_string()}}]}),
-                    "tool_calls",
+                assert!(declares("discover_capabilities"));
+                tool_call_response(
+                    "worker-peer-discover",
+                    "discover_capabilities",
+                    json!({"query":"session_message","limit":1}),
                 )
             }
         } else {
             (json!({"content":"REMOTE_NATIVE_REPLY"}), "stop")
         }
+    } else if body["model"] == "remote-root" && p.operation.load(Ordering::SeqCst) == 5 {
+        let count = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| {
+                message["role"] == "user" && message["content"].to_string().contains(PEER_TEXT)
+            })
+            .count();
+        assert_eq!(
+            count, 1,
+            "the parent provider receives the queued peer text once"
+        );
+        (
+            json!({"content":format!("REMOTE_ROOT_DONE_{}",p.turn.load(Ordering::SeqCst))}),
+            "stop",
+        )
     } else if body["model"] == "remote-root" && body["tools"].to_string().contains("SubAgent") {
         let id = format!("remote-op-{}", p.turn.load(Ordering::SeqCst));
         if p.step.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -301,10 +361,7 @@ async fn response(body: web::Json<Value>, p: web::Data<Probe>) -> HttpResponse {
     } else {
         (json!({"content":"bounded auxiliary response"}), "stop")
     };
-    let event = json!({"id":"remote-native","object":"chat.completion.chunk","choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
-    HttpResponse::Ok()
-        .content_type("text/event-stream")
-        .body(format!("data: {event}\n\ndata: [DONE]\n\n"))
+    completion_response(delta, finish)
 }
 async fn cold(data: &Path, id: &str) -> Session {
     SessionStoreV2::new(data.to_path_buf())
@@ -1057,15 +1114,28 @@ async fn assert_remote_root_budget(
 
 #[actix_web::test]
 async fn actual_host_pinned_remote_runs_cancels_and_explicitly_replaces_over_wss() {
-    Box::pin(fixture(false)).await;
+    Box::pin(fixture(Scenario::Replacement)).await;
 }
 
 #[actix_web::test]
 async fn actual_worker_forwards_the_checkpointed_idle_child_draft_over_wss() {
-    Box::pin(fixture(true)).await;
+    Box::pin(fixture(Scenario::ForwardedDraft)).await;
 }
 
-async fn fixture(forwarded_idle_draft: bool) {
+#[actix_web::test]
+async fn actual_remote_worker_queues_one_peer_message_to_its_parent_over_wss() {
+    Box::pin(fixture(Scenario::PeerSend)).await;
+}
+
+enum Scenario {
+    Replacement,
+    ForwardedDraft,
+    PeerSend,
+}
+
+async fn fixture(scenario: Scenario) {
+    let forwarded_idle_draft = matches!(scenario, Scenario::ForwardedDraft);
+    let peer_send = matches!(scenario, Scenario::PeerSend);
     let temp = tempfile::tempdir().unwrap();
     let data = temp.keep().canonicalize().unwrap();
     eprintln!("remote broker native evidence: {}", data.display());
@@ -1154,13 +1224,21 @@ async fn fixture(forwarded_idle_draft: bool) {
         InboxKind::ApprovalRequest,
     ];
     if forwarded_idle_draft {
-        host_kinds.extend([InboxKind::SubAgentReply, InboxKind::PeerTargetsReply]);
-        worker_kinds.extend([InboxKind::SubAgentRequest, InboxKind::PeerTargetsRequest]);
+        host_kinds.push(InboxKind::SubAgentReply);
+        worker_kinds.push(InboxKind::SubAgentRequest);
     }
-    let worker_tools = if forwarded_idle_draft {
-        vec!["session_message"]
-    } else {
-        Vec::new()
+    if forwarded_idle_draft || peer_send {
+        host_kinds.push(InboxKind::PeerTargetsReply);
+        worker_kinds.push(InboxKind::PeerTargetsRequest);
+    }
+    if peer_send {
+        host_kinds.push(InboxKind::PeerMessageReply);
+        worker_kinds.push(InboxKind::PeerMessageRequest);
+    }
+    let worker_tools = match scenario {
+        Scenario::Replacement => Vec::new(),
+        Scenario::ForwardedDraft => vec!["session_message"],
+        Scenario::PeerSend => vec!["session_message", "session_message.send"],
     };
     let policy = json!({"peers":[{"credential":HOST,"mailbox":"remote-parent","role":"host","host":"host-node","expires_at":expiry,
         "destinations":[{"mailbox":"remote-worker","kinds":host_kinds}],"cancel":["remote-worker"],"presence":["worker"]},
@@ -1192,6 +1270,8 @@ async fn fixture(forwarded_idle_draft: bool) {
         nested_draft: AtomicBool::new(false),
         nested_draft_id: Mutex::new(None),
         peer_probe_result: Mutex::new(None),
+        peer_send,
+        peer_send_results: Mutex::new(None),
         operation: AtomicUsize::new(0),
         turn: AtomicUsize::new(0),
         step: AtomicUsize::new(0),
@@ -1355,7 +1435,7 @@ async fn fixture(forwarded_idle_draft: bool) {
         "subagents":{"runtime":"actor","executor":"bamboo_runtime","max_concurrent":2,"max_admitted_per_root":1,"remote_placements":[{"role":ROLE,"endpoint":url,
             "token_env":"BAMBOO_REMOTE_HOST_TOKEN","ca_cert_file":cert,"broker_peer":{"parent_mailbox":"remote-parent","parent_role":"host","worker_mailbox":"remote-worker","worker_role":"worker"},
             "placement_requirements":{"trust_zone":"trusted","workspace_label":"clean-git","network_zone":"internal","require_network_isolation":true}}]}});
-    if forwarded_idle_draft {
+    if !worker_tools.is_empty() {
         config["subagents"]["remote_placements"][0]["placement_requirements"]["required_tools"] =
             json!(worker_tools);
     }
@@ -1371,11 +1451,35 @@ async fn fixture(forwarded_idle_draft: bool) {
         .unwrap();
         candidate.save_to_dir(data.clone()).unwrap();
     }
+    if peer_send {
+        use bamboo_tools::permission::{
+            storage::PermissionStorage, PermissionConfig, PermissionRule, PermissionType,
+        };
+        let policy = PermissionConfig::new();
+        policy.set_enabled(true);
+        policy.add_rule(PermissionRule::new(
+            PermissionType::ExecuteCommand,
+            "session_message send",
+            true,
+        ));
+        PermissionStorage::new(&data).save(&policy).await.unwrap();
+    }
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(15))
         .build()
         .unwrap();
+    if peer_send {
+        let (mut h, base) = host(&data, &config, "peer-send").await;
+        turn(&client, &base, &p, 0, 0).await;
+        assert_remote_peer_send(&client, &base, &data, &p).await;
+        h.stop();
+        resident.stop();
+        handle.stop(false).await;
+        drop(_broker);
+        std::fs::remove_dir_all(&data).unwrap();
+        return;
+    }
     if forwarded_idle_draft {
         let (mut h, base) = host(&data, &config, "draft").await;
         p.nested_draft.store(true, Ordering::SeqCst);
@@ -1726,4 +1830,63 @@ async fn assert_forwarded_idle_draft(data: &Path, p: &Probe) {
         "the Host must publish a forwarded idle draft with its exact receipt"
     );
     assert_eq!(draft.id, expected.child_id());
+}
+
+async fn assert_remote_peer_send(client: &reqwest::Client, base: &str, data: &Path, p: &Probe) {
+    let (first, retry) = tokio::time::timeout(Duration::from_secs(35), async {
+        loop {
+            if let Some(receipts) = p.peer_send_results.lock().unwrap().take() {
+                break receipts;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("remote Worker receives the canonical peer receipt and its exact retry");
+    let parse = |text: &str| {
+        serde_json::from_str::<Value>(text).unwrap_or_else(|error| {
+            panic!(
+                "remote peer send did not return a receipt: {error}; {}",
+                diagnostic_text(text)
+            );
+        })
+    };
+    let first = parse(&first);
+    let retry = parse(&retry);
+    assert_eq!(first["accepted"], true, "first send: {first}");
+    assert_eq!(retry["accepted"], true, "exact retry: {retry}");
+    assert_eq!(first["activation"], "not_requested");
+    assert_eq!(first["message_id"], retry["message_id"]);
+    assert_eq!(first["inbox_generation"], retry["inbox_generation"]);
+    let child_id = p.ids.lock().unwrap()[0].clone();
+    wait_child(data, &child_id, "completed").await;
+    let store = Arc::new(SessionStoreV2::new(data.to_path_buf()).await.unwrap());
+    let inbox = FileSessionInbox::new(store.clone(), SessionInboxLimits::default());
+    turn(client, base, p, 5, 0).await;
+    let root = cold(data, "remote-root").await;
+    let admitted: Vec<SessionMessageEnvelope> = root
+        .messages
+        .iter()
+        .filter_map(|message| {
+            let envelope: SessionMessageEnvelope =
+                serde_json::from_value(message.metadata.as_ref()?.get("session_message")?.clone())
+                    .ok()?;
+            (envelope.kind == SessionMessageKind::PeerMessage).then_some(envelope)
+        })
+        .collect();
+    assert_eq!(admitted.len(), 1);
+    let envelope = &admitted[0];
+    assert_eq!(envelope.id.as_str(), first["message_id"].as_str().unwrap());
+    assert_eq!(envelope.thread_id.as_deref(), Some(envelope.id.as_str()));
+    assert_eq!(envelope.target_session_id, "remote-root");
+    assert_eq!(
+        envelope.source,
+        SessionMessageSource::Session {
+            session_id: child_id
+        }
+    );
+    assert!(inbox
+        .was_admitted("remote-root", &envelope.id)
+        .await
+        .unwrap());
 }
