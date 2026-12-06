@@ -1967,8 +1967,9 @@ async fn production_local_restart_rejects_unknown_stop_without_relaunch_or_false
 #[tokio::test]
 async fn production_local_task_queued_cancellation_does_not_enter_provider_or_block_sibling() {
     let home = tempfile::tempdir().unwrap();
+    let physical_home = home.path().canonicalize().unwrap();
     let mut control = ProviderControl::new();
-    let mut harness = Harness::open(home.path(), &root_id(), control.provider.clone(), 1).await;
+    let mut harness = Harness::open(&physical_home, &root_id(), control.provider.clone(), 1).await;
     let active = harness
         .child("active", "active child holds only slot")
         .await;
@@ -2000,6 +2001,49 @@ async fn production_local_task_queued_cancellation_does_not_enter_provider_or_bl
         *queued_startup.borrow(),
         NativeTaskStartup::WaitingForCapacity
     );
+    let snapshot = harness
+        .store
+        .actor_subtree_snapshot_v2(
+            ActorSnapshotPrincipal::host_owner(),
+            &harness.parent.id,
+            &harness.parent.id,
+            ActorSnapshotLimits::default(),
+        )
+        .await
+        .unwrap();
+    let active_node = snapshot
+        .nodes
+        .iter()
+        .find(|node| node.actor.actor_id == active.id)
+        .unwrap();
+    assert_eq!(
+        active_node.local_task.as_ref().unwrap().state,
+        PublicLocalTaskState::Running
+    );
+    assert_eq!(
+        active_node.actor.placement_class,
+        Some(bamboo_domain::ActorPlacementClass::Local)
+    );
+    let queued_node = snapshot
+        .nodes
+        .iter()
+        .find(|node| node.actor.actor_id == queued.id)
+        .unwrap();
+    assert!(queued_node.actor.placement_class.is_none());
+
+    let foreign_store = bamboo_storage::SessionStoreV2::new(physical_home)
+        .await
+        .unwrap();
+    let foreign_view = foreign_store
+        .actor_subtree_snapshot_v2(
+            ActorSnapshotPrincipal::host_owner(),
+            &harness.parent.id,
+            &active.id,
+            ActorSnapshotLimits::default(),
+        )
+        .await
+        .unwrap();
+    assert!(foreign_view.nodes[0].actor.placement_class.is_none());
     assert!(harness
         .runner
         .native_task_startup(&queued.id, &active_run, queued.created_at)
