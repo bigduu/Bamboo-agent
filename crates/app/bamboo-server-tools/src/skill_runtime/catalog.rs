@@ -917,7 +917,8 @@ impl SkillsListTool {
         self.recheck(ctx, prepared).await?;
         if fingerprint(&(&prepared.identity, identity))? != selected.identity {
             return Err(ToolError::Execution(
-                "selected Skill caller/source changed".into(),
+                "selected Skill caller/source changed. Run skills_list again to select an eligible package, then start skills_read without a cursor."
+                    .into(),
             ));
         }
         Ok(())
@@ -1245,11 +1246,16 @@ impl Tool for SkillsReadTool {
             .any(|entry| entry.package == args.package)
         {
             return Err(ToolError::Execution(
-                "selected Skill is not currently eligible".into(),
+                "selected Skill is not currently eligible. Use a package identifier returned by skills_list for the current session."
+                    .into(),
             ));
         }
         let (entry, start) = if let Some(cursor) = &args.cursor {
-            let (entry, offset) = self.cache.lookup(cursor).map_err(skill_error)?;
+            let (entry, offset) = self.cache.lookup(cursor).map_err(|error| {
+                ToolError::Execution(format!(
+                    "{error}. Restart skills_read for this package and resource without a cursor."
+                ))
+            })?;
             if entry.snapshot.package != args.package || entry.snapshot.resource != resource {
                 return Err(ToolError::InvalidArguments(
                     "skills_read cursor resource changed".into(),
