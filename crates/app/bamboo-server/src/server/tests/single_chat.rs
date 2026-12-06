@@ -4,6 +4,7 @@ use std::sync::Mutex;
 
 const FIRST: &str = "Single chat first turn";
 const FOLLOW: &str = "Single chat follow-up";
+const GOAL: &str = "Verify the retained kickoff";
 
 #[derive(Default)]
 struct FollowupGate {
@@ -19,19 +20,25 @@ async fn model(
     let contents = body["messages"].as_array().unwrap();
     let latest = contents.iter().rev().find(|v| v["role"] == "user").unwrap();
     let prompt = latest["content"].as_str().unwrap_or_default();
-    if [FIRST, FOLLOW].contains(&prompt) {
+    let kickoff = prompt.starts_with("The user has set a session goal.") && prompt.contains(GOAL);
+    if [FIRST, FOLLOW].contains(&prompt) || kickoff {
         if prompt == FOLLOW {
             assert!(contents
                 .iter()
                 .any(|v| v["role"] == "assistant" && v["content"] == "answer to first"));
         }
-        calls.lock().unwrap().push(prompt.into());
+        calls
+            .lock()
+            .unwrap()
+            .push(if kickoff { GOAL } else { prompt }.into());
     }
     if let Some(gate) = gate.filter(|_| prompt == FOLLOW) {
         gate.entered.notify_one();
         gate.release.notified().await;
     }
-    let text = if prompt == FIRST {
+    let text = if kickoff {
+        "answer to goal kickoff"
+    } else if prompt == FIRST {
         "answer to first"
     } else {
         "answer to follow-up"
@@ -352,6 +359,157 @@ async fn reserve_root_handoff_predecessor(
         .await
         .unwrap();
     (id.to_owned(), predecessor)
+}
+
+#[actix_web::test]
+async fn single_chat_goal_kickoff_has_one_owner_and_replays_after_restart() {
+    use bamboo_domain::ActorDirectoryPort;
+    use bamboo_engine::model_config_helper::GOLD_CONFIG_METADATA_KEY;
+
+    let fixture = chat_fixture(None).await;
+    let (id, predecessor) = reserve_root_handoff_predecessor(&fixture).await;
+    let send = |api: &str, objective: &str| {
+        fixture
+            .http
+            .post(format!("{api}/chat"))
+            .header("Idempotency-Key", "owned-goal-kickoff")
+            .json(&json!({"session_id":id,"message":format!("/goal {objective}")}))
+            .send()
+    };
+    let busy = send(&fixture.api, GOAL).await.unwrap();
+    assert_eq!(busy.status(), reqwest::StatusCode::CONFLICT);
+    let busy: Value = busy.json().await.unwrap();
+    assert_eq!(busy["error"]["code"], "goal_start_busy", "{busy}");
+    let blocked = fixture
+        .state
+        .storage
+        .load_session(&id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!blocked.metadata.contains_key(GOLD_CONFIG_METADATA_KEY));
+    assert!(blocked.messages.iter().all(|m| !m.content.contains(GOAL)));
+    assert_eq!(
+        fixture
+            .state
+            .session_inbox
+            .inspect(&id)
+            .await
+            .unwrap()
+            .pending,
+        0
+    );
+    assert_eq!(*fixture.calls.lock().unwrap(), [FIRST]);
+    predecessor.abandon().await;
+    wait_for_idle_root(&fixture.state, &id).await;
+    let prior_attempt = fixture
+        .state
+        .session_store
+        .inspect_actor(&id)
+        .await
+        .unwrap()
+        .actor
+        .current_attempt;
+
+    let started = send(&fixture.api, GOAL).await.unwrap();
+    let status = started.status();
+    let started: Value = started.json().await.unwrap();
+    assert_eq!(status, reqwest::StatusCode::ACCEPTED, "{started}");
+    assert_eq!(started["status"], "started", "{started}");
+    assert_eq!(started["goal_command"]["gold_config"]["goal"], GOAL);
+    assert_eq!(started["goal_command"]["should_execute"], false);
+    let actor = fixture
+        .state
+        .session_store
+        .inspect_actor(&id)
+        .await
+        .unwrap();
+    assert_eq!(actor.actor.current_attempt, prior_attempt + 1);
+    assert_eq!(
+        actor.activation.as_ref().map(|owner| owner.run_id.as_str()),
+        started["run_id"].as_str()
+    );
+    let repeated: Value = send(&fixture.api, GOAL)
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(repeated, started);
+    wait_for_reply(&fixture.http, &fixture.api, &id, "answer to goal kickoff").await;
+    let saved = fixture
+        .state
+        .storage
+        .load_session(&id)
+        .await
+        .unwrap()
+        .unwrap();
+    let kickoff: Vec<_> = saved
+        .messages
+        .iter()
+        .filter(|m| {
+            m.content.contains(GOAL)
+                && m.metadata
+                    .as_ref()
+                    .is_some_and(|m| m["runtime_kind"] == "gold_goal_resume")
+        })
+        .collect();
+    assert_eq!(kickoff.len(), 1);
+    assert!(bamboo_domain::session::history::is_hidden_from_ui(
+        kickoff[0]
+    ));
+    let kickoff_id = &kickoff[0].id;
+    let history: Value = fixture
+        .http
+        .get(format!("{}/sessions/{id}/history?limit=10", fixture.api))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(history["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|message| message["id"] != *kickoff_id));
+
+    let cleared = fixture
+        .http
+        .post(format!("{}/chat", fixture.api))
+        .json(&json!({"session_id":id,"message":"/goal off"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(cleared.status().is_success());
+    stop_server(fixture.handle, fixture.host).await;
+    let (reopened, port, handle, host) = serve_chat_host(fixture.home.path()).await;
+    let api = format!("http://127.0.0.1:{port}/api/v1");
+    let replayed: Value = send(&api, GOAL)
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(replayed["status"], "accepted", "{replayed}");
+    assert!(replayed.get("run_id").is_none());
+    assert_eq!(replayed["goal_command"]["gold_config"]["enabled"], false);
+    assert_eq!(
+        send(&api, "A different goal").await.unwrap().status(),
+        reqwest::StatusCode::CONFLICT
+    );
+    let cold = reopened.storage.load_session(&id).await.unwrap().unwrap();
+    assert_eq!(
+        cold.messages.iter().filter(|m| &m.id == kickoff_id).count(),
+        1
+    );
+    assert_eq!(*fixture.calls.lock().unwrap(), [FIRST, GOAL]);
+    stop_server(handle, host).await;
+    stop_server(fixture.provider_handle, fixture.provider_task).await;
 }
 
 #[actix_web::test]
