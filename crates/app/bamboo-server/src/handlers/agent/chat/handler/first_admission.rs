@@ -368,7 +368,7 @@ fn committed_response(
     replay: bool,
 ) -> HttpResponse {
     match action {
-        Action::Admit => created_chat_response(session_id.into(), Some(receipt), replay),
+        Action::Admit => created_chat_response(session_id.into(), Some(receipt), replay, None),
         Action::Recover => HttpResponse::Ok().json(serde_json::json!({
             "status": "committed",
             "session_id": session_id,

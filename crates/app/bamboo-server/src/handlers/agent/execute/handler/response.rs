@@ -22,16 +22,36 @@ pub(super) fn completed_response(
     session_id: &str,
     sync: ExecuteSyncInfo,
 ) -> HttpResponse {
+    chat_completion_response(origin, session_id, sync, true)
+}
+
+pub(super) fn yielded_response(
+    origin: ExecuteOrigin<'_>,
+    session_id: &str,
+    sync: ExecuteSyncInfo,
+) -> HttpResponse {
+    chat_completion_response(origin, session_id, sync, false)
+}
+
+fn chat_completion_response(
+    origin: ExecuteOrigin<'_>,
+    session_id: &str,
+    sync: ExecuteSyncInfo,
+    handoff: bool,
+) -> HttpResponse {
     // Another owner may have taken the new input before our startup decision.
     // A no-work decision here proves neither completion nor output for that input.
     let status = match origin {
-        ExecuteOrigin::Chat(chat) if chat.message_id.is_some() && !sync.need_sync => "queued",
+        ExecuteOrigin::Chat { input, .. } if input.message_id.is_some() && !sync.need_sync => {
+            "queued"
+        }
         _ => "completed",
     };
     reply(
         origin,
         StatusCode::OK,
         execute_response_payload(session_id, status, Some(sync), None),
+        handoff,
     )
 }
 
@@ -45,6 +65,7 @@ pub(super) fn already_running_response(
         origin,
         StatusCode::OK,
         execute_response_payload(session_id, "already_running", Some(sync), run_id),
+        true,
     )
 }
 
@@ -58,10 +79,16 @@ pub(super) fn started_response(
         origin,
         StatusCode::ACCEPTED,
         execute_response_payload(session_id, "started", Some(sync), Some(run_id)),
+        false,
     )
 }
 
-fn reply(origin: ExecuteOrigin<'_>, status: StatusCode, run: ExecuteResponse) -> HttpResponse {
+fn reply(
+    origin: ExecuteOrigin<'_>,
+    status: StatusCode,
+    run: ExecuteResponse,
+    handoff: bool,
+) -> HttpResponse {
     #[derive(serde::Serialize)]
     struct Submitted<'a> {
         #[serde(flatten)]
@@ -75,7 +102,7 @@ fn reply(origin: ExecuteOrigin<'_>, status: StatusCode, run: ExecuteResponse) ->
         goal_command: Option<&'a crate::handlers::agent::chat::GoalCommandResponse>,
     }
     match origin {
-        ExecuteOrigin::Chat(chat) => {
+        ExecuteOrigin::Chat { input: chat, .. } => {
             let mut response = HttpResponse::build(status).json(Submitted {
                 run: &run,
                 stream_url: &chat.stream_url,
@@ -83,7 +110,7 @@ fn reply(origin: ExecuteOrigin<'_>, status: StatusCode, run: ExecuteResponse) ->
                 ingress_seq: chat.ingress_seq,
                 goal_command: chat.goal_command.as_ref(),
             });
-            if matches!(run.status.as_str(), "queued" | "already_running") {
+            if handoff && matches!(run.status.as_str(), "queued" | "already_running") {
                 response.extensions_mut().insert(QueuedChatHandoff);
             }
             response

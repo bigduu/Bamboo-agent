@@ -1,8 +1,10 @@
-use actix_web::{web, HttpRequest, HttpResponse, ResponseError};
+use actix_web::{http::StatusCode, web, HttpRequest, HttpResponse, ResponseError};
+use chrono::{DateTime, Utc};
 
 use super::image_fallback::resolve_image_fallback;
 use super::{ExecuteRequest, ExecuteSyncInfo, ExecuteSyncReason};
 use crate::app_state::AppState;
+use crate::handlers::agent::chat::{ChatResponse, HttpExecuteAdmission};
 use bamboo_domain::SessionActivationPort;
 use bamboo_engine::execution::SessionExecutionReservation;
 use bamboo_engine::model_areas::resolve_global_area_models;
@@ -206,7 +208,10 @@ pub async fn handle_execute(
 pub(super) enum ExecuteOrigin<'a> {
     Http,
     InProcess,
-    Chat(&'a crate::handlers::agent::chat::ChatResponse),
+    Chat {
+        input: &'a ChatResponse,
+        admitted_birth: Option<DateTime<Utc>>,
+    },
 }
 
 impl ExecuteOrigin<'_> {
@@ -219,10 +224,11 @@ impl ExecuteOrigin<'_> {
 /// input may select that exact pending receipt only, never the latest turn.
 pub(crate) async fn start_chat_turn(
     state: web::Data<AppState>,
-    chat: &crate::handlers::agent::chat::ChatResponse,
+    chat: &ChatResponse,
     execution: ExecuteRequest,
     replay: bool,
-    birth: Option<chrono::DateTime<chrono::Utc>>,
+    birth: Option<DateTime<Utc>>,
+    admitted_birth: Option<DateTime<Utc>>,
 ) -> HttpResponse {
     let selected = if replay || birth.is_some() {
         let Some((id, generation)) = chat
@@ -266,12 +272,16 @@ pub(crate) async fn start_chat_turn(
     } else {
         None
     };
+    let origin = ExecuteOrigin::Chat {
+        input: chat,
+        admitted_birth: admitted_birth.filter(|_| selected.is_none()),
+    };
     let response = Box::pin(handle_execute_inner(
         state.clone(),
         chat.session_id.clone(),
         web::Json(execution),
         selected,
-        ExecuteOrigin::Chat(chat),
+        origin,
     ))
     .await;
     let queued = response
@@ -290,6 +300,87 @@ pub(crate) async fn start_chat_turn(
         }
     }
     response
+}
+
+fn execution_block(session: &bamboo_domain::Session) -> Option<HttpResponse> {
+    if let Some(response) =
+        crate::handlers::agent::sessions::SessionSummary::execution_conflict(session)
+    {
+        return Some(response);
+    }
+    if session.is_parked_for_planned_update() {
+        return Some(HttpResponse::Conflict().json(serde_json::json!({
+            "session_id": session.id,
+            "error": {
+                "message": "The managed update must resume this session before execution",
+                "type": "api_error",
+                "code": "planned_update_resume_pending"
+            },
+        })));
+    }
+    // Receipt selection can admit input before execute preparation.
+    if session
+        .metadata
+        .contains_key(bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY)
+    {
+        return Some(pending_permission_response(&session.id));
+    }
+    None
+}
+
+async fn root_reservation_changed(
+    state: &AppState,
+    session_id: &str,
+    req: &ExecuteRequest,
+    origin: ExecuteOrigin<'_>,
+) -> HttpResponse {
+    let retry = || {
+        crate::error::json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Root admission changed before ownership; retry execute",
+        )
+    };
+    let ExecuteOrigin::Chat {
+        input,
+        admitted_birth: Some(admitted_birth),
+    } = origin
+    else {
+        return retry();
+    };
+    if input.message_id.is_none() || input.ingress_seq.unwrap_or_default() == 0 {
+        return retry();
+    }
+    let session = match state.storage.load_session(session_id).await {
+        Ok(Some(session))
+            if session.created_at == admitted_birth
+                && crate::skill_runtime::registered_main(&session) =>
+        {
+            session
+        }
+        Ok(_) => return retry(),
+        Err(error) => return internal_server_error_response(error.to_string()),
+    };
+    if let Some(response) = execution_block(&session) {
+        return response;
+    }
+    // The durable Inbox already carries the activation intent. Its owner or
+    // wake reconciliation can deliver it. An unscoped HTTP wake could target
+    // a replacement Session created after this lifetime check.
+    let snapshot = bamboo_engine::session_app::types::ServerExecuteSnapshot::from_session(&session);
+    let client_sync = execution_client_sync(req);
+    let reason =
+        bamboo_engine::session_app::execute::evaluate_client_sync(client_sync.as_ref(), &snapshot);
+    if let Some(reason) = reason {
+        state
+            .metrics_service
+            .collector()
+            .execute_sync_mismatch(reason.as_str(), Utc::now());
+    }
+    response::yielded_response(
+        origin,
+        session_id,
+        server_snapshot_to_sync_info(&snapshot, reason),
+    )
 }
 
 struct RestoredFreshAdmission {
@@ -324,22 +415,8 @@ async fn handle_execute_inner(
     }
     match state.storage.load_session(&session_id).await {
         Ok(Some(session)) => {
-            if let Some(response) = crate::handlers::agent::sessions::SessionSummary::execution_conflict(&session) {
+            if let Some(response) = execution_block(&session) {
                 return response;
-            }
-            if session.is_parked_for_planned_update() {
-                return HttpResponse::Conflict().json(serde_json::json!({
-                    "session_id": session_id,
-                    "error": {
-                        "message": "The managed update must resume this session before execution",
-                        "type": "api_error",
-                        "code": "planned_update_resume_pending"
-                    },
-                }));
-            }
-            // Receipt selection can admit input before execute preparation.
-            if session.metadata.contains_key(bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY) {
-                return pending_permission_response(&session_id);
             }
         }
         Ok(None) => {},
@@ -495,7 +572,11 @@ async fn handle_reserved_execute(
                 )
                 .await
             {
-                Ok(admission) => admission,
+                Ok(HttpExecuteAdmission::Checked(admission)) => admission,
+                Ok(HttpExecuteAdmission::RootReservationChanged) => {
+                    return Box::pin(root_reservation_changed(&state, &session_id, &req, origin))
+                        .await;
+                }
                 Err(response) => return *response,
             },
         )
@@ -532,16 +613,7 @@ async fn handle_reserved_execute(
         }) {
             return continuous_retry_state_changed(&session_id);
         }
-        let client_sync = req.client_sync.as_ref().map(|sync| {
-            bamboo_engine::session_app::types::ExecuteClientSync {
-                client_message_count: sync.client_message_count,
-                client_last_message_id: sync.client_last_message_id.clone(),
-                client_has_pending_question: sync.client_has_pending_question,
-                client_pending_question_tool_call_id: sync
-                    .client_pending_question_tool_call_id
-                    .clone(),
-            }
-        });
+        let client_sync = execution_client_sync(&req);
         if let Some(reason) = bamboo_engine::session_app::execute::evaluate_client_sync(
             client_sync.as_ref(),
             &snapshot,
@@ -738,16 +810,7 @@ async fn handle_reserved_execute(
         request_provider,
         request_reasoning_effort: req.reasoning_effort,
         request_skill_mode: req.skill_mode.clone(),
-        client_sync: req.client_sync.as_ref().map(|cs| {
-            bamboo_engine::session_app::types::ExecuteClientSync {
-                client_message_count: cs.client_message_count,
-                client_last_message_id: cs.client_last_message_id.clone(),
-                client_has_pending_question: cs.client_has_pending_question,
-                client_pending_question_tool_call_id: cs
-                    .client_pending_question_tool_call_id
-                    .clone(),
-            }
-        }),
+        client_sync: execution_client_sync(&req),
     };
 
     let preparation = if let Some(observed) = interrupted_expected.as_deref() {
@@ -1188,6 +1251,19 @@ fn crate_sync_reason_to_handler(
             ExecuteSyncReason::LastMessageIdMismatch
         }
     }
+}
+
+fn execution_client_sync(
+    req: &ExecuteRequest,
+) -> Option<bamboo_engine::session_app::types::ExecuteClientSync> {
+    req.client_sync.as_ref().map(
+        |sync| bamboo_engine::session_app::types::ExecuteClientSync {
+            client_message_count: sync.client_message_count,
+            client_last_message_id: sync.client_last_message_id.clone(),
+            client_has_pending_question: sync.client_has_pending_question,
+            client_pending_question_tool_call_id: sync.client_pending_question_tool_call_id.clone(),
+        },
+    )
 }
 
 fn server_snapshot_to_sync_info(
