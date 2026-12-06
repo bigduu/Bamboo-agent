@@ -1991,13 +1991,18 @@ test('hover and straight drag change the shared page and reject stale coordinate
 
     const moveReady = await call('navigate', { url: url + 'navigate-on-move', expected_epoch: downNav.result.page_epoch });
     assert.equal(moveReady.ok, true);
+    const moveStarted = performance.now();
     const moveNav = await call('drag_at', {
       x: 60, y: 120, to_x: 270, to_y: 120, expected_epoch: moveReady.result.page_epoch,
     });
-    assert.equal(moveNav.ok, true);
+    const moveElapsedMs = Math.round(performance.now() - moveStarted);
+    assert.equal(moveNav.ok, true, `drag_at on pointer move failed after ${moveElapsedMs} ms with ${moveNav.code}\n${moveNav.error}`);
     assert.match(moveNav.result.url, /\/after-move$/);
     assert.notEqual(moveNav.result.page_epoch, moveReady.result.page_epoch);
     assert.match((await call('dom')).result.html, /After move navigation/);
+    assert.equal((await call('drag_at', {
+      x: 60, y: 120, to_x: 270, to_y: 120, expected_epoch: moveReady.result.page_epoch,
+    })).code, 'stale_epoch');
 
     const slowReady = await call('navigate', { url: url + 'navigate-on-slow-drop', expected_epoch: moveNav.result.page_epoch });
     const dragStarted = Date.now();
