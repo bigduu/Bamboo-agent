@@ -42,7 +42,12 @@ function assertRouting(source) {
     assert.match(block, /if: always\(\) && !cancelled\(\) && \(github.event_name == 'workflow_dispatch' \|\| \(github.event_name == 'pull_request' && github.base_ref == 'dev'\)\)/);
     assert.doesNotMatch(block.split('    steps:')[0], /outputs\.feature/, 'a failed source gate must fail the real summary instead of skipping it');
     assert.doesNotMatch(block, /uses:|cargo |node |continue-on-error:/);
-    assert.match(block, /test "\$FEATURE_RESULT" = success|FEATURE_RESULT NATIVE_RESULT/);
+    const needs = block.match(/^    needs: \[([^\]]+)\]$/m)?.[1].split(", ");
+    assert.ok(needs?.includes("feature-shards"));
+    assert.ok(needs.includes("arm64-feature"));
+    assert.ok(!needs.includes("feature-tests"), `${id} can report results without a second summary round`);
+    assert.match(block, /SHARDS_RESULT: \$\{\{ needs\.feature-shards\.result \}\}/);
+    assert.match(block, /ARM64_RESULT: \$\{\{ needs\.arm64-feature\.result \}\}/);
   }
   assert.equal((source.match(/run: cargo fmt --all -- --check/g) || []).length, 1);
   assert.equal((source.match(/run: node scripts\/run-feature-tests.cjs/g) || []).length, 1);
@@ -309,7 +314,7 @@ test("documentation routing uses the actual merge and never skips embedded Markd
 
 test("required feature summaries reject every unsuccessful selected owner", () => {
   const defaults = { SOURCE_RESULT: "success", FEATURE_VALIDATION: "true", DOCS_ONLY: "false", NATIVE_REQUESTED: "false", GITHUB_EVENT_NAME: "pull_request", GITHUB_BASE_REF: "dev" };
-  const fields = ["QUICK_RESULT", "FEATURE_RESULT", "NATIVE_RESULT", "BROWSER_RESULT", "LINT_RESULT", "MSRV_RESULT", "DOCS_RESULT", "SECURITY_RESULT", "DENY_RESULT"];
+  const fields = ["QUICK_RESULT", "SHARDS_RESULT", "ARM64_RESULT", "NATIVE_RESULT", "BROWSER_RESULT", "LINT_RESULT", "MSRV_RESULT", "DOCS_RESULT", "SECURITY_RESULT", "DENY_RESULT"];
   for (const field of fields) defaults[field] = "success";
   defaults.NATIVE_RESULT = "skipped";
   const run = (id, overrides = {}) => spawnSync("bash", ["-c", script(job(ci, id))], { encoding: "utf8", env: { ...process.env, ...defaults, ...overrides } });
@@ -324,16 +329,22 @@ test("required feature summaries reject every unsuccessful selected owner", () =
   const documentation = Object.fromEntries(fields.filter(field => field !== "QUICK_RESULT").map(field => [field, "skipped"]));
   assert.equal(run("test", { ...documentation, DOCS_ONLY: "true" }).status, 0);
   assert.equal(run("e2e-test", { ...documentation, DOCS_ONLY: "true" }).status, 0);
-  assert.notEqual(run("test", { ...documentation, DOCS_ONLY: "true", FEATURE_RESULT: "failure" }).status, 0);
+  for (const id of ["test", "e2e-test"]) {
+    for (const field of ["SHARDS_RESULT", "ARM64_RESULT"]) {
+      assert.notEqual(run(id, { ...documentation, DOCS_ONLY: "true", [field]: "failure" }).status, 0);
+    }
+  }
   assert.notEqual(run("test", { ...documentation, DOCS_ONLY: "true", GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_BASE_REF: "" }).status, 0);
   for (const overrides of [{ FEATURE_VALIDATION: "false" }, { GITHUB_BASE_REF: "main" }, { GITHUB_EVENT_NAME: "push" }]) assert.notEqual(run("test", overrides).status, 0);
   assert.equal(run("e2e-test").status, 0);
-  const shards = { SOURCE_RESULT: "success", SHARDS_RESULT: "success", ARM64_RESULT: "success" };
-  const runFeature = (arm64) => spawnSync("bash", ["-c", script(job(ci, "feature-tests"))],
-    { env: { ...process.env, ...shards, ARM64_RESULT: arm64 } });
-  assert.equal(runFeature("success").status, 0);
-  for (const value of ["failure", "cancelled", "skipped", "", "unknown"]) assert.notEqual(runFeature(value).status, 0);
-  for (const field of ["FEATURE_RESULT", "BROWSER_RESULT"]) for (const value of ["failure", "cancelled", "skipped", "", "unknown"]) assert.notEqual(run("e2e-test", { [field]: value }).status, 0);
+  assert.equal(run("feature-tests").status, 0);
+  for (const field of ["SOURCE_RESULT", "SHARDS_RESULT", "ARM64_RESULT"]) {
+    for (const value of ["failure", "cancelled", "skipped", "", "unknown"]) {
+      assert.notEqual(run("feature-tests", { [field]: value }).status, 0, `${field}:${value}`);
+      assert.notEqual(run("e2e-test", { [field]: value }).status, 0, `${field}:${value}`);
+    }
+  }
+  for (const value of ["failure", "cancelled", "skipped", "", "unknown"]) assert.notEqual(run("e2e-test", { BROWSER_RESULT: value }).status, 0);
   for (const value of ["failure", "cancelled", "success", "", "unknown"]) assert.notEqual(run("e2e-test", { NATIVE_RESULT: value }).status, 0);
 });
 

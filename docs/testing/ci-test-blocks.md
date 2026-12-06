@@ -140,10 +140,12 @@ The macOS TLS guard deliberately uses a dev profile for compact-unwind checks.
 Native consolidation needs one owner/target per OS and compatible configuration;
 this slice does not establish ecosystem-wide zero duplicate compilation.
 
-Required Test rejects failed, missing, cancelled or skipped selected results.
-E2E Tests reports the same shard results without another runtime pass. Repair
-failures in the feature branch before dev admission. Keep original attempt and
-source evidence when rerunning a failed job.
+Test, E2E Tests and Feature Unit and E2E read the Linux shard and native ARM64
+results directly. This lets GitHub schedule the three required summaries in
+parallel as soon as each summary's owners finish. They reject failed, missing,
+cancelled or skipped results for selected owners. Repair failures in the
+feature branch before dev admission. Keep original attempt and source evidence
+when rerunning a failed job.
 
 Release-source publication cutover is separate from #2311. Frozen legacy release
 matrices, main admission and historical recovery remain active until it lands.

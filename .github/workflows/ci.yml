@@ -309,7 +309,7 @@ jobs:
 
   test:
     name: Test
-    needs: [validation-source, quick-checks, feature-tests, native-feature-tests, browser-runtime-tests, lint, msrv, docs, security, deny]
+    needs: [validation-source, quick-checks, feature-shards, arm64-feature, native-feature-tests, browser-runtime-tests, lint, msrv, docs, security, deny]
     if: always() && !cancelled() && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.base_ref == 'dev'))
     runs-on: ubuntu-latest
     steps:
@@ -320,7 +320,8 @@ jobs:
           DOCS_ONLY: ${{ needs.validation-source.outputs.docs_only }}
           NATIVE_REQUESTED: ${{ inputs.native_diagnostics || 'false' }}
           QUICK_RESULT: ${{ needs.quick-checks.result }}
-          FEATURE_RESULT: ${{ needs.feature-tests.result }}
+          SHARDS_RESULT: ${{ needs.feature-shards.result }}
+          ARM64_RESULT: ${{ needs.arm64-feature.result }}
           NATIVE_RESULT: ${{ needs.native-feature-tests.result }}
           BROWSER_RESULT: ${{ needs.browser-runtime-tests.result }}
           LINT_RESULT: ${{ needs.lint.result }}
@@ -337,12 +338,12 @@ jobs:
               test "$QUICK_RESULT" = success
               if [[ "$DOCS_ONLY" == true ]]; then
                 test "$GITHUB_EVENT_NAME" = pull_request
-                for key in FEATURE_RESULT NATIVE_RESULT BROWSER_RESULT LINT_RESULT MSRV_RESULT DOCS_RESULT SECURITY_RESULT DENY_RESULT; do
+                for key in SHARDS_RESULT ARM64_RESULT NATIVE_RESULT BROWSER_RESULT LINT_RESULT MSRV_RESULT DOCS_RESULT SECURITY_RESULT DENY_RESULT; do
                   test "${!key}" = skipped
                 done
               else
                 test "$DOCS_ONLY" = false
-                for key in FEATURE_RESULT BROWSER_RESULT LINT_RESULT MSRV_RESULT DOCS_RESULT SECURITY_RESULT DENY_RESULT; do
+                for key in SHARDS_RESULT ARM64_RESULT BROWSER_RESULT LINT_RESULT MSRV_RESULT DOCS_RESULT SECURITY_RESULT DENY_RESULT; do
                   test "${!key}" = success
                 done
                 if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$NATIVE_REQUESTED" == true ]]; then
@@ -790,7 +791,7 @@ jobs:
 
   e2e-test:
     name: E2E Tests
-    needs: [validation-source, feature-tests, native-feature-tests, browser-runtime-tests]
+    needs: [validation-source, feature-shards, arm64-feature, native-feature-tests, browser-runtime-tests]
     if: always() && !cancelled() && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.base_ref == 'dev'))
     runs-on: ubuntu-latest
     steps:
@@ -799,7 +800,8 @@ jobs:
           SOURCE_RESULT: ${{ needs.validation-source.result }}
           DOCS_ONLY: ${{ needs.validation-source.outputs.docs_only }}
           NATIVE_REQUESTED: ${{ inputs.native_diagnostics || 'false' }}
-          FEATURE_RESULT: ${{ needs.feature-tests.result }}
+          SHARDS_RESULT: ${{ needs.feature-shards.result }}
+          ARM64_RESULT: ${{ needs.arm64-feature.result }}
           NATIVE_RESULT: ${{ needs.native-feature-tests.result }}
           BROWSER_RESULT: ${{ needs.browser-runtime-tests.result }}
         run: |
@@ -807,12 +809,14 @@ jobs:
           test "$SOURCE_RESULT" = success
           if [[ "$DOCS_ONLY" == true ]]; then
             test "$GITHUB_EVENT_NAME" = pull_request
-            test "$FEATURE_RESULT" = skipped
+            test "$SHARDS_RESULT" = skipped
+            test "$ARM64_RESULT" = skipped
             test "$NATIVE_RESULT" = skipped
             test "$BROWSER_RESULT" = skipped
           else
             test "$DOCS_ONLY" = false
-            test "$FEATURE_RESULT" = success
+            test "$SHARDS_RESULT" = success
+            test "$ARM64_RESULT" = success
             test "$BROWSER_RESULT" = success
             if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$NATIVE_REQUESTED" == true ]]; then
               test "$NATIVE_RESULT" = success
