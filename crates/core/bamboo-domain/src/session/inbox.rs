@@ -2176,6 +2176,23 @@ pub trait SessionInboxPort: Send + Sync {
         ))
     }
 
+    /// Queue one new-thread message from an active remote Child to its direct
+    /// canonical parent. Retain original caller and Actor authority through
+    /// physical publication. A missing writer capability fails closed.
+    async fn deliver_remote_peer_to_parent(
+        &self,
+        _caller: &super::SessionCallerReference,
+        _envelope: &SessionMessageEnvelope,
+        _source: &super::ActorSession,
+        _parent: &super::ActorSession,
+        _fence: &super::ActorActivationFence,
+        _placement: &super::ActorPlacementRef,
+    ) -> Result<SessionInboxDeliveryReceipt, SessionInboxError> {
+        Err(SessionInboxError::Storage(
+            "remote parent peer admission is unsupported".into(),
+        ))
+    }
+
     /// Admit the exact Child steering message after its recorded stop. Read a
     /// matching receipt before checking the predecessor of any new publication.
     async fn deliver_stopped_child_steering(

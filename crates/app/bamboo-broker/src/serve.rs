@@ -1244,6 +1244,7 @@ where
                     }
                     kind @ (InboxKind::OwnedTreeReply
                     | InboxKind::PeerTargetsReply
+                    | InboxKind::PeerMessageReply
                     | InboxKind::SubAgentReply) => {
                         let id = msg
                             .body
@@ -1263,6 +1264,7 @@ where
                                         "listing",
                                         bamboo_domain::MAX_SESSION_PEER_TARGET_RESULT_BYTES,
                                     ),
+                                    InboxKind::PeerMessageReply => ("receipt", 1024),
                                     _ => ("result", 16 * 1024),
                                 };
                                 let result = msg
@@ -1736,6 +1738,7 @@ where
                 req.kind,
                 HostRequestKind::OwnedTree
                     | HostRequestKind::PeerTargets
+                    | HostRequestKind::PeerSend
                     | HostRequestKind::SubAgent
             ) {
                 let request_id = MsgId::new();
@@ -1755,6 +1758,12 @@ where
                         InboxKind::PeerTargetsReply,
                         serde_json::json!({"id":request_id_str}),
                         Duration::from_secs(8),
+                    ),
+                    HostRequestKind::PeerSend => (
+                        InboxKind::PeerMessageRequest,
+                        InboxKind::PeerMessageReply,
+                        serde_json::json!({"id":request_id_str,"request":req.body}),
+                        Duration::from_secs(10),
                     ),
                     HostRequestKind::SubAgent => {
                         let mut body = serde_json::json!({
@@ -1812,6 +1821,7 @@ where
                 let reply = match req.kind {
                     HostRequestKind::OwnedTree => serde_json::json!({ "page": result }),
                     HostRequestKind::PeerTargets => serde_json::json!({ "listing": result }),
+                    HostRequestKind::PeerSend => serde_json::json!({ "receipt": result }),
                     _ => result.unwrap_or_else(|| {
                         serde_json::json!({
                             "error": "canonical SubAgent operation unavailable"
@@ -1991,6 +2001,7 @@ where
                 execution_epoch: 0,
                 forwarded_idle_drafts: false,
                 session_peer_discovery: false,
+                session_peer_send: false,
                 initial_session_messages: Vec::new(),
                 secrets: Default::default(),
             },
@@ -2769,6 +2780,7 @@ mod tests {
                     execution_epoch: 1,
                     forwarded_idle_drafts: false,
                     session_peer_discovery: false,
+                    session_peer_send: false,
                     initial_session_messages: Vec::new(),
                     secrets: Default::default(),
                 })
@@ -2845,6 +2857,7 @@ mod tests {
                 execution_epoch: 1,
                 forwarded_idle_drafts: false,
                 session_peer_discovery: false,
+                session_peer_send: false,
                 initial_session_messages: Vec::new(),
                 secrets: Default::default(),
             })
@@ -2909,6 +2922,7 @@ mod tests {
                 execution_epoch: 1,
                 forwarded_idle_drafts: false,
                 session_peer_discovery: false,
+                session_peer_send: false,
                 initial_session_messages: Vec::new(),
                 secrets: Default::default(),
             })
@@ -3541,6 +3555,7 @@ mod tests {
             execution_epoch: 0,
             forwarded_idle_drafts: false,
             session_peer_discovery: false,
+            session_peer_send: false,
             initial_session_messages: Vec::new(),
             secrets: Default::default(),
         };
@@ -3656,6 +3671,7 @@ mod tests {
                 execution_epoch: 1,
                 forwarded_idle_drafts: false,
                 session_peer_discovery: false,
+                session_peer_send: false,
                 initial_session_messages: Vec::new(),
                 secrets: Default::default(),
             })

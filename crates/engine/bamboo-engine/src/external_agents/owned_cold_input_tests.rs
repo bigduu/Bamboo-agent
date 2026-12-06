@@ -288,6 +288,7 @@ async fn completed_plain_batch_release_preserves_order_exact_retry_and_partial_a
                 execution_epoch: 7,
                 forwarded_idle_drafts: false,
                 session_peer_discovery: false,
+                session_peer_send: false,
                 initial_session_messages: deliveries,
                 secrets: Default::default(),
             };
@@ -366,6 +367,7 @@ async fn completed_plain_batch_release_preserves_order_exact_retry_and_partial_a
                 plain_actor: true,
                 remote_environment_lease: false,
                 session_peer_discovery: false,
+                peer_send_permission: None,
                 readonly_output: None,
                 local_history_tools: None,
                 local_history_read_only: false,
