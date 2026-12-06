@@ -18,7 +18,8 @@ use bamboo_agent_core::{AgentEvent, Session, SessionKind};
 use bamboo_domain::session::runtime_state::{AgentRuntimeState, ChildWaitPolicy};
 use bamboo_domain::{
     ActorSnapshotLimits, ActorSnapshotPort, ActorSnapshotPrincipal, ChildSteeringInput,
-    ChildSteeringRecord, SessionInboxAdministrationPrincipal, SessionInboxLimits, SessionInboxPort,
+    ChildSteeringRecord, PublicLocalTaskState, SessionInboxAdministrationPrincipal,
+    SessionInboxLimits, SessionInboxPort,
 };
 use bamboo_engine::execution::spawn::{SpawnJob, SpawnScheduler};
 use bamboo_engine::session_app::child_session::{
@@ -1566,6 +1567,62 @@ impl ChildSessionPort for ChildSessionAdapter {
             child_id: child_id.to_owned(),
             parent_id: caller_id.to_owned(),
         })
+    }
+
+    async fn is_child_stop_unconfirmed(&self, child: &Session) -> bool {
+        if !matches!(
+            child
+                .metadata
+                .get("runtime.local_task.state")
+                .map(String::as_str),
+            Some("running" | "stop_unconfirmed")
+        ) {
+            return false;
+        }
+        let Ok(snapshot) = self
+            .session_store
+            .actor_subtree_snapshot_v2(
+                ActorSnapshotPrincipal::host_owner(),
+                &child.root_session_id,
+                &child.id,
+                ActorSnapshotLimits::default(),
+            )
+            .await
+        else {
+            return false;
+        };
+        let stop_unconfirmed = snapshot.nodes.iter().any(|node| {
+            node.actor.actor_id == child.id
+                && node.actor.parent_actor_id == child.parent_session_id
+                && node.actor.revision.session_metadata_version == child.metadata_version
+                && node
+                    .local_task
+                    .as_ref()
+                    .is_some_and(|task| task.state == PublicLocalTaskState::StopUnconfirmed)
+        });
+        if !stop_unconfirmed {
+            return false;
+        }
+        // The snapshot and the authorized Session read use different locks.
+        // Keep the observation scoped to the same birth and launch.
+        let Ok(Some(current)) = self
+            .session_store
+            .load_runtime_control_plane(&child.id)
+            .await
+        else {
+            return false;
+        };
+        current.created_at == child.created_at
+            && current.parent_created_at == child.parent_created_at
+            && current.parent_session_id == child.parent_session_id
+            && current.root_session_id == child.root_session_id
+            && current.metadata_version == child.metadata_version
+            && current.child_launch_generation() == child.child_launch_generation()
+            && current.host_run_id() == child.host_run_id()
+            && current.metadata.get("runtime.local_task.state")
+                == child.metadata.get("runtime.local_task.state")
+            && current.metadata.get("runtime.local_task.run_id")
+                == child.metadata.get("runtime.local_task.run_id")
     }
 
     async fn inspect_child_diagnostics(
