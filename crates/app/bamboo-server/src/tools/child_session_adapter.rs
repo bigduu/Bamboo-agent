@@ -4,7 +4,7 @@
 //! duplicating `ChildSessionPort` implementations.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
 use chrono::Utc;
@@ -17,16 +17,39 @@ use bamboo_agent_core::storage::Storage;
 use bamboo_agent_core::{AgentEvent, Session, SessionKind};
 use bamboo_domain::session::runtime_state::{AgentRuntimeState, ChildWaitPolicy};
 use bamboo_domain::{
-    ActorSnapshotLimits, ActorSnapshotPort, ActorSnapshotPrincipal,
-    SessionInboxAdministrationPrincipal, SessionInboxLimits, SessionInboxPort,
+    ActorSnapshotLimits, ActorSnapshotPort, ActorSnapshotPrincipal, ChildSteeringInput,
+    ChildSteeringRecord, PublicLocalTaskState, SessionInboxAdministrationPrincipal,
+    SessionInboxLimits, SessionInboxPort,
 };
 use bamboo_engine::execution::spawn::{SpawnJob, SpawnScheduler};
 use bamboo_engine::session_app::child_session::{
     apply_child_session_update, ChildRunnerInfo, ChildSessionEntry, ChildSessionError,
-    ChildSessionPort, ChildSessionUpdate, DeleteChildResult, SubagentResolutionPort,
+    ChildSessionMessageDelivery, ChildSessionPort, ChildSessionUpdate, DeleteChildResult,
+    ResidentIdleAssignment, SubagentResolutionPort,
 };
 use bamboo_llm::Config;
 use bamboo_storage::{LockedSessionStore, SessionIndexEntry, SessionStoreV2};
+
+mod steering;
+#[cfg(test)]
+pub(crate) use steering::ChildSteeringTestBoundary;
+
+/// Standalone adapters own their scheduler. Installed Host callbacks borrow
+/// it because the scheduler routes back through those same callbacks.
+#[derive(Clone)]
+pub(crate) enum SchedulerBinding {
+    Standalone(Arc<SpawnScheduler>),
+    Host(Weak<SpawnScheduler>),
+}
+
+impl SchedulerBinding {
+    pub(crate) fn acquire(&self) -> Option<Arc<SpawnScheduler>> {
+        match self {
+            Self::Standalone(scheduler) => Some(scheduler.clone()),
+            Self::Host(scheduler) => scheduler.upgrade(),
+        }
+    }
+}
 
 /// Server-side adapter that bridges domain `ChildSessionPort` to infrastructure.
 ///
@@ -41,7 +64,7 @@ pub struct ChildSessionAdapter {
     pub(crate) browser: Option<Arc<crate::browser::BrowserManager>>,
     pub(crate) persistence: Arc<LockedSessionStore>,
     pub(crate) session_messenger: Option<Arc<bamboo_engine::SessionMessenger>>,
-    pub(crate) scheduler: Arc<SpawnScheduler>,
+    pub(crate) scheduler: SchedulerBinding,
     pub(crate) sessions_cache: bamboo_engine::SessionCache,
     pub(crate) agent_runners: Arc<RwLock<HashMap<String, AgentRunner>>>,
     pub(crate) session_event_senders: Arc<RwLock<HashMap<String, broadcast::Sender<AgentEvent>>>>,
@@ -113,6 +136,12 @@ fn write_runtime_state(session: &mut Session, runtime_state: &AgentRuntimeState)
 }
 
 impl ChildSessionAdapter {
+    fn scheduler(&self) -> Result<Arc<SpawnScheduler>, ChildSessionError> {
+        self.scheduler
+            .acquire()
+            .ok_or_else(|| ChildSessionError::Execution("Child scheduler is unavailable".into()))
+    }
+
     /// Carry a live Host check through durable launch preparation and scheduler
     /// capacity waits. The scheduler checks it inside the actual queue commit.
     pub(crate) async fn admit_child_run_checked(
@@ -140,9 +169,9 @@ impl ChildSessionAdapter {
         admission_check: Option<&bamboo_engine::execution::spawn::QueueAdmissionCheck>,
         preflight: futures::future::BoxFuture<'_, Result<(), String>>,
     ) -> Result<bamboo_domain::AdmissionCommit<()>, ChildSessionError> {
+        let scheduler = self.scheduler()?;
         let child = self.ensure_child_launch_intent(child).await?;
-        let reservation = match self
-            .scheduler
+        let reservation = match scheduler
             .reserve_queue_capacity(gate)
             .await
             .map_err(ChildSessionError::Execution)?
@@ -270,8 +299,9 @@ impl ChildSessionAdapter {
         child: &Session,
         gate: &bamboo_domain::AdmissionGate,
     ) -> Result<bamboo_domain::AdmissionCommit<()>, ChildSessionError> {
+        let scheduler = self.scheduler()?;
         self.validate_child_model(child).await?;
-        self.scheduler
+        scheduler
             .enqueue_announced_for_generation(
                 Self::child_spawn_job(parent, child)?,
                 Some(child.title.clone()),
@@ -355,7 +385,7 @@ impl ChildSessionAdapter {
         admission: &bamboo_domain::AdmissionGate,
     ) -> Result<(), ChildSessionError> {
         admission.cancel_if_pending();
-        self.cancel_child_run_and_wait_inner(id, Some(admission))
+        self.cancel_child_run_and_wait_inner(id, Some(admission), None)
             .await
     }
 
@@ -363,15 +393,41 @@ impl ChildSessionAdapter {
         &self,
         child_session_id: &str,
         admission: Option<&bamboo_domain::AdmissionGate>,
+        steering: Option<&ChildSteeringRecord>,
     ) -> Result<(), ChildSessionError> {
-        let launch_guard = self.scheduler.lock_child_launch(child_session_id).await;
+        let scheduler = self.scheduler()?;
+        let launch_guard = scheduler.lock_child_launch(child_session_id).await;
+        if let Some(expected) = steering.and_then(|record| record.predecessor_actor.as_ref()) {
+            let compatible = bamboo_domain::ActorDirectoryPort::inspect_actor(
+                self.session_store.as_ref(),
+                child_session_id,
+            )
+            .await
+            .ok()
+            .and_then(|entry| entry.activation)
+            .is_some_and(|activation| activation.matches_fence(expected));
+            if !compatible {
+                return Err(ChildSessionError::Execution(
+                    "Child steering predecessor Actor attempt changed".into(),
+                ));
+            }
+        }
         let running_token = {
             let runners = self.agent_runners.read().await;
-            runners
+            let runner = runners
                 .get(child_session_id)
-                .filter(|runner| matches!(runner.status, AgentStatus::Running))
-                .map(|runner| runner.cancel_token.clone())
+                .filter(|runner| matches!(runner.status, AgentStatus::Running));
+            if steering.is_some_and(|record| {
+                runner.map(|runner| runner.run_id.as_str())
+                    != Some(record.predecessor_run_id.as_str())
+            }) {
+                return Err(ChildSessionError::Execution(
+                    "Child steering predecessor is no longer the live run".into(),
+                ));
+            }
+            runner.map(|runner| runner.cancel_token.clone())
         };
+        let mut changed = false;
         let mut already_terminal = false;
         let mut queued_parent = None;
         let saved = self
@@ -379,6 +435,18 @@ impl ChildSessionAdapter {
             .update_runtime_config_and_publish(
                 child_session_id,
                 |child| {
+                    if steering.is_some_and(|record| {
+                        child.created_at != record.key.child_created_at
+                            || child.child_launch_generation() != record.predecessor_generation
+                            || child.parent_session_id.as_deref()
+                                != Some(record.key.parent_id.as_str())
+                            || child
+                                .parent_created_at
+                                .is_some_and(|birth| birth != record.key.parent_created_at)
+                    }) {
+                        changed = true;
+                        return;
+                    }
                     if child
                         .last_run_status()
                         .as_deref()
@@ -404,6 +472,11 @@ impl ChildSessionAdapter {
             )
             .await
             .map_err(|error| ChildSessionError::Execution(error.to_string()))?;
+        if changed {
+            return Err(ChildSessionError::Execution(
+                "Child steering predecessor generation changed".into(),
+            ));
+        }
         if saved.is_none() {
             return Err(ChildSessionError::Execution(
                 "child session disappeared during cancellation".into(),
@@ -419,7 +492,7 @@ impl ChildSessionAdapter {
         }
         drop(launch_guard);
         if let Some(parent_id) = queued_parent {
-            self.scheduler
+            scheduler
                 .publish_queued_child_cancellation(&parent_id, child_session_id)
                 .await;
             return self
@@ -437,9 +510,10 @@ impl ChildSessionAdapter {
         loop {
             let still_running = {
                 let runners = self.agent_runners.read().await;
-                runners
-                    .get(child_session_id)
-                    .is_some_and(|runner| matches!(runner.status, AgentStatus::Running))
+                runners.get(child_session_id).is_some_and(|runner| {
+                    matches!(runner.status, AgentStatus::Running)
+                        && steering.is_none_or(|record| runner.run_id == record.predecessor_run_id)
+                })
             };
             if !still_running {
                 return self
@@ -479,6 +553,7 @@ impl ChildSessionAdapter {
         parent_session_id: &str,
         child_id: &str,
     ) -> Result<DeleteChildResult, ChildSessionError> {
+        let scheduler = self.scheduler()?;
         let _persistence_guard = if self.browser.is_some() {
             Some(self.persistence.acquire_lock(child_id).await)
         } else {
@@ -567,7 +642,7 @@ impl ChildSessionAdapter {
             senders.remove(child_id);
         }
         if cancelled_running_child {
-            self.scheduler
+            scheduler
                 .publish_parent_replayable_event(
                     parent_session_id,
                     AgentEvent::SubAgentCompleted {
@@ -618,7 +693,7 @@ impl ChildSessionAdapter {
             browser: None,
             persistence,
             session_messenger,
-            scheduler,
+            scheduler: SchedulerBinding::Standalone(scheduler),
             sessions_cache,
             agent_runners,
             session_event_senders,
@@ -686,6 +761,14 @@ impl ChildSessionAdapter {
             };
             if parent.root_session_id != child.root_session_id || parent.id == child.id {
                 tracing::warn!(child_id = %child.id, parent_id, "pending child launch has invalid parent authority");
+                continue;
+            }
+            // Only the original owner of the JSONL intent may dispatch this task.
+            // Reattaching the chat can recover a result without re-enqueueing it.
+            if bamboo_engine::execution::child_completion::is_local_chat_delegation_parent(&parent)
+                && child.subagent_type().as_deref()
+                    == Some(bamboo_engine::execution::child_completion::LOCAL_CHAT_DELEGATION_ROLE)
+            {
                 continue;
             }
             let already_enqueued = match self.recovered_launches.entry(child.id.clone()) {
@@ -868,6 +951,7 @@ impl ChildSessionAdapter {
                     if let Some(wait) = runtime_state.waiting_for_children.as_mut() {
                         let previous_len = wait.child_session_ids.len();
                         wait.child_session_ids.retain(|id| id != &child_session_id);
+                        wait.provisional_deliveries.remove(&child_session_id);
                         changed = wait.child_session_ids.len() != previous_len;
                         clear_wait = wait.child_session_ids.is_empty();
                     }
@@ -1007,7 +1091,7 @@ impl ChildSessionAdapter {
     ) -> Vec<(String, String)> {
         let statuses = self
             .storage
-            .list_child_run_statuses(parent_session_id)
+            .list_child_run_statuses_for_ids(parent_session_id, candidates)
             .await
             .unwrap_or_default();
         candidates
@@ -1020,6 +1104,56 @@ impl ChildSessionAdapter {
                 })
             })
             .collect()
+    }
+
+    fn parent_wait_publisher(&self, parent: &Session) -> bamboo_domain::RootActorRuntimePublisher {
+        let cache = self.sessions_cache.clone();
+        let history = parent.clone();
+        Arc::new(move |saved| {
+            if let Some(cached) = cache.get(&saved.id) {
+                cached.update(|current| {
+                    if current.created_at != saved.created_at {
+                        *current = saved.clone();
+                        current.messages = history.messages.clone();
+                        current.provider_transcript = history.provider_transcript.clone();
+                        current
+                            .runtime_metadata
+                            .get_or_insert_with(Default::default)
+                            .session_inbox_admission = history.session_inbox_admission().cloned();
+                        return;
+                    }
+
+                    let messages = current.messages.clone();
+                    let transcript = current.provider_transcript.clone();
+                    let admission = current
+                        .runtime_metadata
+                        .as_ref()
+                        .and_then(|metadata| metadata.session_inbox_admission.clone());
+                    *current = saved.clone();
+                    current
+                        .runtime_metadata
+                        .get_or_insert_with(Default::default)
+                        .session_inbox_admission = admission;
+                    current.messages = messages;
+                    current.provider_transcript = transcript;
+                });
+            } else {
+                let mut snapshot = saved.clone();
+                snapshot.messages = history.messages.clone();
+                snapshot.provider_transcript = history.provider_transcript.clone();
+                snapshot
+                    .runtime_metadata
+                    .get_or_insert_with(Default::default)
+                    .session_inbox_admission = history
+                    .runtime_metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.session_inbox_admission.clone());
+                cache.insert(
+                    snapshot.id.clone(),
+                    Arc::new(bamboo_engine::SessionSnapshot::new(snapshot)),
+                );
+            }
+        })
     }
 
     /// Persist a batch of parent-wait registrations in one runtime-only save.
@@ -1043,8 +1177,6 @@ impl ChildSessionAdapter {
             return Err(ChildSessionError::NotFound(parent_session_id.to_string()));
         };
 
-        let cache = self.sessions_cache.clone();
-        let history = parent.clone();
         let (_, count) = self
             .persistence
             .register_child_wait_and_publish(
@@ -1052,52 +1184,7 @@ impl ChildSessionAdapter {
                 batch,
                 policy,
                 check_terminal,
-                Arc::new(move |saved| {
-                    if let Some(cached) = cache.get(&saved.id) {
-                        cached.update(|current| {
-                            if current.created_at != saved.created_at {
-                                *current = saved.clone();
-                                current.messages = history.messages.clone();
-                                current.provider_transcript = history.provider_transcript.clone();
-                                current
-                                    .runtime_metadata
-                                    .get_or_insert_with(Default::default)
-                                    .session_inbox_admission =
-                                    history.session_inbox_admission().cloned();
-                                return;
-                            }
-
-                            let messages = current.messages.clone();
-                            let transcript = current.provider_transcript.clone();
-                            let admission = current
-                                .runtime_metadata
-                                .as_ref()
-                                .and_then(|metadata| metadata.session_inbox_admission.clone());
-                            *current = saved.clone();
-                            current
-                                .runtime_metadata
-                                .get_or_insert_with(Default::default)
-                                .session_inbox_admission = admission;
-                            current.messages = messages;
-                            current.provider_transcript = transcript;
-                        });
-                    } else {
-                        let mut snapshot = saved.clone();
-                        snapshot.messages = history.messages.clone();
-                        snapshot.provider_transcript = history.provider_transcript.clone();
-                        snapshot
-                            .runtime_metadata
-                            .get_or_insert_with(Default::default)
-                            .session_inbox_admission = history
-                            .runtime_metadata
-                            .as_ref()
-                            .and_then(|metadata| metadata.session_inbox_admission.clone());
-                        cache.insert(
-                            snapshot.id.clone(),
-                            Arc::new(bamboo_engine::SessionSnapshot::new(snapshot)),
-                        );
-                    }
-                }),
+                self.parent_wait_publisher(&parent),
             )
             .await
             .map_err(|error| {
@@ -1152,6 +1239,8 @@ impl bamboo_engine::GuardianSpawner for ChildSessionAdapter {
         model: String,
         disabled_tools: Option<std::collections::BTreeSet<String>>,
     ) -> Result<String, String> {
+        // Keep the scheduler alive across validation and durable reviewer creation.
+        let _scheduler = self.scheduler().map_err(|error| error.to_string())?;
         let persisted_parent_workspace = parent_session.workspace_path_meta();
         let parent_workspace_is_project_default = parent_session
             .metadata
@@ -1326,7 +1415,7 @@ impl ChildSessionPort for ChildSessionAdapter {
         runtime_metadata: &HashMap<String, String>,
         subagent_type: &str,
     ) -> Result<(), ChildSessionError> {
-        self.scheduler
+        self.scheduler()?
             .validate_required_child_context_route(runtime_metadata, subagent_type)
             .await
             .map_err(ChildSessionError::Execution)
@@ -1478,6 +1567,62 @@ impl ChildSessionPort for ChildSessionAdapter {
             child_id: child_id.to_owned(),
             parent_id: caller_id.to_owned(),
         })
+    }
+
+    async fn is_child_stop_unconfirmed(&self, child: &Session) -> bool {
+        if !matches!(
+            child
+                .metadata
+                .get("runtime.local_task.state")
+                .map(String::as_str),
+            Some("running" | "stop_unconfirmed")
+        ) {
+            return false;
+        }
+        let Ok(snapshot) = self
+            .session_store
+            .actor_subtree_snapshot_v2(
+                ActorSnapshotPrincipal::host_owner(),
+                &child.root_session_id,
+                &child.id,
+                ActorSnapshotLimits::default(),
+            )
+            .await
+        else {
+            return false;
+        };
+        let stop_unconfirmed = snapshot.nodes.iter().any(|node| {
+            node.actor.actor_id == child.id
+                && node.actor.parent_actor_id == child.parent_session_id
+                && node.actor.revision.session_metadata_version == child.metadata_version
+                && node
+                    .local_task
+                    .as_ref()
+                    .is_some_and(|task| task.state == PublicLocalTaskState::StopUnconfirmed)
+        });
+        if !stop_unconfirmed {
+            return false;
+        }
+        // The snapshot and the authorized Session read use different locks.
+        // Keep the observation scoped to the same birth and launch.
+        let Ok(Some(current)) = self
+            .session_store
+            .load_runtime_control_plane(&child.id)
+            .await
+        else {
+            return false;
+        };
+        current.created_at == child.created_at
+            && current.parent_created_at == child.parent_created_at
+            && current.parent_session_id == child.parent_session_id
+            && current.root_session_id == child.root_session_id
+            && current.metadata_version == child.metadata_version
+            && current.child_launch_generation() == child.child_launch_generation()
+            && current.host_run_id() == child.host_run_id()
+            && current.metadata.get("runtime.local_task.state")
+                == child.metadata.get("runtime.local_task.state")
+            && current.metadata.get("runtime.local_task.run_id")
+                == child.metadata.get("runtime.local_task.run_id")
     }
 
     async fn inspect_child_diagnostics(
@@ -1745,7 +1890,8 @@ impl ChildSessionPort for ChildSessionAdapter {
         // runner reservation. Keep it until the latest-session mutation is
         // committed, so update cannot validate an idle snapshot and then race
         // an activation of that same generation.
-        let _launch_guard = self.scheduler.lock_child_launch(child_id).await;
+        let scheduler = self.scheduler()?;
+        let _launch_guard = scheduler.lock_child_launch(child_id).await;
         // Keep the runner registry read guard through the durable commit.
         // SessionInbox reservations do not use the scheduler launch lock, but
         // they must acquire this registry's write lock before activation.
@@ -1800,68 +1946,134 @@ impl ChildSessionPort for ChildSessionAdapter {
             .ok_or_else(|| ChildSessionError::NotFound(child_id.to_string()))
     }
 
+    async fn recorded_resident_idle_assignment_target(
+        &self,
+        call: &bamboo_domain::IdleChildDraftCall,
+    ) -> Result<Option<String>, ChildSessionError> {
+        self.session_store
+            .recorded_resident_idle_assignment_target(call)
+            .await
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    ChildSessionError::InvalidArguments(error.to_string())
+                } else {
+                    ChildSessionError::Execution(error.to_string())
+                }
+            })
+    }
+
+    async fn commit_or_read_resident_idle_assignment(
+        &self,
+        call: &bamboo_domain::IdleChildDraftCall,
+        admission: &bamboo_domain::AdmissionGate,
+        resident_id: &str,
+        resident_name: &str,
+        assignment: Option<ResidentIdleAssignment>,
+    ) -> Result<Option<Session>, ChildSessionError> {
+        // After Main is committed, cache and workspace publication still
+        // belong to the original owner even if the tool caller disconnects.
+        let adapter = self.clone();
+        let call = call.clone();
+        let admission = admission.clone();
+        let resident_id = resident_id.to_owned();
+        let resident_name = resident_name.to_owned();
+        tokio::spawn(async move {
+            let config = adapter.config.read().await.clone();
+            let scheduler = adapter.scheduler()?;
+            let _launch = scheduler.lock_child_launch(&resident_id).await;
+            let runners = adapter.agent_runners.read().await;
+            let local_runner = runners.get(&resident_id).map(|runner| &runner.status);
+            let _writer = adapter.persistence.acquire_lock(&resident_id).await;
+            let write = assignment.map(|assignment| {
+                let seed = assignment.permission_audit.clone();
+                (seed, move |latest: &mut Session| {
+                    assignment.apply(latest).map_err(std::io::Error::other)?;
+                    Self::validate_configured_child_model(&config, latest).map_err(std::io::Error::other)
+                })
+            });
+            let saved = adapter
+                .session_store
+                .commit_or_read_resident_idle_assignment(
+                    &call,
+                    &admission,
+                    &resident_id,
+                    &resident_name,
+                    matches!(local_runner, Some(AgentStatus::Running)),
+                    matches!(local_runner, Some(AgentStatus::Pending)),
+                    write,
+                )
+                .await
+                .map_err(|error| match error.downcast::<ChildSessionError>() {
+                    Ok(error) => error,
+                    Err(error) if admission.is_committed() => ChildSessionError::Execution(format!(
+                        "idle resident assignment was published; retry the same call to confirm it: {error}"
+                    )),
+                    Err(error)
+                        if matches!(error.kind(), std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::WouldBlock) =>
+                    {
+                        ChildSessionError::InvalidArguments(error.to_string())
+                    }
+                    Err(error) => ChildSessionError::Execution(error.to_string()),
+                })?;
+            if let Some(child) = saved.as_ref() {
+                adapter.finish_child_save(child, Ok(()))?;
+                if let Some(workspace) = child.workspace.as_deref() {
+                    let source = child
+                        .metadata
+                        .get(bamboo_engine::project_context::WORKSPACE_SOURCE_METADATA_KEY)
+                        .map_or("child_draft", String::as_str);
+                    adapter.publish_child_workspace(&child.id, workspace.into(), source);
+                }
+            }
+            Ok(saved)
+        })
+        .await
+        .map_err(|error| ChildSessionError::Execution(format!("resident assignment owner failed: {error}")))?
+    }
+
     async fn append_draft_child_message(
         &self,
         parent_id: &str,
         child_id: &str,
         message: &str,
     ) -> Result<Session, ChildSessionError> {
-        let _launch_guard = self.scheduler.lock_child_launch(child_id).await;
-        let runners = self.agent_runners.read().await;
-        let runner_active = runners.get(child_id).is_some_and(|runner| {
-            matches!(runner.status, AgentStatus::Pending | AgentStatus::Running)
-        });
-        let saved = self
-            .persistence
-            .mutate_runtime_session_and_publish(
-                child_id,
-                || None,
-                |latest| {
-                    if latest.kind != SessionKind::Child {
-                        return Err(ChildSessionError::NotChildSession(child_id.to_string()));
-                    }
-                    if latest.parent_session_id.as_deref() != Some(parent_id) {
-                        return Err(ChildSessionError::NotChildOfParent {
-                            child_id: child_id.to_string(),
-                            parent_id: parent_id.to_string(),
-                        });
-                    }
-                    if runner_active
-                        || latest.recoverable_child_launch_generation().is_some()
-                        || matches!(
-                            latest.last_run_status().as_deref(),
-                            Some("running" | "suspended")
-                        )
-                    {
-                        return Err(ChildSessionError::InvalidArguments(
-                            "child generation is active; use send_message for live correction"
-                                .into(),
-                        ));
-                    }
-                    latest.add_message(bamboo_agent_core::Message::user(message.to_string()));
-                    latest.set_last_run_status("pending");
-                    latest.advance_child_launch_generation().ok_or_else(|| {
-                        ChildSessionError::Execution("child launch generation exhausted".into())
-                    })?;
-                    latest.clear_last_run_error();
-                    latest.updated_at = Utc::now();
-                    Ok(())
-                },
-                |saved| {
-                    self.sessions_cache.insert(
-                        saved.id.clone(),
-                        Arc::new(bamboo_engine::SessionSnapshot::new(saved.clone())),
-                    );
-                },
-            )
+        self.append_child_draft(parent_id, child_id, message).await
+    }
+
+    async fn append_interrupted_child_draft(
+        &self,
+        child: &Session,
+        record: &ChildSteeringRecord,
+    ) -> Result<Session, ChildSessionError> {
+        self.commit_child_steering_draft(child, record).await
+    }
+
+    async fn interrupt_and_deliver_child_message(
+        &self,
+        parent: &Session,
+        child: &Session,
+        input: ChildSteeringInput<'_>,
+        gate: Option<&bamboo_domain::AdmissionGate>,
+    ) -> Result<Option<serde_json::Value>, ChildSessionError> {
+        self.run_child_steering(parent, child, input, gate).await
+    }
+
+    async fn send_interrupted_child_message(
+        &self,
+        parent: &Session,
+        child: &Session,
+        record: &ChildSteeringRecord,
+    ) -> Result<ChildSessionMessageDelivery, ChildSessionError> {
+        self.deliver_child_steering_inbox(parent, child, record)
             .await
-            .map_err(|error| {
-                ChildSessionError::Execution(format!(
-                    "failed to append draft child message: {error}"
-                ))
-            })??;
-        drop(runners);
-        saved.ok_or_else(|| ChildSessionError::NotFound(child_id.to_string()))
+    }
+
+    async fn child_steering_status(
+        &self,
+        parent_id: &str,
+        child: &Session,
+    ) -> Option<serde_json::Value> {
+        self.inspect_child_steering(parent_id, child).await
     }
 
     async fn save_child_session_authoritative_flags(
@@ -2124,7 +2336,7 @@ impl ChildSessionPort for ChildSessionAdapter {
         &self,
         child_session_id: &str,
     ) -> Result<(), ChildSessionError> {
-        self.cancel_child_run_and_wait_inner(child_session_id, None)
+        self.cancel_child_run_and_wait_inner(child_session_id, None, None)
             .await
     }
 
@@ -2173,6 +2385,50 @@ impl ChildSessionPort for ChildSessionAdapter {
             tool_call_id,
         )
         .await
+    }
+
+    async fn arm_parent_delivery_wait(
+        &self,
+        parent: &Session,
+        child_id: &str,
+        attempt: &bamboo_domain::ChildDeliveryWaitAttempt,
+    ) -> Result<(), ChildSessionError> {
+        self.persistence
+            .register_child_delivery_wait_and_publish(
+                parent,
+                child_id,
+                attempt,
+                self.parent_wait_publisher(parent),
+            )
+            .await
+            .map_err(|error| {
+                ChildSessionError::Execution(format!(
+                    "failed to register parent delivery wait: {error}"
+                ))
+            })
+    }
+
+    async fn update_parent_delivery_wait(
+        &self,
+        parent: &Session,
+        child_id: &str,
+        attempt: &bamboo_domain::ChildDeliveryWaitAttempt,
+        update: bamboo_domain::ChildDeliveryWaitUpdate,
+    ) -> Result<bamboo_domain::ChildDeliveryWaitOutcome, ChildSessionError> {
+        self.persistence
+            .settle_child_delivery_wait(
+                parent,
+                child_id,
+                attempt,
+                update,
+                self.parent_wait_publisher(parent),
+            )
+            .await
+            .map_err(|error| {
+                ChildSessionError::Execution(format!(
+                    "failed to update parent delivery wait: {error}"
+                ))
+            })
     }
 
     async fn rollback_parent_wait_for_child(

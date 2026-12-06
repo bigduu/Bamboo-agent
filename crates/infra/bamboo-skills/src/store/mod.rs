@@ -48,8 +48,10 @@
 //! ```
 
 pub mod builtin;
+mod catalog_watcher;
 pub mod parser;
 mod quality;
+mod refresh;
 pub mod storage;
 
 pub use quality::SkillQuality;
@@ -66,6 +68,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 use tracing::info;
 
+use self::catalog_watcher::CatalogWatcher;
 use crate::catalog::{
     entry_from_skill, legacy_migration_status, load_bundle_metadata,
     workflow_catalog_content_digest, LegacyWorkflowMigrationStatus, ShadowedWorkflowCandidate,
@@ -78,9 +81,8 @@ use crate::progressive::source::{
 use crate::store::builtin::{archive_exact_legacy_materialization, load_builtin_skill_bundles};
 use crate::store::parser::render_skill_markdown;
 use crate::store::storage::{
-    discover_plugin_skill_dirs, ensure_skills_dir, load_captured_records, read_skill_file_bounded,
-    write_skill_file, FailedSkillRecord, LoadedSkillRecord, SkillDirectorySource,
-    SkillDiscoveryDir,
+    discover_plugin_skill_dirs, ensure_skills_dir, read_skill_file_bounded, write_skill_file,
+    FailedSkillRecord, LoadedSkillRecord, SkillDirectorySource, SkillDiscoveryDir,
 };
 use crate::types::{
     SkillDefinition, SkillError, SkillFilter, SkillId, SkillResult, SkillStoreConfig,
@@ -283,6 +285,16 @@ impl PreparedSkillInputStore {
     }
 }
 
+struct ProgressiveSources {
+    packages: HashMap<SkillId, (SourceBinding, SkillResourceSnapshot)>,
+    budget: Arc<RetainedResourceBudget>,
+    limit: usize,
+    // Drop the retained resource maps before releasing their publication charge.
+    _publication: tokio::sync::OwnedRwLockReadGuard<PublicationLease>,
+}
+
+static SKILL_PROBE_WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
 const MAX_PINNED_SKILL_ACTIVATIONS: usize = 256;
 const MAX_WORKFLOW_FILE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_WORKFLOW_SKILL_BYTES: usize = 32 * 1024 * 1024;
@@ -336,9 +348,20 @@ struct RetainedResourceBudget {
     sources: Arc<SourcePool>,
     selected: Arc<crate::progressive::read::SelectedBudget>,
     // Cold admission may add cached stores. Hot reloads can only reclaim them.
-    scoped_admission: RwLock<()>,
+    scoped_admission: Arc<RwLock<()>>,
     publication_revision: AtomicU64,
     instruction_revisions: Mutex<HashMap<[u8; 32], Weak<u64>>>,
+}
+
+struct PublicationLease {
+    budget: Arc<RetainedResourceBudget>,
+    store_token: u64,
+}
+
+impl Drop for PublicationLease {
+    fn drop(&mut self) {
+        self.budget.release_publication(self.store_token);
+    }
 }
 
 impl RetainedResourceBudget {
@@ -629,6 +652,30 @@ struct PinnedSkillActivation {
     skills: HashMap<SkillId, PinnedSkillDefinition>,
 }
 
+impl PinnedSkillActivation {
+    fn descriptor(&self) -> SkillActivationDescriptor {
+        SkillActivationDescriptor {
+            catalog_revision: self.catalog_revision,
+            skill_revisions: self
+                .skills
+                .iter()
+                .map(|(id, skill)| (id.clone(), skill.revision))
+                .collect(),
+            selected_skill_mode: self.selected_skill_mode.clone(),
+        }
+    }
+
+    fn catalog_entries(&self) -> Vec<WorkflowCatalogEntry> {
+        let mut entries = self
+            .skills
+            .values()
+            .map(|skill| skill.catalog_entry.clone())
+            .collect::<Vec<_>>();
+        entries.sort_by(|left, right| left.id.cmp(&right.id));
+        entries
+    }
+}
+
 #[derive(Debug, Default)]
 struct PinnedSkillActivations {
     by_id: HashMap<String, PinnedSkillActivation>,
@@ -820,6 +867,7 @@ async fn snapshot_skill_resources(
     limits: SkillSnapshotLimits,
     captures: &HashMap<SkillId, Arc<CapturedSkill>>,
     authored_headers: &storage::AuthoredHeaders,
+    reusable_roots: &HashSet<PathBuf>,
 ) -> SkillResult<(HashMap<SkillId, SkillResourceSnapshot>, HashSet<SkillId>)> {
     let mut snapshots = HashMap::with_capacity(roots.len());
     let mut legacy_resource_fallbacks = HashSet::new();
@@ -830,7 +878,18 @@ async fn snapshot_skill_resources(
         let Some(root) = roots.get(&skill_id) else {
             continue;
         };
-        let captured = if entry.status == WorkflowStatus::Valid {
+        let unchanged = reusable_roots
+            .contains(root)
+            .then(|| previous.bundle(entry, root))
+            .flatten()
+            .filter(|(old, _, _)| old.status == WorkflowStatus::Valid)
+            .zip(captures.get(&skill_id));
+        let captured = if let Some(((_, definition, resources), capture)) = unchanged {
+            let bytes = definition_bytes(Some(definition))
+                .saturating_add(capture.main_bytes)
+                .saturating_add(resources.values().map(|v| v.len()).sum());
+            Some(Ok((resources.clone(), bytes)))
+        } else if entry.status == WorkflowStatus::Valid {
             Some(
                 snapshot_bundle_resources(
                     root,
@@ -912,11 +971,12 @@ async fn snapshot_bundle_resources(
             limits.max_file_bytes
         )));
     }
-    let paths = crate::resource_helpers::list_skill_resource_paths_bounded(
+    let paths = crate::resource_helpers::list_skill_resource_paths_async(
         root,
         MAX_WORKFLOW_RESOURCES_PER_SKILL,
         MAX_WORKFLOW_RESOURCE_PATH_BYTES,
-    )?;
+    )
+    .await?;
     let mut resources = HashMap::with_capacity(paths.len());
     let mut resource_bytes = 0usize;
     for relative_path in paths {
@@ -1186,6 +1246,7 @@ struct ProcessedWatcherBatch {
 enum SkillWatcherTestPhase {
     NotStarted,
     Starting,
+    Reconciling,
     Ready,
     Failed,
     Stopped,
@@ -1198,6 +1259,9 @@ struct SkillWatcherTestState {
     registrations: Vec<(PathBuf, notify::RecursiveMode)>,
     failure: Option<String>,
 }
+
+#[cfg(test)]
+type CatalogWatchRegistrationHook = Box<dyn FnOnce() -> notify::Result<()> + Send>;
 
 #[cfg(test)]
 impl Default for SkillWatcherTestState {
@@ -1346,13 +1410,14 @@ fn sync_catalog_watch_registrations<W: notify::Watcher>(
     plan: &CatalogWatchPlan,
     registered: &mut HashMap<PathBuf, notify::RecursiveMode>,
     counters: &SkillWatcherCounters,
-) {
+) -> bool {
     let desired = desired_catalog_watch_registrations(plan);
     let stale: Vec<_> = registered
         .iter()
         .filter(|(path, mode)| desired.get(*path) != Some(*mode))
         .map(|(path, _)| path.clone())
         .collect();
+    let mut changed = !stale.is_empty();
     for path in stale {
         let _ = watcher.unwatch(&path);
         registered.remove(&path);
@@ -1366,6 +1431,7 @@ fn sync_catalog_watch_registrations<W: notify::Watcher>(
         match watcher.watch(&path, mode) {
             Ok(()) => {
                 registered.insert(path.clone(), mode);
+                changed = true;
                 counters.watch_rebinds.fetch_add(1, Ordering::Relaxed);
                 tracing::debug!(
                     watch_root = %path.display(),
@@ -1379,12 +1445,13 @@ fn sync_catalog_watch_registrations<W: notify::Watcher>(
             ),
         }
     }
+    changed
 }
 
 pub struct SkillStore {
     store_token: u64,
     /// Serializes publication and observation of the correlated snapshot maps below.
-    snapshot_publish_lock: RwLock<()>,
+    snapshot_publish_lock: Arc<RwLock<PublicationLease>>,
     /// In-memory cache of loaded skills, keyed by skill ID.
     skills: RwLock<HashMap<SkillId, SkillDefinition>>,
     /// Root directory of each loaded skill (keyed by skill ID).
@@ -1397,7 +1464,7 @@ pub struct SkillStore {
     /// Current valid Instruction source bindings, committed with the catalog.
     instruction_sources: RwLock<HashMap<SkillId, SourceBinding>>,
     #[cfg(test)]
-    projection_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    projection_hook: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
     #[cfg(test)]
     source_snapshot_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Workflow definitions are published independently from Skills so equal
@@ -1417,8 +1484,11 @@ pub struct SkillStore {
     processed_watcher_batches: tokio::sync::broadcast::Sender<ProcessedWatcherBatch>,
     #[cfg(test)]
     watcher_test_state: tokio::sync::watch::Sender<SkillWatcherTestState>,
+    #[cfg(test)]
+    watcher_registration_hook: Mutex<Option<CatalogWatchRegistrationHook>>,
     catalog_events: tokio::sync::broadcast::Sender<WorkflowCatalogEvent>,
     reload_lock: tokio::sync::Mutex<()>,
+    refresh_cache: Mutex<Option<refresh::Publication>>,
     scoped_stores: SharedScopedSkillStores,
     root_scoped_stores: Option<Weak<RwLock<ScopedSkillStores>>>,
     retained_budget: Arc<RetainedResourceBudget>,
@@ -1585,7 +1655,7 @@ impl SkillStore {
     ) -> SkillResult<(HashMap<SkillId, SkillDefinition>, HashMap<SkillId, PathBuf>)> {
         let mode_store = self.skill_store_for_mode(mode_override).await?;
         let store = mode_store.as_deref().unwrap_or(self);
-        store.reload().await?;
+        store.refresh_current().await?;
         let _snapshot_guard = store.snapshot_publish_lock.read().await;
         let skills = store.skills.read().await.clone();
         let roots = store.skill_roots.read().await.clone();
@@ -1667,16 +1737,20 @@ impl SkillStore {
         let (processed_watcher_batches, _) = tokio::sync::broadcast::channel(128);
         #[cfg(test)]
         let (watcher_test_state, _) = tokio::sync::watch::channel(SkillWatcherTestState::default());
+        let store_token = NEXT_SKILL_STORE_TOKEN.fetch_add(1, Ordering::Relaxed);
         Self {
-            store_token: NEXT_SKILL_STORE_TOKEN.fetch_add(1, Ordering::Relaxed),
-            snapshot_publish_lock: RwLock::new(()),
+            store_token,
+            snapshot_publish_lock: Arc::new(RwLock::new(PublicationLease {
+                budget: retained_budget.clone(),
+                store_token,
+            })),
             skills: RwLock::new(HashMap::new()),
             skill_roots: RwLock::new(HashMap::new()),
             skill_resources: RwLock::new(HashMap::new()),
             skill_catalog: RwLock::new(SkillCatalogPublication::default()),
             instruction_sources: RwLock::new(HashMap::new()),
             #[cfg(test)]
-            projection_hook: Mutex::new(None),
+            projection_hook: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             source_snapshot_hook: Mutex::new(None),
             workflow_definitions: RwLock::new(HashMap::new()),
@@ -1691,8 +1765,11 @@ impl SkillStore {
             processed_watcher_batches,
             #[cfg(test)]
             watcher_test_state,
+            #[cfg(test)]
+            watcher_registration_hook: Mutex::new(None),
             catalog_events,
             reload_lock: tokio::sync::Mutex::new(()),
+            refresh_cache: Mutex::default(),
             scoped_stores: Arc::default(),
             root_scoped_stores: None,
             retained_budget,
@@ -1780,11 +1857,97 @@ impl SkillStore {
         self.load_locked(None).await
     }
 
+    fn input_roots(&self) -> Vec<PathBuf> {
+        let mut roots = self
+            .discovery_dirs_for_mode(None)
+            .into_iter()
+            .map(|s| s.dir)
+            .collect::<BTreeSet<_>>();
+        roots.insert(Self::plugins_root_dir(&self.config.skills_dir));
+        if let Some(parent) = self.config.skills_dir.parent() {
+            roots.insert(parent.join("workflows"));
+        }
+        if let Some(workspace) = &self.workspace_overlay_dir {
+            roots.insert(workspace.join(".bamboo/workflows"));
+        }
+        roots.into_iter().collect()
+    }
+
     async fn load_locked(&self, scope_owner: Option<&SkillStore>) -> SkillResult<usize> {
-        let result = self.prepare_publication(scope_owner).await;
-        if result.is_err() {
-            // Management retains its old publication on refresh failure. It
-            // cannot authorize progressive readers of newly observed files.
+        self.load_observed(scope_owner, false, false).await
+    }
+
+    // All callers hold reload_lock, including concurrent readers arriving during a refresh.
+    async fn load_observed(
+        &self,
+        scope_owner: Option<&SkillStore>,
+        conditional: bool,
+        migrate: bool,
+    ) -> SkillResult<usize> {
+        let previous = self
+            .refresh_cache
+            .lock()
+            .expect("skill refresh cache")
+            .take();
+        if let Some(old) = &previous {
+            if conditional
+                && old.migrated
+                && old.observed.roots_match(&self.input_roots())
+                && old.observed.verify().await
+            {
+                let count = old.count;
+                *self.refresh_cache.lock().expect("skill refresh cache") = previous;
+                tracing::debug!(target: "bamboo.request_preparation", phase="skills_unchanged", "reused current skill publication");
+                return Ok(count);
+            }
+        }
+        if migrate {
+            self.migrate_before_reload().await;
+        }
+        let observed = refresh::Observation::start(
+            self.input_roots(),
+            Self::plugins_root_dir(&self.config.skills_dir),
+        )
+        .await;
+        let mut reuse = refresh::Reusable::new();
+        if conditional {
+            if let Some((old, current)) = previous.as_ref().zip(observed.as_ref()) {
+                let definitions = self.skills.read().await;
+                for (key, (id, capture)) in &old.winners {
+                    if let Some(record) =
+                        key.reusable_record(&definitions, id, &old.observed.inputs, &current.inputs)
+                    {
+                        reuse.insert(key.clone(), (record, capture.clone()));
+                    }
+                }
+            }
+        }
+        drop(previous);
+        let mut winners = refresh::Winners::new();
+        let mut result = self
+            .prepare_publication(scope_owner, &reuse, observed.as_ref(), &mut winners)
+            .await;
+        if matches!(result, Ok(None)) {
+            // A concurrent edit crossed the incremental build. Discard all provisional
+            // data and use the original reader for this operation.
+            reuse.clear();
+            winners.clear();
+            result = self
+                .prepare_publication(scope_owner, &reuse, None, &mut winners)
+                .await;
+        }
+        let result = result.map(|count| count.expect("unconditional skill publication"));
+        if let (Ok(count), Some(observed)) = (&result, observed) {
+            if observed.verify().await {
+                *self.refresh_cache.lock().expect("skill refresh cache") =
+                    Some(refresh::Publication {
+                        observed,
+                        migrated: migrate,
+                        winners,
+                        count: *count,
+                    });
+            }
+        } else if result.is_err() {
             let _guard = self.snapshot_publish_lock.write().await;
             self.instruction_sources.write().await.clear();
         }
@@ -1792,17 +1955,25 @@ impl SkillStore {
         result
     }
 
-    async fn prepare_publication(&self, scope_owner: Option<&SkillStore>) -> SkillResult<usize> {
+    async fn prepare_publication(
+        &self,
+        scope_owner: Option<&SkillStore>,
+        reuse: &refresh::Reusable,
+        observed: Option<&Arc<refresh::Observation>>,
+        winners: &mut refresh::Winners,
+    ) -> SkillResult<Option<usize>> {
+        info!("Reloading skills from disk...");
         self.retained_budget.sources.prune();
         let dirs = self.discovery_dirs_for_mode(None);
         let mut dirs = dirs;
         let plugins_root = Self::plugins_root_dir(&self.config.skills_dir);
         dirs.extend(discover_plugin_skill_dirs(&plugins_root).await);
-        let (mut report, captures, authored_headers) = load_captured_records(
+        let (mut report, captures, authored_headers) = storage::load_publication_records(
             &dirs,
             self.snapshot_limits.max_file_bytes,
             MAX_WORKFLOWS_PER_PUBLICATION,
             Some(self.retained_budget.sources.clone()),
+            reuse,
         )
         .await?;
         let mut legacy_dirs =
@@ -1911,6 +2082,16 @@ impl SkillStore {
         if let Some(hook) = self.source_snapshot_hook.lock().unwrap().take() {
             hook();
         }
+        let reusable_roots: HashSet<_> = reuse
+            .values()
+            .filter(|(record, capture)| {
+                winner_captures
+                    .get(&record.skill.id)
+                    .is_some_and(|winner| Arc::ptr_eq(winner, capture))
+            })
+            .map(|(record, _)| record.skill_root.clone())
+            .collect();
+        tracing::debug!(target: "bamboo.request_preparation", phase = "skills_refreshed", reused_bundles = reusable_roots.len(), discovered_bundles = captures.len(), "refreshed skill publication");
         let (mut resolved_resources, legacy_resource_fallbacks) = snapshot_skill_resources(
             &mut resolved_roots,
             &mut resolved_skills,
@@ -1925,6 +2106,7 @@ impl SkillStore {
             self.snapshot_limits,
             &winner_captures,
             &authored_headers,
+            &reusable_roots,
         )
         .await?;
         let (resolved_workflow_resources, _) = snapshot_skill_resources(
@@ -1941,6 +2123,7 @@ impl SkillStore {
             self.snapshot_limits,
             &HashMap::new(),
             &authored_headers,
+            &HashSet::new(),
         )
         .await?;
         let mut resolved_sources = HashMap::new();
@@ -1954,6 +2137,13 @@ impl SkillStore {
             let Some(auxiliary) = resolved_resources.get(&entry.id) else {
                 continue;
             };
+            if resolved_roots
+                .get(&entry.id)
+                .is_some_and(|root| reusable_roots.contains(root))
+            {
+                resolved_sources.insert(entry.id.clone(), captured.binding.clone());
+                continue;
+            }
             let binding = captured.binding.clone();
             let pool = self.retained_budget.sources.clone();
             let auxiliary = auxiliary.clone();
@@ -2001,6 +2191,39 @@ impl SkillStore {
                     }
                     entry.status = WorkflowStatus::Invalid;
                     entry.last_error = Some(public_error.into());
+                }
+            }
+        }
+        if !reusable_roots.is_empty() {
+            if let Some(observed) = observed {
+                if !observed.verify().await {
+                    return Ok(None);
+                }
+            }
+        }
+        // Retain only previously admitted captures. Policy byte Arcs belong to the
+        // same publication. The bound limits extra metadata held by this shortcut.
+        if observed.is_some() {
+            let mut remaining = 512usize * 1024;
+            for (id, capture) in &winner_captures {
+                if winners.len() >= 128 {
+                    break;
+                }
+                if resolved_sources.contains_key(id) {
+                    let weight = definition_bytes(resolved_skills.get(id))
+                        + capture
+                            .policies
+                            .values()
+                            .map(|bytes| bytes.len())
+                            .sum::<usize>()
+                        + 256;
+                    if let Some(rest) = remaining.checked_sub(weight) {
+                        winners.insert(
+                            capture.binding.candidate_key(),
+                            (id.clone(), capture.clone()),
+                        );
+                        remaining = rest;
+                    }
                 }
             }
         }
@@ -2078,7 +2301,7 @@ impl SkillStore {
             && resolved_workflow_resources == previous_workflow_resources
             && next_catalog == comparable_previous
         {
-            return Ok(count);
+            return Ok(Some(count));
         }
         let skill_quality = next_skill_catalog
             .entries
@@ -2204,7 +2427,7 @@ impl SkillStore {
             &workflow_definition_changed,
         );
 
-        Ok(count)
+        Ok(Some(count))
     }
 
     async fn resolve_catalog(
@@ -2458,7 +2681,7 @@ impl SkillStore {
         mode: Option<&str>,
     ) -> SkillResult<PreparedSkillInputStore> {
         let store = self.retain_mode_store(mode).await?;
-        store.reload().await?;
+        store.refresh_current().await?;
         Ok(PreparedSkillInputStore {
             store,
             mode: mode.map(str::to_owned),
@@ -2481,7 +2704,7 @@ impl SkillStore {
         mode: Option<&str>,
         access: &crate::progressive::SkillCatalogEligibility,
     ) -> SkillResult<crate::progressive::SkillCatalogSnapshot> {
-        self.progressive_projection(mode, access, |_, snapshot, _, _, _| Ok(snapshot.clone()))
+        self.progressive_projection(mode, access, |snapshot, _, _| Ok(snapshot.clone()))
             .await
     }
 
@@ -2497,11 +2720,12 @@ impl SkillStore {
         Vec<crate::progressive::SkillCatalogMetadata>,
         crate::capability_discovery::AutomaticSkillOutcome,
     )> {
-        self.progressive_projection(mode, access, |_, snapshot, _, _, published| {
+        let query = query.to_owned();
+        self.progressive_projection(mode, access, move |snapshot, published, _| {
             let (candidates, outcome) = crate::progressive::automatic_skill_prompt_candidates(
                 published,
                 &snapshot.entries,
-                query,
+                &query,
             );
             Ok((
                 snapshot.clone(),
@@ -2512,28 +2736,33 @@ impl SkillStore {
         .await
     }
 
-    async fn progressive_projection<T>(
+    async fn progressive_projection<T: Send + 'static>(
         &self,
         mode: Option<&str>,
         access: &crate::progressive::SkillCatalogEligibility,
         project: impl FnOnce(
-            &Self,
-            &crate::progressive::SkillCatalogSnapshot,
-            &HashMap<SkillId, SourceBinding>,
-            &HashMap<SkillId, SkillResourceSnapshot>,
-            &[crate::progressive::SkillCatalogMetadata],
-        ) -> SkillResult<T>,
+                &crate::progressive::SkillCatalogSnapshot,
+                &[crate::progressive::SkillCatalogMetadata],
+                &ProgressiveSources,
+            ) -> SkillResult<T>
+            + Send
+            + 'static,
     ) -> SkillResult<T> {
         let mode_store = self.skill_store_for_mode(mode).await?;
         let store = mode_store.as_deref().unwrap_or(self);
-        store.reload().await?;
-        let _publication = store.snapshot_publish_lock.read().await;
+        store.refresh_current().await?;
+        let worker = SKILL_PROBE_WORKERS
+            .acquire()
+            .await
+            .expect("static Skill probe semaphore");
+        let publication = store.snapshot_publish_lock.clone().read_owned().await;
         let skill_catalog = store.skill_catalog.read().await;
         let catalog = &skill_catalog.snapshot;
         let definitions = store.skills.read().await;
         let bindings = store.instruction_sources.read().await;
         let resources = store.skill_resources.read().await;
         let mut metadata = Vec::new();
+        let mut probes = HashMap::new();
         for entry in &catalog.entries {
             if !entry.winner
                 || entry.kind != WorkflowKind::Instruction
@@ -2549,16 +2778,7 @@ impl SkillStore {
             ) else {
                 continue;
             };
-            binding
-                .validate_charged(
-                    &store.retained_budget.sources,
-                    auxiliary,
-                    store.snapshot_limits.max_file_bytes,
-                    &store.retained_budget.selected,
-                )
-                .map_err(|error| {
-                    SkillError::Validation(format!("Skill source is unavailable: {error}"))
-                })?;
+            probes.insert(entry.id.clone(), (binding.clone(), auxiliary.clone()));
             metadata.push(crate::progressive::SkillCatalogMetadata {
                 package: entry.id.clone(),
                 name: entry.name.clone(),
@@ -2573,17 +2793,45 @@ impl SkillStore {
                 automatic: entry.invocation_policy["automatic"].as_bool() == Some(true),
             });
         }
+        let sources = ProgressiveSources {
+            packages: probes,
+            budget: store.retained_budget.clone(),
+            limit: store.snapshot_limits.max_file_bytes,
+            _publication: publication,
+        };
+        let token = store.store_token;
+        let revision = catalog.revision;
+        let access = access.clone();
         #[cfg(test)]
-        if let Some(hook) = store.projection_hook.lock().unwrap().take() {
-            hook();
-        }
-        let entries = crate::progressive::eligible_metadata(&metadata, access)?;
-        let snapshot = crate::progressive::SkillCatalogSnapshot::new(
-            store.store_token,
-            catalog.revision,
-            entries,
-        )?;
-        project(store, &snapshot, &bindings, &resources, &metadata)
+        let hook = store.projection_hook.clone();
+        drop((definitions, bindings, resources, skill_catalog));
+        // The blocking job owns the same publication through the last raw probe.
+        // Cancellation of the async caller cannot release its authority or charges early.
+        tokio::task::spawn_blocking(move || {
+            let _worker = worker;
+            for entry in &metadata {
+                let (binding, auxiliary) = &sources.packages[&entry.package];
+                binding
+                    .validate_charged(
+                        &sources.budget.sources,
+                        auxiliary,
+                        sources.limit,
+                        &sources.budget.selected,
+                    )
+                    .map_err(|error| {
+                        SkillError::Validation(format!("Skill source is unavailable: {error}"))
+                    })?;
+            }
+            #[cfg(test)]
+            if let Some(hook) = hook.lock().unwrap().take() {
+                hook();
+            }
+            let entries = crate::progressive::eligible_metadata(&metadata, &access)?;
+            let snapshot = crate::progressive::SkillCatalogSnapshot::new(token, revision, entries)?;
+            project(&snapshot, &metadata, &sources)
+        })
+        .await
+        .map_err(|error| SkillError::Storage(error.to_string()))?
     }
 
     /// Trusted-host foundation: current eligibility/publication must agree with
@@ -2639,9 +2887,14 @@ impl SkillStore {
                 "selected resource must be a normal relative path".into(),
             ));
         }
-        let _operation = self.retained_budget.selected.operation()?;
-        self.progressive_projection(mode, access, |store, catalog, bindings, resources, _| {
-            if expected.identity != catalog.identity {
+        let operation = self.retained_budget.selected.operation()?;
+        let expected_identity = expected.identity.clone();
+        let package = package.to_owned();
+        let resource = resource.to_owned();
+        self.progressive_projection(mode, access, move |catalog, _, sources| {
+            let _operation = operation;
+            let relative = Path::new(&resource);
+            if expected_identity != catalog.identity {
                 return Err(SkillError::Validation(
                     "selected catalog generation changed".into(),
                 ));
@@ -2653,16 +2906,16 @@ impl SkillStore {
                 .ok_or_else(|| {
                     SkillError::Validation("selected Skill is not currently eligible".into())
                 })?;
-            let binding = bindings.get(package).expect("projected source binding");
-            let auxiliary = resources
-                .get(package)
-                .expect("projected auxiliary snapshot");
+            let (binding, auxiliary) = sources
+                .packages
+                .get(&package)
+                .expect("projected source binding");
             let published = if resource == "SKILL.md" {
                 None
             } else {
                 Some(
                     auxiliary
-                        .get(resource)
+                        .get(&resource)
                         .ok_or_else(|| {
                             SkillError::Validation("selected resource is not published".into())
                         })?
@@ -2672,11 +2925,11 @@ impl SkillStore {
             let read = || {
                 binding
                     .selected(
-                        &store.retained_budget.sources,
+                        &sources.budget.sources,
                         relative,
                         published,
-                        store.snapshot_limits.max_file_bytes,
-                        &store.retained_budget.selected,
+                        sources.limit,
+                        &sources.budget.selected,
                         materialize,
                     )
                     .map_err(|error| SkillError::Validation(error.to_string()))
@@ -2684,19 +2937,19 @@ impl SkillStore {
             let (identity, buffer) = read()?;
             binding
                 .validate_charged(
-                    &store.retained_budget.sources,
+                    &sources.budget.sources,
                     auxiliary,
-                    store.snapshot_limits.max_file_bytes,
-                    &store.retained_budget.selected,
+                    sources.limit,
+                    &sources.budget.selected,
                 )
                 .map_err(|error| SkillError::Validation(error.to_string()))?;
             let (current, _) = binding
                 .selected(
-                    &store.retained_budget.sources,
+                    &sources.budget.sources,
                     relative,
                     published,
-                    store.snapshot_limits.max_file_bytes,
-                    &store.retained_budget.selected,
+                    sources.limit,
+                    &sources.budget.selected,
                     false,
                 )
                 .map_err(|error| SkillError::Validation(error.to_string()))?;
@@ -2842,7 +3095,7 @@ impl SkillStore {
         root_id: &str,
         root_revision: u64,
     ) -> SkillResult<bamboo_domain::WorkflowDefinitionBundle> {
-        if let Err(error) = self.reload().await {
+        if let Err(error) = self.refresh_current().await {
             tracing::warn!(
                 "Failed to reload workflows before bundle pin; using LKG publication: {error}"
             );
@@ -2933,7 +3186,7 @@ impl SkillStore {
     )> {
         let mode_store = self.skill_store_for_mode(mode_override).await?;
         let store = mode_store.as_deref().unwrap_or(self);
-        if let Err(error) = store.reload().await {
+        if let Err(error) = store.refresh_current().await {
             tracing::warn!(
                 "Failed to reload skills before policy-aware selection; using the last validated snapshot: {}",
                 error
@@ -3123,15 +3376,7 @@ impl SkillStore {
     ) -> Option<SkillActivationDescriptor> {
         let activations = self.pinned_activations.read().await;
         let activation = activations.by_id.get(activation_id)?;
-        Some(SkillActivationDescriptor {
-            catalog_revision: activation.catalog_revision,
-            skill_revisions: activation
-                .skills
-                .iter()
-                .map(|(id, skill)| (id.clone(), skill.revision))
-                .collect(),
-            selected_skill_mode: activation.selected_skill_mode.clone(),
-        })
+        Some(activation.descriptor())
     }
 
     pub async fn pinned_activation_skills(
@@ -3146,16 +3391,7 @@ impl SkillStore {
             .map(|skill| skill.definition.as_ref().clone())
             .collect::<Vec<_>>();
         skills.sort_by(|left, right| left.id.cmp(&right.id));
-        let descriptor = SkillActivationDescriptor {
-            catalog_revision: activation.catalog_revision,
-            skill_revisions: activation
-                .skills
-                .iter()
-                .map(|(id, skill)| (id.clone(), skill.revision))
-                .collect(),
-            selected_skill_mode: activation.selected_skill_mode.clone(),
-        };
-        Some((skills, descriptor))
+        Some((skills, activation.descriptor()))
     }
 
     pub async fn pinned_activation_catalog_entries(
@@ -3164,13 +3400,21 @@ impl SkillStore {
     ) -> Option<Vec<WorkflowCatalogEntry>> {
         let activations = self.pinned_activations.read().await;
         let activation = activations.by_id.get(activation_id)?;
-        let mut entries = activation
-            .skills
-            .values()
-            .map(|skill| skill.catalog_entry.clone())
-            .collect::<Vec<_>>();
-        entries.sort_by(|left, right| left.id.cmp(&right.id));
-        Some(entries)
+        Some(activation.catalog_entries())
+    }
+
+    /// Read activation identity and public metadata from one retained pin.
+    pub async fn pinned_activation_catalog(
+        &self,
+        activation_id: &str,
+    ) -> Option<(WorkflowCatalogSnapshot, SkillActivationDescriptor)> {
+        let activations = self.pinned_activations.read().await;
+        let activation = activations.by_id.get(activation_id)?;
+        let catalog = WorkflowCatalogSnapshot {
+            revision: activation.catalog_revision,
+            entries: activation.catalog_entries(),
+        };
+        Some((catalog, activation.descriptor()))
     }
 
     pub async fn activation_was_restored(&self, activation_id: &str) -> bool {
@@ -4055,6 +4299,74 @@ impl SkillStore {
         self.watcher_test_state.borrow().clone()
     }
 
+    #[cfg(test)]
+    pub(crate) async fn wait_for_initial_catalog_watch(&self) {
+        let mut state = self.watcher_test_state.subscribe();
+        let readiness = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            state.wait_for(|state| {
+                matches!(
+                    state.phase,
+                    SkillWatcherTestPhase::Ready | SkillWatcherTestPhase::Failed
+                )
+            }),
+        )
+        .await
+        .expect("initial Skill catalog watch completed")
+        .unwrap();
+        assert_eq!(readiness.phase, SkillWatcherTestPhase::Ready);
+    }
+
+    fn report_watcher_failure(&self, error: &notify::Error) {
+        #[cfg(test)]
+        self.watcher_test_state.send_replace(SkillWatcherTestState {
+            phase: SkillWatcherTestPhase::Failed,
+            registrations: Vec::new(),
+            failure: Some(error.to_string()),
+        });
+        tracing::warn!(%error, "Skill catalog watcher unavailable");
+        self.watcher_started.store(false, Ordering::SeqCst);
+    }
+
+    fn report_watcher_reload(&self, result: SkillResult<usize>) {
+        match result {
+            Ok(_) => {
+                self.watcher_counters
+                    .reloads
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            Err(error) => {
+                self.watcher_counters
+                    .reload_failures
+                    .fetch_add(1, Ordering::Relaxed);
+                tracing::warn!("Live skill catalog reload failed: {error}");
+            }
+        }
+    }
+
+    async fn reload_from_catalog_watch(
+        store: &Weak<Self>,
+        admission: &RwLock<()>,
+        exclusive: bool,
+        conditional: bool,
+    ) {
+        // An idle scope must remain reclaimable while a watcher waits for
+        // admission. Registration catch-up also excludes concurrent budget
+        // reclamation while it holds a scoped store.
+        let reload = async {
+            if let Some(store) = store.upgrade() {
+                store.report_watcher_reload(store.reload_with_admission(conditional).await);
+            }
+        };
+        if exclusive {
+            let _admission = admission.write().await;
+            reload.await;
+        } else {
+            let _admission = admission.read().await;
+            reload.await;
+        }
+    }
+
     /// Start an OS-backed catalog watcher. Existing catalog directories alone
     /// are recursive; their nearest existing parents are shallow anchors that
     /// let missing roots be created and dynamically rebound. Raw events enter a
@@ -4071,8 +4383,11 @@ impl SkillStore {
             registrations: Vec::new(),
             failure: None,
         });
-        let weak = std::sync::Arc::downgrade(self);
-        let plan = self.catalog_watch_plan();
+        let weak = Arc::downgrade(self);
+        let admission = self.retained_budget.scoped_admission.clone();
+        let scoped = self.root_scoped_stores.is_some();
+        let store_token = self.store_token;
+        let plan = Arc::new(self.catalog_watch_plan());
         let counters = self.watcher_counters.clone();
         let overflow_dirty = Arc::new(AtomicBool::new(false));
         let callback_overflow = overflow_dirty.clone();
@@ -4082,8 +4397,17 @@ impl SkillStore {
         let (sender, mut receiver) = tokio::sync::mpsc::channel::<notify::Result<notify::Event>>(
             SKILL_WATCH_CHANNEL_CAPACITY,
         );
-        let mut watcher =
-            match notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        #[cfg(test)]
+        let registration_hook = self.watcher_registration_hook.lock().unwrap().take();
+        let create_watcher = move || {
+            #[cfg(test)]
+            if let Some(hook) = registration_hook {
+                hook()?;
+            }
+            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+                if sender.is_closed() {
+                    return;
+                }
                 callback_counters
                     .received_events
                     .fetch_add(1, Ordering::Relaxed);
@@ -4106,156 +4430,168 @@ impl SkillStore {
                     }
                     Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
                 }
-            }) {
-                Ok(watcher) => watcher,
-                Err(error) => {
-                    #[cfg(test)]
-                    self.watcher_test_state.send_replace(SkillWatcherTestState {
-                        phase: SkillWatcherTestPhase::Failed,
-                        registrations: Vec::new(),
-                        failure: Some(error.to_string()),
-                    });
-                    tracing::warn!("Failed to start skill catalog watcher: {error}");
-                    self.watcher_started.store(false, Ordering::SeqCst);
-                    return;
-                }
-            };
-        let mut registered = HashMap::new();
-        sync_catalog_watch_registrations(&mut watcher, &plan, &mut registered, counters.as_ref());
-        #[cfg(test)]
-        publish_watcher_test_state(
-            &self.watcher_test_state,
-            SkillWatcherTestPhase::Ready,
-            &registered,
-            None,
-        );
+            })
+        };
         #[cfg(test)]
         let watcher_test_state = self.watcher_test_state.clone();
-        // The native watcher owns the event sender. Store drop must wake the
-        // receiving task even when no further filesystem events are emitted.
         let mut lifetime = self.watcher_lifetime.subscribe();
 
         tokio::spawn(async move {
-            // Keep the native watcher alive for exactly as long as the receiver loop.
-            let mut watcher = watcher;
-            'watcher: loop {
-                let first = tokio::select! {
-                    first = receiver.recv() => first,
-                    _ = lifetime.changed() => break,
-                };
-                let Some(first) = first else { break };
-                let mut batch = vec![first];
-                let quiet = tokio::time::sleep(SKILL_WATCH_QUIET_PERIOD);
-                let maximum = tokio::time::sleep(SKILL_WATCH_MAX_BATCH);
-                tokio::pin!(quiet);
-                tokio::pin!(maximum);
-                loop {
-                    tokio::select! {
-                        maybe = receiver.recv() => match maybe {
-                            Some(event) => {
-                                batch.push(event);
-                                quiet.as_mut().reset(
-                                    tokio::time::Instant::now() + SKILL_WATCH_QUIET_PERIOD,
-                                );
-                            }
-                            None => break,
-                        },
-                        _ = &mut quiet => break,
-                        _ = &mut maximum => break,
-                        _ = lifetime.changed() => break 'watcher,
-                    }
-                }
-
-                counters
-                    .coalesced_events
-                    .fetch_add(batch.len().saturating_sub(1) as u64, Ordering::Relaxed);
-                let overflowed = overflow_dirty.swap(false, Ordering::AcqRel);
-                let mut relevant = overflowed;
-                let mut rejected = 0u64;
+            let run = async {
+                let (watcher, readiness) =
+                    CatalogWatcher::start(create_watcher, plan.clone(), counters.clone()).await?;
                 #[cfg(test)]
-                let mut observed_paths = Vec::new();
-                for event in batch {
-                    match event {
-                        Ok(event) => {
-                            let event_relevant = event
-                                .paths
-                                .iter()
-                                .any(|path| plan.is_relevant(&lexical_normalize_path(path)));
-                            #[cfg(test)]
-                            observed_paths.extend(
-                                event.paths.iter().map(|path| lexical_normalize_path(path)),
-                            );
-                            relevant |= event_relevant;
-                            rejected += u64::from(!event_relevant);
-                        }
-                        Err(error) => {
-                            // A backend error can mean the native watcher lost
-                            // events or a registration. Reconcile registrations
-                            // and publish one conservative full snapshot.
-                            relevant = true;
-                            tracing::warn!("Skill catalog watcher error: {error}");
-                        }
-                    }
-                }
+                let registered = readiness.registrations;
+                #[cfg(not(test))]
+                let _ = readiness;
                 #[cfg(test)]
-                let processed_batch = ProcessedWatcherBatch {
-                    paths: observed_paths,
-                    relevant,
-                };
-                counters
-                    .rejected_events
-                    .fetch_add(rejected, Ordering::Relaxed);
-
-                let Some(store) = weak.upgrade() else { break };
-                if relevant {
-                    sync_catalog_watch_registrations(
-                        &mut watcher,
-                        &plan,
-                        &mut registered,
-                        counters.as_ref(),
-                    );
-                    #[cfg(test)]
+                watcher_test_state
+                    .send_modify(|state| state.phase = SkillWatcherTestPhase::Reconciling);
+                // Reconcile edits since the startup snapshot, including changes
+                // made while the OS was still registering the watch.
+                Self::reload_from_catalog_watch(&weak, &admission, scoped, false).await;
+                #[cfg(test)]
+                if weak.strong_count() != 0 {
                     publish_watcher_test_state(
                         &watcher_test_state,
                         SkillWatcherTestPhase::Ready,
                         &registered,
                         None,
                     );
-                    match store.reload().await {
-                        Ok(_) => {
-                            counters.reloads.fetch_add(1, Ordering::Relaxed);
+                }
+                // One coalesced rebind signal per store. Native registration can
+                // stall without preventing edits at already-watched roots from
+                // reaching the catalog.
+                let (request_rebind, mut rebind_requests) = tokio::sync::watch::channel(());
+                let apply_registrations = async {
+                    while rebind_requests.changed().await.is_ok() {
+                        let readiness = watcher.reconcile(plan.clone()).await?;
+                        // Existing roots can publish edits independently of this
+                        // reply. Catch up any changes in newly attached roots.
+                        if readiness.changed {
+                            Self::reload_from_catalog_watch(&weak, &admission, scoped, false).await;
                         }
-                        Err(error) => {
-                            counters.reload_failures.fetch_add(1, Ordering::Relaxed);
-                            tracing::warn!("Live skill catalog reload failed: {error}");
+                        #[cfg(test)]
+                        publish_watcher_test_state(
+                            &watcher_test_state,
+                            SkillWatcherTestPhase::Ready,
+                            &readiness.registrations,
+                            None,
+                        );
+                    }
+                    Ok::<(), notify::Error>(())
+                };
+                let apply_events = async {
+                    while let Some(first) = receiver.recv().await {
+                        let mut batch = vec![first];
+                        let quiet = tokio::time::sleep(SKILL_WATCH_QUIET_PERIOD);
+                        let maximum = tokio::time::sleep(SKILL_WATCH_MAX_BATCH);
+                        tokio::pin!(quiet);
+                        tokio::pin!(maximum);
+                        loop {
+                            tokio::select! {
+                                maybe = receiver.recv() => match maybe {
+                                    Some(event) => {
+                                        batch.push(event);
+                                        quiet.as_mut().reset(
+                                            tokio::time::Instant::now() + SKILL_WATCH_QUIET_PERIOD,
+                                        );
+                                    }
+                                    None => break,
+                                },
+                                _ = &mut quiet => break,
+                                _ = &mut maximum => break,
+                            }
+                        }
+
+                        counters
+                            .coalesced_events
+                            .fetch_add(batch.len().saturating_sub(1) as u64, Ordering::Relaxed);
+                        let overflowed = overflow_dirty.swap(false, Ordering::AcqRel);
+                        let mut relevant = overflowed;
+                        let mut force = overflowed;
+                        let mut rejected = 0u64;
+                        #[cfg(test)]
+                        let mut observed_paths = Vec::new();
+                        for event in batch {
+                            match event {
+                                Ok(event) => {
+                                    let event_relevant = event.paths.iter().any(|path| {
+                                        plan.is_relevant(&lexical_normalize_path(path))
+                                    });
+                                    #[cfg(test)]
+                                    observed_paths.extend(
+                                        event.paths.iter().map(|path| lexical_normalize_path(path)),
+                                    );
+                                    relevant |= event_relevant;
+                                    rejected += u64::from(!event_relevant);
+                                }
+                                Err(error) => {
+                                    // A backend error can mean the native watcher lost
+                                    // events or a registration. Reconcile registrations
+                                    // and publish one conservative full snapshot.
+                                    force = true;
+                                    relevant = true;
+                                    tracing::warn!("Skill catalog watcher error: {error}");
+                                }
+                            }
+                        }
+                        #[cfg(test)]
+                        let processed_batch = ProcessedWatcherBatch {
+                            paths: observed_paths,
+                            relevant,
+                        };
+                        counters
+                            .rejected_events
+                            .fetch_add(rejected, Ordering::Relaxed);
+
+                        if relevant {
+                            request_rebind.send_replace(());
+                            Self::reload_from_catalog_watch(&weak, &admission, false, !force).await;
+                        }
+                        #[cfg(test)]
+                        let _ = processed_watcher_batches.send(processed_batch);
+                        let activity = counters.snapshot();
+                        tracing::debug!(
+                            store_token,
+                            watcher_received = activity.received_events,
+                            watcher_rejected = activity.rejected_events,
+                            watcher_coalesced = activity.coalesced_events,
+                            watcher_overflowed = activity.overflowed_events,
+                            watcher_reloads = activity.reloads,
+                            watcher_reload_failures = activity.reload_failures,
+                            watcher_registration_canonicalizations =
+                                activity.registration_canonicalizations,
+                            watcher_event_canonicalizations = 0,
+                            watcher_rebinds = activity.watch_rebinds,
+                            "skill watcher batch processed"
+                        );
+                    }
+                };
+                tokio::select! {
+                    () = apply_events => Ok(()),
+                    outcome = apply_registrations => outcome,
+                }
+            };
+            let outcome = tokio::select! {
+                outcome = run => outcome,
+                _ = lifetime.changed() => Ok(()),
+            };
+            if let Err(error) = &outcome {
+                tokio::select! {
+                    _admission = admission.read() => {
+                        if let Some(store) = weak.upgrade() {
+                            store.report_watcher_failure(error);
                         }
                     }
+                    _ = lifetime.changed() => {}
                 }
-                #[cfg(test)]
-                let _ = processed_watcher_batches.send(processed_batch);
-                let activity = counters.snapshot();
-                tracing::debug!(
-                    store_token = store.store_token,
-                    watcher_received = activity.received_events,
-                    watcher_rejected = activity.rejected_events,
-                    watcher_coalesced = activity.coalesced_events,
-                    watcher_overflowed = activity.overflowed_events,
-                    watcher_reloads = activity.reloads,
-                    watcher_reload_failures = activity.reload_failures,
-                    watcher_registration_canonicalizations =
-                        activity.registration_canonicalizations,
-                    watcher_event_canonicalizations = 0,
-                    watcher_rebinds = activity.watch_rebinds,
-                    "skill watcher batch processed"
-                );
             }
             #[cfg(test)]
-            publish_watcher_test_state(
-                &watcher_test_state,
-                SkillWatcherTestPhase::Stopped,
-                &registered,
-                None,
-            );
+            if outcome.is_ok() {
+                watcher_test_state
+                    .send_modify(|state| state.phase = SkillWatcherTestPhase::Stopped);
+            }
         });
     }
 
@@ -4327,9 +4663,24 @@ impl SkillStore {
     /// println!("Loaded {} skills", count);
     /// ```
     pub async fn reload(&self) -> SkillResult<usize> {
-        info!("Reloading skills from disk...");
+        self.reload_from_disk(false).await
+    }
+
+    async fn refresh_current(&self) -> SkillResult<usize> {
+        self.reload_from_disk(true).await
+    }
+
+    async fn reload_from_disk(&self, conditional: bool) -> SkillResult<usize> {
         let _admission = self.retained_budget.scoped_admission.read().await;
+        self.reload_with_admission(conditional).await
+    }
+
+    async fn reload_with_admission(&self, conditional: bool) -> SkillResult<usize> {
         let _reload_guard = self.reload_lock.lock().await;
+        self.load_observed(Some(self), conditional, true).await
+    }
+
+    async fn migrate_before_reload(&self) {
         let workflows_dir = self
             .config
             .skills_dir
@@ -4344,7 +4695,6 @@ impl SkillStore {
                 tracing::warn!("Legacy YAML migration: {}", diagnostic.message);
             }
         }
-        self.load_locked(Some(self)).await
     }
 
     /// Remove a legacy workflow source and, when present, only the historical
@@ -4431,7 +4781,7 @@ impl SkillStore {
     ) {
         // Optionally reload from disk to pick up new/updated skills
         if refresh {
-            if let Err(e) = self.reload().await {
+            if let Err(e) = self.refresh_current().await {
                 tracing::warn!("Failed to reload skills: {}", e);
             }
         }
@@ -4814,12 +5164,6 @@ impl SkillStore {
         }
 
         Ok(chunks.join("\n\n"))
-    }
-}
-
-impl Drop for SkillStore {
-    fn drop(&mut self) {
-        self.retained_budget.release_publication(self.store_token);
     }
 }
 
@@ -5891,15 +6235,20 @@ Use this skill for testing.
             "Mode prompt v1"
         );
 
-        fs::write(
-            mode_root.join("SKILL.md"),
-            "---\nname: mode-catalog\ndescription: mode v2\n---\nMode prompt v2\n",
-        )
-        .await
-        .expect("updated instructions");
-        fs::write(mode_root.join("workflow.yaml"), "version: 2\n")
+        {
+            // Stage both fixture files before the watcher can reload. The new
+            // instructions with the old, valid metadata form a valid Workflow.
+            let _reload_guard = mode_store.reload_lock.lock().await;
+            fs::write(
+                mode_root.join("SKILL.md"),
+                "---\nname: mode-catalog\ndescription: mode v2\n---\nMode prompt v2\n",
+            )
             .await
-            .expect("invalid workflow metadata");
+            .expect("updated instructions");
+            fs::write(mode_root.join("workflow.yaml"), "version: 2\n")
+                .await
+                .expect("invalid workflow metadata");
+        }
         mode_store
             .reload()
             .await
@@ -6553,6 +6902,340 @@ Use this skill for testing.
         );
     }
 
+    #[test]
+    fn skill_catalog_startup_returns_while_native_registration_is_blocked() {
+        let directory = tempfile::tempdir().unwrap();
+        let skills_dir = directory.path().join("skills");
+        let fixture = skills_dir.join("watcher-startup-fixture");
+        std::fs::create_dir_all(&fixture).unwrap();
+        std::fs::write(
+            fixture.join("SKILL.md"),
+            "---\nname: watcher-startup-fixture\ndescription: Watch startup fixture\n---\nFixture.\n",
+        )
+        .unwrap();
+        let manager = SkillManager::with_config(SkillStoreConfig {
+            skills_dir,
+            ..Default::default()
+        });
+        let (entered, entry) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        *manager.store().watcher_registration_hook.lock().unwrap() = Some(Box::new(move || {
+            entered.send(()).unwrap();
+            released.recv().unwrap();
+            Err(notify::Error::generic(
+                "controlled native registration failure",
+            ))
+        }));
+        let observed = manager.store().subscribe_watcher_test_state();
+        let (loaded, startup) = std::sync::mpsc::channel();
+        let host = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let mut watcher = manager.store().subscribe_watcher_test_state();
+                manager.initialize().await.unwrap();
+                loaded
+                    .send(
+                        manager
+                            .store()
+                            .get_skill("watcher-startup-fixture")
+                            .await
+                            .is_ok(),
+                    )
+                    .unwrap();
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    watcher.wait_for(|state| state.phase == SkillWatcherTestPhase::Failed),
+                )
+                .await
+                .expect("the released registration reports its failure")
+                .unwrap();
+            });
+        });
+        entry
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("initial registration entered the controlled native call");
+        let catalog = startup.recv_timeout(std::time::Duration::from_secs(2));
+        let phase = observed.borrow().phase;
+        release.send(()).unwrap();
+        host.join().unwrap();
+        assert_eq!(phase, SkillWatcherTestPhase::Starting);
+        assert_eq!(
+            catalog,
+            Ok(true),
+            "the caller must resume with the loaded catalog while native registration is held"
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_a_skill_store_stops_its_task_during_pending_registration() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(SkillStore::new(SkillStoreConfig {
+            skills_dir: directory.path().join("skills"),
+            ..Default::default()
+        }));
+        store.initialize().await.unwrap();
+        let (entered, entry) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        *store.watcher_registration_hook.lock().unwrap() = Some(Box::new(move || {
+            let _ = entered.send(());
+            let _ = released.recv();
+            Err(notify::Error::generic(
+                "controlled native registration failure",
+            ))
+        }));
+        let mut watcher = store.subscribe_watcher_test_state();
+        let weak = Arc::downgrade(&store);
+        store.start_live_reload();
+        tokio::time::timeout(std::time::Duration::from_secs(5), entry)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(store);
+        assert!(weak.upgrade().is_none());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            watcher.wait_for(|state| state.phase == SkillWatcherTestPhase::Stopped),
+        )
+        .await
+        .expect("the store task can stop while native registration is held")
+        .unwrap();
+        release.send(()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn idle_scope_can_be_reclaimed_while_watcher_catch_up_waits_for_admission() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().to_path_buf();
+        let config = SkillStoreConfig {
+            skills_dir: workspace.join("data/skills"),
+            ..Default::default()
+        };
+        let store = SkillStore::new(config.clone());
+        let admission = store.retained_budget.scoped_admission.write().await;
+        let scoped = store.new_scoped_store(config, None, Some(workspace.clone()));
+        store.load_scoped_store(&scoped).await.unwrap();
+        store
+            .scoped_stores
+            .write()
+            .await
+            .workspaces
+            .insert(workspace, scoped.clone());
+        let mut watcher = scoped.subscribe_watcher_test_state();
+        let retired = Arc::downgrade(&scoped);
+        store.start_scoped_store(&scoped, None);
+        drop(scoped);
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            watcher.wait_for(|state| state.phase == SkillWatcherTestPhase::Reconciling),
+        )
+        .await
+        .expect("native registration finishes while scope admission is held")
+        .unwrap();
+        assert!(store.reclaim_one_scoped_store().await);
+        assert!(retired.upgrade().is_none());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            watcher.wait_for(|state| state.phase == SkillWatcherTestPhase::Stopped),
+        )
+        .await
+        .expect("an evicted scope stops its watcher while admission is still held")
+        .unwrap();
+        drop(admission);
+    }
+
+    #[tokio::test]
+    async fn first_watch_reconciles_an_edit_made_during_pending_registration() {
+        let directory = tempfile::tempdir().unwrap();
+        let skills_dir = directory.path().join("skills");
+        let store = Arc::new(SkillStore::new(SkillStoreConfig {
+            skills_dir: skills_dir.clone(),
+            ..Default::default()
+        }));
+        store.initialize().await.unwrap();
+        let (entered, entry) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        *store.watcher_registration_hook.lock().unwrap() = Some(Box::new(move || {
+            let _ = entered.send(());
+            released
+                .recv()
+                .map_err(|_| notify::Error::generic("registration fixture was dropped"))
+        }));
+        store.start_live_reload();
+        tokio::time::timeout(std::time::Duration::from_secs(5), entry)
+            .await
+            .unwrap()
+            .unwrap();
+        let fixture = skills_dir.join("skill-added-during-registration");
+        tokio::fs::create_dir_all(&fixture).await.unwrap();
+        tokio::fs::write(
+            fixture.join("SKILL.md"),
+            "---\nname: skill-added-during-registration\ndescription: Catch-up fixture\n---\nFixture.\n",
+        )
+        .await
+        .unwrap();
+        let legacy = directory.path().join("workflows");
+        let legacy_bundle = skills_dir.join("watch-legacy");
+        tokio::fs::create_dir_all(&legacy).await.unwrap();
+        tokio::fs::create_dir_all(&legacy_bundle).await.unwrap();
+        tokio::fs::write(
+            legacy_bundle.join("SKILL.md"),
+            "---\nname: watch-legacy\ndescription: Legacy catch-up fixture\n---\nFixture.\n",
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(
+            legacy.join("watch-legacy.yaml"),
+            "id: watch-legacy\nname: Catch-up\ndescription: Legacy Workflow catch-up\nversion: '1'\ncomposition:\n  type: call\n  tool: read_file\n  args: {}\n",
+        )
+        .await
+        .unwrap();
+        assert!(store
+            .get_skill("skill-added-during-registration")
+            .await
+            .is_err());
+        release.send(()).unwrap();
+        store.wait_for_initial_catalog_watch().await;
+        assert!(store
+            .get_skill("skill-added-during-registration")
+            .await
+            .is_ok());
+        assert!(
+            legacy_bundle.join("workflow.yaml").is_file(),
+            "watch startup catch-up must migrate applicable legacy Workflow YAML"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_healthy_skill_watch_keeps_reloading_during_another_stores_registration() {
+        let healthy_directory = tempfile::tempdir().unwrap();
+        let skills_dir = healthy_directory.path().join("skills");
+        let fixture = write_skill(
+            &skills_dir,
+            "independent-watcher",
+            "Initial fixture",
+            "Fixture.",
+        )
+        .await
+        .unwrap();
+        let skill = fixture.join("SKILL.md");
+        let edit_skill = |description| {
+            tokio::fs::write(
+                &skill,
+                format!(
+                    "---\nname: independent-watcher\ndescription: {description}\n---\nFixture.\n"
+                ),
+            )
+        };
+        let healthy = Arc::new(SkillStore::new(SkillStoreConfig {
+            skills_dir: skills_dir.clone(),
+            ..Default::default()
+        }));
+        healthy.initialize().await.unwrap();
+        healthy.start_live_reload();
+        assert_watcher_ready_and_delivering(
+            &healthy,
+            healthy_directory.path(),
+            &healthy_directory
+                .path()
+                .join(".independent-watcher-readiness-probe"),
+        )
+        .await;
+
+        let blocked_directory = tempfile::tempdir().unwrap();
+        let blocked = Arc::new(SkillStore::new(SkillStoreConfig {
+            skills_dir: blocked_directory.path().join("skills"),
+            ..Default::default()
+        }));
+        blocked.initialize().await.unwrap();
+        let (entered, entry) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        *blocked.watcher_registration_hook.lock().unwrap() = Some(Box::new(move || {
+            let _ = entered.send(());
+            let _ = released.recv();
+            Err(notify::Error::generic(
+                "controlled native registration failure",
+            ))
+        }));
+        blocked.start_live_reload();
+        tokio::time::timeout(std::time::Duration::from_secs(5), entry)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut batches = healthy.subscribe_processed_watcher_batches();
+        for description in ["First independent edit", "Second independent edit"] {
+            edit_skill(description).await.unwrap();
+            wait_for_processed_watcher_path(
+                &healthy,
+                &mut batches,
+                &skill,
+                WatcherPathMatch::Touching,
+                description,
+            )
+            .await;
+            assert_eq!(
+                healthy
+                    .get_skill("independent-watcher")
+                    .await
+                    .unwrap()
+                    .description,
+                description
+            );
+        }
+
+        let plugins = healthy_directory.path().join("plugins");
+        let plugin = write_skill(
+            &plugins.join("late/skills"),
+            "independent-plugin",
+            "Plugin discovered",
+            "Fixture.",
+        )
+        .await
+        .unwrap();
+        wait_for_watcher_registration(&healthy, &plugins, notify::RecursiveMode::Recursive).await;
+        let plugin_file = plugin.join("SKILL.md");
+        let mut edits = healthy.subscribe_processed_watcher_batches();
+        tokio::fs::write(
+            &plugin_file,
+            "---\nname: independent-plugin\ndescription: Plugin edited\n---\nFixture.\n",
+        )
+        .await
+        .unwrap();
+        wait_for_processed_watcher_path(
+            &healthy,
+            &mut edits,
+            &plugin_file,
+            WatcherPathMatch::Touching,
+            "edit under the newly attached plugin root",
+        )
+        .await;
+        assert!(healthy
+            .skill_catalog_snapshot()
+            .await
+            .entries
+            .iter()
+            .any(|entry| entry.id == "independent-plugin" && entry.description == "Plugin edited"));
+
+        let new_directory = tempfile::tempdir().unwrap();
+        let new_store = Arc::new(SkillStore::new(SkillStoreConfig {
+            skills_dir: new_directory.path().join("skills"),
+            ..Default::default()
+        }));
+        new_store.initialize().await.unwrap();
+        new_store.start_live_reload();
+        assert_watcher_ready_and_delivering(
+            &new_store,
+            new_directory.path(),
+            &new_directory.path().join(".new-watcher-readiness-probe"),
+        )
+        .await;
+        release.send(()).unwrap();
+    }
+
     #[tokio::test]
     async fn os_watcher_rebinds_missing_plugin_root_and_tracks_add_edit_remove() {
         let directory = tempfile::tempdir().expect("tempdir");
@@ -6607,18 +7290,17 @@ Use this skill for testing.
             )
         );
 
-        let added_activity = manager.store().watcher_activity();
-        assert!(added_activity.reloads > initial_activity.reloads);
-        assert!(
-            added_activity.watch_rebinds > initial_activity.watch_rebinds,
-            "creating the missing plugins root must bind its recursive watch"
-        );
+        assert!(manager.store().watcher_activity().reloads > initial_activity.reloads);
         wait_for_watcher_registration(
             manager.store(),
             &directory.path().join("data/plugins"),
             notify::RecursiveMode::Recursive,
         )
         .await;
+        assert!(
+            manager.store().watcher_activity().watch_rebinds > initial_activity.watch_rebinds,
+            "creating the missing plugins root must bind its recursive watch"
+        );
 
         let mut edited_batches = manager.store().subscribe_processed_watcher_batches();
         fs::write(
@@ -6843,6 +7525,9 @@ Use this skill for testing.
             .skill_store_for_workspace(&two)
             .await
             .expect("second store");
+        // Each watcher finishes its initial catch-up before the edit under observation.
+        first_store.wait_for_initial_catalog_watch().await;
+        second_store.wait_for_initial_catalog_watch().await;
         let first = first_store.skill_catalog_snapshot().await;
         let second = second_store.skill_catalog_snapshot().await;
         assert!(first.entries.iter().any(|entry| entry.id == "only-one"));
@@ -7094,6 +7779,80 @@ Use this skill for testing.
             }))
             .await
             .is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cold_bundle_walk_allows_cancellation_on_a_single_runtime_worker() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir().unwrap();
+        let skills_dir = directory.path().join("skills");
+        let id = "cold-inventory";
+        let root = write_skill(&skills_dir, id, "Cold inventory", "Instructions")
+            .await
+            .unwrap();
+        fs::write(root.join("zeta.txt"), b"zeta").await.unwrap();
+        fs::write(root.join("alpha.txt"), b"alpha").await.unwrap();
+        let store = Arc::new(SkillStore::new(SkillStoreConfig {
+            skills_dir,
+            ..Default::default()
+        }));
+
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (entered, physical_walk) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let (report, acknowledgement) = mpsc::channel();
+        crate::resource_helpers::walk_probe::on_next_walk(root.clone(), move || {
+            entered.send(()).unwrap();
+            started.send(()).unwrap();
+            blocked.recv_timeout(Duration::from_secs(15)).unwrap();
+        });
+        let watchdog = std::thread::spawn(move || {
+            physical_walk.recv_timeout(Duration::from_secs(15)).unwrap();
+            let timely_cancel = acknowledgement
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or(false);
+            let _ = release.send(());
+            timely_cancel
+        });
+
+        let loading = store.clone();
+        let inventory = tokio::spawn(async move { loading.reload().await });
+        tokio::time::timeout(Duration::from_secs(20), ready)
+            .await
+            .unwrap()
+            .unwrap();
+        inventory.abort();
+        let cancelled = inventory.await.is_err_and(|error| error.is_cancelled());
+        let _ = report.send(cancelled);
+        assert!(
+            watchdog.join().unwrap(),
+            "cold inventory blocked the single runtime worker until the walk finished"
+        );
+        store.reload().await.unwrap();
+        store
+            .pin_current_activation("reader", &[id.to_string()], None)
+            .await
+            .unwrap();
+        let (definition, _, _, paths) = store
+            .get_pinned_skill_with_root("reader", id)
+            .await
+            .unwrap();
+        assert_eq!(definition.prompt, "Instructions");
+        assert_eq!(paths, ["alpha.txt", "zeta.txt"]);
+        for (path, expected) in [("alpha.txt", &b"alpha"[..]), ("zeta.txt", &b"zeta"[..])] {
+            assert_eq!(
+                store
+                    .read_pinned_skill_resource("reader", id, Path::new(path))
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
+        fs::remove_dir_all(&root).await.unwrap();
+        store.reload().await.unwrap();
+        assert!(store.get_skill(id).await.is_err());
     }
 
     #[tokio::test]
@@ -7801,6 +8560,120 @@ Use this skill for testing.
                 .prompt,
             "prompt N+1"
         );
+    }
+
+    #[tokio::test]
+    async fn publication_without_a_cache_observation_keeps_no_reuse_candidates() {
+        let dir = tempfile::tempdir().unwrap();
+        let skills = dir.path().join("skills");
+        write_skill(&skills, "available", "available", "Body")
+            .await
+            .unwrap();
+        let store = SkillStore::new(SkillStoreConfig {
+            skills_dir: skills,
+            ..Default::default()
+        });
+        let mut winners = super::refresh::Winners::new();
+        let _reload = store.reload_lock.lock().await;
+        assert_eq!(
+            store
+                .prepare_publication(
+                    Some(&store),
+                    &super::refresh::Reusable::new(),
+                    None,
+                    &mut winners
+                )
+                .await
+                .unwrap(),
+            Some(1)
+        );
+        assert!(winners.is_empty());
+        assert!(store.get_skill("available").await.is_ok());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn reclaimed_scope_keeps_its_publication_charge_while_a_cancelled_probe_finishes() {
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let global = dir.path().join("skills");
+        let skill = write_skill(
+            &workspace.join(".bamboo/skills"),
+            "reading",
+            "Reading",
+            "Body",
+        )
+        .await
+        .unwrap();
+        fs::write(skill.join("data.bin"), vec![b'x'; 4096])
+            .await
+            .unwrap();
+        let mut manager = SkillStore::new(SkillStoreConfig {
+            skills_dir: global.clone(),
+            ..Default::default()
+        });
+        // Install the real scoped publication without a native watcher racing reclamation.
+        let scoped = manager.new_scoped_store(
+            SkillStoreConfig {
+                skills_dir: global.clone(),
+                project_dir: Some(workspace.clone()),
+                active_mode: None,
+            },
+            None,
+            Some(workspace.clone()),
+        );
+        {
+            let _admission = manager.retained_budget.scoped_admission.write().await;
+            manager.load_scoped_store(&scoped).await.unwrap();
+            manager
+                .scoped_stores
+                .write()
+                .await
+                .workspaces
+                .insert(workspace, scoped.clone());
+        }
+        let weak = Arc::downgrade(&scoped);
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        scoped.set_projection_hook(move || {
+            ready.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        let reader = tokio::spawn(async move {
+            let access = crate::progressive::SkillCatalogEligibility {
+                ceiling: None,
+                explicit: Default::default(),
+                disabled: Default::default(),
+                deny_all: false,
+            };
+            scoped.progressive_catalog_for_mode(None, &access).await
+        });
+        started.await.unwrap();
+        let charged = manager.retained_budget.retained_bytes();
+        assert!(charged >= 4096);
+        reader.abort();
+        assert!(reader.await.unwrap_err().is_cancelled());
+        assert!(manager.reclaim_one_scoped_store().await);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(manager.retained_budget.retained_bytes(), charged);
+        manager.snapshot_limits.max_retained_bytes = charged;
+        write_skill(&global, "other", "Other", "Body")
+            .await
+            .unwrap();
+        assert!(matches!(
+            manager.reload().await,
+            Err(crate::SkillError::PublicationBudgetExceeded { .. })
+        ));
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while manager.retained_budget.retained_bytes() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(manager.reload().await.unwrap(), 1);
     }
 
     #[tokio::test]

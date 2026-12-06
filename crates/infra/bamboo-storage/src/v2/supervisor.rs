@@ -151,7 +151,7 @@ async fn real_directory(path: &Path) -> io::Result<bool> {
     }
 }
 
-async fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
+async fn require_regular(path: &Path) -> io::Result<()> {
     let metadata = fs::symlink_metadata(path).await.map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
             invalid("published Root has missing canonical files")
@@ -162,6 +162,11 @@ async fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
     if !metadata.file_type().is_file() {
         return Err(invalid("canonical authority is not a regular file"));
     }
+    Ok(())
+}
+
+async fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
+    require_regular(path).await?;
     cold_main::read_state_file(path).await
 }
 
@@ -240,14 +245,23 @@ impl SessionStoreV2 {
         observed: &Session,
         edit: impl FnOnce(&mut Session) -> Result<T, E>,
     ) -> io::Result<Result<(Session, T), E>> {
-        let started = Instant::now();
-        let id = &observed.id;
-        let incarnation = observed.supervisor_incarnation_id().ok_or_else(|| {
-            writer_conflict(io::Error::new(
+        if observed.supervisor_incarnation_id().is_none() {
+            return Err(writer_conflict(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "profile update requires a canonical Supervisor observation",
-            ))
-        })?;
+            )));
+        }
+        self.update_session_execution_profile(observed, edit).await
+    }
+
+    /// Apply a narrow edit to the current transcript under its physical writer.
+    pub async fn update_session_execution_profile<T, E>(
+        &self,
+        observed: &Session,
+        edit: impl FnOnce(&mut Session) -> Result<T, E>,
+    ) -> io::Result<Result<(Session, T), E>> {
+        let started = Instant::now();
+        let id = &observed.id;
         let lifecycle = self.lock_default_writer_lifecycle().await?;
         let task = self.lock_runtime_task_sidecar_shared().await?;
         let session_lock = self.acquire_session_write_lock(id, SaveKind::Full).await?;
@@ -257,12 +271,13 @@ impl SessionStoreV2 {
             .await?
             .filter(|session| {
                 session.created_at == observed.created_at
-                    && session.supervisor_incarnation_id() == Some(incarnation)
+                    && session.kind == observed.kind
+                    && session.authority_identity == observed.authority_identity
             })
             .ok_or_else(|| {
                 writer_conflict(io::Error::new(
                     io::ErrorKind::WouldBlock,
-                    "Supervisor lifetime changed before profile update",
+                    "Session lifetime changed before profile update",
                 ))
             })?;
         reject_conversation_generation_change(observed, &current)?;
@@ -381,8 +396,9 @@ impl SessionStoreV2 {
             side.authority_identity,
             SessionAuthorityIdentity::Supervisor { .. }
         ) {
-            let main_bytes = read_regular(&directory.join("session.json")).await?;
-            compact_main::validate_full_main(&main_bytes)?;
+            let path = directory.join("session.json");
+            require_regular(&path).await?;
+            let main_bytes = super::control_main::read(&path).await?;
             let main: MainIdentity = serde_json::from_slice(&main_bytes)
                 .map_err(|_| invalid("invalid canonical session.json"))?;
             validate_management(

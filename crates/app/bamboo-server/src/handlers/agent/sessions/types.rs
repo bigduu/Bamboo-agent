@@ -148,6 +148,11 @@ pub struct SessionSummary {
     /// Detail-only observation for offering an explicit interrupted resume.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resume_interrupted: Option<bool>,
+    /// Present on detail reads when the Host can retarget this conversation between requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_model_selection: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat_transport: Option<&'static str>,
     #[serde(default)]
     pub project_id: Option<bamboo_domain::ProjectId>,
     pub category: Option<String>,
@@ -223,11 +228,13 @@ pub struct SessionSummary {
     /// Detail-only projection from durable Root authority, not the list index.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking_mode: Option<RootThinkingMode>,
-    /// The Root-mode CAS epoch and opaque lifetime token are detail-only.
+    /// The Root-mode CAS epoch, lifetime token and tool revision are detail-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_mode_transition_epoch: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_mode_birth_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_tool_authority_revision: Option<u64>,
     /// Number of child sessions currently running under this session.
     /// Computed dynamically at query time by scanning running sessions.
     #[serde(default)]
@@ -321,6 +328,11 @@ impl SessionSummary {
             id: entry.id,
             execution_compatibility: None,
             resume_interrupted: None,
+            live_model_selection: None,
+            chat_transport: entry
+                .rel_path
+                .starts_with("local-chats/")
+                .then_some("local-jsonl"),
             project_id,
             category: entry
                 .category
@@ -360,6 +372,7 @@ impl SessionSummary {
             thinking_mode: None,
             root_mode_transition_epoch: None,
             root_mode_birth_token: None,
+            root_tool_authority_revision: None,
             running_child_count: 0,
             // Derived from the fields just moved in; callers that add their own
             // `running_child_count` call `refresh_activity()` afterwards.
@@ -437,13 +450,21 @@ pub struct ListSessionsQuery {
     /// Optional flattened tree-root filter, applied before pagination.
     #[serde(default)]
     pub root_session_id: Option<String>,
+    /// Match the Session's recorded Project membership before pagination.
+    #[serde(default)]
+    pub project_id: Option<bamboo_domain::ProjectId>,
+    /// Match a category name exactly after trimming. Requires a Project.
+    #[serde(default)]
+    pub category: Option<String>,
+    /// Match uncategorized Roots. Requires a Project and an omitted category.
+    #[serde(default)]
+    pub uncategorized: bool,
 }
 
 #[derive(Debug, Serialize)]
 pub struct ListSessionsResponse {
     pub sessions: Vec<SessionSummary>,
-    /// Total sessions in the index before pagination, so a client can tell how
-    /// many pages remain. (#252)
+    /// Total sessions matching the query before pagination.
     pub total: usize,
     /// The page size actually applied (the server-clamped default/max), so a
     /// client can see the effective bound even when it sent no `limit`.
@@ -910,6 +931,8 @@ mod tests {
         let summary = SessionSummary {
             execution_compatibility: None,
             resume_interrupted: None,
+            live_model_selection: None,
+            chat_transport: None,
             id: "test-id".to_string(),
             project_id: Some("project-1".parse().unwrap()),
             category: Some("Support".into()),
@@ -953,6 +976,7 @@ mod tests {
             thinking_mode: None,
             root_mode_transition_epoch: None,
             root_mode_birth_token: None,
+            root_tool_authority_revision: None,
             running_child_count: 0,
             activity: SessionActivity::Idle,
             wait_for_children: false,
@@ -975,6 +999,8 @@ mod tests {
         let summary = SessionSummary {
             execution_compatibility: None,
             resume_interrupted: None,
+            live_model_selection: None,
+            chat_transport: None,
             id: "session-123".to_string(),
             project_id: Some("project-1".parse().unwrap()),
             category: None,
@@ -1018,6 +1044,7 @@ mod tests {
             thinking_mode: None,
             root_mode_transition_epoch: None,
             root_mode_birth_token: None,
+            root_tool_authority_revision: None,
             running_child_count: 0,
             activity: SessionActivity::Idle,
             wait_for_children: false,
@@ -1127,6 +1154,8 @@ mod tests {
         let summary = SessionSummary {
             execution_compatibility: None,
             resume_interrupted: None,
+            live_model_selection: None,
+            chat_transport: None,
             id: "test".to_string(),
             project_id: None,
             category: None,
@@ -1170,6 +1199,7 @@ mod tests {
             thinking_mode: None,
             root_mode_transition_epoch: None,
             root_mode_birth_token: None,
+            root_tool_authority_revision: None,
             running_child_count: 0,
             activity: SessionActivity::Idle,
             wait_for_children: false,

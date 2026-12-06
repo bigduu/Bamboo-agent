@@ -15,6 +15,21 @@ pub(crate) fn quiet_poll_guard_active(
     !runtime.no_human_approver && quiet_exec_wait_scope(session, config)
 }
 
+pub(crate) fn background_exec_handoff_active(
+    session: &Session,
+    runtime: &AgentRuntimeState,
+    config: &AgentLoopConfig,
+) -> bool {
+    quiet_exec_wait_scope(session, config)
+        && (!runtime.no_human_approver || unattended_background_exec_enabled(config))
+}
+
+pub(super) fn unattended_background_exec_enabled(config: &AgentLoopConfig) -> bool {
+    config.bash_resume_hook.as_ref().is_some_and(|hook| {
+        hook.supports_background_exec() && hook.supports_unattended_background_exec()
+    })
+}
+
 pub(super) fn quiet_exec_wait_scope(session: &Session, config: &AgentLoopConfig) -> bool {
     session.kind == SessionKind::Root
         && session.pending_question.is_none()

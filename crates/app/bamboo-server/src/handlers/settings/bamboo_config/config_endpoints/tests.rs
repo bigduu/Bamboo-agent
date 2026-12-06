@@ -336,6 +336,65 @@ async fn context_management_patch_is_published_without_restart() {
 }
 
 #[actix_web::test]
+async fn async_message_summary_flag_defaults_off_and_round_trips() {
+    use crate::app_state::AppState;
+    use actix_web::{test, web, App};
+    use serde_json::{json, Value};
+
+    let directory = tempdir().unwrap();
+    let state = web::Data::new(AppState::new(directory.path().to_path_buf()).await.unwrap());
+    assert!(state.config_facade.is_some());
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .route("/bamboo/config", web::get().to(super::get_bamboo_config))
+            .route("/bamboo/config", web::post().to(super::set_bamboo_config)),
+    )
+    .await;
+    let initial: Value = test::call_and_read_body_json(
+        &app,
+        test::TestRequest::get().uri("/bamboo/config").to_request(),
+    )
+    .await;
+    assert_eq!(initial["features"]["async_message_summary"], false);
+    assert!(!state.config.read().await.features.async_message_summary);
+
+    let strategy: Value = test::call_and_read_body_json(
+        &app,
+        test::TestRequest::post()
+            .uri("/bamboo/config")
+            .set_json(json!({"context_management": {"strategy": "message_summary"}}))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(
+        strategy["context_management"]["strategy"],
+        "message_summary"
+    );
+
+    for enabled in [true, false] {
+        let saved: Value = test::call_and_read_body_json(
+            &app,
+            test::TestRequest::post()
+                .uri("/bamboo/config")
+                .set_json(json!({"features": {"async_message_summary": enabled}}))
+                .to_request(),
+        )
+        .await;
+        let mut expected_features = initial["features"].clone();
+        expected_features["async_message_summary"] = json!(enabled);
+        assert_eq!(saved["features"], expected_features);
+        assert_eq!(saved["context_management"]["strategy"], "message_summary");
+        assert_eq!(
+            state.config.read().await.features.async_message_summary,
+            enabled
+        );
+        let reopened = Config::from_data_dir_without_env(Some(directory.path().to_path_buf()));
+        assert_eq!(reopened.features.async_message_summary, enabled);
+    }
+}
+
+#[actix_web::test]
 async fn redacted_full_payload_update_preserves_access_control_and_rejects_mutation() {
     use crate::app_state::AppState;
     use actix_web::{http::StatusCode, test, web, App};

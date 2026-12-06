@@ -45,22 +45,24 @@ pub(super) async fn ocr_image_url_to_lines(
     }
 
     // rust_ocr currently expects a PNG file path (it uses BitmapDecoder::PngDecoderId()).
-    let tmp_path = std::env::temp_dir().join(format!("bamboo_ocr_{}.png", uuid::Uuid::new_v4()));
-    std::fs::write(&tmp_path, &bytes).map_err(|e| format!("failed writing tmp png: {e}"))?;
-
-    // WinRT OCR can block; keep it off the async executor.
-    let tmp_path2 = tmp_path.clone();
+    // The worker owns the temporary path until WinRT has finished reading it.
     let coords = tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        let mut file = tempfile::Builder::new()
+            .prefix("bamboo_ocr_")
+            .suffix(".png")
+            .tempfile()
+            .map_err(|e| format!("failed writing tmp png: {e}"))?;
+        file.write_all(&bytes)
+            .map_err(|e| format!("failed writing tmp png: {e}"))?;
+        let path = file.into_temp_path();
         // `rust_ocr` returns `Box<dyn Error>` which is not `Send`, so we must not
         // return it across the thread boundary. Convert to `String` inside the
         // blocking closure.
-        rust_ocr::ocr_with_bounds(tmp_path2, None).map_err(|e| e.to_string())
+        rust_ocr::ocr_with_bounds(path.to_path_buf(), None).map_err(|e| format!("ocr failed: {e}"))
     })
     .await
-    .map_err(|e| format!("ocr task join failed: {e}"))?
-    .map_err(|e| format!("ocr failed: {e}"))?;
-
-    let _ = std::fs::remove_file(&tmp_path);
+    .map_err(|e| format!("ocr task join failed: {e}"))??;
 
     Ok(super::line_extraction::extract_line_candidates(coords))
 }

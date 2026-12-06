@@ -210,6 +210,9 @@ pub struct WorkContextPacket {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub answers: Vec<AnsweredInput>,
     pub result_contract: String,
+    /// Historical guidance that may be omitted to preserve the required context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rework_hint: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -746,7 +749,7 @@ impl TicketService {
                     | Operation::Pause { .. }
                     | Operation::Ready { .. }
                     | Operation::Reopen { .. }
-            )
+            ) && !(managed_start.is_some() && matches!(op, Operation::SetProjectContext { .. }))
         }) {
             return Err(Error::InvalidTransition(
                 "dispatch accepts start/steer/cancel/retry only".into(),
@@ -849,16 +852,58 @@ pub(crate) fn build_context_packet(
             });
         }
     }
-    let packet=WorkContextPacket { project_context: snapshot.project.assignment_contexts.get(assignment_id).and_then(|hash| snapshot.project.contexts.get(hash)).cloned(), contract_ref:work.id.clone(),contract_revision:work.contract_revision,generation:assignment.generation,
-        assignment_id:assignment_id.into(),binding:snapshot.binding.clone(),contract:work.contract.clone(),draft_brief:work.draft_brief.clone(),inputs:assignment.dependency_inputs.clone(),
-        input_artifacts, workspace:assignment.workspace.clone(),
-        answers:snapshot.requests.values().filter(|r| r.work_id == work.id && r.contract_revision == assignment.contract_revision
-            && r.generation < assignment.generation && r.kind == RequestKind::Question && r.status == RequestStatus::Answered)
-            .map(|r|AnsweredInput { request_id:r.id.clone(),work_id:r.work_id.clone(),assignment_id:r.assignment_id.clone(),generation:r.generation,
-                contract_revision:r.contract_revision,prompt_revision:r.prompt_revision,prompt:r.prompt.clone(),answer:r.answer.clone().expect("answered question"),updated_seq:r.updated_seq }).collect(),
-        result_contract:"Submit exact assignment/generation/contract/input versions, artifact hashes and evidence. Completion means submitted.".into() };
+    let mut result_contract = "Submit exact assignment/generation/contract/input versions, artifact hashes and evidence. Completion means submitted.".to_owned();
+    crate::submission_verification::append_worker_requirement(work, &mut result_contract);
+    let mut packet = WorkContextPacket {
+        project_context: snapshot
+            .project
+            .assignment_contexts
+            .get(assignment_id)
+            .and_then(|hash| snapshot.project.contexts.get(hash))
+            .cloned(),
+        contract_ref: work.id.clone(),
+        contract_revision: work.contract_revision,
+        generation: assignment.generation,
+        assignment_id: assignment_id.into(),
+        binding: snapshot.binding.clone(),
+        contract: work.contract.clone(),
+        draft_brief: work.draft_brief.clone(),
+        inputs: assignment.dependency_inputs.clone(),
+        input_artifacts,
+        workspace: assignment.workspace.clone(),
+        answers: snapshot
+            .requests
+            .values()
+            .filter(|r| {
+                r.work_id == work.id
+                    && r.contract_revision == assignment.contract_revision
+                    && r.generation < assignment.generation
+                    && r.kind == RequestKind::Question
+                    && r.status == RequestStatus::Answered
+            })
+            .map(|r| AnsweredInput {
+                request_id: r.id.clone(),
+                work_id: r.work_id.clone(),
+                assignment_id: r.assignment_id.clone(),
+                generation: r.generation,
+                contract_revision: r.contract_revision,
+                prompt_revision: r.prompt_revision,
+                prompt: r.prompt.clone(),
+                answer: r.answer.clone().expect("answered question"),
+                updated_seq: r.updated_seq,
+            })
+            .collect(),
+        result_contract,
+        rework_hint: None,
+    };
     if canonical_bytes(&packet)?.len() > budget_bytes {
         return Err(Error::ContextBudgetExceeded);
+    }
+    if let Some(hint) = crate::submission_verification::rework_hint(snapshot, work) {
+        packet.rework_hint = Some(hint);
+        if canonical_bytes(&packet)?.len() > budget_bytes {
+            packet.rework_hint = None;
+        }
     }
     Ok(packet)
 }

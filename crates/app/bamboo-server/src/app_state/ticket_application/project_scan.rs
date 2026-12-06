@@ -1,6 +1,7 @@
 //! Project-local scheduling, durable Inbox delivery and optional scan summaries.
 
 use super::*;
+use crate::handlers::agent::worktrees::dispatch_worktrees;
 use actix_web::{web, HttpRequest, HttpResponse};
 use bamboo_domain::{
     ProjectId, ProjectManifest, ProviderModelRef, Role, Session, SessionActivationPolicy,
@@ -193,6 +194,25 @@ struct Saved {
     projects: BTreeMap<ProjectId, Entry>,
 }
 
+impl Saved {
+    fn load(path: &Path) -> Result<Self> {
+        let saved = match fs::read(path) {
+            Ok(bytes) => serde_json::from_slice::<Self>(&bytes)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Self {
+                version: 1,
+                projects: BTreeMap::new(),
+            },
+            Err(error) => return Err(error.into()),
+        };
+        if saved.version != 1 {
+            return Err(Error::AuthorityUnavailable(
+                "Unknown Project scan state version".into(),
+            ));
+        }
+        Ok(saved)
+    }
+}
+
 pub(super) struct ScanFile {
     target: PathBuf,
     _lock: File,
@@ -220,19 +240,7 @@ impl ScanFile {
                 error.into()
             }
         })?;
-        let saved = match fs::read(&target) {
-            Ok(bytes) => serde_json::from_slice::<Saved>(&bytes)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Saved {
-                version: 1,
-                projects: BTreeMap::new(),
-            },
-            Err(error) => return Err(error.into()),
-        };
-        if saved.version != 1 {
-            return Err(Error::AuthorityUnavailable(
-                "Unknown Project scan state version".into(),
-            ));
-        }
+        let saved = Saved::load(&target)?;
         Ok(Self {
             target,
             _lock: lock,
@@ -290,6 +298,7 @@ fn feature_enabled(config: &Config) -> bool {
 async fn select_work<'a>(
     service: &Arc<TicketService>,
     snapshot: &'a Snapshot,
+    projects: &Arc<bamboo_projects::ProjectStore>,
     project: &ProjectManifest,
 ) -> Result<(Option<&'a Ticket>, Option<Check>)> {
     let mut ready = snapshot
@@ -304,11 +313,12 @@ async fn select_work<'a>(
         let blocker = match policy::blocker(snapshot, work) {
             Some(blocker) => Some(blocker),
             None => {
-                // Only inspect registered worktrees when a card has passed the
+                // Only discover worktrees when a card has passed the
                 // ledger checks. Reuse the result for the rest of this poll.
                 let workspaces = match &workspaces {
                     Some(workspaces) => workspaces,
-                    None => workspaces.insert(scan_workspaces(project.clone()).await?),
+                    None => workspaces
+                        .insert(scan_workspaces(Arc::clone(projects), project.clone()).await?),
                 };
                 scan_inputs(service, work, workspaces).await?
             }
@@ -322,16 +332,22 @@ async fn select_work<'a>(
     Ok((None, first_blocked))
 }
 
-async fn scan_workspaces(project: ProjectManifest) -> Result<Vec<ExecutionWorkspace>> {
+async fn scan_workspaces(
+    projects: Arc<bamboo_projects::ProjectStore>,
+    project: ProjectManifest,
+) -> Result<Vec<ExecutionWorkspace>> {
     tokio::task::spawn_blocking(move || {
-        project
-            .workspace_roots()
-            .filter_map(|root| project_manager::selected_workspace(&project, Some(root)).ok())
+        let candidates = dispatch_worktrees(&projects, &project, None)
+            .map_err(|error| Error::AuthorityUnavailable(error.to_string()))?;
+        Ok(candidates
+            .worktrees
+            .into_iter()
+            .filter_map(|tree| project_manager::execution_workspace(&project, tree))
             .map(|(_, workspace)| workspace)
-            .collect()
+            .collect())
     })
     .await
-    .map_err(|error| Error::AuthorityUnavailable(error.to_string()))
+    .map_err(|error| Error::AuthorityUnavailable(error.to_string()))?
 }
 
 async fn scan_inputs(
@@ -464,18 +480,12 @@ impl Permit {
 }
 
 impl TicketApplication {
-    fn scan_host(&self) -> Result<&managed_work::ManagedWorkHost> {
-        self.managed_work_host
-            .get()
-            .ok_or_else(|| Error::AuthorityUnavailable("Project Work Host is unavailable".into()))
-    }
-
     async fn project_scan_control(
         &self,
         project_id: &ProjectId,
         action: Option<Action>,
     ) -> Result<Value> {
-        let host = self.scan_host()?;
+        let host = self.project_work_host()?;
         let config = self.config.read().await;
         let model = fast_model(&config).map(|target| target.model.clone());
         let enabled = feature_enabled(&config);
@@ -495,19 +505,27 @@ impl TicketApplication {
             )
             .await?;
         }
-        let _guard = self.project_scan_lock.lock().await;
+        let _writer = if action.is_some() {
+            Some(self.project_scan_lock.lock().await)
+        } else {
+            None
+        };
         project_manager::active_project(&host.creator.projects, project_id)?;
-        let mut file = ScanFile::open(&self.root)?;
-        if let Some(action) = action {
+        let saved = if let Some(action) = action {
+            let mut file = ScanFile::open(&self.root)?;
             file.saved
                 .projects
                 .entry(project_id.clone())
                 .or_default()
                 .controls(action)?;
             file.save()?;
-        }
+            file.saved
+        } else {
+            // Writers publish a complete file with an atomic rename.
+            Saved::load(&ScanFile::path(&self.root))?
+        };
         let absent = Entry::default();
-        let entry = file.saved.projects.get(project_id).unwrap_or(&absent);
+        let entry = saved.projects.get(project_id).unwrap_or(&absent);
         Ok(json!({
             "project_id": project_id, "model": model, "available": enabled,
             "mode": entry.mode, "last_result": entry.outcome, "next_at": entry.next_at,
@@ -595,7 +613,7 @@ impl TicketApplication {
         if self.deliver_scan_notice(&project_id).await? {
             return Ok(());
         }
-        let host = self.scan_host()?;
+        let host = self.project_work_host()?;
         let project = project_manager::active_project(&host.creator.projects, &project_id)?;
         let (service, _) = self.authority(Principal::Runtime).await?;
         let snapshot = service.published()?.1;
@@ -603,7 +621,8 @@ impl TicketApplication {
         if !feature_enabled(&config) {
             return Ok(());
         }
-        let (work, check) = select_work(&service, &snapshot, &project).await?;
+        let (work, check) =
+            select_work(&service, &snapshot, &host.creator.projects, &project).await?;
         let capacity = bamboo_orchestration::check_work_dispatch_capacity(
             &snapshot,
             config.features.work_execution.max_parallel,
@@ -749,7 +768,7 @@ impl TicketApplication {
         }) {
             return Err(Error::RevisionConflict);
         }
-        let host = self.scan_host()?;
+        let host = self.project_work_host()?;
         project_manager::active_project(&host.creator.projects, &permit.project_id)?;
         let current = self.config.read().await;
         let (provider, managed) = host
@@ -833,7 +852,7 @@ impl TicketApplication {
         }
         let max_parallel = config.features.work_execution.max_parallel;
         drop(config);
-        let host = self.scan_host()?;
+        let host = self.project_work_host()?;
         let project = project_manager::active_project(&host.creator.projects, project_id)?;
         let (service, _) = self.authority(Principal::Runtime).await?;
         let snapshot = service.published()?.1;

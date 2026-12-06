@@ -1,4 +1,5 @@
 use super::*;
+use crate::handlers::agent::worktrees::{dispatch_worktrees, Worktree};
 
 use actix_web::{web, HttpRequest, HttpResponse};
 use bamboo_domain::{
@@ -8,12 +9,12 @@ use bamboo_domain::{
 use bamboo_engine::session_app::session_create::{
     build_new_session, CreateSessionConfig, CreateSessionInput,
 };
+use bamboo_projects::ProjectStore;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
 
 mod sessions;
 
-const MANAGER_PROMPT: &str = "You are this Project's Project Manager. Use project_manager_work to list Work and its Sections or inspect the exact Work ID. Use list_sessions to find existing Project chats and read_session to load their saved dialogue when relevant, even when the Work board is empty. For a separately tracked follow-up, use SubAgent with role=ticket-creator and wait for the Work receipt. When instructed to start Work, select the requested Section or an existing Section that fits its content. Report the committed dispatch and let the Work Session execute. A submission awaits user acceptance.";
+const MANAGER_PROMPT: &str = "You are this Project's Project Manager. Use project_manager_work to list Work and its Sections or inspect the exact Work ID. Use list_sessions to find existing Project chats and read_session to load their saved dialogue when relevant, even when the Work board is empty. For a separately tracked follow-up, use SubAgent with role=ticket-creator and wait for the Work receipt. When instructed to start Work, select the requested Section or an existing Section that fits its content. Use list_worktrees to find the Project's isolated Git checkouts and pass the selected path to start. Report the committed dispatch and let the Work Session execute. A submission awaits user acceptance.";
 
 pub async fn open(
     state: web::Data<super::super::AppState>,
@@ -160,6 +161,10 @@ pub(crate) enum ManagerRequest {
     Inspect {
         work_id: String,
     },
+    ListWorktrees {
+        offset: Option<usize>,
+        limit: Option<usize>,
+    },
     ListSessions {
         query: Option<String>,
         session_cursor: Option<ManagerSessionCursor>,
@@ -251,9 +256,7 @@ impl TicketApplication {
         caller: &SessionCallerReference,
         request: SupervisorProjectRequest,
     ) -> Result<Value> {
-        let host = self.managed_work_host.get().ok_or_else(|| {
-            Error::AuthorityUnavailable("Project Work Host is unavailable".into())
-        })?;
+        let host = self.project_work_host()?;
         let current = host
             .creator
             .check_original_caller(caller)
@@ -421,6 +424,38 @@ impl TicketApplication {
                     "workspace_roots": project.workspace_roots().collect::<Vec<_>>(),
                 }))
             }
+            ManagerRequest::ListWorktrees { offset, limit } => {
+                let projects = Arc::clone(&self.project_work_host()?.creator.projects);
+                tokio::task::spawn_blocking(move || {
+                    let candidates = dispatch_worktrees(&projects, &project, None)
+                        .map_err(|error| Error::AuthorityUnavailable(error.to_string()))?;
+                    let offset = offset.unwrap_or_default();
+                    let limit = limit.unwrap_or(20).clamp(1, 20);
+                    let next_offset = offset.saturating_add(limit);
+                    let total = candidates.worktrees.len();
+                    let worktrees = candidates
+                        .worktrees
+                        .into_iter()
+                        .skip(offset)
+                        .take(limit)
+                        .map(|tree| {
+                            json!({
+                                "path": tree.path,
+                                "branch": tree.branch,
+                                "dirty": tree.dirty,
+                                "locked": tree.locked,
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    Ok(json!({
+                        "worktrees": worktrees,
+                        "next_offset": (next_offset < total).then_some(next_offset),
+                        "inventory_incomplete": candidates.incomplete,
+                    }))
+                })
+                .await
+                .map_err(|error| Error::AuthorityUnavailable(error.to_string()))?
+            }
             ManagerRequest::ListSessions {
                 query,
                 session_cursor,
@@ -465,32 +500,39 @@ impl TicketApplication {
 }
 
 pub(super) fn selected_workspace(
+    projects: &ProjectStore,
     project: &ProjectManifest,
     requested: Option<&str>,
 ) -> Result<(WorkspaceBinding, ExecutionWorkspace)> {
-    let candidates = project
-        .workspace_roots()
-        .filter(|path| requested.is_none_or(|selected| *path == selected))
-        .filter(|path| {
-            std::fs::symlink_metadata(Path::new(path).join(".git"))
-                .is_ok_and(|entry| entry.is_file())
-        })
-        .collect::<Vec<_>>();
-    let [path] = candidates.as_slice() else {
-        return Err(Error::ResourceBlocked(
-            "Select one registered, prepared isolated Git worktree in this Project.".into(),
-        ));
+    let candidates = dispatch_worktrees(projects, project, requested)
+        .map_err(|error| Error::AuthorityUnavailable(error.to_string()))?;
+    let count = candidates.worktrees.len();
+    let mut worktrees = candidates.worktrees.into_iter();
+    if let Some(tree) = worktrees.next() {
+        if requested.is_some() || (!candidates.incomplete && worktrees.next().is_none()) {
+            return execution_workspace(project, tree)
+                .ok_or_else(|| Error::ResourceBlocked("Worktree identity is unavailable".into()));
+        }
+    }
+    let reason = if requested.is_some() {
+        "The requested path is not an available isolated Git worktree in this Project."
+    } else if candidates.incomplete {
+        "Project worktree discovery was incomplete."
+    } else if count == 0 {
+        "This Project has no available isolated Git worktree."
+    } else {
+        "This Project has more than one eligible worktree."
     };
-    let path = *path;
-    let worktrees = crate::handlers::agent::worktrees::list_git_worktrees(Path::new(path))
-        .map_err(Error::ResourceBlocked)?;
-    let tree = worktrees
-        .into_iter()
-        .find(|tree| tree.path == Path::new(path) && tree.openable && !tree.prunable)
-        .ok_or_else(|| Error::ResourceBlocked("The registered worktree is unavailable.".into()))?;
-    let branch = tree.branch.ok_or_else(|| {
-        Error::ResourceBlocked("The registered worktree needs an attached branch.".into())
-    })?;
+    Err(Error::ResourceBlocked(format!(
+        "{reason} Call project_manager_work with action list_worktrees and pass an exact path in worktree."
+    )))
+}
+
+pub(super) fn execution_workspace(
+    project: &ProjectManifest,
+    tree: Worktree,
+) -> Option<(WorkspaceBinding, ExecutionWorkspace)> {
+    let path = tree.path.to_str()?;
     let binding = project
         .workspace_bindings
         .iter()
@@ -501,12 +543,12 @@ pub(super) fn selected_workspace(
             label: None,
             git_common_dir: None,
         });
-    Ok((
+    Some((
         binding,
         ExecutionWorkspace {
             repo: path.into(),
             base_commit: tree.head,
-            branch,
+            branch: tree.branch?,
             worktree: path.into(),
             write_roots: vec![path.into()],
             claims: BTreeSet::from([format!("worktree:{path}")]),
@@ -617,10 +659,11 @@ impl TicketApplication {
             _ => {}
         }
 
+        let projects = Arc::clone(&self.project_work_host()?.creator.projects);
         let workspace_project = project.clone();
         let selection = requested_worktree.map(str::to_owned);
         let (binding, workspace) = tokio::task::spawn_blocking(move || {
-            selected_workspace(&workspace_project, selection.as_deref())
+            selected_workspace(&projects, &workspace_project, selection.as_deref())
         })
         .await
         .map_err(|error| Error::AuthorityUnavailable(error.to_string()))??;

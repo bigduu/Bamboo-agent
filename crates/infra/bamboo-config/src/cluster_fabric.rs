@@ -18,10 +18,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
+use crate::config_crypto::{
+    hydrate_legacy_credential, legacy_crypto_store_error, LegacyCredentialError,
+};
 use crate::config_store::ConfigStoreResult;
 use crate::credential_store::{credential_ref, CredentialRef};
 
@@ -730,10 +733,10 @@ impl Config {
     /// Mirrors [`Config::hydrate_env_vars_from_encrypted`]: only fills a
     /// plaintext field that is currently empty, from its `*_encrypted`
     /// counterpart.
-    pub fn hydrate_cluster_fabric_from_encrypted(&mut self) {
-        let credential_refs = self.cluster_fabric.credential_refs.clone();
-        for node in &mut self.cluster_fabric.nodes {
-            let metadata = credential_refs.get(&node.id);
+    pub fn hydrate_cluster_fabric_from_encrypted(&mut self) -> Result<(), LegacyCredentialError> {
+        let fabric = &mut self.cluster_fabric;
+        for node in &mut fabric.nodes {
+            let metadata = fabric.credential_refs.get(&node.id);
             let NodePlacement::Ssh(target) = &mut node.placement else {
                 continue;
             };
@@ -743,16 +746,9 @@ impl Config {
                     password,
                     password_encrypted,
                 } => {
-                    if metadata.is_some_and(|value| value.password_credential_ref.is_some()) {
-                        *password_encrypted = None;
-                        continue;
+                    if metadata.is_none_or(|value| value.password_credential_ref.is_none()) {
+                        hydrate_legacy_credential(password, password_encrypted.as_deref())?;
                     }
-                    hydrate_field(
-                        password,
-                        password_encrypted.as_deref(),
-                        &node.id,
-                        "password",
-                    );
                 }
                 SshAuth::PrivateKey {
                     private_key,
@@ -761,29 +757,16 @@ impl Config {
                     passphrase_encrypted,
                     ..
                 } => {
-                    if metadata.is_some_and(|value| value.private_key_credential_ref.is_some()) {
-                        *private_key_encrypted = None;
-                    } else {
-                        hydrate_field(
-                            private_key,
-                            private_key_encrypted.as_deref(),
-                            &node.id,
-                            "private_key",
-                        );
+                    if metadata.is_none_or(|value| value.private_key_credential_ref.is_none()) {
+                        hydrate_legacy_credential(private_key, private_key_encrypted.as_deref())?;
                     }
-                    if metadata.is_some_and(|value| value.passphrase_credential_ref.is_some()) {
-                        *passphrase_encrypted = None;
-                    } else {
-                        hydrate_field(
-                            passphrase,
-                            passphrase_encrypted.as_deref(),
-                            &node.id,
-                            "passphrase",
-                        );
+                    if metadata.is_none_or(|value| value.passphrase_credential_ref.is_none()) {
+                        hydrate_legacy_credential(passphrase, passphrase_encrypted.as_deref())?;
                     }
                 }
             }
         }
+        Ok(())
     }
 
     /// Re-encrypt SSH secrets from current in-memory plaintext before persisting.
@@ -793,10 +776,9 @@ impl Config {
     /// (so a redacted round-trip where the client never re-sent the secret keeps
     /// it). To CLEAR a secret, the caller swaps the whole `auth` variant.
     pub fn refresh_cluster_fabric_encrypted(&mut self) -> Result<()> {
-        let credential_refs = self.cluster_fabric.credential_refs.clone();
-        for node in &mut self.cluster_fabric.nodes {
-            let node_id = node.id.clone();
-            let metadata = credential_refs.get(&node_id);
+        let fabric = &mut self.cluster_fabric;
+        for node in &mut fabric.nodes {
+            let metadata = fabric.credential_refs.get(&node.id);
             let NodePlacement::Ssh(target) = &mut node.placement else {
                 continue;
             };
@@ -807,9 +789,9 @@ impl Config {
                     password_encrypted,
                 } => {
                     if metadata.is_some_and(|value| value.password_credential_ref.is_some()) {
-                        *password_encrypted = None;
+                        clear_shadowed_ciphertext(password_encrypted)?;
                     } else {
-                        refresh_field(password, password_encrypted, &node_id, "password")?;
+                        refresh_field(password, password_encrypted)?;
                     }
                 }
                 SshAuth::PrivateKey {
@@ -820,14 +802,14 @@ impl Config {
                     ..
                 } => {
                     if metadata.is_some_and(|value| value.private_key_credential_ref.is_some()) {
-                        *private_key_encrypted = None;
+                        clear_shadowed_ciphertext(private_key_encrypted)?;
                     } else {
-                        refresh_field(private_key, private_key_encrypted, &node_id, "private_key")?;
+                        refresh_field(private_key, private_key_encrypted)?;
                     }
                     if metadata.is_some_and(|value| value.passphrase_credential_ref.is_some()) {
-                        *passphrase_encrypted = None;
+                        clear_shadowed_ciphertext(passphrase_encrypted)?;
                     } else {
-                        refresh_field(passphrase, passphrase_encrypted, &node_id, "passphrase")?;
+                        refresh_field(passphrase, passphrase_encrypted)?;
                     }
                 }
             }
@@ -857,35 +839,24 @@ impl Config {
     }
 }
 
-/// Decrypt `encrypted` into `plaintext` when `plaintext` is currently empty.
-fn hydrate_field(plaintext: &mut String, encrypted: Option<&str>, node_id: &str, what: &str) {
-    if !plaintext.trim().is_empty() {
-        return;
+fn clear_shadowed_ciphertext(encrypted: &mut Option<String>) -> Result<()> {
+    if encrypted.is_some() {
+        // Preserve a legacy copy until the isolated credential key is available.
+        crate::encryption::get_encryption_key().map_err(LegacyCredentialError::from)?;
+        *encrypted = None;
     }
-    let Some(encrypted) = encrypted else {
-        return;
-    };
-    match crate::encryption::decrypt(encrypted) {
-        Ok(value) => *plaintext = value,
-        Err(e) => tracing::warn!("Failed to decrypt node '{node_id}' {what}: {e}"),
-    }
+    Ok(())
 }
 
 /// (Re-)encrypt `plaintext` into `encrypted` when `plaintext` is non-empty.
 /// An empty plaintext is left untouched so a redacted update keeps the secret.
-fn refresh_field(
-    plaintext: &str,
-    encrypted: &mut Option<String>,
-    node_id: &str,
-    what: &str,
-) -> Result<()> {
+fn refresh_field(plaintext: &str, encrypted: &mut Option<String>) -> Result<()> {
     if plaintext.trim().is_empty() {
         return Ok(());
     }
-    *encrypted = Some(
-        crate::encryption::encrypt(plaintext)
-            .with_context(|| format!("Failed to encrypt node '{node_id}' {what}"))?,
-    );
+    *encrypted = Some(crate::encryption::encrypt(plaintext).map_err(|error| {
+        legacy_crypto_store_error(error, || "cluster credential encryption failed".to_string())
+    })?);
     Ok(())
 }
 
@@ -1014,7 +985,7 @@ mod tests {
         assert!(password_encrypted.is_some(), "ciphertext must be stored");
 
         // Load path: hydrate restores plaintext.
-        config.hydrate_cluster_fabric_from_encrypted();
+        config.hydrate_cluster_fabric_from_encrypted().unwrap();
         let NodePlacement::Ssh(t) = &config.cluster_fabric.nodes[0].placement else {
             panic!("expected ssh");
         };
@@ -1040,7 +1011,7 @@ mod tests {
 
         config.refresh_cluster_fabric_encrypted().unwrap();
         config.sanitize_cluster_fabric_for_disk();
-        config.hydrate_cluster_fabric_from_encrypted();
+        config.hydrate_cluster_fabric_from_encrypted().unwrap();
 
         let NodePlacement::Ssh(t) = &config.cluster_fabric.nodes[0].placement else {
             panic!("expected ssh");
@@ -1074,7 +1045,7 @@ mod tests {
 
         // Now plaintext is empty (as if loaded but not re-hydrated); refresh again.
         config.refresh_cluster_fabric_encrypted().unwrap();
-        config.hydrate_cluster_fabric_from_encrypted();
+        config.hydrate_cluster_fabric_from_encrypted().unwrap();
 
         let NodePlacement::Ssh(t) = &config.cluster_fabric.nodes[0].placement else {
             panic!("expected ssh");
@@ -1103,7 +1074,7 @@ mod tests {
         // Should be a no-op, no panic.
         config.refresh_cluster_fabric_encrypted().unwrap();
         config.sanitize_cluster_fabric_for_disk();
-        config.hydrate_cluster_fabric_from_encrypted();
+        config.hydrate_cluster_fabric_from_encrypted().unwrap();
         assert_eq!(config.cluster_fabric.nodes.len(), 1);
     }
 

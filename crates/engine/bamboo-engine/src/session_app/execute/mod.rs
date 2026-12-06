@@ -139,7 +139,9 @@ fn prepare_loaded_execute(
     let (effective_reasoning_effort, reasoning_effort_source) = {
         let (effort, source) = crate::model_areas::resolve_effective_reasoning_effort(
             session.reasoning_effort,
-            input.request_reasoning_effort,
+            input
+                .request_reasoning_effort
+                .filter(|_| session.model_selection_revision().is_none()),
             effective_model_ref
                 .as_ref()
                 .and_then(|model_ref| model_ref.reasoning_effort),
@@ -166,7 +168,9 @@ fn prepare_loaded_execute(
             Some(config.provider_name.as_str()),
         );
     }
-    session.reasoning_effort = effective_reasoning_effort;
+    if session.model_selection_revision().is_none() {
+        session.reasoning_effort = effective_reasoning_effort;
+    }
 
     session
         .metadata
@@ -232,7 +236,10 @@ pub(crate) fn resolve_execution_model(
         let model = Some(target.model.clone());
         return Ok((Some(target), model, "session"));
     }
-    if config.provider_model_ref_enabled {
+    if config.provider_model_ref_enabled
+        || session.model_selection_revision().is_some()
+            && session_effective_model_ref(session).is_some()
+    {
         Ok(resolve_model_ref_cascade(session, input, config))
     } else {
         let (model, source) = resolve_model_cascade(session, input, config);

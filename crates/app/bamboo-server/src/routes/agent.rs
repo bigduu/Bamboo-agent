@@ -77,10 +77,8 @@ pub(crate) fn plugin_scope() -> impl HttpServiceFactory {
         .route("/{id}", web::delete().to(agent::plugin::remove_plugin))
 }
 
-/// `/api/v1/ledger` — HTTP surface over the prospective-record ledger
-/// (Phase 7 of `docs/design/personal-assistant-ledger.md`): list/upsert/
-/// patch/cancel records plus the time-bucketed agenda, so a UI can render a
-/// real todo/calendar over the same store the `ledger` agent tool uses.
+/// `/api/v1/ledger` exposes record reads, updates, cancellation and the
+/// time-bucketed agenda using the same store as the `ledger` agent tool.
 /// Registered inside `agent_routes`'s `/api/v1` scope below, so it inherits
 /// the same `enforce_access_password_middleware` wrap as every other route
 /// here. DELETE is a cancel transition — ledger records are never
@@ -174,6 +172,10 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
                 .route("/requests/respond", web::post().to(agent::tickets::respond))
                 .route("/dispatch", web::post().to(agent::tickets::dispatch))
                 .route(
+                    "/bind-work-session",
+                    web::post().to(agent::tickets::bind_work_session),
+                )
+                .route(
                     "/dispatch/{key:.*}",
                     web::get().to(agent::tickets::dispatch_query),
                 )
@@ -235,7 +237,7 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
             "/browser/sessions/{session_id}/screenshot",
             web::get().to(agent::browser::screenshot),
         )
-        .route("/chat", web::post().to(agent::chat::handler))
+        .route("/chat", web::post().to(agent::chat::submit))
         .route(
             "/chat/recover",
             web::post().to(agent::chat::recover_first_chat),
@@ -305,6 +307,7 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
         )
         .route("/sessions", web::get().to(agent::sessions::list_sessions))
         .route("/sessions", web::post().to(agent::sessions::create_session))
+        .service(agent::sessions::content_search::resource())
         .route(
             "/session-create-operations/{key}",
             web::get().to(agent::sessions::get_session_create_operation),
@@ -553,30 +556,17 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
             "/schedules/{schedule_id}/runs/{run_id}/cancel",
             web::post().to(agent::schedules::cancel_schedule_run),
         )
-        // New separated execute + events endpoints
-        // `/execute/defaults` MUST be registered before the `/execute/{session_id}`
-        // dynamic route below (same precedent as `/sessions/cleanup` vs
-        // `/sessions/{session_id}` above) so a literal `defaults` path segment
-        // isn't swallowed as a session id.
+        // Read-only execution defaults used when composing a turn.
         .route(
             "/execute/defaults",
             web::get().to(agent::execute::defaults_handler),
         )
         // ── Session sub-resources — canonical nested form (#251 finding 4) ──
-        // Every per-session action below is nested under `/sessions/{session_id}/…`,
-        // matching the already-nested `messages`/`attachments` sub-resources. The
-        // flat root-level siblings further down (`/execute/{id}`, `/events/{id}`,
-        // `/stop/{id}`, `/history/{id}`, `/task/{id}`, `/respond/{id}`,
-        // `/child-approval/{id}`) are kept registered as LEGACY ALIASES pointing at
-        // the exact same handlers — old clients (Lotus, bamboo CLI/SDK, magpie)
-        // keep working unchanged. New callers should prefer the nested form.
+        // Flat aliases remain for session observation and control. Submitting
+        // new input and resuming a turn both use POST /chat.
         .route(
             "/sessions/{session_id}/execute/retry",
             web::get().to(agent::execute::retry_waiting_handler),
-        )
-        .route(
-            "/sessions/{session_id}/execute",
-            web::post().to(agent::execute::handler),
         )
         .route(
             "/sessions/{session_id}/events",
@@ -593,6 +583,10 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
         .route(
             "/sessions/{session_id}/background-command-wait/cancel",
             web::post().to(agent::stop::cancel_background_command_wait),
+        )
+        .route(
+            "/sessions/{session_id}/runs/{run_id}/background-commands/{command_id}",
+            web::get().to(agent::background_command::handler),
         )
         .route(
             "/sessions/{session_id}/history",
@@ -630,10 +624,6 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
         .route(
             "/execute/{session_id}/retry",
             web::get().to(agent::execute::retry_waiting_handler),
-        )
-        .route(
-            "/execute/{session_id}",
-            web::post().to(agent::execute::handler),
         )
         .route(
             "/events/{session_id}",
@@ -752,6 +742,7 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
     // access-password middleware as everything else in this scope — see
     // `ledger_scope`'s doc comment.
     scope = scope.service(ledger_scope());
+    scope = scope.service(crate::discussions::http::local_scope());
 
     scope = scope.service(
         web::resource("/sessions/{session_id}/loop")

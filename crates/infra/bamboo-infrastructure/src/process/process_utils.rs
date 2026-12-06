@@ -30,6 +30,7 @@ pub struct ShellCommand {
 pub enum CommandEnvironmentSource {
     InheritedProcess,
     UnixLoginShell,
+    ProjectSandbox,
 }
 
 impl CommandEnvironmentSource {
@@ -37,6 +38,7 @@ impl CommandEnvironmentSource {
         match self {
             Self::InheritedProcess => "process_env",
             Self::UnixLoginShell => "unix_login_shell",
+            Self::ProjectSandbox => "project_sandbox",
         }
     }
 }
@@ -89,6 +91,15 @@ impl CommandEnvironmentDiagnostics {
             path: None,
             path_entries: None,
             python: PythonDiscoveryDiagnostics::none(),
+        }
+    }
+
+    pub fn project_sandbox(path: &str) -> Self {
+        Self {
+            source: CommandEnvironmentSource::ProjectSandbox,
+            path: Some(path.to_owned()),
+            path_entries: Some(std::env::split_paths(path).count()),
+            ..Self::inherited_process(None)
         }
     }
 
@@ -852,6 +863,7 @@ fn read_cached_unix_shell_environment() -> Option<ImportedCommandEnvironment> {
 #[cfg(not(target_os = "windows"))]
 fn write_cached_unix_shell_environment(imported: ImportedCommandEnvironment) {
     let ttl = match imported.diagnostics.source {
+        CommandEnvironmentSource::ProjectSandbox => return,
         CommandEnvironmentSource::UnixLoginShell => UNIX_SHELL_ENV_CACHE_TTL,
         CommandEnvironmentSource::InheritedProcess => UNIX_SHELL_ENV_FALLBACK_TTL,
     };

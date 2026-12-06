@@ -38,7 +38,7 @@ impl ProviderConfigsModule {
             // intentionally idempotent for the compatibility path.
             let mut config = Config::default();
             config.providers.0 = stored.data;
-            config.hydrate_provider_api_keys_from_encrypted();
+            config.hydrate_provider_api_keys_from_encrypted()?;
             config.hydrate_provider_credentials_from_store(data_dir)?;
             self.0 = config.providers.0.clone();
             return Ok(true);

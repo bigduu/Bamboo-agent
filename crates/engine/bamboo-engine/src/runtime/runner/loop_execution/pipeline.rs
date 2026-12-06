@@ -370,31 +370,38 @@ impl CompleteCapabilityDiscovery {
             workflow_gateway_available: catalog_names.contains("workflow_run"),
             ..Default::default()
         };
-        let commands = match crate::runtime::runner::session_setup::skill_context::resolve_skill_store_for_session(
+        let (skill_catalog, workflow_catalog) = match crate::runtime::runner::session_setup::skill_context::resolve_skill_store_for_session(
             config, session,
         )
         .await
         .map_err(AgentError::Tool)?
         {
             Some(store) => {
-                crate::capability_discovery::CapabilityDiscoveryIndex::from_resolved_classified_store(
-                    &[],
-                    store.as_ref(),
-                    &eligibility,
-                )
-                .await
+                // The legacy load gateway checks the runner's immutable pin.
+                // Use that same public metadata for its discovery results.
+                let skills = match store.pinned_activation_catalog(&session.id).await {
+                    Some((catalog, descriptor))
+                        if instruction_discovery_fingerprint(session).is_some()
+                            && bamboo_skills::runtime_metadata::validate_pinned_activation_metadata(
+                                &session.metadata,
+                                Some(&descriptor),
+                                None,
+                            ) == Ok(true) =>
+                    {
+                        catalog
+                    }
+                    _ => Default::default(),
+                };
+                (skills, store.executable_workflow_catalog_snapshot().await)
             }
-            None => {
-                let empty_skills = bamboo_skills::WorkflowCatalogSnapshot::default();
-                let empty_workflows = bamboo_skills::WorkflowCatalogSnapshot::default();
-                crate::capability_discovery::CapabilityDiscoveryIndex::from_snapshots(
-                    Vec::new(),
-                    &empty_skills,
-                    &empty_workflows,
-                    &eligibility,
-                )
-            }
+            None => Default::default(),
         };
+        let commands = crate::capability_discovery::CapabilityDiscoveryIndex::from_snapshots(
+            [],
+            &skill_catalog,
+            &workflow_catalog,
+            &eligibility,
+        );
         Ok(Self {
             catalog,
             tools,
@@ -556,7 +563,54 @@ fn legacy_scoped_gateway(name: &str) -> bool {
     matches!(name, "load_skill" | "workflow_run")
 }
 
-fn sticky_definition_is_current(session: &Session, result: &Message, name: &str) -> bool {
+fn scoped_instruction_definition(definition: &serde_json::Value) -> bool {
+    sticky_definition_name(definition) == Some("load_skill")
+        && definition["function"]["parameters"]["properties"]["skill_id"]["enum"].is_array()
+}
+
+fn instruction_discovery_fingerprint(session: &Session) -> Option<String> {
+    use bamboo_skills::runtime_metadata::{
+        SKILL_RUNTIME_ACTIVATION_ERROR_KEY, SKILL_RUNTIME_ACTIVATION_GENERATION_KEY,
+        SKILL_RUNTIME_SELECTED_CATALOG_KEY, SKILL_RUNTIME_SELECTED_SKILL_REVISIONS_KEY,
+    };
+    use sha2::{Digest, Sha256};
+
+    // Failed restoration can preserve the previous publication for diagnostics.
+    if session
+        .metadata
+        .contains_key(SKILL_RUNTIME_ACTIVATION_ERROR_KEY)
+    {
+        return None;
+    }
+    let publication = [
+        session
+            .metadata
+            .get(SKILL_RUNTIME_ACTIVATION_GENERATION_KEY)?,
+        session
+            .metadata
+            .get(SKILL_RUNTIME_SELECTED_SKILL_REVISIONS_KEY)?,
+        session.metadata.get(SKILL_RUNTIME_SELECTED_CATALOG_KEY)?,
+    ];
+    let identity = serde_json::to_vec(&publication).ok()?;
+    Some(hex::encode(Sha256::digest(identity)))
+}
+
+fn sticky_definition_is_current(
+    session: &Session,
+    result: &Message,
+    name: &str,
+    definition: &serde_json::Value,
+    instruction_fingerprint: Option<&str>,
+) -> bool {
+    if scoped_instruction_definition(definition) {
+        return instruction_fingerprint.is_some_and(|expected| {
+            result
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata["instruction_catalog_fingerprint"].as_str())
+                == Some(expected)
+        });
+    }
     // Compaction already resets native discovery replay. Use the saved event
     // to give compact_context the same boundary for sticky discovery.
     name != "compact_context"
@@ -575,6 +629,7 @@ fn latest_sticky_fallback_definitions<'a>(
     results: &'a [(&Message, Vec<serde_json::Value>)],
 ) -> BTreeMap<&'a str, &'a serde_json::Value> {
     let mut loaded = BTreeMap::new();
+    let instruction_fingerprint = instruction_discovery_fingerprint(session);
     for (message, definitions) in results {
         let Some(first_loads) = message
             .metadata
@@ -587,7 +642,13 @@ fn latest_sticky_fallback_definitions<'a>(
             let Some(name) = sticky_definition_name(definition) else {
                 continue;
             };
-            if !sticky_definition_is_current(session, message, name) {
+            if !sticky_definition_is_current(
+                session,
+                message,
+                name,
+                definition,
+                instruction_fingerprint.as_deref(),
+            ) {
                 continue;
             }
             // V1 records only mark first admission. A later successful
@@ -622,8 +683,8 @@ pub(in crate::runtime::runner) fn validated_sticky_fallback_loaded_tool_names(
 
 /// Project validated discovery history against the current request catalog.
 /// Keep persisted call/result pairs intact and hide obsolete definitions from
-/// the provider. Deliberately narrowed legacy command gateways remain paired
-/// with the command IDs and revisions advertised by their original result.
+/// the provider. Scoped Skill definitions require the same pinned publication.
+/// Scoped Workflow definitions retain the IDs and revisions of their result.
 pub(in crate::runtime::runner) fn projected_sticky_fallback_results(
     session: &Session,
     eligible: &[bamboo_agent_core::tools::ToolSchema],
@@ -635,6 +696,7 @@ pub(in crate::runtime::runner) fn projected_sticky_fallback_results(
         return BTreeMap::new();
     }
     let latest = latest_sticky_fallback_definitions(session, &history);
+    let instruction_fingerprint = instruction_discovery_fingerprint(session);
     let eligible_definitions = eligible
         .iter()
         .filter(|tool| {
@@ -682,7 +744,13 @@ pub(in crate::runtime::runner) fn projected_sticky_fallback_results(
                     let Some(name) = sticky_definition_name(definition) else {
                         return false;
                     };
-                    if !sticky_definition_is_current(session, message, name) {
+                    if !sticky_definition_is_current(
+                        session,
+                        message,
+                        name,
+                        definition,
+                        instruction_fingerprint.as_deref(),
+                    ) {
                         return false;
                     }
                     let Some(current) = eligible_definitions.get(name) else {
@@ -738,6 +806,7 @@ fn sticky_fallback_definition_delta(
 ) -> Result<Vec<serde_json::Value>, serde_json::Error> {
     let history = validated_sticky_fallback_results(session);
     let latest = latest_sticky_fallback_definitions(session, &history);
+    let instruction_fingerprint = instruction_discovery_fingerprint(session);
     let mut definitions = schemas
         .iter()
         .map(serde_json::to_value)
@@ -747,9 +816,16 @@ fn sticky_fallback_definition_delta(
             return true;
         };
         if legacy_scoped_gateway(name) {
-            return !history
-                .iter()
-                .any(|(_, previous)| previous.contains(definition));
+            return !history.iter().any(|(result, previous)| {
+                previous.contains(definition)
+                    && sticky_definition_is_current(
+                        session,
+                        result,
+                        name,
+                        definition,
+                        instruction_fingerprint.as_deref(),
+                    )
+            });
         }
         latest.get(name).copied() != Some(definition)
     });
@@ -870,8 +946,12 @@ async fn commit_sticky_fallback_discovery_round(
             }
             Err(error) => Err(error.clone()),
         };
+        let mut instruction_fingerprint = None;
         let (content, success, new_names) = match definitions {
             Ok(definitions) => {
+                if definitions.iter().any(scoped_instruction_definition) {
+                    instruction_fingerprint = instruction_discovery_fingerprint(session);
+                }
                 let history = validated_sticky_fallback_results(session);
                 let already_loaded = latest_sticky_fallback_definitions(session, &history);
                 let mut canonical_new_names = Vec::new();
@@ -916,6 +996,11 @@ async fn commit_sticky_fallback_discovery_round(
                 )
             });
         let mut result = sticky_fallback_tool_result(&call.id, content, success, &new_names);
+        if let (Some(fingerprint), Some(metadata)) =
+            (instruction_fingerprint, result.metadata.as_mut())
+        {
+            metadata["instruction_catalog_fingerprint"] = serde_json::json!(fingerprint);
+        }
         if let (Some(event), Some(metadata)) =
             (session.compression_events.last(), result.metadata.as_mut())
         {
@@ -1649,7 +1734,10 @@ async fn maybe_suspend_for_outstanding_bash(
     // strand the session forever — the self-resume task reloads from
     // persistence, and without a wired hook no resume can ever fire.
     config.persistence.as_ref()?;
-    let hook = config.bash_resume_hook.as_ref()?;
+    let hook = config
+        .bash_resume_hook
+        .as_ref()
+        .filter(|hook| hook.supports_legacy_bash())?;
 
     let mut bash_ids = bamboo_tools::tools::bash_runtime::running_shells_for_session(&session.id);
     if bash_ids.is_empty() {
@@ -1705,7 +1793,9 @@ async fn maybe_suspend_for_background_exec(
     event_tx: &mpsc::Sender<AgentEvent>,
     handle: &str,
 ) -> std::io::Result<bool> {
-    if !crate::runtime::runner::tool_execution::quiet_poll_guard_active(session, runtime, config) {
+    if !crate::runtime::runner::tool_execution::background_exec_handoff_active(
+        session, runtime, config,
+    ) {
         return Ok(false);
     }
     if let Some(wait) = runtime.waiting_for_bash.as_ref() {
@@ -1760,14 +1850,27 @@ async fn maybe_suspend_for_background_exec(
         "source": "runtime",
         "exec_session_id": handle,
     });
-    if let Some(owner) = persistence.root_actor_writer() {
-        notice_metadata["run_id"] = serde_json::json!(owner.fence.run_id);
+    let run_id = persistence
+        .root_actor_writer()
+        .map(|owner| owner.fence.run_id.clone())
+        .or_else(|| candidate.host_run_id().map(str::to_owned))
+        .unwrap_or_else(|| waiting_runtime.run_id.clone());
+    if !run_id.is_empty() {
+        notice_metadata["run_id"] = serde_json::json!(run_id);
+    }
+    if let Some(invocation) = job.invocation() {
+        use bamboo_tools::tools::exec_command::{
+            BACKGROUND_COMMAND_INVOCATION_KEY, BACKGROUND_COMMAND_SUMMARY_KEY,
+        };
+        notice_metadata[BACKGROUND_COMMAND_SUMMARY_KEY] = serde_json::json!(invocation.summary);
+        notice_metadata[BACKGROUND_COMMAND_INVOCATION_KEY] = serde_json::json!(invocation);
     }
     notice.metadata = Some(notice_metadata);
     candidate.add_message(notice.clone());
     persistence.save_runtime_session(&mut candidate).await?;
     *session = candidate;
     *runtime = waiting_runtime;
+    job.bind_observation(session.created_at, &run_id).await;
     hook.arrange_bound_exec_self_resume(job, session);
     let _ = event_tx
         .send(AgentEvent::message_appended(&session.id, &notice))
@@ -2563,7 +2666,10 @@ fn spawn_task_evaluation_if_needed(
     Ok(())
 }
 
-fn refresh_auxiliary_models_for_round(state: &mut LoopRunState, config: &AgentLoopConfig) {
+pub(super) fn refresh_auxiliary_models_for_round(
+    state: &mut LoopRunState,
+    config: &AgentLoopConfig,
+) {
     state.auxiliary_models = resolve_auxiliary_models(config);
     state.runtime_state.llm.fast_model_name = state.auxiliary_models.fast_model_name.clone();
     state.runtime_state.llm.background_model_name =
@@ -2606,6 +2712,60 @@ fn commit_assistant_message(
             "provider-native transcript group rejected: {error}"
         )));
     }
+    Ok(())
+}
+
+/// Record failed requests outside the callable tool list at the same durable
+/// boundary as their usable siblings. Preserve any provider-native anchor.
+fn commit_tool_call_checkpoint(
+    session: &mut Session,
+    mut assistant: Message,
+    native_items: &mut Option<Vec<ProviderTranscriptItem>>,
+    rejected: &[&bamboo_domain::ToolCall],
+) -> Result<(), AgentError> {
+    if rejected.is_empty() {
+        return commit_assistant_message(session, assistant, native_items);
+    }
+
+    let mut failures = Vec::with_capacity(rejected.len());
+    let mut notice = Vec::with_capacity(rejected.len());
+    for call in rejected {
+        failures.push(serde_json::json!({
+            "id": call.id, "name": call.function.name, "reason": "invalid_arguments"
+        }));
+        let error =
+            crate::runtime::runner::tool_execution::invalid_arguments_message(&call.function.name);
+        notice.push(format!("{error} (call ID {:?})", call.id));
+    }
+    let mut failure_message = Message::user(notice.join("\n"));
+    failure_message.metadata = Some(serde_json::json!({
+        "invalid_tool_calls": failures, "hidden_from_ui": true,
+        "runtime_kind": bamboo_domain::INVALID_TOOL_CALLS_RUNTIME_KIND
+    }));
+    if assistant.tool_calls.as_ref().is_none_or(Vec::is_empty) {
+        // Messages treats a trailing assistant as prefill. Without callable
+        // results the runtime notice supplies the user turn for the retry.
+        if assistant.content.trim().is_empty() {
+            // Keep the original assistant ID and reasoning. Its normalized
+            // replay also needs content when thinking is disabled or unsigned.
+            assistant.content = "The tool arguments in this response could not be parsed.".into();
+        }
+        commit_assistant_message(session, assistant, native_items)?;
+        session.add_message(failure_message);
+    } else {
+        // Keep usable calls adjacent to their results, including when native
+        // replay replaces their assistant. Commit both messages as one unit.
+        let previous_updated_at = session.updated_at;
+        session.add_message(failure_message);
+        if let Err(error) = commit_assistant_message(session, assistant, native_items) {
+            session.messages.pop();
+            session.updated_at = previous_updated_at;
+            return Err(error);
+        }
+    }
+    // A stored Responses turn still contains the rejected provider call. The
+    // next request must replay the history that this checkpoint actually saved.
+    session.metadata.remove("responses.previous_response_id");
     Ok(())
 }
 
@@ -2685,6 +2845,7 @@ async fn handle_no_tool_calls_with_native(
     cancel_token: &CancellationToken,
     goal_no_progress_limit: bool,
     deferred_usage: Option<&mut Option<TokenUsage>>,
+    final_reply_id: &mut Option<String>,
 ) -> Result<TurnOutcome, AgentError> {
     // The Gold judge reads the recent transcript, so when the goal loop is active
     // the assistant's final turn must be in the session BEFORE the gate runs
@@ -2752,6 +2913,9 @@ async fn handle_no_tool_calls_with_native(
         crate::runtime::counted_loop::TerminalDecision::Stop => {
             if let Some(message) = buffered_candidate.as_ref() {
                 publish_buffered_message(event_tx, message).await;
+            }
+            if !private_delivery {
+                *final_reply_id = Some(answer_id);
             }
             record_no_tool_calls_round_completed(
                 metrics_collector,
@@ -3014,6 +3178,7 @@ async fn handle_no_tool_calls_with_native(
     }
     if !private_delivery {
         record_root_final_message_candidate(session, config, &answer_id);
+        *final_reply_id = Some(answer_id);
     }
     let usage = to_event_token_usage(
         complete_usage.prompt_tokens,
@@ -3139,6 +3304,7 @@ async fn handle_no_tool_calls(
         &CancellationToken::new(),
         false,
         None,
+        &mut None,
     )
     .await
 }
@@ -3248,19 +3414,31 @@ async fn handle_tool_calls_path(
     let reasoning_signature = reasoning
         .as_ref()
         .and_then(|_| stream_output.reasoning_signature.clone());
-    let mut native_items = Some(stream_output.provider_transcript_items.clone());
-    commit_assistant_message(
+    let mut usable = Vec::with_capacity(stream_output.tool_calls.len());
+    let mut rejected = Vec::new();
+    for call in &stream_output.tool_calls {
+        if crate::runtime::runner::tool_execution::streamed_arguments_are_executable(
+            &call.function.arguments,
+        ) {
+            usable.push(call.clone());
+        } else {
+            rejected.push(call);
+        }
+    }
+    let mut native_items = Some(stream_output.provider_transcript_items);
+    commit_tool_call_checkpoint(
         session,
         assistant_with_visible_identity(
             Message::assistant_with_reasoning(
                 stream_output.content,
-                Some(stream_output.tool_calls.clone()),
+                (!usable.is_empty()).then_some(usable),
                 reasoning,
             )
             .with_reasoning_signature(reasoning_signature),
             stream_output.visible_message,
         ),
         &mut native_items,
+        &rejected,
     )?;
 
     // Tool calls are a durable conversation boundary. In particular,
@@ -3307,7 +3485,7 @@ async fn handle_tool_calls_path(
     let tool_execution = tokio::select! {
         biased;
         _ = cancel_token.cancelled() => return Err(AgentError::Cancelled),
-        result = crate::runtime::runner::tool_execution::execute_round_tool_calls(
+        result = crate::runtime::runner::tool_execution::execute_checkpointed_tool_calls(
             crate::runtime::runner::tool_execution::RoundToolExecution {
                 tool_calls: &stream_output.tool_calls,
                 frame,
@@ -3319,21 +3497,15 @@ async fn handle_tool_calls_path(
                 tool_schemas: &tool_schemas,
                 effective_callable_set: &effective_callable_set,
             },
+            rejected.iter().map(|call| call.function.arguments.clone()).collect(),
         ) => result?,
     };
 
     // Track round state for metrics
     let mut awaiting_clarification = false;
     let mut waiting_for_children = false;
-    let mut round_status = MetricsRoundStatus::Success;
-    let mut round_error: Option<String> = None;
-
-    if tool_execution.round_status != MetricsRoundStatus::Success {
-        round_status = tool_execution.round_status;
-    }
-    if let Some(e) = tool_execution.round_error {
-        round_error = Some(e);
-    }
+    let round_status = tool_execution.round_status;
+    let round_error = tool_execution.round_error;
     if tool_execution.awaiting_clarification {
         awaiting_clarification = true;
     }
@@ -3689,10 +3861,11 @@ pub(super) async fn run_pipeline(
     llm: Arc<dyn LLMProvider>,
     tools: Arc<dyn ToolExecutor>,
     cancel_token: &CancellationToken,
-    config: &AgentLoopConfig,
+    config: &mut AgentLoopConfig,
     state: &mut LoopRunState,
 ) -> super::super::Result<bool> {
     state.terminal_usage_after_task = None;
+    state.final_reply_id = None;
     let mut delivery = DeliveryReplies::default();
     let result = boxed_pipeline_inner(
         session,
@@ -3715,10 +3888,10 @@ pub(super) async fn run_pipeline(
     } else {
         result
     };
-    let final_delivery = delivery.private_reply
-        && result.is_ok()
+    let completed = result.is_ok()
         && state.runtime_state.suspension.is_none()
         && !session.metadata.contains_key("runtime.suspend_reason");
+    let final_delivery = delivery.private_reply && completed;
     if let Some(mut reply) = delivery.into_message() {
         session.metadata.remove("responses.previous_response_id");
         if !final_delivery {
@@ -3727,10 +3900,18 @@ pub(super) async fn run_pipeline(
         session.add_message(reply.clone());
         if final_delivery {
             record_root_final_message_candidate(session, config, &reply.id);
+            state.final_reply_id = Some(reply.id.clone());
         }
         // The existing Host save publishes durable history. Until that fence
         // succeeds this reply uses the regular provisional message stream.
         publish_buffered_message(event_tx, &reply).await;
+    }
+
+    // The exact accepted reply can precede other messages added by hooks.
+    // Bind the completion timestamp and cumulative usage before history is saved.
+    let final_reply_id = state.final_reply_id.take();
+    if let Some(reply_id) = final_reply_id.filter(|_| completed && !cancel_token.is_cancelled()) {
+        record_turn_stats(session, &reply_id, &state.runtime_state.round);
     }
 
     // This outer lifecycle fence deliberately catches every return from the
@@ -3751,6 +3932,27 @@ pub(super) async fn run_pipeline(
     result
 }
 
+fn record_turn_stats(session: &mut Session, reply_id: &str, round: &RoundRuntimeState) {
+    let Some(reply) = session.messages.iter_mut().rev().find(|message| {
+        message.id == reply_id
+            && message.role == Role::Assistant
+            && message.phase == Some(bamboo_domain::MessagePhase::FinalAnswer)
+            && !message.content.trim().is_empty()
+    }) else {
+        return;
+    };
+    let metadata = reply.metadata.get_or_insert_with(|| serde_json::json!({}));
+    if let Some(metadata) = metadata.as_object_mut() {
+        metadata.insert(
+            bamboo_domain::FinalReplyTurnStats::METADATA_KEY.to_string(),
+            serde_json::json!(bamboo_domain::FinalReplyTurnStats {
+                completed_at: Utc::now(),
+                total_tokens: run_tokens_used(round),
+            }),
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn boxed_pipeline_inner<'a>(
     session: &'a mut Session,
@@ -3758,7 +3960,7 @@ fn boxed_pipeline_inner<'a>(
     llm: Arc<dyn LLMProvider>,
     tools: Arc<dyn ToolExecutor>,
     cancel_token: &'a CancellationToken,
-    config: &'a AgentLoopConfig,
+    config: &'a mut AgentLoopConfig,
     state: &'a mut LoopRunState,
     delivery: &'a mut DeliveryReplies,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = super::super::Result<bool>> + Send + 'a>> {
@@ -3777,10 +3979,10 @@ fn boxed_pipeline_inner<'a>(
 async fn run_pipeline_inner(
     session: &mut Session,
     event_tx: &mpsc::Sender<AgentEvent>,
-    llm: Arc<dyn LLMProvider>,
+    mut llm: Arc<dyn LLMProvider>,
     tools: Arc<dyn ToolExecutor>,
     cancel_token: &CancellationToken,
-    config: &AgentLoopConfig,
+    config: &mut AgentLoopConfig,
     state: &mut LoopRunState,
     delivery: &mut DeliveryReplies,
 ) -> super::super::Result<bool> {
@@ -3988,6 +4190,9 @@ async fn run_pipeline_inner(
                 cancel_token,
                 state.metrics_collector.as_ref(),
                 &state.execution_id,
+                turn_counter > 0
+                    || config.initial_untrusted_inputs().is_some()
+                    || state.current_inputs.is_some(),
             )
             .await?;
         // Use this boundary's newly admitted inputs, never replayed history or
@@ -4048,7 +4253,13 @@ async fn run_pipeline_inner(
                 &state.runtime_state,
                 config,
             );
-        if quiet_poll_active {
+        if !max_rounds_summary_used
+            && crate::runtime::runner::tool_execution::background_exec_handoff_active(
+                session,
+                &state.runtime_state,
+                config,
+            )
+        {
             if let Some(handle) = tool_policy_guard.quiet_command_for_background() {
                 if maybe_suspend_for_background_exec(
                     session,
@@ -4096,6 +4307,8 @@ async fn run_pipeline_inner(
                 round_count: turn_counter,
             })
             .await;
+
+        super::session_model::refresh(session, state, config, &mut llm).await?;
 
         // --- Metrics: round started ---
         crate::runtime::runner::metrics_lifecycle::record_round_started(
@@ -4226,14 +4439,8 @@ async fn run_pipeline_inner(
                 }
                 None => tool_schemas.as_slice(),
             };
-            let llm_output = match crate::runtime::runner::round_lifecycle::execute_llm_round(
-                session,
-                config,
-                &llm,
-                event_tx,
-                cancel_token,
-                &state.session_id,
-                &state.model_name,
+            let llm_output = match super::session_model::execute(
+                session, state, config, &mut llm, event_tx, cancel_token,
                 request_tools,
                 observation_progress_hint.as_deref(),
                 Some(
@@ -4331,14 +4538,8 @@ async fn run_pipeline_inner(
                                     tools.as_ref(),
                                     session,
                                 );
-                            match crate::runtime::runner::round_lifecycle::execute_llm_round(
-                                session,
-                                config,
-                                &llm,
-                                event_tx,
-                                cancel_token,
-                                &state.session_id,
-                                &state.model_name,
+                            match super::session_model::execute(
+                                session, state, config, &mut llm, event_tx, cancel_token,
                                 &tool_schemas_after_recovery,
                                 observation_progress_hint.as_deref(),
                                 Some(
@@ -4529,6 +4730,7 @@ async fn run_pipeline_inner(
                     publish_buffered_message(event_tx, &message).await;
                     session.add_message(message);
                     record_root_final_message_candidate(session, config, &answer_id);
+                    state.final_reply_id = Some(answer_id);
                 }
                 record_no_tool_calls_round_completed(
                     state.metrics_collector.as_ref(), &round_id, &state.session_id,
@@ -4937,6 +5139,7 @@ async fn run_pipeline_inner(
                         >= MAX_NO_TOOL_CALL_CONTINUATIONS - 1,
                     (delivery.pending() || (ordinary_root && state.task_context.is_some()))
                         .then_some(&mut state.terminal_usage_after_task),
+                    &mut state.final_reply_id,
                 )
                 .await
                 {
@@ -5715,6 +5918,7 @@ async fn orchestration_only_discovery_is_readonly_and_role_scoped() {
         "write_stdin",
         "load_skill",
         "workflow_run",
+        "memory",
         "vendor::Read",
     ]
     .into_iter()
@@ -5772,14 +5976,32 @@ async fn orchestration_only_discovery_is_readonly_and_role_scoped() {
     let discovery = CompleteCapabilityDiscovery::new(&ordinary, &config, &schemas, true)
         .await
         .unwrap();
-    assert!(discovery.commands.is_none());
+    assert!(discovery.commands.is_some());
     assert_eq!(
         discovery
             .catalog
             .iter()
             .map(|entry| entry.execution_name())
             .collect::<Vec<_>>(),
-        ["Read", "SubAgent", "exec_command", "write_stdin"]
+        [
+            "Read",
+            "SubAgent",
+            "exec_command",
+            "write_stdin",
+            "load_skill",
+            "workflow_run",
+            "memory",
+            "vendor::Read"
+        ]
+    );
+    let memory_query =
+        serde_json::from_value(serde_json::json!({"query":"memory","kinds":["tool"],"limit":1}))
+            .unwrap();
+    assert_eq!(
+        discovery.discover_complete_schemas(&memory_query).unwrap()[0]
+            .function
+            .name,
+        "memory"
     );
     let request =
         serde_json::from_value(serde_json::json!({"query":"exec_command","kinds":["tool"]}))
@@ -5832,7 +6054,7 @@ mod tests {
                     .await
                     .unwrap();
             }
-            let config = AgentLoopConfig {
+            let mut config = AgentLoopConfig {
                 storage: Some(storage),
                 persistence: Some(persistence),
                 session_inbox: Some(inbox.clone()),
@@ -5856,7 +6078,7 @@ mod tests {
                 provider.clone(),
                 tools.clone(),
                 &cancel,
-                &config,
+                &mut config,
                 &mut state,
                 &mut super::DeliveryReplies::default(),
             )
@@ -5886,7 +6108,7 @@ mod tests {
                 provider.clone(),
                 tools,
                 &cancel,
-                &config,
+                &mut config,
                 &mut state,
             )
             .await;
@@ -6241,6 +6463,11 @@ mod tests {
 
     #[test]
     fn sticky_skill_a_then_b_keeps_each_complete_definition_and_repeats_b_as_empty() {
+        use bamboo_skills::runtime_metadata::{
+            SKILL_RUNTIME_ACTIVATION_GENERATION_KEY, SKILL_RUNTIME_SELECTED_CATALOG_KEY,
+            SKILL_RUNTIME_SELECTED_SKILL_REVISIONS_KEY,
+        };
+
         fn scoped_skill(
             skill_id: &str,
             display_name: &str,
@@ -6305,12 +6532,15 @@ mod tests {
                 "tools":[serde_json::to_value(schema).unwrap()]
             }))
             .unwrap();
-            session.add_message(sticky_fallback_tool_result(
+            let mut result = sticky_fallback_tool_result(
                 call_id,
                 format!("<loaded_tools>{payload}</loaded_tools>"),
                 true,
                 canonical_new_names,
-            ));
+            );
+            result.metadata.as_mut().unwrap()["instruction_catalog_fingerprint"] =
+                serde_json::json!(super::instruction_discovery_fingerprint(session).unwrap());
+            session.add_message(result);
         }
 
         let skill_a = scoped_skill(
@@ -6328,6 +6558,17 @@ mod tests {
             bamboo_domain::CapabilitySource::User,
         );
         let mut session = Session::new("sticky-skill-delta", "chat-model");
+        session.metadata.extend([
+            (SKILL_RUNTIME_ACTIVATION_GENERATION_KEY.into(), "1".into()),
+            (
+                SKILL_RUNTIME_SELECTED_SKILL_REVISIONS_KEY.into(),
+                r#"{"skill-a":3,"skill-b":5}"#.into(),
+            ),
+            (
+                SKILL_RUNTIME_SELECTED_CATALOG_KEY.into(),
+                r#"[{"id":"skill-a","revision":3},{"id":"skill-b","revision":5}]"#.into(),
+            ),
+        ]);
         append_sticky_definition(
             &mut session,
             "skill-search-a",
@@ -6456,7 +6697,7 @@ mod tests {
             stream_output_with_tool_call(activation_call(
                 "browser-search-a",
                 bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME,
-                r#"{"query":"browser web page navigate screenshot","kinds":["tool"],"limit":3}"#,
+                r#"{"query":"browser","kinds":["tool"],"limit":1}"#,
             )),
             &mut first_chat,
             &AgentLoopConfig::default(),
@@ -7181,7 +7422,7 @@ mod tests {
                         calls: AtomicUsize::new(0),
                         failure,
                     });
-                    let config = AgentLoopConfig {
+                    let mut config = AgentLoopConfig {
                         provider_name: Some("supervisor-loading-test".into()),
                         provider_type: Some("openai".into()),
                         model_name: Some("gpt-5.6".into()),
@@ -7196,7 +7437,7 @@ mod tests {
                         provider.clone(),
                         executor.clone(),
                         &tokio_util::sync::CancellationToken::new(),
-                        &config,
+                        &mut config,
                         &mut state
                     )
                     .await
@@ -7270,7 +7511,7 @@ mod tests {
                 provider.clone(),
                 executor.clone(),
                 &tokio_util::sync::CancellationToken::new(),
-                &delegation_loop_config(),
+                &mut delegation_loop_config(),
                 &mut state,
             )
             .await
@@ -7423,7 +7664,7 @@ mod tests {
         let executor = Arc::new(CodexSearchLoopExecutor {
             calls: AtomicUsize::new(0),
         });
-        let config = AgentLoopConfig {
+        let mut config = AgentLoopConfig {
             disabled_tools: std::collections::BTreeSet::from(["hidden_lookup".to_string()]),
             ..delegation_loop_config()
         };
@@ -7435,7 +7676,7 @@ mod tests {
             provider.clone(),
             executor.clone(),
             &tokio_util::sync::CancellationToken::new(),
-            &config,
+            &mut config,
             &mut state
         )
         .await
@@ -7594,7 +7835,7 @@ mod tests {
         let executor = Arc::new(CodexSearchLoopExecutor {
             calls: AtomicUsize::new(0),
         });
-        let config = AgentLoopConfig {
+        let mut config = AgentLoopConfig {
             disabled_tools: std::collections::BTreeSet::from(["hidden_lookup".to_string()]),
             provider_name: Some("codex-search-test".to_string()),
             provider_type: Some("openai".to_string()),
@@ -7610,7 +7851,7 @@ mod tests {
             provider.clone(),
             executor.clone(),
             &tokio_util::sync::CancellationToken::new(),
-            &config,
+            &mut config,
             &mut state
         )
         .await
@@ -7662,7 +7903,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mid_round_root_tightening_filters_both_discovery_paths() {
+    async fn mid_round_mode_change_preserves_both_discovery_paths() {
         let storage: Arc<dyn Storage> = Arc::new(TestStorage::default());
         let mut running = Session::new("mid-round-discovery", "model");
         let mut durable = running.clone();
@@ -7671,36 +7912,36 @@ mod tests {
             storage: Some(storage.clone()),
             ..Default::default()
         };
-        let tools = vec![
-            loading_test_schema("Read"),
-            loading_test_schema("load_skill"),
-        ];
+        let tools = vec![loading_test_schema("Read"), loading_test_schema("memory")];
 
-        // A provider request was already in flight when the host selected
-        // orchestration-only Root authority on the durable control plane.
+        // A provider request was already in flight when the host selected Ultra.
         durable.set_root_orchestration_only(true).unwrap();
         storage.save_session(&durable).await.unwrap();
 
         let sticky = stream_output_with_tool_call(activation_call(
             "stale-discovery",
             bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME,
-            r#"{"query":"load_skill"}"#,
+            r#"{"query":"memory"}"#,
         ));
         commit_sticky_fallback_discovery_round(sticky, &mut running, &config, &tools)
             .await
             .unwrap();
         assert!(running.root_orchestration_only_enabled());
-        assert!(
-            sticky_result_definition_values(running.messages.last().unwrap())
-                .unwrap()
-                .is_empty()
+        let definitions =
+            sticky_result_definition_values(running.messages.last().unwrap()).unwrap();
+        assert_eq!(
+            definitions
+                .iter()
+                .filter_map(super::sticky_definition_name)
+                .collect::<Vec<_>>(),
+            ["memory"]
         );
 
-        let native = native_client_search_item_for("stale-native", "load_skill");
+        let native = native_client_search_item_for("stale-native", "memory");
         let outputs = build_openai_client_tool_search_outputs(&running, &config, &tools, &[native])
             .await
             .unwrap();
-        assert_eq!(outputs[0].item.payload()["tools"], serde_json::json!([]));
+        assert_eq!(outputs[0].item.payload()["tools"][0]["name"], "memory");
     }
 
     #[tokio::test]
@@ -7828,6 +8069,118 @@ mod tests {
             validated_sticky_fallback_loaded_tool_names(&resumed, &tools),
             vec!["ReadArchive"]
         );
+    }
+
+    #[test]
+    fn scoped_instruction_discovery_requires_the_same_pinned_publication() {
+        use bamboo_skills::runtime_metadata::{
+            SKILL_RUNTIME_ACTIVATION_ERROR_KEY, SKILL_RUNTIME_ACTIVATION_GENERATION_KEY,
+            SKILL_RUNTIME_SELECTED_CATALOG_KEY, SKILL_RUNTIME_SELECTED_SKILL_REVISIONS_KEY,
+        };
+
+        let eligible = loading_test_schema("load_skill");
+        let mut scoped = eligible.clone();
+        scoped.function.parameters = serde_json::json!({
+            "type":"object", "properties":{"skill_id":{"enum":["review-helper"]}}
+        });
+        let definition = serde_json::to_value(&scoped).unwrap();
+        let body = format!(
+            "<loaded_tools>{}</loaded_tools>",
+            serde_json::json!({"tools":[definition.clone()]})
+        );
+        let mode = CapabilityLoadingMode::StickyFallback;
+        let mut session = Session::new("instruction-replay", "chat-model");
+        session.metadata.extend([
+            (SKILL_RUNTIME_ACTIVATION_GENERATION_KEY.into(), "1".into()),
+            (
+                SKILL_RUNTIME_SELECTED_SKILL_REVISIONS_KEY.into(),
+                r#"{"review-helper":7}"#.into(),
+            ),
+            (
+                SKILL_RUNTIME_SELECTED_CATALOG_KEY.into(),
+                r#"[{"id":"review-helper","revision":7}]"#.into(),
+            ),
+        ]);
+        session.add_message(Message::assistant(
+            "",
+            Some(vec![activation_call(
+                "skill-search",
+                bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME,
+                r#"{"query":"review","kinds":["skill"]}"#,
+            )]),
+        ));
+        let result = super::sticky_fallback_tool_result(
+            "skill-search",
+            body.clone(),
+            true,
+            &["load_skill".into()],
+        );
+        let result_id = result.id.clone();
+        session.add_message(result);
+
+        let projection = |session: &Session| {
+            super::projected_sticky_fallback_results(
+                session,
+                std::slice::from_ref(&eligible),
+                &[],
+                mode,
+            )
+        };
+        assert!(validated_sticky_fallback_loaded_tool_names(
+            &session,
+            std::slice::from_ref(&eligible)
+        )
+        .is_empty());
+        assert!(projection(&session)[&result_id].1.contains("unavailable"));
+        assert_eq!(
+            super::sticky_fallback_definition_delta(&session, std::slice::from_ref(&scoped))
+                .unwrap(),
+            [definition.clone()],
+            "unbound historical discovery must permit current rediscovery",
+        );
+
+        let identity = super::instruction_discovery_fingerprint(&session).unwrap();
+        session
+            .messages
+            .last_mut()
+            .unwrap()
+            .metadata
+            .as_mut()
+            .unwrap()["instruction_catalog_fingerprint"] = serde_json::json!(identity);
+        assert_eq!(
+            validated_sticky_fallback_loaded_tool_names(&session, std::slice::from_ref(&eligible)),
+            ["load_skill"],
+        );
+        assert!(projection(&session).is_empty());
+        assert!(
+            super::sticky_fallback_definition_delta(&session, std::slice::from_ref(&scoped))
+                .unwrap()
+                .is_empty()
+        );
+
+        session.metadata.insert(
+            SKILL_RUNTIME_ACTIVATION_ERROR_KEY.into(),
+            "restoration failed".into(),
+        );
+        assert!(validated_sticky_fallback_loaded_tool_names(
+            &session,
+            std::slice::from_ref(&eligible)
+        )
+        .is_empty());
+        assert!(projection(&session)[&result_id].1.contains("unavailable"));
+        session.metadata.remove(SKILL_RUNTIME_ACTIVATION_ERROR_KEY);
+
+        session.metadata.insert(
+            SKILL_RUNTIME_SELECTED_CATALOG_KEY.into(),
+            r#"[{"id":"review-helper","revision":7,"content_digest":"changed"}]"#.into(),
+        );
+        assert!(validated_sticky_fallback_loaded_tool_names(
+            &session,
+            std::slice::from_ref(&eligible)
+        )
+        .is_empty());
+        assert!(projection(&session)[&result_id].1.contains("unavailable"));
+        assert_eq!(session.messages.last().unwrap().content, body);
     }
 
     #[tokio::test]
@@ -8540,6 +8893,92 @@ mod tests {
         assert!(before.messages.is_empty());
         assert_eq!(rejected.provider_transcript, before.provider_transcript);
         assert_eq!(rejected.updated_at, before.updated_at);
+    }
+
+    #[test]
+    fn invalid_tool_notice_survives_native_replay_and_rolls_back_with_a_rejected_group() {
+        let failed = bamboo_domain::ToolCall {
+            id: "broken".into(),
+            tool_type: "function".into(),
+            function: bamboo_domain::FunctionCall {
+                name: "Read".into(),
+                arguments: "{".into(),
+            },
+        };
+        let mut session = Session::new("native-with-failed-call", "model");
+        session.metadata.insert(
+            "responses.previous_response_id".into(),
+            "resp_broken".into(),
+        );
+        let original = Message::assistant("normalized", None);
+        let anchor = original.id.clone();
+        let mut items = Some(vec![native_client_search_item()]);
+        super::commit_tool_call_checkpoint(&mut session, original, &mut items, &[&failed]).unwrap();
+        assert_eq!(session.messages.len(), 2);
+        assert!(!session
+            .metadata
+            .contains_key("responses.previous_response_id"));
+        assert_eq!(session.messages[0].content, "normalized");
+        assert_eq!(session.messages[1].role, bamboo_agent_core::Role::User);
+        assert_eq!(
+            session.messages[1].metadata.as_ref().unwrap()["invalid_tool_calls"][0]["id"],
+            "broken"
+        );
+        assert!(session.messages[1]
+            .content
+            .contains("Invalid JSON arguments for tool 'Read'"));
+        assert_eq!(
+            session.provider_transcript.groups()[0].anchor_message_id(),
+            anchor
+        );
+        assert!(session.messages.iter().all(|m| m.tool_calls.is_none()));
+
+        let mut mixed = Session::new("mixed-native", "model");
+        let assistant = Message::assistant("mixed", Some(vec![single_read_call()]));
+        let anchor = assistant.id.clone();
+        super::commit_tool_call_checkpoint(
+            &mut mixed,
+            assistant,
+            &mut Some(vec![native_client_search_item()]),
+            &[&failed],
+        )
+        .unwrap();
+        assert_eq!(mixed.messages[0].role, bamboo_agent_core::Role::User);
+        assert_eq!(mixed.messages[1].id, anchor);
+        assert_eq!(
+            mixed.provider_transcript.groups()[0].anchor_message_id(),
+            anchor
+        );
+
+        let mut incompatible = Session::new("invalid-native-route", "model");
+        incompatible
+            .metadata
+            .insert("responses.previous_response_id".into(), "resp_prior".into());
+        let boundary = bamboo_domain::provider_transcript_boundary_sha256(
+            Some("anthropic-route"),
+            Some("anthropic"),
+        )
+        .unwrap();
+        incompatible
+            .activate_provider_transcript_route(
+                bamboo_domain::ProviderFamily::Anthropic,
+                bamboo_domain::ProviderProtocol::AnthropicMessages2023_06_01,
+                &boundary,
+            )
+            .unwrap();
+        let before = incompatible.clone();
+        let mut items = Some(vec![native_client_search_item()]);
+        assert!(super::commit_tool_call_checkpoint(
+            &mut incompatible,
+            Message::assistant("original", Some(vec![single_read_call()])),
+            &mut items,
+            &[&failed]
+        )
+        .is_err());
+        assert!(incompatible.messages.is_empty());
+        assert_eq!(incompatible.metadata, before.metadata);
+        assert_eq!(incompatible.provider_transcript, before.provider_transcript);
+        assert_eq!(incompatible.updated_at, before.updated_at);
     }
 
     #[test]
@@ -9636,6 +10075,7 @@ mod tests {
         };
         LoopRunState {
             session_id: session_id.to_string(),
+            final_reply_id: None,
             execution_id: "test-execution".to_string(),
             current_inputs: None,
             model_name: "model".to_string(),
@@ -9668,7 +10108,7 @@ mod tests {
         let tools: Arc<dyn bamboo_agent_core::tools::ToolExecutor> =
             Arc::new(bamboo_tools::BuiltinToolExecutor::new());
 
-        let config = AgentLoopConfig {
+        let mut config = AgentLoopConfig {
             gold_config: Some(crate::runtime::config::GoldConfig {
                 enabled: true,
                 auto_continue_enabled: true,
@@ -9696,10 +10136,17 @@ mod tests {
         let mut state = e2e_loop_state("session-full-e2e");
         let cancel = tokio_util::sync::CancellationToken::new();
 
-        let sent_complete =
-            super::run_pipeline(&mut session, &tx, llm, tools, &cancel, &config, &mut state)
-                .await
-                .expect("pipeline runs to completion");
+        let sent_complete = super::run_pipeline(
+            &mut session,
+            &tx,
+            llm,
+            tools,
+            &cancel,
+            &mut config,
+            &mut state,
+        )
+        .await
+        .expect("pipeline runs to completion");
 
         assert!(sent_complete, "the run emits a terminal Complete");
 
@@ -9832,7 +10279,7 @@ mod tests {
             calls: AtomicUsize::new(0),
             success_on: None,
         });
-        let config = delegation_loop_config();
+        let mut config = delegation_loop_config();
         let cancel = tokio_util::sync::CancellationToken::new();
         for run in 1..=2 {
             let mut state = e2e_loop_state(&session.id);
@@ -9842,7 +10289,7 @@ mod tests {
                 provider.clone(),
                 executor.clone(),
                 &cancel,
-                &config,
+                &mut config,
                 &mut state,
             )
             .await
@@ -9884,7 +10331,7 @@ mod tests {
             calls: AtomicUsize::new(0),
             success_on: Some(2),
         });
-        let config = delegation_loop_config();
+        let mut config = delegation_loop_config();
         let cancel = tokio_util::sync::CancellationToken::new();
         let mut state = e2e_loop_state(&session.id);
         let complete = super::run_pipeline(
@@ -9893,7 +10340,7 @@ mod tests {
             provider.clone(),
             executor.clone(),
             &cancel,
-            &config,
+            &mut config,
             &mut state,
         )
         .await
@@ -9986,7 +10433,7 @@ mod tests {
             }),
             Arc::new(OversizedSubAgentPageExecutor),
             &tokio_util::sync::CancellationToken::new(),
-            &delegation_loop_config(),
+            &mut delegation_loop_config(),
             &mut state,
         )
         .await
@@ -10059,7 +10506,7 @@ mod tests {
             provider.clone(),
             executor.clone(),
             &tokio_util::sync::CancellationToken::new(),
-            &delegation_loop_config(),
+            &mut delegation_loop_config(),
             &mut state,
         )
         .await
@@ -10137,7 +10584,7 @@ mod tests {
                 provider.clone(),
                 executor.clone(),
                 &cancel,
-                &config,
+                &mut config,
                 &mut state,
             )
             .await
@@ -10202,7 +10649,7 @@ mod tests {
             provider.clone(),
             executor.clone(),
             &tokio_util::sync::CancellationToken::new(),
-            &delegation_loop_config(),
+            &mut delegation_loop_config(),
             &mut state,
         )
         .await
@@ -10321,7 +10768,7 @@ mod tests {
         });
         let llm: Arc<dyn LLMProvider> = provider.clone();
         let tools: Arc<dyn bamboo_agent_core::tools::ToolExecutor> = Arc::new(AlwaysOkExecutor);
-        let config = AgentLoopConfig {
+        let mut config = AgentLoopConfig {
             prompt_memory_flags: PromptMemoryFlags {
                 project_prompt_injection: false,
                 relevant_recall: false,
@@ -10339,10 +10786,17 @@ mod tests {
         let mut state = e2e_loop_state("session-max-rounds");
         let cancel = tokio_util::sync::CancellationToken::new();
 
-        let sent_complete =
-            super::run_pipeline(&mut session, &tx, llm, tools, &cancel, &config, &mut state)
-                .await
-                .expect("pipeline runs to completion");
+        let sent_complete = super::run_pipeline(
+            &mut session,
+            &tx,
+            llm,
+            tools,
+            &cancel,
+            &mut config,
+            &mut state,
+        )
+        .await
+        .expect("pipeline runs to completion");
 
         // (a) Distinguishable: session carries the exhaustion reason.
         assert_eq!(
@@ -10791,7 +11245,7 @@ mod tests {
         });
         let llm: Arc<dyn LLMProvider> = provider.clone();
         let tools: Arc<dyn bamboo_agent_core::tools::ToolExecutor> = Arc::new(AlwaysOkExecutor);
-        let config = AgentLoopConfig {
+        let mut config = AgentLoopConfig {
             model_name: Some("model".to_string()),
             run_budget: bamboo_config::RunBudgetConfig {
                 max_rounds: Some(0),
@@ -10802,10 +11256,17 @@ mod tests {
         let mut state = e2e_loop_state("session-zero-max-rounds");
         let cancel = tokio_util::sync::CancellationToken::new();
 
-        let error =
-            super::run_pipeline(&mut session, &tx, llm, tools, &cancel, &config, &mut state)
-                .await
-                .expect_err("a zero round cap must be rejected before execution");
+        let error = super::run_pipeline(
+            &mut session,
+            &tx,
+            llm,
+            tools,
+            &cancel,
+            &mut config,
+            &mut state,
+        )
+        .await
+        .expect_err("a zero round cap must be rejected before execution");
 
         assert!(matches!(error, AgentError::Budget(_)));
         assert_eq!(provider.main_calls.load(Ordering::SeqCst), 0);
@@ -10994,6 +11455,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pipeline_persists_completed_turn_stats_for_each_execution() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = bamboo_storage::SessionStoreV2::new(directory.path().into())
+            .await
+            .unwrap();
+        let session_id = "completed-turn-stats";
+        let mut session = Session::new(session_id, "model");
+        let tool_run: Arc<dyn LLMProvider> = Arc::new(BilledRetryProvider {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let text_run: Arc<dyn LLMProvider> = Arc::new(CanonicalUsageProvider {
+            prompt_tokens: 7,
+            completion_tokens: 2,
+            content: Some("follow-up answer"),
+        });
+
+        for (provider, prompt) in [(tool_run, "Run the tool"), (text_run, "Follow up")] {
+            session.add_message(Message::user(prompt));
+            let (tx, _rx) = tokio::sync::mpsc::channel(64);
+            let mut state = e2e_loop_state(session_id);
+            super::run_pipeline(
+                &mut session,
+                &tx,
+                provider,
+                Arc::new(AlwaysOkExecutor),
+                &tokio_util::sync::CancellationToken::new(),
+                &mut canonical_usage_pipeline_config(),
+                &mut state,
+            )
+            .await
+            .unwrap();
+        }
+
+        storage.save_session(&session).await.unwrap();
+        let saved = storage.load_session(session_id).await.unwrap().unwrap();
+        assert!(saved
+            .messages
+            .iter()
+            .any(|message| message.role == bamboo_domain::Role::Tool));
+        let replies: Vec<_> = saved
+            .messages
+            .iter()
+            .filter_map(|message| Some((message, message.metadata.as_ref()?.get("turn_stats")?)))
+            .collect();
+        assert_eq!(replies.len(), 2);
+        for ((message, stats), (content, tokens)) in replies.into_iter().zip([
+            ("second billed attempt completed", 38),
+            ("follow-up answer", 9),
+        ]) {
+            assert_eq!(message.content, content);
+            assert_eq!(stats["total_tokens"].as_u64(), Some(tokens));
+            let completed_at =
+                chrono::DateTime::parse_from_rfc3339(stats["completed_at"].as_str().unwrap())
+                    .unwrap();
+            assert!(completed_at >= message.created_at);
+        }
+    }
+
+    #[tokio::test]
     async fn pipeline_success_clamps_overflow_and_reconciles_runtime_round_and_session() {
         let session_id = "canonical-success";
         let (_dir, collector, storage) = create_pipeline_metrics().await;
@@ -11025,7 +11545,7 @@ mod tests {
             llm,
             tools,
             &tokio_util::sync::CancellationToken::new(),
-            &canonical_usage_pipeline_config(),
+            &mut canonical_usage_pipeline_config(),
             &mut state,
         )
         .await
@@ -11087,7 +11607,7 @@ mod tests {
             provider.clone(),
             tools,
             &tokio_util::sync::CancellationToken::new(),
-            &config,
+            &mut config,
             &mut state,
         )
         .await
@@ -11218,7 +11738,7 @@ mod tests {
             provider.clone(),
             Arc::new(AlwaysOkExecutor),
             &cancel,
-            &config,
+            &mut config,
             &mut state,
         )
         .await;
@@ -11300,7 +11820,7 @@ mod tests {
             llm,
             tools,
             &tokio_util::sync::CancellationToken::new(),
-            &canonical_usage_pipeline_config(),
+            &mut canonical_usage_pipeline_config(),
             &mut state,
         )
         .await
@@ -11512,7 +12032,7 @@ mod tests {
                 Arc::new(llm),
                 Arc::new(tools),
                 &CancellationToken::new(),
-                &config,
+                &mut config,
                 &mut state,
             )
             .await
@@ -11733,7 +12253,7 @@ mod tests {
                 Arc::new(llm),
                 tools.clone(),
                 &CancellationToken::new(),
-                &config,
+                &mut config,
                 &mut state,
             )
             .await;
@@ -11941,7 +12461,7 @@ mod tests {
                 Arc::new(llm),
                 tools.clone(),
                 &CancellationToken::new(),
-                &config,
+                &mut config,
                 &mut state,
             )
             .await;
@@ -12060,7 +12580,7 @@ mod tests {
             Arc::new(llm),
             tools.clone(),
             &CancellationToken::new(),
-            &config,
+            &mut config,
             &mut state,
         )
         .await;
@@ -12134,7 +12654,7 @@ mod tests {
             llm,
             tools,
             &tokio_util::sync::CancellationToken::new(),
-            &config,
+            &mut config,
             &mut state,
         )
         .await
@@ -12195,7 +12715,7 @@ mod tests {
             llm,
             tools,
             &tokio_util::sync::CancellationToken::new(),
-            &config,
+            &mut config,
             &mut state,
         )
         .await
@@ -12252,7 +12772,7 @@ mod tests {
             Arc::new(FailBeforeUsageProvider),
             tools,
             &tokio_util::sync::CancellationToken::new(),
-            &canonical_usage_pipeline_config(),
+            &mut canonical_usage_pipeline_config(),
             &mut state,
         )
         .await
@@ -12292,7 +12812,7 @@ mod tests {
         });
         let llm: Arc<dyn LLMProvider> = provider.clone();
         let tools: Arc<dyn bamboo_agent_core::tools::ToolExecutor> = Arc::new(AlwaysOkExecutor);
-        let config = AgentLoopConfig {
+        let mut config = AgentLoopConfig {
             prompt_memory_flags: PromptMemoryFlags {
                 project_prompt_injection: false,
                 relevant_recall: false,
@@ -12312,10 +12832,17 @@ mod tests {
         let mut state = e2e_loop_state("session-token-budget");
         let cancel = tokio_util::sync::CancellationToken::new();
 
-        let sent_complete =
-            super::run_pipeline(&mut session, &tx, llm, tools, &cancel, &config, &mut state)
-                .await
-                .expect("pipeline runs to completion");
+        let sent_complete = super::run_pipeline(
+            &mut session,
+            &tx,
+            llm,
+            tools,
+            &cancel,
+            &mut config,
+            &mut state,
+        )
+        .await
+        .expect("pipeline runs to completion");
 
         assert_eq!(
             session
@@ -12386,7 +12913,7 @@ mod tests {
         });
         let llm: Arc<dyn LLMProvider> = provider.clone();
         let tools: Arc<dyn bamboo_agent_core::tools::ToolExecutor> = Arc::new(AlwaysOkExecutor);
-        let config = AgentLoopConfig {
+        let mut config = AgentLoopConfig {
             prompt_memory_flags: PromptMemoryFlags {
                 project_prompt_injection: false,
                 relevant_recall: false,
@@ -12406,9 +12933,17 @@ mod tests {
         let mut state = e2e_loop_state("session-tool-call-budget");
         let cancel = tokio_util::sync::CancellationToken::new();
 
-        let _ = super::run_pipeline(&mut session, &tx, llm, tools, &cancel, &config, &mut state)
-            .await
-            .expect("pipeline runs to completion");
+        let _ = super::run_pipeline(
+            &mut session,
+            &tx,
+            llm,
+            tools,
+            &cancel,
+            &mut config,
+            &mut state,
+        )
+        .await
+        .expect("pipeline runs to completion");
 
         assert_eq!(
             session
@@ -12438,7 +12973,7 @@ mod tests {
         });
         let llm: Arc<dyn LLMProvider> = provider.clone();
         let tools: Arc<dyn bamboo_agent_core::tools::ToolExecutor> = Arc::new(AlwaysOkExecutor);
-        let config = AgentLoopConfig {
+        let mut config = AgentLoopConfig {
             prompt_memory_flags: PromptMemoryFlags {
                 project_prompt_injection: false,
                 relevant_recall: false,
@@ -12458,9 +12993,17 @@ mod tests {
         let mut state = e2e_loop_state("session-subagent-budget");
         let cancel = tokio_util::sync::CancellationToken::new();
 
-        let _ = super::run_pipeline(&mut session, &tx, llm, tools, &cancel, &config, &mut state)
-            .await
-            .expect("pipeline runs to completion");
+        let _ = super::run_pipeline(
+            &mut session,
+            &tx,
+            llm,
+            tools,
+            &cancel,
+            &mut config,
+            &mut state,
+        )
+        .await
+        .expect("pipeline runs to completion");
 
         assert_eq!(
             session
@@ -12490,7 +13033,7 @@ mod tests {
         });
         let llm: Arc<dyn LLMProvider> = provider.clone();
         let tools: Arc<dyn bamboo_agent_core::tools::ToolExecutor> = Arc::new(AlwaysOkExecutor);
-        let config = AgentLoopConfig {
+        let mut config = AgentLoopConfig {
             prompt_memory_flags: PromptMemoryFlags {
                 project_prompt_injection: false,
                 relevant_recall: false,
@@ -12510,9 +13053,17 @@ mod tests {
         let mut state = e2e_loop_state("session-under-budget");
         let cancel = tokio_util::sync::CancellationToken::new();
 
-        let _ = super::run_pipeline(&mut session, &tx, llm, tools, &cancel, &config, &mut state)
-            .await
-            .expect("pipeline runs to completion");
+        let _ = super::run_pipeline(
+            &mut session,
+            &tx,
+            llm,
+            tools,
+            &cancel,
+            &mut config,
+            &mut state,
+        )
+        .await
+        .expect("pipeline runs to completion");
 
         assert_eq!(
             session
@@ -12754,7 +13305,7 @@ mod tests {
         });
         let llm: Arc<dyn LLMProvider> = provider.clone();
         let tools: Arc<dyn bamboo_agent_core::tools::ToolExecutor> = Arc::new(AlwaysOkExecutor);
-        let tripping_config = AgentLoopConfig {
+        let mut tripping_config = AgentLoopConfig {
             prompt_memory_flags: flags,
             model_name: Some("model".to_string()),
             run_budget: bamboo_config::RunBudgetConfig {
@@ -12773,7 +13324,7 @@ mod tests {
             llm,
             tools.clone(),
             &cancel,
-            &tripping_config,
+            &mut tripping_config,
             &mut state,
         )
         .await
@@ -12796,7 +13347,7 @@ mod tests {
             main_calls: std::sync::atomic::AtomicUsize::new(0),
         });
         let llm2: Arc<dyn LLMProvider> = provider2.clone();
-        let unlimited_config = AgentLoopConfig {
+        let mut unlimited_config = AgentLoopConfig {
             prompt_memory_flags: flags,
             model_name: Some("model".to_string()),
             run_budget: bamboo_config::RunBudgetConfig {
@@ -12812,7 +13363,7 @@ mod tests {
             llm2,
             tools,
             &cancel,
-            &unlimited_config,
+            &mut unlimited_config,
             &mut state2,
         )
         .await
@@ -13093,7 +13644,7 @@ mod tests {
             .await
             .unwrap();
 
-        let config = AgentLoopConfig {
+        let mut config = AgentLoopConfig {
             storage: Some(storage),
             persistence: Some(persistence),
             session_inbox: Some(inbox),
@@ -13122,7 +13673,7 @@ mod tests {
             Arc::new(ContextProbeProvider::default()),
             Arc::new(AlwaysOkExecutor),
             &cancel,
-            &config,
+            &mut config,
             &mut state,
         )
         .await
@@ -13193,7 +13744,7 @@ mod tests {
         session.add_message(Message::system("base prompt"));
         session.add_message(Message::user("run the cancellation fixture"));
         session.set_project_id_meta(project_id.to_string());
-        let config = AgentLoopConfig {
+        let mut config = AgentLoopConfig {
             project_context_resolver: Some(Arc::new(ProjectContextResolver::new(source.clone()))),
             app_data_dir: Some(directory.path().to_path_buf()),
             prompt_memory_flags: crate::runtime::config::PromptMemoryFlags {
@@ -13219,7 +13770,7 @@ mod tests {
             provider.clone(),
             Arc::new(AlwaysOkExecutor),
             &cancel,
-            &config,
+            &mut config,
             &mut state,
         )
         .await
@@ -13527,6 +14078,7 @@ mod tests {
 
         let mut state = super::super::startup::LoopRunState {
             session_id: "session-task-eval".to_string(),
+            final_reply_id: None,
             execution_id: "task-eval-execution".to_string(),
             current_inputs: None,
             model_name: "model".to_string(),
@@ -13827,7 +14379,7 @@ mod tests {
             Arc::new(FastChildWaitProvider),
             Arc::new(FastChildWaitExecutor(storage.clone())),
             &CancellationToken::new(),
-            &config,
+            &mut config,
             &mut state,
         )
         .await
@@ -13855,7 +14407,7 @@ mod tests {
             Arc::new(ChildOutcomeConsumerProvider(outcome_seen.clone())),
             Arc::new(FastChildWaitExecutor(storage)),
             &CancellationToken::new(),
-            &config,
+            &mut config,
             &mut state,
         )
         .await
@@ -14088,6 +14640,7 @@ mod tests {
             wait_for: super::ChildWaitPolicy::All,
             registered_at: chrono::Utc::now() - chrono::Duration::minutes(5),
             timeout_at: None,
+            provisional_deliveries: Default::default(),
             registered_by_tool_call_id: None,
         };
         runtime_state.waiting_for_children = Some(wait.clone());
@@ -14293,7 +14846,7 @@ mod tests {
                 provider.clone(),
                 tools.clone(),
                 &CancellationToken::new(),
-                &config,
+                &mut config,
                 &mut state,
             )
             .await
@@ -14401,7 +14954,7 @@ mod tests {
                 provider.clone(),
                 Arc::new(PartialChildWorkExecutor::default()),
                 &CancellationToken::new(),
-                &config,
+                &mut config,
                 &mut state,
             )
             .await
@@ -14486,6 +15039,7 @@ mod tests {
                         Some(registered_at + chrono::Duration::minutes(10))
                     }
                 },
+                provisional_deliveries: Default::default(),
                 registered_by_tool_call_id: tagged.then(|| "original-subagent-call".into()),
             };
             let mut durable_runtime = AgentRuntimeState::new("original-parent-run");
@@ -14979,6 +15533,87 @@ mod tests {
             input_tokens: 0,
             provider_transcript_items: Vec::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn cancel_interrupts_checkpointed_failure_on_a_full_event_channel() {
+        let started = Arc::new(AtomicBool::new(false));
+        let tools: Arc<dyn ToolExecutor> = Arc::new(CancelProbeToolExecutor {
+            block: false,
+            started: started.clone(),
+        });
+        let (event_tx, _event_rx) = mpsc::channel(1);
+        event_tx
+            .try_send(AgentEvent::Token {
+                content: "queued".into(),
+            })
+            .unwrap();
+        let llm: Arc<dyn LLMProvider> = Arc::new(StubProvider);
+        let config = AgentLoopConfig {
+            max_tool_calls_per_round: 1,
+            ..Default::default()
+        };
+        let frame = RoundFrame {
+            vision_support: true,
+            session_id: "cancel-rejected",
+            round_id: "round",
+            turn: 0,
+            debug_enabled: false,
+            event_tx: &event_tx,
+            metrics_collector: None,
+            config: &config,
+            llm: &llm,
+            tools: &tools,
+        };
+        let mut malformed = single_read_call();
+        malformed.id = "broken".into();
+        malformed.function.arguments = "{".into();
+        let mut output = stream_output_with_tool_call(malformed);
+        output.tool_calls.push(single_read_call());
+        let mut session = Session::new("cancel-rejected", "model");
+        let mut state = AgentRuntimeState::new(&session.id);
+        let mut policy = crate::runtime::runner::tool_execution::ToolPolicyGuard::default();
+        let auxiliary = crate::runtime::config::AuxiliaryModelConfig::default();
+        let mut task = None;
+        let cancel = CancellationToken::new();
+        let dispatch = super::RoundToolDispatch {
+            mode: CapabilityLoadingMode::LegacyFullCatalog,
+            catalog: tools.list_tools(),
+            fallback_discovery: false,
+            selection: Default::default(),
+        };
+        {
+            let pending = handle_tool_calls_path(
+                &frame,
+                output,
+                MetricsTokenUsage {
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    total_tokens: 0,
+                },
+                &mut session,
+                &mut state,
+                &mut policy,
+                &auxiliary,
+                "model",
+                &mut task,
+                &cancel,
+                false,
+                &dispatch,
+            );
+            tokio::pin!(pending);
+            assert!(futures::poll!(&mut pending).is_pending());
+            cancel.cancel();
+            let result = tokio::time::timeout(Duration::from_secs(2), pending)
+                .await
+                .unwrap();
+            assert!(matches!(result, Err(AgentError::Cancelled)));
+        }
+        assert_eq!(
+            session.messages[0].metadata.as_ref().unwrap()["invalid_tool_calls"][0]["id"],
+            "broken"
+        );
+        assert!(!started.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
@@ -15803,7 +16438,7 @@ mod tests {
                 .to_string();
             let current = Arc::new(Mutex::new(original.clone()));
             let current_for_resolver = current.clone();
-            let config = AgentLoopConfig {
+            let mut config = AgentLoopConfig {
                 model_name: Some("main-model".into()),
                 system_prompt: Some("synthetic system".into()),
                 gold_config: Some(GoldConfig {
@@ -15990,7 +16625,7 @@ mod tests {
                 main,
                 Arc::new(AlwaysOkExecutor),
                 &CancellationToken::new(),
-                &config,
+                &mut config,
                 &mut state,
             )
             .await;
@@ -16110,7 +16745,7 @@ mod tests {
             Arc::new(StubProvider),
             Arc::new(AlwaysOkExecutor),
             &CancellationToken::new(),
-            &config,
+            &mut config,
             &mut state,
         )
         .await;
@@ -16143,7 +16778,7 @@ mod tests {
             }),
             Arc::new(AlwaysOkExecutor),
             &CancellationToken::new(),
-            &config,
+            &mut config,
             &mut state,
         )
         .await;
@@ -16787,7 +17422,7 @@ mod tests {
             second_round: SecondRoundBehavior::BlockForever,
         });
         let tools: Arc<dyn bamboo_agent_core::tools::ToolExecutor> = Arc::new(AlwaysOkExecutor);
-        let config = eval_abort_config();
+        let mut config = eval_abort_config();
         let mut session = Session::new("session-eval-cancel", "model");
         let mut state = e2e_loop_state("session-eval-cancel");
         let (tx, _rx) = tokio::sync::mpsc::channel(64);
@@ -16808,7 +17443,15 @@ mod tests {
 
         let result = tokio::time::timeout(
             Duration::from_secs(5),
-            super::run_pipeline(&mut session, &tx, llm, tools, &cancel, &config, &mut state),
+            super::run_pipeline(
+                &mut session,
+                &tx,
+                llm,
+                tools,
+                &cancel,
+                &mut config,
+                &mut state,
+            ),
         )
         .await
         .expect("run_pipeline did not return within 5s after cancel");
@@ -16862,7 +17505,7 @@ mod tests {
             second_round: SecondRoundBehavior::TerminalError,
         });
         let tools: Arc<dyn bamboo_agent_core::tools::ToolExecutor> = Arc::new(AlwaysOkExecutor);
-        let config = eval_abort_config();
+        let mut config = eval_abort_config();
         let mut session = Session::new("session-eval-terminal", "model");
         let mut state = e2e_loop_state("session-eval-terminal");
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
@@ -16871,7 +17514,15 @@ mod tests {
 
         let result = tokio::time::timeout(
             Duration::from_secs(5),
-            super::run_pipeline(&mut session, &tx, llm, tools, &cancel, &config, &mut state),
+            super::run_pipeline(
+                &mut session,
+                &tx,
+                llm,
+                tools,
+                &cancel,
+                &mut config,
+                &mut state,
+            ),
         )
         .await
         .expect("run_pipeline did not return within 5s");
@@ -17321,7 +17972,7 @@ mod tests {
             ),
             Some(5000)
         );
-        let config = crate::runtime::config::AgentLoopConfig {
+        let mut config = crate::runtime::config::AgentLoopConfig {
             gold_config: Some(crate::runtime::config::GoldConfig {
                 enabled: true,
                 auto_continue_enabled: true,
@@ -17347,7 +17998,7 @@ mod tests {
                 Arc::new(StubProvider),
                 Arc::new(AlwaysOkExecutor),
                 &cancel,
-                &config,
+                &mut config,
                 &mut state,
             ),
         )
@@ -17459,7 +18110,7 @@ mod tests {
             session.add_message(Message::user("View the image"));
             let mut state = e2e_loop_state(&session.id);
             state.model_name = "actual-model".into();
-            let config = AgentLoopConfig {
+            let mut config = AgentLoopConfig {
                 model_name: Some("actual-model".into()),
                 image_fallback: (support == Some(true)).then_some(crate::ImageFallbackConfig {
                     mode: crate::ImageFallbackMode::Error,
@@ -17482,7 +18133,7 @@ mod tests {
                 provider.clone(),
                 tools,
                 &tokio_util::sync::CancellationToken::new(),
-                &config,
+                &mut config,
                 &mut state
             )
             .await
@@ -17597,7 +18248,7 @@ mod tests {
             let vision: Arc<dyn LLMProvider> = Arc::new(AuxiliaryVisionMock(vision_calls.clone()));
             let target_resolutions = Arc::new(AtomicUsize::new(0));
             let resolutions = target_resolutions.clone();
-            let config = AgentLoopConfig {
+            let mut config = AgentLoopConfig {
                 model_name: Some("actual-model".into()),
                 attachment_reader: Some(store.clone()),
                 // An enabled legacy hook cannot eagerly describe uploads.
@@ -17637,7 +18288,7 @@ mod tests {
                 provider.clone(),
                 Arc::new(bamboo_tools::BuiltinToolExecutor::new()),
                 &tokio_util::sync::CancellationToken::new(),
-                &config,
+                &mut config,
                 &mut state,
             )
             .await
@@ -17746,7 +18397,7 @@ mod tests {
         session.add_message(Message::user("View the image"));
         let mut state = e2e_loop_state(&session.id);
         state.model_name = "actual-model".into();
-        let config = AgentLoopConfig {
+        let mut config = AgentLoopConfig {
             model_name: Some("actual-model".into()),
             vision_model_resolver: Some(Arc::new(move || {
                 let provider = vision.clone();
@@ -17767,7 +18418,7 @@ mod tests {
             main.clone(),
             Arc::new(bamboo_tools::BuiltinToolExecutor::new()),
             &cancel,
-            &config,
+            &mut config,
             &mut state,
         );
         let (result, ()) = tokio::join!(work, async {
@@ -17898,7 +18549,7 @@ mod tests {
                 fast_a.queue_requires_current_route(),
                 "a managed Host route must be marked"
             );
-            let config = AgentLoopConfig {
+            let mut config = AgentLoopConfig {
                 model_name: Some("main-model".into()),
                 system_prompt: Some("synthetic system".into()),
                 gold_config: Some(GoldConfig {
@@ -18025,7 +18676,7 @@ mod tests {
                 main,
                 Arc::new(AlwaysOkExecutor),
                 &CancellationToken::new(),
-                &config,
+                &mut config,
                 &mut state,
             )
             .await
@@ -18214,7 +18865,7 @@ mod tests {
                 resolver_markers.lock().unwrap().push(guard.clone());
                 guard
             });
-        let config = AgentLoopConfig {
+        let mut config = AgentLoopConfig {
             model_name: Some("main-model".into()),
             system_prompt: Some("synthetic system".into()),
             gold_config: Some(GoldConfig {
@@ -18292,7 +18943,7 @@ mod tests {
             main,
             Arc::new(AlwaysOkExecutor),
             &CancellationToken::new(),
-            &config,
+            &mut config,
             &mut state,
         )
         .await
@@ -18335,6 +18986,10 @@ mod tests {
 #[cfg(test)]
 #[path = "pipeline_final_evidence_tests.rs"]
 mod final_evidence_tests;
+
+#[cfg(test)]
+#[path = "pipeline_invalid_tool_input_tests.rs"]
+mod invalid_tool_input_tests;
 
 #[cfg(test)]
 #[path = "pipeline_model_routing_tests.rs"]

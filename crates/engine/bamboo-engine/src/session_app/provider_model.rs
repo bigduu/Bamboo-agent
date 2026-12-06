@@ -1,5 +1,17 @@
 use bamboo_domain::{ProviderModelRef, Session};
 
+/// Scheduled targets and native Work assignments are bound at admission.
+pub fn supports_live_model_selection(session: &Session) -> bool {
+    session
+        .metadata
+        .get("runtime.kind")
+        .is_none_or(|kind| kind != "external")
+        && !session.metadata.contains_key("created_by_schedule_id")
+        && !session
+            .metadata
+            .contains_key(crate::ticket_runtime::TICKET_DISPATCH_KEY)
+}
+
 pub(crate) fn normalize_model_name(raw: Option<&str>) -> Option<String> {
     raw.map(str::trim)
         .filter(|value| !value.is_empty() && *value != "unknown")

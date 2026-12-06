@@ -2,6 +2,9 @@
 //! Only the provider is simulated; native Tokio fixtures never select a Worker.
 //! Explicit Ultra + a normally selected deny-all profile opts in; no manual claim.
 #![cfg(unix)]
+#[path = "support/listener_discovery.rs"]
+mod listener_discovery;
+
 use actix_web::{web, App, HttpResponse, HttpServer};
 use bamboo_agent_core::storage::Storage;
 use bamboo_domain::{
@@ -9,8 +12,10 @@ use bamboo_domain::{
     ActorSnapshotPrincipal, DISCOVERY_CONTROL_FALLBACK_TOOL_NAME,
 };
 use bamboo_storage::SessionStoreV2;
+use listener_discovery::ListenerDiscovery;
 use serde_json::{json, Value};
 use std::{
+    net::SocketAddr,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -1320,7 +1325,7 @@ async fn fixture_sessions_poll_exhausts_http_request_timeout() {
 }
 
 fn start(data: &Path, port: u16) -> Host {
-    start_with_static_dir(data, port, None)
+    start_with_static_dir(data, port, None).0
 }
 
 fn fixture_host_log_tail(data: &Path) -> String {
@@ -1353,7 +1358,7 @@ fn fixture_host_log_tail_is_bounded_and_preserves_latest_diagnostic() {
     assert!(tail.ends_with("fixture-owned startup failure\n"));
 }
 
-fn start_with_static_dir(data: &Path, port: u16, static_dir: Option<&Path>) -> Host {
+fn start_with_static_dir(data: &Path, port: u16, static_dir: Option<&Path>) -> (Host, u64) {
     let mut log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -1366,32 +1371,101 @@ fn start_with_static_dir(data: &Path, port: u16, static_dir: Option<&Path>) -> H
         chrono::Utc::now()
     )
     .unwrap();
+    let log_start = log.metadata().unwrap().len();
     let mut command = Command::new(env!("CARGO_BIN_EXE_bamboo"));
     if let Some(static_dir) = static_dir {
         command.arg("serve").arg("--static-dir").arg(static_dir);
     } else {
         command.arg("serve");
     }
-    Host(
-        command
-            .args([
-                "--bind",
-                "127.0.0.1",
-                "--port",
-                &port.to_string(),
-                "--data-dir",
-            ])
-            .arg(data)
-            .current_dir(data)
-            .env("HOME", data.join("home"))
-            .env("BAMBOO_JIANDU_DATA_DIR", data.join("jiandu"))
-            .env("RUST_LOG", "warn")
-            .stdout(Stdio::from(log.try_clone().unwrap()))
-            .stderr(Stdio::from(log))
-            .spawn()
-            .unwrap(),
-        None,
+    let child = command
+        .args([
+            "--bind",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+            "--data-dir",
+        ])
+        .arg(data)
+        .current_dir(data)
+        .env("HOME", data.join("home"))
+        .env("BAMBOO_JIANDU_DATA_DIR", data.join("jiandu"))
+        .env(
+            "RUST_LOG",
+            if port == 0 {
+                "warn,bamboo_server::server::entrypoints=info"
+            } else {
+                "warn"
+            },
+        )
+        .stdout(Stdio::from(log.try_clone().unwrap()))
+        .stderr(Stdio::from(log))
+        .spawn()
+        .unwrap();
+    (Host(child, None), log_start)
+}
+
+async fn start_initial_host(data: &Path, client: &reqwest::Client) -> (Host, SocketAddr) {
+    let log = data.join("host.log");
+    let (mut host, log_start) = start_with_static_dir(data, 0, None);
+    let mut discovery = ListenerDiscovery::new(log_start);
+    let address = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Some(status) = host.0.try_wait().unwrap() {
+                panic!(
+                    "Host exited before health ({status}): {}",
+                    fixture_host_log_tail(data)
+                );
+            }
+            if let Some(address) = discovery.read(&log).expect("read current Host listener") {
+                if client
+                    .get(format!("http://{address}/api/v1/health"))
+                    .send()
+                    .await
+                    .is_ok_and(|response| response.status().is_success())
+                {
+                    assert!(
+                        host.0.try_wait().unwrap().is_none(),
+                        "Host exited during health: {}",
+                        fixture_host_log_tail(data)
+                    );
+                    break address;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "Host startup health timeout: {}",
+            fixture_host_log_tail(data)
+        )
+    });
+    (host, address)
+}
+
+#[actix_web::test]
+async fn initial_zero_tool_host_ignores_an_older_healthy_listener() {
+    let _admission = FIXTURE_LISTENER_ADMISSION.lock().await;
+    let previous = tempfile::tempdir().unwrap();
+    let current = tempfile::tempdir().unwrap();
+    let client = fixture_http_client();
+    let (_previous_host, previous_address) = start_initial_host(previous.path(), &client).await;
+    // The old endpoint can still return healthy while the new Host starts.
+    std::fs::write(
+        current.path().join("host.log"),
+        format!("Unified server running on http://{previous_address}\n"),
     )
+    .unwrap();
+    let (_current_host, address) = start_initial_host(current.path(), &client).await;
+    assert_ne!(address, previous_address);
+    assert_eq!(
+        std::net::TcpListener::bind(address)
+            .expect_err("the current Host owns its listener")
+            .kind(),
+        std::io::ErrorKind::AddrInUse
+    );
 }
 async fn fixture(
     ultra: bool,
@@ -1481,39 +1555,9 @@ async fn fixture_with_followups(
     let handle = running.handle();
     actix_web::rt::spawn(running);
     std::fs::write(data.join("config.json"),serde_json::to_vec(&json!({"provider":"openai","features":{"provider_model_ref":true},"providers":{"openai":{"api_key":"fixture","base_url":provider_url,"model":"plain-root","runtime_models":["plain-root","plain-child"]}},"defaults":{"chat":{"provider":"openai","model":"plain-root"}},"subagents":{"runtime":"actor","executor":"bamboo_runtime","worker_bin":env!("CARGO_BIN_EXE_bamboo"),"worker_args":["subagent-worker"],"max_concurrent":1}})).unwrap()).unwrap();
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let mut host = start(&data, port);
-    let base = format!("http://127.0.0.1:{port}/api/v1");
     let client = fixture_http_client();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            assert!(
-                host.0.try_wait().unwrap().is_none(),
-                "Host exited: {}",
-                std::fs::read_to_string(data.join("host.log")).unwrap()
-            );
-            if client
-                .get(format!("{base}/health"))
-                .send()
-                .await
-                .is_ok_and(|response| response.status().is_success())
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| {
-        panic!(
-            "Host startup health timeout: {}",
-            fixture_host_log_tail(&data)
-        )
-    });
+    let (mut host, address) = start_initial_host(&data, &client).await;
+    let base = format!("http://{address}/api/v1");
     drop(listener_admission);
     let response = client.post(format!("{base}/chat")).json(&json!({"session_id":"plain-root","message":"Delegate one plain answer","model":"plain-root","provider":"openai","model_ref":{"provider":"openai","model":"plain-root"},"thinking_mode":if ultra {"ultra"} else {"standard"},"permission_mode":"bypass","workspace_path":workspace,"project_id":project.id})).send().await.unwrap();
     assert!(
@@ -1521,14 +1565,6 @@ async fn fixture_with_followups(
         "chat: {}",
         response.text().await.unwrap()
     );
-    assert!(client
-        .post(format!("{base}/execute/plain-root"))
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap()
-        .status()
-        .is_success());
     if two.is_some() {
         let created = root_tool_result(&probe, &client, &base, "subagent-create").await;
         assert_eq!(created["status"], "running_in_background");
@@ -1683,7 +1719,7 @@ async fn fixture_with_followups(
         probe.release.store(false, Ordering::SeqCst);
         let delay = (deadline - chrono::Utc::now()).to_std().unwrap_or_default();
         tokio::time::sleep(delay + Duration::from_millis(10)).await;
-        host = start(&data, port);
+        host = start(&data, address.port());
         tokio::time::timeout(Duration::from_secs(30), async {
             while !client
                 .get(format!("{base}/health"))
@@ -2134,7 +2170,8 @@ async fn fixture_with_followups(
         assert!(tail[1].content.contains("owned-marker.txt"));
         assert_eq!(tail[2].content, "FENCED_PLAIN_REPLY");
         assert!(tail.iter().all(|m| m.reasoning.is_none()));
-        assert!(tail[0].metadata.is_none() && tail[2].metadata.is_none());
+        assert!(tail[0].metadata.is_none());
+        assert!(tail[2].has_only_final_reply_turn_stats());
         let lifecycle = tail[1].metadata.as_ref().unwrap();
         assert!(lifecycle["elapsed_ms"].as_u64().is_some());
         assert_eq!(
@@ -2569,8 +2606,8 @@ const ROOT_CATALOG_TASKS: [&str; 3] = [
     "Report the first Ultra catalog check.",
     "Report the same Ultra Root catalog again.",
 ];
-const ROOT_CATALOG_TITLE_SYSTEM: &str = "Generate a 3-7 word title summarising this conversation. Output the title text only - no quotes, no trailing punctuation, no preamble.";
 
+#[derive(Default)]
 struct RootCatalogProbe {
     requests: Mutex<Vec<Value>>,
     titles: Mutex<Vec<usize>>,
@@ -2592,24 +2629,33 @@ async fn root_catalog_provider(
         })
         .and_then(|message| message["content"].as_str());
     let title_task = body["messages"].as_array().and_then(|messages| {
-        (messages.len() == 2
-            && messages[0]["role"] == "system"
-            && messages[0]["content"] == ROOT_CATALOG_TITLE_SYSTEM
-            && messages[1]["role"] == "user"
-            && body["tools"].as_array().is_some_and(Vec::is_empty))
-        .then(|| {
-            ROOT_CATALOG_TASKS[..2]
+        let [system, user] = messages.as_slice() else {
+            return None;
+        };
+        if system["role"] != "system"
+            || user["role"] != "user"
+            || !body["tools"].as_array().is_some_and(Vec::is_empty)
+        {
+            return None;
+        }
+        let evidence: Value = serde_json::from_str(user["content"].as_str()?).ok()?;
+        let excerpts = evidence["conversation_excerpts"].as_array()?;
+        let title_prompt = bamboo_engine::title_gen::build_title_messages("");
+        if system["content"] != title_prompt[0].content.as_str() {
+            return None;
+        }
+        ROOT_CATALOG_TASKS[..2].iter().position(|task| {
+            excerpts
                 .iter()
-                .position(|task| messages[1]["content"].as_str() == Some(*task))
+                .any(|excerpt| excerpt["role"] == "user" && excerpt["text"] == *task)
         })
-        .flatten()
     });
     let reply = if let Some(ordinal) = title_task {
         let mut titles = probe.titles.lock().unwrap();
         assert!(!titles.contains(&ordinal), "duplicate Root title request");
         titles.push(ordinal);
         assert!(titles.len() <= 2, "more than two Root title requests");
-        "Root Catalog Test"
+        r#"{"title":"Root Catalog Test"}"#
     } else if let Some(ordinal) = ROOT_CATALOG_TASKS
         .iter()
         .position(|task| last_user == Some(*task))
@@ -2692,6 +2738,52 @@ async fn root_catalog_provider(
         .body(format!("data: {event}\n\ndata: [DONE]\n\n"))
 }
 
+#[actix_web::test]
+async fn root_catalog_probe_counts_structured_titles_separately() {
+    let probe = web::Data::new(RootCatalogProbe::default());
+    let standard = json!({"conversation_excerpts": [
+        {"role": "user", "text": ROOT_CATALOG_TASKS[0]}
+    ]});
+    let ultra = json!({"conversation_excerpts": [
+        {"role": "user", "text": ROOT_CATALOG_TASKS[1]},
+        {"role": "assistant", "text": ROOT_CATALOG_REPLIES[1]},
+        {"role": "user", "text": ROOT_CATALOG_TASKS[2]}
+    ]});
+    let auxiliary = json!({
+        "model": "catalog-root",
+        "tools": [],
+        "messages": [
+            {"role": "system", "content": "Review auxiliary run context."},
+            {"role": "user", "content": standard.to_string()}
+        ]
+    });
+    for _ in 0..4 {
+        let response = root_catalog_provider(web::Json(auxiliary.clone()), probe.clone()).await;
+        assert!(response.status().is_success());
+    }
+    for evidence in [ultra, standard] {
+        let messages = bamboo_engine::title_gen::build_title_messages(&evidence.to_string())
+            .into_iter()
+            .map(|message| json!({"role": message.role, "content": message.content}))
+            .collect::<Vec<_>>();
+        let request = json!({"model": "catalog-root", "tools": [], "messages": messages});
+        let response = root_catalog_provider(web::Json(request), probe.clone()).await;
+        let body = actix_web::body::to_bytes(response.into_body())
+            .await
+            .unwrap();
+        let frame = std::str::from_utf8(&body).unwrap().lines().next().unwrap();
+        let event: Value = serde_json::from_str(frame.strip_prefix("data: ").unwrap()).unwrap();
+        let reply = event["choices"][0]["delta"]["content"].as_str().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(reply).unwrap(),
+            json!({"title": "Root Catalog Test"})
+        );
+    }
+    assert_eq!(*probe.titles.lock().unwrap(), [1, 0]);
+    assert_eq!(probe.auxiliary.lock().unwrap().len(), 4);
+    assert!(probe.requests.lock().unwrap().is_empty());
+}
+
 async fn root_catalog_turn(
     client: &reqwest::Client,
     base: &str,
@@ -2715,17 +2807,6 @@ async fn root_catalog_turn(
         chat.text().await.unwrap()
     );
     let store = SessionStoreV2::new(data.to_path_buf()).await.unwrap();
-    let execute = client
-        .post(format!("{base}/execute/{session_id}"))
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap();
-    assert!(
-        execute.status().is_success(),
-        "catalog execute: {}",
-        execute.text().await.unwrap()
-    );
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             assert!(host.0.try_wait().unwrap().is_none(), "actual Host exited");
@@ -2801,11 +2882,7 @@ async fn root_catalog_fixture() {
     let project = projects
         .create_with_project_path("root-catalog", None, workspace.to_string_lossy(), vec![])
         .unwrap();
-    let probe = web::Data::new(RootCatalogProbe {
-        requests: Mutex::new(Vec::new()),
-        titles: Mutex::new(Vec::new()),
-        auxiliary: Mutex::new(Vec::new()),
-    });
+    let probe = web::Data::new(RootCatalogProbe::default());
     let provider_probe = probe.clone();
     let server = HttpServer::new(move || {
         App::new()
@@ -3588,7 +3665,7 @@ async fn message_only_fixture(
     if let Some(browser) = &mut browser {
         browser.host_log = Some(data.join("host.log"));
     }
-    let mut host = start_with_static_dir(
+    let (mut host, _) = start_with_static_dir(
         &data,
         port,
         browser.as_ref().map(|b| b.static_dir.as_path()),
@@ -3633,14 +3710,6 @@ async fn message_only_fixture(
         "chat: {}",
         chat.text().await.unwrap()
     );
-    assert!(client
-        .post(format!("{base}/execute/plain-root"))
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap()
-        .status()
-        .is_success());
     let store = SessionStoreV2::new(data.clone()).await.unwrap();
     let parent = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
@@ -4008,7 +4077,7 @@ async fn message_only_fixture(
         );
     }
     if let Some(browser) = &browser {
-        let mut restarted = start_with_static_dir(&data, port, Some(&browser.static_dir));
+        let (mut restarted, _) = start_with_static_dir(&data, port, Some(&browser.static_dir));
         restarted.record_cleanup(
             "restarted_host",
             Some(browser.info.with_extension("cleanup.jsonl")),

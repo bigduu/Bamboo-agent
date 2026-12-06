@@ -405,12 +405,20 @@ fn actual_provider_and_mcp_publications_preserve_unrelated_receipts() {
                 json!(applied_at)
             );
         }
+        assert_eq!(consumer(&defaults, "connect-manager")["state"], "in_sync");
         for id in [
-            "connect-manager",
             "agent-loop-defaults",
             "live-tool-filters",
             "auxiliary-models",
             "notification-sinks",
+        ] {
+            let reader = consumer(&defaults, id);
+            assert_eq!(reader["state"], "ready_for_next_use", "{id}");
+            assert!(reader["published_dependencies"].is_object());
+            assert_eq!(reader["applied_dependencies"], Value::Null);
+            assert_eq!(reader["last_applied_at"], Value::Null);
+        }
+        for id in [
             "listener",
             "memory-background-cadence",
             "broker-and-cluster",
@@ -979,4 +987,387 @@ fn safe_observed_receipts_exclude_digests_and_credential_bindings() {
         "provider_initialization_failed"
     );
     assert_eq!(report, state.safe_observed_receipts());
+}
+
+#[test]
+fn changed_connect_platform_requires_restart_while_defaults_are_ready_for_the_next_run() {
+    with_application_runtime(async {
+        let (_dir, state) = application_state().await;
+        use actix_web::{test, web, App};
+        let state = web::Data::new(state);
+        let app = test::init_service(
+            App::new()
+                .app_data(state.clone())
+                .configure(crate::routes::configure_routes),
+        )
+        .await;
+        let request = || {
+            test::TestRequest::get()
+                .uri("/api/v1/bamboo/config/live-health")
+                .peer_addr("127.0.0.1:54321".parse().unwrap())
+                .to_request()
+        };
+        let before: Value = test::call_and_read_body_json(&app, request()).await;
+        let mut connect = application_section(&state, SectionId::Connect);
+        connect.data["platforms"] = json!([{"type":"telegram"}]);
+        let saved = state
+            .put_ordinary_section(SectionId::Connect, connect.revision, connect.data)
+            .await
+            .expect("commit the changed Connect startup configuration");
+        let after: Value = test::call_and_read_body_json(&app, request()).await;
+        let boot = consumer(&before["application"], "connect-manager");
+        let pending = consumer(&after["application"], "connect-manager");
+        let defaults = consumer(&after["application"], "agent-loop-defaults");
+        assert_eq!(
+            (&boot["state"], &pending["state"], &defaults["state"]),
+            (
+                &json!("in_sync"),
+                &json!("pending_restart"),
+                &json!("ready_for_next_use")
+            ),
+            "observed states before and after a committed platform change at revision {}",
+            saved.revision
+        );
+        assert_eq!(
+            pending["applied_dependencies"],
+            boot["applied_dependencies"]
+        );
+        assert_ne!(
+            pending["desired_dependencies"],
+            boot["applied_dependencies"]
+        );
+        assert!(defaults["published_dependencies"].is_object());
+        assert_eq!(defaults["applied_dependencies"], Value::Null);
+    });
+}
+
+#[test]
+fn next_run_waits_for_live_config_publication_without_recording_a_run() {
+    with_application_runtime(async {
+        let (_dir, state) = application_state().await;
+        let _io = state.config_io_lock.lock().await;
+        let facade = state.config_facade.as_ref().unwrap();
+        let mut core = application_section(&state, SectionId::Core);
+        core.data["run_budget"]["max_total_tokens"] = json!(314_159);
+        facade
+            .registry()
+            .core
+            .commit(core.revision, serde_json::from_value(core.data).unwrap())
+            .expect("commit the next run budget while live publication is held");
+        assert_ne!(
+            state.config.read().await.run_budget.max_total_tokens,
+            Some(314_159)
+        );
+        let report =
+            serde_json::to_value(state.config_application_diagnostics_locked().await).unwrap();
+        let next = consumer(&report, "agent-loop-defaults");
+        assert_eq!(next["state"], "pending_apply");
+        assert_eq!(
+            next["desired_dependencies"]["core"],
+            json!(core.revision + 1)
+        );
+        assert_eq!(next["published_dependencies"], Value::Null);
+        assert_eq!(next["applied_dependencies"], Value::Null);
+        assert_eq!(next["last_applied_at"], Value::Null);
+        assert_eq!(
+            consumer(&report, "live-tool-filters")["state"],
+            "ready_for_next_use"
+        );
+        assert_eq!(consumer(&report, "connect-manager")["state"], "in_sync");
+        drop(_io);
+
+        // Publish the same budget through a real Core write. The unrelated port
+        // lets the normal transaction advance the section's revision as well.
+        let mut next = application_section(&state, SectionId::Core);
+        next.data["server"]["port"] = json!(19877);
+        let published = state
+            .put_ordinary_section(SectionId::Core, next.revision, next.data)
+            .await
+            .unwrap();
+        assert_eq!(
+            state.config.read().await.run_budget.max_total_tokens,
+            Some(314_159)
+        );
+        let report = application_report(&state).await;
+        let next = consumer(&report, "agent-loop-defaults");
+        assert_eq!(next["state"], "ready_for_next_use");
+        assert_eq!(
+            next["published_dependencies"]["core"],
+            json!(published.revision)
+        );
+        assert_eq!(next["applied_dependencies"], Value::Null);
+        assert_eq!(next["last_applied_at"], Value::Null);
+    });
+}
+
+#[test]
+fn connect_startup_projection_tracks_project_assignment_and_excludes_storage_entry_ids() {
+    let mut config = Config::default();
+    config
+        .connect
+        .platforms
+        .push(serde_json::from_value(json!({"type":"telegram"})).unwrap());
+    config.connect.platforms[0].token = Some("fixture-token".into());
+    let original = input_digest(ConfigConsumer::ConnectManager, &config);
+    assert!(original.is_some());
+    config.connect.platforms[0].id = Some("fixture-entry-id".into());
+    config.connect.platforms[0].app_id = Some("unused-for-telegram".into());
+    assert!(input_digest(ConfigConsumer::ConnectManager, &config) == original);
+    let mut duplicate = config.connect.platforms[0].clone();
+    duplicate.project_id = Some(bamboo_domain::ProjectId::new());
+    config.connect.platforms.push(duplicate);
+    assert!(input_digest(ConfigConsumer::ConnectManager, &config) == original);
+    config.connect.platforms[0].project_id = Some(bamboo_domain::ProjectId::new());
+    assert!(input_digest(ConfigConsumer::ConnectManager, &config) != original);
+}
+
+#[test]
+fn unavailable_credentials_only_affect_readers_with_credential_inputs() {
+    with_application_runtime(async {
+        let (_dir, state) = application_state().await;
+        let config = state.config.read().await.clone();
+        let application = state.config_application.read().unwrap();
+        let report = |value: &Config| {
+            serde_json::to_value(application.diagnostics(
+                state.config_facade.as_deref(),
+                value,
+                value,
+                &BTreeSet::from([
+                    SectionId::Core,
+                    SectionId::Providers,
+                    SectionId::Connect,
+                    SectionId::Notifications,
+                ]),
+            ))
+            .unwrap()
+        };
+        let ordinary = report(&config);
+        assert_eq!(consumer(&ordinary, "connect-manager")["state"], "in_sync");
+        for id in [
+            "agent-loop-defaults",
+            "auxiliary-models",
+            "live-tool-filters",
+            "notification-sinks",
+        ] {
+            assert_eq!(
+                consumer(&ordinary, id)["state"],
+                "ready_for_next_use",
+                "{id}"
+            );
+        }
+        let mut protected = config;
+        protected.notifications.ntfy.enabled = true;
+        protected.notifications.ntfy.configured = true;
+        assert_eq!(
+            consumer(&report(&protected), "notification-sinks")["state"],
+            "failed"
+        );
+    });
+}
+
+#[test]
+fn next_round_waits_for_the_committed_provider_model_list_to_reach_live_config() {
+    with_application_runtime(async {
+        let (_dir, state) = application_state().await;
+        let provider = state
+            .config
+            .read()
+            .await
+            .effective_default_provider()
+            .to_owned();
+        let revision = application_section(&state, SectionId::Providers).revision;
+        let route = provider.clone();
+        state
+            .put_provider_settings(revision, move |_, config| {
+                config.features.provider_model_ref = true;
+                config.defaults = Some(
+                    serde_json::from_value(json!({
+                        "chat":{"provider":route,"model":"old-model"},
+                        "fast":{"provider":route,"model":"old-model"}
+                    }))
+                    .unwrap(),
+                );
+                config
+                    .provider_instances
+                    .get_mut(&route)
+                    .unwrap()
+                    .extra
+                    .insert(
+                        bamboo_config::RUNTIME_MODELS_CONFIG_KEY.into(),
+                        json!(["old-model", "other-model"]),
+                    );
+                Ok((BTreeSet::new(), BTreeSet::new()))
+            })
+            .await
+            .unwrap();
+
+        let _io = state.config_io_lock.lock().await;
+        let facade = state.config_facade.as_ref().unwrap();
+        let mut providers = application_section(&state, SectionId::Providers);
+        // Keep the assigned chat and fast model valid while removing a selectable alternative.
+        providers.data["provider_instances"][&provider]["runtime_models"] = json!(["old-model"]);
+        facade
+            .registry()
+            .providers
+            .commit(
+                providers.revision,
+                serde_json::from_value(providers.data).unwrap(),
+            )
+            .unwrap();
+        let live = state.config.read().await;
+        let desired = facade.effective_config();
+        assert!(
+            bamboo_config::explicit_runtime_models(&live.provider_instances[&provider])
+                .unwrap()
+                .unwrap()
+                .contains(&"other-model".to_owned())
+        );
+        assert!(
+            !bamboo_config::explicit_runtime_models(&desired.provider_instances[&provider])
+                .unwrap()
+                .unwrap()
+                .contains(&"other-model".to_owned())
+        );
+        drop(live);
+        let report =
+            serde_json::to_value(state.config_application_diagnostics_locked().await).unwrap();
+        let models = consumer(&report, "auxiliary-models");
+        assert_eq!(
+            models["state"], "pending_apply",
+            "the next round still sees the previous model list"
+        );
+        assert_eq!(models["published_dependencies"], Value::Null);
+        assert_eq!(models["applied_dependencies"], Value::Null);
+    });
+}
+
+#[test]
+fn model_readiness_tracks_legacy_fast_selection_and_enabled_accounts() {
+    let mut settings = json!({
+        "provider": "openai",
+        "providers": {"openai": {"model": "chat"}, "anthropic": {"model": "peer", "fast_model": "fast-a"}},
+        "provider_instances": {"team": {"provider_type": "openai", "model": "team-model", "enabled": true}}
+    });
+    let digest = |settings: &Value| {
+        let config: Config = serde_json::from_value(settings.clone()).unwrap();
+        input_digest(ConfigConsumer::AuxiliaryModels, &config)
+    };
+    let initial = digest(&settings);
+    settings["providers"]["anthropic"]["fast_model"] = json!("fast-b");
+    assert!(digest(&settings) != initial);
+    let changed = digest(&settings);
+    settings["provider_instances"]["team"]["label"] = json!("display name");
+    assert!(digest(&settings) == changed);
+    settings["provider_instances"]["team"]["enabled"] = json!(false);
+    assert!(digest(&settings) != changed);
+}
+
+#[test]
+fn next_round_requires_publication_of_the_account_local_vision_model() {
+    with_application_runtime(async {
+        let (_dir, state) = application_state().await;
+        let provider = state
+            .config
+            .read()
+            .await
+            .effective_default_provider()
+            .to_owned();
+        let revision = application_section(&state, SectionId::Providers).revision;
+        let id = provider.clone();
+        state
+            .put_provider_settings(revision, move |_, config| {
+                config.defaults = Some(
+                    serde_json::from_value(json!({
+                        "chat":{"provider":id, "model":"chat-model"}
+                    }))
+                    .unwrap(),
+                );
+                let instance = config.provider_instances.get_mut(&id).unwrap();
+                instance.model = Some("chat-model".into());
+                instance.vision_model = Some("gpt-4o".into());
+                instance.extra.insert(
+                    bamboo_config::RUNTIME_MODELS_CONFIG_KEY.into(),
+                    json!(["chat-model", "gpt-4o", "gpt-4.1"]),
+                );
+                Ok((BTreeSet::new(), BTreeSet::new()))
+            })
+            .await
+            .unwrap();
+
+        let guard = state.config_io_lock.lock().await;
+        let facade = state.config_facade.as_ref().unwrap();
+        let mut saved = application_section(&state, SectionId::Providers);
+        saved.data["provider_instances"][&provider]["vision_model"] = json!("gpt-4.1");
+        facade
+            .registry()
+            .providers
+            .commit(saved.revision, serde_json::from_value(saved.data).unwrap())
+            .unwrap();
+        assert_eq!(
+            state.config.read().await.provider_instances[&provider]
+                .vision_model
+                .as_deref(),
+            Some("gpt-4o")
+        );
+        assert_eq!(
+            facade.effective_config().provider_instances[&provider]
+                .vision_model
+                .as_deref(),
+            Some("gpt-4.1")
+        );
+        let report =
+            serde_json::to_value(state.config_application_diagnostics_locked().await).unwrap();
+        let reader = consumer(&report, "auxiliary-models");
+        assert_eq!(
+            reader["state"], "pending_apply",
+            "a new Vision selector is still waiting for publication"
+        );
+        assert_eq!(reader["published_dependencies"], Value::Null);
+        assert_eq!(reader["applied_dependencies"], Value::Null);
+        let committed_revision = application_section(&state, SectionId::Providers).revision;
+        drop(guard);
+
+        state.reload_config_and_runtime().await.unwrap();
+        assert_eq!(
+            state.config.read().await.provider_instances[&provider]
+                .vision_model
+                .as_deref(),
+            Some("gpt-4.1")
+        );
+        let report = application_report(&state).await;
+        let reader = consumer(&report, "auxiliary-models");
+        assert_eq!(reader["state"], "ready_for_next_use");
+        assert_eq!(
+            reader["published_dependencies"]["providers"],
+            committed_revision
+        );
+        assert_eq!(reader["applied_dependencies"], Value::Null);
+        assert_eq!(reader["last_applied_at"], Value::Null);
+    });
+}
+
+#[test]
+fn vision_readiness_uses_the_legacy_account_until_a_global_role_is_selected() {
+    let mut settings = json!({
+        "provider":"openai",
+        "providers":{"openai":{"model":"chat-model","vision_model":"gpt-4o","reasoning_effort":"low"}}
+    });
+    let digest = |json: &Value| {
+        let config: Config = serde_json::from_value(json.clone()).unwrap();
+        input_digest(ConfigConsumer::AuxiliaryModels, &config)
+    };
+    let first = digest(&settings);
+    settings["providers"]["openai"]["vision_model"] = json!("gpt-4.1");
+    assert!(digest(&settings) != first);
+    let selected = digest(&settings);
+    settings["providers"]["openai"]["reasoning_effort"] = json!("high");
+    assert!(digest(&settings) != selected);
+    settings["defaults"] = json!({
+        "chat":{"provider":"openai","model":"chat-model"},
+        "vision":{"provider":"openai","model":"gpt-4o"}
+    });
+    let global = digest(&settings);
+    settings["providers"]["openai"]["vision_model"] = json!("other");
+    settings["providers"]["openai"]["reasoning_effort"] = json!("low");
+    assert!(digest(&settings) == global);
 }

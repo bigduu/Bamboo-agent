@@ -284,9 +284,20 @@ pub trait BashResumeHook: Send + Sync {
     /// durably suspended waiting on the background shells in `bash_ids`.
     fn arrange_bash_self_resume(&self, session_id: String, bash_ids: Vec<String>);
 
+    /// Whether this caller can hand the legacy Bash catalog to a resume hook.
+    fn supports_legacy_bash(&self) -> bool {
+        true
+    }
+
     /// Older hosts remain pull-only unless they explicitly implement the
     /// owner-checked exec handoff and durable completion delivery below.
     fn supports_background_exec(&self) -> bool {
+        false
+    }
+
+    /// The Host has bound this unattended execution to a durable continuation
+    /// whose owner will be reconstructed when the command completes.
+    fn supports_unattended_background_exec(&self) -> bool {
         false
     }
 
@@ -914,27 +925,18 @@ pub trait LiveBootstrapHost: Send + Sync {
     ) -> std::io::Result<Box<dyn Send>>;
 }
 
+pub(crate) struct SessionModelRouter {
+    pub config: Arc<tokio::sync::RwLock<bamboo_llm::Config>>,
+    pub registry: Arc<bamboo_llm::ProviderRegistry>,
+    pub sessions: crate::session_cache::SessionCache,
+}
+
 /// Configuration for the agent loop.
 ///
-/// # One-config-per-run invariant (#44)
-///
-/// These values are SNAPSHOTTED once, from the live `Config` under a brief read
-/// lock, at the start of `AgentRuntime::execute()`. The entire multi-round run —
-/// which can last minutes — then uses this frozen snapshot. Changing config
-/// (model names, provider, `disabled_tools`/`disabled_skills`, memory flags,
-/// token budget, …) while a run is in flight does NOT affect that run; the new
-/// values are picked up on the NEXT execution (i.e. the next user turn / session
-/// restart), not the next round of the current run.
-///
-/// This is intentional: a run sees a stable configuration, so its behavior can't
-/// shift underneath it mid-execution. The deliberate exceptions are the
-/// late-bound handles that resolve LIVE each time they're
-/// used rather than being snapshotted — `auxiliary_model_resolver` (auxiliary
-/// model selection), `vision_model_resolver` (explicit ViewImage target),
-/// `model_limits_section` (validated model limits), and
-/// `guardian_spawner` (the reviewer child). If a frozen
-/// field ever needs to become live-per-round, follow that resolver pattern
-/// rather than widening the snapshot.
+/// Each execution snapshots the global configuration (#44). The interactive
+/// Host can apply an explicit Session model or reasoning selection before each
+/// primary request. Auxiliary and vision resolvers, validated model limits
+/// and the guardian spawner also resolve their targets when used.
 #[non_exhaustive]
 pub struct AgentLoopConfig {
     /// Keep tool guidance stable while activation updates append to model context.
@@ -990,6 +992,9 @@ pub struct AgentLoopConfig {
     pub(crate) attachment_reader: Option<Arc<dyn AttachmentReader>>,
     /// Optional asynchronous metrics collector
     pub(crate) metrics_collector: Option<MetricsCollector>,
+    /// Captured when the selected primary provider, model and effort are applied.
+    pub(crate) session_model_revision: Option<u64>,
+    pub(crate) session_model_router: Option<Arc<crate::runtime::config::SessionModelRouter>>,
     /// Model name used for metrics attribution
     pub(crate) model_name: Option<String>,
     /// Fast/cheap model for lightweight tasks (task evaluation, search, etc.).
@@ -1025,6 +1030,8 @@ pub struct AgentLoopConfig {
     /// configuration resolves to the legacy summary behavior.
     pub(crate) context_management: bamboo_config::ContextManagementConfig,
     pub(crate) context_compactions: Option<super::context_compaction::ContextCompactions>,
+    pub(crate) background_message_summaries:
+        Option<super::context_compaction::BackgroundMessageSummaries>,
     /// Most recent automatic summary that timed out during generation or
     /// returned a summary above its archive target. Each Run starts empty.
     pub(crate) automatic_message_summary_no_progress:
@@ -1096,6 +1103,8 @@ pub struct AgentLoopConfig {
     /// same nondeterministic Legacy Vision description again.
     pub(crate) vision_description_reuse:
         std::sync::Arc<super::runner::image_fallback::VisionDescriptionReuse>,
+    /// Content-checked message digests shared by projections of this run.
+    pub(crate) message_digests: super::runner::round_lifecycle::MessageDigests,
     /// Feature flags controlling prompt-time memory injection behavior.
     pub(crate) prompt_memory_flags: PromptMemoryFlags,
     /// Maximum tool calls allowed per round (default: 80).
@@ -1235,6 +1244,8 @@ impl Default for AgentLoopConfig {
             session_update_router: None,
             attachment_reader: None,
             metrics_collector: None,
+            session_model_revision: None,
+            session_model_router: None,
             model_name: None,
             fast_model_name: None,
             fast_model_provider: None,
@@ -1246,6 +1257,7 @@ impl Default for AgentLoopConfig {
             summary_target_ratio: 0.20,
             context_management: bamboo_config::ContextManagementConfig::default(),
             context_compactions: None,
+            background_message_summaries: None,
             automatic_message_summary_no_progress: Default::default(),
             summary_safe_window_percent: 80,
             summarization_model_name: None,
@@ -1263,6 +1275,7 @@ impl Default for AgentLoopConfig {
             vision_model_resolver: None,
             legacy_vision_model_resolver: None,
             vision_description_reuse: Default::default(),
+            message_digests: Default::default(),
             prompt_memory_flags: PromptMemoryFlags::default(),
             max_tool_calls_per_round: 80,
             max_consecutive_failures_per_tool: 3,

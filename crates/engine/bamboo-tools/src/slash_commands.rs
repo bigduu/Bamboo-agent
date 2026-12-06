@@ -410,6 +410,14 @@ fn create_default_commands() -> Vec<SlashCommand> {
     ]
 }
 
+async fn command_files<T: Send + 'static>(
+    operation: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(operation)
+        .await
+        .map_err(|error| format!("Command file worker failed: {error}"))?
+}
+
 /// List all available slash commands.
 ///
 /// Discovers and loads slash commands from:
@@ -443,61 +451,64 @@ fn create_default_commands() -> Vec<SlashCommand> {
 pub async fn slash_commands_list(
     project_path: Option<String>,
 ) -> Result<Vec<SlashCommand>, String> {
-    info!("Discovering slash commands");
-    let mut commands = Vec::new();
+    command_files(move || {
+        info!("Discovering slash commands");
+        let mut commands = Vec::new();
 
-    commands.extend(create_default_commands());
+        commands.extend(create_default_commands());
 
-    if let Some(proj_path) = project_path {
-        let project_commands_dir = PathBuf::from(&proj_path).join(".claude").join("commands");
-        if project_commands_dir.exists() {
-            debug!("Scanning project commands at: {:?}", project_commands_dir);
+        if let Some(proj_path) = project_path {
+            let project_commands_dir = PathBuf::from(&proj_path).join(".claude").join("commands");
+            if project_commands_dir.exists() {
+                debug!("Scanning project commands at: {:?}", project_commands_dir);
 
-            let mut md_files = Vec::new();
-            if let Err(e) = find_markdown_files(&project_commands_dir, &mut md_files) {
-                error!("Failed to find project command files: {}", e);
-            } else {
-                for file_path in md_files {
-                    match load_command_from_file(&file_path, &project_commands_dir, "project") {
-                        Ok(cmd) => {
-                            debug!("Loaded project command: {}", cmd.full_command);
-                            commands.push(cmd);
-                        }
-                        Err(e) => {
-                            error!("Failed to load command from {:?}: {}", file_path, e);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if let Some(home_dir) = dirs::home_dir() {
-        let user_commands_dir = home_dir.join(".claude").join("commands");
-        if user_commands_dir.exists() {
-            debug!("Scanning user commands at: {:?}", user_commands_dir);
-
-            let mut md_files = Vec::new();
-            if let Err(e) = find_markdown_files(&user_commands_dir, &mut md_files) {
-                error!("Failed to find user command files: {}", e);
-            } else {
-                for file_path in md_files {
-                    match load_command_from_file(&file_path, &user_commands_dir, "user") {
-                        Ok(cmd) => {
-                            debug!("Loaded user command: {}", cmd.full_command);
-                            commands.push(cmd);
-                        }
-                        Err(e) => {
-                            error!("Failed to load command from {:?}: {}", file_path, e);
+                let mut md_files = Vec::new();
+                if let Err(e) = find_markdown_files(&project_commands_dir, &mut md_files) {
+                    error!("Failed to find project command files: {}", e);
+                } else {
+                    for file_path in md_files {
+                        match load_command_from_file(&file_path, &project_commands_dir, "project") {
+                            Ok(cmd) => {
+                                debug!("Loaded project command: {}", cmd.full_command);
+                                commands.push(cmd);
+                            }
+                            Err(e) => {
+                                error!("Failed to load command from {:?}: {}", file_path, e);
+                            }
                         }
                     }
                 }
             }
         }
-    }
 
-    info!("Found {} slash commands", commands.len());
-    Ok(commands)
+        if let Some(home_dir) = dirs::home_dir() {
+            let user_commands_dir = home_dir.join(".claude").join("commands");
+            if user_commands_dir.exists() {
+                debug!("Scanning user commands at: {:?}", user_commands_dir);
+
+                let mut md_files = Vec::new();
+                if let Err(e) = find_markdown_files(&user_commands_dir, &mut md_files) {
+                    error!("Failed to find user command files: {}", e);
+                } else {
+                    for file_path in md_files {
+                        match load_command_from_file(&file_path, &user_commands_dir, "user") {
+                            Ok(cmd) => {
+                                debug!("Loaded user command: {}", cmd.full_command);
+                                commands.push(cmd);
+                            }
+                            Err(e) => {
+                                error!("Failed to load command from {:?}: {}", file_path, e);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        info!("Found {} slash commands", commands.len());
+        Ok(commands)
+    })
+    .await
 }
 
 /// Get a specific slash command by its ID.
@@ -590,66 +601,70 @@ pub async fn slash_command_save(
     allowed_tools: Vec<String>,
     project_path: Option<String>,
 ) -> Result<SlashCommand, String> {
-    info!("Saving slash command: {} in scope: {}", name, scope);
+    command_files(move || {
+        info!("Saving slash command: {} in scope: {}", name, scope);
 
-    if name.is_empty() {
-        return Err("Command name cannot be empty".to_string());
-    }
+        if name.is_empty() {
+            return Err("Command name cannot be empty".to_string());
+        }
 
-    if !["project", "user"].contains(&scope.as_str()) {
-        return Err("Invalid scope. Must be 'project' or 'user'".to_string());
-    }
+        if !["project", "user"].contains(&scope.as_str()) {
+            return Err("Invalid scope. Must be 'project' or 'user'".to_string());
+        }
 
-    let base_dir = if scope == "project" {
-        if let Some(proj_path) = project_path {
-            PathBuf::from(proj_path).join(".claude").join("commands")
+        let base_dir = if scope == "project" {
+            if let Some(proj_path) = project_path {
+                PathBuf::from(proj_path).join(".claude").join("commands")
+            } else {
+                return Err("Project path required for project scope".to_string());
+            }
         } else {
-            return Err("Project path required for project scope".to_string());
-        }
-    } else {
-        dirs::home_dir()
-            .ok_or_else(|| "Could not find home directory".to_string())?
-            .join(".claude")
-            .join("commands")
-    };
+            dirs::home_dir()
+                .ok_or_else(|| "Could not find home directory".to_string())?
+                .join(".claude")
+                .join("commands")
+        };
 
-    let mut file_path = base_dir.clone();
-    if let Some(ns) = &namespace {
-        for component in ns.split(':') {
-            file_path = file_path.join(component);
-        }
-    }
-
-    fs::create_dir_all(&file_path).map_err(|e| format!("Failed to create directories: {}", e))?;
-
-    file_path = file_path.join(format!("{}.md", name));
-
-    let mut full_content = String::new();
-
-    if description.is_some() || !allowed_tools.is_empty() {
-        full_content.push_str("---\n");
-
-        if let Some(desc) = &description {
-            full_content.push_str(&format!("description: {}\n", desc));
-        }
-
-        if !allowed_tools.is_empty() {
-            full_content.push_str("allowed-tools:\n");
-            for tool in &allowed_tools {
-                full_content.push_str(&format!("  - {}\n", tool));
+        let mut file_path = base_dir.clone();
+        if let Some(ns) = &namespace {
+            for component in ns.split(':') {
+                file_path = file_path.join(component);
             }
         }
 
-        full_content.push_str("---\n\n");
-    }
+        fs::create_dir_all(&file_path)
+            .map_err(|e| format!("Failed to create directories: {}", e))?;
 
-    full_content.push_str(&content);
+        file_path = file_path.join(format!("{}.md", name));
 
-    fs::write(&file_path, &full_content)
-        .map_err(|e| format!("Failed to write command file: {}", e))?;
+        let mut full_content = String::new();
 
-    load_command_from_file(&file_path, &base_dir, &scope)
-        .map_err(|e| format!("Failed to load saved command: {}", e))
+        if description.is_some() || !allowed_tools.is_empty() {
+            full_content.push_str("---\n");
+
+            if let Some(desc) = &description {
+                full_content.push_str(&format!("description: {}\n", desc));
+            }
+
+            if !allowed_tools.is_empty() {
+                full_content.push_str("allowed-tools:\n");
+                for tool in &allowed_tools {
+                    full_content.push_str(&format!("  - {}\n", tool));
+                }
+            }
+
+            full_content.push_str("---\n\n");
+        }
+
+        full_content.push_str(&content);
+
+        fs::write(&file_path, &full_content)
+            .map_err(|e| format!("Failed to write command file: {}", e))?;
+
+        load_command_from_file(&file_path, &base_dir, &scope)
+            .map_err(|e| format!("Failed to load saved command: {}", e))
+    })
+    .await
 }
 
 /// Delete a slash command from disk.
@@ -701,14 +716,17 @@ pub async fn slash_command_delete(
         .find(|cmd| cmd.id == command_id)
         .ok_or_else(|| format!("Command not found: {}", command_id))?;
 
-    fs::remove_file(&command.file_path)
-        .map_err(|e| format!("Failed to delete command file: {}", e))?;
+    command_files(move || {
+        fs::remove_file(&command.file_path)
+            .map_err(|e| format!("Failed to delete command file: {}", e))?;
 
-    if let Some(parent) = Path::new(&command.file_path).parent() {
-        let _ = remove_empty_dirs(parent);
-    }
+        if let Some(parent) = Path::new(&command.file_path).parent() {
+            let _ = remove_empty_dirs(parent);
+        }
 
-    Ok(format!("Deleted command: {}", command.full_command))
+        Ok(format!("Deleted command: {}", command.full_command))
+    })
+    .await
 }
 
 /// Recursively remove empty directories after command deletion.

@@ -290,7 +290,7 @@ async fn quiet_feedback_fixture(finish_after_feedback: bool) {
         provider.clone(),
         executor.clone(),
         &CancellationToken::new(),
-        &config,
+        &mut config,
         &mut state,
     )
     .await
@@ -435,7 +435,7 @@ async fn quiet_feedback_fixture(finish_after_feedback: bool) {
         resumed.clone(),
         executor,
         &CancellationToken::new(),
-        &config,
+        &mut config,
         &mut state,
     )
     .await
@@ -473,7 +473,7 @@ impl LLMProvider for CancelledPollProvider {
 
 #[tokio::test]
 async fn cancelling_the_runner_during_a_poll_keeps_the_delivered_command_readable() {
-    let (mut session, config, mut state) = fixture("cancel-quiet-poll");
+    let (mut session, mut config, mut state) = fixture("cancel-quiet-poll");
     let executor = Arc::new(yielding_executor());
     let mut ctx = ToolCtx::none("cancel-start");
     ctx.session_id = Some(Arc::from(session.id.as_str()));
@@ -517,7 +517,7 @@ async fn cancelling_the_runner_during_a_poll_keeps_the_delivered_command_readabl
                 provider.clone(),
                 executor.clone(),
                 &cancel,
-                &config,
+                &mut config,
                 &mut state
             ),
             observer
@@ -626,6 +626,7 @@ fn fixture(session_id: &str) -> (Session, AgentLoopConfig, LoopRunState) {
     };
     let state = LoopRunState {
         session_id: session.id.clone(),
+        final_reply_id: None,
         execution_id: "exec-session-execution".into(),
         current_inputs: None,
         model_name: "model".into(),
@@ -747,7 +748,7 @@ async fn pull_exec_completion(session_id: &str, ultra: bool) {
             provider.clone(),
             executor,
             &cancel,
-            &config,
+            &mut config,
             &mut state,
         ),
     )

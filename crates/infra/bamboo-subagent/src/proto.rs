@@ -4,7 +4,7 @@
 //! the real `AgentEvent` serializes into a sequenced [`ActorEventBatch`]. The legacy
 //! [`ChildFrame::Event`] remains decodable during rolling upgrades.
 
-use bamboo_domain::{ProjectId, SessionActivationPolicy, SessionMessageEnvelope};
+use bamboo_domain::{ProjectId, SessionActivationPolicy, SessionMessageEnvelope, SessionMessageId};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -65,6 +65,10 @@ pub struct RunSpec {
     /// one-event wire shape on a new worker during rolling upgrades.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub execution_epoch: u64,
+    /// The Host can reconcile checkpointed idle SubAgent calls forwarded by
+    /// this Worker. An older Host omits the capability during rolling upgrades.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forwarded_idle_drafts: bool,
     /// Canonical logical-session deliveries that caused this idle actor
     /// activation. The worker durably enqueues these before entering its first
     /// provider boundary, then confirms admission over the child frame stream.
@@ -965,12 +969,14 @@ pub enum ChildFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cursor: Option<String>,
     },
-    /// The Worker supplies only logical arguments and a transcript call id.
+    /// The Worker supplies logical arguments and transcript identity.
     /// Caller identity is bound to the active Host drive, not this frame.
     SubAgentRequest {
         id: String,
         tool_call_id: String,
         args: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assistant_message_id: Option<SessionMessageId>,
     },
     /// Emitted only after the worker's local SessionInbox transcript + cursor
     /// checkpoint and admitted receipt are durable.
@@ -1274,6 +1280,7 @@ mod tests {
                 messages: Vec::new(),
                 activation_run_id: None,
                 execution_epoch: 0,
+                forwarded_idle_drafts: false,
                 initial_session_messages: Vec::new(),
                 secrets: Default::default(),
             }),
@@ -1388,6 +1395,7 @@ mod tests {
             messages: Vec::new(),
             activation_run_id: None,
             execution_epoch: 0,
+            forwarded_idle_drafts: false,
             initial_session_messages: Vec::new(),
             secrets: Default::default(),
         });
@@ -1418,6 +1426,7 @@ mod tests {
             messages: Vec::new(),
             activation_run_id: None,
             execution_epoch: 0,
+            forwarded_idle_drafts: false,
             initial_session_messages: Vec::new(),
             secrets: RunSecrets {
                 codex_provider_token: Some(secret),
@@ -1450,6 +1459,7 @@ mod tests {
             messages: Vec::new(),
             activation_run_id: None,
             execution_epoch: 0,
+            forwarded_idle_drafts: false,
             initial_session_messages: Vec::new(),
             secrets: Default::default(),
         });
@@ -1536,6 +1546,7 @@ mod tests {
             messages: Vec::new(),
             activation_run_id: None,
             execution_epoch: 0,
+            forwarded_idle_drafts: false,
             initial_session_messages: Vec::new(),
             secrets: Default::default(),
         });
@@ -1569,6 +1580,7 @@ mod tests {
             messages: Vec::new(),
             activation_run_id: Some("activation-1".into()),
             execution_epoch: 4,
+            forwarded_idle_drafts: false,
             initial_session_messages: Vec::new(),
             secrets: Default::default(),
         };

@@ -567,13 +567,11 @@ impl ToolPolicyGuard {
     /// Consuming that evidence also releases suppression for the next batch.
     pub(crate) fn feedback_for_next_round(&mut self, quiet_poll_active: bool) -> Option<String> {
         let file_hint = self.observation_progress.finish_round();
-        let quiet_advisory = if quiet_poll_active {
-            self.quiet_polls
-                .take_feedback_evidence()
-                .map(super::progress_feedback::render_quiet_command_advisory)
-        } else {
-            None
-        };
+        let quiet_advisory = self
+            .quiet_polls
+            .take_feedback_evidence()
+            .filter(|_| quiet_poll_active)
+            .map(super::progress_feedback::render_quiet_command_advisory);
         let repeated_advisory = self.repeated_tool_calls.advisory(file_hint);
         match (repeated_advisory, quiet_advisory) {
             (Some(repeated), Some(quiet)) => Some(format!("{repeated}\n\n{quiet}")),

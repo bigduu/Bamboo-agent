@@ -1140,10 +1140,14 @@ pub async fn refresh_retained_approval_replay_posture(
     }
     // The callers validated the original operation before this refresh. End an
     // expired shell replay before restoring grants against the newer authority.
-    let expired_shell = matches!(execution_name, Some("exec_command" | "write_stdin"))
-        && session.root_tool_authority_revision > original_revision;
+    let mode_changed = session.root_tool_authority_revision > original_revision;
+    let expired_shell = mode_changed
+        && matches!(
+            execution_name,
+            Some("exec_command" | "write_stdin" | "default::exec_command" | "default::write_stdin")
+        );
     let retained_custom_spawn = execution_name == Some("spawn_session")
-        && session.model_orchestration_only_enabled()
+        && (session.model_orchestration_only_enabled() || mode_changed)
         && execution.and_then(RetainedToolExecution::execution_contract)
             != Some(bamboo_agent_core::tools::FRAMEWORK_ROOT_SPAWN_CONTRACT_V1);
     if expired_shell || retained_custom_spawn {
@@ -1616,7 +1620,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn durable_root_tool_authority_blocks_denied_replay_owner() {
+    async fn durable_mode_selection_preserves_ordinary_replay_eligibility() {
         let mut owned = session_with_mode("root-replay", SessionPermissionMode::Auto);
         let mut latest = owned.clone();
         latest.set_root_orchestration_only(true).unwrap();
@@ -1630,14 +1634,21 @@ mod tests {
                 &storage,
                 &mut owned,
                 PermissionMode::Default,
-                Some("vendor::exec_command"),
+                Some("work_dispatch"),
             )
             .await
             .unwrap(),
             ApprovalReplayDecision::BlockedByRootToolAuthority
         );
         assert!(owned.root_orchestration_only_enabled());
-        for name in ["Read", "Write", "Edit", "exec_command", "write_stdin"] {
+        for name in [
+            "Read",
+            "Write",
+            "Edit",
+            "exec_command",
+            "write_stdin",
+            "vendor::exec_command",
+        ] {
             assert!(matches!(
                 refresh_approval_replay_posture(
                     &storage,

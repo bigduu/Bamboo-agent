@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 /// grounded in the canonical durable memory index (`Rebuild`). The old `Refine`
 /// mode — rewriting the notebook from its own prior prose — was retired in L3: a
 /// self-referential narrative rewrite drifts from durable truth and silently
-/// over-merges. See `zenith/docs/memory-redesign.md`.
+/// over-merges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DreamGenerationMode {
     Incremental,

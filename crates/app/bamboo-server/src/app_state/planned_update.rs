@@ -11,9 +11,10 @@ use tokio::sync::{MutexGuard, OwnedMutexGuard};
 use tokio::task::JoinHandle;
 
 use super::ticket_application::TicketUpdatePreparation;
-use super::update_admission::{DispatchHold, SideChatUpdateHold, UntrackedUpdateAdmission};
+use super::update_admission::{DispatchHold, TrackedUpdateHold, UntrackedUpdateAdmission};
 use super::AppState;
 use crate::browser::{BrowserManager, BrowserUpdateHold};
+use crate::workflow::WorkflowUpdateHold;
 
 pub(super) struct ManagedUpdateRuntime {
     pub(super) boot_refusal: Option<&'static str>,
@@ -35,8 +36,6 @@ struct ReadyHosts {
     child: NativeChildUpdateHold,
     browser: BrowserUpdateHold,
     memory: MemoryMaintenanceUpdateHold,
-    schedule: DispatchHold,
-    workflow: DispatchHold,
     lifecycle_hooks: DispatchHold,
     ticket: TicketUpdatePreparation,
     _plugin: MutexGuard<'static, ()>,
@@ -66,15 +65,16 @@ pub(crate) struct HostUpdatePreparation {
     memory: MemoryMaintenanceAdmission,
     config: Arc<tokio::sync::RwLock<bamboo_config::Config>>,
     config_io: Arc<tokio::sync::Mutex<()>>,
-    schedule: UntrackedUpdateAdmission,
-    workflow: UntrackedUpdateAdmission,
     lifecycle_hooks: UntrackedUpdateAdmission,
     services: Arc<crate::service_manager::ServiceManager>,
     mcp: Arc<bamboo_mcp::manager::McpServerManager>,
     tickets: Arc<super::ticket_application::TicketApplication>,
     fabric: bamboo_server_tools::DeployedRegistry,
     phase: HostUpdatePhase,
-    side_chat: SideChatUpdateHold,
+    side_chat: TrackedUpdateHold,
+    workflow: WorkflowUpdateHold,
+    // Abort reopens Workflow access before a waiting Schedule can dispatch.
+    schedule: Option<DispatchHold>,
     // Release every reversible physical hold before waking parked sessions.
     admission: SessionUpdateAdmission,
 }
@@ -128,11 +128,18 @@ impl AppState {
             router.hold_admissions_for_update().await
         }
         .ok_or_else(|| busy("Another planned update owns session admission"))?;
+        // An admitted Schedule may still own Workflow startup or its status
+        // watcher. Keep the existing Schedule hold before pausing Workflows.
+        let schedule = self.schedule_manager.try_hold_for_planned_update()?;
         let side_chat = self
             .side_chats
             .update_admission
             .pause_for_update()
             .ok_or_else(|| busy("Side Chat admission is already held for a planned update"))?;
+        let workflow = self
+            .workflow_runs
+            .pause_for_update()
+            .ok_or_else(|| busy("Workflow admission is already held for a planned update"))?;
         Ok(HostUpdatePreparation {
             immediate,
             admission,
@@ -141,8 +148,6 @@ impl AppState {
             memory: runtime.memory.clone(),
             config: self.config.clone(),
             config_io: self.config_io_lock.clone(),
-            schedule: self.schedule_manager.update_admission().clone(),
-            workflow: self.workflow_runs.update_admission().clone(),
             lifecycle_hooks: runtime.lifecycle_hooks.clone(),
             services: self.service_manager.clone(),
             mcp: self.mcp_manager.clone(),
@@ -150,6 +155,8 @@ impl AppState {
             fabric: self.fabric_deployer.registry(),
             phase: HostUpdatePhase::Preparing(None),
             side_chat,
+            workflow,
+            schedule: Some(schedule),
         })
     }
 }
@@ -195,14 +202,11 @@ impl HostUpdatePreparation {
         }
         self.require_supported_host_owners().await?;
 
-        let schedule = self.schedule.try_hold(
-            "Waiting for schedule admission to finish",
-            "This Host has dispatched scheduled work without an update checkpoint",
-        )?;
-        let workflow = self.workflow.try_hold(
-            "Waiting for Workflow admission to finish",
-            "This Host has dispatched a Workflow without an update checkpoint",
-        )?;
+        if !self.workflow.is_idle() {
+            return Err(busy(
+                "Waiting for active Workflows and their journal work to finish",
+            ));
+        }
         if !self.side_chat.is_idle() {
             return Err(busy("Waiting for active Side Chats to finish"));
         }
@@ -233,8 +237,6 @@ impl HostUpdatePreparation {
             child,
             browser,
             memory,
-            schedule,
-            workflow,
             lifecycle_hooks,
             ticket,
             _plugin: plugin,
@@ -283,8 +285,6 @@ impl HostUpdatePreparation {
             child,
             browser,
             memory,
-            schedule,
-            workflow,
             lifecycle_hooks,
             mut ticket,
             _plugin,
@@ -292,8 +292,11 @@ impl HostUpdatePreparation {
         } = ready;
         browser.commit();
         memory.close();
-        schedule.close();
-        workflow.close();
+        self.schedule
+            .take()
+            .expect("managed update owns Schedule admission")
+            .close();
+        self.workflow.close();
         self.side_chat.close();
         lifecycle_hooks.close();
         ticket.commit();
@@ -476,7 +479,7 @@ mod tests {
         wait_until_ready(&mut preparation, true).await;
         drop(preparation);
         assert!(state.begin_planned_update().await.is_err());
-        assert!(state.side_chats.update_admission.start_turn().is_err());
+        assert!(state.side_chats.update_admission.enter().is_err());
         assert!(state
             .managed_lifecycle_hook_admission()
             .unwrap()
@@ -490,7 +493,7 @@ mod tests {
     async fn managed_update_waits_for_owned_side_chat_and_reopens_admission_on_abort() {
         let profile = tempfile::tempdir().unwrap();
         let state = start_managed_host(&profile).await;
-        let active = state.side_chats.update_admission.start_turn().unwrap();
+        let active = state.side_chats.update_admission.enter().unwrap();
         let mut preparation = state.begin_planned_update().await.unwrap();
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -507,14 +510,14 @@ mod tests {
         })
         .await
         .unwrap();
-        assert!(state.side_chats.update_admission.start_turn().is_err());
+        assert!(state.side_chats.update_admission.enter().is_err());
         drop(preparation);
         assert!(state
             .external_child_runner
             .try_hold_native_children_for_update()
             .unwrap()
             .is_some());
-        assert!(state.side_chats.update_admission.start_turn().is_ok());
+        assert!(state.side_chats.update_admission.enter().is_ok());
         drop(active);
         state.shutdown().await;
     }

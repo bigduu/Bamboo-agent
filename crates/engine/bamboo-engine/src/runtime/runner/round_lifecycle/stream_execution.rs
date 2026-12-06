@@ -95,22 +95,45 @@ const SESSION_LOOP_CONTROL_GUIDANCE: &str = "Use session_loop when the current u
 const LOADED_BROWSER_ACKNOWLEDGEMENT: &str =
     "Browser loaded. Its complete schema is in the tools for this request.";
 
-struct ModelUsageGuard {
+struct ModelUsageGuard<'a> {
     runner: Arc<crate::runtime::hooks::HookRunner>,
     snapshot: Option<bamboo_domain::ModelCallUsage>,
     session_birth: chrono::DateTime<chrono::Utc>,
     root_session_id: Option<String>,
+    metrics: Option<&'a bamboo_metrics::MetricsCollector>,
+    metrics_session_id: &'a str,
+    call_id: &'a str,
 }
 
-impl ModelUsageGuard {
+impl ModelUsageGuard<'_> {
     fn finish(
         &mut self,
         status: bamboo_domain::ModelCallStatus,
         usage: Option<crate::runtime::stream::handler::ProviderUsageSnapshot>,
     ) -> Option<bamboo_domain::ModelCallUsage> {
+        let usage = reported_token_usage(usage);
+        if let (
+            Some(metrics),
+            Some(bamboo_domain::ModelTokenUsage {
+                input_tokens: Some(input_tokens),
+                cache_read_input_tokens: Some(cache_read_input_tokens),
+                ..
+            }),
+        ) = (self.metrics.take(), usage.as_ref())
+        {
+            if *input_tokens > 0 && cache_read_input_tokens <= input_tokens {
+                metrics.model_call_prefix_cache(bamboo_metrics::types::ModelCallPrefixCacheUsage {
+                    call_id: self.call_id.to_string(),
+                    session_id: self.metrics_session_id.to_string(),
+                    completed_at: chrono::Utc::now(),
+                    input_tokens: *input_tokens,
+                    cache_read_input_tokens: *cache_read_input_tokens,
+                });
+            }
+        }
         let mut snapshot = self.snapshot.take()?;
         snapshot.status = status;
-        snapshot.usage = reported_token_usage(usage);
+        snapshot.usage = usage;
         self.runner.notify_model_usage(
             &snapshot,
             self.session_birth,
@@ -120,7 +143,7 @@ impl ModelUsageGuard {
     }
 }
 
-impl Drop for ModelUsageGuard {
+impl Drop for ModelUsageGuard<'_> {
     fn drop(&mut self) {
         let _ = self.finish(
             bamboo_infrastructure::telemetry::dropped_model_call_status(),
@@ -952,6 +975,27 @@ pub(super) async fn project_request_usage(
     model: &str,
     llm: &Arc<dyn LLMProvider>,
 ) -> Result<ProjectedRequestUsage, AgentError> {
+    project_request_usage_with_context_hash(
+        session,
+        prepared_context,
+        config,
+        tool_schemas,
+        model,
+        llm,
+        None,
+    )
+    .await
+}
+
+pub(super) async fn project_request_usage_with_context_hash(
+    session: &Session,
+    prepared_context: &PreparedContext,
+    config: &AgentLoopConfig,
+    tool_schemas: &[ToolSchema],
+    model: &str,
+    llm: &Arc<dyn LLMProvider>,
+    mut context_hashes: Option<&mut ProjectionContextHashes>,
+) -> Result<ProjectedRequestUsage, AgentError> {
     let mut shadow = session.clone();
     let required_tool = required_tool_for_session(&shadow);
     let (loading_mode, selection) = request_tool_policy(llm.as_ref(), model, required_tool).await?;
@@ -979,7 +1023,7 @@ pub(super) async fn project_request_usage(
         project_discovery_history(&mut projected, &discovery_history);
         message_counter.count_messages(&projected)
     };
-    let envelope = build_request_envelope_reconciled_for_loading_mode(
+    let envelope = build_request_envelope_with_context_hashes(
         &mut shadow,
         prepared_context,
         config,
@@ -990,6 +1034,7 @@ pub(super) async fn project_request_usage(
         native_transcript_protocol_for(llm, model),
         false,
         None,
+        context_hashes.as_deref_mut(),
     );
     let tool_footprint = llm
         .provider_visible_tool_footprint(&envelope.ir, wire_schemas.as_ref(), model, required_tool)
@@ -999,6 +1044,14 @@ pub(super) async fn project_request_usage(
                 "provider-visible tool footprint projection failed: {error}"
             ))
         })?;
+    if let Some(hash) = context_hashes.and_then(|hashes| hashes.fixed.as_mut()) {
+        hash_projection_part(hash, required_tool.unwrap_or_default().as_bytes());
+        hash.update((tool_footprint.segments.len() as u64).to_be_bytes());
+        for segment in &tool_footprint.segments {
+            hash.update([segment.kind as u8]);
+            hash_projection_part(hash, segment.serialized.as_bytes());
+        }
+    }
     let mut usage = measure_request_usage(&shadow, &envelope, &tool_footprint);
     usage.prepared_message_input_tokens = prepared_message_input_tokens;
     usage.history_slice_callable = history_slice_callable(&shadow, wire_schemas.as_ref());
@@ -1027,6 +1080,53 @@ fn build_request_envelope_reconciled(
     )
 }
 
+/// Fixed projection inputs identify an attempt across rounds. Live context is
+/// also compared against the finalized projection before caching its rejection.
+pub(super) struct ProjectionContextHashes {
+    fixed: Option<Sha256>,
+    live: Sha256,
+}
+
+impl ProjectionContextHashes {
+    pub(super) fn fixed_projection() -> Self {
+        Self {
+            fixed: Some(Sha256::new()),
+            live: Sha256::new(),
+        }
+    }
+
+    pub(super) fn final_projection() -> Self {
+        Self {
+            fixed: None,
+            live: Sha256::new(),
+        }
+    }
+
+    pub(super) fn finish(self) -> (Option<[u8; 32]>, [u8; 32]) {
+        (
+            self.fixed.map(|hash| hash.finalize().into()),
+            self.live.finalize().into(),
+        )
+    }
+}
+
+fn hash_projection_part(hash: &mut Sha256, bytes: &[u8]) {
+    hash.update((bytes.len() as u64).to_be_bytes());
+    hash.update(bytes);
+}
+
+fn hash_projection_context_blocks<'a>(
+    hash: &mut Sha256,
+    blocks: impl IntoIterator<Item = &'a ContextBlock>,
+) {
+    let mut count = 0u64;
+    for block in blocks {
+        hash.update(bamboo_domain::model_context_block_sha256(block).as_bytes());
+        count += 1;
+    }
+    hash.update(count.to_be_bytes());
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_request_envelope_reconciled_for_loading_mode<'a>(
     session: &mut Session,
@@ -1039,6 +1139,35 @@ fn build_request_envelope_reconciled_for_loading_mode<'a>(
     native_protocol: Option<ProviderProtocol>,
     standalone_discovery: bool,
     request_advisories: impl IntoIterator<Item = &'a str>,
+) -> PreparedRequestEnvelope {
+    build_request_envelope_with_context_hashes(
+        session,
+        prepared_context,
+        config,
+        tool_schemas,
+        wire_tool_schemas,
+        model,
+        loading_mode,
+        native_protocol,
+        standalone_discovery,
+        request_advisories,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_request_envelope_with_context_hashes<'a>(
+    session: &mut Session,
+    prepared_context: &PreparedContext,
+    config: &AgentLoopConfig,
+    tool_schemas: &[ToolSchema],
+    wire_tool_schemas: &[ToolSchema],
+    model: &str,
+    loading_mode: CapabilityLoadingMode,
+    native_protocol: Option<ProviderProtocol>,
+    standalone_discovery: bool,
+    request_advisories: impl IntoIterator<Item = &'a str>,
+    mut context_hashes: Option<&mut ProjectionContextHashes>,
 ) -> PreparedRequestEnvelope {
     let gemini_native = native_protocol == Some(ProviderProtocol::GeminiGenerateContentV1Beta);
     let requested_family = if gemini_native {
@@ -1386,7 +1515,26 @@ fn build_request_envelope_reconciled_for_loading_mode<'a>(
     let cache_scope_sha256 = hex::encode(Sha256::digest(
         serde_json::to_vec(&cache_scope).expect("cache scope is serializable"),
     ));
-    let ledger = super::context_ledger::reconcile_model_context(
+    if let Some(hashes) = context_hashes.as_deref_mut() {
+        // The archive plan already identifies the summary and history boundary.
+        // Hash the remaining inputs before reconciliation assigns event IDs.
+        let archive_block = |block: &&ContextBlock| {
+            matches!(
+                block.block_type,
+                ContextBlockType::ConversationSummary | ContextBlockType::HistoryBoundary
+            )
+        };
+        if let Some(fixed) = hashes.fixed.as_mut() {
+            fixed.update(cache_scope_sha256.as_bytes());
+            hash_projection_context_blocks(fixed, context_blocks.iter().filter(archive_block));
+        }
+        hash_projection_context_blocks(
+            &mut hashes.live,
+            context_blocks.iter().filter(|block| !archive_block(block)),
+        );
+    }
+    let ledger = super::context_ledger::reconcile_with_digests(
+        &config.message_digests,
         session,
         context_blocks,
         &real_transcript,
@@ -1397,13 +1545,11 @@ fn build_request_envelope_reconciled_for_loading_mode<'a>(
     let ledger_context = build_external_memory_context_block(session);
     let has_ledger_context = ledger_context.is_some();
     let mut current_context = ledger_context.into_iter().collect::<Vec<_>>();
+    let mut trimmed_history_reference = None;
     if !standalone_discovery {
         let permission_mode = config.permission_mode.unwrap_or_default();
-        current_context.extend(build_trimmed_history_reference(
-            session,
-            prepared_context,
-            wire_tool_schemas,
-        ));
+        trimmed_history_reference =
+            build_trimmed_history_reference(session, prepared_context, wire_tool_schemas);
         current_context.extend(build_memory_usage_context_block(
             session,
             tool_schemas,
@@ -1457,6 +1603,15 @@ fn build_request_envelope_reconciled_for_loading_mode<'a>(
             }));
         }
     }
+    if let Some(hashes) = context_hashes.as_deref_mut() {
+        if let Some(fixed) = hashes.fixed.as_mut() {
+            hash_projection_context_blocks(fixed, &trimmed_history_reference);
+        }
+        hash_projection_context_blocks(&mut hashes.live, &current_context);
+    }
+    if let Some(reference) = trimmed_history_reference {
+        current_context.insert(usize::from(has_ledger_context), reference);
+    }
     // The agenda, tool guidance and omission notice are current context,
     // outside the generated ledger. Present them before the current user.
     let has_current_context = !current_context.is_empty() || protected_history_notice.is_some();
@@ -1509,6 +1664,7 @@ fn build_request_envelope_reconciled_for_loading_mode<'a>(
     });
     // One-shot advice follows the tool batch on the wire. It is not an item in
     // the durable transcript, where dropping it would reset the cache epoch.
+    let live_tail_start = model_transcript.len();
     model_transcript.extend(request_advisories.into_iter().map(Message::user));
     if let Some(block) = build_child_tool_guidance(session, tool_schemas) {
         model_transcript.push(block.render_runtime_context_message());
@@ -1546,6 +1702,15 @@ fn build_request_envelope_reconciled_for_loading_mode<'a>(
         // handle inventory. Keeping it outside the ledger also removes every
         // stale ID from the next request as soon as its terminal poll consumes it.
         model_transcript.push(block.render_runtime_context_message());
+    }
+    if let Some(hashes) = context_hashes.as_deref_mut() {
+        let tail = &model_transcript[live_tail_start..];
+        hashes.live.update((tail.len() as u64).to_be_bytes());
+        for message in tail {
+            // These are all runtime user messages. Their text includes the
+            // typed guidance and excludes synthetic message IDs or timestamps.
+            hash_projection_part(&mut hashes.live, message.content.as_bytes());
+        }
     }
 
     // The single canonical request: stable prefix followed by one chronological
@@ -1605,6 +1770,20 @@ fn build_request_envelope_reconciled_for_loading_mode<'a>(
         cache: cache_plan,
         continuation: None,
     };
+    if let Some(hash) = context_hashes.and_then(|hashes| hashes.fixed.as_mut()) {
+        hash.update([
+            loading_mode as u8,
+            native_protocol.map_or(u8::MAX, |protocol| protocol as u8),
+        ]);
+        hash_projection_part(hash, ir.system_text.as_bytes());
+        let wire_shape = serde_json::to_vec(&(
+            wire_tool_schemas,
+            &ir.system_blocks,
+            &ir.provider_transcript_groups,
+        ))
+        .expect("provider request shape is serializable");
+        hash_projection_part(hash, &wire_shape);
+    }
     let history_catalog = if standalone_discovery {
         &[]
     } else {
@@ -2388,6 +2567,9 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     let trace_ids = observation.trace_ids();
     let mut usage_guard = ModelUsageGuard {
         runner: config.hook_runner.clone(),
+        metrics: config.metrics_collector.as_ref(),
+        metrics_session_id: session_id,
+        call_id: &call_id,
         session_birth: session.created_at,
         root_session_id: bamboo_infrastructure::telemetry::session_reference(
             &session.root_session_id,
@@ -2396,7 +2578,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             |session_id| bamboo_domain::ModelCallUsage {
                 schema_version: 1,
                 event_id: call_id.clone(),
-                call_id,
+                call_id: call_id.clone(),
                 run_id: bamboo_infrastructure::telemetry::current_run_id(&session_id),
                 session_id,
                 provider: provider_type.and_then(bamboo_infrastructure::telemetry::safe_provider),
@@ -2442,7 +2624,13 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         .with_model_window_limit(window_limit)
         .with_provider_default_output(output_limit.is_none())
         .with_tools_disabled(round_cap_summary);
-    let bootstrap_result = {
+    let changes = config
+        .session_model_router
+        .as_ref()
+        .and_then(|router| router.sessions.get(session_id))
+        .filter(|entry| entry.read().created_at == session.created_at)
+        .map(|entry| entry.model_selection_changes());
+    let bootstrap = async {
         let bootstrap = observation.scope(bamboo_llm::retry::with_upstream_retry(
             config.upstream_retry,
             crate::runtime::stream::handler::await_stream_bootstrap_observed(
@@ -2498,6 +2686,17 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         };
         drop(live_guard);
         result
+    };
+    let bootstrap_result = match changes {
+        Some(revisions) => http_retry_observer
+            .at_request_revision(
+                config.session_model_revision.unwrap_or_default(),
+                revisions,
+                bootstrap,
+            )
+            .await
+            .ok_or(AgentError::ModelSelectionChanged)?,
+        None => bootstrap.await,
     };
     let stream = bootstrap_result.and_then(|result| {
         result.map_err(|error| {
@@ -2676,24 +2875,33 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     }
     let mut stream_output = match stream_output_result {
         Ok(output) => output,
-        Err(failure) if update.as_ref().is_some_and(StreamInterruption::committed) => {
-            let _ = usage_guard.finish(
-                usage_status(&failure.error),
-                failure.partial_output.provider_usage,
-            );
-            observation.finish(crate::runtime::runner::telemetry_error_outcome(
-                &failure.error,
-            ));
-            if let Some(identity) = failure.partial_output.visible_message.filter(|_| visible) {
-                let _ = event_tx
-                    .send(AgentEvent::VisibleMessageDiscard {
-                        message_id: identity.message_id,
-                    })
-                    .await;
-            }
-            return Err(failure.error);
-        }
         Err(mut failure) => {
+            // A user can cancel a Messages response after it reports counters but
+            // before the stream delivers a terminal usage chunk to the consumer.
+            let usage = failure
+                .partial_output
+                .provider_usage
+                .or_else(|| match &failure.error {
+                    AgentError::Cancelled => completion.pending_messages_usage().map(Into::into),
+                    _ => None,
+                });
+            if let Some(reported) = reported_token_usage(usage) {
+                observation.model_usage(&reported);
+            }
+            let _ = usage_guard.finish(usage_status(&failure.error), usage);
+            if update.as_ref().is_some_and(StreamInterruption::committed) {
+                observation.finish(crate::runtime::runner::telemetry_error_outcome(
+                    &failure.error,
+                ));
+                if let Some(identity) = failure.partial_output.visible_message.filter(|_| visible) {
+                    let _ = event_tx
+                        .send(AgentEvent::VisibleMessageDiscard {
+                            message_id: identity.message_id,
+                        })
+                        .await;
+                }
+                return Err(failure.error);
+            }
             // A generic SSE/body error is no safer to replay than a watchdog
             // expiry once text, reasoning or a tool-call delta was observed.
             let replay_unsafe = provider_manages_retry_budget
@@ -2720,13 +2928,6 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                     );
                 }
             }
-            if let Some(usage) = failure.partial_output.provider_usage {
-                observation.model_usage(&token_usage(usage));
-            }
-            let _ = usage_guard.finish(
-                usage_status(&failure.error),
-                failure.partial_output.provider_usage,
-            );
             observation.finish(crate::runtime::runner::telemetry_error_outcome(
                 &failure.error,
             ));

@@ -366,7 +366,73 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // journal under its existing debug or explicit token-usage-log gate.
 // #3432 uses the default Engine wire (packages-3) and OpenAI provider
 // regressions (bamboo-llm/packages-2), with unchanged feature selections.
-const FEATURE_SOURCE_SHA256 = "9bcd9ae77507c793b06ff4110d8b4be5f3642f55892bc06c887c7b4348ce86a9";
+// #3439 retains generated preview cases in default Skills packages-1 and
+// registered Skill preview coverage in server-handlers. Additive cases are unchanged.
+// #3455 extends the existing native_work_acceptance target for an ordinary
+// Root becoming Work's execution Session. Feature ownership is unchanged.
+// #3451 covers the live model route in default server-execute and stale writes in
+// default Storage and Engine. The additive feature cases keep their existing owners.
+// #3441 runs the automatic MessageSummary route and request-context regressions
+// in the default Engine owner (packages-3).
+// #3479 exercises history replay and response conversion in the default bamboo-llm packages-2 owner.
+// #3484 covers native Work result recovery in server-app-state, the actual
+// Ultra request in server-tests-1, and the shared dispatch identity in packages-3.
+// #3485 covers cold native Ticket reconciliation and its advisory diagnostics in server-app-state.
+// #3496 keeps Child wait policy merging in default Storage (packages-0) and
+// the registered delivery and completion regressions in server-other.
+// #3499 exercises missing, readable and replaced Session Main paths in default Storage (packages-0).
+// #3498 exercises cancellable cold inventory and activation resources in default Skills (packages-1).
+// #3502 exercises workspace catalog edits after native watcher startup in default Skills (packages-1).
+// #3495 exercises search admission, skill refresh and session persistence in
+// their default owners. Windows OCR keeps its existing native coverage.
+// #3508 verifies Host callback retirement in server-app-state and live activation in packages-3.
+// #3505 keeps native shell dispatch in the default engine/tools targets and verifies Seatbelt on macOS.
+// #3511 exercises Project worktree selection and Work replay in server-tests-1.
+// Worktree inventory and patrol evidence use server-handlers and packages-3.
+// #3521 covers the persisted Root claim in packages-0 and its HTTP Execute in server-execute.
+// #3540 keeps native Schedule tests in server-other and checkpoint tests in packages-0.
+// #3544 stages the invalid mode Workflow edit in the default Skills packages-1 test.
+// #1331 exercises the default Storage journal and the server-other Child
+// steering recovery cases. Existing additive feature owners remain unchanged.
+// #3551 exercises guarded Root chat publication in Storage/packages-0 and server-chat.
+// #1333 exercises Root chat execution in the same Storage/packages-0 and server-chat owners.
+// #3556 verifies Work outputs in Tickets and Orchestration and the existing agent-tests-0 Host cases.
+// #981 covers transcript retention in Domain/packages-2 and Storage/packages-0.
+// The cancellation fixture remains in the default Engine/packages-3 suite.
+// #1272 covers Root Child quotas in Storage/packages-0, Engine/packages-3,
+// and the existing remote broker fixture in agent-tests-2.
+// #3561 exercises nested idle Child publication in server-other and Root
+// quota and retry behavior in Storage/packages-0.
+// #3565 exercises resident draft publication and replay in server-other.
+// Root birth admission retains its own default Storage packages-0 coverage.
+// #3567 covers forwarded idle Child replay and cancellation in server-other,
+// the Host dispatch in packages-3, and the remote Worker in agent-tests-2.
+// #3575 covers registered idle resident reassignment, recovery and stale
+// writers in server-other. The default Storage and Engine owners are unchanged.
+// #3582 verifies Root mode compatibility in default Storage and ordinary Ultra
+// tool and Skill eligibility in the existing Core, Engine, SDK, Server and CLI suites.
+// Retiring backlinks updates the fingerprint of the same feature-sensitive Rust files.
+// #3569 exercises native Child timeouts, passive stop notices and sibling
+// completion replay in the existing bamboo-engine packages-3 owner.
+// #3570 keeps terminal projection tests in default Storage (packages-0)
+// and wake reconciliation tests in server-app-state. The feature contexts stay intact.
+// #2420 adds the retained legacy Inbox promotion retry case to default Storage
+// (packages-0). The feature contexts and additive selections are unchanged.
+// #1066 keeps Skill Store in packages-1, the sticky replay case in packages-3,
+// and the real runner case in default Server Tools packages-4.
+// #3617 assigns the local discussion HTTP and Inbox delivery test to default
+// Server server-other. The Domain and Storage wake changes use the existing
+// default packages. The additive features and case selections stay intact.
+// #1569 gives the resolver tests to default Config in packages-4, with the
+// existing Permission owner in packages-0 and encryption integration in agent-tests-1.
+// #1570 exercises legacy key-source failures in default Config packages-4
+// and default Server server-other. Feature contexts stay unchanged.
+// #3628 exercises session prefix-cache measurement in default Engine (packages-3)
+// and persistence in default Infrastructure (packages-4). Additive cases are unchanged.
+// #3637 exercises the native Child round-trip and cold Local Chat recovery in
+// server-other. Journal cases use default Storage (packages-0), whose existing
+// V2 cleanup coverage also protects the Actor lineage. Additive cases are unchanged.
+const FEATURE_SOURCE_SHA256 = "9093e88413ea9fb5c2567ac27ef0d14845e5f6ff3ffd6edc3c703e4791004e0f";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

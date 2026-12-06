@@ -13,6 +13,9 @@ mod delta;
 #[cfg(test)]
 mod incremental_tests;
 mod schema;
+mod visible;
+
+pub use visible::{visible_message_preview, VisibleMessageSearchCandidate};
 
 const INDEX_RECENT_DAYS: i64 = 7;
 const PURGE_OLDER_THAN_DAYS: i64 = 10;
@@ -46,6 +49,11 @@ fn open_db(db_path: &Path) -> std::io::Result<Connection> {
         .map_err(|e| to_io_error(format!("sqlite busy_timeout failed: {e}")))?;
     conn.pragma_update(None, "synchronous", "NORMAL")
         .map_err(|e| to_io_error(format!("sqlite pragma synchronous failed: {e}")))?;
+    register_message_matcher(&conn)?;
+    Ok(conn)
+}
+
+pub(super) fn register_message_matcher(conn: &Connection) -> std::io::Result<()> {
     conn.create_scalar_function(
         SESSION_MATCH_CLASS_FUNCTION,
         2,
@@ -56,8 +64,7 @@ fn open_db(db_path: &Path) -> std::io::Result<Connection> {
             Ok(session_content_match_class(&content, &query))
         },
     )
-    .map_err(|e| to_io_error(format!("sqlite register search matcher failed: {e}")))?;
-    Ok(conn)
+    .map_err(|e| to_io_error(format!("sqlite register search matcher failed: {e}")))
 }
 
 #[derive(Debug, Clone)]
@@ -228,6 +235,20 @@ impl SessionSearchIndex {
         task::spawn_blocking(move || search_db(&db_path, &query, limit))
             .await
             .map_err(|error| to_io_error(format!("session search query join error: {error}")))?
+    }
+
+    /// Select visible user and assistant message candidates within a
+    /// caller-selected corpus. The Host validates candidates against storage.
+    pub async fn search_visible_message_candidates(
+        &self,
+        query: String,
+        allowed_sessions: HashSet<String>,
+        limit: usize,
+    ) -> std::io::Result<Vec<VisibleMessageSearchCandidate>> {
+        let db_path = self.db_path.clone();
+        task::spawn_blocking(move || visible::search(&db_path, &query, allowed_sessions, limit))
+            .await
+            .map_err(|error| to_io_error(format!("visible message search join error: {error}")))?
     }
 
     /// Search message content in exactly one Session.
@@ -942,6 +963,11 @@ pub fn session_message_content_matches(content: &str, query: &str) -> bool {
     session_content_match_class(content, query) > 0
 }
 
+pub(super) fn message_search_plan(query: &str) -> (Option<String>, bool) {
+    let plan = session_message_query_plan(query);
+    (plan.fts_query, plan.needs_literal_fallback)
+}
+
 /// Identify generated self-history call/result messages so derived current-
 /// Session reads can exclude self-reinforcing retrieval artifacts without
 /// treating them as conversation evidence.
@@ -1379,7 +1405,7 @@ fn read_compressed_cache_db(
     })
 }
 
-fn literal_excerpt(content: &str, query: &str, max_chars: usize) -> String {
+pub(super) fn literal_excerpt(content: &str, query: &str, max_chars: usize) -> String {
     let content_len = content.chars().count();
     if content_len <= max_chars {
         return content.to_string();

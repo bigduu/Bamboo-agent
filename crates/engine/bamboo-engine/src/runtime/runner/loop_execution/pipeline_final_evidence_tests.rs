@@ -110,6 +110,7 @@ impl LLMProvider for FinalProvider {
                         "decision": "blocked",
                         "confidence": "high",
                         "reasoning": "The required verification dependency is unavailable.",
+                        "missing_information": ["the artifact store must be restored by its owner"],
                     })
                     .to_string(),
                 },
@@ -285,6 +286,7 @@ fn fixture(enabled: bool) -> (Session, AgentLoopConfig, LoopRunState) {
     };
     let state = LoopRunState {
         session_id: session.id.clone(),
+        final_reply_id: None,
         execution_id: "final-evidence-execution".into(),
         current_inputs: None,
         model_name: "model".into(),
@@ -303,7 +305,7 @@ fn fixture(enabled: bool) -> (Session, AgentLoopConfig, LoopRunState) {
 
 async fn run(
     session: &mut Session,
-    config: &AgentLoopConfig,
+    config: &mut AgentLoopConfig,
     state: &mut LoopRunState,
     provider: Arc<FinalProvider>,
     tx: &mpsc::Sender<AgentEvent>,
@@ -328,10 +330,10 @@ fn drain(rx: &mut mpsc::Receiver<AgentEvent>) -> (String, usize) {
 
 #[tokio::test]
 async fn disabled_check_keeps_the_original_final_answer_without_an_auxiliary_call() {
-    let (mut session, config, mut state) = fixture(false);
+    let (mut session, mut config, mut state) = fixture(false);
     let provider = FinalProvider::new(Verdict::Revise);
     let (tx, mut rx) = mpsc::channel(128);
-    let result = run(&mut session, &config, &mut state, provider.clone(), &tx).await;
+    let result = run(&mut session, &mut config, &mut state, provider.clone(), &tx).await;
     assert!(result.unwrap());
     assert_eq!(drain(&mut rx), (CANDIDATE.to_string(), 1));
     assert_eq!(provider.main_calls.load(Ordering::SeqCst), 1);
@@ -366,7 +368,7 @@ async fn routing_contract_final_evidence_uses_live_pair_and_rejects_invalid_fast
         ));
         let provider = FinalProvider::new(Verdict::Revise);
         let (tx, mut rx) = mpsc::channel(128);
-        let result = run(&mut session, &config, &mut state, provider.clone(), &tx).await;
+        let result = run(&mut session, &mut config, &mut state, provider.clone(), &tx).await;
         assert_eq!(provider.main_calls.load(Ordering::SeqCst), 1);
         assert_eq!(provider.auxiliary_calls.load(Ordering::SeqCst), 0);
         if target == "unknown-account" {
@@ -418,7 +420,7 @@ async fn routing_contract_final_evidence_reloads_fast_during_the_main_stream() {
             main,
             Arc::new(NoExecution),
             &CancellationToken::new(),
-            &config,
+            &mut config,
             &mut state,
         )
         .await;
@@ -487,7 +489,7 @@ async fn routing_contract_gold_terminal_reloads_fast_during_the_main_stream() {
             main,
             Arc::new(NoExecution),
             &CancellationToken::new(),
-            &config,
+            &mut config,
             &mut state,
         )
         .await
@@ -630,7 +632,7 @@ async fn routing_contract_final_evidence_skips_invalid_unused_role_without_tool_
     let provider = FinalProvider::new(Verdict::Revise);
     let (tx, mut rx) = mpsc::channel(128);
     assert!(
-        run(&mut session, &config, &mut state, provider.clone(), &tx)
+        run(&mut session, &mut config, &mut state, provider.clone(), &tx)
             .await
             .unwrap()
     );
@@ -643,10 +645,10 @@ async fn routing_contract_final_evidence_skips_invalid_unused_role_without_tool_
 
 #[tokio::test]
 async fn enabled_check_emits_and_saves_only_the_correction_and_accounts_once() {
-    let (mut session, config, mut state) = fixture(true);
+    let (mut session, mut config, mut state) = fixture(true);
     let provider = FinalProvider::new(Verdict::Revise);
     let (tx, mut rx) = mpsc::channel(128);
-    let result = run(&mut session, &config, &mut state, provider.clone(), &tx).await;
+    let result = run(&mut session, &mut config, &mut state, provider.clone(), &tx).await;
     assert!(result.unwrap());
     assert_eq!(drain(&mut rx), (CORRECTED.to_string(), 1));
     let answer = session.messages.last().unwrap();
@@ -676,10 +678,10 @@ async fn enabled_check_emits_and_saves_only_the_correction_and_accounts_once() {
 
 #[tokio::test]
 async fn invalid_verdict_does_not_publish_the_candidate_but_retains_billed_usage() {
-    let (mut session, config, mut state) = fixture(true);
+    let (mut session, mut config, mut state) = fixture(true);
     let provider = FinalProvider::new(Verdict::InvalidReference);
     let (tx, mut rx) = mpsc::channel(128);
-    let result = run(&mut session, &config, &mut state, provider.clone(), &tx).await;
+    let result = run(&mut session, &mut config, &mut state, provider.clone(), &tx).await;
     assert!(matches!(result, Err(AgentError::LLM(_))));
     assert_eq!(drain(&mut rx), (String::new(), 0));
     assert_eq!(provider.main_calls.load(Ordering::SeqCst), 1);
@@ -691,7 +693,7 @@ async fn invalid_verdict_does_not_publish_the_candidate_but_retains_billed_usage
 
 #[tokio::test]
 async fn cancelled_check_never_emits_complete_and_keeps_received_auxiliary_usage() {
-    let (mut session, config, mut state) = fixture(true);
+    let (mut session, mut config, mut state) = fixture(true);
     let provider = FinalProvider::new(Verdict::CancelAfterUsage);
     let (tx, mut rx) = mpsc::channel(128);
     let cancel = CancellationToken::new();
@@ -701,7 +703,7 @@ async fn cancelled_check_never_emits_complete_and_keeps_received_auxiliary_usage
         provider.clone(),
         Arc::new(NoExecution),
         &cancel,
-        &config,
+        &mut config,
         &mut state,
     );
     let cancellation = async {
@@ -787,7 +789,7 @@ async fn stop_hook_continuation_keeps_original_evidence_and_checks_only_the_fina
     let probe = install_probe(&mut config, true);
     let provider = FinalProvider::new(Verdict::Revise);
     let (tx, mut rx) = mpsc::channel(128);
-    let result = run(&mut session, &config, &mut state, provider.clone(), &tx).await;
+    let result = run(&mut session, &mut config, &mut state, provider.clone(), &tx).await;
     assert!(result.unwrap());
     assert_eq!(probe.calls.load(Ordering::SeqCst), 2);
     assert_eq!(provider.main_calls.load(Ordering::SeqCst), 2);
@@ -804,10 +806,10 @@ async fn stop_hook_continuation_keeps_original_evidence_and_checks_only_the_fina
 #[tokio::test]
 async fn native_discovery_replays_progress_once_with_the_committed_identity_before_final_check() {
     for (enabled, thought_only) in [(false, false), (true, false), (false, true), (true, true)] {
-        let (mut session, config, mut state) = fixture(enabled);
+        let (mut session, mut config, mut state) = fixture(enabled);
         let provider = FinalProvider::new(Verdict::NativeSearch(thought_only));
         let (tx, mut rx) = mpsc::channel(128);
-        let result = run(&mut session, &config, &mut state, provider.clone(), &tx).await;
+        let result = run(&mut session, &mut config, &mut state, provider.clone(), &tx).await;
         assert!(result.unwrap());
         let mut current_id = None;
         let mut texts = Vec::new();
@@ -897,7 +899,7 @@ async fn gold_committed_candidate_is_revised_in_place_without_a_duplicate_or_sta
         let probe = install_probe(&mut config, false);
         let provider = FinalProvider::new(verdict);
         let (tx, mut rx) = mpsc::channel(128);
-        let result = run(&mut session, &config, &mut state, provider.clone(), &tx).await;
+        let result = run(&mut session, &mut config, &mut state, provider.clone(), &tx).await;
         let candidate_id = probe.candidate_id.lock().unwrap().clone().unwrap();
         let revised = matches!(verdict, Verdict::Revise);
         if revised {

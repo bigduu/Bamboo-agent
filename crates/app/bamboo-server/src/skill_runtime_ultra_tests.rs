@@ -31,14 +31,24 @@ impl LLMProvider for UltraProvider {
             self.entered.notify_one();
             self.release.notified().await;
             vec![
-                LLMChunk::ToolCalls(vec![ToolCall {
-                    id: "ultra-real-read".into(),
-                    tool_type: "function".into(),
-                    function: FunctionCall {
-                        name: "Read".into(),
-                        arguments: json!({"file_path":self.task}).to_string(),
+                LLMChunk::ToolCalls(vec![
+                    ToolCall {
+                        id: "ultra-real-read".into(),
+                        tool_type: "function".into(),
+                        function: FunctionCall {
+                            name: "Read".into(),
+                            arguments: json!({"file_path":self.task}).to_string(),
+                        },
                     },
-                }]),
+                    ToolCall {
+                        id: "ultra-jiandu-recall".into(),
+                        tool_type: "function".into(),
+                        function: FunctionCall {
+                            name: "memory".into(),
+                            arguments: json!({"action":"session_read"}).to_string(),
+                        },
+                    },
+                ]),
                 LLMChunk::Done,
             ]
         } else {
@@ -48,6 +58,12 @@ impl LLMProvider for UltraProvider {
                 .expect("actual allowed Root Read must return to the provider");
             assert_eq!(result.tool_success, Some(true), "{}", result.content);
             assert!(result.content.contains("ULTRA_VERIFIED_TASK"));
+            let recalled = messages
+                .iter()
+                .find(|message| message.tool_call_id.as_deref() == Some("ultra-jiandu-recall"))
+                .expect("the Jiandu recall must return to the provider");
+            assert_eq!(recalled.tool_success, Some(true), "{}", recalled.content);
+            assert!(recalled.content.contains("JIANDU_ROOT_RECALL_NOTE"));
             vec![
                 LLMChunk::Token("Ultra verified the local task".into()),
                 LLMChunk::Done,
@@ -66,7 +82,7 @@ fn ultra_provider(home: &Path) -> Arc<UltraProvider> {
         release: tokio::sync::Notify::new(),
     })
 }
-async fn reserved_ultra(
+async fn reserve_root(
     state: &web::Data<AppState>,
     provider: &UltraProvider,
     id: &str,
@@ -81,12 +97,10 @@ async fn reserved_ultra(
         request["thinking_mode"] = "ultra".into();
     }
     let (status, body) = http(state, "/api/v1/chat", request).await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
-    let root = state.storage.load_session(id).await.unwrap().unwrap();
-    assert!(registered_main(&root) && !ordinary_main(&root));
-    assert!(root.root_tool_authority_revision > 0);
-    let (status, body) = http(state, &format!("/api/v1/execute/{id}"), json!({})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let root = state.storage.load_session(id).await.unwrap().unwrap();
+    assert!(registered_main(&root));
+    assert_eq!(body["status"], "started", "{body}");
     tokio::time::timeout(
         std::time::Duration::from_secs(30),
         provider.entered.notified(),
@@ -111,158 +125,130 @@ async fn reserved_ultra(
 }
 
 #[actix_web::test]
-async fn native_http_ultra_uses_finite_host_and_exact_registered_root_inventory() {
+async fn native_http_ultra_shares_standard_inventory_and_executes_jiandu_recall() {
     let _proof = HTTP_PROOF.lock().await;
     let home = tempfile::tempdir().unwrap();
     write_skill(home.path(), "native-proof", true);
     let provider = ultra_provider(home.path());
     let state = state(home.path(), provider.clone()).await;
-    let expected = state
-        .tools_for(ToolSurface::Root)
-        .list_tools()
-        .into_iter()
-        .map(|tool| tool.function.name)
-        .filter(|name| bamboo_domain::orchestration_only_allows_execution_name(name))
-        .collect::<BTreeSet<_>>();
-    // UltraProvider uses the legacy full catalog, which omits coordination
-    // because that capability requires a tool discovery route.
-    let coordination = bamboo_domain::SESSION_COORDINATION_TOOL_NAME;
-    let mut expected_wire = expected.clone();
-    assert!(expected_wire.remove(coordination));
-    let mut root = Session::new("ultra-finite-inventory", "test-model");
-    root.set_root_orchestration_only(true).unwrap();
-    root.title_generated = true;
-    for (key, value) in [
-        ("skill_runtime_selected_skill_ids", "[\"native-proof\"]"),
-        ("skill_runtime_selection_source", "explicit"),
-        (
-            "skill_runtime_last_load_summary",
-            "OLD_SKILL_BYTES_MUST_STAY_INERT",
-        ),
-    ] {
-        root.metadata.insert(key.into(), value.into());
-    }
-    state.storage.save_session(&root).await.unwrap();
-    let executor = reserved_ultra(&state, &provider, "ultra-finite-inventory").await;
-    let durable = state
-        .storage
-        .load_session("ultra-finite-inventory")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        durable.metadata["skill_runtime_selection_source"],
-        "explicit"
-    );
-    assert!(executor.run.policy.orchestration_only);
-    let actual = executor
-        .list_tools()
-        .into_iter()
-        .map(|tool| tool.function.name)
-        .collect::<BTreeSet<_>>();
-    assert_eq!(actual, expected);
-    assert!(executor.owns_exact_tool(coordination));
-    assert_eq!(provider.requests.lock().unwrap()[0].1, expected_wire);
-    for name in ["Write", "Edit", "exec_command", "write_stdin"] {
-        assert!(actual.contains(name));
-        assert!(executor.owns_exact_tool(name));
-    }
-    for name in [
-        "skills_list",
-        "skills_read",
-        "load_skill",
-        "read_skill_resource",
-    ] {
-        assert!(!executor.owns_exact_tool(name));
-        assert!(executor.exact_tool_owner(name).is_none());
-        let call = ToolCall {
-            id: format!("ultra-denied-{name}"),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: name.into(),
-                arguments: "{}".into(),
-            },
+    let mut standard_inventory = None;
+    for ultra in [false, true] {
+        let id = if ultra {
+            "ultra-memory-root"
+        } else {
+            "standard-memory-root"
         };
-        let error = executor
-            .execute_with_context(
-                &call,
-                ToolExecutionContext {
-                    session_id: Some("ultra-finite-inventory"),
-                    ..ToolExecutionContext::none(&call.id)
-                },
+        let mut root = Session::new(id, "test-model");
+        root.set_root_orchestration_only(ultra).unwrap();
+        root.title_generated = true;
+        state.storage.save_session(&root).await.unwrap();
+        state
+            .memory_store
+            .write_session_topic(
+                id,
+                bamboo_memory::memory_store::DEFAULT_SESSION_TOPIC,
+                "JIANDU_ROOT_RECALL_NOTE",
             )
             .await
-            .unwrap_err();
-        assert!(error.to_string().contains("outside its Root authority"));
+            .unwrap();
+        let executor = reserve_root(&state, &provider, id).await;
+        assert_eq!(executor.run.policy.thinking_mode, root.root_thinking_mode());
+        for name in [
+            "Read",
+            "Write",
+            "exec_command",
+            "memory",
+            "skills_list",
+            "skills_read",
+        ] {
+            assert!(executor.owns_exact_tool(name), "{name}");
+        }
+        for name in ["load_skill", "read_skill_resource"] {
+            assert!(executor.exact_tool_owner(name).is_none(), "{name}");
+        }
+        let (messages, inventory) = provider.requests.lock().unwrap()[0].clone();
+        for name in ["memory", "skills_list", "skills_read", "session_loop"] {
+            assert!(inventory.contains(name), "{name}");
+        }
+        assert!(!inventory.contains("work_dispatch"));
+        assert!(messages
+            .iter()
+            .all(|message| !message.content.contains("JIANDU_ROOT_RECALL_NOTE")));
+        if let Some(standard) = &standard_inventory {
+            assert_eq!(&inventory, standard);
+        } else {
+            standard_inventory = Some(inventory);
+        }
+        provider.release.notify_one();
+        assert!(matches!(done(&state, id).await, AgentStatus::Completed));
+        assert!(!executor.run.live.load(Ordering::Acquire));
+        let finished = state.storage.load_session(id).await.unwrap().unwrap();
+        assert!(finished.messages.iter().any(|message| {
+            message.tool_call_id.as_deref() == Some("ultra-jiandu-recall")
+                && message.tool_success == Some(true)
+                && message.content.contains("JIANDU_ROOT_RECALL_NOTE")
+        }));
+        provider.requests.lock().unwrap().clear();
     }
-    provider.release.notify_one();
-    assert!(matches!(
-        done(&state, "ultra-finite-inventory").await,
-        AgentStatus::Completed
-    ));
-    let requests = provider.requests.lock().unwrap();
-    assert_eq!(requests.len(), 2);
-    assert!(requests.iter().all(|(messages, schemas)| {
-        *schemas == expected_wire
-            && messages.iter().all(|message| {
-                !message.content.contains("Using Skills")
-                    && !message
-                        .content
-                        .contains("Required Explicit Workflow Activation")
-                    && !message.content.contains("MAIN_EOF_native-proof")
-                    && !message.content.contains("OLD_SKILL_BYTES_MUST_STAY_INERT")
-            })
-    }));
-    assert!(!executor.run.live.load(Ordering::Acquire));
-    let root = state
-        .storage
-        .load_session("ultra-finite-inventory")
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(root
-        .messages
-        .iter()
-        .any(|message| message.role == Role::Assistant
-            && message.content.contains("Ultra verified the local task")));
 }
 
 #[actix_web::test]
-async fn native_http_ultra_rejects_skill_selection_without_mutating_inbox() {
+async fn native_http_ultra_executes_the_selected_skill() {
     let _proof = HTTP_PROOF.lock().await;
     let home = tempfile::tempdir().unwrap();
-    write_skill(home.path(), "native-proof", true);
-    let provider = ultra_provider(home.path());
+    let expected = write_skill(home.path(), "native-proof", false);
+    let provider = provider(home.path(), 4096, false);
     let state = state(home.path(), provider.clone()).await;
-    let id = "ultra-reject-selected-skill";
+    let id = "ultra-selected-skill";
     let mut root = Session::new(id, "test-model");
     root.set_root_orchestration_only(true).unwrap();
     root.title_generated = true;
     state.storage.save_session(&root).await.unwrap();
-    let before = state.session_inbox.inspect(id).await.unwrap();
-    let (status, body) = http(
+    let (status, receipt) = http(
         &state,
-        "/api/v1/chat",
+        "/__test/chat/admit",
         json!({
-            "session_id":id,"message":"must not become an accepted input",
+            "session_id":id,"message":"Use the selected Skill","workspace_path":home.path(),
             "workflow_selection":selection(&state,"native-proof").await,
         }),
     )
     .await;
-    assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert_eq!(
-        body["error"]["code"],
-        "root_orchestration_incompatible_mode"
-    );
-    let after = state.session_inbox.inspect(id).await.unwrap();
-    assert_eq!(before, after);
+    assert_eq!(status, StatusCode::CREATED, "{receipt}");
+    let input_id = receipt["message_id"].as_str().unwrap();
+    assert!(state
+        .session_inbox
+        .inspect(id)
+        .await
+        .unwrap()
+        .activation_pending());
     let current = state.storage.load_session(id).await.unwrap().unwrap();
-    assert!(current.messages.is_empty());
+    assert!(current
+        .messages
+        .iter()
+        .all(|message| message.id != input_id));
     assert_eq!(
         current.root_tool_authority_revision,
         root.root_tool_authority_revision
     );
-    assert!(provider.requests.lock().unwrap().is_empty());
+    assert!(provider.trace.lock().unwrap().requests.is_empty());
+
+    let (status, body) = http(
+        &state,
+        "/api/v1/chat",
+        json!({"action":"resume","session_id":id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert!(matches!(done(&state, id).await, AgentStatus::Completed));
+    let trace = provider.trace.lock().unwrap();
+    assert!(trace.failures.is_empty(), "{:?}", trace.failures);
+    assert!(trace.task_completed);
+    assert_eq!(
+        trace.contents[&("native-proof".into(), "SKILL.md".into())],
+        expected
+    );
+    let actual_user = trace.requests[0].iter().find(|m| m.id == input_id).unwrap();
+    assert!(actual_user.content.contains("Explicit Skill"));
 }
 
 #[actix_web::test]
@@ -287,7 +273,7 @@ async fn native_http_ultra_fences_durable_mode_changes_and_inerts_old_instructio
         root.metadata.insert(key.into(), value.into());
     }
     state.storage.save_session(&root).await.unwrap();
-    let executor = reserved_ultra(&state, &provider, id).await;
+    let executor = reserve_root(&state, &provider, id).await;
     let durable = state.storage.load_session(id).await.unwrap().unwrap();
     assert_eq!(
         durable.metadata["skill_runtime_selection_source"],
@@ -312,7 +298,7 @@ async fn native_http_ultra_fences_durable_mode_changes_and_inerts_old_instructio
             .is_err(),
         "same-revision mode changes cannot pass the captured host fence"
     );
-    executor.run.check_durable_session().await.unwrap();
+    executor.run.check_ordinary_durable_session().await.unwrap();
     let epoch = durable.root_mode_transition_epoch;
     let operation = format!(
         "/api/v1/sessions/{id}/root-mode-operations/{epoch}:{}",
@@ -333,7 +319,7 @@ async fn native_http_ultra_fences_durable_mode_changes_and_inerts_old_instructio
     assert!(
         body["root_tool_authority_revision"].as_u64().unwrap() > executor.run.policy.root_revision
     );
-    assert!(executor.run.check_durable_session().await.is_err());
+    assert!(executor.run.check_ordinary_durable_session().await.is_err());
     let (status, body) = http(&state, &format!("/api/v1/sessions/{id}/stop"), json!({})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     provider.release.notify_one();

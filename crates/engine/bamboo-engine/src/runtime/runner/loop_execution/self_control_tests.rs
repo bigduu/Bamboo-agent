@@ -330,7 +330,8 @@ impl Fixture {
         let tools = Arc::new(bamboo_tools::BuiltinToolExecutor::new());
         let storage = self.storage.clone();
         let config = self.config.take().expect("one activation per fixture");
-        let run = run_agent_loop_with_config(
+        // Keep the runner state off the stack of the nested joins.
+        let run = Box::pin(run_agent_loop_with_config(
             &mut self.session,
             INITIAL_PROMPT.into(),
             tx,
@@ -338,7 +339,7 @@ impl Fixture {
             tools,
             cancel,
             config,
-        );
+        ));
         Self::drive_and_observe(run, storage, rx).await
     }
 
@@ -616,7 +617,19 @@ fn admitted_objectives(messages: &[Message]) -> Vec<(&str, u64)> {
 
 #[tokio::test]
 async fn self_control_real_runner_start_admits_two_iterations_after_request_round() {
+    assert_self_control_start_admits_two_iterations(false).await;
+}
+
+async fn assert_self_control_start_admits_two_iterations(ultra: bool) {
     let mut fixture = Fixture::new(2, 6).await;
+    if ultra {
+        fixture.session.set_root_orchestration_only(true).unwrap();
+        fixture
+            .storage
+            .save_session(&fixture.session)
+            .await
+            .unwrap();
+    }
     let provider = Arc::new(ScriptedProvider::new(
         Script::TwoIterations,
         fixture.storage.clone(),
@@ -682,6 +695,7 @@ async fn self_control_real_runner_start_admits_two_iterations_after_request_roun
         .unwrap()
         .unwrap();
     assert_eq!(read_loop_state(&stored).unwrap().unwrap(), state);
+    assert_eq!(stored.root_orchestration_only_enabled(), ultra);
     fixture.close().await;
 }
 
@@ -1127,29 +1141,8 @@ fn self_control_keeps_existing_static_plan_gate_even_for_readonly_status() {
 }
 
 #[tokio::test]
-async fn self_control_real_runner_ultra_root_is_rejected_before_provider() {
-    let mut fixture = Fixture::new(2, 6).await;
-    fixture.session.set_root_orchestration_only(true).unwrap();
-    fixture
-        .storage
-        .save_session(&fixture.session)
-        .await
-        .unwrap();
-    let provider = Arc::new(ScriptedProvider::new(
-        Script::TwoIterations,
-        fixture.storage.clone(),
-    ));
-    let (result, events) = fixture
-        .run(provider.clone(), CancellationToken::new())
-        .await;
-    assert!(result.is_err());
-    assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
-    assert!(
-        events.is_empty(),
-        "posture refusal must precede setup and provider work"
-    );
-    assert!(read_loop_state(&fixture.session).unwrap().is_none());
-    fixture.close().await;
+async fn self_control_real_runner_ultra_root_admits_two_iterations_after_request_round() {
+    assert_self_control_start_admits_two_iterations(true).await;
 }
 
 #[tokio::test]

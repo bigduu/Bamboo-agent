@@ -1,13 +1,18 @@
 //! Real CLI Host → default current_exe worker. Only the model endpoint is fake.
 #![cfg(unix)]
+#[path = "support/listener_discovery.rs"]
+mod listener_discovery;
+
 use actix_web::{web, App, HttpResponse, HttpServer};
 use bamboo_agent_core::storage::Storage;
 use bamboo_domain::{
     Role, Session, SessionInboxLimits, SessionInboxPort, DISCOVERY_CONTROL_FALLBACK_TOOL_NAME,
 };
 use bamboo_storage::{FileSessionInbox, SessionStoreV2};
+use listener_discovery::ListenerDiscovery;
 use serde_json::{json, Value};
 use std::{
+    net::TcpListener,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -435,24 +440,17 @@ impl Drop for Host {
         let _ = self.0.wait();
     }
 }
-fn start(data: &Path, port: u16) -> Host {
+fn start(data: &Path) -> Host {
     let log = std::fs::File::create(data.join("host.log")).unwrap();
     Host(
         Command::new(env!("CARGO_BIN_EXE_bamboo"))
-            .args([
-                "serve",
-                "--bind",
-                "127.0.0.1",
-                "--port",
-                &port.to_string(),
-                "--data-dir",
-            ])
+            .args(["serve", "--bind", "127.0.0.1", "--port", "0", "--data-dir"])
             .arg(data)
             .current_dir(data)
             .env("HOME", data.join("home"))
             .env("BAMBOO_JIANDU_DATA_DIR", data.join("jiandu"))
             .env_remove("RUST_MIN_STACK")
-            .env("RUST_LOG", "warn")
+            .env("RUST_LOG", "warn,bamboo_server::server::entrypoints=info")
             .stdout(Stdio::from(log.try_clone().unwrap()))
             .stderr(Stdio::from(log))
             .spawn()
@@ -538,38 +536,52 @@ async fn fixture(role: Option<&'static str>, fast_grandchild: bool) {
         serde_json::to_vec(&config).unwrap(),
     )
     .unwrap();
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let mut host = start(&data, port);
+    // Keep a competing listener alive across startup. The Host chooses its own
+    // port when it binds, and its current log identifies the endpoint to probe.
+    let competitor = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let mut host = start(&data);
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(15))
         .build()
         .unwrap();
-    let base = format!("http://127.0.0.1:{port}/api/v1");
-    tokio::time::timeout(Duration::from_secs(30), async {
+    let log = data.join("host.log");
+    let mut listener = ListenerDiscovery::new(0);
+    let address = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             assert!(
                 host.0.try_wait().unwrap().is_none(),
                 "{}",
-                std::fs::read_to_string(data.join("host.log")).unwrap()
+                std::fs::read_to_string(&log).unwrap()
             );
-            if client
-                .get(format!("{base}/health"))
-                .send()
-                .await
-                .is_ok_and(|r| r.status().is_success())
-            {
-                break;
+            if let Some(address) = listener.read(&log).expect("read current Host listener") {
+                if client
+                    .get(format!("http://{address}/api/v1/health"))
+                    .send()
+                    .await
+                    .is_ok_and(|response| response.status().is_success())
+                {
+                    assert!(
+                        host.0.try_wait().unwrap().is_none(),
+                        "Host exited during health"
+                    );
+                    break address;
+                }
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
     .await
-    .unwrap();
+    .expect("compact Host must announce its listener and become healthy");
+    assert_ne!(address, competitor.local_addr().unwrap());
+    assert_eq!(
+        TcpListener::bind(address)
+            .expect_err("Host still owns its listener")
+            .kind(),
+        std::io::ErrorKind::AddrInUse
+    );
+    drop(competitor);
+    let base = format!("http://{address}/api/v1");
     let created = client.post(format!("{base}/chat")).json(&json!({"session_id":"compact-root",
         "message":"Delegate the complete task and correct the same child", "model":"compact-root", "provider":"openai",
         "model_ref":{"provider":"openai","model":"compact-root"},"thinking_mode":"ultra",
@@ -579,14 +591,6 @@ async fn fixture(role: Option<&'static str>, fast_grandchild: bool) {
         "{}",
         created.text().await.unwrap()
     );
-    assert!(client
-        .post(format!("{base}/execute/compact-root"))
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap()
-        .status()
-        .is_success());
     let parent = tokio::time::timeout(Duration::from_secs(90), async {
         loop {
             assert!(

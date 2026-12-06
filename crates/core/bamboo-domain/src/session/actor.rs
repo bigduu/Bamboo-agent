@@ -500,8 +500,12 @@ pub enum ActorDirectoryError {
     PlacementIntentConflict,
     #[error("actor authority record is malformed, unsupported, or inconsistent")]
     Corrupt,
+    #[error("Root Main terminal fact failed validation: {0}")]
+    RootTerminalFactInvalid(&'static str),
     #[error("actor activation is already owned by another live attempt")]
     Busy,
+    #[error("root child admission limit reached")]
+    RootChildAdmissionLimit,
     #[error("actor activation fence is stale or expired")]
     StaleFence,
     #[error("actor lifecycle transition is invalid")]
@@ -618,6 +622,17 @@ pub trait ActorDirectoryPort: Send + Sync {
         _owner: &crate::RootActorRuntimeWrite,
         _now: DateTime<Utc>,
         _outcome: ActorActivationFinish,
+        _publish: Option<crate::storage::RootActorRuntimePublisher>,
+    ) -> Result<ActorActivation, ActorDirectoryError> {
+        Err(ActorDirectoryError::InvalidTransition)
+    }
+
+    /// Cancel a rejected Root admission while preserving the previous run's
+    /// projection if this owner has not written an observation.
+    async fn finish_rejected_root_admission(
+        &self,
+        _owner: &crate::RootActorRuntimeWrite,
+        _now: DateTime<Utc>,
         _publish: Option<crate::storage::RootActorRuntimePublisher>,
     ) -> Result<ActorActivation, ActorDirectoryError> {
         Err(ActorDirectoryError::InvalidTransition)

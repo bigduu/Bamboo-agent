@@ -5,6 +5,7 @@
 //! to clients. The agent loop passes a `ToolExecutionContext` that allows tools
 //! to emit `AgentEvent`s while they run.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use tokio::sync::mpsc;
@@ -81,21 +82,58 @@ impl AssistantToolCallBatch {
         calls: &[ToolCall],
         resolve_execution_name: impl Fn(&str) -> Option<String>,
     ) -> Option<Self> {
+        Self::capture_checkpointed(session, calls, &HashSet::new(), resolve_execution_name)
+    }
+
+    /// Bind usable calls to their durable assistant while preserving ID
+    /// ambiguity in the entire original provider batch.
+    pub fn capture_checkpointed(
+        session: &Session,
+        calls: &[ToolCall],
+        failed_arguments: &HashSet<String>,
+        resolve_execution_name: impl Fn(&str) -> Option<String>,
+    ) -> Option<Self> {
         let message = session.messages.last()?;
-        if message.role != Role::Assistant
-            || message.id.is_empty()
-            || message.tool_calls.as_deref() != Some(calls)
-        {
+        let checkpointed = message.tool_calls.as_deref()?;
+        if message.role != Role::Assistant || message.id.is_empty() {
+            return None;
+        }
+        let mut ambiguous = HashSet::new();
+        let mut durable = checkpointed.iter();
+        for call in calls {
+            if failed_arguments.contains(&call.function.arguments) {
+                ambiguous.insert(call.id.as_str());
+            } else if durable.next() != Some(call) {
+                return None;
+            }
+        }
+        if durable.next().is_some() {
             return None;
         }
         Some(Self {
             session_id: session.id.clone(),
             message_id: Arc::from(message.id.as_str()),
-            calls: calls
+            calls: checkpointed
                 .iter()
+                .filter(|call| !ambiguous.contains(call.id.as_str()))
                 .map(|call| (call.clone(), resolve_execution_name(&call.function.name)))
                 .collect(),
         })
+    }
+
+    /// Rebuild one occurrence after the Host binds a forwarded checkpoint
+    /// to its current logical caller. This carries dispatch identity only.
+    pub fn from_forwarded_checkpoint(
+        caller: &Session,
+        assistant_message_id: &bamboo_domain::SessionMessageId,
+        call: ToolCall,
+    ) -> Self {
+        let execution_name = call.function.name.clone();
+        Self {
+            session_id: caller.id.clone(),
+            message_id: Arc::from(assistant_message_id.as_str()),
+            calls: vec![(call, Some(execution_name))],
+        }
     }
 
     pub async fn scope<F: std::future::Future>(batch: Option<Self>, dispatch: F) -> F::Output {
@@ -921,6 +959,46 @@ mod session_flags_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn checkpointed_batch_keeps_only_unambiguous_call_origins() {
+        let call = |id: &str, args: &str| ToolCall {
+            id: id.into(),
+            tool_type: "function".into(),
+            function: crate::tools::FunctionCall {
+                name: "Read".into(),
+                arguments: args.into(),
+            },
+        };
+        let usable = vec![call("shared", "{}"), call("unique", "{}")];
+        let mut session = Session::new("checkpoint", "fixture");
+        let message = crate::Message::assistant("", Some(usable.clone()));
+        let anchor = message.id.clone();
+        session.add_message(message);
+        let mut original = usable;
+        original.push(call("shared", "{"));
+        let failed = HashSet::from(["{".to_owned()]);
+        assert!(AssistantToolCallBatch::capture_checkpointed(
+            &session,
+            &original[1..],
+            &failed,
+            |name| Some(name.into())
+        )
+        .is_none());
+        let batch =
+            AssistantToolCallBatch::capture_checkpointed(&session, &original, &failed, |name| {
+                Some(name.into())
+            })
+            .unwrap();
+        AssistantToolCallBatch::scope(Some(batch), async {
+            assert!(assistant_tool_call_for_dispatch(&session.id, "shared", "Read").is_none());
+            let (message_id, args) =
+                assistant_tool_call_for_dispatch(&session.id, "unique", "Read").unwrap();
+            assert_eq!(message_id.as_ref(), anchor);
+            assert_eq!(args, "{}");
+        })
+        .await;
+    }
 
     #[tokio::test]
     async fn root_human_tool_input_is_single_use_and_does_not_escape_dispatch() {

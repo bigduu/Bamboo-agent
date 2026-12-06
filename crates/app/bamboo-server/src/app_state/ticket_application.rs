@@ -76,7 +76,9 @@ mod admission;
 pub(crate) mod codex_handoff;
 mod initialization;
 mod managed_work;
+pub use managed_work::BindWorkSession;
 mod memory_sources;
+mod native_result_diagnostics;
 pub(crate) mod project_manager;
 pub(crate) mod project_scan;
 pub use initialization::{ScopeInitialization, ScopeInitializationError};
@@ -104,6 +106,12 @@ pub use token_budget::WorkTokenBudgetSetup;
 mod tests;
 
 impl TicketApplication {
+    fn project_work_host(&self) -> Result<&managed_work::ManagedWorkHost> {
+        self.managed_work_host
+            .get()
+            .ok_or_else(|| Error::AuthorityUnavailable("Project Work Host is unavailable".into()))
+    }
+
     pub async fn open(root: &Path, storage: Arc<dyn Storage>, config: Arc<RwLock<Config>>) -> Self {
         let opened = Self::open_scope(root, storage.as_ref(), &config)
             .await
@@ -421,15 +429,31 @@ impl TicketApplication {
         let (service, _) = self.authority(Principal::Runtime).await?;
         let snapshot = service.published()?.1;
         let mut first_error = None;
+        let mut blocked = std::collections::BTreeMap::new();
+        let mut unconfirmed = BTreeSet::new();
         for assignment in snapshot.assignments.values() {
-            if let Err(error) = self
+            match self
                 .reconcile_completed_native_result(&service, assignment)
                 .await
             {
-                tracing::warn!(assignment_id = %assignment.id, %error, "native Ticket result retained for reconciliation");
-                first_error.get_or_insert(error);
+                Ok(Some(conflict)) => {
+                    blocked.insert(assignment.id.clone(), conflict);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(assignment_id = %assignment.id, %error, "native Ticket result retained for reconciliation");
+                    unconfirmed.insert(assignment.id.clone());
+                    first_error.get_or_insert(error);
+                }
             }
         }
+        native_result_diagnostics::report(
+            &self.root,
+            &snapshot.binding.scope_id,
+            blocked,
+            unconfirmed,
+        )
+        .await;
         match first_error {
             Some(error) => Err(error),
             None => Ok(()),
@@ -440,9 +464,9 @@ impl TicketApplication {
         &self,
         service: &TicketService,
         assignment: &Assignment,
-    ) -> Result<()> {
+    ) -> Result<Option<native_result_diagnostics::BlockedIdentity>> {
         let Some(receipt) = &assignment.runtime else {
-            return Ok(());
+            return Ok(None);
         };
         let snapshot = service.published()?.1;
         let intent = &snapshot.intents[&assignment.dispatch_key];
@@ -458,11 +482,11 @@ impl TicketApplication {
                     )?;
                 }
             }
-            return Ok(());
+            return Ok(None);
         }
         let child_id = ticket_runtime::ticket_child_id(&assignment.dispatch_key);
         let Some(child) = self.storage.load_runtime_control_plane(&child_id).await? else {
-            return Ok(());
+            return Ok(None);
         };
         if child.last_run_status().as_deref() != Some("completed")
             || child
@@ -471,46 +495,28 @@ impl TicketApplication {
                 .map(String::as_str)
                 != Some("stopped")
         {
-            return Ok(());
+            return Ok(None);
         }
         let snapshot = service.published()?.1;
         let intent = snapshot
             .intents
             .get(&assignment.dispatch_key)
             .ok_or_else(|| Error::ScopeDenied("completed Ticket dispatch intent missing".into()))?;
-        let mut expected = ticket_runtime::dispatch_binding(
+        let expected = ticket_runtime::dispatch_binding(
             service,
             &assignment.dispatch_key,
             &intent.immutable_spec,
         )?;
-        expected.receipt = Some(receipt.clone());
-        expected.receipt_created_at = Some(child.created_at);
         let actual = ticket_runtime::read_dispatch(&child)?;
-        // The request ceiling is canonical Host metadata, additional to the
-        // unchanged immutable Ticket operation/spec identity.
-        expected.max_rounds = actual.as_ref().and_then(|binding| binding.max_rounds);
-        if child.kind != bamboo_domain::SessionKind::Child
-            || child.id != child_id
-            || child.parent_session_id.as_deref()
-                != Some(snapshot.binding.supervisor_session_id.as_str())
-            || child.root_session_id != snapshot.binding.supervisor_session_id
-            || child
-                .metadata
-                .get(bamboo_engine::ticket_worker_plan::TICKET_LOCAL_PLAN_KEY)
-                != Some(&assignment.id)
-            || actual.as_ref() != Some(&expected)
-            || receipt.session_id != child.id
-            || receipt.run_id.is_empty()
-            || child.metadata.get("runtime.local_task.run_id") != Some(&receipt.run_id)
-            || child.metadata.get("runtime.local_task.child_birth")
-                != Some(&child.created_at.to_rfc3339())
-            || child.metadata.get("external.agent_id").is_some_and(|id| {
-                id != bamboo_engine::external_agents::config::LOCAL_ACTOR_AGENT_ID
-            })
-        {
-            return Err(Error::ScopeDenied(
-                "completed native Ticket identity changed".into(),
-            ));
+        if let Some(conflict) = native_result_diagnostics::identity_conflict(
+            &child,
+            &child_id,
+            assignment,
+            &expected,
+            receipt,
+            actual.as_ref(),
+        )? {
+            return Ok(Some(conflict));
         }
         // Select the existing native proof variant only. This does not confer
         // stop authority: checkpoint_ticket_result rereads canonical storage and
@@ -541,7 +547,7 @@ impl TicketApplication {
             &receipt.run_id,
         )
         .await?;
-        Ok(())
+        Ok(None)
     }
 
     pub async fn authority(&self, principal: Principal) -> Result<(Arc<TicketService>, Authority)> {
@@ -663,7 +669,9 @@ impl TicketApplication {
                 Operation::SetProjectContext { context, .. } => {
                     (&context.project_id, Some(context), true)
                 }
-                Operation::Start { work_id, .. } => {
+                Operation::Start {
+                    work_id, workspace, ..
+                } => {
                     let Some(project_id) = links.get(work_id) else {
                         continue;
                     };
@@ -676,7 +684,12 @@ impl TicketApplication {
                         .ok_or_else(|| {
                             Error::InvalidTransition("Project context is required".into())
                         })?;
-                    (project_id, Some(context), false)
+                    self.validate_project_execution_workspace(
+                        project_id,
+                        context,
+                        workspace.as_ref(),
+                    )?;
+                    continue;
                 }
                 _ => continue,
             };
@@ -888,6 +901,9 @@ impl TicketApplication {
                 let mut probe = self.cancellation_probe.lock();
                 (probe.tail.take(), probe.registered.take())
             };
+            let Some(scheduler) = adapter.scheduler.acquire() else {
+                continue;
+            };
             let _task = tasks.spawn(async move {
                 let child_id = ticket_runtime::ticket_child_id(&assignment.dispatch_key);
                 // Hold the same launch fence as ensure/admission while proving
@@ -895,7 +911,7 @@ impl TicketApplication {
                 // future dispatch; no Run receipt plus no Child/active runner
                 // identifies an attempt that never received a RunSpec.
                 let missing_launch_guard = {
-                    let guard = adapter.scheduler.lock_child_launch(&child_id).await;
+                    let guard = scheduler.lock_child_launch(&child_id).await;
                     match adapter.storage.load_runtime_control_plane(&child_id).await {
                         Ok(None) => Some(guard),
                         Ok(Some(_)) => None,
@@ -1033,7 +1049,7 @@ impl TicketApplication {
             // Also guard a previously published pending intent when operator
             // placement changes before its admission/retry.
             self.preflight_ticket_starts(vec![None]).await?;
-            std::fs::create_dir_all(&self.workspace)?;
+            tokio::fs::create_dir_all(&self.workspace).await?;
         }
         let adapter = self.adapter.get().ok_or_else(|| {
             Error::AuthorityUnavailable("existing Child adapter not ready".into())

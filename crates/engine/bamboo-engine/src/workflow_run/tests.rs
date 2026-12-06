@@ -3109,6 +3109,7 @@ struct PausedOwnedWorkflowCommit {
     release: tokio::sync::Semaphore,
     completed: tokio::sync::Semaphore,
     fail_first: bool,
+    pause_create: bool,
 }
 
 #[async_trait]
@@ -3118,8 +3119,15 @@ impl WorkflowRunRepository for PausedOwnedWorkflowCommit {
         snapshot: &WorkflowRunSnapshot,
         event: &WorkflowRunEvent,
     ) -> std::io::Result<()> {
+        if self.pause_create {
+            self.entered.notify_one();
+            self.release.acquire().await.unwrap().forget();
+        }
         self.repository.create(snapshot, event).await?;
         *self.cached.lock().unwrap() = Some(snapshot.clone());
+        if self.pause_create {
+            self.completed.add_permits(1);
+        }
         Ok(())
     }
 
@@ -3190,6 +3198,7 @@ async fn cancelled_caller_cannot_overtake_an_owned_workflow_commit() {
             release: tokio::sync::Semaphore::new(0),
             completed: tokio::sync::Semaphore::new(0),
             fail_first,
+            pause_create: false,
         });
         let engine = WorkflowRunEngine::new(
             repository.clone(),
@@ -3224,6 +3233,7 @@ async fn cancelled_caller_cannot_overtake_an_owned_workflow_commit() {
         caller.abort();
         assert!(caller.await.unwrap_err().is_cancelled());
         assert_eq!(engine.runtime_resource_counts(), (0, 0));
+        assert!(!engine.update_work_is_idle());
 
         let cancellation = engine.cancel(&queued.run_id);
         tokio::pin!(cancellation);
@@ -3266,7 +3276,74 @@ async fn cancelled_caller_cannot_overtake_an_owned_workflow_commit() {
         ));
         assert_eq!(repository.commits.load(Ordering::SeqCst), 2);
         assert_eq!(engine.runtime_resource_counts(), (0, 0));
+        assert!(engine.update_work_is_idle());
     }
+}
+
+#[tokio::test]
+async fn cancelled_workflow_creation_remains_owned_until_the_journal_is_saved() {
+    use std::time::Duration;
+
+    let directory = tempfile::tempdir().unwrap();
+    let repository = Arc::new(PausedOwnedWorkflowCommit {
+        repository: FileWorkflowRunRepository::new(directory.path().to_path_buf()).unwrap(),
+        cached: std::sync::Mutex::new(None),
+        commits: AtomicUsize::new(0),
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Semaphore::new(0),
+        completed: tokio::sync::Semaphore::new(0),
+        fail_first: false,
+        pause_create: true,
+    });
+    let engine = WorkflowRunEngine::new(
+        repository.clone(),
+        Arc::new(MockTools),
+        Arc::new(MockAgents),
+        Arc::new(MockDefinitions::default()),
+        Arc::new(MockPolicy),
+        Arc::new(MockSecrets),
+        budgets(),
+    );
+    let caller = {
+        let engine = engine.clone();
+        tokio::spawn(async move {
+            let workflow = definition(
+                vec![tool_step("unentered", "echo", json!({}))],
+                WorkflowPlan::Step {
+                    step: "unentered".into(),
+                },
+            );
+            engine.run(request(workflow, json!({}))).await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(3), repository.entered.notified())
+        .await
+        .expect("the run reached its initial journal write");
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    assert_eq!(engine.runtime_resource_counts(), (0, 0));
+    assert!(!engine.update_work_is_idle());
+
+    repository.release.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        repository.completed.acquire().await.unwrap().forget();
+        while !engine.update_work_is_idle() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the owned create settles before readiness");
+    let run_ids = repository.repository.list_run_ids().await.unwrap();
+    assert_eq!(run_ids.len(), 1);
+    let saved = repository
+        .repository
+        .load(&run_ids[0])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.status, WorkflowRunStatus::Queued);
+    assert_eq!(saved.last_sequence, 1);
+    assert_eq!(repository.commits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

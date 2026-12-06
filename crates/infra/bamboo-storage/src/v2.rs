@@ -37,18 +37,22 @@ use bamboo_domain::ReasoningEffort;
 use bamboo_domain::SessionPresentationMutation;
 use bamboo_domain::{
     is_matching_session_message, Message, MessagePart, ParentQuestion, ParentQuestionResolution,
-    ParentRequest, ParentResolution, ProjectId, ProviderTranscriptState, Role,
-    RootModeOperationAction, RootModeOperationDecision, RootModeOperationOutcome,
-    RootModeOperationReceipt, RootModeOperationRequest, RootToolAuthorityError, Session,
-    SessionAuthorityIdentity, SessionKind, SessionMessageEnvelope, SupervisorBootstrapReceipt,
-    TaskList, TokenBudgetUsage, DEFAULT_SUPERVISOR_SESSION_ID,
+    ParentRequest, ParentResolution, ProjectId, ProviderTranscriptRetention,
+    ProviderTranscriptRetentionOutcome, ProviderTranscriptState, Role, RootModeOperationAction,
+    RootModeOperationDecision, RootModeOperationOutcome, RootModeOperationReceipt,
+    RootModeOperationRequest, RootToolAuthorityError, Session, SessionAuthorityIdentity,
+    SessionKind, SessionMessageEnvelope, SupervisorBootstrapReceipt, TaskList, TokenBudgetUsage,
+    DEFAULT_SUPERVISOR_SESSION_ID,
 };
 
 mod actor_checkpoint_lineage;
 #[cfg(test)]
 mod actor_checkpoint_lineage_tests;
 mod actor_directory;
-pub use actor_directory::{RecoveryCandidates, TerminalRecoveryCandidate, TerminalRecoveryVersion};
+pub use actor_directory::{
+    terminal_recovery_blocked_detail, RecoveryCandidates, TerminalRecoveryCandidate,
+    TerminalRecoveryVersion,
+};
 mod actor_input;
 pub(crate) mod child_wait_control_plane;
 // A private observation port, deliberately without an acting caller.
@@ -98,21 +102,28 @@ mod child_actor_runtime_tests;
 #[cfg(test)]
 mod child_deletion_tests;
 mod child_project;
+pub mod child_steering;
 mod cold_main;
 mod compact_main;
 #[cfg(test)]
 mod compact_main_tests;
+mod control_main;
 mod conversation_task_undo;
 mod default_actor_context;
 mod host_registry;
 mod idle_child_draft;
+mod resident_idle_assignment;
+mod root_child_budget;
+pub use root_child_budget::RootChildBudget;
 mod provider_transcript_metrics;
 use provider_transcript_metrics::{
     ProviderTranscriptFootprint, ProviderTranscriptMetrics, SAMPLE_EVERY as TRANSCRIPT_SAMPLE_EVERY,
 };
 pub use provider_transcript_metrics::{
     ProviderTranscriptMetricDistribution, ProviderTranscriptPersistenceMetricsSnapshot,
+    ProviderTranscriptRetentionMetrics,
 };
+mod history_pages;
 mod recent_history;
 mod root_actor_input;
 #[cfg(test)]
@@ -602,6 +613,7 @@ impl Drop for SessionLifecycleReadGuard {
 /// Existing authority locks retained by one peer Inbox admission.
 pub(crate) struct PeerDeliveryGuard {
     pub(crate) inbox_dir: PathBuf,
+    pub(crate) child_steering_admission_matches: Option<bool>,
     tree: Option<ActorTreeWriteGuard>,
     sessions: Vec<SessionWriteGuard>,
     _task: RuntimeTaskTransactionReadGuard,
@@ -784,13 +796,35 @@ impl<'de> Deserialize<'de> for SessionControlPlane {
     }
 }
 
-/// Build the sidecar snapshot: the full session minus its `messages` history.
-/// Every field except `messages` is authoritative in the sidecar; on load the
-/// message history is taken back from `session.json`.
+const MAIN_RUN_CHECKPOINT_KEYS: &[&str] = &[
+    bamboo_domain::session::PACED_LOOP_OUTCOME_METADATA_KEY,
+    bamboo_domain::session::SCHEDULE_NATIVE_CHECKPOINT_METADATA_KEY,
+    resident_idle_assignment::RECEIPT,
+];
+
+fn retain_main_run_checkpoint(main: &Session, target: &mut Session, key: &str) {
+    match main.metadata.get(key) {
+        Some(checkpoint) => {
+            target.metadata.insert(key.into(), checkpoint.clone());
+        }
+        None => {
+            target.metadata.remove(key);
+        }
+    }
+}
+
+/// Build the runtime sidecar from control state. Main owns the transcripts
+/// and the receipts that commit with them.
 pub(crate) fn runtime_sidecar_snapshot(session: &Session) -> Session {
-    let mut snapshot = session.clone();
-    snapshot.messages.clear();
+    // Native transcript groups and their anchors share the Main boundary.
+    let mut snapshot = session.clone_without_transcript();
     snapshot.metadata.remove(SIDE_CHAT_CLEAR_EPOCH_KEY);
+    snapshot.metadata.remove(resident_idle_assignment::PREPARED);
+    if let Some(receipt) = session.metadata.get(resident_idle_assignment::RECEIPT) {
+        snapshot
+            .metadata
+            .insert(resident_idle_assignment::BASE.into(), receipt.clone());
+    }
     // The handoff's acknowledgement shares the response's Main boundary.
     // Runtime-only writes cannot publish or consume it.
     snapshot
@@ -799,14 +833,9 @@ pub(crate) fn runtime_sidecar_snapshot(session: &Session) -> Session {
     snapshot
         .metadata
         .remove(bamboo_domain::PENDING_PERMISSION_CONTINUATION_KEY);
-    // A paced outcome must commit with its final transcript in Main.
-    snapshot
-        .metadata
-        .remove(bamboo_domain::session::PACED_LOOP_OUTCOME_METADATA_KEY);
-    // Native transcript groups are committed atomically with the ordinary
-    // message that anchors them. Never let runtime.json expose a load/search
-    // item without the corresponding session.json history boundary.
-    snapshot.provider_transcript = Default::default();
+    for key in MAIN_RUN_CHECKPOINT_KEYS {
+        snapshot.metadata.remove(*key);
+    }
     if let Some(metadata) = snapshot.runtime_metadata.as_mut() {
         // Admission ids must be committed atomically with their transcript
         // messages in session.json. Duplicating them into runtime.json would
@@ -844,17 +873,13 @@ fn retain_side_chat_clear_epoch(main: &Session, target: &mut Session) {
 fn overlay_runtime_sidecar(main: Session, sidecar: Option<Session>) -> Session {
     match sidecar {
         Some(mut side) => {
+            if resident_idle_assignment::prepared_assignment_committed(&main, &mut side) {
+                return main;
+            }
             side.observe_main_session_version(main.session_version);
             crate::session_merge::retain_pending_permission_until_main(&main, &mut side);
-            let paced_outcome_key = bamboo_domain::session::PACED_LOOP_OUTCOME_METADATA_KEY;
-            match main.metadata.get(paced_outcome_key) {
-                Some(outcome) => {
-                    side.metadata
-                        .insert(paced_outcome_key.into(), outcome.clone());
-                }
-                None => {
-                    side.metadata.remove(paced_outcome_key);
-                }
+            for key in MAIN_RUN_CHECKPOINT_KEYS {
+                retain_main_run_checkpoint(&main, &mut side, key);
             }
             retain_side_chat_clear_epoch(&main, &mut side);
             root_actor_input::retain_managed_workspace_bindings(&mut side, Some(&main));
@@ -1571,6 +1596,20 @@ impl SessionPersistenceMetrics {
         }
     }
 
+    fn record_provider_transcript_retention(&self, outcome: ProviderTranscriptRetentionOutcome) {
+        if outcome.pruned_epochs == 0
+            && !outcome.active_overflow.retained_groups
+            && !outcome.active_overflow.compact_json_bytes
+        {
+            return;
+        }
+        self.state
+            .lock()
+            .expect("session persistence metrics lock")
+            .provider_transcript
+            .record_retention(outcome);
+    }
+
     fn record_index_lock_wait(&self, duration: Duration) {
         self.state
             .lock()
@@ -1936,6 +1975,8 @@ pub struct SessionStoreV2 {
     /// allowing unrelated session ids to make progress independently.
     session_write_locks: Arc<DashMap<String, Arc<Mutex<()>>>>,
     persistence_metrics: Arc<SessionPersistenceMetrics>,
+    provider_transcript_retention: Option<ProviderTranscriptRetention>,
+    root_child_budget: RootChildBudget,
     #[cfg(test)]
     recent_history_cold_reads: AtomicUsize,
     /// Coordinates destructive target lifecycle transitions with durable inbox
@@ -2004,6 +2045,8 @@ const COPY_TRANSIENT_METADATA_KEYS: &[&str] = &[
     bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY,
     bamboo_domain::session::PACED_LOOP_METADATA_KEY,
     bamboo_domain::session::PACED_LOOP_OUTCOME_METADATA_KEY,
+    bamboo_domain::session::SCHEDULE_NATIVE_POLICY_METADATA_KEY,
+    bamboo_domain::session::SCHEDULE_NATIVE_CHECKPOINT_METADATA_KEY,
     "runtime.host_run_id",
     "runtime.root_writer_observation_v1",
     "runtime.host_launch_generation",
@@ -2236,6 +2279,57 @@ impl SessionStoreV2 {
     ///   [`Self::rebuild_index_from_disk`]) so a single bad byte can never make
     ///   the server refuse to boot or orphan intact sessions on disk.
     pub async fn new(bamboo_home_dir: PathBuf) -> io::Result<Self> {
+        Self::new_with_root_child_budget(bamboo_home_dir, RootChildBudget::default()).await
+    }
+
+    /// Open the shared Session store with the Host's Root Child limits.
+    pub async fn new_with_root_child_budget(
+        bamboo_home_dir: PathBuf,
+        root_child_budget: RootChildBudget,
+    ) -> io::Result<Self> {
+        let provider_transcript_retention =
+            match std::env::var("BAMBOO_PROVIDER_TRANSCRIPT_RETENTION") {
+                Ok(config) => Some(serde_json::from_str(&config).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "BAMBOO_PROVIDER_TRANSCRIPT_RETENTION must be a JSON object with \
+                         historical_epochs, retained_groups, and compact_json_bytes as nonnegative integers",
+                    )
+                })?),
+                Err(std::env::VarError::NotPresent) => None,
+                Err(std::env::VarError::NotUnicode(_)) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "BAMBOO_PROVIDER_TRANSCRIPT_RETENTION must be UTF-8",
+                    ));
+                }
+            };
+        Self::open(
+            bamboo_home_dir,
+            provider_transcript_retention,
+            root_child_budget,
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    async fn new_with_provider_transcript_retention(
+        bamboo_home_dir: PathBuf,
+        provider_transcript_retention: Option<ProviderTranscriptRetention>,
+    ) -> io::Result<Self> {
+        Self::open(
+            bamboo_home_dir,
+            provider_transcript_retention,
+            RootChildBudget::default(),
+        )
+        .await
+    }
+
+    async fn open(
+        bamboo_home_dir: PathBuf,
+        provider_transcript_retention: Option<ProviderTranscriptRetention>,
+        root_child_budget: RootChildBudget,
+    ) -> io::Result<Self> {
         let sessions_dir = bamboo_home_dir.join("sessions");
         let index_path = bamboo_home_dir.join("sessions.json");
         let search_index = SessionSearchIndex::new(bamboo_home_dir.join("session_search.db"));
@@ -2264,6 +2358,8 @@ impl SessionStoreV2 {
             index,
             session_write_locks: Arc::new(DashMap::new()),
             persistence_metrics,
+            provider_transcript_retention,
+            root_child_budget,
             #[cfg(test)]
             recent_history_cold_reads: AtomicUsize::new(0),
             session_lifecycle_lock: std::sync::Arc::new(RwLock::new(())),
@@ -2594,14 +2690,18 @@ impl SessionStoreV2 {
                 return None;
             }
         }
-        let sidecar =
-            match Self::read_runtime_sidecar_at(&abs_dir.join(RUNTIME_SIDECAR_FILE), id).await {
-                Ok(sidecar) => sidecar,
-                Err(error) => {
-                    tracing::warn!("index rebuild: cannot read runtime sidecar for {id}: {error}");
-                    None
-                }
-            };
+        let sidecar = match Self::read_runtime_sidecar_boxed_at(
+            &abs_dir.join(RUNTIME_SIDECAR_FILE),
+            id,
+        )
+        .await
+        {
+            Ok(sidecar) => sidecar.map(|side| *side),
+            Err(error) => {
+                tracing::warn!("index rebuild: cannot read runtime sidecar for {id}: {error}");
+                None
+            }
+        };
         if let Err(error) = supervisor::validate_overlay(&main, sidecar.as_ref()) {
             tracing::warn!("index rebuild: skipping invalid authority for {id}: {error}");
             return None;
@@ -2622,6 +2722,13 @@ impl SessionStoreV2 {
             return None;
         }
         let has_runtime = sidecar.is_some();
+        if sidecar
+            .as_ref()
+            .is_some_and(|side| !resident_idle_assignment::views_match(&main, side))
+        {
+            // The concurrent assignment owner publishes the index entry.
+            return None;
+        }
         let mut session = overlay_runtime_sidecar(main, sidecar);
         if !has_runtime {
             if let Err(error) = session_metadata::overlay(abs_dir, &mut session).await {
@@ -2656,16 +2763,26 @@ impl SessionStoreV2 {
         expected_root_id: &str,
         control_only: bool,
     ) -> io::Result<Option<Session>> {
-        let raw = match cold_main::read_text(abs_dir.join("session.json")).await {
-            Ok(raw) => raw,
+        let path = abs_dir.join("session.json");
+        let source = if control_only {
+            control_main::read(&path).await
+        } else {
+            cold_main::read(&path).await.and_then(|bytes| {
+                compact_main::validate_full_main(&bytes)?;
+                Ok(Arc::new(bytes))
+            })
+        };
+        let bytes = match source {
+            Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
-        compact_main::validate_full_main(raw.as_bytes())?;
+        let raw = std::str::from_utf8(&bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         let mut main = if control_only {
-            serde_json::from_str::<SessionControlPlane>(&raw).map(|value| value.session)
+            serde_json::from_str::<SessionControlPlane>(raw).map(|value| value.session)
         } else {
-            serde_json::from_str::<Session>(&raw)
+            serde_json::from_str::<Session>(raw)
         }
         .map_err(|error| {
             io::Error::new(
@@ -2736,12 +2853,21 @@ impl SessionStoreV2 {
         supervisor::validate_overlay(&main, sidecar.as_ref())?;
         self.validate_root_tool_authority_overlay(id, &main, sidecar.as_ref())
             .await?;
+        if sidecar
+            .as_ref()
+            .is_some_and(|side| !resident_idle_assignment::views_match(&main, side))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "resident assignment changed during read",
+            ));
+        }
         if control_only
             && sidecar.as_ref().is_some_and(|side| {
                 crate::session_merge::main_may_have_uncommitted_response_control(&main, side)
             })
         {
-            let transcript: Session = serde_json::from_str(&raw)?;
+            let transcript: Session = serde_json::from_str(raw)?;
             main.messages = transcript.messages;
         }
         let mut session = overlay_runtime_sidecar(main, sidecar);
@@ -3243,6 +3369,22 @@ impl SessionStoreV2 {
         &self.bamboo_home_dir
     }
 
+    pub(crate) async fn lock_root_chat_mode(
+        &self,
+        session_id: &str,
+        mode: &bamboo_domain::RootChatModePrecondition,
+    ) -> io::Result<Option<Arc<DefaultWriterPhysicalGuards>>> {
+        validate_session_id(session_id)?;
+        let lifecycle = self.lock_session_lifecycle_shared().await?;
+        let task = self.lock_runtime_task_sidecar_shared().await?;
+        let writer = self.acquire_session_maintenance_lock(session_id).await?;
+        let guards = DefaultWriterGuards::shared(lifecycle, task, writer);
+        let current = self.load_root_authority_unchecked(session_id).await?;
+        Ok(current
+            .filter(|current| mode.matches_session(current))
+            .map(|_| guards.physical.clone()))
+    }
+
     async fn open_session_lifecycle_file(&self, exclusive: bool) -> io::Result<std::fs::File> {
         let path = self.bamboo_home_dir.join(SESSION_LIFECYCLE_LOCK_FILE);
         tokio::task::spawn_blocking(move || {
@@ -3376,6 +3518,7 @@ impl SessionStoreV2 {
                     Self::child_rel_path(&target.root_actor_id, &target.actor_id)
                 })
                 .join("inbox"),
+            child_steering_admission_matches: None,
             tree: Some(tree),
             sessions,
             _task: task,
@@ -3429,6 +3572,42 @@ impl SessionStoreV2 {
                 return Err(other_io_error("peer reply proof changed before admission"));
             }
         }
+        Ok(guard)
+    }
+
+    pub(crate) async fn lock_child_steering_delivery(
+        &self,
+        parent: &bamboo_domain::ActorSession,
+        child: &bamboo_domain::ActorSession,
+        record: &bamboo_domain::ChildSteeringRecord,
+    ) -> io::Result<PeerDeliveryGuard> {
+        let mut guard = self.lock_peer_delivery(parent, child, None).await?;
+        let current_parent = self
+            .peer_delivery_control_session(&parent.actor_id, &parent.root_actor_id)
+            .await?;
+        let current_child = self
+            .peer_delivery_control_session(&child.actor_id, &child.root_actor_id)
+            .await?;
+        if !record.key.matches_sessions(&current_parent, &current_child) {
+            return Err(other_io_error("Child steering delivery lifetime changed"));
+        }
+        let stopped = current_child
+            .last_run_status()
+            .as_deref()
+            .is_some_and(|status| {
+                matches!(
+                    status,
+                    "completed" | "error" | "timeout" | "cancelled" | "skipped"
+                )
+            });
+        guard.child_steering_admission_matches = Some(
+            current_child.child_launch_generation() == record.predecessor_generation
+                && stopped
+                && self
+                    .steering_actor_still_stopped(&current_child, record)
+                    .await
+                    .unwrap_or(false),
+        );
         Ok(guard)
     }
 
@@ -6442,7 +6621,7 @@ impl SessionStoreV2 {
         let Some(path) = self.runtime_json_path(session_id).await? else {
             return Ok(None);
         };
-        Self::read_runtime_sidecar_boxed_at(&path, session_id).await
+        Self::read_effective_runtime_sidecar_at(&path, session_id).await
     }
 
     /// Read + deserialize a runtime sidecar (`runtime.json`) from a known path.
@@ -6452,9 +6631,45 @@ impl SessionStoreV2 {
     /// [`Self::read_runtime_sidecar`] (index-resolved path) and the index
     /// rebuild (directory-scanned path) so both overlay the sidecar identically.
     async fn read_runtime_sidecar_at(path: &Path, id: &str) -> io::Result<Option<Session>> {
-        Ok(Self::read_runtime_sidecar_boxed_at(path, id)
+        Ok(Self::read_effective_runtime_sidecar_at(path, id)
             .await?
             .map(|session| *session))
+    }
+
+    /// Readers using only the runtime plane still honor Main publication of an
+    /// idle assignment. Full readers compare the raw sidecar with their Main.
+    async fn read_effective_runtime_sidecar_at(
+        path: &Path,
+        id: &str,
+    ) -> io::Result<Option<Box<Session>>> {
+        let Some(mut side) = Self::read_runtime_sidecar_boxed_at(path, id).await? else {
+            return Ok(None);
+        };
+        if side
+            .metadata
+            .remove(resident_idle_assignment::PREPARED)
+            .is_some()
+        {
+            let directory = path
+                .parent()
+                .ok_or_else(|| other_io_error("runtime sidecar has no session directory"))?;
+            let raw = cold_main::read_text(directory.join("session.json")).await?;
+            compact_main::validate_full_main(raw.as_bytes())?;
+            let main = decode_main_control_plane(&raw, Some(&side))?;
+            supervisor::validate_overlay(&main, Some(&side))?;
+            if main.id != side.id || main.created_at != side.created_at {
+                return Err(other_io_error(
+                    "idle resident assignment sidecar birth changed",
+                ));
+            }
+            if main.metadata.get(resident_idle_assignment::RECEIPT)
+                != side.metadata.get(resident_idle_assignment::BASE)
+            {
+                *side = runtime_sidecar_snapshot(&main);
+                session_metadata::overlay(directory, &mut side).await?;
+            }
+        }
+        Ok(Some(side))
     }
 
     async fn read_runtime_sidecar_boxed_at(
@@ -7322,6 +7537,12 @@ impl SessionStoreV2 {
         session
             .metadata
             .remove(bamboo_domain::session::PACED_LOOP_OUTCOME_METADATA_KEY);
+        session
+            .metadata
+            .remove(bamboo_domain::session::SCHEDULE_NATIVE_POLICY_METADATA_KEY);
+        session
+            .metadata
+            .remove(bamboo_domain::session::SCHEDULE_NATIVE_CHECKPOINT_METADATA_KEY);
         session.updated_at = Utc::now();
 
         // Commit the epoch with Main so a first-question retry cannot cross
@@ -7385,8 +7606,23 @@ impl SessionStoreV2 {
             HashSet::new()
         };
 
-        // Helper to decide whether an entry is protected.
+        // The public JSONL conversation owns these Actor lineages. The
+        // empty canonical Root is an execution anchor, not a blank chat.
+        let local_chat_roots: HashSet<&str> = entries
+            .iter()
+            .filter(|entry| {
+                entry.kind == SessionKind::Root
+                    && entry.session_origin.as_deref()
+                        == Some(crate::local_chat::DELEGATION_LINEAGE_ORIGIN)
+            })
+            .map(|entry| entry.id.as_str())
+            .collect();
         let is_protected = |e: &SessionIndexEntry| -> bool {
+            if local_chat_roots.contains(e.id.as_str())
+                || local_chat_roots.contains(e.root_session_id.as_str())
+            {
+                return true;
+            }
             if !keep_pinned {
                 return false;
             }
@@ -8088,6 +8324,44 @@ pub(crate) async fn durable_atomic_write(path: &Path, bytes: &[u8]) -> io::Resul
     sync_parent_directory_entry(path).await
 }
 
+fn gated_replace(
+    path: &Path,
+    bytes: &[u8],
+    gate: &bamboo_domain::AdmissionGate,
+) -> io::Result<bamboo_domain::AdmissionCommit<()>> {
+    use std::io::Write;
+
+    let staging = path.with_extension(format!("staged.{}", Uuid::new_v4()));
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&staging)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        match gate.commit(|| {
+            atomic_rename_blocking(&staging, path)?;
+            Ok::<_, io::Error>(sync_parent_directory_entry_blocking(path))
+        })? {
+            bamboo_domain::AdmissionCommit::Committed(sync) => {
+                sync?;
+                Ok(bamboo_domain::AdmissionCommit::Committed(()))
+            }
+            bamboo_domain::AdmissionCommit::Cancelled => {
+                Ok(bamboo_domain::AdmissionCommit::Cancelled)
+            }
+            bamboo_domain::AdmissionCommit::AlreadyCommitted => {
+                Ok(bamboo_domain::AdmissionCommit::AlreadyCommitted)
+            }
+        }
+    })();
+    if !matches!(result, Ok(bamboo_domain::AdmissionCommit::Committed(()))) {
+        let _ = std::fs::remove_file(staging);
+    }
+    result
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DurableWritePhase {
     BeforeReplace,
@@ -8217,11 +8491,14 @@ impl SessionStoreV2 {
             self.ensure_no_unindexed_root(session_id).await?;
             return Ok(None);
         };
-        if !path.exists() {
-            self.ensure_no_unindexed_root(session_id).await?;
-            return Ok(None);
-        }
-        let (session, _) = Self::load_session_main_at(&path).await?;
+        let session = match Self::load_session_main_at(&path).await {
+            Ok((session, _)) => session,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.ensure_no_unindexed_root(session_id).await?;
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
         self.finish_session_read(session_id, session).await
     }
 
@@ -8240,7 +8517,13 @@ impl SessionStoreV2 {
         session_id: &str,
         main: &Session,
     ) -> io::Result<Option<Session>> {
-        let sidecar = self.read_runtime_sidecar(session_id).await?;
+        let sidecar = if let Some(path) = self.runtime_json_path(session_id).await? {
+            Self::read_runtime_sidecar_boxed_at(&path, session_id)
+                .await?
+                .map(|side| *side)
+        } else {
+            None
+        };
         supervisor::validate_overlay(main, sidecar.as_ref())?;
         self.validate_root_tool_authority_overlay(session_id, main, sidecar.as_ref())
             .await?;
@@ -8250,18 +8533,41 @@ impl SessionStoreV2 {
     async fn finish_session_read(
         &self,
         session_id: &str,
-        session: Session,
+        mut session: Session,
     ) -> io::Result<Option<Session>> {
-        if !self.session_lifetime_is_live(&session).await? {
-            return Ok(None);
+        const PAIR_ATTEMPTS: usize = 3;
+        for attempt in 0..PAIR_ATTEMPTS {
+            if !self.session_lifetime_is_live(&session).await? {
+                return Ok(None);
+            }
+            let sidecar = self
+                .read_checked_runtime_sidecar(session_id, &session)
+                .await?;
+            if !sidecar
+                .as_ref()
+                .is_some_and(|side| !resident_idle_assignment::views_match(&session, side))
+            {
+                let mut session = overlay_runtime_sidecar(session, sidecar);
+                // Drop a stale pre-#180 Root token_budget cache so it re-resolves (#230).
+                session.clear_stale_root_token_budget();
+                return Ok(Some(session));
+            }
+            if attempt + 1 == PAIR_ATTEMPTS {
+                break;
+            }
+            let Some(path) = self.session_json_path(session_id).await? else {
+                return Ok(None);
+            };
+            let (newer_main, _) = Self::load_session_main_at(&path).await?;
+            if newer_main.created_at != session.created_at {
+                return Ok(None);
+            }
+            session = newer_main;
         }
-        let sidecar = self
-            .read_checked_runtime_sidecar(session_id, &session)
-            .await?;
-        let mut session = overlay_runtime_sidecar(session, sidecar);
-        // Drop a stale pre-#180 Root token_budget cache so it re-resolves (#230).
-        session.clear_stale_root_token_budget();
-        Ok(Some(session))
+        Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "resident assignment changed during read",
+        ))
     }
     async fn save_runtime_state_with_owner(
         &self,
@@ -8439,6 +8745,7 @@ impl SessionStoreV2 {
         {
             reject_incompatible_session_write(&durable)?;
             reject_conversation_generation_change(session, &durable)?;
+            resident_idle_assignment::reject_regressing_assignment(&durable, session, false)?;
             crate::session_merge::reject_stale_permission_response(&durable, session, true, None)?;
             let marker_key = bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY;
             let marker = durable.metadata.get(marker_key);
@@ -8648,6 +8955,16 @@ impl SessionStoreV2 {
         .map(|_| ())
     }
 
+    fn retain_provider_transcript_history(
+        &self,
+        transcript: &mut ProviderTranscriptState,
+    ) -> io::Result<ProviderTranscriptRetentionOutcome> {
+        match self.provider_transcript_retention {
+            Some(retention) if !transcript.is_empty() => Ok(transcript.retain_history(retention)?),
+            _ => Ok(ProviderTranscriptRetentionOutcome::default()),
+        }
+    }
+
     async fn save_session_after_lock_with_presentation_intent(
         &self,
         session: &Session,
@@ -8708,6 +9025,11 @@ impl SessionStoreV2 {
                     .map_err(|error| other_io_error(format!("invalid session.json: {error}")))?;
                 reject_conversation_generation_change(session, &durable)?;
                 reject_session_version_change(session, &durable)?;
+                resident_idle_assignment::reject_regressing_assignment(
+                    &durable,
+                    session,
+                    guards.resident_idle_assignment.is_some(),
+                )?;
                 if let Some(mut previous_runtime) = Self::read_runtime_sidecar_at(
                     &current_main
                         .parent()
@@ -8717,6 +9039,12 @@ impl SessionStoreV2 {
                 )
                 .await?
                 {
+                    if resident_idle_assignment::prepared_assignment_committed(
+                        &durable,
+                        &mut previous_runtime,
+                    ) {
+                        previous_runtime = runtime_sidecar_snapshot(&durable);
+                    }
                     previous_runtime.observe_main_session_version(durable.session_version);
                     reject_incompatible_session_write(&previous_runtime)?;
                     previous_sidecar = Some(previous_runtime);
@@ -8761,27 +9089,40 @@ impl SessionStoreV2 {
             &mut normalized,
             previous_main.as_ref(),
         );
+        root_actor_input::retain_root_chat_mode_pin(
+            &mut normalized,
+            previous_main.as_ref(),
+            guards.input.as_ref(),
+            guards.root_outcome_finalized,
+            current_main.parent().expect("session.json has a parent"),
+        )
+        .await?;
         if let Some(previous) = previous_main.as_ref() {
+            normalized.adopt_model_selection(previous);
             retain_side_chat_clear_epoch(previous, &mut normalized);
-            let key = bamboo_domain::session::PACED_LOOP_OUTCOME_METADATA_KEY;
-            let owns_paced_outcome = guards.root_outcome_finalized
-                && guards.root_actor.as_ref().is_some_and(|actor| {
-                    normalized
-                        .metadata
-                        .get(key)
+            let final_owner = guards
+                .root_actor
+                .as_ref()
+                .filter(|_| guards.root_outcome_finalized);
+            for &key in MAIN_RUN_CHECKPOINT_KEYS {
+                if key == resident_idle_assignment::RECEIPT
+                    && guards.resident_idle_assignment.is_some()
+                {
+                    continue;
+                }
+                let owns_checkpoint = final_owner.is_some_and(|actor| {
+                    normalized.metadata.get(key)
                         .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-                        .is_some_and(|outcome| {
-                            outcome["run_id"].as_str() == Some(actor.owner().fence.run_id.as_str())
+                        .is_some_and(|checkpoint| {
+                            checkpoint["run_id"].as_str() == Some(actor.owner().fence.run_id.as_str())
+                                && (key != bamboo_domain::session::SCHEDULE_NATIVE_CHECKPOINT_METADATA_KEY
+                                    || previous.metadata.get("schedule_run_id").is_some_and(|run| {
+                                        checkpoint["schedule_run_id"].as_str() == Some(run.as_str())
+                                    }))
                         })
                 });
-            if !owns_paced_outcome {
-                match previous.metadata.get(key) {
-                    Some(outcome) => {
-                        normalized.metadata.insert(key.into(), outcome.clone());
-                    }
-                    None => {
-                        normalized.metadata.remove(key);
-                    }
+                if !owns_checkpoint {
+                    retain_main_run_checkpoint(previous, &mut normalized, key);
                 }
             }
         }
@@ -8856,10 +9197,11 @@ impl SessionStoreV2 {
                 )
             })?;
             let (mut outcomes, workspace_binding) = if let Some(input) = guards.input.clone() {
+                let root_actor = root_actor.clone();
                 let durable = durable.clone();
                 let runtime = previous_sidecar.clone();
                 Self::default_writer_job(guards, move || {
-                    input.outcomes_after_input(&durable, runtime.as_ref())
+                    input.outcomes_after_input(&root_actor, &durable, runtime.as_ref())
                 })
                 .await?
             } else {
@@ -9010,17 +9352,44 @@ impl SessionStoreV2 {
                 ),
             ));
         }
-        let session = canonicalized.as_ref().unwrap_or(session);
-        let persisted_provider_transcript = &session.provider_transcript;
-
+        let persisted = canonicalized.as_mut().unwrap_or(&mut normalized);
+        if let Some(previous) = previous_main.as_ref() {
+            persisted
+                .provider_transcript
+                .adopt_retention_floor(&previous.provider_transcript)
+                .map_err(|error| {
+                    io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        bamboo_domain::SessionAuthorityConflict(error.to_string()),
+                    )
+                })?;
+        }
+        // A presentation-only commit validates the unpruned transcript and
+        // leaves Main alone. The full-save candidate below owns any pruning.
+        let mut presentation_candidate = mutation.map(|_| persisted.clone());
         let mut stages = SaveStageDurations::default();
         let serialization_started = Instant::now();
+        let retention =
+            self.retain_provider_transcript_history(&mut persisted.provider_transcript)?;
+        let session = &*persisted;
         let session_bytes = compact_main::serialize_main(session)?;
         let mut runtime_snapshot = runtime_sidecar_snapshot(session);
         Self::adopt_managed_task_blocker(&mut runtime_snapshot, previous_sidecar.as_ref(), None);
         let runtime_bytes = serde_json::to_vec_pretty(&runtime_snapshot)?;
         let serialized_bytes = runtime_bytes.len().saturating_add(session_bytes.len());
         stages.serialization = serialization_started.elapsed();
+        let root_id = if session.kind == SessionKind::Root {
+            session.id.as_str()
+        } else {
+            session.root_session_id.as_str()
+        };
+        if !guards.retains_tree_for(root_id) {
+            let tree = self.acquire_actor_tree_write_guard(root_id).await?;
+            guards.hold_tree(tree);
+        }
+        if session.kind == SessionKind::Child && previous_main.is_none() {
+            self.check_child_birth(session).await?;
+        }
         let directory_started = Instant::now();
         let rel_path = self.ensure_default_writer_dirs(session, guards).await?;
         let abs_dir = self.abs_path_from_rel(&rel_path);
@@ -9031,16 +9400,6 @@ impl SessionStoreV2 {
             .as_ref()
             .zip(previous_sidecar.as_ref())
             .and_then(|(main, side)| actor_tree_runtime_projection(side, main));
-        let root_id = if session.kind == SessionKind::Root {
-            session.id.as_str()
-        } else {
-            session.root_session_id.as_str()
-        };
-        if !guards.retains_tree_for(root_id) {
-            let tree = self.acquire_actor_tree_write_guard(root_id).await?;
-            guards.hold_tree(tree);
-        }
-        let mut presentation_candidate = mutation.map(|_| session.clone());
         let presentation_observations = if let (Some(candidate), Some(mutation)) =
             (presentation_candidate.as_mut(), mutation)
         {
@@ -9049,6 +9408,13 @@ impl SessionStoreV2 {
         } else {
             None
         };
+        if let (None, Some(candidate)) =
+            (&presentation_observations, presentation_candidate.as_mut())
+        {
+            candidate
+                .provider_transcript
+                .clone_from(&persisted.provider_transcript);
+        }
         let session = presentation_candidate.as_ref().unwrap_or(session);
         if previous_projection.as_ref() != Some(&actor_tree_session_projection(session)) {
             let root = if session.kind == SessionKind::Root {
@@ -9115,8 +9481,38 @@ impl SessionStoreV2 {
         if supervisor_proof_prepared {
             self.maybe_fail_supervisor_proof(supervisor_proof::SupervisorProofFault::Prepared)?;
         }
-        self.write_default_bytes(&abs_dir.join(RUNTIME_SIDECAR_FILE), runtime_bytes, guards)
-            .await?;
+        let runtime_path = abs_dir.join(RUNTIME_SIDECAR_FILE);
+        let deferred_runtime = if let Some(admission) = guards.resident_idle_assignment.as_ref() {
+            if admission.is_cancelled() {
+                return Err(resident_idle_assignment::cancelled());
+            }
+            let previous = previous_sidecar
+                .as_ref()
+                .or(previous_main.as_ref())
+                .ok_or_else(|| {
+                    other_io_error("idle resident assignment requires an existing Child")
+                })?;
+            // Keep the prior control plane readable until Main publishes the
+            // matching receipt. After publication Main can also supply the
+            // control plane if the final sidecar projection was interrupted.
+            let mut prepared = runtime_sidecar_snapshot(previous);
+            let receipt = session
+                .metadata
+                .get(resident_idle_assignment::RECEIPT)
+                .ok_or_else(|| {
+                    other_io_error("idle resident assignment is missing its Main receipt")
+                })?;
+            prepared
+                .metadata
+                .insert(resident_idle_assignment::PREPARED.into(), receipt.clone());
+            self.write_default_bytes(&runtime_path, serde_json::to_vec_pretty(&prepared)?, guards)
+                .await?;
+            Some(runtime_bytes)
+        } else {
+            self.write_default_bytes(&runtime_path, runtime_bytes, guards)
+                .await?;
+            None
+        };
         if root_proof_prepared {
             self.maybe_fail_root_tool_proof(root_context::RootToolProofFault::Runtime)?;
         }
@@ -9135,12 +9531,23 @@ impl SessionStoreV2 {
                 ));
             }
         }
-        self.write_default_bytes(&path, session_bytes, guards)
-            .await?;
+        if let Some(admission) = guards.resident_idle_assignment.as_ref() {
+            self.write_resident_idle_assignment_main(&path, session_bytes, guards, admission)
+                .await?;
+        } else {
+            self.write_default_bytes(&path, session_bytes, guards)
+                .await?;
+        }
+        self.persistence_metrics
+            .record_provider_transcript_retention(retention);
         #[cfg(any(test, feature = "test-utils"))]
         self.maybe_pause_full_save_at_main(&session.id, true).await;
         #[cfg(feature = "test-utils")]
         self.check_full_save_fault(&session.id, true)?;
+        if let Some(runtime_bytes) = deferred_runtime {
+            self.write_default_bytes(&runtime_path, runtime_bytes, guards)
+                .await?;
+        }
         if root_proof_prepared {
             self.maybe_fail_root_tool_proof(root_context::RootToolProofFault::Main)?;
         }
@@ -9185,7 +9592,7 @@ impl SessionStoreV2 {
         self.publish_recent_history(&path, session).await;
         let index_entry_count = self.index.read().await.sessions.len();
         self.persistence_metrics
-            .record_provider_transcript(persisted_provider_transcript);
+            .record_provider_transcript(&persisted.provider_transcript);
         let total = total_started.elapsed();
         self.persistence_metrics.record_save(
             SaveKind::Full,
@@ -9624,6 +10031,24 @@ impl Storage for SessionStoreV2 {
                 current_tool_revision: session.root_tool_authority_revision,
             });
         }
+        if request.action == RootModeOperationAction::Select
+            && request.requested_enabled != session.root_orchestration_only_enabled()
+        {
+            if let Some((cursor, pin)) = session
+                .session_inbox_admission()
+                .and_then(|cursor| cursor.root_chat_mode_pin.as_ref().map(|pin| (cursor, pin)))
+            {
+                let directory = self.sessions_dir.join(&session.id);
+                if !pin.terminal_checkpointed
+                    || !root_actor_input::root_chat_mode_acks_complete(cursor, pin, &directory)
+                        .await
+                {
+                    return Ok(RootModeOperationDecision::ChatModePinned {
+                        message_id: pin.message_id.clone(),
+                    });
+                }
+            }
+        }
 
         let original = session.clone();
         let outcome = match request.action {
@@ -9636,23 +10061,25 @@ impl Storage for SessionStoreV2 {
                         Err(RootToolAuthorityError::LegacyPlanActive)
                         | Err(RootToolAuthorityError::WorkflowSelected) => false,
                         Err(error) => return Err(other_io_error(error.to_string())),
-                    } && (!request.requested_enabled || {
-                        let pending = candidate
-                            .metadata
-                            .contains_key(bamboo_skills::WORKFLOW_SELECTION_METADATA_KEY);
-                        let active = candidate
-                            .metadata
-                            .get(bamboo_skills::ACTIVE_WORKFLOW_METADATA_KEY)
-                            .is_some_and(|raw| {
-                                serde_json::from_str::<bamboo_skills::ActiveWorkflow>(raw)
-                                    .map(|workflow| {
-                                        workflow.status
+                    } && (!request.requested_enabled
+                        || !candidate.model_orchestration_only_enabled()
+                        || {
+                            let pending = candidate
+                                .metadata
+                                .contains_key(bamboo_skills::WORKFLOW_SELECTION_METADATA_KEY);
+                            let active = candidate
+                                .metadata
+                                .get(bamboo_skills::ACTIVE_WORKFLOW_METADATA_KEY)
+                                .is_some_and(|raw| {
+                                    serde_json::from_str::<bamboo_skills::ActiveWorkflow>(raw)
+                                        .map(|workflow| {
+                                            workflow.status
                                             != bamboo_skills::WorkflowActivationStatus::Deactivated
-                                    })
-                                    .unwrap_or(true)
-                            });
-                        !pending && !active
-                    });
+                                        })
+                                        .unwrap_or(true)
+                                });
+                            !pending && !active
+                        });
                 if compatible {
                     session = candidate;
                     RootModeOperationOutcome::Committed
@@ -10082,6 +10509,15 @@ impl Storage for SessionStoreV2 {
         self.read_recent_history(session_id).await
     }
 
+    async fn load_session_history_before(
+        &self,
+        session_id: &str,
+        end: usize,
+        limit: usize,
+    ) -> io::Result<Option<bamboo_domain::session::history::SessionHistoryBefore>> {
+        self.read_history_before(session_id, end, limit).await
+    }
+
     async fn load_execution_admission_snapshot(
         &self,
         session_id: &str,
@@ -10248,6 +10684,29 @@ impl Storage for SessionStoreV2 {
             .await
     }
 
+    fn supports_atomic_child_delivery_wait(&self) -> bool {
+        true
+    }
+
+    async fn register_child_delivery_wait_control_plane(
+        &self,
+        expected: &Session,
+        child_id: &str,
+        attempt: &bamboo_domain::ChildDeliveryWaitAttempt,
+        publish: bamboo_domain::RootActorRuntimePublisher,
+    ) -> io::Result<(Session, usize)> {
+        let batch = [(child_id.to_owned(), Some(attempt.tool_call_id.clone()))];
+        self.register_child_wait_with_delivery(
+            expected,
+            &batch,
+            bamboo_domain::ChildWaitPolicy::All,
+            false,
+            Some(attempt),
+            publish,
+        )
+        .await
+    }
+
     async fn compare_exchange_child_wait_control_plane(
         &self,
         expected: &Session,
@@ -10304,21 +10763,50 @@ impl Storage for SessionStoreV2 {
         parent_session_id: &str,
         child_session_ids: &[String],
     ) -> io::Result<Vec<(String, Option<String>)>> {
-        let index = self.index.read().await;
-        Ok(child_session_ids
-            .iter()
-            .filter_map(|id| {
-                index
-                    .sessions
-                    .get(id)
-                    .filter(|entry| {
-                        entry.id == *id
-                            && entry.kind == SessionKind::Child
-                            && entry.parent_session_id.as_deref() == Some(parent_session_id)
+        let indexed: Vec<_> = {
+            let index = self.index.read().await;
+            child_session_ids
+                .iter()
+                .filter_map(|id| {
+                    index
+                        .sessions
+                        .get(id)
+                        .filter(|entry| {
+                            entry.id == *id
+                                && entry.kind == SessionKind::Child
+                                && entry.parent_session_id.as_deref() == Some(parent_session_id)
+                        })
+                        .map(|entry| {
+                            (
+                                entry.id.clone(),
+                                entry.last_run_status.clone(),
+                                entry.resident_name.is_some(),
+                            )
+                        })
+                })
+                .collect()
+        };
+        let mut statuses = Vec::with_capacity(indexed.len());
+        for (id, mut status, resident) in indexed {
+            if resident
+                && status
+                    .as_deref()
+                    .is_some_and(child_wait_control_plane::terminal)
+            {
+                // The index can retain the previous terminal run while an
+                // already-committed resident draft awaits projection.
+                status = self
+                    .load_runtime_control_plane_boxed_unchecked(&id)
+                    .await?
+                    .filter(|child| {
+                        child.kind == SessionKind::Child
+                            && child.parent_session_id.as_deref() == Some(parent_session_id)
                     })
-                    .map(|entry| (entry.id.clone(), entry.last_run_status.clone()))
-            })
-            .collect())
+                    .and_then(|child| child.last_run_status());
+            }
+            statuses.push((id, status));
+        }
+        Ok(statuses)
     }
 
     async fn list_sessions_by_run_status(
@@ -10395,6 +10883,42 @@ mod tests {
     use std::io;
     use std::sync::Arc;
     use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn canonical_child_main_read_preserves_filesystem_errors() -> io::Result<()> {
+        let directory = TempDir::new()?;
+        let store = SessionStoreV2::new(directory.path().to_path_buf()).await?;
+        let parent = Session::new("canonical-read-parent", "model");
+        let child = Session::new_child("canonical-read-child", &parent.id, "model", "Child");
+        store.save_session(&parent).await?;
+        store.save_session(&child).await?;
+        assert_eq!(store.load_session(&child.id).await?.unwrap().id, child.id);
+
+        let main = store.session_json_path(&child.id).await?.unwrap();
+        fs::remove_file(&main).await?;
+        assert!(store.load_session(&child.id).await?.is_none());
+        fs::create_dir(&main).await?;
+        let directory_error = fs::read(&main).await.unwrap_err();
+        assert_eq!(
+            store.load_session(&child.id).await.unwrap_err().kind(),
+            directory_error.kind()
+        );
+        fs::remove_dir(&main).await?;
+
+        let child_directory = main.parent().unwrap();
+        fs::rename(child_directory, directory.path().join("previous-child")).await?;
+        fs::write(child_directory, b"occupied").await?;
+        let read_error = fs::read(&main).await.unwrap_err();
+        let loaded = store.load_session(&child.id).await;
+        if read_error.kind() == io::ErrorKind::NotFound {
+            // Some platforms report a missing path when a parent is now a file.
+            assert!(loaded?.is_none());
+        } else {
+            let error = loaded.expect_err("a non-missing Main read error must reach the caller");
+            assert_eq!(error.kind(), read_error.kind());
+        }
+        Ok(())
+    }
 
     #[test]
     fn supervised_input_rebase_preserves_admitted_order_and_rejects_wrong_root() {
@@ -13504,6 +14028,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stale_runtime_and_full_writes_keep_another_hosts_selected_model() -> io::Result<()> {
+        let (store, home) = create_temp_storage().await?;
+        let mut root = Session::new("live-model-profile", "before");
+        root.add_message(Message::user("original history"));
+        store.save_session(&root).await?;
+        let other = SessionStoreV2::new(home.path().to_path_buf()).await?;
+        let mut stale = other.load_session(&root.id).await?.unwrap();
+        // The old in-flight response completes after the Host changes provider.
+        stale.metadata.insert(
+            "responses.previous_response_id".into(),
+            "response-from-first".into(),
+        );
+        stale
+            .agent_runtime_state
+            .get_or_insert_with(Default::default)
+            .llm
+            .responses_previous_id = Some("response-from-first".into());
+        let (selected, _) = store
+            .update_session_execution_profile(&root, |session| {
+                session.model = "after".into();
+                session.set_provider_name("provider-b");
+                session.reasoning_effort = Some(bamboo_domain::ReasoningEffort::High);
+                session.advance_model_selection_revision().unwrap();
+                Ok::<(), io::Error>(())
+            })
+            .await??;
+        other.save_runtime_state(&stale).await?;
+        let saved = store.load_session(&root.id).await?.unwrap();
+        assert_eq!(saved.model, selected.model);
+        assert_eq!(saved.reasoning_effort, selected.reasoning_effort);
+        assert_eq!(saved.model_selection_revision(), Some(1));
+        assert!(!saved
+            .metadata
+            .contains_key("responses.previous_response_id"));
+        assert!(saved
+            .agent_runtime_state
+            .as_ref()
+            .and_then(|r| r.llm.responses_previous_id.as_ref())
+            .is_none());
+        other.save_session(&stale).await?;
+        let saved = store.load_session(&root.id).await?.unwrap();
+        assert_eq!(saved.provider_name(), selected.provider_name());
+        assert_eq!(saved.model_selection_revision(), Some(1));
+        assert!(!saved
+            .metadata
+            .contains_key("responses.previous_response_id"));
+        assert!(saved
+            .agent_runtime_state
+            .as_ref()
+            .and_then(|r| r.llm.responses_previous_id.as_ref())
+            .is_none());
+        assert_eq!(saved.messages[0].content, "original history");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn paced_loop_metadata_cas_preserves_a_live_actor_and_rejects_a_stale_host(
     ) -> io::Result<()> {
         use bamboo_domain::session::PACED_LOOP_METADATA_KEY;
@@ -13607,6 +14187,48 @@ mod tests {
         .await?;
         let after_main = storage.load_session(&root.id).await?.unwrap();
         assert_eq!(after_main.metadata[OUTCOME], completed.to_string());
+        assert_eq!(after_main.messages[1].content, "scheduled result");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn native_schedule_checkpoint_cannot_lead_the_main_transcript() -> io::Result<()> {
+        use bamboo_domain::session::SCHEDULE_NATIVE_CHECKPOINT_METADATA_KEY as CHECKPOINT;
+
+        let (storage, _temp_dir) = create_temp_storage().await?;
+        let mut session = Session::new("native-schedule-main-checkpoint", "test-model");
+        session.add_message(Message::user("original schedule prompt"));
+        storage.save_session(&session).await?;
+        session.add_message(Message::assistant("scheduled result", None));
+        session.metadata.insert(CHECKPOINT.into(), serde_json::json!({
+            "run_id": "final-execution", "schedule_run_id": "original-occurrence", "status": "success"
+        }).to_string());
+        session.set_last_run_status("completed");
+        storage.save_runtime_state(&session).await?;
+
+        let directory = storage.sessions_dir.join(&session.id);
+        let sidecar = SessionStoreV2::read_runtime_sidecar_at(
+            &directory.join(RUNTIME_SIDECAR_FILE),
+            &session.id,
+        )
+        .await?
+        .unwrap();
+        assert!(!sidecar.metadata.contains_key(CHECKPOINT));
+        let before_main = storage.load_session(&session.id).await?.unwrap();
+        assert_eq!(before_main.last_run_status().as_deref(), Some("completed"));
+        assert!(!before_main.metadata.contains_key(CHECKPOINT));
+        assert_eq!(before_main.messages.len(), 1);
+
+        fs::write(
+            directory.join("session.json"),
+            compact_main::serialize_main(&session)?,
+        )
+        .await?;
+        let after_main = storage.load_session(&session.id).await?.unwrap();
+        assert_eq!(
+            after_main.metadata[CHECKPOINT],
+            session.metadata[CHECKPOINT]
+        );
         assert_eq!(after_main.messages[1].content, "scheduled result");
         Ok(())
     }

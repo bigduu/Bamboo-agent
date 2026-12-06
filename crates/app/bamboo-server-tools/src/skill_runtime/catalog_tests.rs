@@ -243,7 +243,7 @@ async fn catalog_list_distinguishes_actual_callers_and_rejects_wide_cursor_repla
 }
 
 #[tokio::test]
-async fn catalog_list_fresh_input_config_and_ultra_revoke_metadata() {
+async fn catalog_list_rechecks_input_and_config_and_keeps_ultra_eligibility() {
     let fixture = Fixture::new(3).await;
     let (_, page) = fixture.page(None, 1).await.unwrap();
     let cursor = page["next_cursor"].as_str().unwrap();
@@ -278,14 +278,16 @@ async fn catalog_list_fresh_input_config_and_ultra_revoke_metadata() {
         .unwrap()
         .is_empty());
     fixture.config.write().await.skills.disabled.clear();
-    session.root_orchestration_only = true;
-    session.root_tool_authority_revision += 1;
+    let (_, page) = fixture.page(None, 1).await.unwrap();
+    let cursor = page["next_cursor"].as_str().unwrap();
+    assert!(fixture.page(Some(cursor), 1).await.is_ok());
+    session.set_root_orchestration_only(true).unwrap();
     fixture.repo.save(&mut session).await.unwrap();
     fixture.assert_render_matches_list().await;
-    assert!(fixture.page(None, 20).await.unwrap().1["skills"]
-        .as_array()
-        .unwrap()
-        .is_empty());
+    assert_eq!(
+        fixture.page(None, 20).await.unwrap().1["skills"],
+        current["skills"]
+    );
     assert!(fixture.page(Some(cursor), 1).await.is_err());
 }
 
@@ -661,7 +663,7 @@ async fn selected_source_current_caller_ceiling_and_input_not_old_selection_are_
 }
 
 #[tokio::test]
-async fn selected_source_host_denies_config_ultra_mode_project_and_physical_changes() {
+async fn selected_source_host_rechecks_policy_and_accepts_ordinary_ultra() {
     let fixture = Fixture::new(2).await;
     let held = fixture
         .tool
@@ -733,20 +735,19 @@ async fn selected_source_host_denies_config_ultra_mode_project_and_physical_chan
         .is_err());
     fixture.resolver.0.write().await.as_mut().unwrap().mode = None;
     let mut session = fixture.repo.load("catalog-session").await.unwrap();
-    session.root_orchestration_only = true;
-    session.root_tool_authority_revision += 1;
+    session.set_root_orchestration_only(true).unwrap();
     fixture.repo.save(&mut session).await.unwrap();
     assert!(fixture
         .tool
         .selected_source(&fixture.ctx, "catalog-1", "SKILL.md")
         .await
-        .is_err());
+        .is_ok());
     assert!(fixture
         .tool
         .probe_selected_source(&fixture.ctx, &permitted)
         .await
         .is_err());
-    session.root_orchestration_only = false;
+    session.set_root_orchestration_only(false).unwrap();
     session.set_project_id_meta("unavailable-project");
     session.metadata_version += 1;
     fixture.repo.save(&mut session).await.unwrap();
@@ -1915,8 +1916,7 @@ async fn skill_output_budget_composition_preserves_fresh_warm_and_cold_authority
                 .disabled
                 .push("catalog-0".into()),
             "ultra" => {
-                session.root_orchestration_only = true;
-                session.root_tool_authority_revision += 1;
+                session.set_root_orchestration_only(true).unwrap();
                 fixture.repo.save(&mut session).await.unwrap();
             }
             "input" => {
@@ -1999,10 +1999,11 @@ async fn skill_output_budget_composition_preserves_fresh_warm_and_cold_authority
         // A newly authorized capture may read current auxiliary bytes; old
         // warm/cold cursors never authorize a replaced snapshot.
         if !matches!(change, "tighten" | "raw" | "physical") {
-            assert!(
+            assert_eq!(
                 read_page(&cold, &fixture.ctx, "catalog-0", "references/raw.txt", None)
                     .await
-                    .is_err(),
+                    .is_ok(),
+                change == "ultra",
                 "cold fresh source {change}"
             );
         }
@@ -2215,7 +2216,7 @@ async fn skill_factory_new_session_is_host_owned_and_ordinary_input_is_a_noop() 
 }
 
 #[tokio::test]
-async fn skill_factory_enforces_fresh_ceiling_manual_disabled_ultra_and_input_bindings() {
+async fn skill_factory_enforces_fresh_ceiling_and_input_bindings_in_both_modes() {
     for change in [
         "none",
         "empty",
@@ -2243,8 +2244,7 @@ async fn skill_factory_enforces_fresh_ceiling_manual_disabled_ultra_and_input_bi
             }
             "disabled" => fixture.config.write().await.skills.disabled = vec!["catalog-0".into()],
             "ultra" => {
-                session.root_orchestration_only = true;
-                session.root_tool_authority_revision += 1;
+                session.set_root_orchestration_only(true).unwrap();
                 fixture.repo.save(&mut session).await.unwrap();
             }
             "unknown" => *fixture.resolver.0.write().await = None,
@@ -2281,7 +2281,11 @@ async fn skill_factory_enforces_fresh_ceiling_manual_disabled_ultra_and_input_bi
             .input_factory()
             .prepare_input(&fixture.ctx, &user, host, &selections)
             .await;
-        assert_eq!(result.is_ok(), change == "none", "{change}");
+        assert_eq!(
+            result.is_ok(),
+            matches!(change, "none" | "ultra"),
+            "{change}"
+        );
     }
 }
 

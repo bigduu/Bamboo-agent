@@ -24,13 +24,16 @@ observed, and remote or separately managed spans may be missing.
 The OpenAI-compatible Chat and Responses, Anthropic Messages and Gemini
 GenerateContent paths supply optional per-call snapshots. Anthropic reports
 fresh input, cache creation and cache read as disjoint components; the snapshot
-forms input total only when all three are present and the sum fits. It emits the
-snapshot at `message_stop`, or immediately before a reported stream error if
-usage was observed. Direct cancellation or watchdog timeout can still leave
-usage unknown; at the semantic deadline, an error preceded by a usage snapshot
-can be reported as a timeout without retaining that snapshot. A clean EOF
-before `message_stop` retains the existing stream
-completion behavior and may be treated as success without a usage snapshot.
+forms input total only when all three are present and the sum fits. It emits a
+single snapshot at `message_stop` or, if the HTTP body ends first, at clean EOF
+or immediately before a reported stream error. The snapshot contains the
+latest reported counters, including explicit zero. When a user stops an open
+Messages response, the cancelled hook and local model span retain the counters
+the provider has already reported. Fields the provider has yet to report
+remain unknown. A watchdog timeout can still leave usage unknown. At the
+semantic deadline, an error preceded by a usage snapshot can be reported as a
+timeout without retaining that snapshot. A clean EOF before `message_stop` can
+still be treated as a successful call.
 Gemini reports prompt and cached content separately from candidate and thought
 tokens. Its snapshot combines candidate and thought tokens once for output
 only when both are present; otherwise output remains unknown. When reported,

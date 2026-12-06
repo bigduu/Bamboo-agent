@@ -344,15 +344,19 @@ impl Deployer for LocalProcessDeployer {
             .env("BAMBOO_BROKER_TOKEN", &d.token)
             .kill_on_drop(true);
         // Redirect stdout+stderr to the log file so `tail_log` can read it.
-        if let Some(log_path) = &d.log_path {
-            if let Some(dir) = std::path::Path::new(log_path).parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            if let Ok(file) = std::fs::File::create(log_path) {
-                if let Ok(err_file) = file.try_clone() {
-                    cmd.stdout(std::process::Stdio::from(file))
-                        .stderr(std::process::Stdio::from(err_file));
+        if let Some(log_path) = d.log_path.clone() {
+            let handles = tokio::task::spawn_blocking(move || {
+                if let Some(dir) = std::path::Path::new(&log_path).parent() {
+                    let _ = std::fs::create_dir_all(dir);
                 }
+                let stdout = std::fs::File::create(log_path).ok()?;
+                let stderr = stdout.try_clone().ok()?;
+                Some((stdout, stderr))
+            })
+            .await;
+            if let Ok(Some((stdout, stderr))) = handles {
+                cmd.stdout(std::process::Stdio::from(stdout))
+                    .stderr(std::process::Stdio::from(stderr));
             }
         }
         let child = cmd.spawn().map_err(spawn_err)?;

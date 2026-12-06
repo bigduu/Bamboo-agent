@@ -235,7 +235,7 @@ tokio::task_local! {
     static INPUT_REQUEST_DATA: Option<BoundedInputRequestBatch>;
 }
 
-pub(crate) fn ordinary_standard_root_writer(
+pub(crate) fn ordinary_root_writer(
     config: &AgentLoopConfig,
     session: &Session,
 ) -> Option<bamboo_domain::RootActorRuntimeWrite> {
@@ -248,7 +248,6 @@ pub(crate) fn ordinary_standard_root_writer(
         || session.root_session_id != session.id
         || session.parent_session_id.is_some()
         || session.spawn_depth != 0
-        || session.root_thinking_mode() != bamboo_domain::RootThinkingMode::Standard
         || crate::ticket_runtime::is_managed_work_root(session)
         || ToolExecutionSessionFlags::from_session_and_configured_mode(
             session,
@@ -281,7 +280,7 @@ pub(crate) fn root_human_input_receipt(
 ) -> Option<bamboo_domain::SessionInboxReceipt> {
     use bamboo_domain::{SessionMessageKind, SessionMessageSource};
 
-    ordinary_standard_root_writer(config, session)?;
+    ordinary_root_writer(config, session)?;
     let persistence = config.persistence.as_ref()?;
     INPUT_REQUEST_DATA
         .try_with(|batch| {

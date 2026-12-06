@@ -2,6 +2,7 @@ use crate::error::ResponseResult;
 use actix_web::{web, HttpRequest, HttpResponse, ResponseError};
 
 use super::{ChatRequest, ChatResponse};
+use crate::app_state::mutation_idempotency::IDEMPOTENCY_KEY_HEADER;
 use crate::app_state::session_create_operations::SessionCreateOperationRecord;
 use crate::app_state::AppState;
 use bamboo_engine::config::GoldConfig;
@@ -101,7 +102,7 @@ fn publish_committed_chat(state: &web::Data<AppState>, session: &bamboo_agent_co
     }
 
     tracing::debug!(
-        "[{}] Chat turn persisted: messages={}, last_role={:?} -> client should now POST /execute",
+        "[{}] Chat turn persisted: messages={}, last_role={:?}",
         session.id,
         session.messages.len(),
         session
@@ -241,18 +242,80 @@ impl RootToolAuthorityCheckpoint {
 }
 
 #[cfg(test)]
+mod root_mode_precondition_tests;
+#[cfg(test)]
 mod tests;
 
-/// Create a new chat message or update an existing session.
-///
-/// This endpoint accepts a user message and creates or updates a chat session.
-/// After calling this endpoint, use the returned `stream_url` to execute
-/// the agent and receive events.
+// Admission-only harnesses exercise persistence independently of worker startup.
+#[cfg(test)]
 pub async fn handler(
     state: web::Data<AppState>,
     http_request: HttpRequest,
     req: web::Json<ChatRequest>,
 ) -> HttpResponse {
+    submit_message(
+        state,
+        http_request,
+        req,
+        super::turn::Delivery::AdmissionOnly,
+    )
+    .await
+}
+
+pub(super) async fn submit_message(
+    state: web::Data<AppState>,
+    http_request: HttpRequest,
+    req: web::Json<ChatRequest>,
+    delivery: super::turn::Delivery,
+) -> HttpResponse {
+    let local_options = !http_request.headers().contains_key("Bamboo-Output-Scope")
+        && delivery
+            .options()
+            .is_none_or(|options| options.allows_local_chat(&req));
+    if local_options {
+        if let Some(response) =
+            crate::handlers::agent::local_chat::try_send(&state, &http_request, &req).await
+        {
+            return response;
+        }
+    } else if let Some(id) = req.session_id.as_deref() {
+        if state.local_chats.contains(id).await {
+            return crate::error::json_error(
+                actix_web::http::StatusCode::BAD_REQUEST,
+                "These execution options require an Actor session",
+            );
+        }
+    }
+    // Keep admission and its activation together if the client disconnects
+    // between the durable commit and the in-process launch.
+    let owner = actix_web::rt::spawn(submit_actor(state, http_request, req, delivery));
+    owner.await.unwrap_or_else(|error| {
+        tracing::error!(%error, "chat submission task ended before its receipt");
+        crate::error::json_error(
+            actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
+            "The chat outcome is unconfirmed",
+        )
+    })
+}
+
+async fn submit_actor(
+    state: web::Data<AppState>,
+    http_request: HttpRequest,
+    req: web::Json<ChatRequest>,
+    delivery: super::turn::Delivery,
+) -> HttpResponse {
+    if req.expected_root_mode.as_ref().is_some_and(|mode| {
+        !mode.is_valid()
+            || req
+                .session_id
+                .as_deref()
+                .is_none_or(|id| id.trim().is_empty())
+    }) {
+        return crate::error::json_error(
+            actix_web::http::StatusCode::BAD_REQUEST,
+            "Expected Root mode requires an existing session ID and Root birth token",
+        );
+    }
     if let Some(session_id) = req.session_id.as_deref() {
         if let Err(error) = crate::handlers::agent::tickets::require_supervisor_owner(
             &state,
@@ -264,7 +327,33 @@ pub async fn handler(
             return crate::handlers::agent::tickets::TicketHttpError::from(error).error_response();
         }
     }
-    let prepared = match first_admission::prepare(&http_request, &req) {
+    if let super::turn::Delivery::Start {
+        birth: Some(birth), ..
+    } = &delivery
+    {
+        // Reject a stale or nonexistent target before any session initialization.
+        // handle_chat checks again under the same lock as input publication.
+        let id = req
+            .session_id
+            .as_deref()
+            .expect("validated selected session");
+        match state.storage.load_session(id).await {
+            Ok(Some(session)) if session.created_at == *birth => {}
+            Ok(_) => {
+                return crate::error::json_error(
+                    actix_web::http::StatusCode::CONFLICT,
+                    "The selected session lifetime changed",
+                )
+            }
+            Err(error) => {
+                return crate::error::json_error(
+                    actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
+                    error.to_string(),
+                )
+            }
+        }
+    }
+    let prepared = match super::turn::fingerprint(&http_request, &req, delivery.options()) {
         Ok(Some(prepared)) if first_admission::is_first_chat(&req) => {
             return first_admission::execute(
                 state,
@@ -272,6 +361,7 @@ pub async fn handler(
                 http_request,
                 prepared,
                 first_admission::Action::Admit,
+                delivery,
             )
             .await;
         }
@@ -279,19 +369,55 @@ pub async fn handler(
         Err(response) => return *response,
     };
     let session_id = request::resolve_session_id(req.session_id.as_deref());
+    let activate_via_coordinator = matches!(delivery, super::turn::Delivery::AdmissionOnly);
+    // Two simultaneous sends to the same Actor must not publish both inputs
+    // before either caller obtains a runner and applies its turn options.
+    let _submission = if !activate_via_coordinator && req.session_id.is_some() {
+        Some(
+            state
+                .mutation_idempotency
+                .lock_chat_submission(&session_id)
+                .await,
+        )
+    } else {
+        None
+    };
     let Some(prepared) = prepared else {
-        return handle_chat(state, req, &http_request, session_id, None).await;
+        let response = handle_chat(
+            state.clone(),
+            req,
+            &http_request,
+            session_id,
+            None,
+            activate_via_coordinator,
+        )
+        .await;
+        return delivery.finish(state, response).await;
     };
     let store = state.mutation_idempotency.clone();
     let key_digest = prepared.key_digest.clone();
-    store
-        .execute(prepared, || async {
-            if let Err(response) = first_admission::check_key(&state, &key_digest).await {
-                return *response;
-            }
-            handle_chat(state, req, &http_request, session_id, None).await
-        })
-        .await
+    let explicit_key = http_request.headers().contains_key(IDEMPOTENCY_KEY_HEADER);
+    let operation = || async {
+        if let Err(response) = first_admission::check_key(&state, &key_digest).await {
+            return *response;
+        }
+        let response = handle_chat(
+            state.clone(),
+            req,
+            &http_request,
+            session_id,
+            None,
+            activate_via_coordinator,
+        )
+        .await;
+        delivery.finish(state, response).await
+    };
+    if explicit_key {
+        store.execute(prepared, operation).await
+    } else {
+        // A message rejected before admission can be retried after the refusal clears.
+        store.execute_successful(prepared, operation).await
+    }
 }
 
 async fn handle_chat(
@@ -300,10 +426,21 @@ async fn handle_chat(
     http_request: &HttpRequest,
     session_id: String,
     mut first_chat: Option<&mut SessionCreateOperationRecord>,
+    activate_via_coordinator: bool,
 ) -> HttpResponse {
     use crate::handlers::agent::paced_loop::{self, LoopChatInput};
 
-    let loop_prompt = match paced_loop::parse_chat_command(&req.message) {
+    let loop_command = paced_loop::parse_chat_command(&req.message);
+    if req.expected_root_mode.is_some()
+        && (matches!(loop_command, Some(LoopChatInput::Control(_)))
+            || parse_goal_command(&req.message).is_some())
+    {
+        return crate::error::json_error(
+            actix_web::http::StatusCode::BAD_REQUEST,
+            "Expected Root mode requires a chat message",
+        );
+    }
+    let loop_prompt = match loop_command {
         Some(LoopChatInput::Control(command)) => {
             return paced_loop::handle_chat_command(&state, &req, command).await;
         }
@@ -337,6 +474,7 @@ async fn handle_chat(
         existing_project_id,
         existing_workspace,
         existing_workspace_source,
+        selected_model,
     ) = match state.storage.load_session(&session_id).await {
         Ok(Some(existing)) => {
             if let Some(response) =
@@ -368,9 +506,10 @@ async fn handle_chat(
                     .metadata
                     .get(bamboo_engine::project_context::WORKSPACE_SOURCE_METADATA_KEY)
                     .cloned(),
+                existing.model_selection_revision().map(|_| existing.model),
             )
         }
-        Ok(None) => (false, None, None, None),
+        Ok(None) => (false, None, None, None, None),
         Err(error) => {
             tracing::error!(%error, "failed to load chat session for Project validation");
             return crate::error::json_error(
@@ -505,13 +644,10 @@ async fn handle_chat(
         parse_goal_command(&req.message).is_some(),
         req.images.as_ref().map(|i| i.len()).unwrap_or(0),
     );
-    // Only resolve the server-side default (a config read + the shared
-    // resolution cascade) when the request omitted `model` — the common case
-    // (an explicit model) pays none of that cost. #480: fall back to the SAME
-    // resolved default the connect bridge and `GET /execute/defaults` use, so
-    // there is one implementation of "what model does this server default to".
+    // An existing explicitly selected model also applies to a subsequent chat.
+    let requested_model = selected_model.as_deref().or(req.model.as_deref());
     let config_snapshot = state.config.read().await.clone();
-    let default_model = if request::optional_non_empty(req.model.as_deref()).is_some() {
+    let default_model = if request::optional_non_empty(requested_model).is_some() {
         None
     } else {
         bamboo_engine::resolved_defaults::resolve_default_run_config(
@@ -521,7 +657,7 @@ async fn handle_chat(
         .model_roster
         .model
     };
-    let model = match request::resolve_model(req.model.as_deref(), default_model.as_deref()) {
+    let model = match request::resolve_model(requested_model, default_model.as_deref()) {
         Ok(model) => model,
         Err(response) => return *response,
     };
@@ -658,6 +794,29 @@ async fn handle_chat(
             );
         }
     };
+    if let Some(birth) = http_request.headers().get("Bamboo-Session-Created-At") {
+        let birth = birth
+            .to_str()
+            .ok()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok());
+        if !authoritative_session
+            .as_ref()
+            .is_some_and(|session| birth.is_some_and(|v| session.created_at == v))
+        {
+            return crate::error::json_error(
+                actix_web::http::StatusCode::CONFLICT,
+                "The selected session lifetime changed before input admission",
+            );
+        }
+    }
+    if let Some(mode) = req.expected_root_mode.as_ref() {
+        if authoritative_session
+            .as_ref()
+            .is_none_or(|session| !mode.matches_session(session))
+        {
+            return ingress::root_chat_mode_conflict(&session_id);
+        }
+    }
     if loop_prompt {
         let Some(existing) = authoritative_session.as_ref() else {
             return HttpResponse::NotFound().json(serde_json::json!({
@@ -683,7 +842,7 @@ async fn handle_chat(
     let existing_ordinary_root = existing_root
         && authoritative_session
             .as_ref()
-            .is_some_and(|session| !session.root_orchestration_only_enabled());
+            .is_some_and(|session| !session.model_orchestration_only_enabled());
     let existing_workflow_authority = authoritative_session.as_ref().is_some_and(|session| {
         let metadata = &session.metadata;
         metadata.contains_key(bamboo_skills::WORKFLOW_SELECTION_METADATA_KEY)
@@ -870,31 +1029,21 @@ async fn handle_chat(
         .metadata
         .get(bamboo_engine::session_app::chat::SESSION_START_SOURCE_METADATA_KEY)
         .is_some_and(|source| source == "startup");
-    // Explicitly clearing a Workflow on an existing ordinary Root must retire
-    // its durable snapshot and live pin with the final user turn. The separate
-    // recoverable Root mode operation can then enable orchestration-only mode.
-    // Keep the first-chat combined switch on the same guarded commit path.
-    let root_workflow_switch = req.root_orchestration_only == Some(true)
-        && req
-            .selected_skill_ids
-            .as_ref()
-            .is_some_and(|ids| ids.iter().all(|id| id.trim().is_empty()))
-        && !root_tool_authority_checkpoint.orchestration_only
-        && session.root_orchestration_only_enabled();
-    let explicit_workflow_retirement = existing_ordinary_root
+    // Explicit Workflow removal retires the snapshot and live pin with
+    // admission of the user turn in either ordinary Root thinking mode.
+    let retire_workflow = existing_ordinary_root
         && existing_workflow_authority
         && req.workflow_selection.is_none()
         && req
             .selected_skill_ids
             .as_ref()
             .is_some_and(|ids| ids.iter().all(|id| id.trim().is_empty()));
-    let retire_workflow = root_workflow_switch || explicit_workflow_retirement;
-    if requested_workflow_selection.is_some() && session.root_orchestration_only_enabled() {
+    if requested_workflow_selection.is_some() && session.model_orchestration_only_enabled() {
         return HttpResponse::Conflict().json(serde_json::json!({
             "error": {
                 "type": "api_error",
                 "code": "root_orchestration_incompatible_mode",
-                "message": "Disable Root orchestration-only mode before selecting a Workflow",
+                "message": "Delegate Workflow execution to an authorized Session",
             },
             "session_id": session_id,
         }));
@@ -974,6 +1123,11 @@ async fn handle_chat(
     if let Err(response) = save_and_cache_session_locked(state.as_ref(), &durable_base).await {
         if let Some(staging) = staged_workflow_activation.as_mut() {
             staging.release().await;
+        }
+        if ingress::root_chat_mode_changed(&state, &session_id, req.expected_root_mode.as_ref())
+            .await
+        {
+            return ingress::root_chat_mode_conflict(&session_id);
         }
         return *response;
     }
@@ -1113,25 +1267,28 @@ async fn handle_chat(
         }
     };
     let queued = ingress_receipt.is_some();
+    let mut replay = false;
     if queued {
-        let receipt = ingress_receipt.as_ref().expect("queued receipt");
-        match state
-            .session_inbox
-            .was_admitted(&session.id, &receipt.id)
-            .await
-        {
-            Ok(false) => {
-                session
-                    .metadata
-                    .insert("chat.queued_ingress.v1".into(), receipt.id.to_string());
-                crate::handlers::agent::events::mark_pending_turn(&mut session);
-            }
-            Ok(true) => {}
-            Err(error) => {
-                return crate::error::json_error(
-                    actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-                    error.to_string(),
-                )
+        if req.expected_root_mode.is_none() {
+            let receipt = ingress_receipt.as_ref().expect("queued receipt");
+            match state
+                .session_inbox
+                .was_admitted(&session.id, &receipt.id)
+                .await
+            {
+                Ok(false) => {
+                    session
+                        .metadata
+                        .insert("chat.queued_ingress.v1".into(), receipt.id.to_string());
+                    crate::handlers::agent::events::mark_pending_turn(&mut session);
+                }
+                Ok(true) => replay = true,
+                Err(error) => {
+                    return crate::error::json_error(
+                        actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
+                        error.to_string(),
+                    )
+                }
             }
         }
     } else if !queue_root_input {
@@ -1205,7 +1362,7 @@ async fn handle_chat(
         None
     };
 
-    if native_skills {
+    if native_skills && (!queued || req.expected_root_mode.is_none()) {
         // Keep the real durable checkpoint and only the permitted post-hook
         // observations in F; staged Workflow authority is committed afterwards.
         let checkpoint = match state.persistence.storage().load_session(&session_id).await {
@@ -1281,7 +1438,7 @@ async fn handle_chat(
         bamboo_engine::runner::refresh_prompt_snapshot(&mut session);
     }
 
-    if let Some(envelope) = native_input {
+    let commit = if let Some(envelope) = native_input {
         if let Err(response) = first_admission::bind_input(&state, first_chat, &envelope).await {
             if let Some(staging) = staged_workflow_activation.as_mut() {
                 staging.release().await;
@@ -1289,20 +1446,18 @@ async fn handle_chat(
             return *response;
         }
         let workflow_changed = staged_workflow_activation.is_some() || retire_workflow;
-        ingress_receipt = match ingress::commit_native_input(
+        ingress::commit_native_input(
             state.clone(),
             session,
             staged_workflow_activation,
             workflow_changed,
             envelope,
+            req.expected_root_mode.clone(),
             persistence_guard,
             workflow_commit_guard,
         )
         .await
-        {
-            Ok(receipt) => Some(receipt),
-            Err(response) => return *response,
-        };
+        .map(|receipt| ingress_receipt = Some(receipt))
     } else if staged_workflow_activation.is_some() || retire_workflow || queued_input.is_some() {
         let workflow_changed = staged_workflow_activation.is_some() || retire_workflow;
         let mut staging = staged_workflow_activation;
@@ -1349,7 +1504,7 @@ async fn handle_chat(
             // consumer publishes prompt + typed turn + cursor together.
             session.messages = original.clone();
         }
-        match legacy_selection::commit_selected_input(
+        legacy_selection::commit_selected_input(
             state.clone(),
             session,
             session_id.clone(),
@@ -1357,44 +1512,57 @@ async fn handle_chat(
             workflow_changed,
             queued_input,
             queued,
+            activate_via_coordinator,
+            req.expected_root_mode.clone(),
             persistence_guard,
             workflow_commit_guard,
         )
         .await
-        {
-            Ok(Some(receipt)) => ingress_receipt = Some(receipt),
+        .map(|receipt| {
             // Referenced ingress may already own its receipt; metadata-only
             // commits must preserve it rather than fabricate or erase one.
-            Ok(None) => {}
-            Err(response) => return *response,
-        }
+            if let Some(receipt) = receipt {
+                ingress_receipt = Some(receipt);
+            }
+        })
     } else {
         // Re-save to persist image attachments (if any).
-        if let Err(response) = save_and_cache_session_locked(state.as_ref(), &session).await {
-            return *response;
-        }
+        let saved = save_and_cache_session_locked(state.as_ref(), &session).await;
         drop(workflow_commit_guard);
-        if !queued {
+        if saved.is_ok() && !queued {
             publish_committed_chat(&state, &session);
         }
         drop(persistence_guard);
+        saved
+    };
+    if let Err(response) = commit {
+        if req.expected_root_mode.is_none() || ingress_receipt.is_none() {
+            return *response;
+        }
+        // Referenced input has already crossed the Inbox admission boundary.
+        // A later metadata save cannot invalidate the durable receipt.
+        tracing::warn!(%session_id, status = %response.status(), "queued chat was accepted but its session metadata was not refreshed");
     }
 
-    created_chat_response(session_id, ingress_receipt.as_ref())
+    created_chat_response(session_id, ingress_receipt.as_ref(), replay)
 }
 
 fn created_chat_response(
     session_id: String,
     receipt: Option<&bamboo_domain::SessionInboxReceipt>,
+    replay: bool,
 ) -> HttpResponse {
-    HttpResponse::Created().json(ChatResponse {
-        message_id: receipt.map(|r| r.id.to_string()),
-        ingress_seq: receipt.map(|r| r.generation),
-        stream_url: format!("/api/v1/events/{}", session_id),
-        session_id,
-        status: "streaming".to_string(),
-        goal_command: None,
-    })
+    super::turn::Admission::ready(
+        ChatResponse {
+            message_id: receipt.map(|r| r.id.to_string()),
+            ingress_seq: receipt.map(|r| r.generation),
+            stream_url: format!("/api/v1/events/{}", session_id),
+            session_id,
+            status: "streaming".to_string(),
+            goal_command: None,
+        },
+        replay,
+    )
 }
 
 /// Additional response payload for `/goal` control commands.
@@ -1567,7 +1735,7 @@ async fn handle_goal_command(
     // Parse back the persisted config for the response.
     let response_config = parse_session_gold_config(new_json.as_deref());
 
-    HttpResponse::Ok().json(ChatResponse {
+    let chat = ChatResponse {
         message_id: None,
         ingress_seq: None,
         session_id: session_id.to_string(),
@@ -1584,7 +1752,12 @@ async fn handle_goal_command(
             should_execute: should_resume,
             gold_config: response_config,
         }),
-    })
+    };
+    if should_resume {
+        super::turn::Admission::ready(chat, false)
+    } else {
+        HttpResponse::Ok().json(chat)
+    }
 }
 
 // Note: image attachments are stored on disk in SessionStoreV2, and message parts

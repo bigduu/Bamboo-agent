@@ -59,28 +59,4 @@ pub(super) async fn handle_successful_tool_result(ctx: SuccessPathContext<'_>) -
     success_path::handle_successful_tool_result(ctx).await
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn handle_tool_execution_error(
-    tool_call: &ToolCall,
-    error_message: &str,
-    event_tx: &mpsc::Sender<AgentEvent>,
-    metrics_collector: Option<&MetricsCollector>,
-    session_id: &str,
-    round_id: &str,
-    round: usize,
-    session: &mut Session,
-    state: &mut RoundExecutionState,
-) {
-    error_path::handle_tool_execution_error(
-        tool_call,
-        error_message,
-        event_tx,
-        metrics_collector,
-        session_id,
-        round_id,
-        round,
-        session,
-        state,
-    )
-    .await;
-}
+pub(super) use error_path::handle_tool_execution_error;

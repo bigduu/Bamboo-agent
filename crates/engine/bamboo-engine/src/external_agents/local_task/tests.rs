@@ -320,7 +320,7 @@ impl Harness {
     ) -> Self {
         let mut config = Config::default();
         config.subagents_mut().max_concurrent = Some(max_concurrent);
-        Self::open_configured(home, parent_id, provider, config, tools, ceiling).await
+        Self::open_configured(home, parent_id, provider, config, tools, ceiling, false).await
     }
 
     async fn open_configured(
@@ -330,11 +330,18 @@ impl Harness {
         mut config_value: Config,
         tools: Arc<dyn ToolExecutor>,
         ceiling: Arc<dyn NativeToolCeilingSource>,
+        owned_root: bool,
     ) -> Self {
         let store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(home.to_path_buf())
-                .await
-                .unwrap(),
+            bamboo_storage::SessionStoreV2::new_with_root_child_budget(
+                home.to_path_buf(),
+                bamboo_storage::RootChildBudget {
+                    max_descendants: config_value.subagents().max_descendants_per_root,
+                    max_active: config_value.subagents().max_admitted_per_root,
+                },
+            )
+            .await
+            .unwrap(),
         );
         let storage: Arc<dyn Storage> = store.clone();
         let locked = Arc::new(bamboo_storage::LockedSessionStore::new(storage.clone()));
@@ -377,23 +384,32 @@ impl Harness {
             )),
             7,
         );
-        let agent = Arc::new(
-            Agent::builder()
-                .storage(storage.clone())
-                .persistence(locked.clone())
-                .session_inbox(inbox.clone())
-                .activation_router(router.clone())
-                .session_messenger(messenger.clone())
-                .attachment_reader(store.clone())
-                .skill_manager(Arc::new(bamboo_skills::SkillManager::new()))
-                .metrics_collector(metrics)
-                .config(config.clone())
-                .provider(provider)
-                .default_tools(tools.clone())
-                .build()
-                .unwrap(),
-        );
+        let agent = Agent::builder()
+            .storage(storage.clone())
+            .persistence(locked.clone())
+            .session_inbox(inbox.clone())
+            .activation_router(router.clone())
+            .session_messenger(messenger.clone())
+            .attachment_reader(store.clone())
+            .skill_manager(Arc::new(bamboo_skills::SkillManager::new()))
+            .metrics_collector(metrics)
+            .config(config.clone())
+            .provider(provider)
+            .default_tools(tools.clone())
+            .build()
+            .unwrap();
         let sessions_cache: crate::SessionCache = Arc::default();
+        let agent = Arc::new(if owned_root {
+            let persistence = crate::SessionRepository::new(
+                sessions_cache.clone(),
+                store.clone(),
+                locked.clone(),
+            )
+            .with_root_actor_directory(store.clone());
+            agent.with_execution_persistence(Arc::new(persistence))
+        } else {
+            agent
+        });
         runner.set_local_task_runtime(Some(LocalTaskRuntime {
             agent: agent.clone(),
             tools: tools.clone(),
@@ -418,6 +434,8 @@ impl Harness {
             }
         };
         let (parent_tx, parent_events) = broadcast::channel(256);
+        let root_account_sink = owned_root
+            .then(|| crate::events::AccountEventSink::new(home.join("account-events")).unwrap());
         let ctx = crate::execution::SpawnContext {
             agent: agent.clone(),
             tools: tools.clone(),
@@ -432,9 +450,9 @@ impl Harness {
             app_data_dir: Some(home.to_path_buf()),
             completion_handler: None,
             child_run_launch_hook: None,
-            account_feed_inbox: None,
+            account_feed_inbox: root_account_sink.as_ref().map(|sink| sink.inbox()),
         };
-        let coordinator = Arc::new(crate::ChildCompletionCoordinator::new(
+        let coordinator = crate::ChildCompletionCoordinator::new(
             storage,
             locked,
             ctx.sessions_cache.clone(),
@@ -445,8 +463,12 @@ impl Harness {
             registry,
             provider_router,
             home.to_path_buf(),
-            None,
-        ));
+            ctx.account_feed_inbox.clone(),
+        );
+        let coordinator = Arc::new(match root_account_sink {
+            Some(sink) => coordinator.with_root_account_sink(sink),
+            None => coordinator,
+        });
         coordinator.set_root_tools(tools).await;
         let scheduler = Arc::new(crate::execution::SpawnScheduler::new(ctx.clone()));
         coordinator.set_spawn_scheduler(&scheduler).await;
@@ -685,6 +707,7 @@ async fn native_root_admission_groups_nested_children_and_refuses_retryably() {
         config,
         Arc::new(EmptyTools),
         Arc::new(EmptyCeiling),
+        false,
     )
     .await;
     harness.ctx.external_child_runner = Arc::new(
@@ -695,6 +718,45 @@ async fn native_root_admission_groups_nested_children_and_refuses_retryably() {
     let before = harness.runner.admission.available_permits();
     let first = harness.child("one", "root A task one").await;
     let second = harness.child("two", "root A task two").await;
+    let reserved = harness.child("remote-reserved", "remote task").await;
+    let now = chrono::Utc::now();
+    let remote = harness
+        .store
+        .claim_activation(&ActorActivationClaim {
+            actor_id: reserved.id,
+            run_id: "remote-budget-run".into(),
+            lease_owner: "remote-host".into(),
+            lease_expires_at: now + chrono::Duration::minutes(1),
+            inbox_generation: 0,
+            placement_ref: Some(bamboo_domain::ActorPlacementRef {
+                class: bamboo_domain::ActorPlacementClass::Remote,
+                lease_id: "remote-budget-slot".into(),
+                slot_epoch: Some(1),
+            }),
+            now,
+        })
+        .await
+        .unwrap();
+    let error = harness.launch(&first).await.unwrap_err();
+    assert!(error.contains("has reached its native Child admission limit"));
+    harness.assert_retryable_admission_refusal(&first).await;
+    assert_eq!(
+        received_notice.try_recv().unwrap(),
+        (
+            first.id.clone(),
+            crate::execution::spawn::ROOT_CHILD_ADMISSION_LIMIT_MESSAGE,
+        )
+    );
+    harness
+        .store
+        .finish_activation_observed(
+            &remote.fence(),
+            chrono::Utc::now(),
+            bamboo_domain::ActorActivationFinish::Cancelled,
+        )
+        .await
+        .unwrap();
+
     let (active, refused, error) =
         match tokio::join!(harness.launch(&first), harness.launch(&second)) {
             (Ok(()), Err(error)) => (&first, &second, error),
@@ -957,6 +1019,326 @@ async fn production_local_task_cancellation_waits_for_owned_execution_and_persis
     }
     assert_eq!(control.provider.active.load(Ordering::SeqCst), 0);
     harness.runner.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn native_total_timeout_reports_unknown_stop_with_a_verified_sibling() {
+    assert_native_total_timeout_notice(true).await;
+}
+
+#[tokio::test]
+async fn native_total_timeout_notice_does_not_shadow_the_sole_owned_wait_expiry() {
+    assert_native_total_timeout_notice(false).await;
+}
+
+async fn assert_native_total_timeout_notice(with_sibling: bool) {
+    use bamboo_domain::{
+        ActorActivationFinish, AgentRuntimeState, AgentStatusState, ChildWaitPolicy,
+        CommittedChildWaitExpiry, SuspensionState, WaitingForChildrenState,
+    };
+    use chrono::{DateTime, Utc};
+
+    let home = tempfile::tempdir().unwrap();
+    let physical_home = home.path().canonicalize().unwrap();
+    let mut control = ProviderControl::new();
+    let mut config = Config::default();
+    config.subagents_mut().max_concurrent = Some(2);
+    let mut harness = Harness::open_configured(
+        &physical_home,
+        &root_id(),
+        control.provider.clone(),
+        config,
+        Arc::new(EmptyTools),
+        Arc::new(EmptyCeiling),
+        true,
+    )
+    .await;
+    let admission_before = harness.runner.admission.available_permits();
+    let mut child = harness
+        .child("timed-out", "work before the watchdog fires")
+        .await;
+    child
+        .metadata
+        .insert("child_watchdog.max_total_secs".into(), "5".into());
+    child
+        .metadata
+        .insert("child_watchdog.check_interval_secs".into(), "1".into());
+    harness.store.save_session(&child).await.unwrap();
+    let healthy = if with_sibling {
+        Some(
+            harness
+                .child("healthy", "finish independently of the timed-out Child")
+                .await,
+        )
+    } else {
+        None
+    };
+
+    let mut root = harness.parent.clone();
+    root.title_generated = true;
+    root.add_message(Message::user("Follow up on the child task."));
+    harness.store.save_session(&root).await.unwrap();
+    let root_run = uuid::Uuid::new_v4().to_string();
+    let mut prior = harness
+        .ctx
+        .agent
+        .persistence()
+        .bind_root_actor_execution(&root, &root_run)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut runtime = AgentRuntimeState::new(&root.id);
+    let wait = WaitingForChildrenState::for_children(
+        std::iter::once(child.id.clone())
+            .chain(healthy.iter().map(|child| child.id.clone()))
+            .collect(),
+        ChildWaitPolicy::All,
+        Utc::now(),
+    );
+    runtime.status = AgentStatusState::Suspended;
+    runtime.suspension = Some(SuspensionState {
+        reason: "waiting_for_children".into(),
+        suspended_at: wait.registered_at,
+        resumable: true,
+        hook_point: Some("AfterToolExecution".into()),
+    });
+    runtime.waiting_for_children = Some(wait.clone());
+    root.agent_runtime_state = Some(runtime);
+    root.set_last_run_status("suspended");
+    root.metadata.insert(
+        "runtime.suspend_reason".into(),
+        "waiting_for_children".into(),
+    );
+    prior
+        .persistence
+        .save_runtime_session(&mut root)
+        .await
+        .unwrap();
+    prior
+        .directory
+        .finish_root_activation_observed(
+            &prior.owner,
+            Utc::now(),
+            ActorActivationFinish::Succeeded,
+            None,
+        )
+        .await
+        .unwrap();
+    prior.disarm_abandonment();
+
+    harness.launch(&child).await.unwrap();
+    let timed_out_call = control.next().await;
+    let run_id = harness.router.current_run_id(&child.id).await.unwrap();
+    let execution = harness.runner.execution(&child, &run_id).unwrap();
+    execution
+        .resources
+        .record_unconfirmed("owned resource stop is unknown after timeout");
+    let cancel = harness.ctx.agent_runners.read().await[&child.id]
+        .cancel_token
+        .clone();
+    tokio::time::timeout(WAIT, cancel.cancelled())
+        .await
+        .expect("the actual total-runtime watchdog cancels the active request");
+    let _ = timed_out_call
+        .reply
+        .send(ProviderReply::Complete("unconfirmed child output".into()));
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let finished = lock(&harness.runner.coordinators)
+                .iter()
+                .all(|task| task.is_finished());
+            if finished {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let before = harness
+        .store
+        .load_session(&child.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        before.metadata["runtime.local_task.state"],
+        "stop_unconfirmed"
+    );
+    assert!(crate::execution::ChildCompletionSource::from_committed_session(&before).is_none());
+    let healthy_call = if let Some(healthy) = healthy.as_ref() {
+        harness.launch(healthy).await.unwrap();
+        Some(control.next().await)
+    } else {
+        None
+    };
+    let observed_at =
+        DateTime::parse_from_rfc3339(&before.metadata["runtime.local_task.observed_at"])
+            .unwrap()
+            .with_timezone(&Utc);
+    let grace_check = observed_at + chrono::TimeDelta::seconds(61);
+    harness
+        .coordinator
+        .sweep_child_wait_at_for_test(&root.id, wait.clone(), grace_check)
+        .await;
+    let still_waiting = harness.store.load_session(&root.id).await.unwrap().unwrap();
+    assert_eq!(
+        still_waiting
+            .agent_runtime_state
+            .unwrap()
+            .waiting_for_children,
+        Some(wait.clone())
+    );
+    assert_eq!(harness.inbox.inspect(&root.id).await.unwrap().pending, 0);
+
+    let after_grace = observed_at + chrono::TimeDelta::seconds(121);
+    let to_expiry = wait.timeout_at.unwrap();
+    assert!(
+        to_expiry > after_grace,
+        "the normal wait lease has not expired"
+    );
+    harness
+        .coordinator
+        .sweep_child_wait_at_for_test(&root.id, wait.clone(), after_grace)
+        .await;
+    assert_eq!(harness.inbox.inspect(&root.id).await.unwrap().pending, 1);
+    assert!(
+        control.calls.try_recv().is_err(),
+        "the notice cannot wake a different wait or replace a Child outcome"
+    );
+    let saved_root = harness.store.load_session(&root.id).await.unwrap().unwrap();
+    assert_eq!(
+        saved_root.agent_runtime_state.unwrap().waiting_for_children,
+        Some(wait.clone())
+    );
+
+    harness
+        .coordinator
+        .sweep_child_wait_at_for_test(&root.id, wait.clone(), after_grace)
+        .await;
+    assert_eq!(harness.inbox.inspect(&root.id).await.unwrap().pending, 1);
+    let readiness = harness
+        .inbox
+        .inspect_wake_readiness(&root.id, Utc::now())
+        .await
+        .unwrap();
+    assert!(
+        readiness.ready.is_none(),
+        "a queued observation has no wake permission"
+    );
+
+    if let Some((healthy, healthy_call)) = healthy.zip(healthy_call) {
+        healthy_call.complete("verified sibling result");
+        let (completed, status, _) = harness.completion().await;
+        assert_eq!(completed, healthy.id);
+        assert_eq!(status, "completed");
+        harness
+            .coordinator
+            .sweep_child_wait_at_for_test(&root.id, wait.clone(), after_grace)
+            .await;
+        let sibling_turn = tokio::time::timeout(WAIT, control.calls.recv())
+            .await
+            .expect("the verified sibling wakes the Root")
+            .unwrap();
+        assert!(sibling_turn
+            .messages
+            .iter()
+            .any(|message| message.content.contains("verified sibling result")));
+        assert_eq!(
+            sibling_turn
+                .messages
+                .iter()
+                .filter(|message| {
+                    message.content.contains("The Host could not confirm")
+                        && message.content.contains(&child.id)
+                })
+                .count(),
+            1
+        );
+        assert!(!sibling_turn.sees("unconfirmed child output"));
+        sibling_turn.complete("Healthy sibling recorded; the other stop is unconfirmed.");
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let actor = harness.store.inspect_actor(&root.id).await.unwrap();
+                if actor.activation.is_some_and(|activation| {
+                    activation.run_id != root_run
+                        && activation.status == ActorActivationStatus::Succeeded
+                }) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the Root continuation settled");
+    }
+
+    harness
+        .coordinator
+        .sweep_child_wait_at_for_test(
+            &root.id,
+            wait.clone(),
+            to_expiry + chrono::TimeDelta::seconds(1),
+        )
+        .await;
+    let expiry_turn = tokio::time::timeout(WAIT, control.calls.recv())
+        .await
+        .expect("the normal owned deadline still releases the wait")
+        .unwrap();
+    assert!(expiry_turn
+        .messages
+        .iter()
+        .any(|message| message.content.contains("The child wait expired")));
+    assert_eq!(
+        expiry_turn
+            .messages
+            .iter()
+            .filter(|message| {
+                message.content.contains("The Host could not confirm")
+                    && message.content.contains(&child.id)
+            })
+            .count(),
+        1,
+        "expiry must retain one historical diagnostic"
+    );
+    let cold = bamboo_storage::SessionStoreV2::new(physical_home)
+        .await
+        .unwrap();
+    let saved_root = cold.load_session(&root.id).await.unwrap().unwrap();
+    let receipt = CommittedChildWaitExpiry::from_session(&saved_root).unwrap();
+    assert_eq!(receipt.expiry.wait, wait);
+    assert!(saved_root
+        .agent_runtime_state
+        .unwrap()
+        .waiting_for_children
+        .is_none());
+    let saved_child = cold.load_session(&child.id).await.unwrap().unwrap();
+    assert_eq!(saved_child.metadata, before.metadata);
+    assert_eq!(saved_child.last_run_status(), before.last_run_status());
+    assert_eq!(
+        harness.router.current_run_id(&child.id).await.as_deref(),
+        Some(run_id.as_str())
+    );
+    assert!(lock(&execution.stop).is_none());
+    assert_eq!(
+        harness.runner.admission.available_permits(),
+        admission_before - 1
+    );
+
+    expiry_turn.complete("Parent verified the remaining unknown.");
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if matches!(harness.parent_events.recv().await.unwrap(), AgentEvent::Token { content }
+                if content == "Parent verified the remaining unknown.")
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(harness.runner.shutdown().await.is_err());
 }
 
 #[tokio::test]
@@ -1816,6 +2198,7 @@ async fn local_admission_stays_occupied_through_publication_tail_then_releases_w
         config,
         Arc::new(EmptyTools),
         Arc::new(EmptyCeiling),
+        false,
     )
     .await;
     let child = harness

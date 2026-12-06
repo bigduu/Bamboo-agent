@@ -4,6 +4,10 @@
 pub const PACED_LOOP_METADATA_KEY: &str = "runtime.paced_loop";
 /// Last checkpointed outcome of a specific scheduled Session execution.
 pub const PACED_LOOP_OUTCOME_METADATA_KEY: &str = "runtime.paced_loop_outcome";
+/// Captured model and unattended execution policy for a Schedule occurrence.
+pub const SCHEDULE_NATIVE_POLICY_METADATA_KEY: &str = "runtime.schedule_native_policy_v1";
+/// Schedule's latest execution checkpoint, committed with the Main transcript.
+pub const SCHEDULE_NATIVE_CHECKPOINT_METADATA_KEY: &str = "runtime.schedule_native_checkpoint_v1";
 /// Durable suspension owned by the desktop managed-update handoff.
 pub const PLANNED_UPDATE_SUSPEND_REASON: &str = "planned_update";
 
@@ -14,6 +18,7 @@ pub mod authority;
 mod background_exec_stop;
 pub mod budget_types;
 pub mod caller;
+mod child_steering;
 mod child_wait_expiry;
 pub mod compatibility;
 pub mod composition;
@@ -60,6 +65,7 @@ pub use budget_types::{
     BudgetStrategy, ProviderPromptUsage, TokenBudget, TokenBudgetUsage, TokenUsageBreakdown,
 };
 pub use caller::*;
+pub use child_steering::*;
 pub use child_wait_expiry::*;
 pub use compatibility::*;
 pub use composition::*;
@@ -74,7 +80,8 @@ pub use loop_control_request::{parse_loop_control_request, LoopControlRequest};
 pub use message_part::{ImageUrlRef, MessagePart};
 pub use message_summary::{
     is_post_compaction_recovery, message_summary_archive_message_ids,
-    validate_message_summary_tool_protocol, MessageSummaryToolProtocolError,
+    message_summary_archive_prefix_ids, validate_message_summary_tool_protocol,
+    MessageSummaryToolProtocolError,
 };
 pub use model_context::*;
 pub use parent_question::*;

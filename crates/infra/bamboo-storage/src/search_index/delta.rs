@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
+use bamboo_domain::session::history::is_hidden_from_ui;
+
 use super::{
     cjk_bigram_projection, literal_trigram_projection, params, session_history_search_artifact_ids,
     Connection, OptionalExtension, Role, Session, SessionKind,
@@ -134,6 +136,28 @@ pub(super) fn sync_session(
         ));
     }
     let mut changes = sync_session_row(conn, session, source_revision)?;
+    if let Some(revision) = source_revision {
+        // This projection is stamped by the same transaction as the searchable
+        // text. Legacy writers can still use the index, but their revisions do
+        // not publish matches through browser search until rebuilt.
+        let hidden_ids: Vec<_> = session
+            .messages
+            .iter()
+            .filter(|message| is_hidden_from_ui(message))
+            .map(|message| &message.id)
+            .collect();
+        let hidden_ids = serde_json::to_string(&hidden_ids)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        conn.execute(
+            "INSERT INTO session_search_visibility (session_id, source_revision, hidden_message_ids)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(session_id) DO UPDATE SET source_revision=excluded.source_revision,
+               hidden_message_ids=excluded.hidden_message_ids
+             WHERE source_revision IS NOT excluded.source_revision
+                OR hidden_message_ids IS NOT excluded.hidden_message_ids",
+            params![session.id, revision, hidden_ids],
+        )?;
+    }
     let history_search_artifacts = session_history_search_artifact_ids(session);
     let mut stored = conn
         .prepare(
@@ -311,6 +335,10 @@ pub(super) fn delete_session(conn: &Connection, session_id: &str) -> rusqlite::R
     )?;
     conn.execute(
         "DELETE FROM sessions_search WHERE session_id=?1",
+        [session_id],
+    )?;
+    conn.execute(
+        "DELETE FROM session_search_visibility WHERE session_id=?1",
         [session_id],
     )?;
     Ok(())

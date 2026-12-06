@@ -76,6 +76,7 @@ async fn orphan_child_index_failure_preserves_history_and_existing_wait_exactly(
                     wait_for: policy,
                     registered_at,
                     timeout_at: Some(registered_at + chrono::Duration::minutes(10)),
+                    provisional_deliveries: Default::default(),
                     registered_by_tool_call_id: Some("original-wait-call".into()),
                 });
                 session.metadata.insert(
@@ -133,7 +134,7 @@ async fn orphan_child_index_failure_stops_real_pipeline_without_retry_or_complet
         Arc::new(TestStorage::default()),
         Some(std::io::ErrorKind::PermissionDenied),
     ));
-    let config = orphan_child_index_runner_config(storage.clone());
+    let mut config = orphan_child_index_runner_config(storage.clone());
     let mut session = Session::new("child-index-error-runner", "model");
     session.add_message(Message::user("finish the existing work"));
     storage.inner.save_session(&session).await.unwrap();
@@ -147,7 +148,7 @@ async fn orphan_child_index_failure_stops_real_pipeline_without_retry_or_complet
         provider.clone(),
         Arc::new(AlwaysOkExecutor),
         &CancellationToken::new(),
-        &config,
+        &mut config,
         &mut state,
     )
     .await
@@ -172,7 +173,7 @@ async fn orphan_child_index_observed_empty_still_completes_real_pipeline() {
         Arc::new(TestStorage::default()),
         None,
     ));
-    let config = orphan_child_index_runner_config(storage.clone());
+    let mut config = orphan_child_index_runner_config(storage.clone());
     let mut session = Session::new("child-index-empty-runner", "model");
     session.add_message(Message::user("finish the existing work"));
     storage.inner.save_session(&session).await.unwrap();
@@ -186,7 +187,7 @@ async fn orphan_child_index_observed_empty_still_completes_real_pipeline() {
         provider.clone(),
         Arc::new(AlwaysOkExecutor),
         &CancellationToken::new(),
-        &config,
+        &mut config,
         &mut state,
     )
     .await

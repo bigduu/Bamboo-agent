@@ -1,5 +1,5 @@
 use bamboo_config::paths::{is_safe_workflow_name, workflows_dir};
-use std::fs;
+use tokio::fs;
 
 /// Save a workflow to disk
 pub async fn save_workflow(name: String, content: String) -> Result<String, String> {
@@ -8,10 +8,14 @@ pub async fn save_workflow(name: String, content: String) -> Result<String, Stri
     }
 
     let dir = workflows_dir();
-    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create workflows dir: {e}"))?;
+    fs::create_dir_all(&dir)
+        .await
+        .map_err(|e| format!("Failed to create workflows dir: {e}"))?;
 
     let file_path = dir.join(format!("{name}.md"));
-    fs::write(&file_path, content).map_err(|e| format!("Failed to save workflow: {e}"))?;
+    fs::write(&file_path, content)
+        .await
+        .map_err(|e| format!("Failed to save workflow: {e}"))?;
 
     Ok(file_path.to_string_lossy().to_string())
 }
@@ -25,11 +29,12 @@ pub async fn delete_workflow(name: String) -> Result<(), String> {
     let dir = workflows_dir();
     let file_path = dir.join(format!("{name}.md"));
 
-    if !file_path.exists() {
+    if !fs::try_exists(&file_path).await.unwrap_or(false) {
         return Err("Workflow not found".to_string());
     }
-
-    fs::remove_file(&file_path).map_err(|e| format!("Failed to delete workflow: {e}"))?;
+    fs::remove_file(&file_path)
+        .await
+        .map_err(|e| format!("Failed to delete workflow: {e}"))?;
 
     Ok(())
 }

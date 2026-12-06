@@ -1,12 +1,222 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::{Arc, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use bamboo_compression::CompressionCandidatePlan;
 use bamboo_config::ContextManagementStrategy;
-use bamboo_domain::Session;
+use bamboo_domain::{ReasoningEffort, Session};
 use bamboo_llm::LLMProvider;
 use parking_lot::Mutex;
 use serde::Serialize;
+use tokio::sync::oneshot;
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
+
+use crate::llm_summarizer::SummarizationReport;
+
+pub(crate) const AUTOMATIC_MESSAGE_SUMMARY_DEADLINE: Duration = Duration::from_secs(300);
+const MAX_BACKGROUND_MESSAGE_SUMMARY_SESSIONS: usize = 64;
+
+#[derive(Clone, Default)]
+pub(crate) struct BackgroundMessageSummaries(Arc<Mutex<HashMap<String, BackgroundSummaryEntry>>>);
+
+pub(crate) struct BackgroundSummaryOutput {
+    pub candidate: CompressionCandidatePlan,
+    pub report: SummarizationReport,
+    pub model: String,
+    pub provider: Weak<dyn LLMProvider>,
+    pub effort: Option<ReasoningEffort>,
+    pub instructions: Option<String>,
+    pub pass_id: String,
+    pub latency_ms: u64,
+}
+
+pub(crate) enum BackgroundSummaryPoll {
+    Idle,
+    PendingOrSettled,
+    Ready(Box<BackgroundSummaryOutput>),
+}
+
+struct BackgroundSummaryEntry {
+    admitted_at: Instant,
+    created_at: chrono::DateTime<chrono::Utc>,
+    conversation_revision: u64,
+    last_compression_event_id: Option<String>,
+    message_count: usize,
+    cancelled: Option<CancellationToken>,
+    pending: Option<PendingBackgroundSummary>,
+}
+
+struct PendingBackgroundSummary {
+    result: oneshot::Receiver<Option<Box<BackgroundSummaryOutput>>>,
+    task: AbortOnDropHandle<()>,
+}
+
+impl BackgroundMessageSummaries {
+    pub(crate) fn poll(&self, session: &Session) -> BackgroundSummaryPoll {
+        use BackgroundSummaryPoll::{Idle, PendingOrSettled, Ready};
+
+        let mut entries = self.0.lock();
+        Self::prune(&mut entries);
+        let Some(entry) = entries.get_mut(&session.id) else {
+            return Idle;
+        };
+        if entry.created_at != session.created_at
+            || entry.conversation_revision != session.conversation_revision()
+            || entry.last_compression_event_id.as_deref()
+                != session
+                    .compression_events
+                    .last()
+                    .map(|event| event.id.as_str())
+            || entry.message_count > session.messages.len()
+            || (entry.pending.is_none() && entry.message_count != session.messages.len())
+        {
+            entries.remove(&session.id);
+            return Idle;
+        }
+        let Some(pending) = entry.pending.as_mut() else {
+            return PendingOrSettled;
+        };
+        let result = match pending.result.try_recv() {
+            Ok(result) => result,
+            Err(oneshot::error::TryRecvError::Empty) => return PendingOrSettled,
+            Err(oneshot::error::TryRecvError::Closed) => None,
+        };
+        entry.pending = None;
+        // Prevent a failed generation or rejected candidate from immediately
+        // starting again during preparation of the same transcript.
+        entry.message_count = session.messages.len();
+        result.map_or(PendingOrSettled, Ready)
+    }
+
+    pub(crate) fn start(
+        &self,
+        session: &Session,
+        cancelled: Option<&CancellationToken>,
+        generation: impl Future<Output = Option<BackgroundSummaryOutput>> + Send + 'static,
+    ) {
+        let mut entries = self.0.lock();
+        Self::prune(&mut entries);
+        if entries.contains_key(&session.id) {
+            return;
+        }
+        if entries.len() >= MAX_BACKGROUND_MESSAGE_SUMMARY_SESSIONS {
+            // An idle session may never poll a finished summary. Reclaim the
+            // oldest finished slot without aborting an in-flight provider call.
+            let Some(oldest_finished) = entries
+                .iter()
+                .filter(|(_, entry)| {
+                    entry
+                        .pending
+                        .as_ref()
+                        .is_none_or(|job| job.task.is_finished())
+                })
+                .min_by_key(|(_, entry)| entry.admitted_at)
+                .map(|(id, _)| id.clone())
+            else {
+                tracing::debug!(session_id = %session.id, "Background message summary capacity reached");
+                return;
+            };
+            entries.remove(&oldest_finished);
+        }
+        let (sender, result) = oneshot::channel();
+        let cancelled = cancelled.cloned();
+        let stop = cancelled.clone();
+        let task = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = async {
+                    match stop {
+                        Some(stop) => stop.cancelled().await,
+                        None => std::future::pending().await,
+                    }
+                } => (),
+                output = generation => { let _ = sender.send(output.map(Box::new)); }
+            }
+        });
+        entries.insert(
+            session.id.clone(),
+            BackgroundSummaryEntry {
+                admitted_at: Instant::now(),
+                created_at: session.created_at,
+                conversation_revision: session.conversation_revision(),
+                last_compression_event_id: session.compression_events.last().map(|e| e.id.clone()),
+                message_count: session.messages.len(),
+                cancelled,
+                pending: Some(PendingBackgroundSummary {
+                    result,
+                    task: AbortOnDropHandle::new(task),
+                }),
+            },
+        );
+    }
+
+    pub(crate) fn discard(&self, session_id: &str) {
+        self.0.lock().remove(session_id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn result_ready(&self, session_id: &str) -> bool {
+        self.0
+            .lock()
+            .get(session_id)
+            .and_then(|entry| entry.pending.as_ref())
+            .is_some_and(|pending| !pending.result.is_empty())
+    }
+
+    fn prune(entries: &mut HashMap<String, BackgroundSummaryEntry>) {
+        entries.retain(|_, entry| {
+            !entry
+                .cancelled
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+        });
+    }
+}
+
+#[cfg(test)]
+mod background_message_summary_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn background_summary_capacity_reclaims_a_finished_unpolled_job() {
+        let summaries = BackgroundMessageSummaries::default();
+        let first = Session::new("first", "test-model");
+        let (release, finish) = oneshot::channel();
+        summaries.start(&first, None, async {
+            finish.await.unwrap();
+            None
+        });
+        for index in 1..MAX_BACKGROUND_MESSAGE_SUMMARY_SESSIONS {
+            let session = Session::new(format!("active-{index}"), "test-model");
+            summaries.start(&session, None, std::future::pending());
+        }
+        let extra = Session::new("extra", "test-model");
+        summaries.start(&extra, None, std::future::pending());
+        assert!(!summaries.0.lock().contains_key(&extra.id));
+
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !summaries.0.lock()[&first.id]
+                .pending
+                .as_ref()
+                .unwrap()
+                .task
+                .is_finished()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        summaries.start(&extra, None, std::future::pending());
+        let entries = summaries.0.lock();
+        assert_eq!(entries.len(), MAX_BACKGROUND_MESSAGE_SUMMARY_SESSIONS);
+        assert!(!entries.contains_key(&first.id));
+        assert!(entries.contains_key(&extra.id));
+    }
+}
 
 pub(crate) struct AutomaticMessageSummaryAttempt {
     fingerprint: u64,
@@ -28,6 +238,10 @@ impl AutomaticMessageSummaryAttempt {
 
 pub(crate) enum AutomaticMessageSummaryNoProgress {
     AboveTarget(AutomaticMessageSummaryAttempt),
+    ProviderRequestAboveTarget {
+        summary: AutomaticMessageSummaryAttempt,
+        projection: AutomaticMessageSummaryAttempt,
+    },
     TimedOut(AutomaticMessageSummaryAttempt),
 }
 

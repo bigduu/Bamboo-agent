@@ -16,7 +16,8 @@ pub mod agent;
 // Mirror the public facade re-exports the root crate previously exposed.
 pub use agent::{
     inspect_loop, CountedLoopConfig, ExecuteRequestBuilder, LoopControlConfig, LoopControlReceipt,
-    LoopStatusSnapshot, TaskListStop, TaskListStopObservation, TaskListStopOutcome, UpstreamRetry,
+    LoopStatusSnapshot, TaskListStop, TaskListStopObservation, TaskListStopOutcome,
+    TestCommandStop, TestCommandStopObservation, TestCommandStopOutcome, UpstreamRetry,
     WorkspaceFileStop, WorkspaceFileStopObservation, WorkspaceFileStopOutcome,
 };
 pub use agent::{

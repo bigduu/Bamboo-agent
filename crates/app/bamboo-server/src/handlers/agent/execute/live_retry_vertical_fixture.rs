@@ -233,11 +233,9 @@ async fn run_live_retry_vertical(case: LiveVerticalCase) {
     let response = test::call_service(
         &app,
         test::TestRequest::post()
-            .uri(&format!("/api/v1/execute/{id}"))
-            .set_json(
-                serde_json::json!({"model":"test-model", "live_bootstrap_resume":true,
-            "run_budget":{"max_tool_calls":10,"max_rounds":10}}),
-            )
+            .uri("/api/v1/chat")
+            .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model", "live_bootstrap_resume":true,
+            "run_budget":{"max_tool_calls":10,"max_rounds":10}}}))
             .to_request(),
     )
     .await;
@@ -256,10 +254,10 @@ async fn run_live_retry_vertical(case: LiveVerticalCase) {
         let early = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{id}"))
+                .uri("/api/v1/chat")
                 .insert_header(("Bamboo-Run-Id", run_id.as_str()))
                 .insert_header(("Idempotency-Key", "early-continuation-key"))
-                .set_json(serde_json::json!({"upstream_retry":{"mode":"until_cancelled"}}))
+                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"upstream_retry":{"mode":"until_cancelled"}}}))
                 .to_request(),
         )
         .await;
@@ -353,9 +351,9 @@ async fn run_live_retry_vertical(case: LiveVerticalCase) {
         let gate = state.live_retry.pause_confirmations_for_test();
         let request = || {
             test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{id}"))
+                .uri("/api/v1/chat")
                 .insert_header(("Bamboo-Run-Id", run_id.as_str()))
-                .set_json(serde_json::json!({"upstream_retry":{"mode":"until_cancelled"}}))
+                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"upstream_retry":{"mode":"until_cancelled"}}}))
                 .to_request()
         };
         let winner = test::call_service(&app, request());
@@ -403,9 +401,9 @@ async fn run_live_retry_vertical(case: LiveVerticalCase) {
         let gate = state.live_retry.pause_confirmations_for_test();
         let request = || {
             test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{id}"))
+                .uri("/api/v1/chat")
                 .insert_header(("Bamboo-Run-Id", run_id.as_str()))
-                .set_json(serde_json::json!({"upstream_retry":{"mode":"until_cancelled"}}))
+                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"upstream_retry":{"mode":"until_cancelled"}}}))
                 .to_request()
         };
         let requests = async {
@@ -460,9 +458,9 @@ async fn run_live_retry_vertical(case: LiveVerticalCase) {
             test::call_service(
                 &app,
                 test::TestRequest::post()
-                    .uri(&format!("/api/v1/execute/{id}"))
+                    .uri("/api/v1/chat")
                     .insert_header(("Bamboo-Run-Id", run_id.as_str()))
-                    .set_json(serde_json::json!({"upstream_retry":{"mode":"until_cancelled"}}))
+                    .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"upstream_retry":{"mode":"until_cancelled"}}}))
                     .to_request(),
             ),
         )
@@ -486,9 +484,9 @@ async fn run_live_retry_vertical(case: LiveVerticalCase) {
         let confirmation = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{id}"))
+                .uri("/api/v1/chat")
                 .insert_header(("Bamboo-Run-Id", run_id.as_str()))
-                .set_json(serde_json::json!({"upstream_retry":{"mode":"until_cancelled"}}))
+                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"upstream_retry":{"mode":"until_cancelled"}}}))
                 .to_request(),
         )
         .await;
@@ -555,9 +553,9 @@ async fn run_live_retry_vertical(case: LiveVerticalCase) {
         let late = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{id}"))
+                .uri("/api/v1/chat")
                 .insert_header(("Bamboo-Run-Id", run_id.as_str()))
-                .set_json(serde_json::json!({"upstream_retry":{"mode":"until_cancelled"}}))
+                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"upstream_retry":{"mode":"until_cancelled"}}}))
                 .to_request(),
         )
         .await;
@@ -575,9 +573,9 @@ async fn run_live_retry_vertical(case: LiveVerticalCase) {
         let after_cleanup = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{id}"))
+                .uri("/api/v1/chat")
                 .insert_header(("Bamboo-Run-Id", run_id.as_str()))
-                .set_json(serde_json::json!({"upstream_retry":{"mode":"until_cancelled"}}))
+                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"upstream_retry":{"mode":"until_cancelled"}}}))
                 .to_request(),
         )
         .await;
@@ -685,10 +683,10 @@ async fn run_live_retry_vertical(case: LiveVerticalCase) {
         let replay = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{id}"))
+                .uri("/api/v1/chat")
                 .insert_header(("Bamboo-Run-Id", run_id.as_str()))
                 .insert_header(("Idempotency-Key", "early-continuation-key"))
-                .set_json(serde_json::json!({"upstream_retry":{"mode":"until_cancelled"}}))
+                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"upstream_retry":{"mode":"until_cancelled"}}}))
                 .to_request(),
         )
         .await;
@@ -708,7 +706,7 @@ async fn run_live_retry_vertical(case: LiveVerticalCase) {
     continue_allowed.store(true, Ordering::SeqCst);
     let request = || {
         let request = test::TestRequest::post()
-            .uri(&format!("/api/v1/execute/{id}"))
+            .uri("/api/v1/chat")
             .insert_header(("Bamboo-Run-Id", run_id.as_str()));
         let request = if case == LiveVerticalCase::EarlyKeyBeforeOffer {
             request.insert_header(("Idempotency-Key", "new-explicit-confirmation"))
@@ -716,7 +714,7 @@ async fn run_live_retry_vertical(case: LiveVerticalCase) {
             request
         };
         request
-            .set_json(serde_json::json!({"upstream_retry":{"mode":"until_cancelled"}}))
+            .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"upstream_retry":{"mode":"until_cancelled"}}}))
             .to_request()
     };
     let response = if case == LiveVerticalCase::ConcurrentConfirm {
@@ -769,10 +767,10 @@ async fn run_live_retry_vertical(case: LiveVerticalCase) {
         assert_eq!(first["status"], "retry_continuing");
         let keyed_request = |run: &str| {
             test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{id}"))
+                .uri("/api/v1/chat")
                 .insert_header(("Bamboo-Run-Id", run))
                 .insert_header(("Idempotency-Key", "live-retry-confirm-key"))
-                .set_json(serde_json::json!({"upstream_retry":{"mode":"until_cancelled"}}))
+                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"upstream_retry":{"mode":"until_cancelled"}}}))
                 .to_request()
         };
         let keyed = test::call_service(&app, keyed_request(&run_id)).await;

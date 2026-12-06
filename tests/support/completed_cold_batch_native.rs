@@ -347,14 +347,6 @@ async fn actual_completed_owned_child_cold_batch_requires_every_host_ack() {
             "{}",
             response.text().await.unwrap()
         );
-        assert!(client
-            .post(format!("{base}/execute/plain-root"))
-            .json(&json!({}))
-            .send()
-            .await
-            .unwrap()
-            .status()
-            .is_success());
         let (before, old_actor) =
             cold_batch_wait_settled(&probe, &mut host, &client, &base, 0).await;
         *probe.child_id.lock().unwrap() = Some(before.id.clone());

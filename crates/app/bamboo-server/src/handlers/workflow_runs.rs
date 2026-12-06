@@ -175,6 +175,10 @@ pub(crate) fn workflow_error(error: WorkflowRunError) -> HttpResponse {
         WorkflowRunError::Preflight(_) => HttpResponse::BadRequest().json(serde_json::json!({
             "error": crate::error::error_value("workflow preflight failed")
         })),
+        WorkflowRunError::UpdateInProgress => HttpResponse::ServiceUnavailable().json(serde_json::json!({
+            "error": crate::error::error_value(error.to_string()),
+            "code": "managed_update_in_progress",
+        })),
     }
 }
 

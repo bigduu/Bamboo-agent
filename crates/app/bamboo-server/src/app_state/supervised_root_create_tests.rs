@@ -1299,12 +1299,14 @@ async fn supervisor_can_create_an_ordinary_ultra_worker_before_its_first_turn() 
             "Edit",
             "SubAgent",
             "exec_command",
+            "memory",
+            "session_control",
             "write_stdin",
         ] {
             assert!(catalog.iter().any(|tool| tool == name), "{catalog:?}");
         }
         assert!(
-            !catalog.iter().any(|tool| tool == "session_control"),
+            !catalog.iter().any(|tool| tool == "work_dispatch"),
             "{catalog:?}"
         );
         let root = f
@@ -1448,6 +1450,10 @@ async fn work_bound_supervisor_chat_case(standard: bool, stable_message_id: bool
     let app = test::init_service(
         App::new()
             .app_data(f.state.clone())
+            .route(
+                "/__test/chat/admit",
+                web::post().to(crate::handlers::agent::chat::handler),
+            )
             .configure(crate::routes::configure_routes),
     )
     .await;
@@ -1502,7 +1508,7 @@ async fn work_bound_supervisor_chat_case(standard: bool, stable_message_id: bool
         let threaded = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri("/api/v1/chat")
+                .uri("/__test/chat/admit")
                 .peer_addr("127.0.0.1:12345".parse().unwrap())
                 .set_json(json!({
                     "session_id": original.id,
@@ -1546,7 +1552,7 @@ async fn work_bound_supervisor_chat_case(standard: bool, stable_message_id: bool
     let response = test::call_service(
         &app,
         test::TestRequest::post()
-            .uri("/api/v1/chat")
+            .uri("/__test/chat/admit")
             .peer_addr("127.0.0.1:12345".parse().unwrap())
             .set_json(chat.clone())
             .to_request(),

@@ -302,28 +302,11 @@ async fn no_progress_registered_http_ordinary_chat_message_resumes_runtime_quest
             .to_request(),
     )
     .await;
-    let chat_status = chat.status();
-    let chat_body = test::read_body(chat).await;
-    assert_eq!(
-        chat_status,
-        actix_web::http::StatusCode::CREATED,
-        "chat status={chat_status}, body={}",
-        String::from_utf8_lossy(&chat_body)
-    );
-    let execute = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri("/api/v1/sessions/http-progress-chat/execute")
-            .set_json(serde_json::json!({}))
-            .to_request(),
-    )
-    .await;
-    let execute_status = execute.status();
-    let execute_body = test::read_body(execute).await;
+    let status = chat.status();
+    let submitted: serde_json::Value = test::read_body_json(chat).await;
     assert!(
-        execute_status.is_success(),
-        "execute status={execute_status}, body={}",
-        String::from_utf8_lossy(&execute_body)
+        status.is_success() && submitted["run_id"].is_string(),
+        "{status} {submitted}"
     );
     let durable = wait_completed(&state, "http-progress-chat").await;
     assert!(durable.pending_question.is_none());

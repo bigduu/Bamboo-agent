@@ -41,6 +41,9 @@ pub enum AppError {
     #[error("Forbidden: {0}")]
     Forbidden(String),
 
+    #[error("Too many requests: {0}")]
+    RateLimited(String),
+
     #[error("Tool '{0}' not found")]
     ToolNotFound(String),
 
@@ -67,6 +70,9 @@ pub enum AppError {
 
     #[error("Provider instance is still referenced by model defaults")]
     ProviderInstanceInUse { reference_paths: Vec<String> },
+
+    #[error(transparent)]
+    LegacyCredential(#[from] bamboo_config::config_crypto::LegacyCredentialError),
 
     #[error("Internal server error: {0}")]
     InternalError(#[from] anyhow::Error),
@@ -151,6 +157,7 @@ impl ResponseError for AppError {
             AppError::BadRequest(_) => StatusCode::BAD_REQUEST,
             AppError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             AppError::Forbidden(_) => StatusCode::FORBIDDEN,
+            AppError::RateLimited(_) => StatusCode::TOO_MANY_REQUESTS,
             AppError::ToolNotFound(_) => StatusCode::NOT_FOUND,
             AppError::ToolExecutionError(_) => StatusCode::BAD_REQUEST,
             AppError::ToolApprovalRequired(_) => StatusCode::FORBIDDEN,
@@ -159,6 +166,7 @@ impl ResponseError for AppError {
             AppError::ConfigRecoveryPending(_) => StatusCode::CONFLICT,
             AppError::ConfigConflict { .. } => StatusCode::CONFLICT,
             AppError::ProviderInstanceInUse { .. } => StatusCode::CONFLICT,
+            AppError::LegacyCredential(_) => StatusCode::SERVICE_UNAVAILABLE,
             AppError::InternalError(_) => StatusCode::INTERNAL_SERVER_ERROR,
             AppError::StorageError(_) => StatusCode::INTERNAL_SERVER_ERROR,
             AppError::SerializationError(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -171,6 +179,7 @@ impl ResponseError for AppError {
             AppError::ProxyAuthRequired => Some("proxy_auth_required"),
             AppError::ConfigRecoveryPending(_) => Some("config_recovery_pending"),
             AppError::ConfigConflict { .. } => Some("config_revision_conflict"),
+            AppError::LegacyCredential(error) => Some(error.code()),
             AppError::ProviderInstanceInUse { reference_paths } => {
                 return HttpResponse::Conflict().json(serde_json::json!({
                     "error": {

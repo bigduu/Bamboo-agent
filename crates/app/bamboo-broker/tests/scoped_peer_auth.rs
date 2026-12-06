@@ -1037,6 +1037,7 @@ async fn strict_actor_link_fences_source_run_birth_and_order_over_real_wss() {
             messages: vec![],
             activation_run_id: Some(format!("run-{case}")),
             execution_epoch: 9,
+            forwarded_idle_drafts: false,
             initial_session_messages: vec![],
             secrets: Default::default(),
         };

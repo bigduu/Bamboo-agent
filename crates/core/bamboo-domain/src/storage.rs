@@ -639,6 +639,24 @@ pub trait Storage: Send + Sync {
         ))
     }
 
+    fn supports_atomic_child_delivery_wait(&self) -> bool {
+        false
+    }
+
+    /// Arm one identified Inbox delivery under the same physical wait writer.
+    async fn register_child_delivery_wait_control_plane(
+        &self,
+        _expected: &Session,
+        _child_id: &str,
+        _attempt: &crate::ChildDeliveryWaitAttempt,
+        _publish: RootActorRuntimePublisher,
+    ) -> std::io::Result<(Session, usize)> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "atomic Child Inbox wait registration is unsupported",
+        ))
+    }
+
     /// Commit a child completion only if the full observed wait and Session
     /// incarnation still match. A conflict performs no write or publication.
     async fn compare_exchange_child_wait_control_plane(
@@ -1087,6 +1105,21 @@ pub trait Storage: Send + Sync {
         Ok(self.load_session(session_id).await?.map(|session| {
             SessionHistoryWindow::from_session(session, RECENT_HISTORY_MESSAGE_LIMIT)
         }))
+    }
+
+    /// Read a page preceding a visible ordinal, with its boundary occurrence
+    /// taken from the same committed snapshot. Other adapters retain full-load semantics.
+    async fn load_session_history_before(
+        &self,
+        session_id: &str,
+        end: usize,
+        limit: usize,
+    ) -> std::io::Result<Option<crate::session::history::SessionHistoryBefore>> {
+        use crate::session::history::SessionHistoryBefore;
+        Ok(self
+            .load_session(session_id)
+            .await?
+            .map(|session| SessionHistoryBefore::from_session(session, end, limit)))
     }
 
     /// Read a full durable Session for execution admission without repairing an

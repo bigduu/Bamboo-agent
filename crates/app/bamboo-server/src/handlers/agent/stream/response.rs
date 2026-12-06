@@ -16,6 +16,8 @@ use std::time::Duration;
 
 use actix_web::http::header;
 use actix_web::{web, HttpResponse};
+use bamboo_agent_core::AgentEvent;
+use bamboo_domain::ledger::LedgerScope;
 use tokio::sync::broadcast;
 
 use bamboo_engine::events::change_feed::ChangeEvent;
@@ -72,6 +74,28 @@ pub(crate) fn plan_replay(events_dir: &Path, since: u64, latest_at_start: u64) -
     }
 }
 
+pub(crate) enum LedgerSubscription {
+    Global,
+    Project(String),
+}
+
+pub(crate) fn account_event_visible(
+    event: &ChangeEvent,
+    ledger: Option<&LedgerSubscription>,
+) -> bool {
+    let AgentEvent::LedgerRecordChanged { change } = &event.event else {
+        return true;
+    };
+    match ledger {
+        Some(LedgerSubscription::Global) => change.scope == LedgerScope::Global,
+        Some(LedgerSubscription::Project(key)) => {
+            change.scope == LedgerScope::Project
+                && change.project_key.as_deref() == Some(key.as_str())
+        }
+        None => false,
+    }
+}
+
 /// Build the streaming SSE response for `GET /api/v1/stream`.
 ///
 /// * `since` — the client's last-seen seq (0 = from the beginning).
@@ -84,6 +108,7 @@ pub(super) fn account_feed_response(
     latest_at_start: u64,
     events_dir: PathBuf,
     mut receiver: broadcast::Receiver<std::sync::Arc<ChangeEvent>>,
+    ledger: Option<LedgerSubscription>,
 ) -> HttpResponse {
     HttpResponse::Ok()
         .append_header((header::CONTENT_TYPE, "text/event-stream; charset=utf-8"))
@@ -99,7 +124,9 @@ pub(super) fn account_feed_response(
             }
             let mut last_replayed = plan.last_replayed;
             for ce in plan.events {
-                yield Ok::<_, actix_web::Error>(web::Bytes::from(change_frame(&ce)));
+                if account_event_visible(&ce, ledger.as_ref()) {
+                    yield Ok::<_, actix_web::Error>(web::Bytes::from(change_frame(&ce)));
+                }
             }
 
             // Phase B: live tail with overlap-dedupe and lagged re-seek.
@@ -117,8 +144,10 @@ pub(super) fn account_feed_response(
                                 if ce.seq <= last_replayed {
                                     continue; // dedupe the replay/live overlap
                                 }
-                                yield Ok::<_, actix_web::Error>(web::Bytes::from(change_frame(&ce)));
                                 last_replayed = ce.seq;
+                                if account_event_visible(&ce, ledger.as_ref()) {
+                                    yield Ok::<_, actix_web::Error>(web::Bytes::from(change_frame(&ce)));
+                                }
                             }
                             Err(broadcast::error::RecvError::Lagged(_)) => {
                                 // Ring overran during a slow consumer; recover the
@@ -128,8 +157,10 @@ pub(super) fn account_feed_response(
                                         if ce.seq <= last_replayed {
                                             continue;
                                         }
-                                        yield Ok::<_, actix_web::Error>(web::Bytes::from(change_frame(&ce)));
                                         last_replayed = ce.seq;
+                                        if account_event_visible(&ce, ledger.as_ref()) {
+                                            yield Ok::<_, actix_web::Error>(web::Bytes::from(change_frame(&ce)));
+                                        }
                                     }
                                 }
                             }

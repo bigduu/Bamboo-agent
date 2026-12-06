@@ -1024,7 +1024,7 @@ where
 /// production worker: for each inbound `Ask`, it runs the executor with the
 /// question over the agent's accumulated context and replies with the result.
 ///
-/// The two ask modes (per `docs/ask-agent-design.md`):
+/// Ask modes:
 /// - [`AskMode::Query`] — summarize/extract: runs over a *copy* of the current
 ///   context; the exchange is NOT persisted, so the agent's ongoing state is
 ///   untouched.
@@ -1773,15 +1773,17 @@ where
                         }),
                         Duration::from_secs(8),
                     ),
-                    HostRequestKind::SubAgent => (
-                        InboxKind::SubAgentRequest,
-                        serde_json::json!({
+                    HostRequestKind::SubAgent => {
+                        let mut body = serde_json::json!({
                             "id": request_id_str,
                             "tool_call_id": req.body.get("tool_call_id"),
                             "args": req.body.get("args"),
-                        }),
-                        Duration::from_secs(30),
-                    ),
+                        });
+                        if let Some(message_id) = req.body.get("assistant_message_id") {
+                            body["assistant_message_id"] = message_id.clone();
+                        }
+                        (InboxKind::SubAgentRequest, body, Duration::from_secs(30))
+                    }
                     HostRequestKind::Approval => unreachable!(),
                 };
                 let message = InboxMessage {
@@ -1985,6 +1987,7 @@ where
                 messages: prior,
                 activation_run_id: None,
                 execution_epoch: 0,
+                forwarded_idle_drafts: false,
                 initial_session_messages: Vec::new(),
                 secrets: Default::default(),
             },
@@ -2761,6 +2764,7 @@ mod tests {
                     messages: vec![],
                     activation_run_id: Some("same-activation".into()),
                     execution_epoch: 1,
+                    forwarded_idle_drafts: false,
                     initial_session_messages: Vec::new(),
                     secrets: Default::default(),
                 })
@@ -2835,6 +2839,7 @@ mod tests {
                 messages: vec![],
                 activation_run_id: Some("inbound-loss-activation".into()),
                 execution_epoch: 1,
+                forwarded_idle_drafts: false,
                 initial_session_messages: Vec::new(),
                 secrets: Default::default(),
             })
@@ -2897,6 +2902,7 @@ mod tests {
                 messages: vec![],
                 activation_run_id: Some("cancel-activation".into()),
                 execution_epoch: 1,
+                forwarded_idle_drafts: false,
                 initial_session_messages: Vec::new(),
                 secrets: Default::default(),
             })
@@ -3527,6 +3533,7 @@ mod tests {
             messages: vec![],
             activation_run_id: None,
             execution_epoch: 0,
+            forwarded_idle_drafts: false,
             initial_session_messages: Vec::new(),
             secrets: Default::default(),
         };
@@ -3640,6 +3647,7 @@ mod tests {
                 messages: vec![],
                 activation_run_id: Some("nested-activation".into()),
                 execution_epoch: 1,
+                forwarded_idle_drafts: false,
                 initial_session_messages: Vec::new(),
                 secrets: Default::default(),
             })

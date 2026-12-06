@@ -52,6 +52,8 @@ mod tools;
 mod approval_replay_tests;
 #[cfg(test)]
 mod counted_task_list_stop_tests;
+#[cfg(all(test, unix))]
+mod counted_test_command_stop_tests;
 #[cfg(test)]
 mod counted_workspace_file_stop_tests;
 
@@ -61,7 +63,8 @@ use async_trait::async_trait;
 pub use builder::AgentBuilder;
 pub use execute_request::{
     inspect_loop, CountedLoopConfig, ExecuteRequestBuilder, LoopControlConfig, LoopControlReceipt,
-    LoopStatusSnapshot, TaskListStop, TaskListStopObservation, TaskListStopOutcome, UpstreamRetry,
+    LoopStatusSnapshot, TaskListStop, TaskListStopObservation, TaskListStopOutcome,
+    TestCommandStop, TestCommandStopObservation, TestCommandStopOutcome, UpstreamRetry,
     WorkspaceFileStop, WorkspaceFileStopObservation, WorkspaceFileStopOutcome,
 };
 use tokio::sync::mpsc;

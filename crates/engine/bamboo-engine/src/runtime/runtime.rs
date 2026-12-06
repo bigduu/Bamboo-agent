@@ -142,6 +142,8 @@ pub struct AgentRuntime {
     /// Capturing no inherited wait is also immutable for this execution.
     pub(crate) inherited_child_wait_captured: bool,
     pub(crate) paced_loop_turn: Option<super::paced_loop_wakeup::PacedLoopTurn>,
+    /// The interactive Host supplies the provider registry and explicit Session edits.
+    pub(crate) session_model_router: Option<Arc<crate::runtime::config::SessionModelRouter>>,
     /// Config-derived fallback is an explicit per-run Host choice.
     pub(crate) legacy_image_from_config: bool,
     pub(crate) legacy_image_provider_source:
@@ -169,6 +171,7 @@ pub struct AgentRuntime {
     pub metrics_collector: MetricsCollector,
     pub config: Arc<RwLock<Config>>,
     pub(crate) context_compactions: super::context_compaction::ContextCompactions,
+    pub(crate) background_message_summaries: super::context_compaction::BackgroundMessageSummaries,
     pub(crate) model_limits_section:
         Option<Arc<bamboo_config::LiveSection<bamboo_config::ModelLimitsSection>>>,
     /// Live process-wide permission policy when the embedding exposes one.
@@ -353,6 +356,7 @@ impl AgentRuntimeBuilder {
         Ok(AgentRuntime {
             inherited_child_wait_captured: false,
             paced_loop_turn: None,
+            session_model_router: None,
             legacy_image_from_config: false,
             legacy_image_provider_source: None,
             sdk_skill_execution_host: None,
@@ -385,6 +389,7 @@ impl AgentRuntimeBuilder {
                 .ok_or_else(|| format_missing("metrics_collector"))?,
             config: self.config.ok_or_else(|| format_missing("config"))?,
             context_compactions: Default::default(),
+            background_message_summaries: Default::default(),
             model_limits_section: self.model_limits_section,
             permission_config: self.permission_config,
             permission_mode: self.permission_mode,
@@ -1226,7 +1231,24 @@ impl AgentRuntime {
                     }),
             );
         }
+        // Work shares one durable token budget across chat and auxiliary calls.
+        // A pending summary must not reserve the foreground request's tokens.
+        let background_message_summaries =
+            if config.features.async_message_summary && ticket_token_budget.is_none() {
+                Some(self.background_message_summaries.clone())
+            } else {
+                self.background_message_summaries.discard(&session.id);
+                None
+            };
         let mut loop_config = AgentLoopConfig {
+            session_model_router: if ticket_token_budget.is_none()
+                && ticket_worker_plan.is_none()
+                && crate::session_app::provider_model::supports_live_model_selection(session)
+            {
+                self.session_model_router.clone()
+            } else {
+                None
+            },
             ticket_worker_plan: ticket_worker_plan.clone(),
             guidance_active_run_id,
             system_prompt,
@@ -1288,6 +1310,7 @@ impl AgentRuntime {
                 .unwrap_or(0.20),
             context_management: config.context_management.clone(),
             context_compactions: Some(self.context_compactions.clone()),
+            background_message_summaries,
             automatic_message_summary_no_progress: Default::default(),
             summary_safe_window_percent: config
                 .memory()

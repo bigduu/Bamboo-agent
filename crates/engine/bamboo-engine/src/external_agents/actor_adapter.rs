@@ -23,11 +23,11 @@ use bamboo_agent_core::tools::tool_start_arguments_for_display;
 use bamboo_agent_core::{AgentError, AgentEvent, Role, Session};
 use bamboo_domain::poison::PoisonRecover;
 use bamboo_domain::{
-    ActorActivationClaim, ActorActivationFence, ActorActivationFinish, ActorDirectoryPort,
-    ActorLogicalState, ActorSnapshotLimits, ActorSnapshotPort, ActorSnapshotPrincipal, HookResult,
-    ParentQuestion, ParentQuestionCheckpointV1, SessionInboxClaim, SessionInboxConsumerId,
-    SessionInboxFailureReport, SessionInboxLeaseRequest, SessionInboxOwnedClaim, SessionInboxPort,
-    PARENT_QUESTION_CHECKPOINT_ACTION,
+    ActorActivationClaim, ActorActivationFence, ActorActivationFinish, ActorDirectoryError,
+    ActorDirectoryPort, ActorLogicalState, ActorSnapshotLimits, ActorSnapshotPort,
+    ActorSnapshotPrincipal, HookResult, ParentQuestion, ParentQuestionCheckpointV1,
+    SessionInboxClaim, SessionInboxConsumerId, SessionInboxFailureReport, SessionInboxLeaseRequest,
+    SessionInboxOwnedClaim, SessionInboxPort, PARENT_QUESTION_CHECKPOINT_ACTION,
 };
 use bamboo_domain::{HostPlacementIntent, HostPlacementRequest, WorkerSlotLease};
 use sha2::{Digest, Sha256};
@@ -731,9 +731,14 @@ impl ActivePlacementLease {
                     now: chrono::Utc::now(),
                 })
                 .await
-                .map_err(|_| {
-                    tracing::warn!(stage = "actor_claim", "remote placement admission failed");
-                    remote_broker_unavailable()
+                .map_err(|error| match error {
+                    ActorDirectoryError::RootChildAdmissionLimit => {
+                        AgentError::LLM(error.to_string())
+                    }
+                    _ => {
+                        tracing::warn!(stage = "actor_claim", "remote placement admission failed");
+                        remote_broker_unavailable()
+                    }
                 })?;
             let fence = activation.fence();
             claimed_fence = Some(fence.clone());
@@ -3871,6 +3876,9 @@ impl ExternalChildRunner for ActorChildRunner {
                 messages,
                 activation_run_id: bound_activation_run_id.clone(),
                 execution_epoch,
+                forwarded_idle_drafts: canonical_subagent_tool.is_some()
+                    && matches!(self.executor, ExecutorSpec::BambooRuntime)
+                    && session.authority_identity.is_ordinary(),
                 initial_session_messages,
                 secrets: run_secrets.clone(),
             };
@@ -4776,8 +4784,24 @@ impl PlainActorActivation {
                     }),
                     now,
                 })
-                .await
-                .map_err(|error| AgentError::LLM(error.to_string()))?;
+                .await;
+            if let (Err(ActorDirectoryError::RootChildAdmissionLimit), Some(recovered)) =
+                (&claimed, &recovered)
+            {
+                // The rejected activation did not start. Keep the original
+                // input in place and let the next recovery reclaim it now.
+                input_inbox
+                    .release_owned(&session.id, recovered)
+                    .await
+                    .map_err(|error| {
+                        tracing::warn!(%error, "root child limit recovery release unconfirmed");
+                        AgentError::LLM(format!(
+                            "{}; Inbox lease release unconfirmed",
+                            ActorDirectoryError::RootChildAdmissionLimit
+                        ))
+                    })?;
+            }
+            let claimed = claimed.map_err(|error| AgentError::LLM(error.to_string()))?;
             let activation = Self {
                 store,
                 fence: claimed.fence(),
@@ -5700,16 +5724,23 @@ impl LocalToolCollector {
             .iter()
             .map(|message| (**message).clone())
             .collect();
+        let completed_text = match terminal {
+            LocalToolTerminal::Completed(text) => text,
+            LocalToolTerminal::Cancelled => None,
+        };
         let mut pending = HashMap::new();
         let mut used = std::collections::HashSet::new();
-        for message in &suffix {
+        for (index, message) in suffix.iter().enumerate() {
             if !ids.insert(message.id.clone()) || message.never_compress {
                 return Err(local_tool_history_unsupported());
             }
             match message.role {
                 Role::Assistant => {
+                    let accepts_turn_stats = index + 1 == suffix.len()
+                        && completed_text == Some(message.content.as_str())
+                        && message.has_only_final_reply_turn_stats();
                     if !pending.is_empty()
-                        || message.metadata.is_some()
+                        || (message.metadata.is_some() && !accepts_turn_stats)
                         || message.tool_call_id.is_some()
                         || message.tool_success.is_some()
                     {
@@ -5803,10 +5834,6 @@ impl LocalToolCollector {
             }
         }
         let last = suffix.last();
-        let completed_text = match terminal {
-            LocalToolTerminal::Completed(text) => text,
-            LocalToolTerminal::Cancelled => None,
-        };
         let question_terminal =
             self.ticket_yield.as_ref().is_some_and(|(id, question)| {
                 last.is_some_and(|last| last.role == Role::Tool
@@ -7046,18 +7073,46 @@ async fn invoke_active_subagent(
     caller: &Session,
     args: serde_json::Value,
     tool_call_id: &str,
+    assistant_message_id: Option<&bamboo_domain::SessionMessageId>,
 ) -> serde_json::Value {
+    use bamboo_agent_core::tools::context::AssistantToolCallBatch;
     use bamboo_agent_core::tools::{ToolCtx, ToolError, ToolOutcome};
     let mut ctx = ToolCtx::none(tool_call_id.to_owned());
     ctx.session_id = Some(Arc::from(caller.id.as_str()));
+    let checkpoint = if let Some(message_id) = assistant_message_id {
+        if caller.kind != bamboo_domain::SessionKind::Child
+            || !caller.authority_identity.is_ordinary()
+            || args.get("intent").is_some_and(|intent| !intent.is_null())
+            || !bamboo_domain::IdleChildDraftCall::is_idle_create_request(&args, false)
+        {
+            return serde_json::json!({"error":"checkpoint requires an idle one-shot Child create"});
+        }
+        ctx.executing_caller = Some(Arc::new(caller.into()));
+        let call = bamboo_domain::ToolCall {
+            id: tool_call_id.to_owned(),
+            tool_type: "function".into(),
+            function: bamboo_domain::FunctionCall {
+                name: tool.name().to_owned(),
+                arguments: args.to_string(),
+            },
+        };
+        Some(AssistantToolCallBatch::from_forwarded_checkpoint(
+            caller, message_id, call,
+        ))
+    } else {
+        None
+    };
     let output_cap = caller
         .effective_token_budget()
         .map(|budget| budget.max_tool_output_tokens);
-    let outcome = bamboo_agent_core::tools::scope_tool_output_cap(
-        &caller.id,
-        tool_call_id,
-        output_cap,
-        tool.invoke(args, ctx),
+    let outcome = AssistantToolCallBatch::scope(
+        checkpoint,
+        bamboo_agent_core::tools::scope_tool_output_cap(
+            &caller.id,
+            tool_call_id,
+            output_cap,
+            tool.invoke(args, ctx),
+        ),
     )
     .await;
     match outcome {
@@ -8376,7 +8431,7 @@ async fn drive(context: ActorDriveContext<'_>) -> crate::runtime::runner::Result
                         client.send(ParentFrame::OwnedTreeReply { id, page }).await
                             .map_err(|_| AgentError::LLM("owned tree reply transport closed".into()))?;
                     }
-                    Ok(Some(ChildFrame::SubAgentRequest { id, tool_call_id, args })) => {
+                    Ok(Some(ChildFrame::SubAgentRequest { id, tool_call_id, args, assistant_message_id })) => {
                         canonical_subagent_requests += 1;
                         if canonical_subagent_requests > 64 {
                             return Err(AgentError::LLM("canonical SubAgent request limit exceeded".into()));
@@ -8493,10 +8548,29 @@ async fn drive(context: ActorDriveContext<'_>) -> crate::runtime::runner::Result
                                         parent_session_id, logical_session, creation,
                                         plain_input,
                                     ).await {
-                                        tokio::time::timeout(
+                                        let dispatch = tokio::time::timeout(
                                             Duration::from_secs(30),
-                                            invoke_active_subagent(tool, &caller, args, &tool_call_id),
-                                        ).await.unwrap_or_else(|_| serde_json::json!({
+                                            invoke_active_subagent(
+                                                tool,
+                                                &caller,
+                                                args,
+                                                &tool_call_id,
+                                                assistant_message_id.as_ref(),
+                                            ),
+                                        );
+                                        let result = if assistant_message_id.is_some() {
+                                            // Dropping this invocation cancels its pending
+                                            // publication gate. A committed draft still owns
+                                            // its independent disk readback.
+                                            tokio::select! {
+                                                biased;
+                                                _ = cancel_token.cancelled() => continue,
+                                                result = dispatch => result,
+                                            }
+                                        } else {
+                                            dispatch.await
+                                        };
+                                        result.unwrap_or_else(|_| serde_json::json!({
                                             "error":"canonical SubAgent operation timed out; inspect logical child state before retrying"
                                         }))
                                     } else {
@@ -8519,6 +8593,9 @@ async fn drive(context: ActorDriveContext<'_>) -> crate::runtime::runner::Result
                             nested_wait_registered_this_run = true;
                         }
                         if cancel_token.is_cancelled() {
+                            if assistant_message_id.is_some() {
+                                continue;
+                            }
                             return Err(AgentError::Cancelled);
                         }
                         client.send(ParentFrame::SubAgentReply { id, result }).await
@@ -9253,11 +9330,24 @@ mod tests {
         ) -> Result<bamboo_agent_core::tools::ToolOutcome, bamboo_agent_core::tools::ToolError>
         {
             let cap = bamboo_agent_core::tools::observed_tool_output_cap(&ctx);
+            let checkpoint = ctx.session_id().and_then(|id| {
+                ctx.executing_caller_for(id)?;
+                bamboo_agent_core::tools::context::assistant_tool_call_for_dispatch(
+                    id,
+                    &ctx.tool_call_id,
+                    self.name(),
+                )
+            });
+            let result = match checkpoint {
+                Some((message_id, arguments)) => serde_json::json!({
+                    "assistant_message_id": message_id.as_ref(),
+                    "args": serde_json::from_str::<serde_json::Value>(&arguments).unwrap(),
+                    "cap": cap,
+                }),
+                None => serde_json::json!(cap),
+            };
             Ok(bamboo_agent_core::tools::ToolOutcome::Completed(
-                bamboo_agent_core::tools::ToolResult::text(
-                    true,
-                    serde_json::json!(cap).to_string(),
-                ),
+                bamboo_agent_core::tools::ToolResult::text(true, result.to_string()),
             ))
         }
     }
@@ -9275,6 +9365,7 @@ mod tests {
                 &caller,
                 serde_json::json!({}),
                 "cap-call",
+                None,
             )
             .await;
             let result: bamboo_agent_core::tools::ToolResult =
@@ -9284,6 +9375,41 @@ mod tests {
                 cap
             );
         }
+    }
+
+    #[tokio::test]
+    async fn host_subagent_dispatch_binds_the_forwarded_idle_create_occurrence() {
+        let mut caller = Session::new_child("draft-child", "draft-root", "model", "Child");
+        caller.token_budget = Some(bamboo_domain::TokenBudget {
+            max_tool_output_tokens: 4096,
+            ..Default::default()
+        });
+        let args = serde_json::json!({"action":"create","auto_run":false});
+        for occurrence in ["assistant-first", "assistant-next"] {
+            let id = bamboo_domain::SessionMessageId::parse(occurrence).unwrap();
+            let response = invoke_active_subagent(
+                &SubAgentCapProbe,
+                &caller,
+                args.clone(),
+                "repeated-provider-id",
+                Some(&id),
+            )
+            .await;
+            let result: bamboo_agent_core::tools::ToolResult =
+                serde_json::from_value(response["result"].clone()).unwrap();
+            let observed: serde_json::Value = serde_json::from_str(&result.result).unwrap();
+            assert_eq!(observed["assistant_message_id"], occurrence);
+            assert_eq!(observed["args"], args);
+            assert_eq!(observed["cap"], 4096);
+        }
+        let id = bamboo_domain::SessionMessageId::new();
+        let live = serde_json::json!({"action":"create","auto_run":true});
+        let rejected =
+            invoke_active_subagent(&SubAgentCapProbe, &caller, live, "unrelated", Some(&id)).await;
+        assert_eq!(
+            rejected["error"],
+            "checkpoint requires an idle one-shot Child create"
+        );
     }
 
     struct SubAgentContextProbe<'a> {
@@ -9367,9 +9493,14 @@ mod tests {
                     let request = requests.recv().await.unwrap();
                     assert_eq!(request.kind, HostRequestKind::SubAgent);
                     assert_eq!(request.body["tool_call_id"], id);
-                    let reply =
-                        invoke_active_subagent(&tool, &caller, request.body["args"].clone(), id)
-                            .await;
+                    let reply = invoke_active_subagent(
+                        &tool,
+                        &caller,
+                        request.body["args"].clone(),
+                        id,
+                        None,
+                    )
+                    .await;
                     request.reply.send(reply).unwrap();
                 },
                 bridge.subagent_call(args, id),
@@ -9688,6 +9819,7 @@ mod tests {
             messages: Vec::new(),
             activation_run_id: Some(claim.run_id.clone()),
             execution_epoch: 1,
+            forwarded_idle_drafts: false,
             initial_session_messages: Vec::new(),
             secrets: Default::default(),
         };
@@ -10925,6 +11057,41 @@ mod tests {
             .event(&serde_json::to_value(data).unwrap())
             .unwrap());
         (collector, rows)
+    }
+
+    #[test]
+    fn local_tool_history_preserves_stats_for_the_exact_final_reply() {
+        let host = Session::new("usage-child", "model");
+        let tools = vec!["Read".into(), "Write".into()];
+        let report = "complete exact report";
+        let turn_stats = serde_json::json!({
+            "completed_at": "2026-12-05T02:00:00Z",
+            "total_tokens": 1234,
+        });
+        let metadata = serde_json::json!({ "turn_stats": turn_stats });
+        let validate = |is_last: bool, value: serde_json::Value| {
+            let (mut collector, _) = local_tool_sample(&host, false);
+            let rows = collector.messages.as_mut().unwrap();
+            let position = if is_last { rows.len() - 1 } else { 0 };
+            rows[position].phase = Some(bamboo_domain::MessagePhase::FinalAnswer);
+            rows[position].metadata = Some(value);
+            collector.suffix(&host, &tools, false, Some(report))
+        };
+        let accepted = validate(true, metadata.clone()).expect("valid final stats");
+        assert_eq!(accepted.last().unwrap().metadata.as_ref(), Some(&metadata));
+        assert!(validate(false, metadata).is_err());
+        assert!(validate(
+            true,
+            serde_json::json!({ "turn_stats": turn_stats, "other": true })
+        )
+        .is_err());
+        assert!(validate(
+            true,
+            serde_json::json!({ "turn_stats": {
+            "completed_at": "2026-12-05T02:00:00Z", "total_tokens": -1,
+        } })
+        )
+        .is_err());
     }
 
     #[test]
@@ -13668,9 +13835,15 @@ mod tests {
             }
             eprintln!("pre-ACK {case}: recovery expiry control at {recovery_at}");
             let second = Arc::new(
-                bamboo_storage::SessionStoreV2::new(temp.path().into())
-                    .await
-                    .unwrap(),
+                bamboo_storage::SessionStoreV2::new_with_root_child_budget(
+                    temp.path().into(),
+                    bamboo_storage::RootChildBudget {
+                        max_active: std::num::NonZeroU32::new(1),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap(),
             );
             let binding = actor_binding(
                 second.clone(),
@@ -13685,6 +13858,55 @@ mod tests {
                 .register_run(&child.id, "replacement-run")
                 .await
                 .unwrap();
+            if case == "accepted" {
+                let sibling = Session::new_child_of("budget-sibling", &parent, "model", "sibling");
+                second.save_session(&sibling).await.unwrap();
+                let now = chrono::Utc::now();
+                let held = second
+                    .claim_activation(&ActorActivationClaim {
+                        actor_id: sibling.id,
+                        run_id: "occupy-root-budget".into(),
+                        lease_owner: "other-host".into(),
+                        lease_expires_at: now + chrono::Duration::minutes(1),
+                        inbox_generation: 0,
+                        placement_ref: None,
+                        now,
+                    })
+                    .await
+                    .unwrap();
+                let refusal = PlainActorActivation::start_and_prepare(
+                    second.clone(),
+                    &mut child,
+                    &binding,
+                    Some("replacement-run"),
+                    Some(policy.clone()),
+                    true,
+                    Some("probed-new-worker"),
+                )
+                .await;
+                assert!(
+                    matches!(refusal, Err(AgentError::LLM(message)) if message == ActorDirectoryError::RootChildAdmissionLimit.to_string())
+                );
+                let leases = inbox
+                    .inspect_owned_leases(&child.id, 2, chrono::Utc::now())
+                    .await
+                    .unwrap();
+                assert_eq!(leases.len(), 1);
+                assert!(leases[0].expired, "refusal leaves the input reclaimable");
+                assert!(!inbox.was_admitted(&child.id, &envelope.id).await.unwrap());
+                assert_eq!(
+                    second.inspect_actor(&child.id).await.unwrap().activation,
+                    Some(original)
+                );
+                second
+                    .finish_activation_observed(
+                        &held.fence(),
+                        chrono::Utc::now(),
+                        ActorActivationFinish::Cancelled,
+                    )
+                    .await
+                    .unwrap();
+            }
             let prepared = PlainActorActivation::start_and_prepare(
                 second.clone(),
                 &mut child,
@@ -13837,6 +14059,7 @@ mod tests {
                 messages,
                 activation_run_id: Some("replacement-run".into()),
                 execution_epoch: 2,
+                forwarded_idle_drafts: false,
                 initial_session_messages: vec![delivery.clone()],
                 secrets: Default::default(),
             };
@@ -14191,6 +14414,7 @@ mod tests {
             messages: prefix,
             activation_run_id: Some("release-host-run".into()),
             execution_epoch: 9,
+            forwarded_idle_drafts: false,
             initial_session_messages: vec![delivery.clone()],
             secrets: Default::default(),
         };
@@ -14688,6 +14912,7 @@ mod tests {
                 messages: vec![],
                 activation_run_id: Some(run_id.into()),
                 execution_epoch: 1,
+                forwarded_idle_drafts: false,
                 initial_session_messages: vec![],
                 secrets: Default::default(),
             };

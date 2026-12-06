@@ -4,6 +4,7 @@
 //! without growing a single monolithic file.
 
 mod access_control;
+pub(crate) use access_control::is_local_request;
 mod bamboo_config;
 mod cluster_fabric;
 mod config_share;
@@ -22,8 +23,8 @@ mod workflows;
 pub(crate) use access_control::issue_device_token;
 pub(crate) use access_control::{
     bootstrap_access_snapshot, has_usable_access_password, prepare_startup_access_password,
-    request_is_authorized, verify_device_token, BootstrapAccessSnapshot, BootstrapRequestState,
-    RequireAccessPassword,
+    presented_bearer_token, request_is_authorized, verify_device_token, BootstrapAccessSnapshot,
+    BootstrapRequestState, RequireAccessPassword,
 };
 pub use access_control::{
     create_pairing_code, enforce_access_password_middleware, get_access_status, list_devices,

@@ -6,6 +6,8 @@ The store keeps messages in ordered rows and stores control state separately. A 
 
 Full snapshots use a pair of history/runtime revisions. Runtime writes compare only their runtime revision, while immutable creation identity and Project metadata revision checks remain required. History pagination includes a revision, so a client cannot silently combine pages from different histories. Independent SQLite connections compete through an immediate transaction; stale writers receive `V3Error::Conflict`.
 
+`append_message_batch(&observed, messages)` appends a group of new message records to an existing shadow session in one durable transaction. Pass the observation from `load_runtime` or `load`. Its identity and both revisions must match. A nonempty batch advances history once and preserves the saved runtime, provider transcript and Inbox proof. Use `put` when changing any of those fields alongside messages, editing an earlier row or truncating history. Duplicate IDs or a stale revision roll back the whole batch. The first append builds a message-ID lookup index over existing rows. Later appends use that index and the last ordinal.
+
 ## Captured-tree import
 
 Capture one complete logical tree as a JSON array of current `Session` values. Then run:

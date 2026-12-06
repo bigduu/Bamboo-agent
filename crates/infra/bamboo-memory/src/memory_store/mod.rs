@@ -24,6 +24,8 @@ pub use jiandu_memory::memory_store::{
 };
 pub use jiandu_memory::SectionId;
 
+mod dedup;
+
 /// Jiandu's inspection result plus Bamboo's flattened Dream timestamp.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MemoryInspectResult {

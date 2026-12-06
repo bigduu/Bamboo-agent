@@ -253,9 +253,6 @@ async fn independent_roots_discover_and_deliver_one_run_scoped_peer_message() {
         )
         .await
         .unwrap_or_else(|error| panic!("start chat {id}: {error}"));
-        post_control(&client, &format!("{base}/execute/{id}"), &json!({}))
-            .await
-            .unwrap_or_else(|error| panic!("execute {id}: {error}"));
     }
     wait_for("sender's idempotent peer delivery", || {
         probe.send_replayed.load(Ordering::SeqCst)

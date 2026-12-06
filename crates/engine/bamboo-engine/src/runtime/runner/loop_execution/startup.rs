@@ -145,6 +145,7 @@ pub(super) struct GoldEvaluationState {
 
 pub(super) struct LoopRunState {
     pub(super) session_id: String,
+    pub(super) final_reply_id: Option<String>,
     /// Collision-resistant namespace for metrics emitted by this logical
     /// pipeline execution. Round counters restart on resume/re-execution, so
     /// they are only unique within this private run scope.
@@ -316,6 +317,28 @@ pub(super) async fn initialize_loop_state(
     // into the session state. Carry those current-turn checkpoints into the
     // fresh runner-owned state. This also preserves hook context/checkpoints
     // when a suspended run resumes without a new user prompt.
+    if session.model_selection_revision().is_some()
+        && session
+            .agent_runtime_state
+            .as_ref()
+            .is_some_and(|previous| {
+                previous
+                    .llm
+                    .model_name
+                    .as_ref()
+                    .is_some_and(|model| model != &model_name)
+                    || previous
+                        .llm
+                        .provider_name
+                        .as_ref()
+                        .is_some_and(|provider| Some(provider) != config.provider_name.as_ref())
+            })
+    {
+        session.invalidate_provider_transcript(
+            bamboo_domain::ProviderTranscriptResetReason::ProviderSwitch,
+        );
+        session.clear_responses_continuation();
+    }
     if let Some(previous) = session.agent_runtime_state.as_ref() {
         runtime_state.checkpoints = previous.checkpoints.clone();
         runtime_state.hook_contexts = previous.hook_contexts.clone();
@@ -362,6 +385,7 @@ pub(super) async fn initialize_loop_state(
     observation.update_current(&mut current_inputs, &session_id, &execution_id);
     Ok(LoopRunState {
         session_id,
+        final_reply_id: None,
         execution_id,
         current_inputs,
         model_name,

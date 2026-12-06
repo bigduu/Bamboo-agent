@@ -9,11 +9,15 @@ use std::sync::Arc;
 
 use bamboo_agent_core::{AgentError, Message, Session};
 use bamboo_domain::{
-    AgentRuntimeState, SessionInboxPort, SessionMessageBody, SessionMessageContent,
-    SessionMessageEnvelope, SessionMessageId, SessionMessageKind, SessionMessageSource,
-    SessionRuntimeInstruction,
+    AgentRuntimeState, SessionInboxPort, SessionInboxReceipt, SessionMessageBody,
+    SessionMessageContent, SessionMessageEnvelope, SessionMessageId, SessionMessageKind,
+    SessionMessageSource, SessionRuntimeInstruction,
 };
 use bamboo_storage::ChildOutcomeBudget;
+
+use crate::execution::child_completion::{
+    CHILD_STOP_UNCONFIRMED_INSTRUCTION, CHILD_WAIT_WATCHDOG_SUBSYSTEM,
+};
 
 const METADATA_KEY: &str = "agent.runtime.state";
 const INBOX_ACK_UNRESOLVED: &str =
@@ -298,28 +302,6 @@ fn project_new_committed_inputs(
             let proof = message.metadata.as_ref()?.get("session_message")?;
             let source = proof.get("source")?;
             let body = proof.get("body")?;
-            let (kind, wrapper, content) =
-                match (source.get("type")?.as_str()?, proof.get("kind")?.as_str()?) {
-                    ("user", "user_input")
-                        if source.as_object()?.len() == 1
-                            && body.get("type")?.as_str()? == "content" =>
-                    {
-                        (SessionMessageKind::UserInput, None, body)
-                    }
-                    ("runtime", "runtime_instruction")
-                        if source.as_object()?.len() == 2
-                            && source.get("subsystem")?.as_str()? == "chat"
-                            && body.get("type")?.as_str()? == "runtime_instruction"
-                            && body.get("instruction")?.as_str()? == "root_chat_turn_v1" =>
-                    {
-                        (
-                            SessionMessageKind::RuntimeInstruction,
-                            Some("root_chat_turn_v1"),
-                            body.get("content")?,
-                        )
-                    }
-                    _ => return None,
-                };
             let id = message.id.as_str();
             if proof.get("id")?.as_str()? != id
                 || proof.get("target_session_id")?.as_str()? != session_id
@@ -340,6 +322,43 @@ fn project_new_committed_inputs(
             if time != message.created_at {
                 return None;
             }
+            let (kind, wrapper, content) =
+                match (source.get("type")?.as_str()?, proof.get("kind")?.as_str()?) {
+                    ("user", "user_input")
+                        if source.as_object()?.len() == 1
+                            && body.get("type")?.as_str()? == "content" =>
+                    {
+                        (SessionMessageKind::UserInput, None, body)
+                    }
+                    ("runtime", "runtime_instruction")
+                        if source.as_object()?.len() == 2
+                            && source.get("subsystem")?.as_str()? == "chat"
+                            && body.get("type")?.as_str()? == "runtime_instruction"
+                            && body.get("instruction")?.as_str()? == "root_chat_turn_v1" =>
+                    {
+                        (
+                            SessionMessageKind::RuntimeInstruction,
+                            Some("root_chat_turn_v1"),
+                            body.get("content")?,
+                        )
+                    }
+                    ("runtime", "runtime_instruction")
+                        if source.as_object()?.len() == 2
+                            && source.get("subsystem")?.as_str()?
+                                == CHILD_WAIT_WATCHDOG_SUBSYSTEM
+                            && body.get("type")?.as_str()? == "runtime_instruction"
+                            && body.get("instruction")?.as_str()?
+                                == CHILD_STOP_UNCONFIRMED_INSTRUCTION
+                            && body.get("data").is_none_or(serde_json::Value::is_null)
+                            && body.get("content")?.get("text")?.is_string()
+                            && body.get("content")?.get("skill_request").is_none() =>
+                    {
+                        // The committed notice remains in the transcript.
+                        // A same-batch Human turn supplies its own input request.
+                        continue;
+                    }
+                    _ => return None,
+                };
             let request = match content.get("skill_request").filter(|v| !v.is_null()) {
                 Some(value) => Some(raw_request(value)?),
                 None => None,
@@ -645,10 +664,11 @@ pub struct TurnBoundaryRefresh {
     /// boundary. Callers may publish these only after this function returns;
     /// recovery of an already-committed message is intentionally excluded.
     pub committed_messages: Vec<Message>,
-    /// An unresolved ACK stops this activation even if its transcript and
-    /// permanent receipt are already durable. Neither is proof that ACK returned
-    /// successfully; the next safe boundary can retry existing recovery.
+    /// An admission failure stops this activation before provider reasoning.
+    /// In particular, a durable transcript does not confirm that ACK completed.
     pub admission_error: Option<String>,
+    /// Exact stale mode-bound input retired before entering the transcript.
+    pub rejected_root_chat_input: Option<SessionInboxReceipt>,
     /// `None` when there was no storage / no on-disk session to read.
     pub disk_permission_mode: Option<bamboo_domain::SessionPermissionMode>,
 }
@@ -956,10 +976,12 @@ struct InboxAdmission {
     merged: usize,
     committed_messages: Vec<Message>,
     admission_error: Option<String>,
+    rejected_root_chat_input: Option<SessionInboxReceipt>,
 }
 
 pub(crate) enum InboxAdmissionBoundary {
     Explicit,
+    ProviderStartup,
     ProviderTurn,
 }
 
@@ -988,13 +1010,22 @@ async fn admit_session_inbox(
             if let Some(error) = &admission.admission_error {
                 tracing::warn!(session_id = %session.id, %error, "owned Root Inbox admission stopped");
             }
+            let admission_error = if admission.admission_error.is_some() {
+                Some(INBOX_CLAIM_UNRESOLVED.to_string())
+            } else if admission.rejected_root_chat_input.is_some()
+                && (!matches!(boundary, InboxAdmissionBoundary::ProviderTurn)
+                    || persistence.root_inbox_receipt().is_some())
+            {
+                Some("Root mode changed before the queued chat entered execution".into())
+            } else {
+                None
+            };
             return InboxAdmission {
-                observation_complete: admission.admission_error.is_none(),
+                observation_complete: admission_error.is_none(),
                 merged: admission.merged,
                 committed_messages: admission.committed_messages,
-                admission_error: admission
-                    .admission_error
-                    .map(|_| INBOX_CLAIM_UNRESOLVED.to_string()),
+                admission_error,
+                rejected_root_chat_input: admission.rejected_root_chat_input,
             };
         }
         Err(error) => {
@@ -1022,7 +1053,7 @@ async fn admit_session_inbox(
         observation_complete: count == 0,
         ..Default::default()
     };
-    let mut outcome_budget = matches!(boundary, InboxAdmissionBoundary::ProviderTurn)
+    let mut outcome_budget = (!matches!(boundary, InboxAdmissionBoundary::Explicit))
         .then(|| ChildOutcomeBudget::from_inbox(inbox.as_ref()));
     for (index, claim) in claims.into_iter().enumerate() {
         let permanently_admitted = match inbox.was_admitted(&session.id, &claim.envelope.id).await {
@@ -1410,6 +1441,7 @@ async fn refresh_turn_boundary_inner(
         .map(|(disk_mode, _)| *disk_mode);
 
     if let Some(latest) = latest.as_ref() {
+        session.adopt_model_selection(latest);
         // Keep the live snapshot's bounded audit record in the same revision as
         // the typed mode returned below. Runtime persistence also adopts these
         // keys under its session lock, so both the current round and any later
@@ -1471,16 +1503,15 @@ async fn refresh_turn_boundary_inner(
             merged: admission.merged,
             committed_messages: admission.committed_messages,
             admission_error: admission.admission_error,
+            rejected_root_chat_input: admission.rejected_root_chat_input,
             disk_permission_mode,
         };
     }
 
     let Some(latest) = latest else {
         return TurnBoundaryRefresh {
-            merged: 0,
-            committed_messages: Vec::new(),
-            admission_error: None,
             disk_permission_mode,
+            ..Default::default()
         };
     };
 
@@ -1521,10 +1552,8 @@ async fn refresh_turn_boundary_inner(
             }
         }
         return TurnBoundaryRefresh {
-            merged: 0,
-            committed_messages: Vec::new(),
-            admission_error: None,
             disk_permission_mode,
+            ..Default::default()
         };
     };
 
@@ -1580,16 +1609,15 @@ async fn refresh_turn_boundary_inner(
         return TurnBoundaryRefresh {
             merged,
             committed_messages: if saved { appended_messages } else { Vec::new() },
-            admission_error: None,
             disk_permission_mode,
+            ..Default::default()
         };
     }
 
     TurnBoundaryRefresh {
         merged,
-        committed_messages: Vec::new(),
-        admission_error: None,
         disk_permission_mode,
+        ..Default::default()
     }
 }
 
@@ -1685,6 +1713,7 @@ mod tests {
                         &cancel,
                         None,
                         "actual-parity-run",
+                        true,
                     )
                     .await
                     .unwrap();
@@ -2213,6 +2242,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn owned_root_projects_the_human_turn_beside_a_passive_child_stop_notice() {
+        use crate::runtime::managers::lifecycle::{
+            InputRequestProjection, InputRequestUnavailable,
+        };
+        use bamboo_domain::RuntimeSessionPersistence;
+
+        let (_home, store, locked, inbox, mut root) =
+            durable_inbox_fixture("owned-root-with-child-stop-notice").await;
+        let human = ql_envelope(&root.id, 1, Some(17))
+            .with_root_chat_prompt("Root system".into())
+            .unwrap();
+        let notice = SessionMessageEnvelope {
+            id: SessionMessageId::parse("child-stop-notice").unwrap(),
+            source: SessionMessageSource::Runtime {
+                subsystem: CHILD_WAIT_WATCHDOG_SUBSYSTEM.into(),
+            },
+            target_session_id: root.id.clone(),
+            kind: SessionMessageKind::RuntimeInstruction,
+            body: SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
+                instruction: CHILD_STOP_UNCONFIRMED_INSTRUCTION.into(),
+                content: Some(SessionMessageContent::text(
+                    "The Host could not confirm the Child stopped.",
+                )),
+                data: None,
+                provider_message: None,
+            }),
+            created_at: human.created_at - chrono::TimeDelta::seconds(1),
+            thread_id: None,
+            in_reply_to: None,
+            attempt: None,
+            correlation_id: None,
+        };
+        let repo = crate::SessionRepository::new(Arc::default(), store.clone(), locked)
+            .with_root_actor_directory(store.clone());
+        let run_id = "owned-root-stop-notice";
+        let binding = repo
+            .bind_root_actor_execution(&root, run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        inbox
+            .queue_runtime_for_target(&notice, root.created_at)
+            .await
+            .unwrap();
+        deliver_interrupt_eligible(&inbox, &human).await;
+        let storage: Arc<dyn Storage> = store;
+        let (refresh, observation) = refresh_turn_boundary_with_observation(
+            &mut root,
+            Some(&storage),
+            Some(&binding.persistence),
+            Some(&inbox),
+            None,
+            run_id,
+            InboxAdmissionBoundary::ProviderTurn,
+        )
+        .await;
+
+        assert!(refresh.admission_error.is_none());
+        assert_eq!(refresh.merged, 2);
+        assert!(inbox.was_admitted(&root.id, &notice.id).await.unwrap());
+        assert!(inbox.was_admitted(&root.id, &human.id).await.unwrap());
+        assert!(root.messages.iter().any(|m| m.id == notice.id.as_str()));
+        let batch = observation
+            .new_inputs()
+            .expect("the fresh Human chat must project");
+        assert_eq!(batch.records().len(), 1);
+        let record = &batch.records()[0];
+        assert_eq!(record.input_id, human.id.as_str());
+        assert_eq!(record.wrapper.as_deref(), Some("root_chat_turn_v1"));
+        assert_eq!(
+            record.request.as_ref().unwrap().selections[0].revision,
+            u64::MAX
+        );
+
+        let mut unrecognized = notice.to_provider_message().unwrap();
+        unrecognized.metadata.as_mut().unwrap()["session_message"]["body"]["instruction"] =
+            "unrecognized_child_wait_instruction".into();
+        assert_eq!(
+            project_new_committed_inputs(
+                &root.id,
+                run_id,
+                &[unrecognized, human.to_provider_message().unwrap()],
+            ),
+            InputRequestProjection::Unavailable(InputRequestUnavailable::InvalidData),
+        );
+    }
+
+    #[tokio::test]
     async fn ql_new_peer_user_presentation_is_unavailable_without_stale_fallback() {
         let (_home, store, locked, inbox, mut session) = durable_inbox_fixture("ql-peer").await;
         let storage: Arc<dyn Storage> = store;
@@ -2592,7 +2709,8 @@ mod tests {
             .await
             .expect("ordinary identity at the reserved ID still needs durable proof");
         assert!(running.root_orchestration_only_enabled());
-        assert!(!running.allows_model_tool_execution("Bash"));
+        assert!(running.allows_model_tool_execution("memory"));
+        assert!(!running.allows_model_tool_execution("work_dispatch"));
     }
 
     struct TestPersistence(Arc<dyn Storage>);

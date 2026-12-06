@@ -23,6 +23,7 @@ use tokio::time::{sleep, timeout, Duration, Instant};
 use tracing::warn;
 
 use super::exec_command::{pump_polled_stream, PolledShellState};
+use super::project_shell::{ProjectShell, SHELL_PATH};
 
 /// Per-stream line cap for a background shell's captured output, AND for the
 /// foreground promotion-seed buffers (`bash.rs`). Shared so a chatty command
@@ -142,6 +143,13 @@ impl ShellSession {
     /// [`ShellSession::kill_notify`].
     #[allow(clippy::unused_async)] // async kept: callers `.await` it; symmetry with the other handle ops.
     pub async fn kill(&self) -> Result<(), String> {
+        if self.environment.source
+            == bamboo_infrastructure::process::CommandEnvironmentSource::ProjectSandbox
+        {
+            // The retained group owner certifies stop after it reaps and drains.
+            self.kill_notify.notify_one();
+            return Ok(());
+        }
         self.running.store(false, Ordering::Relaxed);
         if let Some(owner) = &self.initial_handoff {
             owner.start_kill().map_err(|error| error.to_string())?;
@@ -302,6 +310,7 @@ pub async fn spawn_background(
         interactive,
         bash_completion_sink,
         None,
+        None,
     )
     .await
 }
@@ -313,7 +322,12 @@ pub(crate) async fn spawn_polled(
     session_id: String,
     interactive: bool,
     state: Arc<PolledShellState>,
+    policy: Option<ProjectShell>,
 ) -> Result<Arc<ShellSession>, String> {
+    let prepared = match policy {
+        Some(policy) => Some(policy.prepare(cwd, command).await?),
+        None => None,
+    };
     spawn_background_with_capture(
         command,
         Some(cwd),
@@ -322,6 +336,7 @@ pub(crate) async fn spawn_polled(
         interactive,
         None,
         Some(state),
+        prepared,
     )
     .await
 }
@@ -335,22 +350,32 @@ async fn spawn_background_with_capture(
     interactive: bool,
     bash_completion_sink: Option<Arc<dyn BashCompletionSink>>,
     polled: Option<Arc<PolledShellState>>,
+    project_shell: Option<(Command, tempfile::TempDir)>,
 ) -> Result<Arc<ShellSession>, String> {
-    let shell = preferred_bash_shell();
-    trace_windows_command(
-        "agent.bash.background",
-        &shell.program,
-        [shell.arg, command],
-    );
-    let overrides = bamboo_llm::Config::current_env_vars();
-    let prepared_env = build_command_environment(&overrides).await;
-    let mut cmd = Command::new(&shell.program);
-    hide_window_for_tokio_command(&mut cmd);
-    if let Some(cwd) = cwd {
-        cmd.current_dir(cwd);
-    }
-    prepared_env.apply_to_tokio_command(&mut cmd);
-    cmd.arg(shell.arg).arg(command);
+    let (mut cmd, environment, scratch) = if let Some((cmd, scratch)) = project_shell {
+        (
+            cmd,
+            CommandEnvironmentDiagnostics::project_sandbox(SHELL_PATH),
+            Some(scratch),
+        )
+    } else {
+        let shell = preferred_bash_shell();
+        trace_windows_command(
+            "agent.bash.background",
+            &shell.program,
+            [shell.arg, command],
+        );
+        let overrides = bamboo_llm::Config::current_env_vars();
+        let prepared_env = build_command_environment(&overrides).await;
+        let mut cmd = Command::new(&shell.program);
+        hide_window_for_tokio_command(&mut cmd);
+        if let Some(cwd) = cwd {
+            cmd.current_dir(cwd);
+        }
+        prepared_env.apply_to_tokio_command(&mut cmd);
+        cmd.arg(shell.arg).arg(command);
+        (cmd, prepared_env.diagnostics, None)
+    };
     // Interactive (issue #89): a piped stdin lets callers feed input over time
     // via `write_stdin`/BashInput. Non-interactive keeps `Stdio::null()` so a
     // command that reads stdin gets immediate EOF — the default behavior is
@@ -364,7 +389,21 @@ async fn spawn_background_with_capture(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    let mut child = if polled.is_some() {
+    let shell_id = uuid::Uuid::new_v4().to_string();
+    // A strict shell always retains group ownership through natural exit and
+    // explicit stop, including when the caller has no enclosing resource scope.
+    let private_owner = (scratch.is_some() && LocalTaskResources::current().is_none()).then(|| {
+        LocalTaskResources::new(
+            session_id.as_deref().expect("project shell owner"),
+            &shell_id,
+            chrono::Utc::now(),
+        )
+    });
+    let mut child = if let Some(owner) = &private_owner {
+        owner
+            .scope(async { ManagedBashChild::spawn(&mut cmd) })
+            .await
+    } else if polled.is_some() {
         ManagedBashChild::spawn_polled(&mut cmd)
     } else {
         ManagedBashChild::spawn(&mut cmd)
@@ -386,7 +425,6 @@ async fn spawn_background_with_capture(
         None
     };
 
-    let shell_id = uuid::Uuid::new_v4().to_string();
     let output = Arc::new(Mutex::new(Vec::new()));
     let base_index = Arc::new(Mutex::new(0usize));
     let running = Arc::new(AtomicBool::new(true));
@@ -398,7 +436,7 @@ async fn spawn_background_with_capture(
         id: shell_id.clone(),
         command: command.to_string(),
         session_id,
-        environment: prepared_env.diagnostics.clone(),
+        environment,
         polled: polled.clone(),
         resource_owner_id: LocalTaskResources::current().map(|scope| scope.identity().owner_id),
         initial_handoff,
@@ -455,6 +493,7 @@ async fn spawn_background_with_capture(
         vec![stdout_pump, stderr_pump],
         polled.map(|state| (state, session.stdin.clone())),
         initial_cancelled,
+        scratch.map(|dir| (dir, private_owner)),
     ) {
         sessions().remove(&shell_id);
         return Err(error);
@@ -487,6 +526,7 @@ fn spawn_completion_poll(
     pump_handles: Vec<ResourceTask<()>>,
     polled: Option<PolledCapture>,
     initial_cancelled: Arc<AtomicBool>,
+    project_resources: Option<(tempfile::TempDir, Option<LocalTaskResources>)>,
 ) -> Result<(), String> {
     let session_id_for_gc = shell_id.clone();
     let bash_id_for_event = shell_id.clone();
@@ -563,9 +603,11 @@ fn spawn_completion_poll(
             }
             Ok(status)
         });
-        let waited = wait_result.is_ok();
-        let wait_error = wait_result.as_ref().err().map(ToString::to_string);
-        let (status_str, exit_code_value) = match wait_result {
+        let mut cleanup_error = wait_result
+            .as_ref()
+            .err()
+            .map(|error| format!("Shell wait failed: {error}"));
+        let (mut status_str, exit_code_value) = match wait_result {
             Ok(status) => {
                 let code = status.code();
                 // `code.is_none()` ⇒ terminated by signal (our SIGKILL, or an
@@ -582,17 +624,34 @@ fn spawn_completion_poll(
             Err(_) => ("error", None),
         };
         if let Some((state, stdin)) = &polled {
-            if let Some(error) = wait_error {
-                state
-                    .record_cleanup_error(format!("Shell wait failed: {error}"))
-                    .await;
-            }
             // Publish terminal status only after both streams reach EOF. The
             // model must not receive a final marker before the last output.
             // A legacy shell may exit while a descendant still holds its pipes
             // open. Stop capture cooperatively after a bounded grace period,
             // then join the same futures so no pump is detached or abandoned.
             drain_polled_capture(&mut pump_handles, state).await;
+            if let Some((scratch, private_owner)) = project_resources {
+                // Removing a command's scratch tree is blocking filesystem IO.
+                // Retain its process owner until this last cleanup is observed.
+                let closed = tokio::task::spawn_blocking(move || scratch.close())
+                    .await
+                    .map_err(std::io::Error::other)
+                    .flatten();
+                if let Err(error) = closed {
+                    let message = format!("Shell scratch cleanup failed: {error}");
+                    if let Some(owner) = private_owner.or_else(LocalTaskResources::current) {
+                        owner.record_unconfirmed(message.clone());
+                    }
+                    cleanup_error = Some(match cleanup_error {
+                        Some(previous) => format!("{previous}. {message}"),
+                        None => message,
+                    });
+                }
+            }
+            if let Some(error) = cleanup_error {
+                status_str = "error";
+                state.record_cleanup_error(error).await;
+            }
             state.finish(status_str, exit_code_value).await;
             stdin.lock().await.take();
         }
@@ -659,7 +718,7 @@ fn spawn_completion_poll(
 
         if polled.is_some() {
             let cancelled = initial_cancelled.load(Ordering::Acquire);
-            if cancelled && waited {
+            if cancelled && status_str != "error" {
                 // Notification is not proof; discard only after real cleanup.
                 let _ = remove_shell(&session_id_for_gc);
             } else {
@@ -855,6 +914,7 @@ pub(crate) async fn adopt_managed_child(
         vec![stdout_pump, stderr_pump],
         None,
         session.initial_cancelled.clone(),
+        None,
     ) {
         sessions().remove(&shell_id);
         return Err(error);

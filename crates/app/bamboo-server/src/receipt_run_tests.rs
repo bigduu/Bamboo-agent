@@ -14,6 +14,10 @@ async fn request_headers(
     let app = test::init_service(
         App::new()
             .app_data(state.clone())
+            .route(
+                "/__test/chat/admit",
+                web::post().to(crate::handlers::agent::chat::handler),
+            )
             .wrap(crate::config::build_cors("127.0.0.1", 9562))
             .configure(crate::configure_routes),
     )
@@ -51,7 +55,7 @@ fn receipt_headers(receipt: &Value, key: &str) -> Vec<(&'static str, String)> {
 async fn chat(state: &web::Data<AppState>, id: &str, message: &str) -> Value {
     let (status, body) = http(
         state,
-        "/api/v1/chat",
+        "/__test/chat/admit",
         json!({"session_id":id,"message":message}),
     )
     .await;
@@ -94,6 +98,50 @@ async fn no_running(state: &web::Data<AppState>, id: &str) {
         );
     }
 }
+// Explicit execute can select only an input that a background consumer has
+// not already admitted. Exercise that legitimate availability condition by
+// injecting failure at the existing optional activation port; all HTTP input,
+// real Root reservation, Inbox claim/ACK and output publication stay intact.
+#[derive(Default)]
+struct DeferredRootActivation {
+    requests: std::sync::Mutex<Vec<(String, u64)>>,
+}
+#[async_trait]
+impl bamboo_engine::session_activation::SessionActivationSpawner for DeferredRootActivation {
+    async fn reserve_activation(
+        &self,
+        target: &str,
+        generation: u64,
+    ) -> Result<
+        bamboo_engine::session_activation::SessionActivationReserveOutcome,
+        bamboo_domain::SessionActivationError,
+    > {
+        self.requests
+            .lock()
+            .unwrap()
+            .push((target.to_owned(), generation));
+        Err(bamboo_domain::SessionActivationError::Internal(
+            "synthetic optional activation unavailable; explicit execute remains available".into(),
+        ))
+    }
+}
+async fn defer_root_activation(state: &web::Data<AppState>) -> Arc<DeferredRootActivation> {
+    let deferred = Arc::new(DeferredRootActivation::default());
+    state
+        .session_activation_router
+        .set_spawner(deferred.clone())
+        .await;
+    deferred
+}
+
+async fn wait_for_provider_release(release: &tokio::sync::Notify) -> Result<(), LLMError> {
+    tokio::time::timeout(std::time::Duration::from_secs(60), release.notified())
+        .await
+        .map_err(|_| {
+            LLMError::RequestFailed("fixture provider timed out waiting for release".into())
+        })
+}
+
 struct ReceiptGate {
     inner: Arc<SkillsProvider>,
     entered: tokio::sync::Notify,
@@ -111,7 +159,7 @@ impl LLMProvider for ReceiptGate {
     ) -> Result<LLMStream, LLMError> {
         if !self.first.swap(true, Ordering::SeqCst) {
             self.entered.notify_one();
-            self.release.notified().await;
+            wait_for_provider_release(&self.release).await?;
         }
         Ok(Box::pin(futures::stream::iter(
             self.inner.next(messages, tools).into_iter().map(Ok),
@@ -142,7 +190,7 @@ async fn receipt_run_actual_selected_user_skills_multiple_rounds_and_ack_leave_s
         .await
         .unwrap();
     let earlier = chat(&state, id, "EARLIER_ELIGIBLE_SIBLING").await;
-    let (status,mut selected)=http(&state,"/api/v1/chat",json!({"session_id":id,"message":"Read the proof and perform the action","workspace_path":home.path(),"workflow_selection":selection(&state,"native-proof").await})).await;
+    let (status,mut selected)=http(&state,"/__test/chat/admit",json!({"session_id":id,"message":"Read the proof and perform the action","workspace_path":home.path(),"workflow_selection":selection(&state,"native-proof").await})).await;
     assert_eq!(status, StatusCode::CREATED, "{selected}");
     selected["session_created_at"] = json!(
         state
@@ -157,8 +205,8 @@ async fn receipt_run_actual_selected_user_skills_multiple_rounds_and_ack_leave_s
     let body = json!({"skill_mode":"code"});
     let (status, started, response_headers) = request_headers(
         &state,
-        &format!("/api/v1/sessions/{id}/execute"),
-        body.clone(),
+        "/api/v1/chat",
+        serde_json::json!({"action":"resume","session_id":id,"execution":body.clone()}),
         &headers,
     )
     .await;
@@ -222,8 +270,8 @@ async fn receipt_run_actual_selected_user_skills_multiple_rounds_and_ack_leave_s
         .unwrap());
     let (status, duplicate, _) = request_headers(
         &state,
-        &format!("/api/v1/execute/{id}"),
-        body.clone(),
+        "/api/v1/chat",
+        serde_json::json!({"action":"resume","session_id":id,"execution":body.clone()}),
         &headers,
     )
     .await;
@@ -231,8 +279,8 @@ async fn receipt_run_actual_selected_user_skills_multiple_rounds_and_ack_leave_s
     assert_eq!(duplicate, started);
     let (status, conflict, _) = request_headers(
         &state,
-        &format!("/api/v1/execute/{id}"),
-        body.clone(),
+        "/api/v1/chat",
+        serde_json::json!({"action":"resume","session_id":id,"execution":body.clone()}),
         &receipt_headers(&earlier, "real-selected"),
     )
     .await;
@@ -240,8 +288,8 @@ async fn receipt_run_actual_selected_user_skills_multiple_rounds_and_ack_leave_s
     assert_eq!(conflict["error"]["code"], "idempotency_key_conflict");
     let (status, joined, _) = request_headers(
         &state,
-        &format!("/api/v1/execute/{id}"),
-        body.clone(),
+        "/api/v1/chat",
+        serde_json::json!({"action":"resume","session_id":id,"execution":body.clone()}),
         &receipt_headers(&earlier, "must-not-join"),
     )
     .await;
@@ -286,8 +334,8 @@ async fn receipt_run_actual_selected_user_skills_multiple_rounds_and_ack_leave_s
     );
     let (status, replay, replay_headers) = request_headers(
         &state,
-        &format!("/api/v1/execute/{id}"),
-        body.clone(),
+        "/api/v1/chat",
+        serde_json::json!({"action":"resume","session_id":id,"execution":body.clone()}),
         &headers,
     )
     .await;
@@ -304,8 +352,8 @@ async fn receipt_run_actual_selected_user_skills_multiple_rounds_and_ack_leave_s
     let calls = provider.inner.trace.lock().unwrap().requests.len();
     let (status, missing_selector, _) = request_headers(
         &state,
-        &format!("/api/v1/execute/{id}"),
-        body.clone(),
+        "/api/v1/chat",
+        serde_json::json!({"action":"resume","session_id":id,"execution":body.clone()}),
         &[("Idempotency-Key", "real-selected".into())],
     )
     .await;
@@ -318,16 +366,16 @@ async fn receipt_run_actual_selected_user_skills_multiple_rounds_and_ack_leave_s
     assert_eq!(state.agent_runners.read().await[id].run_id, run);
     let (status, conflict, _) = request_headers(
         &state,
-        &format!("/api/v1/execute/{id}"),
-        json!({"skill_mode":"ask"}),
+        "/api/v1/chat",
+        serde_json::json!({"action":"resume","session_id":id,"execution":{"skill_mode":"ask"}}),
         &headers,
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
     let (status, consumed, _) = request_headers(
         &state,
-        &format!("/api/v1/execute/{id}"),
-        body,
+        "/api/v1/chat",
+        serde_json::json!({"action":"resume","session_id":id,"execution":body}),
         &receipt_headers(&selected, "expired-or-new-key"),
     )
     .await;
@@ -342,13 +390,14 @@ async fn receipt_run_adding_selector_to_an_ordinary_execute_key_conflicts_before
     let home = tempfile::tempdir().unwrap();
     let provider = provider(home.path(), 4096, false);
     let state = state(home.path(), provider.clone()).await;
+    defer_root_activation(&state).await;
     let id = "receipt-run-ordinary-key";
     seed(&state, id).await;
     let body = json!({"provider":"missing-provider"});
     let (status, original, _) = request_headers(
         &state,
-        &format!("/api/v1/execute/{id}"),
-        body.clone(),
+        "/api/v1/chat",
+        serde_json::json!({"action":"resume","session_id":id,"execution":body.clone()}),
         &[("Idempotency-Key", "ordinary-before-selected".into())],
     )
     .await;
@@ -356,8 +405,8 @@ async fn receipt_run_adding_selector_to_an_ordinary_execute_key_conflicts_before
     let receipt = chat(&state, id, "must remain pending").await;
     let (status, conflict, _) = request_headers(
         &state,
-        &format!("/api/v1/sessions/{id}/execute"),
-        body,
+        "/api/v1/chat",
+        serde_json::json!({"action":"resume","session_id":id,"execution":body}),
         &receipt_headers(&receipt, "ordinary-before-selected"),
     )
     .await;
@@ -379,6 +428,7 @@ async fn receipt_run_header_and_idempotency_validation_happen_before_admission()
     let home = tempfile::tempdir().unwrap();
     let provider = provider(home.path(), 4096, false);
     let state = state(home.path(), provider.clone()).await;
+    defer_root_activation(&state).await;
     let id = "receipt-run-headers";
     seed(&state, id).await;
     let receipt = chat(&state, id, "pending input").await;
@@ -401,8 +451,8 @@ async fn receipt_run_header_and_idempotency_validation_happen_before_admission()
     for headers in cases {
         let (status, body, _) = request_headers(
             &state,
-            &format!("/api/v1/execute/{id}"),
-            json!({}),
+            "/api/v1/chat",
+            serde_json::json!({"action":"resume","session_id":id,"execution":{}}),
             &headers,
         )
         .await;
@@ -420,6 +470,7 @@ async fn receipt_run_wrong_generation_staged_and_foreign_selector_never_consume_
     let home = tempfile::tempdir().unwrap();
     let provider = provider(home.path(), 4096, false);
     let state = state(home.path(), provider.clone()).await;
+    defer_root_activation(&state).await;
     let id = "receipt-run-wrong";
     seed(&state, id).await;
     let staged = state
@@ -434,8 +485,8 @@ async fn receipt_run_wrong_generation_staged_and_foreign_selector_never_consume_
     for (n, receipt) in [staged, wrong, foreign].into_iter().enumerate() {
         let (status, body, _) = request_headers(
             &state,
-            &format!("/api/v1/execute/{id}"),
-            json!({}),
+            "/api/v1/chat",
+            serde_json::json!({"action":"resume","session_id":id,"execution":{}}),
             &receipt_headers(&receipt, &format!("wrong-{n}")),
         )
         .await;
@@ -466,8 +517,8 @@ async fn receipt_run_startup_rejection_cleans_exact_owner_and_does_not_recreate_
     let input = chat(&state, id, "selected").await;
     let (status, body, _) = request_headers(
         &state,
-        &format!("/api/v1/execute/{id}"),
-        json!({"provider":"does-not-exist"}),
+        "/api/v1/chat",
+        serde_json::json!({"action":"resume","session_id":id,"execution":{"provider":"does-not-exist"}}),
         &receipt_headers(&input, "startup-failure"),
     )
     .await;
@@ -485,8 +536,8 @@ async fn receipt_run_startup_rejection_cleans_exact_owner_and_does_not_recreate_
         .unwrap());
     let (status, body, _) = request_headers(
         &state,
-        &format!("/api/v1/execute/{id}"),
-        json!({}),
+        "/api/v1/chat",
+        serde_json::json!({"action":"resume","session_id":id,"execution":{}}),
         &receipt_headers(&input, "retry-consumed"),
     )
     .await;
@@ -512,8 +563,8 @@ async fn receipt_run_exact_cancel_revokes_real_execution_and_delayed_cancel_cann
     let input = chat(&state, id, "selected current input").await;
     let (status, started, _) = request_headers(
         &state,
-        &format!("/api/v1/execute/{id}"),
-        json!({}),
+        "/api/v1/chat",
+        serde_json::json!({"action":"resume","session_id":id,"execution":{}}),
         &receipt_headers(&input, "cancellable"),
     )
     .await;
@@ -629,8 +680,8 @@ async fn receipt_run_acked_input_after_real_restart_does_not_start_or_join_anoth
     let input = chat(&state_a, id, "selected").await;
     let (status, _, _) = request_headers(
         &state_a,
-        &format!("/api/v1/execute/{id}"),
-        json!({"provider":"does-not-exist"}),
+        "/api/v1/chat",
+        serde_json::json!({"action":"resume","session_id":id,"execution":{"provider":"does-not-exist"}}),
         &receipt_headers(&input, "lost-receipt"),
     )
     .await;
@@ -641,8 +692,8 @@ async fn receipt_run_acked_input_after_real_restart_does_not_start_or_join_anoth
     let state_b = state(home.path(), second_provider.clone()).await;
     let (status, body, _) = request_headers(
         &state_b,
-        &format!("/api/v1/execute/{id}"),
-        json!({}),
+        "/api/v1/chat",
+        serde_json::json!({"action":"resume","session_id":id,"execution":{}}),
         &receipt_headers(&input, "lost-receipt"),
     )
     .await;
@@ -664,6 +715,7 @@ async fn receipt_run_specific_wait_and_legacy_ingress_are_rejected_without_admis
     let home = tempfile::tempdir().unwrap();
     let provider = provider(home.path(), 4096, false);
     let state = state(home.path(), provider.clone()).await;
+    defer_root_activation(&state).await;
     for mode in ["wait", "legacy"] {
         let id = format!("receipt-run-excluded-{mode}");
         seed(&state, &id).await;
@@ -687,8 +739,8 @@ async fn receipt_run_specific_wait_and_legacy_ingress_are_rejected_without_admis
         state.save_and_cache_session(&mut session).await;
         let (status, body, _) = request_headers(
             &state,
-            &format!("/api/v1/execute/{id}"),
-            json!({}),
+            "/api/v1/chat",
+            serde_json::json!({"action":"resume","session_id":id,"execution":{}}),
             &receipt_headers(&input, &id),
         )
         .await;
@@ -709,6 +761,7 @@ async fn receipt_run_old_lifetime_cannot_select_recreated_roots_reused_id_and_ge
     let home = tempfile::tempdir().unwrap();
     let provider = provider(home.path(), 4096, false);
     let state = state(home.path(), provider.clone()).await;
+    defer_root_activation(&state).await;
     let id = "receipt-run-recreated";
     seed(&state, id).await;
     let old = chat(&state, id, "old accepted input").await;
@@ -746,8 +799,8 @@ async fn receipt_run_old_lifetime_cannot_select_recreated_roots_reused_id_and_ge
     );
     let (status, body, _) = request_headers(
         &state,
-        &format!("/api/v1/execute/{id}"),
-        json!({}),
+        "/api/v1/chat",
+        serde_json::json!({"action":"resume","session_id":id,"execution":{}}),
         &receipt_headers(&old, "stale-birth"),
     )
     .await;

@@ -5,9 +5,9 @@ use crate::{BudgetStrategy, TokenBudget};
 use bamboo_domain::MessagePhase;
 use bamboo_domain::{
     is_post_compaction_recovery, message_summary_archive_message_ids,
-    message_summary_tool_work_pending, CompressionEvent, CompressionEventKind,
-    CompressionTriggerType, ConversationSummary, Message, MessageSummaryToolProtocolError,
-    ModelContextResetReason, Session,
+    message_summary_archive_prefix_ids, message_summary_tool_work_pending, sha256_hex,
+    CompressionEvent, CompressionEventKind, CompressionTriggerType, ConversationSummary, Message,
+    MessageSummaryToolProtocolError, ModelContextResetReason, Session,
 };
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -184,6 +184,7 @@ pub struct CompressionPlan {
     /// Stable identifier for all requests and the persisted event belonging to
     /// one logical compression pass.
     pub logical_pass_id: Option<String>,
+    message_summary_prefix_len: Option<usize>,
     /// Tokens from active prompt blocks rendered outside `Session.messages`.
     pub fixed_prompt_tokens: u32,
     pub compressed_message_ids: Vec<String>,
@@ -238,11 +239,22 @@ pub struct CompressionCandidatePlan {
     retained_input_tokens: u32,
     context_window: u32,
     target_limit: u32,
-    message_summary_snapshot: Option<Vec<u8>>,
+    message_summary_snapshot: Option<String>,
+    message_summary_prefix_len: Option<usize>,
     summary_budget_clamped: bool,
 }
 
 impl CompressionCandidatePlan {
+    /// Allow a message-summary candidate to be applied to the same snapshot
+    /// with an appended suffix. Finalization still verifies the captured rows,
+    /// archive, and tool protocol against the live session.
+    pub fn at_message_summary_checkpoint(mut self, prefix_len: usize) -> Self {
+        if self.kind == CompressionEventKind::MessageSummary {
+            self.message_summary_prefix_len = Some(prefix_len);
+        }
+        self
+    }
+
     /// Process-local identity for a MessageSummary candidate. The snapshot
     /// already captures the transcript, existing archive and pending work.
     pub fn message_summary_fingerprint(&self) -> Option<u64> {
@@ -592,17 +604,25 @@ pub fn build_forced_compression_candidate_plan_with_input_costs(
         context_window,
         target_limit,
         message_summary_snapshot: None,
+        message_summary_prefix_len: None,
         summary_budget_clamped,
     })
 }
 
-fn message_summary_snapshot(session: &Session) -> Result<Vec<u8>, CompressionPlanError> {
+fn message_summary_snapshot(
+    session: &Session,
+    prefix_len: usize,
+) -> Result<String, CompressionPlanError> {
     serde_json::to_vec(&(
-        &session.messages,
+        session
+            .messages
+            .get(..prefix_len)
+            .ok_or(CompressionPlanError::CandidateSetChanged)?,
         &session.conversation_summary,
         &session.compression_events,
         message_summary_tool_work_pending(session),
     ))
+    .map(|snapshot| sha256_hex(&snapshot))
     .map_err(|_| CompressionPlanError::CandidateSetChanged)
 }
 
@@ -638,9 +658,9 @@ fn summary_prompt_tokens(
 /// Archive all eligible active history, retaining the current user request and
 /// explicit prose anchors, while summarizing only user/assistant `content`.
 ///
-/// Unpinned completed batches and abandoned calls from superseded user turns
-/// are archived. Complete pinned batches remain active and count against the
-/// budget. Pending work and malformed tool protocol block the pass.
+/// Unpinned completed batches, unmatched results with a call ID, and abandoned
+/// calls from superseded turns are archived in their original form. Pinned
+/// batches remain active. Pending work and unarchivable tool history block the pass.
 /// A mixed existing summary is rebuilt from durable prose on the first pass.
 pub fn build_message_summary_candidate_plan_with_fixed_tokens(
     session: &Session,
@@ -795,7 +815,8 @@ pub fn build_message_summary_candidate_plan_with_input_costs(
         retained_input_tokens,
         context_window: budget.compression_window_tokens(),
         target_limit,
-        message_summary_snapshot: Some(message_summary_snapshot(session)?),
+        message_summary_snapshot: Some(message_summary_snapshot(session, session.messages.len())?),
+        message_summary_prefix_len: None,
         summary_budget_clamped: target_summary_tokens < desired_summary_tokens,
     })
 }
@@ -814,7 +835,12 @@ pub fn finalize_compression_candidate_plan(
         return Err(CompressionPlanError::EmptyMessageSummary);
     }
     if let Some(expected) = candidate.message_summary_snapshot.as_ref() {
-        let actual = message_summary_snapshot(session)?;
+        let actual = message_summary_snapshot(
+            session,
+            candidate
+                .message_summary_prefix_len
+                .unwrap_or(session.messages.len()),
+        )?;
         if expected != &actual {
             return Err(CompressionPlanError::CandidateSetChanged);
         }
@@ -838,6 +864,13 @@ pub fn finalize_compression_candidate_plan(
         .iter()
         .map(String::as_str)
         .collect::<HashSet<_>>();
+    if let Some(prefix_len) = candidate.message_summary_prefix_len {
+        let eligible = message_summary_archive_prefix_ids(session, prefix_len)
+            .map_err(|_| CompressionPlanError::CandidateSetChanged)?;
+        if eligible != candidate_ids {
+            return Err(CompressionPlanError::CandidateSetChanged);
+        }
+    }
     let counter = TiktokenTokenCounter::default();
     let summary_tokens = summary_prompt_tokens(candidate.kind, &summary_content, &counter);
     let actual_summary_content_tokens = counter.count_text(&summary_content);
@@ -856,7 +889,10 @@ pub fn finalize_compression_candidate_plan(
         .saturating_add(candidate.retained_input_tokens)
         .saturating_add(summary_tokens)
         .saturating_add(recovery_tokens);
-    if projected_tokens > candidate.target_limit {
+    // An appended suffix can change both the retained footprint and the
+    // current provider budget. The background path requires a fresh complete
+    // provider projection before committing, instead of using this estimate.
+    if candidate.message_summary_prefix_len.is_none() && projected_tokens > candidate.target_limit {
         return Err(CompressionPlanError::SummaryExceedsTarget {
             projected_tokens,
             target_tokens: candidate.target_limit,
@@ -866,6 +902,7 @@ pub fn finalize_compression_candidate_plan(
     Ok(CompressionPlan {
         kind: candidate.kind,
         logical_pass_id: None,
+        message_summary_prefix_len: candidate.message_summary_prefix_len,
         fixed_prompt_tokens: candidate.additional_fixed_tokens,
         compressed_message_ids: candidate.compressed_message_ids,
         messages_to_summarize: candidate.messages_to_summarize,
@@ -1262,6 +1299,7 @@ fn build_compression_plan_with_summary_internal(
     Ok(CompressionPlan {
         kind: CompressionEventKind::Summary,
         logical_pass_id: None,
+        message_summary_prefix_len: None,
         fixed_prompt_tokens: 0,
         compressed_message_ids,
         messages_to_summarize,
@@ -1327,41 +1365,232 @@ pub(super) fn extract_recently_modified_files(messages: &[Message]) -> Vec<(Stri
     files
 }
 
-/// Extract key decision snippets from assistant messages.
-pub(super) fn extract_key_decisions(messages: &[Message], limit: usize) -> Vec<String> {
-    let decision_keywords = [
-        "decided to",
-        "approach is",
-        "use ",
-        "using ",
-        "we'll go with",
-        "the plan is",
-        "strategy:",
-        "solution:",
-        "chose to",
-        "switched to",
-        "refactored to",
-        "migrated to",
-        "replaced with",
-    ];
-    let mut decisions = Vec::new();
-    for message in messages {
-        if !matches!(message.role, bamboo_domain::Role::Assistant) {
+fn starts_decision_operand(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '_' | '(')
+}
+
+fn decision_words(text: &str) -> Vec<String> {
+    let mut normalized = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if matches!(ch, '<' | '>' | '=') || (ch == '!' && chars.peek() == Some(&'=')) {
+            normalized.push(' ');
+            normalized.push(ch);
+            if chars.next_if_eq(&'=').is_some() {
+                normalized.push('=');
+            }
+            normalized.push(' ');
             continue;
         }
-        let content = &message.content;
-        for line in content.lines() {
-            let line_lower = line.to_lowercase();
-            if decision_keywords.iter().any(|kw| line_lower.contains(kw)) {
-                let truncated: String = line.chars().take(200).collect();
-                decisions.push(truncated);
-                if decisions.len() >= limit {
-                    return decisions;
+
+        match ch {
+            '≤' => normalized.push_str(" <= "),
+            '≥' => normalized.push_str(" >= "),
+            '≠' => normalized.push_str(" != "),
+            '!' => {
+                let mut bangs = 1;
+                while let Some(next) = chars.next_if(|next| *next == '!' || next.is_whitespace()) {
+                    if next == '!' {
+                        bangs += 1;
+                    }
+                }
+                normalized.push(' ');
+                // Keep bangs followed by an operand.
+                if chars
+                    .peek()
+                    .is_some_and(|&next| starts_decision_operand(next))
+                {
+                    for _ in 0..bangs {
+                        normalized.push_str("! ");
+                    }
                 }
             }
+            '&' | '|' if chars.next_if_eq(&ch).is_some() => {
+                normalized.extend([' ', ch, ch, ' ']);
+            }
+            '(' | ')' => normalized.extend([' ', ch, ' ']),
+            '+' | '-' if chars.peek().is_some_and(char::is_ascii_digit) => {
+                normalized.push(' ');
+                normalized.push(ch);
+            }
+            '.' if chars.peek().is_some_and(char::is_ascii_digit)
+                && normalized.ends_with(|previous: char| previous.is_ascii_digit()) =>
+            {
+                normalized.push(ch);
+            }
+            '\'' | '’' => normalized.push('\''),
+            ch if ch.is_alphanumeric() || ch == '_' => normalized.extend(ch.to_lowercase()),
+            _ => normalized.push(' '),
         }
     }
-    decisions
+    let tokens: Vec<_> = normalized
+        .split_whitespace()
+        .map(|word| word.trim_matches('\''))
+        .filter(|word| !word.is_empty())
+        .collect();
+    let is_operator = |word: &&str| {
+        matches!(
+            *word,
+            "<" | "<=" | ">" | ">=" | "=" | "==" | "!=" | "!" | "&&" | "||"
+        )
+    };
+    let has_expression = tokens.iter().any(is_operator);
+    let is_group_delimiter = |word: &str| matches!(word, "(" | ")");
+    let marks_operand =
+        |word: &&str| is_operator(word) || (has_expression && is_group_delimiter(word));
+    let mut words = Vec::<String>::with_capacity(tokens.len());
+    for (index, &word) in tokens.iter().enumerate() {
+        if !has_expression && is_group_delimiter(word) {
+            continue;
+        }
+        let is_article = matches!(word, "a" | "an" | "the");
+        let is_operand = tokens[..index].last().is_some_and(marks_operand)
+            || tokens.get(index + 1).is_some_and(marks_operand);
+        let is_infinitive_after_negation =
+            word == "to" && words.last().is_some_and(|word| word == "not");
+        if (!is_article || is_operand) && !is_infinitive_after_negation {
+            words.push(word.to_owned());
+        }
+    }
+    words
+}
+
+fn decision_sentences(mut line: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        if line.is_empty() {
+            return None;
+        }
+        let mut inline_code = false;
+        let end = line
+            .char_indices()
+            .find_map(|(offset, ch)| {
+                if ch == '`' {
+                    inline_code = !inline_code;
+                }
+                let after = offset + ch.len_utf8();
+                let boundary = matches!(ch, '。' | '！' | '？')
+                    || (matches!(ch, '.' | '!' | '?')
+                        && line[after..].chars().next().is_none_or(char::is_whitespace));
+                if inline_code || !boundary {
+                    return None;
+                }
+                if ch == '!' {
+                    let before = line[..offset].trim_end_matches('!').chars().next_back();
+                    let next = line[after..].trim_start().chars().next();
+                    let follows_operator_or_space = before.is_none_or(|ch| {
+                        ch.is_whitespace() || matches!(ch, '(' | '[' | '=' | '&' | '|')
+                    });
+                    let begins_operand =
+                        next.is_some_and(|ch| ch == '!' || starts_decision_operand(ch));
+                    if follows_operator_or_space && begins_operand {
+                        return None;
+                    }
+                }
+                Some(after)
+            })
+            .unwrap_or(line.len());
+        let (sentence, rest) = line.split_at(end);
+        line = rest;
+        Some(sentence)
+    })
+}
+
+fn preceding_decision_negation(words: &[String]) -> Option<&str> {
+    words
+        .iter()
+        .rev()
+        .map(String::as_str)
+        .find(|&word| word != "to")
+        .filter(|&word| matches!(word, "not" | "never" | "cannot") || word.ends_with("n't"))
+}
+
+fn decision_statement(line: &str) -> Option<Vec<String>> {
+    #[derive(Clone, Copy)]
+    enum CueKind {
+        Action,
+        Introduction,
+        NegativeIntroduction,
+    }
+    use CueKind::{Action, Introduction, NegativeIntroduction};
+
+    let cues = [
+        ("decided to", Introduction),
+        ("decided not to", NegativeIntroduction),
+        ("approach is", Introduction),
+        ("we'll go with", Introduction),
+        ("the plan is", Introduction),
+        ("strategy:", Introduction),
+        ("solution:", Introduction),
+        ("chose to", Introduction),
+        ("chose not to", NegativeIntroduction),
+        ("use", Action),
+        ("using", Action),
+        ("switched to", Action),
+        ("refactored to", Action),
+        ("migrated to", Action),
+        ("replaced with", Action),
+    ];
+    let line = line.to_lowercase().replace('’', "'");
+    let (start, cue, kind) = cues
+        .into_iter()
+        .flat_map(|(cue, kind)| {
+            line.match_indices(cue)
+                .map(move |(start, _)| (start, cue, kind))
+        })
+        .filter(|&(start, cue, _)| {
+            let ends_word = |ch: char| !ch.is_alphanumeric() && ch != '_';
+            line[..start].chars().next_back().is_none_or(ends_word)
+                && (cue.ends_with(':')
+                    || line[start + cue.len()..]
+                        .chars()
+                        .next()
+                        .is_none_or(ends_word))
+        })
+        .min_by_key(|&(start, _, _)| start)?;
+    let preceding_words = decision_words(&line[..start]);
+    let negation = preceding_decision_negation(&preceding_words);
+    let (statement_start, negation) = match kind {
+        Action => (start, negation),
+        _ if negation.is_some() => return None,
+        Introduction => (start + cue.len(), None),
+        NegativeIntroduction => (start + cue.len(), Some("not")),
+    };
+    let statement = line[statement_start..].trim_start();
+    let statement = statement.strip_prefix("to ").unwrap_or(statement);
+    let mut words = decision_words(statement);
+    if let Some(rationale) = words.iter().enumerate().position(|(index, word)| {
+        word == "because"
+            || (word == "so" && words.get(index + 1).is_some_and(|next| next == "that"))
+    }) {
+        words.truncate(rationale);
+        while words.last().is_some_and(|word| word == "(") {
+            words.pop();
+        }
+    }
+    if words.is_empty() {
+        return None;
+    }
+    if let Some(negation) = negation {
+        words.insert(0, negation.to_owned());
+    }
+    Some(words)
+}
+
+fn key_decisions(messages: &[Message]) -> impl Iterator<Item = (&str, Vec<String>)> {
+    messages
+        .iter()
+        .filter(|message| matches!(message.role, bamboo_domain::Role::Assistant))
+        .flat_map(|message| message.content.lines())
+        .flat_map(decision_sentences)
+        .filter_map(|sentence| decision_statement(sentence).map(|words| (sentence, words)))
+}
+
+/// Extract key decision snippets from assistant messages.
+pub(super) fn extract_key_decisions(messages: &[Message], limit: usize) -> Vec<String> {
+    key_decisions(messages)
+        .take(limit)
+        .map(|(line, _)| line.chars().take(200).collect())
+        .collect()
 }
 
 /// Build a post-compaction recovery message that preserves critical context
@@ -1432,7 +1661,10 @@ struct SummaryQualityMetrics {
 
 fn validate_summary_quality(summary: &str, messages: &[Message]) -> SummaryQualityMetrics {
     let files = extract_recently_modified_files(messages);
-    let decisions = extract_key_decisions(messages, 10);
+    let decisions: Vec<_> = key_decisions(messages)
+        .take(10)
+        .map(|(_, words)| words)
+        .collect();
 
     let files_mentioned = files
         .iter()
@@ -1444,16 +1676,29 @@ fn validate_summary_quality(summary: &str, messages: &[Message]) -> SummaryQuali
         files_mentioned as f64 / files.len() as f64
     };
 
-    let decisions_mentioned = decisions
-        .iter()
-        .filter(|d| {
-            let check_str: String = d.chars().take(50).collect();
-            summary.contains(&check_str)
-        })
-        .count();
     let decision_coverage = if decisions.is_empty() {
         1.0
     } else {
+        // An intact normalized clause is evidence of a retained choice within a summary sentence.
+        let summary_sentences: Vec<_> = summary
+            .lines()
+            .flat_map(decision_sentences)
+            .map(decision_words)
+            .collect();
+        let decisions_mentioned = decisions
+            .iter()
+            .filter(|decision| {
+                summary_sentences.iter().any(|words| {
+                    words
+                        .windows(decision.len())
+                        .enumerate()
+                        .any(|(start, span)| {
+                            span == decision.as_slice()
+                                && preceding_decision_negation(&words[..start]).is_none()
+                        })
+                })
+            })
+            .count();
         decisions_mentioned as f64 / decisions.len() as f64
     };
 
@@ -1471,7 +1716,10 @@ pub fn apply_compression_plan(session: &mut Session, plan: CompressionPlan) -> u
         .collect();
 
     let mut changed_indexes = Vec::new();
-    for (index, message) in session.messages.iter_mut().enumerate() {
+    let prefix_len = plan
+        .message_summary_prefix_len
+        .unwrap_or(session.messages.len());
+    for (index, message) in session.messages.iter_mut().take(prefix_len).enumerate() {
         if message.compressed || !compressed_ids.contains(message.id.as_str()) {
             continue;
         }
@@ -1495,6 +1743,7 @@ pub fn apply_compression_plan(session: &mut Session, plan: CompressionPlan) -> u
         plan.latency_ms,
     );
     event.kind = plan.kind;
+    event.message_summary_prefix_len = plan.message_summary_prefix_len;
     if let Some(logical_pass_id) = plan.logical_pass_id.as_ref() {
         event.id.clone_from(logical_pass_id);
     }
@@ -2765,6 +3014,195 @@ mod tests {
         let quality = validate_summary_quality("some summary", &[]);
         assert_eq!(quality.file_coverage, 1.0);
         assert_eq!(quality.decision_coverage, 1.0);
+    }
+
+    #[test]
+    fn summary_quality_counts_a_retained_decision_without_its_rationale() {
+        let messages = [
+            Message::assistant(
+                "We decided to use **SQLite WAL** for the local cache because readers must stay available.",
+                None,
+            ),
+            Message::assistant("We chose to write recovery markers to TOML.", None),
+        ];
+        let quality =
+            validate_summary_quality("## Decisions\n- Use SQLite WAL for local cache.", &messages);
+        assert_eq!(quality.decision_coverage, 0.5);
+    }
+
+    #[test]
+    fn summary_quality_does_not_extract_a_decision_from_an_incidental_word_match() {
+        let messages = [Message::assistant(
+            "Readers stay available because the cache has a separate connection.",
+            None,
+        )];
+        let quality = validate_summary_quality("Readers remain available.", &messages);
+        assert_eq!(quality.decision_coverage, 1.0);
+    }
+
+    #[test]
+    fn summary_quality_does_not_credit_an_omitted_or_reversed_decision() {
+        let messages = [Message::assistant(
+            "We decided to use SQLite WAL for the local cache.",
+            None,
+        )];
+        for summary in [
+            "The service keeps reading from the local cache.",
+            "Do not use SQLite WAL for the local cache.",
+        ] {
+            let quality = validate_summary_quality(summary, &messages);
+            assert_eq!(quality.decision_coverage, 0.0, "{summary}");
+        }
+    }
+
+    #[test]
+    fn summary_quality_counts_a_retained_negative_decision() {
+        let messages = [Message::assistant(
+            "We decided not to enable automatic retries.",
+            None,
+        )];
+        assert_eq!(
+            validate_summary_quality("Do not enable automatic retries.", &messages)
+                .decision_coverage,
+            1.0,
+        );
+        assert_eq!(
+            validate_summary_quality("We decided not to enable automatic retries.", &messages)
+                .decision_coverage,
+            1.0,
+        );
+        assert_eq!(
+            validate_summary_quality("Enable automatic retries.", &messages).decision_coverage,
+            0.0,
+        );
+    }
+
+    #[test]
+    fn summary_quality_does_not_require_a_separate_sentence_after_the_decision() {
+        let messages = [Message::assistant(
+            "We decided to use SQLite WAL for the local cache. It was reviewed yesterday.",
+            None,
+        )];
+        assert_eq!(
+            validate_summary_quality("Use SQLite WAL for local cache.", &messages)
+                .decision_coverage,
+            1.0,
+        );
+    }
+
+    #[test]
+    fn summary_quality_distinguishes_reversed_comparisons() {
+        let messages = [Message::assistant(
+            "We decided to use `queue_count >= 5`.",
+            None,
+        )];
+        assert_eq!(
+            validate_summary_quality("Use queue_count>=5.", &messages).decision_coverage,
+            1.0,
+        );
+        assert_eq!(
+            validate_summary_quality("Use queue_count <= 5.", &messages).decision_coverage,
+            0.0,
+        );
+
+        let messages = [Message::assistant("We decided to use `a >= 5`.", None)];
+        assert_eq!(
+            validate_summary_quality("Use a>=5.", &messages).decision_coverage,
+            1.0,
+        );
+        assert_eq!(
+            validate_summary_quality("Use b>=5.", &messages).decision_coverage,
+            0.0,
+        );
+    }
+
+    #[test]
+    fn summary_quality_preserves_unary_negation_in_code() {
+        let messages = [Message::assistant("We decided to use `! ready`.", None)];
+        assert_eq!(
+            validate_summary_quality("Use !ready.", &messages).decision_coverage,
+            1.0
+        );
+        for summary in ["Use ready.", "Use !!ready."] {
+            assert_eq!(
+                validate_summary_quality(summary, &messages).decision_coverage,
+                0.0,
+                "{summary}"
+            );
+        }
+    }
+
+    #[test]
+    fn summary_quality_distinguishes_boolean_operators_and_operands() {
+        let messages = [Message::assistant("We decided to use `a && b`.", None)];
+        assert_eq!(
+            validate_summary_quality("Use a&&b.", &messages).decision_coverage,
+            1.0
+        );
+        for summary in ["Use a || b.", "Use b && b."] {
+            assert_eq!(
+                validate_summary_quality(summary, &messages).decision_coverage,
+                0.0,
+                "{summary}"
+            );
+        }
+    }
+
+    #[test]
+    fn summary_quality_preserves_unquoted_negation_with_whitespace() {
+        for decision in ["We decided to use `! ready`.", "We decided to use ! ready."] {
+            let messages = [Message::assistant(decision, None)];
+            assert_eq!(
+                validate_summary_quality("Use ! ready.", &messages).decision_coverage,
+                1.0,
+                "{decision}"
+            );
+            assert_eq!(
+                validate_summary_quality("Use another condition.", &messages).decision_coverage,
+                0.0,
+                "{decision}"
+            );
+        }
+    }
+
+    #[test]
+    fn summary_quality_distinguishes_boolean_expression_grouping() {
+        let messages = [Message::assistant(
+            "We decided to use `!(a && b)` (because the fallback is slower).",
+            None,
+        )];
+        assert_eq!(
+            validate_summary_quality("Use !(a&&b).", &messages).decision_coverage,
+            1.0
+        );
+        assert_eq!(
+            validate_summary_quality("Use !a && b.", &messages).decision_coverage,
+            0.0
+        );
+    }
+
+    #[test]
+    fn summary_quality_treats_sentence_final_exclamation_as_punctuation() {
+        let messages = [Message::assistant(
+            "We decided to use streaming!! The previous setting was reviewed.",
+            None,
+        )];
+        assert_eq!(
+            validate_summary_quality("Use streaming.", &messages).decision_coverage,
+            1.0
+        );
+    }
+
+    #[test]
+    fn summary_quality_counts_each_decision_in_a_multi_sentence_line() {
+        let messages = [Message::assistant(
+            "We decided to use SQLite WAL. We decided to disable automatic retries.",
+            None,
+        )];
+        assert_eq!(
+            validate_summary_quality("Use SQLite WAL.", &messages).decision_coverage,
+            0.5,
+        );
     }
 
     fn candidate_budget(max_context_tokens: u32, target_percent: u8) -> TokenBudget {

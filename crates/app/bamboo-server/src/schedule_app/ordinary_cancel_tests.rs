@@ -1,11 +1,15 @@
 use super::*;
 use actix_web::{http::StatusCode, test, web, App};
-use bamboo_agent_core::ToolSchema;
+use bamboo_agent_core::tools::{Tool, ToolCtx};
+use bamboo_agent_core::{Session, ToolSchema};
 use bamboo_domain::{OverlapPolicy, ScheduleTrigger};
 use bamboo_llm::{LLMChunk, LLMError, LLMProvider, LLMStream};
 use futures::StreamExt;
 use serde_json::{json, Value};
 use tokio::sync::oneshot;
+
+use crate::app_state::planned_update::{HostUpdatePreparation, HostUpdateReadiness};
+use crate::schedule_app::{ScheduleEntry, ScheduleTasksTool};
 
 struct HeldProvider(mpsc::UnboundedSender<oneshot::Sender<()>>);
 
@@ -31,6 +35,419 @@ impl LLMProvider for HeldProvider {
             first.chain(futures::stream::iter([Ok(LLMChunk::Done)])),
         ))
     }
+}
+
+async fn managed_schedule(
+    directory: &tempfile::TempDir,
+) -> (web::Data<crate::AppState>, ScheduleEntry) {
+    let state = web::Data::new(
+        crate::AppState::new_for_managed_update(directory.path().to_path_buf())
+            .await
+            .unwrap(),
+    );
+    state.wait_for_boot_reconcile_services().await;
+    state.config.write().await.features.provider_model_ref = false;
+    let schedule = state
+        .schedule_store
+        .create_schedule(
+            "Manual schedule during update".into(),
+            ScheduleTrigger::legacy_interval(3600, None),
+            false,
+            ScheduleRunConfig {
+                model: Some("inert-schedule-model".into()),
+                auto_execute: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    (state, schedule)
+}
+
+async fn prepare_managed_update(state: &crate::AppState) -> HostUpdatePreparation {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut preparation = loop {
+            match state.begin_update(true).await {
+                Ok(preparation) => break preparation,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => panic!("could not begin managed update: {error}"),
+            }
+        };
+        while !matches!(
+            preparation.observe().await.unwrap(),
+            HostUpdateReadiness::Ready
+        ) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        preparation
+    })
+    .await
+    .expect("an idle managed Host can prepare for an update")
+}
+
+#[tokio::test]
+async fn managed_update_fixture_waits_for_schedule_admission() {
+    let directory = tempfile::tempdir().unwrap();
+    let (state, _) = managed_schedule(&directory).await;
+    let dispatch = state
+        .schedule_manager
+        .update_admission()
+        .enter()
+        .await
+        .unwrap();
+    let busy = state
+        .begin_update(true)
+        .await
+        .err()
+        .expect("a held Schedule admission prevents preparation");
+    assert_eq!(busy.kind(), std::io::ErrorKind::WouldBlock);
+
+    let mut preparing = Box::pin(prepare_managed_update(&state));
+    assert!(futures::poll!(&mut preparing).is_pending());
+    drop(dispatch);
+    let mut prepared = preparing.await;
+    assert!(matches!(
+        prepared.observe().await.unwrap(),
+        HostUpdateReadiness::Ready
+    ));
+    drop(prepared);
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn run_now_does_not_persist_an_occurrence_after_update_commit() {
+    let directory = tempfile::tempdir().unwrap();
+    let (state, schedule) = managed_schedule(&directory).await;
+    let caller = Session::new("managed-scheduler-caller", "fixture");
+    state.storage.save_session(&caller).await.unwrap();
+    let tool = ScheduleTasksTool::new(
+        state.schedule_store.clone(),
+        state.schedule_manager.clone(),
+        state.session_store.clone(),
+        state.storage.clone(),
+        state.config.clone(),
+        state.project_store.clone(),
+        state.workspace_resolver.clone(),
+    );
+    let before = tokio::fs::read(state.schedule_store.index_path())
+        .await
+        .unwrap();
+    let mut preparation = prepare_managed_update(&state).await;
+    preparation.commit(|_| Ok(())).await.unwrap();
+
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .configure(crate::routes::configure_routes),
+    )
+    .await;
+    let request = test::TestRequest::post()
+        .uri(&format!("/api/v1/schedules/{}/run", schedule.id))
+        .to_request();
+    let response = test::call_service(&app, request).await;
+    let status = response.status();
+    let mut ctx = ToolCtx::none("managed-schedule-run-now");
+    ctx.session_id = Some(caller.id.as_str().into());
+    let tool_error = tool
+        .invoke(
+            json!({"action": "run_now", "schedule_id": schedule.id}),
+            ctx,
+        )
+        .await
+        .err()
+        .expect("the scheduler tool refuses the same update admission");
+    let records = state
+        .schedule_store
+        .list_run_records_for_schedule(&schedule.id)
+        .await;
+    let after = tokio::fs::read(state.schedule_store.index_path())
+        .await
+        .unwrap();
+    let run_statuses: Vec<_> = records.iter().map(|run| run.status).collect();
+    assert!(
+        records.is_empty() && after == before,
+        "Run now returned {status} and left run statuses {run_statuses:?}"
+    );
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let body: Value = test::read_body_json(response).await;
+    assert_eq!(body["error"]["code"], "schedule_admission_paused");
+    assert!(tool_error
+        .to_string()
+        .contains("paused for a managed update"));
+    drop(preparation);
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn pending_manual_run_is_admitted_once_when_update_preparation_aborts() {
+    let directory = tempfile::tempdir().unwrap();
+    let (state, schedule) = managed_schedule(&directory).await;
+    let preparation = prepare_managed_update(&state).await;
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .configure(crate::routes::configure_routes),
+    )
+    .await;
+    let request = test::TestRequest::post()
+        .uri(&format!("/api/v1/schedules/{}/run", schedule.id))
+        .to_request();
+    let mut run_now = Box::pin(test::call_service(&app, request));
+    assert!(futures::poll!(&mut run_now).is_pending());
+    assert!(state
+        .schedule_store
+        .list_run_records_for_schedule(&schedule.id)
+        .await
+        .is_empty());
+    drop(preparation);
+
+    let response = tokio::time::timeout(Duration::from_secs(30), run_now)
+        .await
+        .expect("Run now resumes after update preparation aborts");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = test::read_body_json(response).await;
+    assert_eq!(body["schedule_id"], schedule.id);
+    let run_id = body["run_id"].as_str().unwrap();
+    let record = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let record = state.schedule_store.get_run_record(run_id).await.unwrap();
+            if record.status.is_terminal() {
+                break record;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the normal worker settles the occurrence");
+    assert_eq!(record.status, ScheduleRunStatus::Success, "{record:?}");
+    let session_id = record.session_id.as_deref().unwrap();
+    assert!(state
+        .storage
+        .load_session(session_id)
+        .await
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        state
+            .schedule_store
+            .list_run_records_for_schedule(&schedule.id)
+            .await
+            .len(),
+        1
+    );
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_manual_run_handoff_survives_its_caller_only_after_admission() {
+    let directory = tempfile::tempdir().unwrap();
+    let schedule_store = Arc::new(
+        ScheduleStore::new(directory.path().to_path_buf())
+            .await
+            .unwrap(),
+    );
+    let schedule = schedule_store
+        .create_schedule(
+            "Manual submission ownership".into(),
+            ScheduleTrigger::legacy_interval(3600, None),
+            false,
+            ScheduleRunConfig::default(),
+        )
+        .await
+        .unwrap();
+    let (manager, queue_owner, mut rx) = manual_queue(schedule_store);
+    let submit =
+        || Box::pin(manager.submit_run_now(schedule.id.clone(), schedule.run_config.clone()));
+    let try_update = || {
+        manager
+            .update_admission()
+            .try_hold("dispatch in progress", "already dispatched")
+    };
+    let admission_hold = try_update().unwrap();
+    let mut waiting = submit();
+    assert!(futures::poll!(&mut waiting).is_pending());
+    drop(waiting);
+    assert_eq!(queue_owner.capacity(), 1);
+    drop(admission_hold);
+
+    // This test runs on the current-thread runtime. The first poll acquires
+    // admission, then yields before the owned task can write the claim.
+    let mut admitted = submit();
+    assert!(futures::poll!(&mut admitted).is_pending());
+    let error = try_update().err().expect("the handoff owns admission");
+    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    drop(admitted);
+
+    let job = tokio::time::timeout(Duration::from_secs(30), rx.recv())
+        .await
+        .expect("the owned handoff reaches the worker queue")
+        .unwrap()
+        .job;
+    assert_eq!(job.schedule_id, schedule.id);
+    let reopened = ScheduleStore::new(directory.path().to_path_buf())
+        .await
+        .unwrap();
+    let records = reopened.list_run_records_for_schedule(&schedule.id).await;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].run_id, job.run_id);
+    assert_eq!(records[0].status, ScheduleRunStatus::Queued);
+    assert!(matches!(
+        rx.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+}
+
+fn manual_queue(
+    store: Arc<ScheduleStore>,
+) -> (
+    ScheduleManager,
+    mpsc::Sender<QueuedScheduleRun>,
+    mpsc::Receiver<QueuedScheduleRun>,
+) {
+    let (tx, rx) = mpsc::channel(1);
+    let manager = ScheduleManager {
+        tx: tx.downgrade(),
+        shutdown: Default::default(),
+        schedule_store: store,
+        update_admission: Default::default(),
+        scheduled_workflows: Default::default(),
+        ordinary_run_owners: Default::default(),
+        agent_runners: Default::default(),
+        native_execution: None,
+        guard_progress: Default::default(),
+    };
+    (manager, tx, rx)
+}
+
+#[tokio::test]
+async fn a_lost_scheduled_workflow_handoff_remains_unconfirmed_for_update() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        ScheduleStore::new(directory.path().to_path_buf())
+            .await
+            .unwrap(),
+    );
+    let schedule = store
+        .create_schedule(
+            "Workflow with a lost handoff".into(),
+            ScheduleTrigger::Once {
+                at: Utc::now() + chrono::Duration::hours(1),
+            },
+            false,
+            serde_json::from_value(json!({
+                "auto_execute": true,
+                "workflow_target": {"workflow_id": "fixture", "revision": 1, "args": {}}
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    // A caller may already have persisted its Workflow claim when the worker
+    // closes. This handoff still counts as unconfirmed for a managed update.
+    for host_stopped in [false, true] {
+        let (closed, _sender, worker) = manual_queue(store.clone());
+        let claim = store
+            .create_run_now_if_config(&schedule.id, &schedule.run_config)
+            .await
+            .unwrap()
+            .unwrap();
+        if host_stopped {
+            closed.shutdown.cancel();
+        } else {
+            drop(worker);
+        }
+        assert!(closed.enqueue_run_now(claim.into()).await.is_err());
+        assert_eq!(
+            closed
+                .try_hold_for_planned_update()
+                .err()
+                .expect("a lost preclaimed Workflow must block the planned update")
+                .kind(),
+            std::io::ErrorKind::Unsupported,
+        );
+    }
+
+    let (manager, _queue_owner, mut rx) = manual_queue(store);
+    let run = manager
+        .submit_run_now(schedule.id, schedule.run_config)
+        .await
+        .unwrap()
+        .unwrap();
+    let queued = rx.recv().await.unwrap();
+    assert_eq!(queued.job.run_id, run.run_id);
+    assert_eq!(
+        manager.try_hold_for_planned_update().err().unwrap().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    drop(queued);
+    assert_eq!(
+        manager.try_hold_for_planned_update().err().unwrap().kind(),
+        std::io::ErrorKind::Unsupported
+    );
+}
+
+#[tokio::test]
+async fn closed_worker_queue_discards_only_the_unsubmitted_manual_occurrence() {
+    let directory = tempfile::tempdir().unwrap();
+    let schedule_store = Arc::new(
+        ScheduleStore::new(directory.path().to_path_buf())
+            .await
+            .unwrap(),
+    );
+    let schedule = schedule_store
+        .create_schedule(
+            "Manual queue failure".into(),
+            ScheduleTrigger::legacy_interval(3600, None),
+            false,
+            ScheduleRunConfig::default(),
+        )
+        .await
+        .unwrap();
+    let earlier = schedule_store
+        .create_run_now(&schedule.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let saved_key = "legacy-schedule-key";
+    let index_path = schedule_store.index_path().to_path_buf();
+    drop(schedule_store);
+    let mut index: Value =
+        serde_json::from_slice(&tokio::fs::read(&index_path).await.unwrap()).unwrap();
+    let schedules = index["schedules"].as_object_mut().unwrap();
+    let saved_schedule = schedules.remove(&schedule.id).unwrap();
+    schedules.insert(saved_key.into(), saved_schedule);
+    tokio::fs::write(&index_path, serde_json::to_vec(&index).unwrap())
+        .await
+        .unwrap();
+    let schedule_store = Arc::new(
+        ScheduleStore::new(directory.path().to_path_buf())
+            .await
+            .unwrap(),
+    );
+    let (manager, _queue_owner, rx) = manual_queue(schedule_store);
+    let mut request =
+        Box::pin(manager.submit_run_now(saved_key.into(), schedule.run_config.clone()));
+    assert!(futures::poll!(&mut request).is_pending());
+    drop(rx);
+    assert!(matches!(
+        request.await,
+        Err(ScheduleSubmissionError::QueueClosed)
+    ));
+    assert!(manager
+        .update_admission()
+        .try_hold("dispatch in progress", "already dispatched")
+        .is_ok());
+    let reopened = ScheduleStore::new(directory.path().to_path_buf())
+        .await
+        .unwrap();
+    let records = reopened.list_run_records_for_schedule(&schedule.id).await;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].run_id, earlier.run_id);
+    assert_eq!(records[0].status, ScheduleRunStatus::Queued);
+    let current = reopened.get_schedule(saved_key).await.unwrap();
+    assert_eq!(current.state, schedule.state);
 }
 
 #[tokio::test]
@@ -105,6 +522,10 @@ async fn cancelling_a_live_occurrence_preserves_other_runs_and_the_schedule() {
             .request_ordinary_run_cancel(&schedule.id, &cancelled, &peer_session)
             .await
     );
+    let mut cancelled_events = state
+        .get_session_event_sender(&cancelled_session)
+        .await
+        .subscribe();
     let cancel_request = |run_id: &str| {
         test::TestRequest::post()
             .uri(&format!(
@@ -157,6 +578,40 @@ async fn cancelling_a_live_occurrence_preserves_other_runs_and_the_schedule() {
         cancelled_record.session_id.as_deref(),
         Some(cancelled_session.as_str())
     );
+    let persisted = state
+        .persistence
+        .storage()
+        .load_session(&cancelled_session)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(persisted.last_run_status().as_deref(), Some("cancelled"));
+    let mut terminal_events = Vec::new();
+    let mut failed_notice = false;
+    while let Ok(event) = cancelled_events.try_recv() {
+        match event {
+            AgentEvent::Cancelled { .. } => terminal_events.push("cancelled"),
+            AgentEvent::Error { message }
+                if message == bamboo_agent_core::agent::events::USER_CANCELLATION_MESSAGE =>
+            {
+                terminal_events.push("native cancellation");
+            }
+            AgentEvent::Error { .. } => terminal_events.push("error"),
+            AgentEvent::Complete { .. } => terminal_events.push("complete"),
+            AgentEvent::Notification { category, .. } => failed_notice |= category == "run_failed",
+            _ => {}
+        }
+    }
+    let text = persisted.messages.last().unwrap().content.as_str();
+    assert_eq!(
+        (text, terminal_events.as_slice(), failed_notice),
+        (
+            "Scheduled run cancelled.",
+            ["native cancellation"].as_slice(),
+            false
+        ),
+        "the stopped occurrence's persisted transcript and events agree with its schedule record"
+    );
     let peer_record = state.schedule_store.get_run_record(&peer).await.unwrap();
     assert_eq!(peer_record.status, ScheduleRunStatus::Success);
     let raced = state.schedule_store.get_run_record(&racing).await.unwrap();
@@ -195,6 +650,12 @@ async fn cancelling_a_live_occurrence_preserves_other_runs_and_the_schedule() {
 
 #[tokio::test]
 async fn old_occurrence_cancellation_never_signals_a_replacement_generation() {
+    let directory = tempfile::tempdir().unwrap();
+    let schedule_store = Arc::new(
+        ScheduleStore::new(directory.path().to_path_buf())
+            .await
+            .unwrap(),
+    );
     let job = ScheduleRunJob {
         run_id: "occurrence".into(),
         schedule_id: "schedule".into(),
@@ -213,13 +674,17 @@ async fn old_occurrence_cancellation_never_signals_a_replacement_generation() {
             OrdinaryRunRegistration::new(&owner_table, &job, "same-session", &runner.run_id)
                 .unwrap();
         let manager = ScheduleManager {
-            tx,
+            tx: tx.downgrade(),
+            shutdown: Default::default(),
+            schedule_store: schedule_store.clone(),
             update_admission: Default::default(),
+            scheduled_workflows: Default::default(),
             ordinary_run_owners: owner_table,
             agent_runners: Arc::new(RwLock::new(HashMap::from([(
                 "same-session".into(),
                 runner,
             )]))),
+            native_execution: None,
             guard_progress: Default::default(),
         };
         if acknowledged {

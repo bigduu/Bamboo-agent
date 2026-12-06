@@ -8,6 +8,8 @@ use std::path::Path;
 use super::read_tracker::{BaselineAdvance, ReadState};
 use super::{content_diagnostics, file_change, read_tracker};
 
+mod whitespace;
+
 const MAX_PATCH_BYTES: usize = 256 * 1024;
 const MAX_PATCH_BLOCKS: usize = 128;
 const MAX_PATCH_BLOCK_BYTES: usize = 64 * 1024;
@@ -434,18 +436,26 @@ impl EditTool {
         let blocks = Self::parse_patch_blocks(patch)?;
         let mut updated = content.to_string();
         let mut replacements = 0usize;
+        let mut remaining_whitespace_work = whitespace::MAX_SCAN_WORK;
 
         for (idx, (old_block, new_block)) in blocks.iter().enumerate() {
             let candidates = Self::collect_candidates(&updated, old_block, new_block);
 
-            if candidates.is_empty() {
-                return Err(ToolError::Execution(format!(
-                    "Patch block {} SEARCH content not found in target file",
-                    idx + 1
-                )));
-            }
-
-            let chosen = if candidates.len() == 1 {
+            let chosen = if candidates.is_empty() {
+                whitespace::find_unique(
+                    &updated,
+                    old_block,
+                    new_block,
+                    idx + 1,
+                    &mut remaining_whitespace_work,
+                )?
+                .ok_or_else(|| {
+                    ToolError::Execution(format!(
+                        "Patch block {} SEARCH content not found in target file",
+                        idx + 1
+                    ))
+                })?
+            } else if candidates.len() == 1 {
                 candidates[0].clone()
             } else if let Some(line) = line_number {
                 match Self::choose_candidate_with_line_hint(&candidates, line) {
@@ -532,12 +542,12 @@ impl Tool for EditTool {
                 },
                 "patch": {
                     "type": "string",
-                    "description": "Patch mode: one or more blocks using <<<<<<< SEARCH / ======= / >>>>>>> REPLACE. Preferred mode. Do not combine with non-empty old_string/new_string or replace_all=true."
+                    "description": "Preferred mode. Supply one or more blocks using <<<<<<< SEARCH / ======= / >>>>>>> REPLACE. Exact matches take precedence. A bounded, unique whole-line match can tolerate uniform indentation and trailing whitespace differences. Do not combine with non-empty old_string/new_string or replace_all=true."
                 },
                 "line_number": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "Optional 1-based line hint to disambiguate duplicate matches"
+                    "description": "Optional 1-based line hint to disambiguate duplicate exact matches"
                 }
             },
             "required": ["file_path"],
@@ -565,11 +575,7 @@ impl Tool for EditTool {
         let validated_read = if let Some(session_id) = session_id.as_deref() {
             match read_tracker::read_if_fresh(session_id, file_path).await {
                 Ok(validated) => Some(validated),
-                Err(ReadState::Unread) => {
-                    return Err(ToolError::Execution(
-                        "Edit requires reading the target file first via Read".to_string(),
-                    ));
-                }
+                Err(ReadState::Unread) => return Err(read_tracker::missing_snapshot_error()),
                 Err(ReadState::Stale) => {
                     return Err(ToolError::Execution(
                         "Target file changed after last Read; call Read again before Edit"
@@ -734,6 +740,10 @@ mod tests {
             ToolOutcome::Completed(r) => Ok(r),
             _ => panic!("expected Completed"),
         }
+    }
+
+    fn patch_block(search: &str, replacement: &str) -> String {
+        format!("<<<<<<< SEARCH\n{search}\n=======\n{replacement}\n>>>>>>> REPLACE")
     }
 
     #[tokio::test]
@@ -1320,6 +1330,436 @@ mod tests {
 
         let updated = tokio::fs::read_to_string(file.path()).await.unwrap();
         assert_eq!(updated, "fn b() {\r\n    let v = 2;\r\n}\r\n");
+    }
+
+    #[tokio::test]
+    async fn edit_patch_mode_preserves_indentation_after_whitespace_drift() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let original = "mod tasks {\r\n    if ready {\r\n        run();\r\n    }\r\n}\r\n";
+        let expected = "mod tasks {\r\n    if ready {\r\n        advance();\r\n    }\r\n}\r\n";
+        tokio::fs::write(file.path(), original).await.unwrap();
+
+        let session = "edit_patch_whitespace_drift";
+        ReadTool::new()
+            .invoke(json!({"file_path": file.path()}), ctx(session))
+            .await
+            .unwrap();
+        let outcome = EditTool::new()
+            .invoke(
+                json!({
+                    "file_path": file.path(),
+                    "patch": "<<<<<<< SEARCH\nif ready {\n    run();\n}\n=======\nif ready {\n    advance();\n}\n>>>>>>> REPLACE"
+                }),
+                ctx(session),
+            )
+            .await
+            .expect("a uniquely shifted SEARCH block should apply");
+        let ToolOutcome::Completed(result) = outcome else {
+            panic!("expected Completed");
+        };
+
+        assert!(result.success);
+        assert_eq!(
+            tokio::fs::read_to_string(file.path()).await.unwrap(),
+            expected
+        );
+        let payload: serde_json::Value = serde_json::from_str(&result.result).unwrap();
+        assert_eq!(payload["touched_lines"], json!(2));
+    }
+
+    #[tokio::test]
+    async fn edit_patch_mode_ignores_trailing_whitespace_on_complete_lines() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let original = "    start(); \n    café();\t\n    finish();\n";
+        tokio::fs::write(file.path(), original).await.unwrap();
+
+        let result = run(
+            &EditTool::new(),
+            json!({
+                "file_path": file.path(),
+                "patch": patch_block("    start();\n    café();", "    start();\n    terminé();")
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert!(result.success);
+        assert_eq!(
+            tokio::fs::read_to_string(file.path()).await.unwrap(),
+            "    start();\n    terminé();\n    finish();\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_patch_mode_prefers_exact_match_over_whitespace_candidates() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let original = "if ready {\n    run();\n}\n\n    if ready { \n        run();\n    }\n";
+        tokio::fs::write(file.path(), original).await.unwrap();
+
+        let result = run(
+            &EditTool::new(),
+            json!({
+                "file_path": file.path(),
+                "patch": patch_block("if ready {\n    run();\n}", "if ready {\n    advance();\n}")
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert!(result.success);
+        assert_eq!(
+            tokio::fs::read_to_string(file.path()).await.unwrap(),
+            original.replacen("run();", "advance();", 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_patch_mode_rejects_duplicate_whitespace_matches_even_with_a_line_hint() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let original =
+            "    if ready {\n        run();\n    }\n\n  if ready { \n      run();\n  }\n";
+        tokio::fs::write(file.path(), original).await.unwrap();
+
+        let result = run(
+            &EditTool::new(),
+            json!({
+                "file_path": file.path(),
+                "line_number": 1,
+                "patch": patch_block("if ready {\n    run();\n}", "if ready {\n    advance();\n}")
+            }),
+        )
+        .await;
+
+        assert!(matches!(result, Err(ToolError::Execution(message))
+            if message.contains("multiple whitespace matches at lines 1 and 5")));
+        assert_eq!(
+            tokio::fs::read_to_string(file.path()).await.unwrap(),
+            original
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_patch_mode_preserves_content_and_relative_indentation_in_matching() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let search = "if ready {\n    record(\"a b\");\n}";
+        for original in [
+            "    if ready {\n        record(\"a  b\");\n    }\n",
+            "    if ready {\n        archive(\"a b\");\n    }\n",
+            "    if ready {\n            record(\"a b\");\n    }\n",
+            "    prefix if ready {\n           record(\"a b\");\n    }\n",
+        ] {
+            tokio::fs::write(file.path(), original).await.unwrap();
+            let result = run(
+                &EditTool::new(),
+                json!({
+                    "file_path": file.path(),
+                    "patch": patch_block(search, "updated();")
+                }),
+            )
+            .await;
+            assert!(matches!(result, Err(ToolError::Execution(message))
+                if message.contains("SEARCH content not found")));
+            assert_eq!(
+                tokio::fs::read_to_string(file.path()).await.unwrap(),
+                original
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn edit_patch_mode_bounds_whitespace_matching_and_still_accepts_exact_text() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let original = format!(
+            "    push();\n    flush();\n{}",
+            "x".repeat(whitespace::MAX_FILE_BYTES)
+        );
+        tokio::fs::write(file.path(), &original).await.unwrap();
+
+        let tool = EditTool::new();
+        let normalized = run(
+            &tool,
+            json!({
+                "file_path": file.path(),
+                "patch": patch_block("push();\nflush();", "append();\nflush();")
+            }),
+        )
+        .await;
+        assert!(matches!(normalized, Err(ToolError::Execution(message))
+            if message.contains("exceeds whitespace matching limits")));
+        assert_eq!(
+            tokio::fs::read_to_string(file.path()).await.unwrap(),
+            original
+        );
+
+        let exact = run(
+            &tool,
+            json!({
+                "file_path": file.path(),
+                "patch": patch_block("    push();\n    flush();", "    append();\n    flush();")
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(exact.success);
+        assert_eq!(
+            tokio::fs::read_to_string(file.path()).await.unwrap(),
+            original.replacen("push();", "append();", 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_patch_mode_limits_expansion_from_whitespace_alignment() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let original = format!("{}run();\n", " ".repeat(whitespace::MAX_FILE_BYTES * 3 / 4));
+        tokio::fs::write(file.path(), &original).await.unwrap();
+
+        let result = run(
+            &EditTool::new(),
+            json!({
+                "file_path": file.path(),
+                "patch": patch_block("run(); ", "advance();\ncheck();")
+            }),
+        )
+        .await;
+
+        assert!(matches!(result, Err(ToolError::Execution(message))
+            if message.contains("REPLACE exceeds the whitespace matching output limit")));
+        assert_eq!(
+            tokio::fs::read_to_string(file.path()).await.unwrap(),
+            original
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_patch_mode_keeps_the_file_when_a_later_block_fails() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let original = "    push();\n    flush();\n    finish();\n";
+        tokio::fs::write(file.path(), original).await.unwrap();
+
+        let first = patch_block("push();\nflush();", "append();\nflush();");
+        let second = patch_block("different();\nfinish();", "done();");
+        let result = run(
+            &EditTool::new(),
+            json!({
+                "file_path": file.path(),
+                "patch": format!("{first}\n{second}")
+            }),
+        )
+        .await;
+
+        assert!(matches!(result, Err(ToolError::Execution(message))
+            if message.contains("Patch block 2 SEARCH content not found")));
+        assert_eq!(
+            tokio::fs::read_to_string(file.path()).await.unwrap(),
+            original
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_legacy_mode_requires_exact_whitespace() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let original = "    push();\n    flush();\n";
+        tokio::fs::write(file.path(), original).await.unwrap();
+        let result = run(
+            &EditTool::new(),
+            json!({
+                "file_path": file.path(),
+                "old_string": "push();\nflush();",
+                "new_string": "append();\nflush();"
+            }),
+        )
+        .await;
+
+        assert!(matches!(result, Err(ToolError::Execution(message))
+            if message.contains("old_string not found")));
+        assert_eq!(
+            tokio::fs::read_to_string(file.path()).await.unwrap(),
+            original
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_whitespace_preserves_an_explicit_trailing_search_terminator() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        for (original, expected) in [
+            (
+                "header\n    begin();\n    remove();\nfooter\n",
+                "header\nfooter\n",
+            ),
+            ("header\r\n    begin();\r\n    remove();\r\n", "header\r\n"),
+            (
+                "header\n    begin();\n    remove();\n\nfooter\n",
+                "header\n\nfooter\n",
+            ),
+        ] {
+            tokio::fs::write(file.path(), original).await.unwrap();
+            let result = run(
+                &EditTool::new(),
+                json!({
+                    "file_path": file.path(),
+                    "patch": patch_block("begin();\nremove();\n", "")
+                }),
+            )
+            .await
+            .unwrap();
+
+            assert!(result.success);
+            assert_eq!(
+                tokio::fs::read_to_string(file.path()).await.unwrap(),
+                expected
+            );
+        }
+
+        let without_ending = "header\n    begin();\n    remove();";
+        tokio::fs::write(file.path(), without_ending).await.unwrap();
+        let result = run(
+            &EditTool::new(),
+            json!({
+                "file_path": file.path(),
+                "patch": patch_block("begin();\nremove();\n", "")
+            }),
+        )
+        .await;
+        assert!(matches!(result, Err(ToolError::Execution(message))
+            if message.contains("SEARCH content not found")));
+        assert_eq!(
+            tokio::fs::read_to_string(file.path()).await.unwrap(),
+            without_ending
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_whitespace_rebases_an_outdent_relative_to_the_matched_block() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let original = "root:\n  child:\n    key: old\n    sibling: stay\n";
+        tokio::fs::write(file.path(), original).await.unwrap();
+
+        let result = run(
+            &EditTool::new(),
+            json!({
+                "file_path": file.path(),
+                "patch": patch_block(
+                    "  key: old\n  sibling: stay",
+                    "  key: new\n  sibling: stay\nnew_parent_sibling: value"
+                )
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert!(result.success);
+        assert_eq!(
+            tokio::fs::read_to_string(file.path()).await.unwrap(),
+            "root:\n  child:\n    key: new\n    sibling: stay\n  new_parent_sibling: value\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_whitespace_requires_exact_search_for_an_incompatible_outdent() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let original = "root:\n  child:\n    key: old\n    sibling: stay\n";
+        tokio::fs::write(file.path(), original).await.unwrap();
+
+        let result = run(
+            &EditTool::new(),
+            json!({
+                "file_path": file.path(),
+                "patch": patch_block(
+                    "\tkey: old\n\tsibling: stay",
+                    "\tkey: new\n\tsibling: stay\nnew_parent_sibling: value"
+                )
+            }),
+        )
+        .await;
+
+        assert!(matches!(result, Err(ToolError::Execution(message))
+            if message.contains("REPLACE indentation could not be aligned")));
+        assert_eq!(
+            tokio::fs::read_to_string(file.path()).await.unwrap(),
+            original
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_whitespace_preserves_the_original_mixed_line_endings() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let original = "    first();\r\n    second();\n    third();\r\n";
+        tokio::fs::write(file.path(), original).await.unwrap();
+        let text = "first();\nsecond();\nthird();";
+
+        let result = run(
+            &EditTool::new(),
+            json!({
+                "file_path": file.path(),
+                "patch": patch_block(text, text)
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert!(result.success);
+        assert_eq!(
+            tokio::fs::read_to_string(file.path()).await.unwrap(),
+            original
+        );
+        let payload: serde_json::Value = serde_json::from_str(&result.result).unwrap();
+        assert_eq!(payload["touched_lines"], json!(0));
+    }
+
+    #[tokio::test]
+    async fn edit_whitespace_preserves_mixed_line_endings_after_an_insertion() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let original = "    first();\r\n    second();\n    third();\r\n    fourth();\n";
+        tokio::fs::write(file.path(), original).await.unwrap();
+        let search = "first();\nsecond();\nthird();\nfourth();";
+
+        let result = run(
+            &EditTool::new(),
+            json!({
+                "file_path": file.path(),
+                "patch": patch_block(search, &format!("insert();\n{search}"))
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert!(result.success);
+        assert_eq!(
+            tokio::fs::read_to_string(file.path()).await.unwrap(),
+            format!("    insert();\r\n{original}")
+        );
+        let payload: serde_json::Value = serde_json::from_str(&result.result).unwrap();
+        assert_eq!(payload["touched_lines"], json!(1));
+    }
+
+    #[tokio::test]
+    async fn edit_whitespace_preserves_the_remaining_last_lines_ending_after_a_deletion() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let remaining = "    first();\r\n    second();\n    third();\r\n";
+        tokio::fs::write(file.path(), format!("{remaining}    fourth();\nfooter\n"))
+            .await
+            .unwrap();
+
+        let result = run(
+            &EditTool::new(),
+            json!({
+                "file_path": file.path(),
+                "patch": patch_block(
+                    "first();\nsecond();\nthird();\nfourth();",
+                    "first();\nsecond();\nthird();"
+                )
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert!(result.success);
+        assert_eq!(
+            tokio::fs::read_to_string(file.path()).await.unwrap(),
+            format!("{remaining}footer\n")
+        );
+        let payload: serde_json::Value = serde_json::from_str(&result.result).unwrap();
+        assert_eq!(payload["touched_lines"], json!(1));
     }
 
     #[tokio::test]

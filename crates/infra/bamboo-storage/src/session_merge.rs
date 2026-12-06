@@ -263,6 +263,34 @@ fn changes_permission_receipt(
         || (saved_claim != proposed_claim && !confirms_pending)
 }
 
+pub(crate) fn apply_authoritative_permission_posture(
+    latest: &mut Session,
+    seed: &PermissionAuditSeed,
+    mutate: impl FnOnce(&mut Session) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let previous_mode = latest
+        .agent_runtime_state
+        .as_ref()
+        .map(|state| state.effective_permission_mode())
+        .unwrap_or_default();
+    let previous_resolution = PermissionAuditSnapshot::from_metadata(&latest.metadata)
+        .map(|snapshot| snapshot.resolution);
+    mutate(latest)?;
+    latest
+        .agent_runtime_state
+        .get_or_insert_with(bamboo_domain::AgentRuntimeState::default)
+        .set_permission_mode(seed.resolution.requested);
+    let mode_changed = previous_mode != seed.resolution.requested;
+    let posture_changed = previous_resolution != Some(seed.resolution);
+    let transitioned_at = posture_changed.then(|| chrono::Utc::now().to_rfc3339());
+    bamboo_domain::record_permission_audit(&mut latest.metadata, seed, transitioned_at.as_deref())
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()))?;
+    if mode_changed {
+        latest.metadata_version = latest.metadata_version.saturating_add(1);
+    }
+    Ok(())
+}
+
 /// Sidecar-only reads need Main only when the response's sidecar could be ahead.
 pub(crate) fn has_uncommitted_response_marker(side: &Session) -> bool {
     side.pending_question.is_none()
@@ -1993,8 +2021,58 @@ impl LockedSessionStore {
         check_terminal: bool,
         publish: bamboo_domain::RootActorRuntimePublisher,
     ) -> std::io::Result<(Session, usize)> {
+        self.register_child_wait_with_delivery(
+            expected,
+            batch,
+            policy,
+            check_terminal,
+            None,
+            publish,
+        )
+        .await
+    }
+
+    pub async fn register_child_delivery_wait_and_publish(
+        &self,
+        parent: &Session,
+        child_id: &str,
+        attempt: &bamboo_domain::ChildDeliveryWaitAttempt,
+        publish: bamboo_domain::RootActorRuntimePublisher,
+    ) -> std::io::Result<()> {
+        let batch = [(child_id.to_owned(), Some(attempt.tool_call_id.clone()))];
+        self.register_child_wait_with_delivery(
+            parent,
+            &batch,
+            bamboo_domain::ChildWaitPolicy::All,
+            false,
+            Some((child_id, attempt)),
+            publish,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn register_child_wait_with_delivery(
+        &self,
+        expected: &Session,
+        batch: &[(String, Option<String>)],
+        policy: bamboo_domain::ChildWaitPolicy,
+        check_terminal: bool,
+        delivery: Option<(&str, &bamboo_domain::ChildDeliveryWaitAttempt)>,
+        publish: bamboo_domain::RootActorRuntimePublisher,
+    ) -> std::io::Result<(Session, usize)> {
         let _guard = self.acquire_lock(&expected.id).await;
         if self.storage.supports_atomic_child_wait_control_plane() {
+            if let Some((child_id, attempt)) =
+                delivery.filter(|_| self.storage.supports_atomic_child_delivery_wait())
+            {
+                return self
+                    .storage
+                    .register_child_delivery_wait_control_plane(
+                        expected, child_id, attempt, publish,
+                    )
+                    .await;
+            }
             return self
                 .storage
                 .register_child_wait_control_plane(expected, batch, policy, check_terminal, publish)
@@ -2016,6 +2094,14 @@ impl LockedSessionStore {
                 )
             })?;
         validate_incarnation(expected, &latest)?;
+        if let Some((child_id, attempt)) = delivery {
+            let child = self.storage.load_runtime_control_plane(child_id).await?;
+            crate::v2::child_wait_control_plane::validate_delivery_child(
+                &latest,
+                child.as_ref(),
+                attempt,
+            )?;
+        }
         let mut pending = Vec::new();
         let mut satisfied = false;
         for entry in batch {
@@ -2041,11 +2127,78 @@ impl LockedSessionStore {
             return Ok((latest, 0));
         }
         let count = pending.len();
-        register_pending(&mut latest, pending, policy)?;
+        register_pending(
+            &mut latest,
+            pending,
+            policy,
+            check_terminal,
+            delivery.map(|(_, attempt)| attempt),
+        )?;
         self.save_runtime_state_rebasing_task_conflicts(&mut latest)
             .await?;
         publish(&latest);
         Ok((latest, count))
+    }
+
+    /// Settle only the interest of this Child Inbox delivery. Re-read and retry
+    /// when another writer changes the wait under the same physical Session lock.
+    pub async fn settle_child_delivery_wait(
+        &self,
+        origin: &Session,
+        child_id: &str,
+        attempt: &bamboo_domain::ChildDeliveryWaitAttempt,
+        update: bamboo_domain::ChildDeliveryWaitUpdate,
+        publish: bamboo_domain::RootActorRuntimePublisher,
+    ) -> std::io::Result<bamboo_domain::ChildDeliveryWaitOutcome> {
+        use crate::v2::child_wait_control_plane::{runtime, validate_incarnation, write_runtime};
+        loop {
+            let expected = self
+                .storage
+                .load_runtime_control_plane(&origin.id)
+                .await?
+                .ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::NotFound, "parent Session disappeared")
+                })?;
+            validate_incarnation(origin, &expected)?;
+            if self.storage.supports_atomic_child_wait_control_plane()
+                && !self.storage.supports_atomic_child_delivery_wait()
+            {
+                let waiting = runtime(&expected)
+                    .waiting_for_children
+                    .is_some_and(|wait| wait.child_session_ids.iter().any(|id| id == child_id));
+                return Ok(bamboo_domain::ChildDeliveryWaitOutcome::for_untracked_wait(
+                    waiting, update,
+                ));
+            }
+            let mut candidate = expected.clone();
+            let mut state = runtime(&candidate);
+            let mut outcome = bamboo_domain::ChildDeliveryWaitOutcome::NoWait;
+            if let Some(wait) = state.waiting_for_children.as_mut() {
+                outcome = wait.update_delivery(child_id, attempt, update);
+                if wait.child_session_ids.is_empty() {
+                    state.waiting_for_children = None;
+                    if candidate
+                        .metadata
+                        .get("runtime.suspend_reason")
+                        .is_some_and(|v| v == "waiting_for_children")
+                    {
+                        candidate.metadata.remove("runtime.suspend_reason");
+                    }
+                }
+                write_runtime(&mut candidate, state)?;
+            }
+            if self
+                .compare_exchange_child_wait_and_publish(
+                    &expected,
+                    &mut candidate,
+                    true,
+                    publish.clone(),
+                )
+                .await?
+            {
+                return Ok(outcome);
+            }
+        }
     }
 
     pub async fn compare_exchange_child_wait_and_publish(
@@ -3002,30 +3155,10 @@ impl LockedSessionStore {
         let Some(mut latest) = self.storage.load_session(session_id).await? else {
             return Ok(None);
         };
-        let previous_mode = latest
-            .agent_runtime_state
-            .as_ref()
-            .map(|state| state.effective_permission_mode())
-            .unwrap_or_default();
-        let previous_resolution = PermissionAuditSnapshot::from_metadata(&latest.metadata)
-            .map(|snapshot| snapshot.resolution);
-        mutate(&mut latest);
-        latest
-            .agent_runtime_state
-            .get_or_insert_with(bamboo_domain::AgentRuntimeState::default)
-            .set_permission_mode(seed.resolution.requested);
-        let mode_changed = previous_mode != seed.resolution.requested;
-        let posture_changed = previous_resolution != Some(seed.resolution);
-        let transitioned_at = posture_changed.then(|| chrono::Utc::now().to_rfc3339());
-        bamboo_domain::record_permission_audit(
-            &mut latest.metadata,
-            seed,
-            transitioned_at.as_deref(),
-        )
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()))?;
-        if mode_changed {
-            latest.metadata_version = latest.metadata_version.saturating_add(1);
-        }
+        apply_authoritative_permission_posture(&mut latest, seed, |latest| {
+            mutate(latest);
+            Ok(())
+        })?;
         self.save_session_rebasing_task_conflicts(&mut latest)
             .await?;
         publish(&latest);
@@ -4184,8 +4317,11 @@ fn validate_staged_message_summary_transition(
             "message-summary checkpoint has an invalid archive event",
         ));
     }
-    let archive_ids =
-        bamboo_domain::message_summary_archive_message_ids(expected).map_err(|error| {
+    let prefix_len = event
+        .message_summary_prefix_len
+        .unwrap_or(expected.messages.len());
+    let archive_ids = bamboo_domain::message_summary_archive_prefix_ids(expected, prefix_len)
+        .map_err(|error| {
             invalid_retrieval_window_checkpoint(format!(
                 "message-summary checkpoint blocked: {error}"
             ))
@@ -4410,6 +4546,7 @@ fn apply_authoritative_metadata(session: &mut Session, latest: &Session) {
     // Paced registration has its own compare-and-set under the physical writer
     // and never advances the title / Project metadata revision.
     preserve_paced_loop(session, Some(latest));
+    session.adopt_model_selection(latest);
     if session.host_run_id().is_some() && session.host_run_id() == latest.host_run_id() {
         let key = "runtime.host_prior_activation_fence";
         match latest.metadata.get(key) {
@@ -7963,7 +8100,12 @@ mod tests {
         incomplete.messages[3].tool_call_id = Some("orphan-result".into());
         let mut staged = valid.clone();
         staged.messages[3].tool_call_id = Some("orphan-result".into());
-        assert!(validate_staged_message_summary_transition(&incomplete, &staged).is_err());
+        assert!(
+            validate_staged_message_summary_transition(&expected, &staged).is_err(),
+            "archival must not change the result's original call ID"
+        );
+        validate_staged_message_summary_transition(&incomplete, &staged)
+            .expect("the existing unmatched result and superseded call can both be archived");
         let mut protected = expected.clone();
         protected.messages[3].never_compress = true;
         let mut staged = valid;
@@ -7983,6 +8125,63 @@ mod tests {
                 validation.expect("the complete pinned batch can stay active");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn message_summary_checkpoint_commits_a_prefix_with_a_new_complete_tool_batch() {
+        use bamboo_domain::Message;
+
+        let (_temp, storage) = make_storage().await;
+        let store = LockedSessionStore::new(storage.clone());
+        let (mut expected, mut staged) = message_summary_fixture("message-summary-prefix");
+        let prefix_len = expected.messages.len();
+        let mut call = expected.messages[2].tool_calls.as_ref().unwrap()[0].clone();
+        call.id = "suffix-tool-call".into();
+        let suffix = [
+            Message::user("New user message after taking the checkpoint"),
+            Message::assistant("New assistant tool call", Some(vec![call])),
+            Message::tool_result("suffix-tool-call", "New tool output to keep verbatim"),
+        ];
+        expected.messages.extend(suffix.clone());
+        staged.messages.extend(suffix.clone());
+        staged.compression_events[0].message_summary_prefix_len = Some(prefix_len);
+
+        let mut split_batch = staged.clone();
+        split_batch.compression_events[0].message_summary_prefix_len = Some(3);
+        assert!(validate_staged_message_summary_transition(&expected, &split_batch).is_err());
+        let mut archived_suffix = staged.clone();
+        archived_suffix.messages[prefix_len].compressed = true;
+        archived_suffix.messages[prefix_len].compressed_by_event_id =
+            Some(staged.compression_events[0].id.clone());
+        assert!(validate_staged_message_summary_transition(&expected, &archived_suffix).is_err());
+        let mut rewritten_suffix = staged.clone();
+        rewritten_suffix
+            .messages
+            .last_mut()
+            .unwrap()
+            .content
+            .clear();
+        assert!(validate_staged_message_summary_transition(&expected, &rewritten_suffix).is_err());
+
+        storage.save_session(&expected).await.unwrap();
+        assert_eq!(
+            store
+                .checkpoint_retrieval_window_and_publish(&expected, &mut staged, |_| {})
+                .await
+                .unwrap(),
+            RetrievalWindowCheckpointOutcome::Committed
+        );
+        let saved = storage.load_session(&expected.id).await.unwrap().unwrap();
+        assert_eq!(
+            saved.compression_events[0].message_summary_prefix_len,
+            Some(prefix_len)
+        );
+        assert_eq!(saved.compression_events[0].messages_compressed, 4);
+        assert!(!saved.messages[prefix_len - 1].compressed);
+        assert_eq!(
+            serde_json::to_value(&saved.messages[prefix_len..]).unwrap(),
+            serde_json::to_value(suffix).unwrap()
+        );
     }
 
     #[tokio::test]

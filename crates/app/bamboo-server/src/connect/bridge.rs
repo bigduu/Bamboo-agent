@@ -1908,6 +1908,9 @@ mod tests {
 
     #[tokio::test]
     async fn routing_contract_connect_dispatches_chat_role_pair_and_rejects_invalid_updates() {
+        // The fixture uses real Root creation, durable execution and rendering.
+        // Allow the filesystem barriers before the synthetic provider can reply.
+        let settle_timeout = Duration::from_secs(15);
         let (_dir, state, providers) = crate::model_routing_test_support::state().await;
         let ctx = ConnectContext {
             agent: state.agent.clone(),
@@ -1936,7 +1939,7 @@ mod tests {
         .reply_ctx;
         let platform_trait: Arc<dyn Platform> = platform.clone();
         tokio::time::timeout(
-            Duration::from_secs(5),
+            settle_timeout,
             bridge.run_prompt(
                 "fake:routing-chat:routing-user",
                 platform_trait.clone(),
@@ -2001,7 +2004,7 @@ mod tests {
             bamboo_domain::ProviderModelRef::new("fast-c", "cheap-model")
                 .with_reasoning_effort(bamboo_domain::ReasoningEffort::High);
         tokio::time::timeout(
-            Duration::from_secs(5),
+            settle_timeout,
             bridge.run_prompt(key, platform_trait.clone(), &reply, "Synthetic follow-up"),
         )
         .await
@@ -2037,7 +2040,7 @@ mod tests {
         state.config.write().await.defaults.as_mut().unwrap().chat =
             bamboo_domain::ProviderModelRef::new("unknown-account", "unadmitted-chat");
         tokio::time::timeout(
-            Duration::from_secs(5),
+            settle_timeout,
             bridge.run_prompt(
                 "fake:routing-chat:routing-user",
                 platform_trait,

@@ -6,7 +6,7 @@ fn gemini_body() -> Value {
     json!({"contents":[]})
 }
 async fn gemini_state(home: &Path, provider: Arc<dyn LLMProvider>) -> web::Data<AppState> {
-    let mut config = bamboo_llm::Config::from_data_dir(Some(home.into()));
+    let mut config = foreground_model_config(home);
     config.provider = "anthropic".into();
     config.providers_mut().anthropic = Some(bamboo_config::AnthropicConfig {
         model: Some("test-model".into()),
@@ -156,7 +156,7 @@ async fn gemini_activation_real_skills_eof_then_action_uses_server_owned_provide
     let id = "gemini-skills";
     seed(&state, id).await;
     let sibling = chat(&state, id, "GEMINI_SKILL_SIBLING").await;
-    let (status,mut input)=http(&state,"/api/v1/chat",json!({"session_id":id,"message":"Read the proof and perform the action","workspace_path":home.path(),"workflow_selection":selection(&state,"native-proof").await})).await;
+    let (status,mut input)=http(&state,"/__test/chat/admit",json!({"session_id":id,"message":"Read the proof and perform the action","workspace_path":home.path(),"workflow_selection":selection(&state,"native-proof").await})).await;
     assert_eq!(status, StatusCode::CREATED, "{input}");
     input["session_created_at"] = json!(
         state
@@ -245,8 +245,8 @@ async fn gemini_activation_five_entry_idempotency_cancel_prefix_410_and_proxy_ca
     let headers = activation_headers(&selected, "five-entry-operation", id);
     let (status, native, _) = request_headers(
         &state,
-        &format!("/api/v1/execute/{id}"),
-        json!({}),
+        "/api/v1/chat",
+        serde_json::json!({"action":"resume","session_id":id,"execution":{}}),
         &receipt_headers(&selected, "five-entry-operation"),
     )
     .await;
@@ -436,10 +436,11 @@ async fn gemini_activation_real_coordinator_409_background_410_and_stale_cancel_
         StatusCode::OK
     );
     provider.release.notify_one();
-    assert!(!matches!(
-        done(&state, id).await,
-        AgentStatus::Pending | AgentStatus::Running
-    ));
+    let status = done(&state, id).await;
+    assert!(
+        matches!(status, AgentStatus::Cancelled | AgentStatus::Completed),
+        "{status:?}"
+    );
     assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
 }
 
@@ -450,6 +451,7 @@ async fn gemini_activation_strict_presence_null_headers_foreign_and_owner_reject
     let home = tempfile::tempdir().unwrap();
     let provider = OutputProvider::new(false);
     let state = gemini_state(home.path(), provider.clone()).await;
+    defer_root_activation(&state).await;
     let id = "gemini-validation";
     seed(&state, id).await;
     let input = chat(&state, id, "GEMINI_KEEP_PENDING").await;
@@ -724,6 +726,7 @@ async fn gemini_activation_preserves_ordinary_native_dto_model_provider_routes_s
     let default = GeminiRouteProvider::new();
     let endpoint = GeminiRouteProvider::new();
     let state = gemini_state(home.path(), default.clone()).await;
+    defer_root_activation(&state).await;
     state.provider_registry.replace_with(ProviderRegistry::new(
         std::collections::HashMap::from([
             ("anthropic".into(), default.clone() as Arc<dyn LLMProvider>),

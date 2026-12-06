@@ -297,6 +297,26 @@ pub struct LedgerRecord {
     pub updated_at: DateTime<Utc>,
 }
 
+/// The invalidation for one committed record mutation. The revision is the
+/// same timestamp returned as `updated_at` by the record read API.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LedgerRecordChange {
+    pub record_id: String,
+    pub scope: LedgerScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_key: Option<String>,
+    pub revision: DateTime<Utc>,
+    pub kind: LedgerRecordChangeKind,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LedgerRecordChangeKind {
+    Created,
+    Updated,
+    Cancelled,
+}
+
 impl LedgerRecord {
     /// A fresh open record with `now` timestamps.
     pub fn new(id: impl Into<String>, kind: RecordKind, title: impl Into<String>) -> Self {

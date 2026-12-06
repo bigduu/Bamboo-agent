@@ -205,6 +205,17 @@ async fn finalized_valid_peer_arguments_preserve_output_without_invalid_json_war
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn repeated_malformed_arguments_warn_once_per_call_and_input() {
+    let first = r#"{"text":"first fragment"#;
+    let changed = r#"{"text":"changed fragment"#;
+    let tool = "fixture_stream_retry";
+
+    assert_eq!(finalized_tool_warnings(tool, first).await.len(), 1);
+    assert!(finalized_tool_warnings(tool, first).await.is_empty());
+    assert_eq!(finalized_tool_warnings(tool, changed).await.len(), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn finalized_ordinary_arguments_keep_bounded_unicode_and_escaped_preview() {
     let prefix = "界".repeat(178);
     let arguments = format!("{prefix}\n\rtail-only-sentinel");

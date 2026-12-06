@@ -50,6 +50,27 @@ This endpoint is independent of `ticket_mutation` and `ticket_dispatch`: it
 does not change either flag or attach/import a Ticket scope. Session-list GETs
 remain read-only and include the real empty Supervisor after it is opened.
 
+### Ledger change notifications
+
+Subscribe to one Ledger scope through the authenticated account SSE stream.
+
+```http
+GET /api/v1/stream?ledger_scope=global
+GET /api/v1/stream?ledger_scope=project&ledger_project_key=project-a
+```
+
+For a Project subscription, use the same project key as the Ledger record
+read. Bamboo applies the selected scope to both live changes and replay.
+
+A committed creation, update, or cancellation produces a
+`ledger_record_changed` account event. Its `change` contains `record_id`,
+`scope`, `project_key` for Project records, `kind` (`created`, `updated`,
+or `cancelled`), and `revision`. The revision equals the committed record's
+`updated_at`. Use the record endpoint to retrieve its current contents.
+
+Resume the same subscription with `Last-Event-ID` or `since`. Fetch the
+current Ledger records when changing scope or receiving a `feed_reset`.
+
 ### Responses Tool Limit
 
 Ordinary forwarding through `POST /openai/v1/responses` accepts at most
@@ -186,7 +207,12 @@ No delete/prune/force operation or runtime-child GC is invoked by these endpoint
 POST /api/v1/chat
 ```
 
-Create a new chat session or add a message to an existing session.
+Submit a message to a new or existing session and start or join its run.
+
+Clients upgrading from `POST /api/v1/execute/{session_id}` or
+`POST /api/v1/sessions/{session_id}/execute` send the turn options in Chat's
+`execution` object. Both former POST routes have been removed. Upgrade the
+server and callers together.
 
 Supply an optional `Idempotency-Key` header when a client may retry after an
 ambiguous timeout. For 10 minutes, an equivalent retry returns the first
@@ -203,7 +229,8 @@ bounded; omitting the header preserves the normal behavior.
   "model": "claude-sonnet-4-6",
   "system_prompt": "You are a helpful assistant",
   "enhance_prompt": "Additional instructions",
-  "workspace_path": "/path/to/workspace"
+  "workspace_path": "/path/to/workspace",
+  "execution": {"skill_mode": "code", "no_human_approver": false}
 }
 ```
 
@@ -224,11 +251,12 @@ activation receipt is not terminal completion.
 
 Root sessions can select `thinking_mode: "ultra"` or its legacy equivalent
 `"root_orchestration_only": true`. An ordinary Ultra Root prioritizes parallel
-SubAgents and retains authorized file writing and editing. Its tool catalog
-includes the installed, authorized subset of `SubAgent`, `spawn_session`,
-`Task`, `session_history_current`, `session_history`, `session_message`,
-`Read`, `Grep`, `Glob`, `GetFileInfo`, `ViewImage`, `Write`, and `Edit`.
-Children use their assigned tool profiles.
+SubAgents and uses the same eligible tools as Standard, including any
+authorized Skills, Workflow, memory and MCP capabilities. Tool loading follows
+the provider's discovery mode. Project and workspace scope, Plan restrictions,
+and permission checks apply in both modes. Feature entry points such as
+`session_loop` and attaching an existing Session to Work have their own
+admission rules. Children use their assigned tool profiles.
 
 The trusted default Supervisor uses its own delegation policy in both
 Standard and Ultra. It can use Work tools with current Work authority and
@@ -255,26 +283,72 @@ message is appended. A Child cannot select or clear the mode. The authoritative
 selection is returned by `GET /api/v1/sessions/{session_id}`; clients should
 read it after reload instead of treating a local choice as persisted state.
 
-**Response:** `201 Created`
+For ordinary chat on an existing Root, `expected_root_mode` can require the
+observed mode at the moment the Inbox accepts the message. Its `birth_token`
+and `epoch` correspond to `root_mode_birth_token` and
+`root_mode_transition_epoch` in Session detail. Set `tool_authority_revision`
+to `root_tool_authority_revision` from the same response. A mode or lifetime
+change before publication returns `409 root_chat_mode_conflict`. The failed
+request publishes no User input and starts no model turn. The Inbox keeps the
+accepted expectation alongside the message identity. An exact retry with the
+same `message_id` and a still-current expectation returns the existing receipt.
+An Inbox retry by `message_id` with a stale expectation returns the same `409`.
+The execution owner checks the expectation again before writing the queued
+input to the transcript. If the selection is stale, the owner discards that
+input and continues with any eligible siblings. Chat returns
+`409 root_chat_mode_conflict` with the discarded `message_id` and `ingress_seq`
+when the selected input is stale or the batch has no usable input. The discarded
+input adds no transcript message and reaches no provider request. Recompose
+against the current Session detail and submit with a fresh message ID.
+
+The transcript checkpoint for a matching input pins its effective mode through
+the turn, including interruptions and durable waits. A mode operation that
+would change that mode returns `409 root_chat_mode_pinned` with the input's
+`message_id`. The execution owner's terminal checkpoint releases the pin
+after confirmed Inbox admission and with no remaining wait. If startup fails
+after admission, resume the existing session in its pinned mode.
+
+A successful submission returns the session and stream URL. Actor execution
+reports `started`, `already_running`, `queued` or `completed`. Local JSONL
+execution reports `local_started`. A startup failure after admission returns
+`start_failed` with `start_error.message` and the original input receipt.
 
 ```json
 {
   "session_id": "uuid-string",
-  "stream_url": "/api/v1/events/session-id",
-  "status": "streaming"
+  "stream_url": "/api/v1/events/uuid-string",
+  "status": "started",
+  "run_id": "run-uuid",
+  "message_id": "message-uuid",
+  "ingress_seq": 1
 }
 ```
 
-For accepted native chat input, `message_id` and `ingress_seq` identify the
-admitted message and its inbox order. The serialized inbox envelope requires
-semantic content and has a 256 KiB limit. Attachments retain their original
-content. Once the consumer checkpoints and acknowledges the input, the server
-shows the message in history and emits `MessageAppended`. An active run may
-consume the input before the client calls `execute`.
+HTTP 200 with `status: "queued"` acknowledges a new input whose activation
+is owned in the background. It includes the stable `message_id` and can omit
+`run_id`. Follow this input with read-only
+`GET /api/v1/sessions/{id}/history?since_message_id={message_id}&require_cursor=true`.
+While the cursor is missing, this request returns HTTP 200 with
+`cursor_found: false`, `is_delta: false`, an empty `messages` array,
+`truncated: false` and `total_message_count: 0`. Once the cursor is visible,
+the existing delta response applies. A history reader that omits
+`require_cursor` keeps the full-snapshot fallback for an unknown cursor. Wait for a
+non-truncated delta from the same session with `is_delta: true`. Read assistant
+text following that cursor up to the next user message, including an image-only
+user message as a boundary. Tool-call progress can precede the reply. Use a
+deadline or cancellation for the wait. An `accepted` replay with a message ID can
+be observed with the same cursor. An `accepted` control response without an input
+ID acknowledges that control. Session-wide terminal events may belong
+to earlier work. A queued input is already admitted and requires no further
+POST. An explicit resume of an idle session can still return `completed`.
 
-For an idle session, connect to the returned SSE URL, then call
-`POST /api/v1/execute/{session_id}`. The [HTTP quickstart](./GETTING_STARTED.md#b-http-server--curl)
-shows the order.
+For native input, `message_id` and `ingress_seq` identify the admitted message
+and its inbox order. The serialized inbox envelope requires semantic content
+and has a 256 KiB limit. Attachments retain their original content. Once the
+consumer checkpoints and acknowledges the input, it becomes visible in history.
+Subscribe to `stream_url` after submission. A fast reply that completed before
+subscription can be read from session history. [HTTP quickstart](./GETTING_STARTED.md#b-http-server--curl)
+
 
 ---
 
@@ -287,7 +361,8 @@ shows the order.
   "session": {
     "root_orchestration_only": false,
     "root_mode_transition_epoch": 0,
-    "root_mode_birth_token": "opaque-64-character-hex-token"
+    "root_mode_birth_token": "opaque-64-character-hex-token",
+    "root_tool_authority_revision": 0
   }
 }
 ```
@@ -365,43 +440,23 @@ no operation ID, so its terminal result cannot be proven here.
 
 ### Agent Execution
 
-#### Execute Agent
+#### Resume an Existing Session
+
+Use the same Chat endpoint to start pending work in an existing session without
+creating another message. Both message submissions and explicit resumes take
+an optional `execution` object and an optional `Idempotency-Key` header. An
+equivalent retry within the process's replay window returns the original result.
 
 ```http
-POST /api/v1/execute/{session_id}
+POST /api/v1/chat
+Content-Type: application/json
+
+{"action":"resume","session_id":"session-id","execution":{"model":"claude-sonnet-4-6"}}
 ```
 
-Start the agent execution loop for a session.
+The resume response contains `session_id`, `status`, `events_url`, and the
+`run_id` when one is assigned. An already settled session can return `completed`.
 
-`Idempotency-Key` has the same optional 10-minute replay contract as chat. An
-equivalent retry returns the original status, body, and `run_id` without
-starting another run. The canonical nested route
-`POST /api/v1/sessions/{session_id}/execute` shares the same receipt.
-
-**Path Parameters:**
-
-- `session_id` - Session identifier from `/api/v1/chat`
-
-**Request Body:**
-
-```json
-{
-  "model": "claude-sonnet-4-6"
-}
-```
-
-**Response:** `202 Accepted`
-
-```json
-{
-  "session_id": "session-id",
-  "status": "started",
-  "events_url": "/api/v1/events/session-id"
-}
-```
-
-The `model` field is an optional compatibility fallback. Send an empty JSON
-object to use the session's model or the server's configured default.
 
 ---
 
@@ -447,7 +502,7 @@ eventSource.onmessage = (event) => {
   const data = JSON.parse(event.data);
   console.log('Event:', data);
 
-  if (data.type === 'Complete' || data.type === 'Error') {
+  if (data.type === 'complete' || data.type === 'error') {
     eventSource.close();
   }
 };
@@ -458,6 +513,54 @@ eventSource.onmessage = (event) => {
 ---
 
 ### Session Management
+
+#### List Sessions by Project or Category
+
+Servers that advertise `sessions.project_category_list.v1` in bootstrap and
+the list's `features` accept these optional filters on `GET /api/v1/sessions`.
+
+- `project_id` selects Sessions with that recorded Project ID. It combines
+  with `kind` and `root_session_id`.
+- `category` selects Roots with the exact name after trimming. Names preserve
+  case and can contain literal values such as `*` and `__new__`.
+- `uncategorized=true` selects Roots with no assigned category.
+
+Category filters require `project_id`. Passing both `category` and
+`uncategorized=true`, or an invalid category name, returns HTTP 400.
+The server computes `total`, `offset` and `next_offset` over the matching list
+in its existing newest-first order.
+
+#### Search Session Content
+
+Hosts that advertise `sessions.content_search.v1` in `GET /api/v1/bootstrap`
+support message search under the usual Host access policy.
+
+```http
+POST /api/v1/sessions/content/search
+Content-Type: application/json
+
+{"query":"release checklist","project_id":"project-id","limit":20}
+```
+
+`query` must contain 1–256 characters after trimming. `limit` defaults to 20
+and accepts 1–50. The optional `project_id` and `session_id` filters intersect.
+Project searches include sessions with that Project ID. Ordinary local text
+chats are included in an unscoped search or by their exact Session ID. An exact
+Session outside the requested scope or absent from the Host returns HTTP 404.
+
+The response contains `limit` and a `matches` array. Each result has
+`session_id`, `root_session_id`, `parent_session_id`, `session_kind`,
+`session_title`, `project_id`, `message_id`, `role`, `created_at`, and
+`content_preview`. Use the Session and message IDs to open the hit in normal
+history. The Host selects indexed matches from each storage backend and returns
+the combined results in descending message timestamp order. An empty result is
+returned as `"matches":[]`.
+
+Only indexed, committed user and assistant messages from visible Sessions can
+match. Actor search uses the existing recent-Session index window and checks
+candidate messages in their current transcripts before returning excerpts. Index
+maintenance is asynchronous, so recent additions can take time to appear. Very
+short literal searches may cover only the latest indexed messages in scope.
 
 #### Manual Session Categories
 
@@ -919,32 +1022,23 @@ curl -X POST http://localhost:9562/api/v1/chat \
   }'
 ```
 
-Response includes `session_id` and `stream_url`.
+The turn starts immediately. The response includes `session_id`, `stream_url`
+and the assigned `run_id` when available.
 
-### 2. Start Agent Execution
-
-```bash
-curl -X POST http://localhost:9562/api/v1/execute/{session_id} \
-  -H "Content-Type: application/json" \
-  -d '{"model": "claude-sonnet-4-6"}'
-```
-
-Response includes `events_url`.
-
-### 3. Subscribe to Events
+### 2. Subscribe to Events
 
 ```javascript
 const eventSource = new EventSource('/api/v1/events/{session_id}');
 eventSource.onmessage = (event) => {
   const data = JSON.parse(event.data);
   console.log(data);
-  if (data.type === 'Complete' || data.type === 'Error') {
+  if (data.type === 'complete' || data.type === 'error') {
     eventSource.close();
   }
 };
 ```
 
-### 4. Handle Interactive Questions (Optional)
+### 3. Handle Interactive Questions (Optional)
 
 If the agent asks a question:
 
@@ -958,7 +1052,7 @@ curl -X POST http://localhost:9562/api/v1/sessions/{session_id}/respond \
   -d '{"response": "Use async/await"}'
 ```
 
-### 5. Stop or Delete (Optional)
+### 4. Stop or Delete (Optional)
 
 ```bash
 # Stop execution

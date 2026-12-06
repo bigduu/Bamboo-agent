@@ -218,6 +218,20 @@ pub(super) async fn setup(
     Session,
     ActorTranscriptAppend,
 ) {
+    setup_with_history(home, child, family, false).await
+}
+
+async fn setup_with_history(
+    home: &Path,
+    child: bool,
+    family: ProviderFamily,
+    with_history: bool,
+) -> (
+    Arc<SessionStoreV2>,
+    Arc<SessionStoreV2>,
+    Session,
+    ActorTranscriptAppend,
+) {
     let store = Arc::new(SessionStoreV2::new(home.into()).await.unwrap());
     let root = Session::new(if child { "root" } else { ID }, "model");
     if child {
@@ -259,6 +273,17 @@ pub(super) async fn setup(
             items(family, "old-search"),
         )
         .unwrap();
+    if with_history {
+        session.invalidate_provider_transcript(
+            bamboo_domain::ProviderTranscriptResetReason::CacheScopeChanged,
+        );
+        let active_message = Message::assistant("active native group", None);
+        let anchor = active_message.id.clone();
+        session.add_message(active_message);
+        session
+            .append_provider_transcript_group(&anchor, None, items(family, "active-search"))
+            .unwrap();
+    }
     store.save_session(&session).await.unwrap();
     let directory = actor_dir(home, child);
     std::fs::create_dir_all(directory.join("attachments")).unwrap();
@@ -381,6 +406,198 @@ async fn root_child_six_native_kinds_preserve_exact_raw_prefix_and_control_plane
             no_temps(&directory);
         }
     }
+}
+
+#[tokio::test]
+async fn native_actor_byte_retention_counts_and_preserves_raw_fields() {
+    const BUDGET: usize = 8192;
+    let home = tempfile::tempdir().unwrap();
+    let (_original, peer, session, mut req) =
+        setup_with_history(home.path(), false, ProviderFamily::Anthropic, true).await;
+    let writer = SessionStoreV2::new_with_provider_transcript_retention(
+        home.path().to_owned(),
+        Some(ProviderTranscriptRetention {
+            historical_epochs: usize::MAX,
+            retained_groups: usize::MAX,
+            compact_json_bytes: BUDGET,
+        }),
+    )
+    .await
+    .unwrap();
+    let directory = actor_dir(home.path(), false);
+    let path = directory.join("session.json");
+    let raw = std::fs::read_to_string(&path).unwrap();
+    let native = raw_field(&raw, "provider_transcript");
+    let groups = raw_entries(raw_field(native, "groups"));
+    let historical = groups[0].replacen(
+        '{',
+        &format!(
+            "{{\"future_history\":{},",
+            json!("future field ".repeat(1024))
+        ),
+        1,
+    );
+    let active = groups[1];
+    let decorated = active.replacen('{', "{\"future_group\":1.00,", 1);
+    let native = native
+        .replacen(groups[0], &historical, 1)
+        .replacen(active, &decorated, 1)
+        .replacen(
+            '{',
+            "{\"future_native\":\"a space and an escaped \\\"quote\\\"\",",
+            1,
+        );
+    std::fs::write(
+        &path,
+        raw.replacen(raw_field(&raw, "provider_transcript"), &native, 1),
+    )
+    .unwrap();
+    let before = files(&directory);
+
+    req.native_groups.push(ActorTranscriptGroupAppend {
+        anchor_message_id: req.messages[0].id.clone(),
+        id_hint: None,
+        items: items(ProviderFamily::Anthropic, "new-search"),
+    });
+    let mut typed_candidate = session.clone();
+    typed_candidate.messages.extend(req.messages.clone());
+    let append = &req.native_groups[0];
+    typed_candidate
+        .append_provider_transcript_group(
+            &append.anchor_message_id,
+            append.id_hint.as_deref(),
+            append.items.clone(),
+        )
+        .unwrap();
+    assert!(
+        typed_candidate
+            .provider_transcript
+            .compact_json_bytes()
+            .unwrap()
+            < BUDGET
+    );
+
+    let committed = writer.append_actor_transcript(req.clone()).await.unwrap();
+    assert_eq!(committed.provider_transcript.minimum_retained_epoch(), 1);
+    assert_eq!(committed.provider_transcript.groups().len(), 2);
+    assert_eq!(
+        committed.provider_transcript.groups()[0],
+        session.provider_transcript.groups()[1]
+    );
+    let after = files(&directory);
+    assert_eq!(&after[1..], &before[1..]);
+    let raw = std::str::from_utf8(after[0].as_ref().unwrap()).unwrap();
+    let native = raw_field(raw, "provider_transcript");
+    assert_eq!(raw_field(native, "minimum_retained_epoch"), "1");
+    assert_eq!(raw_entries(raw_field(native, "groups"))[0], decorated);
+    assert_eq!(
+        serde_json::from_str::<String>(raw_field(native, "future_native")).unwrap(),
+        "a space and an escaped \"quote\""
+    );
+    let stored: serde_json::Value = serde_json::from_str(native).unwrap();
+    assert!(serde_json::to_vec(&stored).unwrap().len() <= BUDGET);
+    let metrics = writer.persistence_metrics().provider_transcript.retention;
+    assert_eq!(metrics.pruned_epochs, 1);
+    assert_eq!(metrics.pruned_groups, 1);
+    assert_eq!(metrics.epoch_limit_prune_saves, 0);
+    assert_eq!(metrics.group_limit_prune_saves, 0);
+    assert_eq!(metrics.byte_limit_prune_saves, 1);
+    assert!(metrics.pruned_compact_json_bytes > BUDGET as u64);
+    assert_eq!(metrics.active_byte_limit_saves, 0);
+
+    assert!(matches!(
+        peer.append_actor_transcript(req).await,
+        Err(ActorTranscriptAppendError::PrefixConflict)
+    ));
+    let loaded = peer.load_session(ID).await.unwrap().unwrap();
+    assert_eq!(loaded.provider_transcript, committed.provider_transcript);
+    assert_eq!(files(&directory), after);
+}
+
+#[tokio::test]
+async fn full_save_retention_survives_restart_stale_save_and_stale_sidecar() -> io::Result<()> {
+    let home = tempfile::tempdir()?;
+    let old_store =
+        SessionStoreV2::new_with_provider_transcript_retention(home.path().to_owned(), None)
+            .await?;
+    let mut stale = Session::new("full-save-retention", "model");
+    stale
+        .activate_provider_transcript_route(
+            ProviderFamily::OpenAi,
+            ProviderProtocol::OpenAiResponsesV1,
+            &"a".repeat(64),
+        )
+        .unwrap();
+    for tag in ["historical", "active"] {
+        if tag == "active" {
+            stale.reset_model_context_epoch(bamboo_domain::ModelContextResetReason::Compression);
+        }
+        let message = Message::assistant(tag, None);
+        let anchor = message.id.clone();
+        stale.add_message(message);
+        stale
+            .append_provider_transcript_group(anchor, None, items(ProviderFamily::OpenAi, tag))
+            .unwrap();
+    }
+    old_store.save_session(&stale).await?;
+    let writer = SessionStoreV2::new_with_provider_transcript_retention(
+        home.path().to_owned(),
+        Some(ProviderTranscriptRetention {
+            historical_epochs: 0,
+            retained_groups: 1,
+            compact_json_bytes: 1,
+        }),
+    )
+    .await?;
+    writer.save_session(&stale).await?;
+    let path = home.path().join("sessions").join(&stale.id);
+    let main = std::fs::read(path.join("session.json"))?;
+    let committed: Session = serde_json::from_slice(&main)?;
+    assert_eq!(committed.provider_transcript.minimum_retained_epoch(), 1);
+    assert_eq!(
+        committed.provider_transcript.groups(),
+        &stale.provider_transcript.groups()[1..]
+    );
+    assert_eq!(committed.messages.len(), stale.messages.len());
+    let snapshot = writer.persistence_metrics().provider_transcript;
+    assert_eq!(snapshot.retained_groups.last, 1);
+    assert_eq!(snapshot.retention.pruned_epochs, 1);
+    assert_eq!(snapshot.retention.byte_limit_prune_saves, 1);
+    assert_eq!(snapshot.retention.active_byte_limit_saves, 1);
+    assert_eq!(
+        snapshot.retention.pruned_compact_json_bytes as usize,
+        stale.provider_transcript.compact_json_bytes()?
+            - committed.provider_transcript.compact_json_bytes()?
+    );
+
+    let side_path = path.join(RUNTIME_SIDECAR_FILE);
+    let mut side: Session = serde_json::from_slice(&std::fs::read(&side_path)?)?;
+    assert!(side.provider_transcript.is_empty());
+    side.provider_transcript = stale.provider_transcript.clone();
+    std::fs::write(&side_path, serde_json::to_vec(&side)?)?;
+    drop(writer);
+    let restarted =
+        SessionStoreV2::new_with_provider_transcript_retention(home.path().to_owned(), None)
+            .await?;
+    let loaded = restarted.load_session(&stale.id).await?.unwrap();
+    assert_eq!(loaded.provider_transcript, committed.provider_transcript);
+
+    old_store.save_session(&stale).await?;
+    let saved = restarted.load_session(&stale.id).await?.unwrap();
+    assert_eq!(saved.provider_transcript, committed.provider_transcript);
+    let side: Session = serde_json::from_slice(&std::fs::read(&side_path)?)?;
+    assert!(side.provider_transcript.is_empty());
+
+    let mut older = stale;
+    older.provider_transcript = ProviderTranscriptState::default();
+    let error = old_store.save_session(&older).await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    assert!(error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<bamboo_domain::SessionAuthorityConflict>()));
+    let latest = restarted.load_session(&older.id).await?.unwrap();
+    assert_eq!(latest.provider_transcript, committed.provider_transcript);
+    Ok(())
 }
 
 #[tokio::test]
@@ -1092,9 +1309,12 @@ async fn actor_glob_pair_preserves_physical_prefix_and_rejects_every_unsupported
         "elapsed_ms": 17, "is_mutating": false, "auto_approved": true,
         "tool_name": "Glob", "success": true,
     }));
+    req.messages[2].metadata = Some(json!({
+        "turn_stats": { "completed_at": "2026-12-05T02:00:00Z", "total_tokens": 1234 },
+    }));
     let directory = actor_dir(home.path(), true);
     let before = files(&directory);
-    for change in 0..22 {
+    for change in 0..24 {
         let mut bad = req.clone();
         match change {
             0 => {
@@ -1136,7 +1356,12 @@ async fn actor_glob_pair_preserves_physical_prefix_and_rejects_every_unsupported
             18 => bad.messages[1].metadata.as_mut().unwrap()["elapsed_ms"] = json!(-1),
             19 => bad.messages[1].metadata.as_mut().unwrap()["elapsed_ms"] = json!({"ms":17}),
             20 => bad.messages[0].metadata = req.messages[1].metadata.clone(),
-            _ => bad.messages[2].metadata = req.messages[1].metadata.clone(),
+            21 => bad.messages[2].metadata = req.messages[1].metadata.clone(),
+            22 => bad.messages[0].metadata = req.messages[2].metadata.clone(),
+            _ => {
+                bad.messages[2].metadata.as_mut().unwrap()["turn_stats"]["completed_at"] =
+                    json!("invalid")
+            }
         }
         unchanged_rejection(&store, &directory, bad).await;
     }

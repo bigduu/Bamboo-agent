@@ -635,7 +635,7 @@ impl SessionStoreV2 {
         let observed = self
             .observed_runtime_actor(&path, &latest)
             .await
-            .map_err(io::Error::other)?;
+            .map_err(super::recovery_candidates::terminal_actor_observation_error)?;
         let activation = observed
             .as_ref()
             .and_then(|entry| entry.activation.as_ref());
@@ -868,6 +868,9 @@ impl SessionStoreV2 {
         // Host command changed the loop. Use the current sidecar while the
         // physical Session writer is held, independent of presentation revision.
         crate::session_merge::preserve_paced_loop(&mut candidate, latest.as_ref());
+        if let Some(previous) = latest.as_ref() {
+            candidate.adopt_model_selection(previous);
+        }
         if let Some(latest) = latest.as_ref().filter(|latest| {
             latest.host_run_id().is_some() && latest.host_run_id() == candidate.host_run_id()
         }) {

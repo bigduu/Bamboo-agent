@@ -4,6 +4,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 
 use crate::runtime::config::AgentLoopConfig;
+use crate::runtime::counted_loop::{self, TestShellReceipt};
 use crate::runtime::task_context::TaskLoopContext;
 use bamboo_agent_core::tools::{
     parse_tool_args_best_effort, tool_start_arguments_for_display, ExecutingSupervisorObservation,
@@ -94,9 +95,6 @@ pub(super) struct ToolExecutionOnlyContext<'a> {
     /// Immutable parallel-window projection, used only without a hook Session.
     /// Sequential calls reread the actual Session after all continuing hooks.
     pub output_cap: Option<u32>,
-    /// Snapshotted from the durable Root authority at this dispatch boundary.
-    /// A parallel batch shares one snapshot across its already-admitted calls.
-    pub root_orchestration_only: bool,
     /// Root-session identity snapshotted from the executing Session before any
     /// parallel dispatch borrow begins.
     pub root_session_id: &'a str,
@@ -153,6 +151,7 @@ pub(super) struct ToolExecutionApplyContext<'a> {
 pub(super) struct PortableToolExecution {
     name: String,
     input: serde_json::Value,
+    test_shell_receipt: Option<TestShellReceipt>,
 }
 
 impl PortableToolExecution {
@@ -177,6 +176,7 @@ impl PortableToolExecution {
         Self {
             name: execution_name.to_owned(),
             input,
+            test_shell_receipt: None,
         }
     }
 }
@@ -206,6 +206,7 @@ pub(super) fn portable_tool_for_admitted_call(
         PortableToolExecution {
             name,
             input: parse_tool_args_best_effort(&call.function.arguments).0,
+            test_shell_receipt: None,
         }
     })
 }
@@ -235,7 +236,7 @@ pub(super) struct ToolExecutionOutcome {
 }
 
 impl ToolExecutionOutcome {
-    fn rejected_before_dispatch(error: String) -> Self {
+    pub(super) fn rejected_before_dispatch(error: String) -> Self {
         Self {
             output_cap: None,
             permission_replay_origin: None,
@@ -341,12 +342,15 @@ pub(super) async fn execute_model_requested_tool_call_only(
         effective_callable_set,
         &ctx.tool_call.function.name,
     ) else {
-        let message = retired_shell_call_error(effective_callable_set, &ctx).unwrap_or_else(|| {
-            format!(
-                "Tool '{}' is not callable at the current conversation position",
-                ctx.tool_call.function.name
-            )
-        });
+        let tool_name = &ctx.tool_call.function.name;
+        let message = if let Some(recovery) = retired_shell_call_error(effective_callable_set, &ctx)
+        {
+            recovery
+        } else if effective_callable_set.is_malformed_model_reference(tool_name) {
+            super::INVALID_TOOL_NAME_MESSAGE.to_owned()
+        } else {
+            format!("Tool '{tool_name}' is not callable at the current conversation position")
+        };
         tracing::warn!(
             "[{}][round:{}] Tool call rejected by capability loading before ToolStart: tool_call_id={}, tool_name={}",
             ctx.session_id,
@@ -367,8 +371,6 @@ fn retired_shell_call_error(
     let reference = ctx.tool_call.function.name.trim();
     let replacement = bamboo_domain::tool_names::retired_shell_tool_replacement(reference)?;
     let can_use_replacement = ctx.executing_supervisor.is_none()
-        && (!ctx.root_orchestration_only
-            || bamboo_domain::orchestration_only_allows_execution_name(replacement))
         && !ctx.session_flags.plan_read_only
         && callable.contains_execution_name(replacement)
         && ctx.tools.owns_exact_tool(replacement);
@@ -466,26 +468,22 @@ async fn execute_tool_call_only_with_execution_name_inner(
         || !ctx.root_session_id.is_empty() && ctx.root_session_id != ctx.session_id,
         |caller| caller.kind == bamboo_domain::SessionKind::Child,
     );
-    let framework_unavailable =
-        (matches!(
-            execution_name,
-            "spawn_session" | SESSION_COORDINATION_TOOL_NAME
-        ) || ((ctx.root_orchestration_only || executing_supervisor || executing_child)
-            && session_kind.is_some()))
-            && !ctx
-                .tools
-                .framework_session_tool_for_exact(execution_name)
-                .is_some_and(|proof| Some(proof.kind()) == session_kind && proof.is_current());
+    let framework_unavailable = (matches!(
+        execution_name,
+        "spawn_session" | SESSION_COORDINATION_TOOL_NAME
+    ) || ((executing_supervisor || executing_child)
+        && session_kind.is_some()))
+        && !ctx
+            .tools
+            .framework_session_tool_for_exact(execution_name)
+            .is_some_and(|proof| Some(proof.kind()) == session_kind && proof.is_current());
     let work_unavailable =
         bamboo_domain::supervisor_work_tool(execution_name) && !executing_supervisor;
     if framework_unavailable
         || work_unavailable
-        || ((ctx.root_orchestration_only || executing_supervisor)
+        || (executing_supervisor
             && (exact_owner_shadowed
-                || !bamboo_domain::orchestration_only_allows_execution_name_for_supervisor(
-                    execution_name,
-                    executing_supervisor,
-                )))
+                || !bamboo_domain::SUPERVISOR_ORCHESTRATION_TOOLS.contains(&execution_name)))
     {
         tracing::warn!(
             "[{}][round:{}] Tool call rejected by Root authority before ToolStart: tool_call_id={}, tool_name={}, execution_name={}",
@@ -511,13 +509,8 @@ async fn execute_tool_call_only_with_execution_name_inner(
                 format!("{code}: {execution_name} requires an installed concrete Host instance; names/contracts grant no capability and no operation was started")
             } else if work_unavailable {
                 "Work tools require a trusted Supervisor session".into()
-            } else if executing_supervisor {
-                format!("supervisor_delegation_required: Tool '{}' is outside Supervisor orchestration authority. Delegate execution to an authorized worker. If unavailable or denied, report the actual recoverable blocker; do not self-execute or retry unchanged delegation indefinitely.", ctx.tool_call.function.name)
             } else {
-                format!(
-                    "Tool '{}' is outside orchestration-only Root authority",
-                    ctx.tool_call.function.name
-                )
+                format!("supervisor_delegation_required: Tool '{}' is outside Supervisor orchestration authority. Delegate execution to an authorized worker. If unavailable or denied, report the actual recoverable blocker; do not self-execute or retry unchanged delegation indefinitely.", ctx.tool_call.function.name)
             }),
             tool_duration: std::time::Duration::ZERO,
         });
@@ -538,23 +531,18 @@ async fn execute_tool_call_only_with_execution_name_inner(
     }
 
     let raw_arguments = ctx.tool_call.function.arguments.trim();
-    let (args, parse_warning) = parse_tool_args_best_effort(&ctx.tool_call.function.arguments);
+    let Some((args, parse_warning)) =
+        super::executable_arguments(&ctx.tool_call.function.arguments)
+    else {
+        tracing::warn!(
+            "[{}][round:{}] Unrecoverable tool arguments rejected before ToolStart: tool_call_id={}, tool_name={}, args_len={}",
+            ctx.session_id, ctx.round, ctx.tool_call.id, execution_name, raw_arguments.len()
+        );
+        return Ok(ToolExecutionOutcome::rejected_before_dispatch(
+            super::invalid_arguments_message(execution_name),
+        ));
+    };
     if let Some(warning) = parse_warning {
-        // An explicit empty object is valid for no-argument tools. An empty
-        // fallback after malformed input cannot authorize a default action.
-        if args.as_object().is_some_and(|object| object.is_empty()) {
-            tracing::warn!(
-                "[{}][round:{}] Unrecoverable tool arguments rejected before ToolStart: tool_call_id={}, tool_name={}, args_len={}",
-                ctx.session_id,
-                ctx.round,
-                ctx.tool_call.id,
-                execution_name,
-                raw_arguments.len()
-            );
-            return Ok(ToolExecutionOutcome::rejected_before_dispatch(format!(
-                "Invalid JSON arguments for tool '{execution_name}'. Rewrite the call with a complete JSON object."
-            )));
-        }
         let (args_preview, warning) =
             parse_warning_log_details(execution_name, raw_arguments, &warning);
         tracing::warn!(
@@ -819,7 +807,11 @@ async fn execute_tool_call_only_with_execution_name_inner(
         // 2d). On hook-less paths (e.g. the schedule loop) this is false, so the
         // auto path stays synchronous and never orphans a promoted shell.
         bamboo_agent_core::tools::suspension_allowed()
-            && ctx.config.bash_resume_hook.is_some()
+            && ctx
+                .config
+                .bash_resume_hook
+                .as_ref()
+                .is_some_and(|hook| hook.supports_legacy_bash())
             && ctx.config.persistence.is_some(),
         // Loop-facing background-Bash completion sink (issue #84 Phase 2b
         // follow-up). Threaded from the loop config so the Bash tool can push a
@@ -939,6 +931,19 @@ async fn execute_tool_call_only_with_execution_name_inner(
         Ok(ToolOutcome::NeedsHuman { question, result }) => (Some(question), Ok(result), false),
         Err(error) => (None, Err(error), true),
     };
+    let test_shell_receipt = needs_human
+        .is_none()
+        .then(|| {
+            counted_loop::capture_test_shell_receipt(
+                ctx.config,
+                ctx.session_id,
+                execution_name,
+                &args,
+                ctx.tools.as_ref(),
+                result.as_ref().ok(),
+            )
+        })
+        .flatten();
 
     // Keep the auxiliary request inside the existing tool timeout/cancellation
     // scope, after successful permission/file checks and before terminal events.
@@ -1007,6 +1012,7 @@ async fn execute_tool_call_only_with_execution_name_inner(
         portable_tool: Some(PortableToolExecution {
             name: execution_name.to_owned(),
             input: args,
+            test_shell_receipt,
         }),
         tool_duration,
     })
@@ -1343,6 +1349,33 @@ async fn apply_tool_execution_outcome_inner(
     mut outcome: ToolExecutionOutcome,
     mut raw_fingerprint: Option<[u8; 32]>,
 ) -> Result<bool, AgentError> {
+    if let (Err(error), Some(tool)) = (&mut outcome.result, &mut outcome.portable_tool) {
+        // A timeout synthesized after admission has no native reply.
+        if tool.test_shell_receipt.is_none() {
+            tool.test_shell_receipt = counted_loop::capture_test_shell_receipt(
+                ctx.config,
+                ctx.session_id,
+                tool.execution_name(),
+                tool.input(),
+                ctx.tools.as_ref(),
+                None,
+            );
+        }
+        super::read_snapshot_feedback::explain_missing_snapshot(
+            error,
+            tool.execution_name(),
+            tool.input(),
+            ctx.tools.as_ref(),
+            &ctx.session.messages,
+        );
+    }
+    if let Some(receipt) = outcome
+        .portable_tool
+        .as_mut()
+        .and_then(|tool| tool.test_shell_receipt.take())
+    {
+        counted_loop::record_test_shell_receipt(ctx.session, ctx.config, receipt)?;
+    }
     // Normalize before post hooks, policy accounting or any question/wait write.
     // An already checkpointed loop receipt never has a waiting result shape.
     if !bamboo_agent_core::tools::suspension_allowed()
@@ -1415,7 +1448,7 @@ async fn apply_tool_execution_outcome_inner(
 }
 
 async fn apply_completed_tool_execution_outcome(
-    ctx: ToolExecutionApplyContext<'_>,
+    mut ctx: ToolExecutionApplyContext<'_>,
     mut outcome: ToolExecutionOutcome,
     feedback_cap: u32,
     loop_result_checkpointed: bool,
@@ -1581,6 +1614,10 @@ async fn apply_completed_tool_execution_outcome(
     let tool_duration_ms = outcome.tool_duration.as_millis() as u64;
     let dispatch_success = outcome.result.as_ref().is_ok_and(|result| result.success);
 
+    let checkpointed_failure = ctx
+        .state
+        .checkpointed_failed_arguments
+        .contains(&ctx.tool_call.function.arguments);
     let is_mutating = bamboo_tools::orchestrator::classify_tool(&tool_name_for_meta)
         == bamboo_tools::orchestrator::ToolMutability::Mutating;
 
@@ -1678,15 +1715,9 @@ async fn apply_completed_tool_execution_outcome(
             }
             Err(error_message) => {
                 execution_paths::handle_tool_execution_error(
-                    ctx.tool_call,
+                    &mut ctx,
                     &error_message,
-                    ctx.event_tx,
-                    ctx.metrics_collector,
-                    ctx.session_id,
-                    ctx.round_id,
-                    ctx.round,
-                    ctx.session,
-                    ctx.state,
+                    checkpointed_failure,
                 )
                 .await;
                 false
@@ -1698,27 +1729,27 @@ async fn apply_completed_tool_execution_outcome(
     // Find the last tool-result message matching this tool_call_id and
     // attach execution metadata so it is persisted in session.json and
     // available when the frontend reloads the session later.
-    if let Some(msg) =
-        ctx.session.messages.iter_mut().rev().find(|m| {
+    if !checkpointed_failure {
+        if let Some(msg) = ctx.session.messages.iter_mut().rev().find(|m| {
             m.role == Role::Tool && m.tool_call_id.as_deref() == Some(&tool_call_id_for_meta)
-        })
-    {
-        // Postprocessing can replace the dispatched result before this message is recorded.
-        let metadata_value = serde_json::json!({
-            "elapsed_ms": tool_duration_ms,
-            "is_mutating": is_mutating,
-            "auto_approved": !is_mutating,
-            "tool_name": tool_name_for_meta,
-            "success": msg.tool_success.unwrap_or(dispatch_success),
-        });
-        let metadata = msg.metadata.get_or_insert_with(|| serde_json::json!({}));
-        if let Some(object) = metadata.as_object_mut() {
-            object.extend(
-                metadata_value
-                    .as_object()
-                    .expect("lifecycle metadata object")
-                    .clone(),
-            );
+        }) {
+            // Postprocessing can replace the dispatched result before this message is recorded.
+            let metadata_value = serde_json::json!({
+                "elapsed_ms": tool_duration_ms,
+                "is_mutating": is_mutating,
+                "auto_approved": !is_mutating,
+                "tool_name": tool_name_for_meta,
+                "success": msg.tool_success.unwrap_or(dispatch_success),
+            });
+            let metadata = msg.metadata.get_or_insert_with(|| serde_json::json!({}));
+            if let Some(object) = metadata.as_object_mut() {
+                object.extend(
+                    metadata_value
+                        .as_object()
+                        .expect("lifecycle metadata object")
+                        .clone(),
+                );
+            }
         }
     }
 
@@ -1807,6 +1838,7 @@ mod task_progress_tests {
             portable_tool: Some(PortableToolExecution {
                 name: execution_name.into(),
                 input: serde_json::json!({}),
+                test_shell_receipt: None,
             }),
             permission_replay_origin: None,
             result: Ok(result),
@@ -1933,6 +1965,7 @@ mod task_progress_tests {
             portable_tool: Some(PortableToolExecution {
                 name: "write_stdin".into(),
                 input: serde_json::json!({"session_id":"log", "output_offset":0}),
+                test_shell_receipt: None,
             }),
             permission_replay_origin: None,
             result: Ok(ToolResult::text(
@@ -2016,7 +2049,6 @@ mod task_progress_tests {
                         event_tx: &event_tx,
                         metrics_collector: None,
                         session_id: "shell-progress",
-                        root_orchestration_only: false,
                         root_session_id: "shell-progress",
                         round_id: "round",
                         round: 0,
@@ -2662,6 +2694,7 @@ mod hook_tests {
                         portable_tool: Some(PortableToolExecution {
                             name: execution_name.into(),
                             input: serde_json::json!({}),
+                            test_shell_receipt: None,
                         }),
                         permission_replay_origin: None,
                         result: Ok(ToolResult::text(true, payload.to_string())),
@@ -2986,7 +3019,6 @@ mod hook_tests {
                 metrics_collector: None,
                 session_id: "portable-alias",
                 root_session_id: "portable-alias",
-                root_orchestration_only: false,
                 round_id: "round-1",
                 round: 0,
                 tools,
@@ -3177,7 +3209,6 @@ mod hook_tests {
                     metrics_collector: None,
                     session_id: "live-hook-review",
                     root_session_id: "live-hook-review",
-                    root_orchestration_only: false,
                     round_id: "round-1",
                     round: 0,
                     tools: &tools,
@@ -3293,23 +3324,6 @@ mod hook_tests {
         tool_call: &ToolCall,
         event_tx: &mpsc::Sender<AgentEvent>,
     ) -> ToolExecutionOutcome {
-        execute_without_hooks_with_root_authority(
-            effective_callable_set,
-            tools,
-            tool_call,
-            event_tx,
-            false,
-        )
-        .await
-    }
-
-    async fn execute_without_hooks_with_root_authority(
-        effective_callable_set: &EffectiveCallableSet,
-        tools: &Arc<dyn ToolExecutor>,
-        tool_call: &ToolCall,
-        event_tx: &mpsc::Sender<AgentEvent>,
-        root_orchestration_only: bool,
-    ) -> ToolExecutionOutcome {
         let session = Session::new("capability-gate-session", "model");
         execute_model_requested_tool_call_only(
             effective_callable_set,
@@ -3325,7 +3339,6 @@ mod hook_tests {
                 event_tx,
                 metrics_collector: None,
                 session_id: "capability-gate-session",
-                root_orchestration_only,
                 root_session_id: "capability-gate-session",
                 round_id: "round-1",
                 round: 0,
@@ -3477,7 +3490,6 @@ mod hook_tests {
                         metrics_collector: None,
                         session_id: &session.id,
                         root_session_id: &session.root_session_id,
-                        root_orchestration_only: session.root_orchestration_only_enabled(),
                         round_id: "work-role-scope",
                         round: 0,
                         tools: &tools,
@@ -3554,7 +3566,6 @@ mod hook_tests {
                         metrics_collector: None,
                         session_id: &supervisor.id,
                         root_session_id: &supervisor.root_session_id,
-                        root_orchestration_only: ultra,
                         round_id: "delegation-first",
                         round: 0,
                         tools: &tools,
@@ -3595,10 +3606,10 @@ mod hook_tests {
     }
 
     #[tokio::test]
-    async fn ultra_final_gate_separates_supervisor_management_from_proven_common_history() {
+    async fn final_gate_keeps_supervisor_authority_and_proven_history_separate() {
         use bamboo_domain::{SessionAuthorityIdentity, DEFAULT_SUPERVISOR_SESSION_ID};
         let names = [
-            "session_control",
+            "work_dispatch",
             "session_history",
             "exec_command",
             "vendor::session_control",
@@ -3612,7 +3623,7 @@ mod hook_tests {
         let observed = ExecutingSupervisorObservation::capture_from_executing_session(&supervisor);
         let callable =
             effective_callable_set(&names, CapabilityLoadingMode::LegacyFullCatalog, &[]);
-        // Common history requires Host proof; management requires the original Supervisor.
+        // Supervisor Work requires the original Supervisor and its history requires Host proof.
         for framework_proof in [false, true] {
             for (observation, caller) in [
                 (observed, DEFAULT_SUPERVISOR_SESSION_ID),
@@ -3624,6 +3635,9 @@ mod hook_tests {
                 let concrete = Arc::new(concrete);
                 let tools: Arc<dyn ToolExecutor> = concrete.clone();
                 let (tx, mut rx) = mpsc::channel(64);
+                let trusted_supervisor =
+                    observation.is_some() && caller == DEFAULT_SUPERVISOR_SESSION_ID;
+                let mut expected = Vec::new();
                 for name in names {
                     let call = probe_call(name);
                     let outcome = execute_model_requested_tool_call_only(
@@ -3641,7 +3655,6 @@ mod hook_tests {
                             metrics_collector: None,
                             session_id: caller,
                             root_session_id: caller,
-                            root_orchestration_only: true,
                             round_id: "round-1",
                             round: 0,
                             tools: &tools,
@@ -3655,30 +3668,18 @@ mod hook_tests {
                     .await
                     .unwrap();
                     let allowed = match name {
-                        "session_history" => framework_proof,
-                        "session_control" => {
-                            observation.is_some() && caller == DEFAULT_SUPERVISOR_SESSION_ID
-                        }
-                        "exec_command" => {
-                            observation.is_none() || caller != DEFAULT_SUPERVISOR_SESSION_ID
-                        }
-                        _ => false,
+                        "session_history" => !trusted_supervisor || framework_proof,
+                        "work_dispatch" => trusted_supervisor,
+                        _ => !trusted_supervisor,
                     };
                     assert_eq!(
                         outcome.result.is_ok(),
                         allowed,
                         "proof={framework_proof} {caller}: {name}"
                     );
-                }
-                let mut expected = vec![];
-                if observation.is_some() && caller == DEFAULT_SUPERVISOR_SESSION_ID {
-                    expected.push("session_control");
-                }
-                if framework_proof {
-                    expected.push("session_history");
-                }
-                if observation.is_none() || caller != DEFAULT_SUPERVISOR_SESSION_ID {
-                    expected.push("exec_command");
+                    if allowed {
+                        expected.push(name);
+                    }
                 }
                 assert_eq!(concrete.entered(), expected);
                 assert_eq!(
@@ -3692,67 +3693,28 @@ mod hook_tests {
     }
 
     #[tokio::test]
-    async fn selected_root_final_gate_rejects_stale_schema_and_exact_alias_before_tool_start() {
-        let concrete_tools = Arc::new(NameRecordingExecutor::new(&[
-            "Read",
-            "exec_command",
-            "write_stdin",
-            "vendor::exec_command",
-            "Edit",
-            "apply_patch",
-            "default::Read",
-        ]));
-        let tools: Arc<dyn ToolExecutor> = concrete_tools.clone();
-        // Deliberately stale: the loaded callable set still contains names that
-        // the live Root authority now denies.
-        let stale = effective_callable_set(
-            &[
-                "Read",
-                "exec_command",
-                "write_stdin",
-                "vendor::exec_command",
-                "Edit",
-                "apply_patch",
-                "default::Read",
-            ],
-            CapabilityLoadingMode::LegacyFullCatalog,
-            &[],
-        );
-        let (event_tx, mut event_rx) = mpsc::channel(32);
-        for name in ["vendor::exec_command", "apply_patch", "default::Read"] {
-            let outcome = execute_without_hooks_with_root_authority(
-                &stale,
-                &tools,
-                &probe_call(name),
-                &event_tx,
-                true,
-            )
-            .await;
-            assert!(matches!(
-                outcome.result,
-                Err(ref error) if error.contains("outside orchestration-only Root authority")
-            ));
-            assert!(!outcome.post_tool_hook_eligible);
+    async fn memory_cannot_execute_until_it_is_discovered() {
+        let concrete = Arc::new(NameRecordingExecutor::new(&["Read", "memory"]));
+        let tools: Arc<dyn ToolExecutor> = concrete.clone();
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut call = probe_call("memory");
+        call.function.arguments = r#"{"action":"session_read"}"#.into();
+        for (loaded, allowed) in [(&[][..], false), (&["memory"][..], true)] {
+            let callable = effective_callable_set(
+                &["Read", "memory"],
+                CapabilityLoadingMode::Progressive,
+                loaded,
+            );
+            let outcome = execute_without_hooks(&callable, &tools, &call, &tx).await;
+            assert_eq!(outcome.result.is_ok(), allowed);
         }
-        for name in ["read_file", "Edit", "default::exec_command", "write_stdin"] {
-            let allowed = execute_without_hooks_with_root_authority(
-                &stale,
-                &tools,
-                &probe_call(name),
-                &event_tx,
-                true,
-            )
-            .await;
-            assert!(allowed.result.is_ok());
-        }
+        assert_eq!(concrete.entered(), ["memory"]);
         assert_eq!(
-            concrete_tools.entered(),
-            ["Read", "Edit", "exec_command", "write_stdin"]
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .filter(|event| matches!(event, AgentEvent::ToolStart { .. }))
+                .count(),
+            1
         );
-        let starts = std::iter::from_fn(|| event_rx.try_recv().ok())
-            .filter(|event| matches!(event, AgentEvent::ToolStart { .. }))
-            .count();
-        assert_eq!(starts, 4);
     }
 
     #[tokio::test]
@@ -3849,7 +3811,6 @@ mod hook_tests {
                     metrics_collector: None,
                     session_id: &session.id,
                     root_session_id: &session.id,
-                    root_orchestration_only: false,
                     round_id: "vision-arguments",
                     round: 0,
                     tools: &tools,
@@ -3909,7 +3870,6 @@ mod hook_tests {
                 event_tx: &event_tx,
                 metrics_collector: None,
                 session_id: "capability-gate-hook-session",
-                root_orchestration_only: false,
                 root_session_id: "capability-gate-hook-session",
                 round_id: "round-1",
                 round: 0,
@@ -3952,6 +3912,63 @@ mod hook_tests {
             event,
             AgentEvent::ToolStart { .. } | AgentEvent::HookLifecycle { .. }
         )));
+    }
+
+    #[tokio::test]
+    async fn malformed_model_tool_names_get_actionable_feedback_and_keep_valid_siblings() {
+        let executor = Arc::new(NameRecordingExecutor::new(&[
+            "daily report",
+            "monthly report",
+        ]));
+        let tools: Arc<dyn ToolExecutor> = executor.clone();
+        let callable = effective_callable_set(
+            &["daily report", "monthly report"],
+            CapabilityLoadingMode::Progressive,
+            &["daily report"],
+        );
+        let (events, mut received) = mpsc::channel(16);
+        let mut batch = bamboo_agent_core::tools::ToolCallAccumulator::new();
+        let names = [
+            "report</arg_value>",
+            "mcp__ordinary_fragment",
+            "monthly report",
+            "daily report",
+        ];
+        for (index, name) in names.iter().enumerate() {
+            let mut call = probe_call(name);
+            call.id = format!("call-{index}");
+            batch.update(call);
+        }
+
+        let calls = batch.finalize();
+        assert_eq!(calls.len(), names.len());
+        let mut outcomes = Vec::new();
+        for (index, call) in calls.iter().enumerate() {
+            assert_eq!(call.id, format!("call-{index}"));
+            assert_eq!(call.function.name, names[index]);
+            outcomes.push(execute_without_hooks(&callable, &tools, call, &events).await);
+        }
+        let invalid = outcomes[0].result.as_ref().unwrap_err();
+        assert!(invalid.contains("Invalid tool name"), "{invalid}");
+        assert!(invalid.contains("arguments"), "{invalid}");
+        assert!(!invalid.contains(names[0]));
+        assert!(!outcomes[0].post_tool_hook_eligible);
+        for unavailable in &outcomes[1..3] {
+            assert!(unavailable
+                .result
+                .as_ref()
+                .unwrap_err()
+                .contains("not callable at the current conversation position"));
+        }
+        assert!(outcomes[3].result.is_ok());
+        assert_eq!(executor.entered(), ["daily report"]);
+        let starts: Vec<_> = std::iter::from_fn(|| received.try_recv().ok())
+            .filter_map(|event| match event {
+                AgentEvent::ToolStart { tool_call_id, .. } => Some(tool_call_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(starts, ["call-3"]);
     }
 
     #[tokio::test]
@@ -4135,6 +4152,7 @@ mod hook_tests {
             portable_tool: Some(PortableToolExecution {
                 name: "Task".into(),
                 input: args.clone(),
+                test_shell_receipt: None,
             }),
             permission_replay_origin: None,
             result: Ok(result),
@@ -4515,7 +4533,6 @@ mod hook_tests {
                 event_tx: &event_tx,
                 metrics_collector: None,
                 session_id: "hook-deny-session",
-                root_orchestration_only: false,
                 root_session_id: "hook-deny-session",
                 round_id: "round-1",
                 round: 0,
@@ -4586,7 +4603,6 @@ mod hook_tests {
             event_tx: &event_tx,
             metrics_collector: None,
             session_id: "configured-hook-deny",
-            root_orchestration_only: false,
             root_session_id: "configured-hook-deny",
             round_id: "round-1",
             round: 0,
@@ -4672,7 +4688,6 @@ mod hook_tests {
             event_tx: &event_tx,
             metrics_collector: None,
             session_id: "hook-allow-engine",
-            root_orchestration_only: false,
             root_session_id: "hook-allow-engine",
             round_id: "round-1",
             round: 0,
@@ -4734,7 +4749,6 @@ mod hook_tests {
                 event_tx: &event_tx,
                 metrics_collector: None,
                 session_id: "hook-ask-session",
-                root_orchestration_only: false,
                 root_session_id: "hook-ask-session",
                 round_id: "round-1",
                 round: 0,
@@ -5305,7 +5319,6 @@ mod hook_tests {
                             metrics_collector: None,
                             session_id: &session.id,
                             root_session_id: &session.root_session_id,
-                            root_orchestration_only: session.root_orchestration_only_enabled(),
                             round_id: "private-Root-parse",
                             round: 0,
                             tools: &tools,
@@ -5552,7 +5565,6 @@ mod hook_tests {
                 metrics_collector: None,
                 session_id,
                 root_session_id: session_id,
-                root_orchestration_only: false,
                 round_id: "round-1",
                 round: 0,
                 tools: &tools,
@@ -5618,7 +5630,6 @@ mod hook_tests {
             event_tx: &event_tx,
             metrics_collector: None,
             session_id: "hook-ask-no-parent",
-            root_orchestration_only: false,
             root_session_id: "hook-ask-no-parent",
             round_id: "round-1",
             round: 0,
@@ -5710,7 +5721,6 @@ mod hook_tests {
                 metrics_collector: None,
                 session_id: &sid,
                 root_session_id: &sid,
-                root_orchestration_only: false,
                 round_id: "cap-hook",
                 round: 0,
                 tools,
@@ -5890,34 +5900,27 @@ mod hook_tests {
             &[],
         );
         for provenance in [None, Some(false), Some(true)] {
-            for ultra in [false, true] {
-                let mut probe = NameRecordingExecutor::new(&["spawn_session", "SubAgent"]);
-                probe.root_provenance = provenance;
-                // Even an exact owner repeating the Root contract string
-                // cannot supply the missing concrete Host instance proof.
-                probe.framework_proof = false;
-                let concrete = Arc::new(probe);
-                let tools: Arc<dyn ToolExecutor> = concrete.clone();
-                let call = probe_call("spawn_session");
-                let (tx, mut rx) = mpsc::channel(64);
-                let result =
-                    execute_without_hooks_with_root_authority(&callable, &tools, &call, &tx, ultra)
-                        .await;
-                assert!(result
-                    .result
-                    .unwrap_err()
-                    .contains("session_root_port_unavailable"));
-                assert!(concrete.entered().is_empty());
-                assert!(std::iter::from_fn(|| rx.try_recv().ok())
-                    .all(|event| !matches!(event, AgentEvent::ToolStart { .. })));
-                let child = probe_call("SubAgent");
-                let result = execute_without_hooks_with_root_authority(
-                    &callable, &tools, &child, &tx, ultra,
-                )
-                .await;
-                assert!(result.result.is_ok());
-                assert_eq!(concrete.entered(), vec!["SubAgent"]);
-            }
+            let mut probe = NameRecordingExecutor::new(&["spawn_session", "SubAgent"]);
+            probe.root_provenance = provenance;
+            // Even an exact owner repeating the Root contract string
+            // cannot supply the missing concrete Host instance proof.
+            probe.framework_proof = false;
+            let concrete = Arc::new(probe);
+            let tools: Arc<dyn ToolExecutor> = concrete.clone();
+            let call = probe_call("spawn_session");
+            let (tx, mut rx) = mpsc::channel(64);
+            let result = execute_without_hooks(&callable, &tools, &call, &tx).await;
+            assert!(result
+                .result
+                .unwrap_err()
+                .contains("session_root_port_unavailable"));
+            assert!(concrete.entered().is_empty());
+            assert!(std::iter::from_fn(|| rx.try_recv().ok())
+                .all(|event| !matches!(event, AgentEvent::ToolStart { .. })));
+            let child = probe_call("SubAgent");
+            let result = execute_without_hooks(&callable, &tools, &child, &tx).await;
+            assert!(result.result.is_ok());
+            assert_eq!(concrete.entered(), vec!["SubAgent"]);
         }
     }
 
@@ -6003,7 +6006,6 @@ mod hook_tests {
                                 metrics_collector: None,
                                 session_id: &session.id,
                                 root_session_id: &session.root_session_id,
-                                root_orchestration_only: session.root_orchestration_only_enabled(),
                                 round_id: "versioned-root",
                                 round: 0,
                                 tools: &tools,
@@ -6084,7 +6086,6 @@ mod hook_tests {
                         metrics_collector: None,
                         session_id: &session.id,
                         root_session_id: &session.root_session_id,
-                        root_orchestration_only: false,
                         round_id: "legacy-empty-root",
                         round: 0,
                         tools: &tools,
@@ -6167,7 +6168,6 @@ mod hook_tests {
                     metrics_collector: None,
                     session_id: &session.id,
                     root_session_id: &session.root_session_id,
-                    root_orchestration_only: false,
                     round_id: "versioned-missing",
                     round: 0,
                     tools: &tools,

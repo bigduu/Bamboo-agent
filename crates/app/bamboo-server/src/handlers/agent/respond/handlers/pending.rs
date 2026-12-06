@@ -411,6 +411,9 @@ pub async fn get_pending_question(
     session_id: web::Path<String>,
 ) -> Result<HttpResponse> {
     let session_id = session_id.into_inner();
+    if state.local_chats.contains(&session_id).await {
+        return Ok(HttpResponse::Ok().json(serde_json::json!({"has_pending_question": false})));
+    }
 
     // A verified absence in both snapshots needs no transcript. A pending
     // question still goes through the existing merge, occurrence checks and

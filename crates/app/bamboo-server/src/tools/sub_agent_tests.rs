@@ -13,9 +13,9 @@ mod model_routing_tests;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock as StdRwLock};
+use std::sync::{Arc, OnceLock, RwLock as StdRwLock};
 use std::time::Duration;
-use tokio::sync::{broadcast, RwLock};
+use tokio::sync::{broadcast, mpsc, RwLock};
 
 use serde_json::json;
 use uuid::Uuid;
@@ -417,6 +417,7 @@ impl ToolExecutor for NoopToolExecutor {
 #[derive(Default)]
 struct RecordingActivation {
     calls: AtomicUsize,
+    target_observer: OnceLock<mpsc::UnboundedSender<String>>,
     failures_remaining: AtomicUsize,
     delegate: StdRwLock<Option<Arc<dyn SessionActivationPort>>>,
     forced_disposition: StdRwLock<Option<SessionActivationDisposition>>,
@@ -447,6 +448,9 @@ impl SessionActivationPort for RecordingActivation {
         inbox_generation: u64,
     ) -> Result<SessionActivationDisposition, SessionActivationError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(observer) = self.target_observer.get() {
+            let _ = observer.send(target_session_id.to_owned());
+        }
         if self.pause_next.swap(false, Ordering::SeqCst) {
             self.activation_entered.notify_one();
             self.release_activation.notified().await;
@@ -590,6 +594,48 @@ struct TestHarness {
     workspace_path: PathBuf,
 }
 
+impl TestHarness {
+    async fn parent(&self) -> Session {
+        self.storage
+            .load_session(&self.parent_session_id)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn child(&self) -> Session {
+        self.storage
+            .load_session(&self.child_session_id)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    fn steering_args(&self, message: &str, auto_run: bool) -> serde_json::Value {
+        json!({
+            "action": "send_message", "child_session_id": self.child_session_id,
+            "message": message, "auto_run": auto_run, "interrupt_running": true,
+        })
+    }
+
+    async fn inbox_generation(&self) -> u64 {
+        self.session_inbox
+            .inspect(&self.child_session_id)
+            .await
+            .unwrap()
+            .generation
+    }
+
+    async fn provisional_waits(&self) -> Vec<bamboo_domain::PendingChildDeliveryWait> {
+        self.parent()
+            .await
+            .agent_runtime_state
+            .and_then(|state| state.waiting_for_children)
+            .and_then(|mut wait| wait.provisional_deliveries.remove(&self.child_session_id))
+            .unwrap_or_default()
+    }
+}
+
 async fn build_test_harness() -> TestHarness {
     build_test_harness_with_resolver(None).await
 }
@@ -638,6 +684,25 @@ async fn build_test_harness_with_hook(
     // The named-profile reader rejects symlinked path components. On macOS,
     // std::env::temp_dir() can start with /var, which aliases /private/var.
     let bamboo_home = tokio::fs::canonicalize(&bamboo_home).await.unwrap();
+    assemble_test_harness(
+        bamboo_home,
+        subagent_model_resolver,
+        workspace_resolver,
+        use_v2_storage,
+        launch_hook,
+        Some(initial_child_running),
+    )
+    .await
+}
+
+async fn assemble_test_harness(
+    bamboo_home: PathBuf,
+    subagent_model_resolver: crate::tools::OptionalSubagentModelResolver,
+    workspace_resolver: Option<bamboo_agent_core::workspace_state::WorkspaceResolver>,
+    use_v2_storage: bool,
+    launch_hook: Option<Arc<dyn bamboo_engine::execution::ChildRunLaunchHook>>,
+    initial_child_running: Option<bool>,
+) -> TestHarness {
     let workspace_path = bamboo_home.join("workspace");
     tokio::fs::create_dir_all(&workspace_path).await.unwrap();
     let workspace_path = tokio::fs::canonicalize(workspace_path).await.unwrap();
@@ -674,31 +739,29 @@ async fn build_test_harness_with_hook(
         senders.insert(parent_session_id.clone(), parent_tx);
     }
 
-    let mut parent = Session::new(parent_session_id.clone(), "gpt-5");
-    parent.title = "Root".to_string();
-    storage.save_session(&parent).await.unwrap();
-    session_store.save_session(&parent).await.unwrap();
+    if let Some(initial_child_running) = initial_child_running {
+        let mut parent = Session::new(parent_session_id.clone(), "gpt-5");
+        parent.title = "Root".to_string();
+        storage.save_session(&parent).await.unwrap();
+        session_store.save_session(&parent).await.unwrap();
 
-    let mut child = Session::new_child(
-        child_session_id.clone(),
-        parent_session_id.clone(),
-        "gpt-5",
-        "Child session",
-    );
-    child.metadata.insert(
-        "last_run_status".to_string(),
-        if initial_child_running {
-            "running"
-        } else {
-            "completed"
-        }
-        .to_string(),
-    );
-    child.add_message(Message::system("child system"));
-    child.add_message(Message::user("initial assignment"));
-    child.add_message(Message::assistant("initial answer", None));
-    storage.save_session(&child).await.unwrap();
-    session_store.save_session(&child).await.unwrap();
+        let mut child =
+            Session::new_child_of(child_session_id.clone(), &parent, "gpt-5", "Child session");
+        child.metadata.insert(
+            "last_run_status".to_string(),
+            if initial_child_running {
+                "running"
+            } else {
+                "completed"
+            }
+            .to_string(),
+        );
+        child.add_message(Message::system("child system"));
+        child.add_message(Message::user("initial assignment"));
+        child.add_message(Message::assistant("initial answer", None));
+        storage.save_session(&child).await.unwrap();
+        session_store.save_session(&child).await.unwrap();
+    }
 
     let session_inbox: Arc<dyn SessionInboxPort> = Arc::new(bamboo_storage::FileSessionInbox::new(
         session_store.clone(),
@@ -798,7 +861,7 @@ async fn build_test_harness_with_hook(
         storage: storage.clone(),
         persistence,
         session_messenger: Some(session_messenger),
-        scheduler,
+        scheduler: super::child_session_adapter::SchedulerBinding::Standalone(scheduler),
         sessions_cache,
         agent_runners: agent_runners.clone(),
         session_event_senders,
@@ -849,6 +912,7 @@ struct WaitOrderPort {
     hold_wait_after_persist: AtomicBool,
     fail_wait_after_persist: AtomicBool,
     fail_wait_rollback: AtomicBool,
+    fail_wait_confirmation: AtomicBool,
     first_enqueue_entered: tokio::sync::Notify,
     release_first_enqueue: tokio::sync::Notify,
     message_delivery_entered: tokio::sync::Notify,
@@ -883,6 +947,7 @@ impl WaitOrderPort {
             hold_wait_after_persist: AtomicBool::new(false),
             fail_wait_after_persist: AtomicBool::new(false),
             fail_wait_rollback: AtomicBool::new(false),
+            fail_wait_confirmation: AtomicBool::new(false),
             first_enqueue_entered: tokio::sync::Notify::new(),
             release_first_enqueue: tokio::sync::Notify::new(),
             message_delivery_entered: tokio::sync::Notify::new(),
@@ -1182,6 +1247,54 @@ impl ChildSessionPort for WaitOrderPort {
             ));
         }
         Ok(())
+    }
+
+    async fn arm_parent_delivery_wait(
+        &self,
+        parent: &Session,
+        child_id: &str,
+        attempt: &bamboo_domain::ChildDeliveryWaitAttempt,
+    ) -> Result<(), ChildSessionError> {
+        *self.last_wait_child_id.write().unwrap() = Some(child_id.to_string());
+        self.inner
+            .arm_parent_delivery_wait(parent, child_id, attempt)
+            .await?;
+        if self.hold_wait_after_persist.swap(false, Ordering::SeqCst) {
+            self.wait_persisted.notify_one();
+            self.release_wait.notified().await;
+        }
+        if self.fail_wait_after_persist.swap(false, Ordering::SeqCst) {
+            return Err(ChildSessionError::Execution(
+                "injected parent wait acknowledgement failure".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn update_parent_delivery_wait(
+        &self,
+        parent: &Session,
+        child_id: &str,
+        attempt: &bamboo_domain::ChildDeliveryWaitAttempt,
+        update: bamboo_domain::ChildDeliveryWaitUpdate,
+    ) -> Result<bamboo_domain::ChildDeliveryWaitOutcome, ChildSessionError> {
+        if update == bamboo_domain::ChildDeliveryWaitUpdate::ActivationReserved
+            && self.fail_wait_confirmation.swap(false, Ordering::SeqCst)
+        {
+            return Err(ChildSessionError::Execution(
+                "injected wait confirmation error".into(),
+            ));
+        }
+        if update == bamboo_domain::ChildDeliveryWaitUpdate::ReleaseUnreserved
+            && self.fail_wait_rollback.swap(false, Ordering::SeqCst)
+        {
+            return Err(ChildSessionError::Execution(
+                "injected parent wait rollback failure".into(),
+            ));
+        }
+        self.inner
+            .update_parent_delivery_wait(parent, child_id, attempt, update)
+            .await
     }
 
     async fn rollback_parent_wait_for_child(
@@ -5411,6 +5524,8 @@ async fn queued_child_update_waits_for_launch_fence_and_rejects_assignment_chang
     let launch_guard = harness
         .adapter
         .scheduler
+        .acquire()
+        .unwrap()
         .lock_child_launch(&harness.child_session_id)
         .await;
     let mut update = Box::pin(child_session::update_child_action(
@@ -5633,32 +5748,7 @@ async fn send_message_queues_on_running_child_without_interrupt() {
 #[tokio::test]
 async fn send_message_can_interrupt_running_child() {
     let harness = build_running_child_harness().await;
-    let cancel_token = {
-        let mut runners = harness.agent_runners.write().await;
-        let mut runner = AgentRunner::new();
-        runner.status = AgentStatus::Running;
-        let cancel_token = runner.cancel_token.clone();
-        runners.insert(harness.child_session_id.clone(), runner);
-        cancel_token
-    };
-
-    let runners_for_status = harness.agent_runners.clone();
-    let storage_for_status = harness.storage.clone();
-    let child_id_for_status = harness.child_session_id.clone();
-    let waiter = tokio::spawn(async move {
-        cancel_token.cancelled().await;
-        let mut child = storage_for_status
-            .load_session(&child_id_for_status)
-            .await
-            .unwrap()
-            .unwrap();
-        child.set_last_run_status("cancelled");
-        storage_for_status.save_session(&child).await.unwrap();
-        let mut runners = runners_for_status.write().await;
-        if let Some(runner) = runners.get_mut(&child_id_for_status) {
-            runner.status = AgentStatus::Cancelled;
-        }
-    });
+    let waiter = install_interruptible_child(&harness).await;
 
     let result = invoke_completed(
         &harness.tool,
@@ -5740,93 +5830,53 @@ async fn interrupt_running_cancel_before_stop_leaves_old_run_and_inbox_untouched
         runners.insert(harness.child_session_id.clone(), runner);
         cancel_token
     };
-    let port = Arc::new(WaitOrderPort::new(
-        harness.adapter.clone(),
-        harness.storage.clone(),
-    ));
-    port.hold_running_probe.store(true, Ordering::SeqCst);
-    let parent = harness
-        .storage
-        .load_session(&harness.parent_session_id)
+    let journal = harness
+        .adapter
+        .session_store
+        .lock_child_steering(&harness.child_session_id)
         .await
-        .unwrap()
         .unwrap();
-    let child_id = harness.child_session_id.clone();
-    let gate = Arc::new(bamboo_domain::AdmissionGate::default());
-    let entered = port.running_probe_entered.notified();
-    let task = {
-        let gate = gate.clone();
-        let port = port.clone();
-        tokio::spawn(async move {
-            child_session::send_message_to_child_action_with_gate(
-                port.as_ref(),
-                &parent,
-                child_id,
-                "new task".to_string(),
-                Some(true),
-                Some(true),
-                Some("interrupt-before-stop"),
-                true,
-                Some(&gate),
-            )
-            .await
-        })
-    };
-    tokio::time::timeout(Duration::from_secs(5), entered)
-        .await
-        .expect("running probe must pause before stop ownership commits");
+    let gate = bamboo_domain::AdmissionGate::default();
+    let task = start_fixture_steering(
+        &harness,
+        "new task",
+        "interrupt-before-stop",
+        true,
+        gate.clone(),
+    )
+    .await;
     gate.cancel_if_pending();
-    port.release_running_probe.notify_one();
+    drop(journal);
     let error = task.await.unwrap().unwrap_err();
     assert!(error
         .to_string()
         .contains("cancelled before child interruption"));
     assert!(!cancel_token.is_cancelled());
-    let backlog = harness
-        .session_inbox
-        .inspect(&harness.child_session_id)
+    assert!(harness
+        .adapter
+        .session_store
+        .read_child_steering(&harness.child_session_id)
         .await
-        .unwrap();
-    assert_eq!(backlog.pending + backlog.claimed, 0);
+        .unwrap()
+        .is_none());
+    assert_eq!(harness.inbox_generation().await, 0);
 }
 
 #[tokio::test]
 async fn interrupt_running_caller_cancel_after_stop_still_delivers_new_inbox_message() {
+    use super::child_session_adapter::ChildSteeringTestBoundary;
+
     let harness = build_running_child_harness().await;
-    let cancel_token = {
-        let mut runners = harness.agent_runners.write().await;
-        let mut runner = AgentRunner::new();
-        runner.status = AgentStatus::Running;
-        let cancel_token = runner.cancel_token.clone();
-        runners.insert(harness.child_session_id.clone(), runner);
-        cancel_token
-    };
-    let runners_for_status = harness.agent_runners.clone();
-    let storage_for_status = harness.storage.clone();
-    let child_id_for_status = harness.child_session_id.clone();
-    let waiter = tokio::spawn(async move {
-        cancel_token.cancelled().await;
-        let mut child = storage_for_status
-            .load_session(&child_id_for_status)
-            .await
-            .unwrap()
-            .unwrap();
-        child.set_last_run_status("cancelled");
-        storage_for_status.save_session(&child).await.unwrap();
-        let mut runners = runners_for_status.write().await;
-        if let Some(runner) = runners.get_mut(&child_id_for_status) {
-            runner.status = AgentStatus::Cancelled;
-        }
-    });
-    let port = Arc::new(WaitOrderPort::new(
+    let waiter = install_interruptible_child(&harness).await;
+    let (entered, release) = harness
+        .adapter
+        .pause_child_steering_at(ChildSteeringTestBoundary::Stopped);
+    let tool = Arc::new(SubAgentTool::new(
         harness.adapter.clone(),
-        harness.storage.clone(),
+        harness.adapter.clone(),
     ));
-    port.hold_after_interrupt.store(true, Ordering::SeqCst);
-    let tool = Arc::new(SubAgentTool::new(port.clone(), harness.adapter.clone()));
     let parent_id = harness.parent_session_id.clone();
     let child_id = harness.child_session_id.clone();
-    let entered = port.interrupt_completed.notified();
     let outer = tokio::spawn(async move {
         invoke_completed(
             &tool,
@@ -5840,12 +5890,12 @@ async fn interrupt_running_caller_cancel_after_stop_still_delivers_new_inbox_mes
         )
         .await
     });
-    tokio::time::timeout(Duration::from_secs(5), entered)
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
         .await
         .expect("old run must stop before caller cancellation");
     outer.abort();
     assert!(outer.await.unwrap_err().is_cancelled());
-    port.release_interrupt.notify_one();
+    release.notify_one();
     tokio::time::timeout(Duration::from_secs(5), waiter)
         .await
         .expect("running Child cancellation must signal the waiter")
@@ -5869,6 +5919,502 @@ async fn interrupt_running_caller_cancel_after_stop_still_delivers_new_inbox_mes
     .await
     .expect("detached owner must deliver after stopping the old run");
     assert_eq!(harness.activation.calls.load(Ordering::SeqCst), 1);
+}
+
+async fn install_interruptible_child(harness: &TestHarness) -> tokio::task::JoinHandle<()> {
+    install_interruptible_child_with_actor(harness, false).await
+}
+
+async fn install_interruptible_child_with_actor(
+    harness: &TestHarness,
+    native: bool,
+) -> tokio::task::JoinHandle<()> {
+    use bamboo_domain::{ActorActivationClaim, ActorActivationFinish, ActorDirectoryPort};
+
+    let mut child = harness.child().await;
+    child.set_last_run_status("running");
+    harness.storage.save_session(&child).await.unwrap();
+    let mut runner = AgentRunner::new();
+    let actor_store = harness.adapter.session_store.clone();
+    let fence = if native {
+        let now = chrono::Utc::now();
+        let activation = actor_store
+            .claim_activation(&ActorActivationClaim {
+                actor_id: child.id.clone(),
+                run_id: runner.run_id.clone(),
+                lease_owner: "test-child-owner".into(),
+                lease_expires_at: now + chrono::Duration::minutes(2),
+                inbox_generation: 0,
+                placement_ref: None,
+                now,
+            })
+            .await
+            .unwrap();
+        let fence = activation.fence();
+        actor_store.start_activation(&fence, now).await.unwrap();
+        Some(fence)
+    } else {
+        None
+    };
+    runner.status = AgentStatus::Running;
+    let cancel = runner.cancel_token.clone();
+    harness
+        .agent_runners
+        .write()
+        .await
+        .insert(child.id.clone(), runner);
+    let store = harness.storage.clone();
+    let runners = harness.agent_runners.clone();
+    let child_id = harness.child_session_id.clone();
+    tokio::spawn(async move {
+        cancel.cancelled().await;
+        let mut child = store.load_session(&child_id).await.unwrap().unwrap();
+        child.set_last_run_status("cancelled");
+        store.save_session(&child).await.unwrap();
+        if let Some(fence) = fence {
+            actor_store
+                .finish_activation(&fence, chrono::Utc::now(), ActorActivationFinish::Cancelled)
+                .await
+                .unwrap();
+        }
+        runners.write().await.get_mut(&child_id).unwrap().status = AgentStatus::Cancelled;
+    })
+}
+
+async fn start_fixture_steering(
+    harness: &TestHarness,
+    message: &'static str,
+    call_id: &'static str,
+    auto_run: bool,
+    gate: bamboo_domain::AdmissionGate,
+) -> tokio::task::JoinHandle<Result<serde_json::Value, ChildSessionError>> {
+    let adapter = harness.adapter.clone();
+    let parent = harness.parent().await;
+    let child_id = harness.child_session_id.clone();
+    tokio::spawn(async move {
+        child_session::send_message_to_child_action_with_gate(
+            adapter.as_ref(),
+            &parent,
+            child_id,
+            message.into(),
+            Some(auto_run),
+            Some(true),
+            Some(call_id),
+            auto_run,
+            Some(&gate),
+        )
+        .await
+    })
+}
+
+async fn recover_child_steering_at_boundary(
+    auto_run: bool,
+    boundary: super::child_session_adapter::ChildSteeringTestBoundary,
+    fail_draft_main: bool,
+) {
+    use super::child_session_adapter::ChildSteeringTestBoundary;
+    use bamboo_domain::ChildSteeringPhase;
+
+    let old = build_running_child_harness().await;
+    let data_dir = old.workspace_path.parent().unwrap().to_path_buf();
+    if boundary == ChildSteeringTestBoundary::InboxAdmitted {
+        old.activation
+            .force_disposition(SessionActivationDisposition::ActivationReserved);
+    }
+    let stop = install_interruptible_child_with_actor(&old, !auto_run).await;
+    let (entered, release) = old.adapter.pause_child_steering_at(boundary);
+    let gate = bamboo_domain::AdmissionGate::default();
+    let owner = start_fixture_steering(
+        &old,
+        "follow-up after process loss",
+        "restart-child-steering",
+        auto_run,
+        gate.clone(),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(10), entered.notified())
+        .await
+        .expect("steering reached the selected durable boundary");
+    stop.await.unwrap();
+    assert!(gate.is_committed());
+    let record = old
+        .adapter
+        .session_store
+        .read_child_steering(&old.child_session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(record.phase, ChildSteeringPhase::Stopped { .. }));
+    assert_eq!(record.predecessor_actor.is_some(), !auto_run);
+    let original_wait = if boundary == ChildSteeringTestBoundary::InboxAdmitted {
+        let waits = old.provisional_waits().await;
+        let original = &waits[0];
+        assert!(!original.cleanup_pending);
+        Some(original.clone())
+    } else {
+        None
+    };
+    if fail_draft_main {
+        old.adapter
+            .session_store
+            .interrupt_full_save_at_main_for_test(&old.child_session_id, false);
+        release.notify_one();
+        let error = owner.await.unwrap().unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("injected full save interruption at Main"));
+        let partial = old.child().await;
+        assert_eq!(
+            partial.child_launch_generation(),
+            record.predecessor_generation + 1
+        );
+        assert!(partial
+            .messages
+            .iter()
+            .all(|message| message.id != record.key.draft_message_id()));
+    } else {
+        owner.abort();
+        assert!(owner.await.unwrap_err().is_cancelled());
+    }
+    drop(old);
+
+    let cold = assemble_test_harness(data_dir, None, None, true, None, None).await;
+    assert!(cold.agent_runners.read().await.is_empty());
+    if original_wait.is_some() {
+        // A successor can already own the Child. The exact Inbox receipt is
+        // still visible, but replay cannot conclude that the original wait
+        // was unreserved or reactivate the input.
+        let mut child = cold.child().await;
+        child.advance_child_launch_generation().unwrap();
+        child.set_last_run_status("pending");
+        cold.storage.save_session(&child).await.unwrap();
+    }
+    cold.adapter.reconcile_child_steering().await.unwrap();
+    cold.adapter.reconcile_child_steering().await.unwrap();
+    let replay = invoke_completed(
+        &cold.tool,
+        cold.steering_args("follow-up after process loss", auto_run),
+        subagent_test_ctx(&cold.parent_session_id, "restart-child-steering"),
+    )
+    .await
+    .unwrap();
+    let replay: serde_json::Value = serde_json::from_str(&replay.result).unwrap();
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(replay["operation_id"], record.key.operation_id());
+    assert_eq!(replay["parent_wait_registered"], false);
+    let generation = cold.inbox_generation().await;
+    if auto_run {
+        assert_eq!(generation, 1);
+        assert!(replay["message_id"].as_str().is_some());
+        let calls = cold.activation.calls.load(Ordering::SeqCst);
+        if boundary == ChildSteeringTestBoundary::Stopped {
+            assert_eq!(calls, 1);
+        } else if let Some(original) = original_wait {
+            assert_eq!(calls, 0);
+            assert_eq!(cold.provisional_waits().await, vec![original]);
+        } else {
+            assert!(calls <= 1);
+        }
+    } else {
+        let saved = cold.child().await;
+        assert_eq!(generation, 0);
+        assert_eq!(cold.activation.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(saved.last_run_status().as_deref(), Some("pending"));
+        assert_eq!(
+            saved.child_launch_generation(),
+            record.predecessor_generation + 1
+        );
+        assert!(saved.recoverable_child_launch_generation().is_none());
+        assert_eq!(
+            saved
+                .messages
+                .iter()
+                .filter(|message| {
+                    message.role == Role::User && message.content == "follow-up after process loss"
+                })
+                .count(),
+            1
+        );
+        assert_eq!(
+            saved.messages.last().unwrap().id,
+            record.key.draft_message_id()
+        );
+    }
+    let mismatched = invoke_completed(
+        &cold.tool,
+        cold.steering_args("a different follow-up", auto_run),
+        subagent_test_ctx(&cold.parent_session_id, "restart-child-steering"),
+    )
+    .await
+    .unwrap_err();
+    assert!(mismatched
+        .to_string()
+        .contains("already used with different input"));
+}
+
+#[tokio::test]
+async fn child_steering_restart_after_stop_recovers_inbox_and_draft_once() {
+    use super::child_session_adapter::ChildSteeringTestBoundary;
+    for auto_run in [false, true] {
+        recover_child_steering_at_boundary(auto_run, ChildSteeringTestBoundary::Stopped, false)
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn child_steering_restart_after_publication_reuses_the_original_receipt() {
+    use super::child_session_adapter::ChildSteeringTestBoundary;
+    for auto_run in [false, true] {
+        recover_child_steering_at_boundary(auto_run, ChildSteeringTestBoundary::Published, false)
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn child_steering_replay_preserves_an_unconfirmed_parent_wait_after_inbox_admission() {
+    use super::child_session_adapter::ChildSteeringTestBoundary;
+    recover_child_steering_at_boundary(true, ChildSteeringTestBoundary::InboxAdmitted, false).await;
+}
+
+#[tokio::test]
+async fn child_steering_draft_recovers_when_only_its_runtime_generation_was_saved() {
+    use super::child_session_adapter::ChildSteeringTestBoundary;
+    recover_child_steering_at_boundary(false, ChildSteeringTestBoundary::Stopped, true).await;
+}
+
+#[tokio::test]
+async fn child_steering_draft_cannot_overwrite_an_independent_host_save() {
+    use super::child_session_adapter::ChildSteeringTestBoundary;
+
+    let harness = build_running_child_harness().await;
+    let stop = install_interruptible_child(&harness).await;
+    let (stopped, continue_steering) = harness
+        .adapter
+        .pause_child_steering_at(ChildSteeringTestBoundary::Stopped);
+    let owner = start_fixture_steering(
+        &harness,
+        "stale draft",
+        "cross-host-draft",
+        false,
+        bamboo_domain::AdmissionGate::default(),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(10), stopped.notified())
+        .await
+        .unwrap();
+    stop.await.unwrap();
+
+    let store = &harness.adapter.session_store;
+    let independent = SessionStoreV2::new(store.bamboo_home_dir().to_path_buf())
+        .await
+        .unwrap();
+    let mut successor = harness.child().await;
+    successor.add_message(Message::user("newer Host draft"));
+    successor.set_last_run_status("pending");
+    successor.advance_child_launch_generation().unwrap();
+    let (writing, finish_save) =
+        independent.pause_full_save_before_filesystem_commit_for_test(&successor.id);
+    let pending_save = tokio::spawn(async move { independent.save_session(&successor).await });
+    tokio::time::timeout(Duration::from_secs(10), writing.wait())
+        .await
+        .unwrap();
+    continue_steering.notify_one();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while store.persistence_metrics().waiting_saves == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("steering must contend on the physical Session writer");
+    finish_save.wait().await;
+    pending_save.await.unwrap().unwrap();
+
+    let result = owner.await.unwrap().unwrap();
+    assert_eq!(result["status"], "steering_failed");
+    assert_eq!(result["reason"], "target_changed");
+    let saved = harness.child().await;
+    assert_eq!(saved.messages.last().unwrap().content, "newer Host draft");
+    assert!(saved
+        .messages
+        .iter()
+        .all(|message| message.content != "stale draft"));
+}
+
+#[tokio::test]
+async fn child_steering_cannot_publish_to_a_successor_generation() {
+    use super::child_session_adapter::ChildSteeringTestBoundary;
+
+    let harness = build_running_child_harness().await;
+    let (record_target, mut activation_targets) = mpsc::unbounded_channel();
+    harness
+        .activation
+        .target_observer
+        .set(record_target)
+        .unwrap();
+    let stop = install_interruptible_child(&harness).await;
+    let (entered, release) = harness
+        .adapter
+        .pause_child_steering_at(ChildSteeringTestBoundary::Stopped);
+    let owner = start_fixture_steering(
+        &harness,
+        "must not reach a successor",
+        "old-steering",
+        true,
+        bamboo_domain::AdmissionGate::default(),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(10), entered.notified())
+        .await
+        .unwrap();
+    stop.await.unwrap();
+    let stopped_generation = harness.child().await.child_launch_generation();
+    // Use the normal tool path to admit a newer generation while the old
+    // operation has a durable stop but has never published to the Inbox.
+    invoke_completed(
+        &harness.tool,
+        json!({"action":"run", "child_session_id":harness.child_session_id, "reset_to_last_user":false}),
+        subagent_test_ctx(&harness.parent_session_id, "independent-run"),
+    ).await.unwrap();
+    // Let the successor's legitimate Parent notification reach the shared
+    // activation port while the old steering is still paused.
+    let first_target =
+        tokio::time::timeout(Duration::from_secs(10), activation_targets.recv()).await;
+    release.notify_one();
+    assert_eq!(
+        first_target
+            .expect("the successor must notify its parent on completion")
+            .as_deref(),
+        Some(harness.parent_session_id.as_str())
+    );
+    assert_eq!(
+        harness.child().await.child_launch_generation(),
+        stopped_generation + 1
+    );
+    let result = owner.await.unwrap().unwrap();
+    assert_eq!(result["status"], "steering_failed");
+    assert_eq!(result["reason"], "target_changed");
+    assert_eq!(harness.inbox_generation().await, 0);
+    while let Ok(target) = activation_targets.try_recv() {
+        assert_ne!(
+            target, harness.child_session_id,
+            "stale steering activated the Child"
+        );
+    }
+}
+
+#[tokio::test]
+async fn child_steering_distinguishes_reused_provider_call_ids() {
+    use bamboo_agent_core::tools::{context::AssistantToolCallBatch, FunctionCall};
+
+    let harness = build_running_child_harness().await;
+    let args = harness.steering_args("same draft text in two calls", false);
+    let call = ToolCall {
+        id: "gemini_0".into(),
+        tool_type: "function".into(),
+        function: FunctionCall {
+            name: "SubAgent".into(),
+            arguments: args.to_string(),
+        },
+    };
+    let mut operation_ids = Vec::new();
+    for _ in 0..2 {
+        let stop = install_interruptible_child(&harness).await;
+        let mut parent = harness.parent().await;
+        let mut assistant = Message::assistant("", None);
+        assistant.tool_calls = Some(vec![call.clone()]);
+        parent.add_message(assistant);
+        harness.storage.save_session(&parent).await.unwrap();
+        let batch = AssistantToolCallBatch::capture(&parent, std::slice::from_ref(&call), |name| {
+            Some(name.into())
+        })
+        .unwrap();
+        let result = AssistantToolCallBatch::scope(
+            Some(batch),
+            invoke_completed(
+                &harness.tool,
+                args.clone(),
+                subagent_test_ctx(&parent.id, &call.id),
+            ),
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), stop)
+            .await
+            .unwrap()
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_str(&result.result).unwrap();
+        assert_eq!(result["status"], "pending");
+        operation_ids.push(result["operation_id"].as_str().unwrap().to_owned());
+    }
+    assert_ne!(operation_ids[0], operation_ids[1]);
+    let saved = harness.child().await;
+    assert_eq!(
+        saved
+            .messages
+            .iter()
+            .filter(|message| message.content == "same draft text in two calls")
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn child_steering_restart_without_a_stop_proof_exposes_actionable_failure() {
+    use bamboo_domain::{
+        AdmissionCommit, AdmissionGate, ChildSteeringInput, ChildSteeringKey, ChildSteeringRecord,
+    };
+
+    let old = build_running_child_harness().await;
+    let home = old.workspace_path.parent().unwrap().to_path_buf();
+    let parent = old.parent().await;
+    let child = old.child().await;
+    let input = ChildSteeringInput {
+        tool_call_id: "steering-with-uncertain-stop",
+        message: "only after a confirmed stop",
+        auto_run: true,
+        wait_if_queued: true,
+    };
+    let record = ChildSteeringRecord::accept(
+        ChildSteeringKey::capture(&parent, &child, input.tool_call_id).unwrap(),
+        "the-original-running-child".into(),
+        child.child_launch_generation(),
+        None,
+        input,
+    )
+    .unwrap();
+    let journal = old
+        .adapter
+        .session_store
+        .lock_child_steering(&child.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        journal
+            .admit(&record, &AdmissionGate::default())
+            .await
+            .unwrap(),
+        AdmissionCommit::Committed(())
+    );
+    drop(journal);
+    drop(old);
+
+    let cold = assemble_test_harness(home, None, None, true, None, None).await;
+    cold.adapter.reconcile_child_steering().await.unwrap();
+    assert_eq!(cold.activation.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(cold.inbox_generation().await, 0);
+    let status = child_session::get_child_action(cold.adapter.as_ref(), &parent.id, child.id)
+        .await
+        .unwrap();
+    assert_eq!(status["steering"]["status"], "steering_failed");
+    assert_eq!(status["steering"]["reason"], "stop_unconfirmed");
+    assert_eq!(
+        status["steering"]["operation_id"],
+        record.key.operation_id()
+    );
+    assert!(status["steering"]["guidance"]
+        .as_str()
+        .unwrap()
+        .contains("original Child run"));
 }
 
 #[tokio::test]
@@ -6751,7 +7297,7 @@ async fn startup_recovers_only_matching_pending_auto_run_intents() {
         reopened_store,
         reopened_storage.clone(),
         Arc::new(bamboo_storage::LockedSessionStore::new(reopened_storage)),
-        harness.adapter.scheduler.clone(),
+        harness.adapter.scheduler.acquire().unwrap(),
         harness.adapter.sessions_cache.clone(),
         harness.agent_runners.clone(),
         harness.adapter.session_event_senders.clone(),
@@ -6997,6 +7543,131 @@ async fn get_returns_runner_diagnostics() {
     assert_eq!(payload["round_count"], 3);
     assert!(payload["runner_started_at"].is_string());
     assert!(payload.get("guidance").is_some());
+}
+
+#[tokio::test]
+async fn get_reports_unconfirmed_stop_when_native_child_host_lease_expired() {
+    assert_child_overview_stop_guidance(true).await;
+}
+
+#[tokio::test]
+async fn get_preserves_running_guidance_when_native_child_host_lease_is_live() {
+    assert_child_overview_stop_guidance(false).await;
+}
+
+async fn assert_child_overview_stop_guidance(lease_expired: bool) {
+    use bamboo_domain::{
+        ActorActivationClaim, ActorControlPlaneBinding, ActorPlacementIntent, ActorSnapshotLimits,
+        ActorSnapshotPort, ActorSnapshotPrincipal, PublicLocalTaskReason, PublicLocalTaskState,
+    };
+    use chrono::{TimeDelta, Utc};
+
+    let harness = build_test_harness_with_storage(None, None, true).await;
+    let store = &harness.adapter.session_store;
+    let mut child = harness.child().await;
+    let run_id = "quiet-native-child";
+    let observed_at = Utc::now();
+    child.set_last_run_status("running");
+    for (key, value) in [
+        ("runtime.kind", "external".into()),
+        ("external.protocol", "actor".into()),
+        ("external.agent_id", "local-actor".into()),
+        ("runtime.local_task.state", "running".into()),
+        ("runtime.local_task.run_id", run_id.into()),
+        (
+            "runtime.local_task.child_birth",
+            child.created_at.to_rfc3339(),
+        ),
+        ("runtime.local_task.observed_at", observed_at.to_rfc3339()),
+    ] {
+        child.metadata.insert(key.into(), value);
+    }
+    store.save_session(&child).await.unwrap();
+    store
+        .ensure_actor(&harness.parent_session_id)
+        .await
+        .unwrap();
+    store.ensure_actor(&child.id).await.unwrap();
+    store
+        .bind_control_plane(
+            &child.id,
+            ActorControlPlaneBinding {
+                policy_revision: None,
+                placement_intent: Some(ActorPlacementIntent::Local),
+            },
+        )
+        .await
+        .unwrap();
+    let claimed_at = if lease_expired {
+        observed_at - TimeDelta::minutes(2)
+    } else {
+        observed_at
+    };
+    let activation = store
+        .claim_activation(&ActorActivationClaim {
+            actor_id: child.id.clone(),
+            run_id: run_id.into(),
+            lease_owner: "lost-native-host".into(),
+            lease_expires_at: claimed_at + TimeDelta::minutes(1),
+            inbox_generation: 0,
+            placement_ref: None,
+            now: claimed_at,
+        })
+        .await
+        .unwrap();
+    store
+        .start_activation(&activation.fence(), claimed_at)
+        .await
+        .unwrap();
+    let snapshot = store
+        .actor_subtree_snapshot_v2(
+            ActorSnapshotPrincipal::host_owner(),
+            &child.root_session_id,
+            &child.id,
+            ActorSnapshotLimits::default(),
+        )
+        .await
+        .unwrap();
+    let observation = snapshot.nodes[0].local_task.as_ref().unwrap();
+    if lease_expired {
+        assert_eq!(observation.state, PublicLocalTaskState::StopUnconfirmed);
+        assert_eq!(
+            observation.reason,
+            Some(PublicLocalTaskReason::LeaseExpiredWithoutStop)
+        );
+    } else {
+        assert_eq!(observation.state, PublicLocalTaskState::Running);
+        assert_eq!(observation.reason, None);
+    }
+    let actor_before = store.inspect_actor(&child.id).await.unwrap();
+    let session_before = harness.child().await;
+
+    let result = invoke_completed(
+        &harness.tool,
+        json!({"action": "get", "child_session_id": child.id}),
+        child_inspection_ctx(&harness.parent_session_id),
+    )
+    .await
+    .unwrap();
+    let payload: serde_json::Value = serde_json::from_str(&result.result).unwrap();
+    let guidance = payload["guidance"].as_str().unwrap();
+    assert_eq!(payload["last_run_status"], "running");
+    if lease_expired {
+        assert!(guidance.contains("could not confirm"), "{payload}");
+        assert!(!guidance.contains("Child is active"), "{guidance}");
+        assert!(!guidance.contains("interrupt_running=true"), "{guidance}");
+    } else {
+        assert!(guidance.starts_with("Child is active."), "{guidance}");
+    }
+    assert_eq!(harness.activation.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(store.inspect_actor(&child.id).await.unwrap(), actor_before);
+    let session_after = harness.child().await;
+    assert_eq!(
+        session_after.last_run_status(),
+        session_before.last_run_status()
+    );
+    assert_eq!(session_after.metadata, session_before.metadata);
+    assert_eq!(session_after.updated_at, session_before.updated_at);
 }
 
 fn child_inspection_ctx(parent_session_id: &str) -> ToolCtx {

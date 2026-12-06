@@ -5119,6 +5119,7 @@ fn error_category(error: &crate::ConfigStoreError) -> String {
         crate::ConfigStoreError::Json(_) => "credential document is invalid",
         crate::ConfigStoreError::Conflict { .. } => "credential revision conflict",
         crate::ConfigStoreError::Validation(_) => "credential document failed validation",
+        crate::ConfigStoreError::LegacyCredential(error) => error.code(),
         crate::ConfigStoreError::CommitIndeterminate(_) => {
             "credential transaction outcome is indeterminate"
         }

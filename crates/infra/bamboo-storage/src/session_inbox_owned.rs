@@ -15,10 +15,12 @@ const DEAD_LETTER_DIR: &str = "dead";
 const MAX_EXPLICIT_FAILURES: u32 = 3;
 const ROOT_INPUT_LEASE: chrono::Duration = chrono::Duration::seconds(5);
 
-#[derive(Clone, Copy)]
 pub(super) enum LeaseTiming<'a> {
     Absolute(&'a SessionInboxLeaseRequest),
-    RootInput(&'a SessionInboxConsumerId),
+    RootInput {
+        consumer: &'a SessionInboxConsumerId,
+        selected: &'a mut Option<SessionInboxReceipt>,
+    },
 }
 
 pub(super) fn lease_job_error(
@@ -245,11 +247,20 @@ pub(super) type FilesystemHook = Arc<dyn Fn(&str, &Path) -> std::io::Result<()> 
 type RuntimeRetainer =
     Arc<dyn Fn() -> std::io::Result<Arc<dyn bamboo_domain::SessionRunDeliveryGuard>> + Send + Sync>;
 
+// Each invocation starts without a lease. Only the guarded Root proof fills
+// it, so checks of the same effect can share the observation. A later job or
+// final rename always starts a fresh validation.
+type FilesystemCheck = Arc<dyn Fn(&mut Option<DateTime<Utc>>) -> std::io::Result<()> + Send + Sync>;
+
+fn require_root_deadline(deadline: Option<DateTime<Utc>>) -> std::io::Result<DateTime<Utc>> {
+    deadline.ok_or_else(|| std::io::Error::other("Root Inbox operation lacks its guarded lease"))
+}
+
 /// Private mutation capability: constructed only from the actual acquired guards.
 #[derive(Clone)]
 pub(crate) struct OwnedFilesystem {
     guards: Arc<OwnedGuards>,
-    check: Option<Arc<dyn Fn() -> std::io::Result<()> + Send + Sync>>,
+    check: Option<FilesystemCheck>,
     runtime: Option<(RuntimeRetainer, bamboo_domain::ScopedLoopControlBinding)>,
     #[cfg(test)]
     hook: Option<FilesystemHook>,
@@ -261,6 +272,18 @@ impl OwnedFilesystem {
         event: &'static str,
         path: &Path,
         job: impl FnOnce(&Self, &Path) -> std::io::Result<T> + Send + 'static,
+    ) -> std::io::Result<T> {
+        self.job_with_root_deadline(event, path, move |filesystem, path, _| {
+            job(filesystem, path)
+        })
+        .await
+    }
+
+    async fn job_with_root_deadline<T: Send + 'static>(
+        &self,
+        event: &'static str,
+        path: &Path,
+        job: impl FnOnce(&Self, &Path, Option<DateTime<Utc>>) -> std::io::Result<T> + Send + 'static,
     ) -> std::io::Result<T> {
         let mut filesystem = self.clone();
         let path = path.to_owned();
@@ -284,8 +307,8 @@ impl OwnedFilesystem {
             }
             let _guards = &filesystem.guards;
             filesystem.observe(event, &path)?;
-            filesystem.validate()?;
-            job(&filesystem, &path)
+            let deadline = filesystem.validate()?;
+            job(&filesystem, &path, deadline)
         })
         .await
         .map_err(std::io::Error::other)?
@@ -300,15 +323,39 @@ impl OwnedFilesystem {
     }
 
     pub(crate) fn with_check(
-        mut self,
+        self,
         check: Arc<dyn Fn() -> std::io::Result<()> + Send + Sync>,
     ) -> Self {
+        self.with_validation(move |_| check())
+    }
+
+    pub(crate) fn with_root_lease_proof(
+        self,
+        read: impl Fn() -> std::io::Result<DateTime<Utc>> + Send + Sync + 'static,
+    ) -> Self {
+        self.with_validation(move |deadline| {
+            *deadline = Some(read()?);
+            Ok(())
+        })
+    }
+
+    pub(crate) fn with_verified_root_lease(
+        self,
+        check: impl Fn(DateTime<Utc>) -> std::io::Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.with_validation(move |deadline| check(require_root_deadline(*deadline)?))
+    }
+
+    fn with_validation(
+        mut self,
+        check: impl Fn(&mut Option<DateTime<Utc>>) -> std::io::Result<()> + Send + Sync + 'static,
+    ) -> Self {
         let previous = self.check.take();
-        self.check = Some(Arc::new(move || {
+        self.check = Some(Arc::new(move |deadline| {
             if let Some(previous) = &previous {
-                previous()?;
+                previous(deadline)?;
             }
-            check()
+            check(deadline)
         }));
         self
     }
@@ -322,11 +369,12 @@ impl OwnedFilesystem {
         self
     }
 
-    fn validate(&self) -> std::io::Result<()> {
+    fn validate(&self) -> std::io::Result<Option<DateTime<Utc>>> {
+        let mut deadline = None;
         if let Some(check) = &self.check {
-            check()?;
+            check(&mut deadline)?;
         }
-        Ok(())
+        Ok(deadline)
     }
 
     /// The retained canonical Inbox handle. Every mutation below is relative to
@@ -571,7 +619,7 @@ impl OwnedFilesystem {
     /// success. Any other existing tombstone is a foreign
     /// forensic collision and must still fail closed, or the caller would ACK a
     /// Stop whose tail was never retired.
-    pub(super) async fn cancel_if_absent(
+    pub(crate) async fn cancel_if_absent(
         &self,
         dir: &Path,
         path: &Path,
@@ -612,7 +660,7 @@ impl OwnedFilesystem {
         .await
     }
 
-    async fn rotate(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+    pub(super) async fn rotate(&self, from: &Path, to: &Path) -> std::io::Result<()> {
         let to = to.to_owned();
         self.job("rotate", from, move |filesystem, from| {
             filesystem.anchor().rename(from, &to)
@@ -1104,8 +1152,8 @@ impl FileSessionInbox {
     ) -> Result<Vec<SessionMessageEnvelope>, SessionInboxError> {
         let (dir, filesystem) = self.owned_filesystem(target).await?;
         let (_, versioned) = Self::read_activation_watermark(&dir).await?;
-        let mut entries = Self::queue_entries(&dir, "new", Some(&filesystem), false).await?;
-        entries.extend(Self::queue_entries(&dir, "cur", Some(&filesystem), false).await?);
+        let mut entries = Self::queue_entries(&dir, "new", &filesystem, false).await?;
+        entries.extend(Self::queue_entries(&dir, "cur", &filesystem, false).await?);
         entries.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
         let mut result = Vec::new();
         for (generation, _, path) in entries {
@@ -1344,15 +1392,13 @@ impl FileSessionInbox {
         filesystem: &OwnedFilesystem,
         consumer: &SessionInboxConsumerId,
     ) -> Result<SessionInboxLeaseRequest, SessionInboxError> {
-        let owner = self
-            .root_owner
-            .clone()
-            .ok_or_else(|| invalid("Root Inbox owner missing"))?;
-        let sessions = self.sessions.clone();
+        if self.root_owner.is_none() {
+            return Err(invalid("Root Inbox owner missing"));
+        }
         let consumer = consumer.clone();
         filesystem
-            .job("begin-root-input-lease", dir, move |_, _| {
-                let root_deadline = sessions.root_inbox_live_deadline(&owner)?;
+            .job_with_root_deadline("begin-root-input-lease", dir, move |_, _, deadline| {
+                let root_deadline = require_root_deadline(deadline)?;
                 let now = Utc::now();
                 Ok(SessionInboxLeaseRequest {
                     consumer,
@@ -1395,9 +1441,9 @@ impl FileSessionInbox {
                 "Child Inbox run differs from its execution capability",
             ));
         }
-        let absolute = match timing {
-            LeaseTiming::Absolute(request) => Some((request, request.expires_at()?)),
-            LeaseTiming::RootInput(_) => None,
+        let absolute = match &timing {
+            LeaseTiming::Absolute(request) => Some((*request, request.expires_at()?)),
+            LeaseTiming::RootInput { .. } => None,
         };
         #[cfg(test)]
         let _scope_drop = ScopeDrop(self.owned_scope_drop.clone());
@@ -1434,13 +1480,16 @@ impl FileSessionInbox {
         if entries.is_empty() {
             return Ok(Vec::new());
         }
-        let request = match timing {
-            LeaseTiming::Absolute(_) => absolute_request.expect("validated absolute lease"),
-            LeaseTiming::RootInput(consumer) => {
+        let (request, mut selected) = match timing {
+            LeaseTiming::Absolute(_) => (absolute_request.expect("validated absolute lease"), None),
+            LeaseTiming::RootInput { consumer, selected } => {
                 // All canonical writer and Inbox guards, including the
                 // cross-process lock, are held before the lease clock starts.
-                self.root_input_lease_request(&dir, &filesystem, consumer)
-                    .await?
+                (
+                    self.root_input_lease_request(&dir, &filesystem, consumer)
+                        .await?,
+                    receipt.is_none().then_some(selected),
+                )
             }
         };
         let expires_at = request.expires_at()?;
@@ -1457,6 +1506,14 @@ impl FileSessionInbox {
             }
             let (wrapper, stored) = self.read_owned_transport(&path).await?;
             let intent = Self::activation_intent(&wrapper.body)?;
+            if self.root_owner.is_none()
+                && intent
+                    .as_ref()
+                    .and_then(SessionInboxActivationIntent::root_chat_mode)
+                    .is_some()
+            {
+                continue;
+            }
             let activation = Self::message_activation_intent(&wrapper.body)?;
             if intent
                 .as_ref()
@@ -1623,6 +1680,12 @@ impl FileSessionInbox {
             };
             let name = Self::owned_name(generation, &lease.token);
             let canonical = dir.join("cur").join(&name);
+            if let Some(selected) = selected.as_deref_mut() {
+                *selected = Some(SessionInboxReceipt {
+                    id: envelope.id,
+                    generation,
+                });
+            }
             let lease_filesystem =
                 self.root_lease_filesystem(filesystem.clone(), lease.token.expires_at)?;
             // The unknown kind first fences an old already-held ACK at the
@@ -1634,6 +1697,12 @@ impl FileSessionInbox {
                 return Err(invalid("injected Inbox lease rename failure"));
             }
             if path != canonical {
+                #[cfg(feature = "test-utils")]
+                self.wait_for_root_lease_expiry_for_testing(
+                    Some(&lease),
+                    RootLeasePhase::ClaimMove,
+                )
+                .await;
                 if tokio::fs::try_exists(&canonical)
                     .await
                     .map_err(|error| SessionInboxError::Storage(error.to_string()))?
@@ -1953,8 +2022,10 @@ impl FileSessionInbox {
         filesystem: OwnedFilesystem,
         deadline: DateTime<Utc>,
     ) -> Result<OwnedFilesystem, SessionInboxError> {
-        Ok(if let Some(owner) = &self.root_owner {
-            filesystem.with_check(self.sessions.root_inbox_lease_check(owner, deadline))
+        Ok(if self.root_owner.is_some() {
+            filesystem.with_verified_root_lease(move |current| {
+                SessionStoreV2::validate_root_inbox_deadline(current, deadline)
+            })
         } else if let Some(owner) = &self.child_owner {
             filesystem.with_check(self.sessions.child_inbox_lease_check(owner, deadline))
         } else {

@@ -2383,11 +2383,11 @@ async fn request_budget_refits_native_images_without_dropping_the_latest_user_me
     let (call_id, result_id) = (call.id.clone(), result.id.clone());
     session.messages.insert(1, call);
     session.messages.insert(2, result);
-    // Keep durable compaction unavailable so the transient request fitter must
-    // handle the limit, as it would for a session with older malformed history.
-    session
-        .messages
-        .insert(3, Message::tool_result("orphan", "Old result."));
+    // A pinned unmatched result must stay raw, so the transient request
+    // fitter handles the limit while durable compaction is unavailable.
+    let mut pinned = Message::tool_result("orphan", "Old result.");
+    pinned.never_compress = true;
+    session.messages.insert(3, pinned);
 
     let prepared = prepare_round_context(
         &mut session,

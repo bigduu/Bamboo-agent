@@ -637,7 +637,8 @@ sessions in the Host, with separate executors for the external actor backends.
 | Field | Purpose |
 |---|---|
 | `max_concurrent` | Cap on simultaneously running sub-agents (default: 200). |
-| `max_admitted_per_root` | Optional positive cap on admitted native Child runs across a Root tree. A reservation counts from launch preparation through publication, including queued runs. A full Root reports a capacity error. Restart the Host to apply a saved change. |
+| `max_admitted_per_root` | Optional positive cap on unexpired Child Actor leases in one Root tree. Native tasks, owned local Actors, and broker placements using the Host's Actor Directory share it. A reservation counts before the Child starts and releases capacity on completion, cancellation, or lease expiry. |
+| `max_descendants_per_root` | Optional positive cap on retained Child sessions in one Root tree, including nested and completed Children. Each durable Child identity counts once, and deleting the session frees its slot. |
 | `max_spawn_depth` | Maximum depth for new child sessions. Defaults to 4. A root is at depth 0, and 0 disables new children. |
 | `max_total_secs` | Total time limit for a built-in local Child run in seconds (default: 3600). |
 | `max_idle_secs` | Time without recognized activity before cancelling a built-in local Child run, in seconds (default: 900). |
@@ -662,6 +663,10 @@ sessions in the Host, with separate executors for the external actor backends.
 | `codex_allow_danger_bypass` | Second gate for disabling the OS sandbox. The live parent must also be in bypass mode; root workers always downgrade and warn. |
 | `remote_placements` / `schedulable_placements` | Where a sub-agent may run (local / a named Cluster Fabric node) and whether schedules may target it. |
 | `mcp_role_allowlist` | Restrict which MCP servers a sub-agent role may see. |
+
+Restart the Host to apply the Root Child limits. Hosts that share a Session
+store use the same configured limits. A native Child coordinator keeps its
+local Root admission slot through completion publication.
 
 When the nesting cap changes, the host applies it to later child creation.
 Existing child sessions and their history stay available. The tool set of a
@@ -877,6 +882,66 @@ catastrophic commands (`sudo`, `curl | sh`, `dd`, `rm -rf /`, …). The stronger
 `auto` mode emits no approval prompt, including for those forced-ask cases, but
 still enforces explicit policy and platform denials.
 
+### Native shell sandbox on macOS and Linux
+
+Set `BAMBOO_SHELL_SANDBOX=project` in the Host environment to confine native
+`exec_command` invocations. Select one canonical absolute project directory with
+`BAMBOO_SHELL_PROJECT_ROOT`. A session must also have that same Host-bound
+workspace. Its `workdir` may select a subdirectory. The default mode is `off`.
+
+Build the native policy helper on the operating system and architecture where
+Bamboo runs. Install it in an operator-controlled directory outside the project.
+The optional second argument selects an existing Codex repository containing
+the pinned commit. The builder otherwise fetches that commit from OpenAI.
+Linux builds also need a C compiler, `pkg-config` and libcap development files
+(`libcap-dev` on Debian and Ubuntu).
+
+```sh
+scripts/build-shell-policy.sh "$HOME/.local/lib/bamboo"
+export BAMBOO_SHELL_POLICY_HELPER="$HOME/.local/lib/bamboo/bamboo-shell-policy"
+export BAMBOO_SHELL_PROJECT_ROOT="$(cd /path/to/project && pwd -P)"
+export BAMBOO_SHELL_SANDBOX=project
+bamboo serve
+```
+
+The Host also looks for `bamboo-shell-policy` beside its executable when
+`BAMBOO_SHELL_POLICY_HELPER` is unset. Both platforms use the Codex minimal
+platform reads, the project write grant, a private temporary directory and
+restricted networking. Codex protects repository metadata including `.git`.
+Commands start with `/bin/sh`, a system-only `PATH`, and a private `HOME` and
+`TMPDIR`. Login-shell configuration and Host environment credentials stay
+outside the child environment.
+
+Linux uses bubblewrap namespaces and seccomp. A compatible system `bwrap`
+in the system PATH takes precedence. The builder also supplies Codex's pinned
+bubblewrap and embeds its checksum in the helper. Keep the installed
+`bamboo-shell-policy` symlink with its complete bundle. The Linux runtime must
+permit unprivileged user namespaces and the operations bubblewrap needs.
+Containers that block those operations receive a preflight error. Linux
+minimal platform reads include system trees such as `/usr` and `/etc`.
+[Pinned Linux sandbox source](https://github.com/openai/codex/tree/a956835d020762cb2b570053af06f643a11c0ecc/codex-rs/linux-sandbox)
+· [Bundled bubblewrap source](https://github.com/openai/codex/tree/a956835d020762cb2b570053af06f643a11c0ecc/codex-rs/vendor/bubblewrap).
+
+macOS uses Seatbelt. On installations where Xcode supplies Git,
+`/usr/bin/git status` can stop at `xcode-select` because the developer tools
+are outside the minimal read grant.
+Linked worktrees can also use Git metadata outside the project. Git, external
+SDKs, Homebrew tools and shared caches need their own verified access policy.
+
+Bamboo checks sandbox enforcement before executing command text. An invalid
+setting, missing binding or helper, unsupported platform, or failed preflight
+returns a tool error. Interactive input, EOF, output retention and stop use the
+existing per-session command handle. A stop confirms cleanup after process-group
+reaping and private directory removal. A removal failure is reported in the
+terminal tool result and leaves cleanup unconfirmed. File tools, plugins,
+browsers and external agent executors have their own permission boundaries.
+This source integration requires a separately built helper. [Pinned Codex policy source](https://github.com/openai/codex/tree/a956835d020762cb2b570053af06f643a11c0ecc/codex-rs/sandboxing).
+
+To exercise a real Host, a loopback provider and persisted tool history, run
+`python3 scripts/project-shell-sandbox/verify-server.py /path/to/bamboo /path/to/bamboo-shell-policy`.
+Add `--expect-unavailable` to verify refusal in a Linux runtime where bubblewrap
+cannot start.
+
 ## Model limits (`model_limits.json`)
 
 `${data_dir}/model_limits.json` supplies context and output limits for individual
@@ -999,6 +1064,7 @@ suffixes. [Provider variables and account scope](#choosing-a-provider-and-model)
 | Var | Effect |
 |---|---|
 | `BAMBOO_LLM_MAX_RETRIES` / `BAMBOO_LLM_RETRY_BASE_DELAY_MS` / `BAMBOO_LLM_RETRY_MAX_DELAY_MS` | LLM HTTP request retry policy. |
+| `BAMBOO_PROVIDER_TRANSCRIPT_RETENTION` | Optional JSON limits on [historical provider-native replay data](#provider-transcript-retention). |
 | `BAMBOO_RESPONSES_DEBUG` / `BAMBOO_RESPONSES_DEBUG_FILE` | Dump raw OpenAI Responses API traffic to a file for debugging. |
 | `BAMBOO_PYTHON` | Python interpreter override. |
 
@@ -1017,6 +1083,27 @@ suffixes. [Provider variables and account scope](#choosing-a-provider-and-model)
 Everything above is read via plain `std::env::var`, so it can also be set
 through your process manager / Docker Compose / systemd unit rather than
 exported in a shell.
+
+### Provider transcript retention
+
+At startup, set `BAMBOO_PROVIDER_TRANSCRIPT_RETENTION` to a JSON object such as
+`{"historical_epochs":2,"retained_groups":128,"compact_json_bytes":262144}`.
+All three fields are required and accept nonnegative integers. Leaving the
+variable unset disables automatic pruning.
+
+Full session saves and Actor appends that add native groups evict complete
+historical epochs, oldest first. `historical_epochs` counts older epochs with
+groups. `retained_groups` and `compact_json_bytes` include the active epoch
+and the byte limit counts the stored compact JSON, including metadata and
+fields preserved by Actor appends. Bamboo keeps the active
+epoch whole even when it exceeds either total limit, with no historical groups
+retained in that case. The ordinary conversation history remains available.
+
+The session file records the retained epoch boundary across restarts and
+configuration changes. Hosts sharing the same store should use the same limits.
+`GET /api/v1/metrics/persistence` reports compact footprint samples and
+`provider_transcript.retention` counters for pruned epochs, groups, bytes,
+the triggering limits, and active-epoch overflow. These fields hold numbers only.
 
 ## Secrets and masking
 

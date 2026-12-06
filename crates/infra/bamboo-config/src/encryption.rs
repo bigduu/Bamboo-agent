@@ -1,13 +1,23 @@
 use aes_gcm::{
-    aead::{Aead, KeyInit},
+    aead::{Aead, KeyInit, Payload},
     Aes256Gcm, Nonce,
 };
 use anyhow::{anyhow, Result};
 use rand::RngExt;
 use sha2::{Digest, Sha256};
+use std::io::ErrorKind;
+use std::path::Path;
 use std::process::Command;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use crate::config_store::AtomicFileStore;
+use crate::master_key::{read_environment_key, MasterKey, MasterKeyError};
+
+#[cfg(test)]
+use crate::master_key::KEY_ENV_VAR;
 #[cfg(not(any(test, feature = "test-utils")))]
-use std::sync::OnceLock;
+use std::{collections::BTreeMap, path::PathBuf, sync::Mutex};
 
 /// Hide console window on Windows. No-op on non-Windows.
 fn hide_window_for_std_command(command: &mut Command) {
@@ -28,154 +38,183 @@ fn trace_windows_command<S: AsRef<str>, I: IntoIterator<Item = S>>(
     // No-op
 }
 
-const KEY_ENV_VAR: &str = "BAMBOO_CONFIG_ENCRYPTION_KEY";
 const KEY_DERIVATION_CONTEXT: &[u8] = b"bamboo-config-encryption-v1";
 const KEY_FILE_NAME: &str = ".bamboo_encryption_key";
+const V2_AAD_PREFIX: &[u8] = b"io.github.bigduu.bamboo.config-ciphertext.v2";
+const GCM_TAG_BYTES: usize = 16;
+const MAX_V2_CIPHERTEXT_BYTES: usize = 4 * 1024 * 1024;
+
+/// The exact source identity requested by a ciphertext reader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CiphertextKeyRequest {
+    Legacy,
+    Versioned { data_dir_id: Uuid, key_id: Uuid },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum CiphertextReadError {
+    #[error(transparent)]
+    MasterKey(#[from] MasterKeyError),
+    #[error("Invalid encrypted format")]
+    InvalidFormat,
+    #[error("Unsupported ciphertext version")]
+    UnsupportedVersion,
+    #[error("Invalid ciphertext key identifier")]
+    InvalidKeyId,
+    #[error("Ciphertext format or key identifier differs from credential metadata")]
+    MetadataMismatch,
+    #[error("Invalid nonce length")]
+    InvalidNonceLength,
+    #[error("Invalid nonce encoding")]
+    InvalidNonce,
+    #[error("Invalid ciphertext length")]
+    InvalidCiphertextLength,
+    #[error("Invalid ciphertext encoding")]
+    InvalidCiphertext,
+    #[error("Decryption failed")]
+    AuthenticationFailed,
+    #[error("Invalid UTF-8 in decrypted data")]
+    InvalidPlaintext,
+}
+
+impl CiphertextReadError {
+    pub(crate) fn into_legacy_error(self) -> anyhow::Error {
+        match self {
+            Self::MasterKey(error) => error.into(),
+            error => error.into(),
+        }
+    }
+}
 
 #[cfg(any(test, feature = "test-utils"))]
 use std::cell::RefCell;
 
-// Cache the computed key to avoid repeated syscalls and file IO at runtime.
-//
-// Important: tests often mutate env vars; we intentionally do not cache in tests.
 #[cfg(not(any(test, feature = "test-utils")))]
-static KEY_CACHE: OnceLock<Vec<u8>> = OnceLock::new();
+static LEGACY_KEYS: Mutex<BTreeMap<PathBuf, MasterKey>> = Mutex::new(BTreeMap::new());
 
 // Test-only override to avoid mutating process-wide environment variables (which
 // is not thread-safe under concurrent test execution). Thread-local to prevent
 // cross-test interference under `cargo test` parallelism.
 #[cfg(any(test, feature = "test-utils"))]
 thread_local! {
-    static TEST_KEY_OVERRIDE: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+    static TEST_KEY_OVERRIDE: RefCell<Option<Result<MasterKey, MasterKeyError>>> = const { RefCell::new(None) };
 }
 
-/// Get the encryption key.
-/// Priority: environment variable, machine-derived key, then random fallback.
-pub fn get_encryption_key() -> Vec<u8> {
+/// Get the key for the existing ciphertext format in the active data directory.
+/// An explicit environment key or existing key file must decode successfully.
+/// Unconfigured installations use the legacy bootstrap and persist its result.
+pub fn get_encryption_key() -> Result<MasterKey, MasterKeyError> {
+    let data_dir = crate::paths::bamboo_dir();
     #[cfg(not(any(test, feature = "test-utils")))]
     {
-        // Initialize inside OnceLock so concurrent first users cannot each
-        // return a different freshly generated key while only one wins the
-        // cache race.
-        KEY_CACHE.get_or_init(get_encryption_key_uncached).clone()
+        let directory = legacy_cache_path(&data_dir);
+        let mut keys = LEGACY_KEYS
+            .lock()
+            .map_err(|_| MasterKeyError::KeyUnavailable)?;
+        if let Some(key) = keys.get(&directory) {
+            return Ok(key.clone());
+        }
+        let key = resolve_legacy_key(&directory)?;
+        keys.insert(legacy_cache_path(&directory), key.clone());
+        Ok(key)
     }
 
     #[cfg(any(test, feature = "test-utils"))]
-    get_encryption_key_uncached()
+    {
+        if let Some(result) = TEST_KEY_OVERRIDE.with(|cell| cell.borrow().clone()) {
+            return result;
+        }
+        resolve_legacy_key(&data_dir)
+    }
 }
 
-fn get_encryption_key_uncached() -> Vec<u8> {
-    #[cfg(any(test, feature = "test-utils"))]
-    if let Some(key) = TEST_KEY_OVERRIDE.with(|cell| cell.borrow().clone()) {
-        return key;
+#[cfg(not(any(test, feature = "test-utils")))]
+fn legacy_cache_path(directory: &Path) -> PathBuf {
+    directory
+        .canonicalize()
+        .or_else(|_| std::path::absolute(directory))
+        .unwrap_or_else(|_| directory.to_path_buf())
+}
+
+fn resolve_legacy_key(data_dir: &Path) -> Result<MasterKey, MasterKeyError> {
+    if let Some(key) = read_environment_key()? {
+        return Ok(key);
     }
 
-    if let Some(key) = read_env_key() {
-        return key;
+    let key_path = data_dir.join(KEY_FILE_NAME);
+    if let Some(key) = read_key_file(&key_path)? {
+        return Ok(key);
     }
 
-    if let Some(key) = read_key_file() {
-        return key;
+    let key = machine_identifier().map_or_else(
+        || {
+            let mut bytes = Zeroizing::new([0; 32]);
+            rand::rng().fill(&mut bytes[..]);
+            MasterKey::from_bytes(*bytes)
+        },
+        |machine_id| derive_key(machine_id.as_bytes()),
+    );
+    let encoded = Zeroizing::new(hex::encode(key.as_ref()));
+    // Use the existing sensitive writer. Another process may have published a
+    // key since the first read; in that case, resolve the winning key.
+    let installed = AtomicFileStore::new(&key_path)
+        .sensitive(true)
+        .write_bytes_if_state(None, encoded.as_bytes())
+        .map_err(|_| MasterKeyError::KeyUnavailable)?;
+    if installed {
+        Ok(key)
+    } else {
+        read_key_file(&key_path)?.ok_or(MasterKeyError::KeyMissing)
     }
-
-    if let Some(machine_id) = machine_identifier() {
-        let key = derive_key(machine_id.as_bytes());
-        // Best-effort: persist the derived key so future runs don't depend on host ID lookups.
-        let _ = write_key_file(&key);
-        return key;
-    }
-
-    // Last-resort fallback: generate a key and persist it so encryption remains stable
-    // even if host identifiers are unavailable (e.g. sandboxed environments).
-    let mut key_bytes = [0u8; 32];
-    rand::rng().fill(&mut key_bytes);
-    let key = key_bytes.to_vec();
-    let _ = write_key_file(&key);
-    key
 }
 
 #[cfg(any(test, feature = "test-utils"))]
 pub struct TestKeyGuard {
-    previous: Option<Vec<u8>>,
+    previous: Option<Result<MasterKey, MasterKeyError>>,
 }
 
 #[cfg(any(test, feature = "test-utils"))]
 impl Drop for TestKeyGuard {
     fn drop(&mut self) {
         TEST_KEY_OVERRIDE.with(|cell| {
-            *cell.borrow_mut() = self.previous.clone();
+            *cell.borrow_mut() = self.previous.take();
         });
     }
 }
 
 #[cfg(any(test, feature = "test-utils"))]
 pub fn set_test_encryption_key(key: [u8; 32]) -> TestKeyGuard {
-    let previous = TEST_KEY_OVERRIDE.with(|cell| cell.replace(Some(key.to_vec())));
+    set_test_encryption_key_result(Ok(MasterKey::from_bytes(key)))
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+pub fn set_test_encryption_key_error(error: MasterKeyError) -> TestKeyGuard {
+    set_test_encryption_key_result(Err(error))
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+fn set_test_encryption_key_result(result: Result<MasterKey, MasterKeyError>) -> TestKeyGuard {
+    let previous = TEST_KEY_OVERRIDE.with(|cell| cell.replace(Some(result)));
     TestKeyGuard { previous }
 }
 
-fn read_env_key() -> Option<Vec<u8>> {
-    let key_hex = std::env::var(KEY_ENV_VAR).ok()?;
-    let key = hex::decode(key_hex).ok()?;
-    (key.len() == 32).then_some(key)
-}
-
-fn derive_key(material: &[u8]) -> Vec<u8> {
+fn derive_key(material: &[u8]) -> MasterKey {
     let mut hasher = Sha256::new();
     hasher.update(KEY_DERIVATION_CONTEXT);
     hasher.update(material);
-    hasher.finalize().to_vec()
+    MasterKey::from_bytes(hasher.finalize().into())
 }
 
-fn key_file_path() -> std::path::PathBuf {
-    crate::paths::bamboo_dir().join(KEY_FILE_NAME)
-}
-
-fn read_key_file() -> Option<Vec<u8>> {
-    let path = key_file_path();
-    let raw = std::fs::read_to_string(path).ok()?;
-    let trimmed = raw.trim();
-    let decoded = hex::decode(trimmed).ok()?;
-    (decoded.len() == 32).then_some(decoded)
-}
-
-fn write_key_file(key: &[u8]) -> Result<()> {
-    if key.len() != 32 {
-        return Err(anyhow!("Invalid encryption key length: {}", key.len()));
-    }
-
-    let path = key_file_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| anyhow!("Failed to create key dir {}: {e}", parent.display()))?;
-    }
-
-    // Store as hex for easy inspection/backup. This file is the MASTER key for
-    // decrypting all API keys / proxy auth / MCP secrets, so it must NEVER be
-    // world/group readable. On Unix, create it 0600 ATOMICALLY (mode applies at
-    // creation) rather than fs::write + chmod, which would leave a brief umask-perm
-    // (0644) window an attacker could read in. #31.
-    let contents = hex::encode(key);
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&path)
-            .map_err(|e| anyhow!("Failed to write key file {}: {e}", path.display()))?;
-        file.write_all(contents.as_bytes())
-            .map_err(|e| anyhow!("Failed to write key file {}: {e}", path.display()))?;
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(&path, contents)
-            .map_err(|e| anyhow!("Failed to write key file {}: {e}", path.display()))?;
-    }
-    Ok(())
+fn read_key_file(path: &Path) -> Result<Option<MasterKey>, MasterKeyError> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => Zeroizing::new(raw),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == ErrorKind::InvalidData => {
+            return Err(MasterKeyError::InvalidKey)
+        }
+        Err(_) => return Err(MasterKeyError::KeyUnavailable),
+    };
+    MasterKey::from_hex(raw.trim()).map(Some)
 }
 
 fn machine_identifier() -> Option<String> {
@@ -387,8 +426,8 @@ fn extract_quoted_property(content: &str, key: &str) -> Option<String> {
 /// Encrypt data.
 /// Returns: nonce(12 bytes) + ciphertext.
 pub fn encrypt(plaintext: &str) -> Result<String> {
-    let key = get_encryption_key();
-    encrypt_with_key(plaintext, &key)
+    let key = get_encryption_key()?;
+    encrypt_with_key(plaintext, key.as_ref())
 }
 
 fn encrypt_with_key(plaintext: &str, key: &[u8]) -> Result<String> {
@@ -408,95 +447,317 @@ fn encrypt_with_key(plaintext: &str, key: &[u8]) -> Result<String> {
     Ok(result)
 }
 
-/// Decrypt data.
+/// Decrypt ciphertext using the existing runtime's v1 key source.
 pub fn decrypt(encrypted: &str) -> Result<String> {
-    let (nonce, ciphertext) = parse_encrypted(encrypted)?;
-    let key = get_encryption_key();
-    decrypt_ciphertext(nonce, &ciphertext, &key)
+    decrypt_with_resolver(encrypted, None, legacy_ciphertext_key)
+        .map_err(CiphertextReadError::into_legacy_error)
 }
 
-fn parse_encrypted(encrypted: &str) -> Result<([u8; 12], Vec<u8>)> {
-    let parts: Vec<&str> = encrypted.split(':').collect();
-    if parts.len() != 2 {
-        return Err(anyhow!("Invalid encrypted format"));
+/// Decode v1 or v2, then request only the matching key from the supplied
+/// resolver. The caller supplies the selected directory identity for v2.
+/// V2 ciphertext, including the authentication tag, is limited to 4 MiB.
+/// The reader itself performs no key discovery or writes.
+pub fn decrypt_with_resolver(
+    encrypted: &str,
+    data_dir_id: Option<Uuid>,
+    resolve_key: impl FnOnce(CiphertextKeyRequest) -> Result<MasterKey, MasterKeyError>,
+) -> Result<String, CiphertextReadError> {
+    ParsedCiphertext::parse(encrypted)?.decrypt(data_dir_id, resolve_key)
+}
+
+pub(crate) fn legacy_ciphertext_key(
+    request: CiphertextKeyRequest,
+) -> Result<MasterKey, MasterKeyError> {
+    match request {
+        CiphertextKeyRequest::Legacy => get_encryption_key(),
+        CiphertextKeyRequest::Versioned { .. } => Err(MasterKeyError::KeyUnavailable),
+    }
+}
+
+pub(crate) struct ParsedCiphertext {
+    key_id: Option<Uuid>,
+    nonce: [u8; 12],
+    ciphertext: Vec<u8>,
+}
+
+impl ParsedCiphertext {
+    fn parse(encrypted: &str) -> Result<Self, CiphertextReadError> {
+        let (first, remainder) = encrypted
+            .split_once(':')
+            .ok_or(CiphertextReadError::InvalidFormat)?;
+        let (key_id, nonce, ciphertext) = if first == "v2" {
+            let (key_id, remainder) = remainder
+                .split_once(':')
+                .ok_or(CiphertextReadError::InvalidFormat)?;
+            let (nonce, ciphertext) = remainder
+                .split_once(':')
+                .ok_or(CiphertextReadError::InvalidFormat)?;
+            (Some(parse_key_id(key_id)?), nonce, ciphertext)
+        } else if first.strip_prefix('v').is_some_and(|version| {
+            !version.is_empty() && version.bytes().all(|byte| byte.is_ascii_digit())
+        }) {
+            return Err(CiphertextReadError::UnsupportedVersion);
+        } else {
+            (None, first, remainder)
+        };
+        if ciphertext.contains(':') {
+            return Err(CiphertextReadError::InvalidFormat);
+        }
+        let mut nonce_bytes = [0; 12];
+        if nonce.len() != nonce_bytes.len() * 2 {
+            return Err(CiphertextReadError::InvalidNonceLength);
+        }
+        hex::decode_to_slice(nonce, &mut nonce_bytes)
+            .map_err(|_| CiphertextReadError::InvalidNonce)?;
+
+        let bytes = ciphertext.len() / 2;
+        let max = if key_id.is_some() {
+            MAX_V2_CIPHERTEXT_BYTES as u64
+        } else {
+            // Retain the size range accepted by the legacy AES-GCM writer.
+            aes_gcm::P_MAX + GCM_TAG_BYTES as u64
+        };
+        if ciphertext.len() % 2 != 0 || bytes < GCM_TAG_BYTES || bytes as u64 > max {
+            return Err(CiphertextReadError::InvalidCiphertextLength);
+        }
+        let ciphertext =
+            hex::decode(ciphertext).map_err(|_| CiphertextReadError::InvalidCiphertext)?;
+        Ok(Self {
+            key_id,
+            nonce: nonce_bytes,
+            ciphertext,
+        })
     }
 
-    let nonce_bytes = hex::decode(parts[0]).map_err(|e| anyhow!("Invalid nonce: {e}"))?;
-    let ciphertext = hex::decode(parts[1]).map_err(|e| anyhow!("Invalid ciphertext: {e}"))?;
-
-    if nonce_bytes.len() != 12 {
-        return Err(anyhow!(
-            "Invalid nonce length: expected 12, got {}",
-            nonce_bytes.len()
-        ));
+    pub(crate) fn for_credential(
+        encrypted: &str,
+        key_version: u32,
+        key_id: Option<&str>,
+    ) -> Result<Self, CiphertextReadError> {
+        let declared_key_id = match (key_version, key_id) {
+            (1, None) => None,
+            (2, Some(id)) => Some(parse_key_id(id)?),
+            (1 | 2, _) => return Err(CiphertextReadError::MetadataMismatch),
+            _ => return Err(CiphertextReadError::UnsupportedVersion),
+        };
+        let parsed = Self::parse(encrypted)?;
+        if parsed.key_id != declared_key_id {
+            return Err(CiphertextReadError::MetadataMismatch);
+        }
+        Ok(parsed)
     }
 
-    let nonce_array: [u8; 12] = nonce_bytes.as_slice().try_into().map_err(|_| {
-        anyhow!(
-            "Invalid nonce length: expected 12, got {}",
-            nonce_bytes.len()
-        )
-    })?;
-    Ok((nonce_array, ciphertext))
+    pub(crate) fn decrypt(
+        self,
+        data_dir_id: Option<Uuid>,
+        resolve_key: impl FnOnce(CiphertextKeyRequest) -> Result<MasterKey, MasterKeyError>,
+    ) -> Result<String, CiphertextReadError> {
+        let (request, aad) = match self.key_id {
+            Some(key_id) => {
+                let data_dir_id = data_dir_id
+                    .filter(|id| !id.is_nil())
+                    .ok_or(MasterKeyError::KeyUnavailable)?;
+                // Stable v2 associated data is this domain followed by the two
+                // UUIDs in binary form, directory first and generation second.
+                let mut aad = Vec::from(V2_AAD_PREFIX);
+                aad.extend_from_slice(data_dir_id.as_bytes());
+                aad.extend_from_slice(key_id.as_bytes());
+                (
+                    CiphertextKeyRequest::Versioned {
+                        data_dir_id,
+                        key_id,
+                    },
+                    aad,
+                )
+            }
+            None => (CiphertextKeyRequest::Legacy, Vec::new()),
+        };
+        let key = resolve_key(request)?;
+        let cipher =
+            Aes256Gcm::new_from_slice(key.as_ref()).map_err(|_| MasterKeyError::InvalidKey)?;
+        let plaintext = cipher
+            .decrypt(
+                &Nonce::from(self.nonce),
+                Payload {
+                    msg: &self.ciphertext,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| CiphertextReadError::AuthenticationFailed)?;
+        String::from_utf8(plaintext).map_err(|_| CiphertextReadError::InvalidPlaintext)
+    }
 }
 
-fn decrypt_with_key(encrypted: &str, key: &[u8]) -> Result<String> {
-    let (nonce, ciphertext) = parse_encrypted(encrypted)?;
-    decrypt_ciphertext(nonce, &ciphertext, key)
-}
-
-fn decrypt_ciphertext(nonce_array: [u8; 12], ciphertext: &[u8], key: &[u8]) -> Result<String> {
-    let cipher =
-        Aes256Gcm::new_from_slice(key).map_err(|e| anyhow!("Failed to create cipher: {e}"))?;
-    let nonce = Nonce::from(nonce_array);
-    let plaintext = cipher
-        .decrypt(&nonce, ciphertext)
-        .map_err(|e| anyhow!("Decryption failed: {e}"))?;
-
-    String::from_utf8(plaintext).map_err(|e| anyhow!("Invalid UTF-8: {e}"))
+fn parse_key_id(id: &str) -> Result<Uuid, CiphertextReadError> {
+    let parsed = Uuid::parse_str(id).map_err(|_| CiphertextReadError::InvalidKeyId)?;
+    if parsed.is_nil() || parsed.hyphenated().to_string() != id {
+        return Err(CiphertextReadError::InvalidKeyId);
+    }
+    Ok(parsed)
 }
 
 /// Share operations may use an already initialized runtime key, but must never
 /// trigger machine-identity discovery, process execution, or key creation.
 /// Keep the key inside this module; the sharing API cannot obtain its bytes.
-fn with_initialized_key<T>(operation: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
+fn initialized_key() -> Result<MasterKey, MasterKeyError> {
     #[cfg(any(test, feature = "test-utils"))]
-    {
-        TEST_KEY_OVERRIDE.with(|slot| {
-            let key = slot.borrow();
-            let key = key
-                .as_deref()
-                .ok_or_else(|| anyhow!("credential key is not initialized"))?;
-            operation(key)
-        })
-    }
+    let key = TEST_KEY_OVERRIDE
+        .with(|slot| slot.borrow().clone())
+        .transpose()?;
     #[cfg(not(any(test, feature = "test-utils")))]
-    {
-        let key = KEY_CACHE
-            .get()
-            .ok_or_else(|| anyhow!("credential key is not initialized"))?;
-        operation(key)
-    }
+    let key = LEGACY_KEYS
+        .lock()
+        .map_err(|_| MasterKeyError::KeyUnavailable)?
+        .get(&legacy_cache_path(&crate::paths::bamboo_dir()))
+        .cloned();
+    key.ok_or(MasterKeyError::KeyMissing)
 }
 
 pub(crate) fn encrypt_initialized(plaintext: &str) -> Result<String> {
-    with_initialized_key(|key| encrypt_with_key(plaintext, key))
+    encrypt_with_key(plaintext, initialized_key()?.as_ref())
 }
 
 pub(crate) fn decrypt_initialized(encrypted: &str) -> Result<String> {
-    with_initialized_key(|key| decrypt_with_key(encrypted, key))
+    decrypt_with_resolver(encrypted, None, |_| initialized_key())
+        .map_err(CiphertextReadError::into_legacy_error)
 }
 
 pub(crate) fn require_initialized_key() -> Result<()> {
-    with_initialized_key(|_| Ok(()))
+    initialized_key().map(drop).map_err(Into::into)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::ffi::OsString;
     use std::sync::Mutex;
     use tempfile::TempDir;
+
+    pub(crate) const FIXTURE_DATA_DIR: Uuid =
+        Uuid::from_u128(0x61686be7_69c2_4cb4_956a_206041737c0f);
+    pub(crate) const FIXTURE_KEY_ID: Uuid = Uuid::from_u128(0xfd111d88_14bd_4d8d_a074_6cd5d3060ee3);
+    pub(crate) const FIXTURE_KEY: [u8; 32] = [0x73; 32];
+    // Fixed AES-256-GCM fixtures for `fixture-token`, independently sealed
+    // with CryptoKit and two distinct nonces.
+    const FIXTURE_V1: &str =
+        "000102030405060708090a0b:dfb439e82038a432b528bd8317cc227b0be29e4c54bb7cf3d12eb80d45";
+    pub(crate) const FIXTURE_V2: &str = concat!(
+        "v2:fd111d88-14bd-4d8d-a074-6cd5d3060ee3:101112131415161718191a1b:",
+        "fbdd88648c3b776e4db15f58ae8f2349463c230ac53152fa0458789db7"
+    );
+
+    #[test]
+    fn fixed_v1_ciphertext_is_readable_through_the_legacy_and_injected_paths() {
+        let _fixed_key = set_test_encryption_key(FIXTURE_KEY);
+        assert_eq!(decrypt(FIXTURE_V1).unwrap(), "fixture-token");
+        let read = decrypt_with_resolver(FIXTURE_V1, None, |request| {
+            assert_eq!(request, CiphertextKeyRequest::Legacy);
+            Ok(MasterKey::from_bytes(FIXTURE_KEY))
+        });
+        assert_eq!(read.unwrap(), "fixture-token");
+    }
+
+    #[test]
+    fn v2_ciphertext_authenticates_the_directory_generation_nonce_and_tag() {
+        let plaintext = decrypt_with_resolver(FIXTURE_V2, Some(FIXTURE_DATA_DIR), |request| {
+            assert_eq!(
+                request,
+                CiphertextKeyRequest::Versioned {
+                    data_dir_id: FIXTURE_DATA_DIR,
+                    key_id: FIXTURE_KEY_ID,
+                }
+            );
+            Ok(MasterKey::from_bytes(FIXTURE_KEY))
+        })
+        .unwrap();
+        assert_eq!(plaintext, "fixture-token");
+
+        let another_generation = FIXTURE_V2.replacen(
+            "fd111d88-14bd-4d8d-a074-6cd5d3060ee3",
+            "fd111d88-14bd-4d8d-a074-6cd5d3060ee4",
+            1,
+        );
+        let changed_nonce =
+            FIXTURE_V2.replacen("101112131415161718191a1b", "201112131415161718191a1b", 1);
+        let changed_tag = FIXTURE_V2.replacen("0458789db7", "0458789db6", 1);
+        for (ciphertext, directory, key) in [
+            (FIXTURE_V2, Uuid::from_u128(42), FIXTURE_KEY),
+            (FIXTURE_V2, FIXTURE_DATA_DIR, [0x74; 32]),
+            (another_generation.as_str(), FIXTURE_DATA_DIR, FIXTURE_KEY),
+            (changed_nonce.as_str(), FIXTURE_DATA_DIR, FIXTURE_KEY),
+            (changed_tag.as_str(), FIXTURE_DATA_DIR, FIXTURE_KEY),
+        ] {
+            let result = decrypt_with_resolver(ciphertext, Some(directory), |_| {
+                Ok(MasterKey::from_bytes(key))
+            });
+            assert_eq!(result, Err(CiphertextReadError::AuthenticationFailed));
+        }
+    }
+
+    #[test]
+    fn versioned_reader_rejects_invalid_format_before_key_resolution() {
+        let oversized = format!(
+            "v2:{FIXTURE_KEY_ID}:101112131415161718191a1b:{}",
+            "00".repeat(MAX_V2_CIPHERTEXT_BYTES + 1)
+        );
+        let noncanonical_id = FIXTURE_V2.replacen(
+            "fd111d88-14bd-4d8d-a074-6cd5d3060ee3",
+            "FD111D88-14BD-4D8D-A074-6CD5D3060EE3",
+            1,
+        );
+        let short_nonce = FIXTURE_V2.replacen("101112131415161718191a1b", "10111213", 1);
+        for (ciphertext, expected) in [
+            (
+                oversized.as_str(),
+                CiphertextReadError::InvalidCiphertextLength,
+            ),
+            (noncanonical_id.as_str(), CiphertextReadError::InvalidKeyId),
+            (
+                short_nonce.as_str(),
+                CiphertextReadError::InvalidNonceLength,
+            ),
+            ("v3:00:00:00", CiphertextReadError::UnsupportedVersion),
+            ("v2:00:00:00:00", CiphertextReadError::InvalidKeyId),
+            (
+                "000102030405060708090a0b:00",
+                CiphertextReadError::InvalidCiphertextLength,
+            ),
+        ] {
+            assert_eq!(
+                decrypt_with_resolver(ciphertext, Some(FIXTURE_DATA_DIR), |_| panic!(
+                    "format validation must precede key lookup"
+                )),
+                Err(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn versioned_reader_reports_the_requested_generation_key_failure() {
+        for error in [MasterKeyError::KeyMissing, MasterKeyError::KeyLocked] {
+            assert_eq!(
+                decrypt_with_resolver(FIXTURE_V2, Some(FIXTURE_DATA_DIR), |request| {
+                    assert_eq!(
+                        request,
+                        CiphertextKeyRequest::Versioned {
+                            data_dir_id: FIXTURE_DATA_DIR,
+                            key_id: FIXTURE_KEY_ID
+                        }
+                    );
+                    Err(error)
+                }),
+                Err(CiphertextReadError::MasterKey(error))
+            );
+        }
+        assert_eq!(
+            decrypt_with_resolver(FIXTURE_V2, None, |_| panic!(
+                "v2 needs a directory identity"
+            )),
+            Err(CiphertextReadError::MasterKey(
+                MasterKeyError::KeyUnavailable
+            ))
+        );
+    }
 
     struct EnvVarGuard {
         key: &'static str,
@@ -570,7 +831,7 @@ mod tests {
         let expected = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
         let _key = EnvVarGuard::set(KEY_ENV_VAR, expected);
 
-        assert_eq!(get_encryption_key(), hex::decode(expected).unwrap());
+        assert!(get_encryption_key().unwrap().as_ref() == hex::decode(expected).unwrap());
     }
 
     #[test]
@@ -578,25 +839,21 @@ mod tests {
         let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
         let _key = EnvVarGuard::unset(KEY_ENV_VAR);
 
-        let first = get_encryption_key();
-        let second = get_encryption_key();
+        let first = get_encryption_key().unwrap();
+        let second = get_encryption_key().unwrap();
 
-        assert_eq!(first.len(), 32);
-        assert_eq!(second.len(), 32);
-        assert_eq!(first, second);
+        assert_eq!(first.as_ref().len(), 32);
+        assert!(first.as_ref() == second.as_ref());
     }
 
     #[test]
-    fn test_get_encryption_key_ignores_invalid_env_key() {
+    fn test_get_encryption_key_rejects_invalid_env_key() {
         let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
         let _key = EnvVarGuard::set(KEY_ENV_VAR, "abcd");
-
-        let first = get_encryption_key();
-        let second = get_encryption_key();
-
-        assert_eq!(first.len(), 32);
-        assert_eq!(second.len(), 32);
-        assert_eq!(first, second);
+        assert_eq!(
+            get_encryption_key().unwrap_err(),
+            MasterKeyError::InvalidKey
+        );
     }
 
     #[test]
@@ -608,15 +865,15 @@ mod tests {
         let _data_dir = EnvPathGuard::set("BAMBOO_DATA_DIR", dir.path());
 
         // First call should create the key file (either derived or random).
-        let first = get_encryption_key();
-        assert_eq!(first.len(), 32);
+        let first = get_encryption_key().unwrap();
+        assert_eq!(first.as_ref().len(), 32);
 
         let key_path = crate::paths::bamboo_dir().join(KEY_FILE_NAME);
         assert!(key_path.exists(), "expected key file to exist");
 
         // Subsequent calls must be stable and load the same key.
-        let second = get_encryption_key();
-        assert_eq!(first, second);
+        let second = get_encryption_key().unwrap();
+        assert!(first.as_ref() == second.as_ref());
     }
 
     #[cfg(unix)]
@@ -630,7 +887,7 @@ mod tests {
         let _data_dir = EnvPathGuard::set("BAMBOO_DATA_DIR", dir.path());
 
         // Creating the key writes the master key file.
-        let _ = get_encryption_key();
+        get_encryption_key().unwrap();
         let key_path = crate::paths::bamboo_dir().join(KEY_FILE_NAME);
         assert!(key_path.exists(), "expected key file to exist");
 

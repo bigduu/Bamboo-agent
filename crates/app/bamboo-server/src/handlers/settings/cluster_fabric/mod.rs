@@ -487,6 +487,7 @@ async fn cluster_section_envelope(
         ConfigStoreError::Conflict { .. } => AppError::InternalError(anyhow::anyhow!(
             "cluster section snapshot returned an unexpected conflict"
         )),
+        ConfigStoreError::LegacyCredential(error) => error.into(),
         ConfigStoreError::Watch(error) => AppError::InternalError(anyhow::anyhow!(
             "cluster section snapshot watch failed: {error}"
         )),

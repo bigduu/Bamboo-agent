@@ -501,10 +501,11 @@ test("Observer API-only Clippy has one owner for the union of both runtime paths
 })
 
 function assertLinuxTestOwnership(definitions) {
+  const shellFixture = "scripts/project-shell-sandbox/verify-linux-feature.sh"
   const registered = {
     "ci.yml": {
-      "feature-shards": "The canonical isolated-default and explicit-feature test shards",
-      "arm64-feature": "Native Linux/Windows ARM64 embedded frontend acceptance",
+      "feature-shards": "Canonical test shards and the change-scoped x86_64 shell sandbox case",
+      "arm64-feature": "Native embedded frontend and the change-scoped Linux ARM64 shell sandbox case",
       "quick-checks": "Small synthetic workflow/controller policy fixtures",
       test: "Pinned legacy release policy fixtures; feature mode is admission only",
       "test-crates": "Pinned legacy release Unit acceptance until source cutover",
@@ -565,13 +566,34 @@ function assertLinuxTestOwnership(definitions) {
         assert.equal([...block.matchAll(/run: node scripts\/run-feature-tests\.cjs$/gmu)].length, 1)
         assert.doesNotMatch(block, /cargo test/u)
         const paths = [...block.matchAll(/\bscripts\/[a-zA-Z0-9_./-]+\.(?:cjs|mjs|js|py|sh)/gu)].map(match => match[0])
-        assert.ok(paths.every(name => ["scripts/run-feature-tests.cjs", "scripts/frontend-package.cjs"].includes(name)))
+        const secretServiceFixture = "scripts/run-linux-secret-service-tests.sh"
+        assert.ok(paths.every(name => ["scripts/run-feature-tests.cjs", "scripts/frontend-package.cjs", shellFixture, secretServiceFixture].includes(name)))
+        const nativeKeys = block.split("      - name: Verify the Linux configuration key on GNOME Keyring and KDE Wallet\n")[1]?.split("\n      - ")[0]
+        assert.ok(nativeKeys)
+        assert.match(nativeKeys, /if: matrix\.shard == 'packages-4'/u)
+        assert.match(block, /uses: actions\/checkout@v7\n        with:\n          fetch-depth: 2/u)
+        assert.ok(nativeKeys.includes('test "$(git rev-parse "${GITHUB_SHA}^1")" = "$BASE_SHA"'))
+        assert.ok(nativeKeys.includes('changed="$(git diff --name-only "$BASE_SHA" "$GITHUB_SHA" --'))
+        assert.match(nativeKeys, /default-bamboo-config\.log/u)
+        assert.match(nativeKeys, /compiledExecutable\(log, owner, process\.env\.CARGO_TARGET_DIR, "bamboo_config", "lib"\)/u)
+        assert.ok(nativeKeys.includes(secretServiceFixture))
+      }
+      if (file === "ci.yml" && ["feature-shards", "arm64-feature"].includes(id)) {
+        const arch = id === "feature-shards" ? "x86_64" : "ARM64"
+        const shellStep = block.split(`      - name: Verify native Linux ${arch} project shell\n`)[1]?.split("\n      - ")[0]
+        assert.ok(shellStep?.includes("needs.validation-source.outputs.shell_sandbox == 'true'"))
+        assert.ok(shellStep.includes(shellFixture))
+        assert.equal(block.split(shellFixture).length, 2)
       }
       if (file === "ci.yml" && id === "tool-event-recorder-e2e") {
         assert.match(block, /^    if: needs.validation-source.outputs.full == 'true'$/mu)
       }
     }
   }
+  const shell = readFileSync(shellFixture, "utf8")
+  assert.match(shell, /-p bamboo-tools --test project_shell -- --ignored --exact/u)
+  assert.match(shell, /grep -Fx "test \$case_name \.\.\. ok"/u)
+  assert.match(shell, /python3 scripts\/project-shell-sandbox\/verify-server\.py "\$binary"/u)
 }
 
 test("all agents share canonical feature tests instead of adding ordinary Linux PR producers", () => {
@@ -977,7 +999,17 @@ legacyTest("frozen promotion bootstrap is read-only and leaves merge-tree valida
     assert.match(source, /manual full CI on `F`[\s\S]*?optional diagnosis,[\s\S]*?not a second mandatory\s+full run/u)
   }
   assert.match(contributing, /This exception changes ordering only, not gates,\n   protection, publication authority or the `Promotion Source` contract/u)
-  assert.match(readFileSync("AGENTS.md", "utf8"), /CONTRIBUTING\.md#release-process/u)
+})
+
+test("source documentation admission verifies the PR merge before docs-only routing", () => {
+  const validation = job("validation-source")
+  const admission = validation.indexOf("- name: Check source documentation admission")
+  const routing = validation.indexOf("- name: Classify the tested changes")
+  assert.ok(admission >= 0 && routing > admission)
+  const step = validation.slice(admission, routing)
+  assert.match(step, /if: github\.event_name == 'pull_request'/u)
+  assert.match(step, /python3 -B scripts\/test_check_source_documentation\.py/u)
+  assert.match(step, /python3 -B scripts\/check_source_documentation\.py "\$PR_BASE_SHA" "\$GITHUB_SHA" --pr-head "\$PR_HEAD_SHA"/u)
 })
 
 test("frozen promotion proves exact ancestry, accepts dev advancement, and rejects missing or changed proof", () => {

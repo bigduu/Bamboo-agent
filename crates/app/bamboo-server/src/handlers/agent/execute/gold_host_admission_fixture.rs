@@ -147,8 +147,8 @@ async fn host_execute_explicit_gold_rechecks_managed_session_target() {
         let response = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{id}"))
-                .set_json(json!({"model":"test-model"}))
+                .uri("/api/v1/chat")
+                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model"}}))
                 .to_request(),
         )
         .await;
@@ -277,24 +277,13 @@ async fn host_goal_continues_past_optional_clarification_and_waits_for_required_
         )
         .await;
 
+        let mut events = state.get_session_event_sender(id).await.subscribe();
         let response = test::call_service(&app, test::TestRequest::post().uri("/api/v1/chat")
             .set_json(json!({"session_id":id,"model":"test-model","message":"/goal Verify the fixture"})).to_request()).await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let chat: serde_json::Value = test::read_body_json(response).await;
-        assert_eq!(chat["goal_command"]["should_execute"], true);
-
-        let mut events = state.get_session_event_sender(id).await.subscribe();
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{id}"))
-                .set_json(json!({"model":"test-model"}))
-                .to_request(),
-        )
-        .await;
         let status = response.status();
         let execute: serde_json::Value = test::read_body_json(response).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{execute}");
+        assert_eq!(execute["goal_command"]["should_execute"], false);
         wait_for_owned_terminal(&state, id, execute["run_id"].as_str().unwrap(), &mut events).await;
 
         let reloaded = state.storage.load_session(id).await.unwrap().unwrap();
@@ -327,6 +316,15 @@ async fn host_goal_continues_past_optional_clarification_and_waits_for_required_
 
 #[actix_web::test]
 async fn host_goal_keeps_collecting_evidence_past_the_former_continuation_limit() {
+    assert_host_goal_collects_all_evidence("continue").await;
+}
+
+#[actix_web::test]
+async fn host_goal_continues_through_repeated_blocked_verdicts_with_a_next_action() {
+    assert_host_goal_collects_all_evidence("blocked").await;
+}
+
+async fn assert_host_goal_collects_all_evidence(intermediate_decision: &'static str) {
     use bamboo_agent_core::tools::{FunctionCall, ToolCall};
     use bamboo_engine::model_config_helper::GOLD_CONFIG_METADATA_KEY;
     use bamboo_engine::runtime::goal_state::{read_goal_state, GoalRuntimeStatus};
@@ -338,6 +336,7 @@ async fn host_goal_keeps_collecting_evidence_past_the_former_continuation_limit(
     struct EvidenceProvider {
         file: std::path::PathBuf,
         foreground_rounds: AtomicUsize,
+        intermediate_decision: &'static str,
     }
 
     #[async_trait::async_trait]
@@ -362,9 +361,10 @@ async fn host_goal_keeps_collecting_evidence_past_the_former_continuation_limit(
                     })
                 } else {
                     json!({
-                        "decision": "continue",
+                        "decision": self.intermediate_decision,
                         "confidence": "high",
                         "reasoning": "more parts remain",
+                        "missing_information": ["the remaining evidence fragments"],
                         "next_action": "Read the next part of the evidence file",
                     })
                 };
@@ -415,6 +415,7 @@ async fn host_goal_keeps_collecting_evidence_past_the_former_continuation_limit(
     let provider = Arc::new(EvidenceProvider {
         file,
         foreground_rounds: AtomicUsize::new(0),
+        intermediate_decision,
     });
     let (_home, state, _) = state_with_provider(None, provider.clone()).await;
     state
@@ -441,28 +442,17 @@ async fn host_goal_keeps_collecting_evidence_past_the_former_continuation_limit(
             .configure(crate::routes::configure_routes),
     )
     .await;
+    let mut events = state.get_session_event_sender(id).await.subscribe();
     let response = test::call_service(
         &app,
         test::TestRequest::post()
             .uri("/api/v1/chat")
             .set_json(json!({
-                "session_id": id,
-                "model": "test-model",
-                "message": "Check the evidence.",
+                "session_id": id, "model": "test-model", "message": "Check the evidence.",
+                "execution": {"run_budget": {"max_rounds": 15}}
             }))
             .to_request(),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::CREATED);
-    let mut events = state.get_session_event_sender(id).await.subscribe();
-    let response = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri(&format!("/api/v1/execute/{id}"))
-            .set_json(json!({"model": "test-model", "run_budget": {"max_rounds": 15}}))
-            .to_request(),
-    )
-    .await;
+    ).await;
     let status = response.status();
     let execute: serde_json::Value = test::read_body_json(response).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{execute}");
@@ -476,7 +466,7 @@ async fn host_goal_keeps_collecting_evidence_past_the_former_continuation_limit(
     assert_eq!(goal.eval_history.len(), PARTS);
     assert!(goal.eval_history[..PARTS - 1]
         .iter()
-        .all(|record| record.decision == "continue"));
+        .all(|record| record.decision == intermediate_decision));
     assert_eq!(goal.eval_history[PARTS - 1].decision, "achieved");
     for part in 0..PARTS {
         let call_id = format!("read-part-{part}");

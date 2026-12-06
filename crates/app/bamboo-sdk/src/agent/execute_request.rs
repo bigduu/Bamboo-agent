@@ -7,7 +7,8 @@
 //! `bamboo_agent::agent::ExecuteRequestBuilder` stay stable.
 
 pub use bamboo_engine::runtime::counted_loop::{
-    TaskListStop, TaskListStopObservation, TaskListStopOutcome, WorkspaceFileStop,
+    TaskListStop, TaskListStopObservation, TaskListStopOutcome, TestCommandStop,
+    TestCommandStopObservation, TestCommandStopOutcome, WorkspaceFileStop,
     WorkspaceFileStopObservation, WorkspaceFileStopOutcome,
 };
 pub use bamboo_engine::runtime::loop_control::{

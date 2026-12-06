@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
+use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -91,6 +92,28 @@ impl SessionExecutionReservation {
     /// Attach the clock supplied by this execution's local caller.
     pub fn set_run_deadline(&mut self, deadline: Option<RunDeadline>) {
         self.run_deadline = deadline;
+    }
+
+    /// Observe the final persisted Session owned by this Root execution.
+    pub fn set_history_committed_hook(
+        &mut self,
+        hook: SessionHistoryCommittedHook,
+    ) -> io::Result<()> {
+        let actor = self
+            .root_actor
+            .as_mut()
+            .ok_or_else(|| io::Error::other("history callback requires a bound Root Actor"))?;
+        actor.after_history_commit = Some(hook);
+        Ok(())
+    }
+
+    pub(crate) fn reject_startup(&mut self, error: AgentError) -> io::Result<()> {
+        let actor = self
+            .root_actor
+            .as_mut()
+            .ok_or_else(|| io::Error::other("startup rejection requires a bound Root Actor"))?;
+        actor.startup_error = Some(error);
+        Ok(())
     }
 
     /// Attach the canonical birth to this existing owner before accepting an
@@ -405,6 +428,22 @@ impl SessionExecutionReservation {
         self.finish_root_actor_with_stop(outcome).await;
     }
 
+    /// A mode conflict rejected this exact HTTP admission before provider
+    /// startup. Keep the previous run's public status if no input was written.
+    pub async fn finish_mode_rejected_root_admission(&mut self) {
+        if self.cancel_token.is_cancelled() {
+            return;
+        }
+        if let Some(owner) = self.root_actor.take() {
+            if let Err(error) = owner
+                .finish_observed(bamboo_domain::ActorActivationFinish::Cancelled, true)
+                .await
+            {
+                tracing::warn!(%error, "Rejected Root admission closure unconfirmed");
+            }
+        }
+    }
+
     async fn finish_root_actor_with_stop(
         &mut self,
         outcome: bamboo_domain::ActorActivationFinish,
@@ -442,6 +481,7 @@ impl SessionExecutionReservation {
             child_closure: None,
             selected_input: false,
             run_deadline: None,
+
             armed: true,
         }
     }
@@ -473,6 +513,7 @@ impl SessionExecutionReservation {
             child_closure: None,
             selected_input: false,
             run_deadline: None,
+
             armed: true,
         }
     }
@@ -864,6 +905,7 @@ async fn reserve_logical_session(
         child_closure: None,
         selected_input: false,
         run_deadline: None,
+
         armed: true,
     };
     let registration = register_reserved_activation(
@@ -1087,6 +1129,7 @@ async fn reserve_session_execution_inner(
         child_closure: None,
         selected_input,
         run_deadline: None,
+
         armed: true,
     };
     SessionExecutionReserveOutcome::Reserved(execution_reservation)
@@ -1159,6 +1202,18 @@ pub type SessionCompletionHook = Box<
         ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>
         + Send,
 >;
+
+/// Host bookkeeping driven by the durable final Session snapshot.
+pub type SessionHistoryCommittedHook = Box<
+    dyn for<'a> FnOnce(
+            &'a Session,
+        ) -> futures::future::BoxFuture<'a, Option<SessionActorRetiredHook>>
+        + Send,
+>;
+
+/// A handoff that must wait until the original Actor execution retires.
+pub type SessionActorRetiredHook =
+    Box<dyn for<'a> FnOnce(&'a Session) -> futures::future::BoxFuture<'a, ()> + Send>;
 
 /// Arguments for spawning a background agent execution.
 ///
@@ -1757,6 +1812,8 @@ pub fn spawn_session_execution_with_title_generation(
             }
             let mut root_actor = execution_reservation.root_actor.take().map(|owner| *owner);
             let root_actor_bound = root_actor.is_some();
+            let startup_error = root_actor.as_mut().and_then(|actor| actor.startup_error.take());
+            let history_committed_hook = root_actor.as_mut().and_then(|actor| actor.after_history_commit.take());
             let (_, mut activation_registration) = execution_reservation.disarm_for_execution();
 
             // Panic containment (issue #546): everything below — the terminal
@@ -1772,7 +1829,7 @@ pub fn spawn_session_execution_with_title_generation(
             let result = {
                 use futures::FutureExt;
                 let run = async {
-                    if let Some(error) = work_error {
+                    if let Some(error) = startup_error.or(work_error) {
                         return Err(error);
                     }
                     if let Some(work) = &work {
@@ -2030,6 +2087,15 @@ pub fn spawn_session_execution_with_title_generation(
                 );
             }
 
+            let after_actor_retired = if history_committed {
+                match history_committed_hook {
+                    Some(hook) => hook(&session).await,
+                    None => None,
+                }
+            } else {
+                None
+            };
+
             // Flip the runner registry to a terminal status (which makes session
             // summaries report `is_running: false`) ONLY AFTER the run status is
             // persisted above, so `is_running` and `last_run_status` become
@@ -2057,13 +2123,17 @@ pub fn spawn_session_execution_with_title_generation(
                 } else {
                     bamboo_domain::ActorActivationFinish::Succeeded
                 };
-                let finished = owner.finish_observed(outcome).await;
+                let finished = owner.finish_observed(outcome, false).await;
                 if let Err(error) = &finished {
                     tracing::warn!(%session_id, %error, "Root Actor closure unconfirmed");
                 }
                 if let Some(outer) = &task_outer {
                     outer.actor_finished(finished);
                 }
+            }
+
+            if let Some(hook) = after_actor_retired {
+                hook(&session).await;
             }
 
             let finalization = if let Some(registration) = activation_registration.take() {
@@ -2258,7 +2328,7 @@ pub fn terminal_error_event_for_result(result: &Result<(), AgentError>) -> Optio
     match result {
         Ok(_) => None,
         Err(error) if error.is_cancelled() => Some(AgentEvent::Error {
-            message: "Agent execution cancelled by user".to_string(),
+            message: bamboo_agent_core::agent::events::USER_CANCELLATION_MESSAGE.to_string(),
         }),
         Err(error) => Some(AgentEvent::Error {
             message: error.to_string(),
@@ -2322,6 +2392,8 @@ pub(super) struct RootActorExecution {
     renewal: Option<tokio::task::JoinHandle<()>>,
     response_events: Vec<AgentEvent>,
     planned_update_startup: Option<Box<Session>>,
+    startup_error: Option<AgentError>,
+    after_history_commit: Option<SessionHistoryCommittedHook>,
 }
 
 impl RootActorExecution {
@@ -2367,6 +2439,8 @@ impl RootActorExecution {
             renewal: Some(renewal),
             response_events: Vec::new(),
             planned_update_startup: None,
+            startup_error: None,
+            after_history_commit: None,
         }
     }
 
@@ -2381,7 +2455,7 @@ impl RootActorExecution {
         outcome: bamboo_domain::ActorActivationFinish,
         admission: Option<&super::root_execution_lifetime::RootRunAdmission>,
     ) -> bool {
-        match self.finish_observed(outcome).await {
+        match self.finish_observed(outcome, false).await {
             Ok(()) => {
                 outcome == bamboo_domain::ActorActivationFinish::Cancelled
                     && admission.is_some_and(|admission| admission.record_prelaunch_stop())
@@ -2396,6 +2470,7 @@ impl RootActorExecution {
     async fn finish_observed(
         mut self,
         outcome: bamboo_domain::ActorActivationFinish,
+        rejected_admission: bool,
     ) -> std::io::Result<()> {
         self.stop_renewal.cancel();
         let renewal = match self.renewal.take() {
@@ -2406,11 +2481,17 @@ impl RootActorExecution {
         let owner = self.binding.owner.clone();
         let publish = self.binding.terminal_publisher.clone();
         let finish = tokio::spawn(async move {
-            directory
-                .finish_root_activation_observed(&owner, chrono::Utc::now(), outcome, publish)
-                .await
-                .map(|_| ())
-                .map_err(std::io::Error::other)
+            let now = chrono::Utc::now();
+            let finished = if rejected_admission {
+                directory
+                    .finish_rejected_root_admission(&owner, now, publish)
+                    .await
+            } else {
+                directory
+                    .finish_root_activation_observed(&owner, now, outcome, publish)
+                    .await
+            };
+            finished.map(|_| ()).map_err(std::io::Error::other)
         });
         self.binding.disarm_abandonment();
         finish.await.map_err(std::io::Error::other)??;
@@ -2719,6 +2800,7 @@ mod reservation_tests {
             child_closure: None,
             selected_input: false,
             run_deadline: None,
+
             armed: true,
         };
 
@@ -2757,6 +2839,7 @@ mod reservation_tests {
             child_closure: None,
             selected_input: false,
             run_deadline: None,
+
             armed: true,
         };
 

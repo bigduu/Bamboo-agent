@@ -10,6 +10,8 @@ pub(super) struct DefaultWriterGuards {
     pub(super) root_actor: Option<super::root_actor_runtime::RootActorWriteProof>,
     pub(super) child_actor: Option<super::child_actor_runtime::ChildActorWriteProof>,
     pub(super) child_input: Option<super::child_actor_runtime::ChildActorInputProof>,
+    pub(super) child_steering_draft: Option<Message>,
+    pub(super) resident_idle_assignment: Option<bamboo_domain::AdmissionGate>,
     pub(super) root_origin: Option<super::root_actor_runtime::RootActorWriteProof>,
     pub(super) parent_question_answer:
         Option<super::parent_question_answer_proof::ParentQuestionAnswerProof>,
@@ -113,6 +115,8 @@ impl DefaultWriterGuards {
             root_actor,
             child_actor: None,
             child_input: None,
+            child_steering_draft: None,
+            resident_idle_assignment: None,
             root_origin: None,
             parent_question_answer: None,
             input: None,
@@ -161,6 +165,8 @@ impl DefaultWriterGuards {
             root_actor: None,
             child_actor: None,
             child_input: None,
+            child_steering_draft: None,
+            resident_idle_assignment: None,
             root_origin: None,
             parent_question_answer: None,
             input: None,
@@ -191,6 +197,8 @@ impl DefaultWriterGuards {
             root_actor,
             child_actor: None,
             child_input: None,
+            child_steering_draft: None,
+            resident_idle_assignment: None,
             root_origin: None,
             parent_question_answer: None,
             input: None,
@@ -250,6 +258,8 @@ impl DefaultWriterGuards {
             root_actor,
             child_actor: None,
             child_input: None,
+            child_steering_draft: None,
+            resident_idle_assignment: None,
             root_origin: None,
             parent_question_answer: None,
             input: None,
@@ -400,9 +410,9 @@ fn runtime_context(session: &Session) -> io::Result<serde_json::Value> {
     .map_err(|error| other_io_error(error.to_string()))
 }
 
-fn main_context(session: &Session) -> io::Result<serde_json::Value> {
+fn main_context(session: &Session, messages: &[Message]) -> io::Result<serde_json::Value> {
     serde_json::to_value((
-        &session.messages,
+        messages,
         &session.provider_transcript,
         session
             .runtime_metadata
@@ -413,6 +423,118 @@ fn main_context(session: &Session) -> io::Result<serde_json::Value> {
 }
 
 impl SessionStoreV2 {
+    /// Reserve a Work on an existing ordinary Root. Its running Actor, a
+    /// concurrent delivery, and the persisted Root are checked under the
+    /// same physical writers that own ordinary input/activation. The Host
+    /// publishes its dispatch intent only after these checks have passed.
+    pub async fn bind_idle_work_root<T, E>(
+        &self,
+        inbox: &crate::session_inbox::FileSessionInbox,
+        session_id: &str,
+        prepare: impl FnOnce(&Session, Option<String>) -> Result<(String, T), E>,
+    ) -> Result<T, E>
+    where
+        E: From<io::Error>,
+    {
+        use crate::session_inbox::{empty_live_bootstrap_generation_locked, InboxAuthority};
+        use bamboo_domain::AgentStatusState;
+
+        const DISPATCH: &str = "ticket.runtime.dispatch.v1";
+        let conflict = |reason| io::Error::new(io::ErrorKind::WouldBlock, reason);
+        let lifecycle = self.lock_session_lifecycle_shared().await?;
+        let task = self.lock_runtime_task_sidecar_shared().await?;
+        let writer = self.acquire_session_maintenance_lock(session_id).await?;
+        let mut guards = DefaultWriterGuards::shared(lifecycle, task, writer);
+        let mut root = self.peer_delivery_session(session_id, session_id).await?;
+        if root.kind != SessionKind::Root
+            || !root.authority_identity.is_ordinary()
+            || root.root_session_id != root.id
+            || root.parent_session_id.is_some()
+            || root.metadata.contains_key(DISPATCH)
+            || root.has_runtime_wait()
+            || bamboo_domain::pending_permission_occurrence(&root).is_some()
+            || matches!(
+                root.last_run_status().as_deref(),
+                Some("pending" | "running" | "suspended")
+            )
+            || root.agent_runtime_state.as_ref().is_some_and(|runtime| {
+                matches!(
+                    runtime.status,
+                    AgentStatusState::Initializing
+                        | AgentStatusState::Running
+                        | AgentStatusState::Suspended
+                        | AgentStatusState::Finalizing
+                ) || runtime.tools.active_tool_calls != 0
+            })
+        {
+            return Err(conflict("Work requires an idle, unbound ordinary Root").into());
+        }
+
+        let root_dir = self.sessions_dir.join(session_id);
+        let (record, marker) = self.default_actor_observation(&root_dir).await;
+        let prior_activation = match (record, marker) {
+            (ObservedFile::Absent, ObservedFile::Absent) => None,
+            (ObservedFile::Bytes(record), ObservedFile::Bytes(marker)) => {
+                let entry: ActorDirectoryEntry =
+                    serde_json::from_slice(&record).map_err(io::Error::other)?;
+                let marker: InitializedMarker =
+                    serde_json::from_slice(&marker).map_err(io::Error::other)?;
+                if entry.validate().is_err()
+                    || !entry.actor.matches_session(&root)
+                    || marker.actor_id != root.id
+                    || marker.session_created_at != root.created_at
+                    || marker.schema_version != bamboo_domain::ACTOR_DIRECTORY_SCHEMA_VERSION
+                    || matches!(
+                        entry.actor.state,
+                        ActorLogicalState::Active | ActorLogicalState::Retired
+                    )
+                    || entry
+                        .activation
+                        .as_ref()
+                        .is_some_and(|activation| activation.status.is_live())
+                {
+                    return Err(conflict("Work target Actor is busy or changed").into());
+                }
+                entry.activation.map(|activation| activation.activation_id)
+            }
+            _ => return Err(conflict("Work target Actor authority is unavailable").into()),
+        };
+
+        let (directory, filesystem) = inbox
+            .filesystem_with_authority(
+                session_id,
+                InboxAuthority::Root {
+                    _guard: guards.physical.clone(),
+                },
+            )
+            .await
+            .map_err(io::Error::other)?;
+        if directory != root_dir.join("inbox") {
+            return Err(conflict("Work target Inbox changed").into());
+        }
+        Arc::get_mut(&mut guards)
+            .expect("new Work writer is private")
+            ._input_filesystem = Some(filesystem.clone());
+        Self::default_writer_job(&guards, move || {
+            empty_live_bootstrap_generation_locked(&directory, &filesystem)
+        })
+        .await?;
+
+        // Check the canonical writer before the Host commits its ledger intent.
+        self.check_default_actor_context(&root, &root_dir, true, None)
+            .await?;
+        reject_incompatible_session_write(&root)?;
+        let (dispatch, result) = prepare(&root, prior_activation)?;
+        root.metadata.insert(DISPATCH.into(), dispatch);
+        root.metadata_version = root
+            .metadata_version
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("Work target metadata revision exhausted"))?;
+        self.save_session_after_lock(&root, Instant::now(), &guards, None)
+            .await?;
+        Ok(result)
+    }
+
     /// Ingress routing only: activated or unknown ordinary Root authority
     /// requires queued input. This never initializes authority or permits a
     /// default write; that writer rechecks its physical authority at commit.
@@ -553,11 +675,73 @@ impl SessionStoreV2 {
         (record, marker)
     }
 
+    /// An idle reassignment may replace the task only after the exact
+    /// preceding Child run has reached a durable Actor terminal state.
+    pub(super) async fn check_resident_idle_assignment_context(
+        &self,
+        incoming: &Session,
+        directory: &Path,
+        full: bool,
+    ) -> io::Result<()> {
+        if !full || incoming.kind != SessionKind::Child {
+            return Err(context_conflict());
+        }
+        let (record, marker) = self.default_actor_observation(directory).await;
+        if permits_unfenced_context(&record, &marker, None) {
+            return Ok(());
+        }
+        let main = parse_session(&observe_file(&directory.join("session.json")).await, true)
+            .ok_or_else(context_conflict)?;
+        if permits_unfenced_context(&record, &marker, Some(&main)) {
+            return Ok(());
+        }
+        let (ObservedFile::Bytes(record), ObservedFile::Bytes(marker)) = (record, marker) else {
+            return Err(context_conflict());
+        };
+        let project = main
+            .project_id_meta()
+            .map(|raw| raw.parse())
+            .transpose()
+            .map_err(|_| context_conflict())?;
+        super::actor_directory::validate_census_witnesses(
+            &record,
+            &marker,
+            &main,
+            project.as_ref(),
+        )
+        .map_err(|_| context_conflict())?;
+        let entry: ActorDirectoryEntry =
+            serde_json::from_slice(&record).map_err(|_| context_conflict())?;
+        let activation = entry.activation.as_ref().ok_or_else(context_conflict)?;
+        let side = Self::read_runtime_sidecar_at(&directory.join(RUNTIME_SIDECAR_FILE), &main.id)
+            .await?
+            .ok_or_else(context_conflict)?;
+        if !entry.actor.matches_session(incoming)
+            || !entry.actor.matches_session(&side)
+            || !matches!(
+                entry.actor.state,
+                ActorLogicalState::Cold | ActorLogicalState::Failed
+            )
+            || activation.status.is_live()
+            || activation.finished_at.is_none()
+            || side.host_run_id() != Some(activation.run_id.as_str())
+            || side.has_runtime_wait()
+            || incoming.host_run_id() != side.host_run_id()
+            || side.child_launch_generation().checked_add(1)
+                != Some(incoming.child_launch_generation())
+            || incoming.last_run_status().as_deref() != Some("pending")
+        {
+            return Err(context_conflict());
+        }
+        Ok(())
+    }
+
     pub(super) async fn check_default_actor_context(
         &self,
         incoming: &Session,
         directory: &Path,
         full: bool,
+        child_steering_draft: Option<&Message>,
     ) -> io::Result<()> {
         let (record, marker) = self.default_actor_observation(directory).await;
         if permits_unfenced_context(&record, &marker, None) {
@@ -574,9 +758,27 @@ impl SessionStoreV2 {
             &observe_file(&directory.join(RUNTIME_SIDECAR_FILE)).await,
             false,
         );
-        let (Some(main), Some(side)) = (main, side) else {
+        let (Some(main), Some(mut side)) = (main, side) else {
             return Err(context_conflict());
         };
+        if super::resident_idle_assignment::prepared_assignment_committed(&main, &mut side) {
+            side = super::runtime_sidecar_snapshot(&main);
+        }
+        // Only the locked, stopped-Child transaction can authorize relaxing
+        // the Main equality check by one exact trailing draft message.
+        let mut original_messages = incoming.messages.as_slice();
+        if let Some(draft) = child_steering_draft {
+            let (appended, original) = original_messages
+                .split_last()
+                .ok_or_else(context_conflict)?;
+            if !full
+                || incoming.kind != SessionKind::Child
+                || serde_json::to_value(appended)? != serde_json::to_value(draft)?
+            {
+                return Err(context_conflict());
+            }
+            original_messages = original;
+        }
         if side.is_initializing_planned_update_resume() {
             let ObservedFile::Bytes(record) = &record else {
                 return Err(context_conflict());
@@ -603,7 +805,9 @@ impl SessionStoreV2 {
             || side.spawn_depth != main.spawn_depth
             || side.authority_identity != main.authority_identity
             || runtime_context(incoming)? != runtime_context(&side)?
-            || (full && main_context(incoming)? != main_context(&main)?)
+            || (full
+                && main_context(incoming, original_messages)?
+                    != main_context(&main, &main.messages)?)
         {
             return Err(context_conflict());
         }
@@ -675,6 +879,17 @@ impl SessionStoreV2 {
         bytes: Vec<u8>,
         guards: &Arc<DefaultWriterGuards>,
     ) -> io::Result<()> {
+        self.write_default_bytes_with_root_lease(path, bytes, guards)
+            .await
+            .map(|_| ())
+    }
+
+    pub(super) async fn write_default_bytes_with_root_lease(
+        &self,
+        path: &Path,
+        bytes: Vec<u8>,
+        guards: &Arc<DefaultWriterGuards>,
+    ) -> io::Result<Option<chrono::DateTime<chrono::Utc>>> {
         let path = path.to_path_buf();
         let root_mode_context = guards.root_mode_context.clone();
         let root_actor = guards.root_actor.clone();
@@ -688,6 +903,7 @@ impl SessionStoreV2 {
         #[cfg(test)]
         let hook = self.default_write_hook.lock().unwrap().clone();
         Self::default_writer_runtime_job(guards, move |runtime| {
+            let mut root_lease_expires_at = None;
             durable_atomic_write_blocking(&path, &bytes, |phase| {
                 #[cfg(test)]
                 if let Some(hook) = &hook {
@@ -706,9 +922,10 @@ impl SessionStoreV2 {
                     if let Some(proof) = &root_mode_context {
                         proof.validate_actor_witnesses()?;
                     }
-                    if let Some(proof) = &root_actor {
-                        proof.validate()?;
-                    }
+                    root_lease_expires_at = root_actor
+                        .as_ref()
+                        .map(|proof| proof.validate_with_lease_expiry().map(|(_, expiry)| expiry))
+                        .transpose()?;
                     if let Some(proof) = &child_actor {
                         proof.validate()?;
                     }
@@ -722,12 +939,18 @@ impl SessionStoreV2 {
                         proof.validate_publication()?;
                     }
                     if let Some(proof) = &input {
-                        proof.validate(false)?;
+                        // The retained guards pin the canonical owner for both
+                        // checks. The claim must still pass a fresh clock check.
+                        let expiry = root_lease_expires_at.ok_or_else(|| {
+                            root_actor_runtime::conflict("Root input write has no bound owner")
+                        })?;
+                        proof.validate_locked_claim(expiry, false)?;
                     }
                 }
                 let _ = phase;
                 Ok(())
-            })
+            })?;
+            Ok(root_lease_expires_at)
         })
         .await
     }

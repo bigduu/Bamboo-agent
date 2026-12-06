@@ -402,9 +402,8 @@ pub struct AccessControlConfig {
 /// A single paired device's credential (v2-P2 per-device token, #181).
 ///
 /// The server stores only `token_hash` (never the plaintext token). The hash is
-/// computed with the SAME construction as the access password — `SHA-256(salt ||
-/// token)` — so no new crypto dependency is introduced (`docs/api-v2-transport.md`
-/// §4.2).
+/// computed with the same construction as the access password,
+/// `SHA-256(salt || token)`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeviceCredential {
     /// Server-generated stable id: `bamboo_<12 hex>`.
@@ -828,10 +827,13 @@ pub struct SubagentsConfig {
     /// bound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_concurrent: Option<usize>,
-    /// Optional live admission cap for native Child runs in one Root tree.
-    /// Reservations include queued runs and remain held through publication.
+    /// Optional cap on live Child activation leases in one Root tree.
+    /// Reservations count from before execution starts until termination or expiry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_admitted_per_root: Option<std::num::NonZeroU32>,
+    /// Optional cap on the retained Child sessions in one Root tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_descendants_per_root: Option<std::num::NonZeroU32>,
     /// Total time limit in seconds for a local Child run. Defaults to 3600.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_total_secs: Option<std::num::NonZeroU32>,
@@ -2661,6 +2663,9 @@ pub struct FeatureFlags {
     /// Check a final answer once against this request's recorded tool evidence.
     #[serde(default)]
     pub final_evidence_check: bool,
+    /// Generate message summaries in the background while the main request fits.
+    #[serde(default)]
+    pub async_message_summary: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -3565,7 +3570,7 @@ impl Default for ServerConfig {
 ///
 /// Both fields point at PEM files: `cert_file` is the full certificate chain
 /// (leaf → intermediates → root), `key_file` is the matching private key
-/// (PKCS#8 or RSA). See `docs/api-v2-transport.md` §3.
+/// (PKCS#8 or RSA).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TlsConfig {
     /// PEM certificate chain (leaf → intermediates → root).
@@ -3995,18 +4000,13 @@ impl Config {
             }
         }
 
-        // Decrypt encrypted proxy auth into in-memory plaintext form.
-        config.hydrate_proxy_auth_from_encrypted();
+        config.hydrate_legacy_provider_and_proxy_credentials();
         if provider_mcp_ready {
             if let Err(error) = config.hydrate_proxy_auth_from_store(&data_dir) {
                 tracing::warn!(error = %error, "proxy auth credential hydration unavailable");
                 config.proxy_auth = None;
             }
         }
-        // Decrypt encrypted provider API keys into in-memory plaintext form.
-        config.hydrate_provider_api_keys_from_encrypted();
-        // Decrypt encrypted provider-instance API keys into in-memory plaintext form.
-        config.hydrate_provider_instance_api_keys_from_encrypted();
         // Decrypt encrypted MCP secrets into in-memory plaintext form.
         config.hydrate_mcp_secrets_from_encrypted();
         if provider_mcp_ready {
@@ -4039,7 +4039,7 @@ impl Config {
                 config.clear_cluster_runtime_credentials();
             }
         } else {
-            config.clear_cluster_runtime_credentials();
+            config.sanitize_cluster_fabric_for_disk();
         }
         // Decrypt the encrypted broker token into in-memory plaintext.
         config.hydrate_broker_token_from_encrypted();
@@ -4312,12 +4312,15 @@ impl Config {
     /// chain. Shared by the primary load and the backup-recovery path (#37).
     fn parse_and_hydrate(content: &str) -> std::result::Result<Self, serde_json::Error> {
         serde_json::from_str::<Config>(content).map(|mut config| {
-            config.hydrate_proxy_auth_from_encrypted();
-            config.hydrate_provider_api_keys_from_encrypted();
-            config.hydrate_provider_instance_api_keys_from_encrypted();
+            config.hydrate_legacy_provider_and_proxy_credentials();
             config.hydrate_mcp_secrets_from_encrypted();
             config.hydrate_env_vars_from_encrypted();
-            config.hydrate_cluster_fabric_from_encrypted();
+            if let Err(error) = config.hydrate_cluster_fabric_from_encrypted() {
+                tracing::warn!(
+                    category = error.code(),
+                    "legacy cluster credential hydration unavailable"
+                );
+            }
             config.hydrate_broker_token_from_encrypted();
             config.hydrate_notifications_from_encrypted();
             config.hydrate_connect_platform_tokens_from_encrypted();
@@ -5191,13 +5194,7 @@ impl Config {
                 status.quarantine_path,
             );
         }
-        if self.proxy_auth_credential_ref.is_none()
-            && (self.proxy_auth.is_some() || self.proxy_auth_encrypted.is_some())
-        {
-            anyhow::bail!(
-                "proxy auth requires the isolated credential transaction before persistence"
-            );
-        }
+        self.ensure_proxy_auth_isolated()?;
         if self.env_vars.iter().any(|entry| {
             entry.secret
                 && entry.credential_ref.is_none()
@@ -8919,7 +8916,8 @@ mod tests {
             back.provider_instances["work"].api_key.is_empty(),
             "plaintext is skip_serializing"
         );
-        back.hydrate_provider_instance_api_keys_from_encrypted();
+        back.hydrate_provider_instance_api_keys_from_encrypted()
+            .unwrap();
         assert_eq!(
             back.provider_instances["work"].api_key, "sk-instance-live",
             "key must be recoverable from the round-tripped ciphertext"
@@ -9770,6 +9768,148 @@ mod tests {
             "a rejected unisolated secret must not create config.json"
         );
         drop(key_guard);
+    }
+
+    #[test]
+    fn legacy_proxy_ciphertext_survives_failed_hydration_and_metadata_refresh() {
+        use crate::config_crypto::LegacyCredentialError;
+
+        let _lock = env_lock_acquire();
+        let temp_home = TempHome::new();
+        let ciphertext = {
+            let _key = crate::encryption::set_test_encryption_key([0x45; 32]);
+            crate::encryption::encrypt(r#"{"username":"sample-user","password":"sample-value"}"#)
+                .expect("encrypt proxy fixture")
+        };
+        let original = serde_json::json!({
+            "http_proxy": "http://proxy.example:8080",
+            "proxy_auth_encrypted": ciphertext,
+        })
+        .to_string();
+        temp_home.set_config_json(&original);
+
+        let _wrong_key = crate::encryption::set_test_encryption_key([0x55; 32]);
+        let mut config = Config::from_data_dir_without_env(Some(temp_home.path.clone()));
+        assert!(config.proxy_auth.is_none());
+        assert!(config.proxy_auth_encrypted.as_deref() == Some(ciphertext.as_str()));
+        config.server.port = 3217;
+        config
+            .refresh_encrypted_secrets()
+            .expect("refresh metadata candidate");
+        assert!(config.proxy_auth_encrypted.as_deref() == Some(ciphertext.as_str()));
+        let error = config
+            .save_to_legacy_dir(temp_home.path.clone())
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref(),
+            Some(&LegacyCredentialError::DecryptionFailed)
+        );
+        assert!(std::fs::read_to_string(temp_home.path.join("config.json")).unwrap() == original);
+    }
+
+    #[test]
+    fn legacy_credentials_preserve_bytes_and_refs_across_key_source_failures() {
+        use crate::config_crypto::LegacyCredentialError;
+        use crate::master_key::MasterKeyError;
+
+        let _lock = env_lock_acquire();
+        let key = crate::encryption::set_test_encryption_key([0x45; 32]);
+        let provider_ciphertext = crate::encryption::encrypt("sample-provider-key").unwrap();
+        let proxy_ciphertext =
+            crate::encryption::encrypt(r#"{"username":"sample-user","password":"sample-value"}"#)
+                .unwrap();
+        let proxy_field = "https_proxy_auth_encrypted";
+        let provider_ref = "provider.anthropic.api_key";
+        let original = serde_json::json!({
+            "http_proxy": "http://proxy.example:8080",
+            (proxy_field): proxy_ciphertext,
+            "providers": {
+                "openai": {"api_key_encrypted": provider_ciphertext},
+                "anthropic": {"credential_ref": provider_ref}
+            },
+            "provider_instances": {
+                "fixture": {"provider_type": "openai", "api_key_encrypted": provider_ciphertext}
+            },
+        })
+        .to_string();
+
+        for failure in [
+            MasterKeyError::KeyLocked,
+            MasterKeyError::KeyMissing,
+            MasterKeyError::KeyUnavailable,
+            MasterKeyError::InvalidKey,
+        ] {
+            let temp_home = TempHome::new();
+            temp_home.set_config_json(&original);
+            let path = temp_home.path.clone();
+            let _failure = crate::encryption::set_test_encryption_key_error(failure);
+            let expected = LegacyCredentialError::MasterKey(failure);
+            let mut config = Config::from_data_dir_without_env(Some(path.clone()));
+            assert_eq!(config.hydrate_proxy_auth_from_encrypted(), Err(expected));
+            assert_eq!(
+                config.hydrate_provider_api_keys_from_encrypted(),
+                Err(expected)
+            );
+            assert_eq!(
+                config.hydrate_provider_instance_api_keys_from_encrypted(),
+                Err(expected)
+            );
+
+            config.server.port = 3217;
+            config.refresh_encrypted_secrets().unwrap();
+            let error = config.save_to_legacy_dir(path.clone()).unwrap_err();
+            assert_eq!(error.downcast_ref(), Some(&expected));
+            assert!(std::fs::read_to_string(path.join("config.json")).unwrap() == original);
+            assert!(!path.join("credentials.json").exists());
+
+            let reloaded = Config::from_data_dir_without_env(Some(path));
+            assert!(reloaded.proxy_auth.is_none());
+            assert!(reloaded.proxy_auth_encrypted.is_none());
+            assert!(reloaded.extra[proxy_field].as_str() == Some(proxy_ciphertext.as_str()));
+            let openai = reloaded.providers().openai.as_ref().unwrap();
+            assert!(openai.api_key.is_empty());
+            assert!(openai.api_key_encrypted.as_deref() == Some(provider_ciphertext.as_str()));
+            let instance = &reloaded.provider_instances["fixture"];
+            assert!(instance.api_key.is_empty());
+            assert!(instance.api_key_encrypted.as_deref() == Some(provider_ciphertext.as_str()));
+            let anthropic = reloaded.providers().anthropic.as_ref().unwrap();
+            assert_eq!(
+                anthropic.credential_ref.as_ref().unwrap().as_str(),
+                provider_ref
+            );
+        }
+        drop(key);
+    }
+
+    #[test]
+    fn legacy_provider_sidecar_migration_reports_key_source_failure_without_a_rewrite() {
+        use crate::config_crypto::LegacyCredentialError;
+        use crate::master_key::MasterKeyError;
+
+        let path = tempfile::tempdir().unwrap();
+        let _key = crate::encryption::set_test_encryption_key([0x45; 32]);
+        let ciphertext = crate::encryption::encrypt("sample-provider-key").unwrap();
+        let sidecar = path.path().join("providers.json");
+        let original = serde_json::json!({
+            "openai": {
+                "api_key_encrypted": ciphertext,
+                "credential_ref": "provider.openai.api_key",
+                "model": "saved-model"
+            }
+        })
+        .to_string();
+        std::fs::write(&sidecar, &original).unwrap();
+        let _failure = crate::encryption::set_test_encryption_key_error(MasterKeyError::KeyLocked);
+
+        let error = crate::migrate_provider_mcp_credentials(path.path()).unwrap_err();
+        assert!(matches!(
+            error,
+            crate::ConfigStoreError::LegacyCredential(LegacyCredentialError::MasterKey(
+                MasterKeyError::KeyLocked
+            ))
+        ));
+        assert!(std::fs::read_to_string(sidecar).unwrap() == original);
+        assert!(!path.path().join("credentials.json").exists());
     }
 
     #[test]

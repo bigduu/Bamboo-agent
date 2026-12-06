@@ -17,7 +17,9 @@ use bamboo_domain::{
     SessionInboxReceipt, SessionMessageDeliveryIntent, SessionMessageEnvelope, SessionMessageId,
     SessionMessageSource,
 };
-use bamboo_subagent::{AgentRef, InboxKind, InboxMessage, Mailbox, MsgId};
+#[cfg(test)]
+use bamboo_subagent::Mailbox;
+use bamboo_subagent::{AgentRef, InboxKind, InboxMessage, MsgId};
 use base64::Engine;
 use chrono::{TimeZone, Utc};
 use fs2::FileExt;
@@ -753,8 +755,16 @@ type ManagedNoticePresentation = fn(
 ) -> Option<bamboo_domain::SessionProviderMessage>;
 
 #[cfg(feature = "test-utils")]
-struct RootAckExpiry {
-    before_receipt: bool,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RootLeasePhase {
+    ClaimMove,
+    AckReceipt,
+    AckCleanup,
+}
+
+#[cfg(feature = "test-utils")]
+struct RootLeaseExpiry {
+    phase: RootLeasePhase,
     expired: Arc<tokio::sync::Notify>,
 }
 
@@ -776,7 +786,7 @@ pub struct FileSessionInbox {
     #[cfg(any(test, feature = "test-utils"))]
     observer_fault_failure: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(feature = "test-utils")]
-    root_ack_expiry: Arc<Mutex<Option<RootAckExpiry>>>,
+    root_lease_expiry: Arc<Mutex<Option<RootLeaseExpiry>>>,
     /// Runtime-owned path registry. Clones of this adapter share it, while
     /// independent AppState/SDK runtimes remain fully isolated.
     operation_locks: Arc<Mutex<HashMap<PathBuf, Weak<AsyncMutex<()>>>>>,
@@ -828,7 +838,7 @@ impl FileSessionInbox {
             #[cfg(any(test, feature = "test-utils"))]
             observer_fault_failure: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(feature = "test-utils")]
-            root_ack_expiry: Arc::default(),
+            root_lease_expiry: Arc::default(),
             operation_locks: Arc::new(Mutex::new(HashMap::new())),
             scoped_runtime: Arc::new(Mutex::new(None)),
             #[cfg(test)]
@@ -918,7 +928,7 @@ impl FileSessionInbox {
         }
         for queue in ["new", "cur", "cancelled", "dead"] {
             for (generation, _, path) in
-                Self::queue_entries(&dir, queue, Some(&filesystem), false).await?
+                Self::queue_entries(&dir, queue, &filesystem, false).await?
             {
                 let bytes = Self::read_receipt_bytes_retaining(&path, mode, Some(&filesystem))
                     .await
@@ -2129,47 +2139,57 @@ impl FileSessionInbox {
         self.observer_cursor_pause = Some((reached, resume));
     }
 
+    /// Expire the persisted transport lease before its initial move into cur.
+    #[cfg(feature = "test-utils")]
+    pub fn expire_next_root_claim_move_for_testing(&self) -> Arc<tokio::sync::Notify> {
+        self.expire_next_root_lease_for_testing(RootLeasePhase::ClaimMove)
+    }
+
     /// Cross the Inbox lease boundary after the next owned Root receipt commits.
     #[cfg(feature = "test-utils")]
     pub fn expire_next_root_ack_cleanup_for_testing(&self) -> Arc<tokio::sync::Notify> {
-        self.expire_next_root_ack_for_testing(false)
+        self.expire_next_root_lease_for_testing(RootLeasePhase::AckCleanup)
     }
 
     /// Checkpoint Main, then expire before writing the permanent Root receipt.
     #[cfg(feature = "test-utils")]
     pub fn expire_next_root_ack_receipt_for_testing(&self) -> Arc<tokio::sync::Notify> {
-        self.expire_next_root_ack_for_testing(true)
+        self.expire_next_root_lease_for_testing(RootLeasePhase::AckReceipt)
     }
 
     #[cfg(feature = "test-utils")]
-    fn expire_next_root_ack_for_testing(&self, before_receipt: bool) -> Arc<tokio::sync::Notify> {
+    fn expire_next_root_lease_for_testing(
+        &self,
+        phase: RootLeasePhase,
+    ) -> Arc<tokio::sync::Notify> {
         let expired = Arc::new(tokio::sync::Notify::new());
-        let previous = self.root_ack_expiry.lock().unwrap().replace(RootAckExpiry {
-            before_receipt,
-            expired: expired.clone(),
-        });
+        let previous = self
+            .root_lease_expiry
+            .lock()
+            .unwrap()
+            .replace(RootLeaseExpiry {
+                phase,
+                expired: expired.clone(),
+            });
         assert!(
             previous.is_none(),
-            "a Root ACK expiry fixture is already armed"
+            "a Root lease expiry fixture is already armed"
         );
         expired
     }
 
     #[cfg(feature = "test-utils")]
-    async fn wait_for_root_ack_expiry_for_testing(
+    async fn wait_for_root_lease_expiry_for_testing(
         &self,
         lease: Option<&StoredLease>,
-        before_receipt: bool,
+        phase: RootLeasePhase,
     ) {
         let Some(lease) = lease.filter(|_| self.root_owner.is_some()) else {
             return;
         };
         let expired = {
-            let mut armed = self.root_ack_expiry.lock().unwrap();
-            if armed
-                .as_ref()
-                .is_some_and(|pause| pause.before_receipt == before_receipt)
-            {
+            let mut armed = self.root_lease_expiry.lock().unwrap();
+            if armed.as_ref().is_some_and(|pause| pause.phase == phase) {
                 armed.take().map(|pause| pause.expired)
             } else {
                 None
@@ -2860,6 +2880,30 @@ impl FileSessionInbox {
         dir.join(ADMITTED_DIR).join(format!("{encoded}.json"))
     }
 
+    /// Observe the immutable ACK while the caller owns the Root writer.
+    pub(crate) async fn has_owned_admitted_receipt(
+        session_dir: &Path,
+        id: &SessionMessageId,
+        generation: u64,
+    ) -> bool {
+        let path = Self::admitted_path(&session_dir.join(INBOX_DIR), id);
+        let mode = ReceiptLookupMode::Observe {
+            max_bytes: 64 * 1024,
+        };
+        Self::read_receipt_bytes_retaining(&path, mode, None)
+            .await
+            .ok()
+            .and_then(|bytes| {
+                let stored: AdmittedInputReceipt<'_> = serde_json::from_slice(&bytes).ok()?;
+                Some(
+                    &stored.id == id
+                        && stored.generation == generation
+                        && stored.session_inbox_lease.is_some(),
+                )
+            })
+            .unwrap_or(false)
+    }
+
     fn validate_peer_route(
         envelope: &SessionMessageEnvelope,
         source: &bamboo_domain::ActorSession,
@@ -2955,80 +2999,20 @@ impl FileSessionInbox {
         Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(canonical)))
     }
 
-    /// Legacy, path-resolved quarantine for malformed claims (#2421).
-    ///
-    /// Both the `create_dir_all(dir/corrupt)` and the `rename` below resolve
-    /// purely by path; this helper holds neither an `OwnedFilesystem` nor an
-    /// `InboxAnchor`, unlike the owned writer's `quarantine` used for the
-    /// same purpose in `queue_entries`.
-    ///
-    /// It stays path-based because both call sites — `valid_queue_entries`
-    /// and the malformed-claim arm of `claim_for_turn_selected` — serve the
-    /// legacy unowned Inbox path, where no `OwnedFilesystem` exists; anchoring
-    /// the move would change this signature and ripple through every caller.
-    ///
-    /// Existing mitigation: callers operate under `lock_operation`, whose
-    /// file lock is itself acquired via `anchor::InboxAnchor::acquire` and
-    /// opened relative to that handle, so only a holder of the anchored Inbox
-    /// lock can reach this code.
-    ///
-    /// Residual risk: `corrupt/` is re-resolved by path at quarantine time.
-    /// If it is replaced by a symlink, the corrupted claim is renamed outside
-    /// the expected quarantine directory.
-    async fn quarantine_claim(
-        dir: &Path,
-        claim_path: &Path,
-        reason: &str,
-    ) -> Result<(), SessionInboxError> {
-        let name = claim_path
-            .file_name()
-            .ok_or_else(|| SessionInboxError::InvalidClaim("claim has no filename".to_string()))?;
-        let corrupt_dir = dir.join("corrupt");
-        tokio::fs::create_dir_all(&corrupt_dir)
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
-        let target = corrupt_dir.join(name);
-        match tokio::fs::rename(claim_path, &target).await {
-            Ok(()) => {
-                tracing::warn!(
-                    path = %target.display(),
-                    reason,
-                    "quarantined malformed typed session inbox envelope"
-                );
-                Ok(())
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(SessionInboxError::Storage(format!(
-                "quarantine malformed claim {}: {error}",
-                claim_path.display()
-            ))),
-        }
-    }
-
-    /// Enumerate transport entries with a parseable ordered generation.
-    ///
-    /// A malformed `*.json` filename is neither a valid backlog item nor a
-    /// reason to poison every later delivery/claim. Move it to the durable
-    /// corruption quarantine while the inbox operation lock is held.
-    async fn valid_queue_entries(
-        dir: &Path,
-        queue: &str,
-    ) -> Result<Vec<(u64, String, PathBuf)>, SessionInboxError> {
-        Self::queue_entries(dir, queue, None, true).await
-    }
-
     async fn owned_queue_entries(
         dir: &Path,
         queue: &str,
         filesystem: &OwnedFilesystem,
     ) -> Result<Vec<(u64, String, PathBuf)>, SessionInboxError> {
-        Self::queue_entries(dir, queue, Some(filesystem), true).await
+        Self::queue_entries(dir, queue, filesystem, true).await
     }
 
+    /// Enumerate ordered transport entries. When quarantine is enabled, move
+    /// malformed names through the retained Inbox filesystem before continuing.
     async fn queue_entries(
         dir: &Path,
         queue: &str,
-        filesystem: Option<&OwnedFilesystem>,
+        filesystem: &OwnedFilesystem,
         quarantine_malformed: bool,
     ) -> Result<Vec<(u64, String, PathBuf)>, SessionInboxError> {
         let queue_dir = dir.join(queue);
@@ -3056,14 +3040,11 @@ impl FileSessionInbox {
             match Self::claim_generation(&name) {
                 Ok(generation) => valid.push((generation, name, entry.path())),
                 Err(error) if !quarantine_malformed => return Err(error),
-                Err(error) => match filesystem {
-                    Some(filesystem) => {
-                        filesystem
-                            .quarantine(dir, &entry.path(), &error.to_string())
-                            .await?
-                    }
-                    None => Self::quarantine_claim(dir, &entry.path(), &error.to_string()).await?,
-                },
+                Err(error) => {
+                    filesystem
+                        .quarantine(dir, &entry.path(), &error.to_string())
+                        .await?;
+                }
             }
         }
         Ok(valid)
@@ -3440,7 +3421,7 @@ impl FileSessionInbox {
                 }
                 // Observing a receipt cannot repair the queue as a side effect.
                 ReceiptLookupMode::Observe { .. } | ReceiptLookupMode::ObserverProof { .. } => {
-                    Self::queue_entries(dir, queue, Some(filesystem), false).await?
+                    Self::queue_entries(dir, queue, filesystem, false).await?
                 }
             };
             for (generation, _name, path) in entries {
@@ -3512,6 +3493,40 @@ impl FileSessionInbox {
             }
         }
         Ok(None)
+    }
+
+    async fn deliver_runtime_for_lifetime(
+        &self,
+        envelope: &SessionMessageEnvelope,
+        target_created_at: chrono::DateTime<Utc>,
+        intent: Option<SessionInboxActivationIntent>,
+    ) -> Result<SessionInboxReceipt, SessionInboxError> {
+        if !matches!(envelope.source, SessionMessageSource::Runtime { .. })
+            || envelope.kind != bamboo_domain::SessionMessageKind::RuntimeInstruction
+        {
+            return Err(SessionInboxError::InvalidClaim(
+                "lifetime-bound Runtime admission requires RuntimeInstruction".into(),
+            ));
+        }
+        let lifecycle = self.lock_lifecycle().await?;
+        let target = bamboo_domain::Storage::load_runtime_control_plane(
+            self.sessions.as_ref(),
+            &envelope.target_session_id,
+        )
+        .await
+        .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+        if target.is_none_or(|session| session.created_at != target_created_at) {
+            return Err(SessionInboxError::InvalidClaim(
+                "Runtime completion target lifetime changed".into(),
+            ));
+        }
+        self.deliver_with_lifecycle_held(
+            envelope,
+            InboxAuthority::Lifecycle { _guard: lifecycle },
+            None,
+            intent,
+        )
+        .await
     }
 
     async fn deliver_with_lifecycle_held(
@@ -3603,6 +3618,11 @@ impl FileSessionInbox {
             RunDeliveryAuthority::General(authority) => Some(authority),
             RunDeliveryAuthority::PacedLoop(_) => None,
         };
+        let child_steering_admission_matches =
+            general_authority.and_then(|authority| match authority {
+                InboxAuthority::Peer { _guard } => _guard.child_steering_admission_matches,
+                _ => None,
+            });
         let supervisor_guard = general_authority.and_then(GuardedSupervisorRoot::from_authority);
         if let Some(intent) = &intent {
             intent.policy()?;
@@ -3715,7 +3735,7 @@ impl FileSessionInbox {
         } else {
             ReceiptLookupMode::Enqueue
         };
-        if let Some(receipt) = Self::lookup_receipt(
+        if let Some(mut receipt) = Self::lookup_receipt(
             &dir,
             envelope,
             intent.clone(),
@@ -3753,11 +3773,21 @@ impl FileSessionInbox {
                     .await
                     .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
             }
+            if child_steering_admission_matches == Some(false) {
+                // Report the exact historical delivery without waking a
+                // successor whose generation no longer matches the stop.
+                receipt.pending = false;
+            }
             return Ok(StoredDeliveryState {
                 receipt,
                 replayed: true,
                 active_delivery_notified: false,
             });
+        }
+        if child_steering_admission_matches == Some(false) {
+            return Err(SessionInboxError::InvalidClaim(
+                bamboo_domain::CHILD_STEERING_PREDECESSOR_CHANGED.into(),
+            ));
         }
         if expected
             .as_ref()
@@ -3789,7 +3819,7 @@ impl FileSessionInbox {
         let mut current = 0;
         for queue in ["new", "cur"] {
             current += if expected.is_some() {
-                Self::queue_entries(&dir, queue, Some(&filesystem), false)
+                Self::queue_entries(&dir, queue, &filesystem, false)
                     .await?
                     .len()
             } else {
@@ -3984,7 +4014,7 @@ impl FileSessionInbox {
             })
         })?;
         #[cfg(feature = "test-utils")]
-        self.wait_for_root_ack_expiry_for_testing(expected_lease, true)
+        self.wait_for_root_lease_expiry_for_testing(expected_lease, RootLeasePhase::AckReceipt)
             .await;
         authority
             .write(&admitted_path, &receipt)
@@ -4001,7 +4031,7 @@ impl FileSessionInbox {
         }
 
         #[cfg(feature = "test-utils")]
-        self.wait_for_root_ack_expiry_for_testing(expected_lease, false)
+        self.wait_for_root_lease_expiry_for_testing(expected_lease, RootLeasePhase::AckCleanup)
             .await;
 
         match authority.remove_committed_claim(&cur_path).await {
@@ -4036,33 +4066,27 @@ impl FileSessionInbox {
         active_run_id: Option<&str>,
         scoped_only: bool,
     ) -> Result<Vec<SessionInboxClaim>, SessionInboxError> {
-        let _lifecycle = self.lock_lifecycle().await?;
-        let dir = self.inbox_dir(target_session_id).await?;
-        let _guard = self.lock_operation(&dir).await?;
-        if Self::owned_enabled(&dir).await? {
+        let lifecycle = self.lock_lifecycle().await?;
+        let (dir, filesystem) = self
+            .filesystem_with_authority(
+                target_session_id,
+                InboxAuthority::Lifecycle { _guard: lifecycle },
+            )
+            .await?;
+        if Self::owned_enabled_retaining(&dir, Some(&filesystem)).await? {
             return Err(SessionInboxError::InvalidClaim(
                 "owned Inbox claim API required".into(),
             ));
         }
-        // Legacy Mailbox bootstrapping: `Mailbox::ensure_dirs()` creates
-        // `new/`, `cur/` and `corrupt/` with path-based `create_dir_all`.
-        // It stays path-based on purpose: `Mailbox` is the generic type in
-        // `bamboo-subagent` and is unaware of Inbox anchor handles, so
-        // anchoring it here would change the public Mailbox API for every
-        // non-Inbox consumer. The surrounding claim path already mitigates
-        // this surface: the operation lock above was acquired through
-        // `InboxAnchor::acquire`, which creates the Inbox directory itself
-        // with a no-follow open (a link at the Inbox name fails closed) and
-        // resolves the lock name relative to that retained handle. Residual
-        // risk: the queue subdirectories under the anchored Inbox are not
-        // re-verified here; if `new/`, `cur/` or `corrupt/` is replaced by
-        // a symlink after the anchor is established, `create_dir_all`
-        // follows it and later queue reads trust the link target.
-        let mailbox = Mailbox::at(&dir);
-        mailbox
-            .ensure_dirs()
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+        for queue in ["new", "cur", "corrupt"] {
+            let path = dir.join(queue);
+            filesystem.create_dir(&path).await.map_err(|error| {
+                SessionInboxError::Storage(format!(
+                    "create SessionInbox mailbox directory {}: {error}",
+                    path.display()
+                ))
+            })?;
+        }
         let (activation_generation, versioned) = Self::read_activation_watermark(&dir).await?;
         let limit = limit.min(self.limits.max_claim_batch);
         if limit == 0 {
@@ -4074,7 +4098,9 @@ impl FileSessionInbox {
         // its own message. Recovery cannot promote an earlier staged sibling.
         let mut eligible = Vec::new();
         for queue in ["cur", "new"] {
-            for (generation, name, path) in Self::valid_queue_entries(&dir, queue).await? {
+            for (generation, name, path) in
+                Self::queue_entries(&dir, queue, &filesystem, true).await?
+            {
                 let (intent, _) = self.queue_intent(&path, versioned, None).await?;
                 if intent
                     .as_ref()
@@ -4089,6 +4115,31 @@ impl FileSessionInbox {
                             .await
                             .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
                         if let Ok(wrapper) = serde_json::from_slice::<InboxMessage>(&bytes) {
+                            if Self::activation_intent(&wrapper.body)?
+                                .as_ref()
+                                .and_then(SessionInboxActivationIntent::root_chat_mode)
+                                .is_some()
+                            {
+                                // Old Hosts could publish V5 to the Supervisor
+                                // under their publication-only contract. Keep
+                                // that existing queue consumable. Ordinary
+                                // Roots always require the owned writer.
+                                let historical_supervisor = target_session_id
+                                    == bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID
+                                    && self
+                                        .sessions
+                                        .load_session_unlocked(target_session_id)
+                                        .await
+                                        .map_err(|error| {
+                                            SessionInboxError::Storage(error.to_string())
+                                        })?
+                                        .is_some_and(|session| {
+                                            session.supervisor_incarnation_id().is_some()
+                                        });
+                                if !historical_supervisor {
+                                    continue;
+                                }
+                            }
                             if let Ok(envelope) =
                                 serde_json::from_value::<SessionMessageEnvelope>(wrapper.body)
                             {
@@ -4149,32 +4200,10 @@ impl FileSessionInbox {
             if claims.len() >= limit {
                 break;
             }
-            // Legacy claim rename (`new/` -> `cur/`), documented for #2420:
-            //
-            // This performs a bare `tokio::fs::rename(new_path, cur_path)` that
-            // resolves both entries by path at call time; it does not go through
-            // an anchored filesystem handle. Converting it to the anchored
-            // `OwnedFilesystem`/`InboxAnchor` API would change this function's
-            // signature and ripple through every legacy claim call site, which
-            // is out of scope for this issue.
-            //
-            // Existing mitigations (verified in this file): the caller holds the
-            // Inbox operation lock (`.session-inbox.lock`, acquired via
-            // `lock_operation` before the scan), and that lock file itself is
-            // opened through `InboxAnchor::acquire`, so a link planted at either
-            // the Inbox directory or lock name fails closed. Additionally, when
-            // the owned Inbox mode is enabled this whole legacy path is rejected
-            // (`owned_enabled` -> `InvalidClaim("owned Inbox claim API required")`).
-            //
-            // Residual risk: a concurrent actor that ignores the advisory lock
-            // can still swap the `new/` or `cur/` path components between lock
-            // acquisition and this rename, redirecting the move outside the
-            // canonical Inbox. Cooperating Bamboo processes are serialized by
-            // the lock; only lock-skipping external writers keep this window.
             let cur_path = dir.join("cur").join(&claim_id);
             if !already_claimed {
                 let new_path = dir.join("new").join(&claim_id);
-                match tokio::fs::rename(&new_path, &cur_path).await {
+                match filesystem.rotate(&new_path, &cur_path).await {
                     Ok(()) => {}
                     Err(error) if error.kind() == ErrorKind::NotFound => continue,
                     Err(error) => {
@@ -4185,8 +4214,10 @@ impl FileSessionInbox {
                     }
                 }
             }
-            let decoded = (|| {
-                let bytes = std::fs::read(&cur_path).map_err(|error| error.to_string())?;
+            let decoded = async {
+                let bytes = tokio::fs::read(&cur_path)
+                    .await
+                    .map_err(|error| error.to_string())?;
                 let wrapper = serde_json::from_slice::<InboxMessage>(&bytes)
                     .map_err(|error| error.to_string())?;
                 if wrapper.kind != InboxKind::SessionEnvelope {
@@ -4209,11 +4240,12 @@ impl FileSessionInbox {
                     activation_policy,
                     claim_id,
                 })
-            })();
+            }
+            .await;
             match decoded {
                 Ok(claim) => claims.push(claim),
                 Err(reason) => {
-                    Self::quarantine_claim(&dir, &cur_path, &reason).await?;
+                    filesystem.quarantine(&dir, &cur_path, &reason).await?;
                 }
             }
         }
@@ -4754,17 +4786,35 @@ impl SessionInboxPort for FileSessionInbox {
         let receipt = receipt.cloned();
         let consumer = consumer.clone();
         owned::complete_owned(async move {
-            inbox
-                .claim_owned_impl(
-                    &target,
-                    1,
-                    Some(&run),
-                    owned::LeaseTiming::RootInput(&consumer),
-                    receipt.as_ref(),
-                    false,
-                )
-                .await
-                .map(|mut claims| claims.pop())
+            let claim = async |receipt: Option<&SessionInboxReceipt>| {
+                let mut selected = None;
+                let result = inbox
+                    .claim_owned_impl(
+                        &target,
+                        1,
+                        Some(&run),
+                        owned::LeaseTiming::RootInput {
+                            consumer: &consumer,
+                            selected: &mut selected,
+                        },
+                        receipt,
+                        false,
+                    )
+                    .await
+                    .map(|mut claims| claims.pop());
+                (result, selected)
+            };
+            match claim(receipt.as_ref()).await {
+                (Err(SessionInboxError::OwnedLeaseExpired), Some(receipt)) => {
+                    // Reacquire the writer and Inbox guards for the same input. A
+                    // missing receipt cannot turn a selected input into an empty run.
+                    let (recovered, _) = claim(Some(&receipt)).await;
+                    Ok(Some(
+                        recovered?.ok_or(SessionInboxError::OwnedLeaseExpired)?,
+                    ))
+                }
+                (result, _) => result,
+            }
         })
         .await
     }
@@ -4901,32 +4951,43 @@ impl SessionInboxPort for FileSessionInbox {
     async fn deliver_runtime_for_target(
         &self,
         envelope: &SessionMessageEnvelope,
-        target_created_at: chrono::DateTime<Utc>,
+        target_created_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<SessionInboxReceipt, SessionInboxError> {
-        if !matches!(envelope.source, SessionMessageSource::Runtime { .. })
-            || envelope.kind != bamboo_domain::SessionMessageKind::RuntimeInstruction
-        {
+        self.deliver_runtime_for_lifetime(envelope, target_created_at, None)
+            .await
+    }
+
+    async fn queue_runtime_for_target(
+        &self,
+        envelope: &SessionMessageEnvelope,
+        target_created_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<SessionInboxReceipt, SessionInboxError> {
+        if envelope.is_exact_runtime_startup() {
             return Err(SessionInboxError::InvalidClaim(
-                "lifetime-bound Runtime admission requires RuntimeInstruction".into(),
+                "queue-only Runtime admission cannot schedule a startup".into(),
             ));
         }
-        let lifecycle = self.lock_lifecycle().await?;
-        let target = bamboo_domain::Storage::load_runtime_control_plane(
-            self.sessions.as_ref(),
-            &envelope.target_session_id,
+        self.deliver_runtime_for_lifetime(
+            envelope,
+            target_created_at,
+            Some(SessionInboxActivationIntent::with_delivery(
+                SessionMessageDeliveryIntent::QueueOnly,
+            )),
         )
         .await
-        .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
-        if target.is_none_or(|session| session.created_at != target_created_at) {
-            return Err(SessionInboxError::InvalidClaim(
-                "Runtime completion target lifetime changed".into(),
-            ));
-        }
-        self.deliver_with_lifecycle_held(
+    }
+
+    async fn trigger_runtime_for_target(
+        &self,
+        envelope: &SessionMessageEnvelope,
+        target_created_at: chrono::DateTime<Utc>,
+    ) -> Result<SessionInboxReceipt, SessionInboxError> {
+        self.deliver_runtime_for_lifetime(
             envelope,
-            InboxAuthority::Lifecycle { _guard: lifecycle },
-            None,
-            None,
+            target_created_at,
+            Some(SessionInboxActivationIntent::with_delivery(
+                SessionMessageDeliveryIntent::TriggerTurn,
+            )),
         )
         .await
     }
@@ -5015,6 +5076,35 @@ impl SessionInboxPort for FileSessionInbox {
             InboxAuthority::Lifecycle { _guard: lifecycle },
             gate,
             Some(SessionInboxActivationIntent::new(policy)),
+        )
+        .await
+    }
+
+    async fn deliver_with_root_chat_mode(
+        &self,
+        envelope: &SessionMessageEnvelope,
+        policy: SessionActivationPolicy,
+        mode: &bamboo_domain::RootChatModePrecondition,
+    ) -> Result<SessionInboxReceipt, SessionInboxError> {
+        if !envelope.is_human_interactive_input() {
+            return Err(SessionInboxError::InvalidClaim(
+                "Root mode precondition requires a chat input".into(),
+            ));
+        }
+        let intent = SessionInboxActivationIntent::for_root_chat_mode(policy, mode)?;
+        // The mode operation and the lifetime writer cannot advance between
+        // this canonical read and the owned Inbox rename.
+        let guard = self
+            .sessions
+            .lock_root_chat_mode(&envelope.target_session_id, mode)
+            .await
+            .map_err(|error| SessionInboxError::Storage(error.to_string()))?
+            .ok_or(SessionInboxError::RootChatModeConflict)?;
+        self.deliver_with_lifecycle_held(
+            envelope,
+            InboxAuthority::Root { _guard: guard },
+            None,
+            Some(intent),
         )
         .await
     }
@@ -5325,6 +5415,30 @@ impl SessionInboxPort for FileSessionInbox {
     ) -> Result<SessionInboxDeliveryReceipt, SessionInboxError> {
         self.deliver_peer_impl(envelope, source, target, reply_to, Some(intent))
             .await
+    }
+
+    async fn deliver_stopped_child_steering(
+        &self,
+        envelope: &SessionMessageEnvelope,
+        parent: &bamboo_domain::ActorSession,
+        child: &bamboo_domain::ActorSession,
+        record: &bamboo_domain::ChildSteeringRecord,
+    ) -> Result<SessionInboxDeliveryReceipt, SessionInboxError> {
+        Self::validate_peer_route(envelope, parent, child, None)?;
+        let authority = self
+            .sessions
+            .lock_child_steering_delivery(parent, child, record)
+            .await
+            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+        self.deliver_with_lifecycle_held_state(
+            envelope,
+            InboxAuthority::Peer { _guard: authority },
+            None,
+            Some(SessionInboxActivationIntent::with_delivery(
+                SessionMessageDeliveryIntent::TriggerTurn,
+            )),
+        )
+        .await
     }
 
     async fn deliver_host_scoped_peer_message(
@@ -7299,6 +7413,142 @@ mod tests {
                 .unwrap(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn legacy_claim_bootstraps_empty_mailbox_with_zero_limit() {
+        let (_temp, _sessions, inbox) = fixture(SessionInboxLimits::default()).await;
+        let dir = inbox.inbox_dir("session-1").await.unwrap();
+
+        assert!(inbox.claim("session-1", 0).await.unwrap().is_empty());
+
+        for queue in ["new", "cur", "corrupt"] {
+            assert!(dir.join(queue).symlink_metadata().unwrap().is_dir());
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_claim_retries_after_retained_promotion_fails() {
+        let (_temp, _sessions, inbox) = fixture(SessionInboxLimits::default()).await;
+        let envelope = SessionMessageEnvelope::user_input("session-1", "retry pending delivery");
+        inbox.deliver(&envelope).await.unwrap();
+        authorize_latest(&inbox).await;
+
+        let interrupted = inbox.with_owned_filesystem_hook_for_test(Arc::new(|operation, _| {
+            if operation == "rotate" {
+                return Err(std::io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "injected retained promotion failure",
+                ));
+            }
+            Ok(())
+        }));
+        let error = interrupted.claim("session-1", 1).await.unwrap_err();
+        assert!(
+            matches!(error, SessionInboxError::Storage(ref message)
+                if message.contains("injected retained promotion failure")),
+            "{error}"
+        );
+        let queued = inbox.inspect("session-1").await.unwrap();
+        assert_eq!((queued.pending, queued.claimed), (1, 0));
+
+        let claims = inbox.claim("session-1", 1).await.unwrap();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].envelope.id, envelope.id);
+        let queued = inbox.inspect("session-1").await.unwrap();
+        assert_eq!((queued.pending, queued.claimed), (0, 1));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn legacy_claim_rejects_replaced_mailbox_directory_and_retries() {
+        for queue in ["new", "cur", "corrupt"] {
+            let (temp, _sessions, inbox) = fixture(SessionInboxLimits::default()).await;
+            let dir = inbox.inbox_dir("session-1").await.unwrap();
+            let mailbox_dir = dir.join(queue);
+            let retained_dir = dir.join("retained-mailbox-directory");
+            let unrelated = temp.path().join("unrelated");
+            tokio::fs::create_dir(&unrelated).await.unwrap();
+            assert!(inbox.claim("session-1", 0).await.unwrap().is_empty());
+
+            let intercepted = inbox.with_owned_filesystem_hook_for_test(Arc::new({
+                let mailbox_dir = mailbox_dir.clone();
+                let retained_dir = retained_dir.clone();
+                let unrelated = unrelated.clone();
+                move |event, path| {
+                    if event == "mkdir" && path == mailbox_dir {
+                        std::fs::rename(path, &retained_dir)?;
+                        std::os::unix::fs::symlink(&unrelated, path)?;
+                    }
+                    Ok(())
+                }
+            }));
+            let error = intercepted.claim("session-1", 0).await.unwrap_err();
+            assert!(
+                matches!(error, SessionInboxError::Storage(ref message)
+                    if message.contains("create SessionInbox mailbox directory")),
+                "{queue}: {error}"
+            );
+            assert!(unrelated.read_dir().unwrap().next().is_none());
+
+            tokio::fs::remove_file(&mailbox_dir).await.unwrap();
+            tokio::fs::rename(&retained_dir, &mailbox_dir)
+                .await
+                .unwrap();
+            assert!(inbox.claim("session-1", 0).await.unwrap().is_empty());
+            assert!(mailbox_dir.symlink_metadata().unwrap().is_dir());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn legacy_quarantine_rejects_replaced_directory_and_retries() {
+        for name in ["bad-filename.json", "1-malformed.json"] {
+            let (temp, _sessions, mut inbox) = fixture(SessionInboxLimits::default()).await;
+            let dir = inbox.inbox_dir("session-1").await.unwrap();
+            let claim = dir.join("cur").join(name);
+            let corrupt = dir.join("corrupt");
+            let retained = dir.join("corrupt-retained");
+            let unrelated = temp.path().join("unrelated");
+            tokio::fs::create_dir_all(dir.join("cur")).await.unwrap();
+            tokio::fs::create_dir(&unrelated).await.unwrap();
+            tokio::fs::write(&claim, b"{}").await.unwrap();
+            tokio::fs::write(dir.join(ACTIVATION_GENERATION_FILE), b"1")
+                .await
+                .unwrap();
+
+            inbox.owned_fs_hook = Some(Arc::new({
+                let (claim, corrupt, retained, unrelated) = (
+                    claim.clone(),
+                    corrupt.clone(),
+                    retained.clone(),
+                    unrelated.clone(),
+                );
+                move |event, path| {
+                    if event == "quarantine" && path == claim {
+                        std::fs::rename(&corrupt, &retained)?;
+                        std::os::unix::fs::symlink(&unrelated, &corrupt)?;
+                    }
+                    Ok(())
+                }
+            }));
+            assert!(matches!(
+                inbox.claim("session-1", 1).await,
+                Err(SessionInboxError::Storage(_))
+            ));
+            assert_eq!(tokio::fs::read(&claim).await.unwrap(), b"{}"[..]);
+            assert!(unrelated.read_dir().unwrap().next().is_none());
+
+            inbox.owned_fs_hook = None;
+            tokio::fs::remove_file(&corrupt).await.unwrap();
+            tokio::fs::rename(&retained, &corrupt).await.unwrap();
+            assert!(inbox.claim("session-1", 1).await.unwrap().is_empty());
+            assert!(!tokio::fs::try_exists(&claim).await.unwrap());
+            assert_eq!(
+                tokio::fs::read(corrupt.join(name)).await.unwrap(),
+                b"{}"[..]
+            );
+        }
     }
 
     #[tokio::test]

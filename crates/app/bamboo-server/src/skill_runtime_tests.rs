@@ -257,8 +257,20 @@ async fn state(home: &Path, provider: Arc<dyn LLMProvider>) -> web::Data<AppStat
     web::Data::new(app_state(home, provider).await)
 }
 
-async fn app_state(home: &Path, provider: Arc<dyn LLMProvider>) -> AppState {
+// The scripted provider belongs to the foreground HTTP request. Background
+// memory passes must not consume its recorded calls or release notifications.
+fn foreground_model_config(home: &Path) -> bamboo_llm::Config {
     let mut config = bamboo_llm::Config::from_data_dir(Some(home.into()));
+    let memory = config.memory_mut().get_or_insert_with(Default::default);
+    memory.auto_dream_enabled = false;
+    memory.gardener_enabled = false;
+    memory.dedup_gardener_enabled = false;
+    memory.ledger_distillation_enabled = false;
+    config
+}
+
+async fn app_state(home: &Path, provider: Arc<dyn LLMProvider>) -> AppState {
+    let mut config = foreground_model_config(home);
     config.provider = "openai".into();
     config.providers_mut().openai = Some(bamboo_config::OpenAIConfig {
         model: Some("test-model".into()),
@@ -278,6 +290,10 @@ async fn http(state: &web::Data<AppState>, path: &str, body: Value) -> (StatusCo
     let app = test::init_service(
         App::new()
             .app_data(state.clone())
+            .route(
+                "/__test/chat/admit",
+                web::post().to(crate::handlers::agent::chat::handler),
+            )
             .configure(crate::configure_routes),
     )
     .await;
@@ -361,7 +377,7 @@ async fn native_http_typed_main_reads_complete_pages_reference_then_actual_task(
     let image = "data:image/png;base64,aGVsbG8=";
     let (status, receipt) = http(
         &state,
-        "/api/v1/chat",
+        "/__test/chat/admit",
         json!({
             "session_id":id,"message":"Perform the proof task", "workspace_path":home.path(),
             "workflow_selection":selection,"images":[{"base64":image},{"base64":image}]
@@ -380,8 +396,8 @@ async fn native_http_typed_main_reads_complete_pages_reference_then_actual_task(
         .activation_pending());
     let (status, response) = http(
         &state,
-        &format!("/api/v1/sessions/{id}/execute"),
-        json!({"skill_mode":"code"}),
+        "/api/v1/chat",
+        json!({"action":"resume","session_id":id,"execution":{"skill_mode":"code"}}),
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{response}");
@@ -462,9 +478,8 @@ async fn native_http_implicit_main_retains_current_user_across_nonew_pages() {
     let (status, receipt) = http(&state, "/api/v1/chat", json!({
         "session_id":id,"message":"Inspect proof and perform its normal action", "workspace_path":home.path()
     })).await;
-    assert_eq!(status, StatusCode::CREATED, "{receipt}");
-    let (status, body) = http(&state, &format!("/api/v1/execute/{id}"), json!({})).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
+    assert_eq!(receipt["status"], "started", "{receipt}");
     assert!(matches!(done(&state, id).await, AgentStatus::Completed));
     let trace = provider.trace.lock().unwrap();
     assert!(trace.failures.is_empty(), "{:?}", trace.failures);
@@ -546,9 +561,8 @@ async fn native_http_automatic_skill_prompt_is_task_bounded_and_metadata_only() 
             json!({"session_id":id,"message":request}),
         )
         .await;
-        assert_eq!(status, StatusCode::CREATED, "{receipt}");
-        let (status, body) = http(&state, &format!("/api/v1/execute/{id}"), json!({})).await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
+        assert_eq!(receipt["status"], "started", "{receipt}");
         assert!(matches!(done(&state, id).await, AgentStatus::Completed));
 
         let mut requests = provider.0.lock().unwrap();
@@ -649,9 +663,8 @@ async fn native_http_execute_reaches_model_after_idle_workspace_cache_fills() {
         json!({"session_id":id,"message":"Complete the new workspace run"}),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "{receipt}");
-    let (status, response) = http(&state, &format!("/api/v1/execute/{id}"), json!({})).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{response}");
+    assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
+    assert_eq!(receipt["status"], "started", "{receipt}");
     let terminal = done(&state, id).await;
     assert!(matches!(terminal, AgentStatus::Completed), "{terminal:?}");
     assert_eq!(provider.0.load(Ordering::Relaxed), 1);
@@ -750,13 +763,12 @@ async fn native_http_ordinary_root_continues_when_pinned_workspaces_exhaust_snap
             request["selected_skill_ids"] = json!(["cold-skill"]);
         }
         let (status, receipt) = http(&state, "/api/v1/chat", request).await;
-        assert_eq!(status, StatusCode::CREATED, "{receipt}");
+        assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
         if selected {
             let saved = state.storage.load_session(id).await.unwrap().unwrap();
             assert_eq!(saved.selected_skill_ids(), Some(vec!["cold-skill".into()]));
         }
-        let (status, receipt) = http(&state, &format!("/api/v1/execute/{id}"), json!({})).await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
+        assert_eq!(receipt["status"], "started", "{receipt}");
         let terminal = done(&state, id).await;
         if selected {
             assert!(
@@ -913,9 +925,8 @@ async fn assert_root_mode_pressure(warm_mode: bool) {
             request["selected_skill_ids"] = json!(["mode-skill"]);
         }
         let (status, response) = http(&state, "/api/v1/chat", request).await;
-        assert_eq!(status, StatusCode::CREATED, "{response}");
-        let (status, response) = http(&state, &format!("/api/v1/execute/{id}"), json!({})).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{response}");
+        assert_eq!(response["status"], "started", "{response}");
         let terminal = done(&state, id).await;
         let saved = state.storage.load_session(id).await.unwrap().unwrap();
         assert_eq!(super::mode(&saved).as_deref(), Some("code"));
@@ -1018,9 +1029,8 @@ async fn native_http_actual_stop_and_provider_unwind_revoke_retained_executor() 
             json!({"session_id":id,"message":"Inspect proof"}),
         )
         .await;
-        assert_eq!(status, StatusCode::CREATED, "{body}");
-        let (status, body) = http(&state, &format!("/api/v1/execute/{id}"), json!({})).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["status"], "started", "{body}");
         tokio::time::timeout(
             std::time::Duration::from_secs(30),
             provider.entered.notified(),
@@ -1156,9 +1166,8 @@ async fn native_http_warm_reader_checks_current_disabled_and_raw_source_before_t
             json!({"session_id":id,"message":"Inspect proof"}),
         )
         .await;
-        assert_eq!(status, StatusCode::CREATED, "{body}");
-        let (status, body) = http(&state, &format!("/api/v1/execute/{id}"), json!({})).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["status"], "started", "{body}");
         assert!(matches!(done(&state, &id).await, AgentStatus::Completed));
         assert!(provider.revoked.load(Ordering::Acquire));
         let trace = provider.inner.trace.lock().unwrap();
@@ -1191,9 +1200,8 @@ async fn native_http_existing_root_second_typed_input_uses_canonical_f_with_hook
         json!({"session_id":id,"message":"initial ordinary action"}),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
-    let (status, body) = http(&state, &format!("/api/v1/execute/{id}"), json!({})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["status"], "started", "{body}");
     assert!(matches!(done(&state, id).await, AgentStatus::Completed));
     *provider.trace.lock().unwrap() = Trace::default();
     let count = home.path().join("hook-count.txt");
@@ -1209,12 +1217,10 @@ async fn native_http_existing_root_second_typed_input_uses_canonical_f_with_hook
         json!({"session_id":id,"message":"new real User", "workflow_selection":selection}),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
     let checkpoint = state.storage.load_session(id).await.unwrap().unwrap();
     for message in old.messages.iter().filter(|m| m.role != Role::System) {
         assert!(checkpoint.messages.iter().any(|m| m.id == message.id));
     }
-    let (status, body) = http(&state, &format!("/api/v1/execute/{id}"), json!({})).await;
     assert!(
         status == StatusCode::ACCEPTED || status == StatusCode::OK,
         "{body}"
@@ -1306,9 +1312,8 @@ async fn native_http_warm_reader_rejects_actual_canonical_scope_and_policy_chang
             json!({"session_id":id,"message":"Inspect proof", "workspace_path":home.path()}),
         )
         .await;
-        assert_eq!(status, StatusCode::CREATED, "{body}");
-        let (status, body) = http(&state, &format!("/api/v1/execute/{id}"), json!({})).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["status"], "started", "{body}");
         let terminal = done(&state, &id).await;
         provider.state.lock().unwrap().take();
         assert!(provider.changed.load(Ordering::Acquire));
@@ -1413,7 +1418,7 @@ async fn native_registered_producer_rejects_excluded_hosts_before_source_access(
             2 => excluded.root_session_id = "forged-root-owner".into(),
             _ => excluded.spawn_depth = 1,
         }
-        assert!(!ordinary_main(&excluded));
+        assert!(!registered_main(&excluded));
         assert!(bind_execution(
             state.clone(),
             &excluded,
@@ -1615,7 +1620,7 @@ async fn native_http_permission_tightening_revokes_warm_reader_without_revival()
     seed(&state, id).await;
     let (status, receipt) = http(
         &state,
-        "/api/v1/chat",
+        "/__test/chat/admit",
         json!({
             "session_id":id, "message":"Inspect proof", "workspace_path":home.path(),
             "permission_mode":"bypass"
@@ -1633,7 +1638,12 @@ async fn native_http_permission_tightening_revokes_warm_reader_without_revival()
         SessionPermissionMode::Bypass,
     )
     .await;
-    let (status, body) = http(&state, &format!("/api/v1/execute/{id}"), json!({})).await;
+    let (status, body) = http(
+        &state,
+        "/api/v1/chat",
+        json!({"action":"resume","session_id":id}),
+    )
+    .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let terminal = done(&state, id);
     tokio::pin!(terminal);

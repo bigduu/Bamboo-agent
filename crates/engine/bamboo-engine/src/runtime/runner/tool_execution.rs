@@ -1,5 +1,6 @@
 //! Tool execution helpers for the agent loop runner.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -19,8 +20,32 @@ use bamboo_domain::{
 use bamboo_llm::LLMProvider;
 use bamboo_metrics::{MetricsCollector, RoundStatus as MetricsRoundStatus};
 
-pub(crate) use no_progress::quiet_poll_guard_active;
+pub(crate) use no_progress::{background_exec_handoff_active, quiet_poll_guard_active};
 pub(crate) use policy::{discovery_tool_fingerprint, ToolPolicyGuard};
+
+const INVALID_TOOL_NAME_MESSAGE: &str = "Invalid tool name. Use the exact function name from the tool definitions and put its parameters in arguments.";
+
+/// The per-call runner treats a repair that yields an empty object as
+/// irrecoverable. An explicitly empty input or object remains valid.
+pub(super) fn executable_arguments(arguments: &str) -> Option<(serde_json::Value, Option<String>)> {
+    let (value, warning) = bamboo_agent_core::tools::parse_tool_args_best_effort(arguments);
+    parsed_arguments_are_executable(&value, warning.is_some()).then_some((value, warning))
+}
+
+/// Check provider arguments before persisting the callable tool batch.
+pub(super) fn streamed_arguments_are_executable(arguments: &str) -> bool {
+    let (value, warning) =
+        bamboo_agent_core::tools::parse_streamed_tool_args_best_effort(arguments);
+    parsed_arguments_are_executable(&value, warning.is_some())
+}
+
+fn parsed_arguments_are_executable(value: &serde_json::Value, repair_needed: bool) -> bool {
+    !repair_needed || !value.as_object().is_some_and(serde_json::Map::is_empty)
+}
+
+pub(super) fn invalid_arguments_message(tool_name: &str) -> String {
+    format!("Invalid JSON arguments for tool '{tool_name}'. Rewrite the call with a complete JSON object.")
+}
 
 fn build_context_pressure(session: &Session) -> Option<output_compressor::ContextPressure> {
     let usage = session.token_usage.as_ref()?;
@@ -70,6 +95,7 @@ mod progress_feedback;
 #[cfg(test)]
 mod progress_hint_tests;
 mod quiet_poll;
+mod read_snapshot_feedback;
 #[cfg(test)]
 mod supervisor_dispatch_tests;
 mod task;
@@ -138,6 +164,19 @@ struct SingleToolExecutionControl {
     stop_round: bool,
 }
 
+fn checkpointed_argument_failure(
+    failed_arguments: &HashSet<String>,
+    tool_call: &ToolCall,
+) -> Option<per_call::ToolExecutionOutcome> {
+    failed_arguments
+        .contains(&tool_call.function.arguments)
+        .then(|| {
+            per_call::ToolExecutionOutcome::rejected_before_dispatch(invalid_arguments_message(
+                &tool_call.function.name,
+            ))
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_and_apply_single_tool_call(
     vision_support: bool,
@@ -178,7 +217,6 @@ async fn execute_and_apply_single_tool_call(
     let root_session_id = session.root_session_id.clone();
     let executing_supervisor =
         ExecutingSupervisorObservation::capture_from_executing_session(session);
-    let root_orchestration_only = session.root_orchestration_only_enabled();
     let session_behavior_version = session.session_version;
     let admitted_execution_name = per_call::resolve_callable_for_session(
         session_behavior_version,
@@ -200,16 +238,14 @@ async fn execute_and_apply_single_tool_call(
                 tool_call.id,
                 tool_name
             );
-            let outcome = per_call::ToolExecutionOutcome {
-                output_cap: None,
-                permission_replay_origin: None,
-                needs_human: None,
-                portable_tool: None,
-                post_tool_hook_eligible: false,
-                managed_running_violation: false,
-                result: Err(format!("Plan mode: {} operation blocked", tool_name)),
-                tool_duration: std::time::Duration::ZERO,
+            let error = if admitted_execution_name.is_none()
+                && effective_callable_set.is_malformed_model_reference(tool_name)
+            {
+                INVALID_TOOL_NAME_MESSAGE.to_owned()
+            } else {
+                format!("Plan mode: {tool_name} operation blocked")
             };
+            let outcome = per_call::ToolExecutionOutcome::rejected_before_dispatch(error);
             let task_hint = build_task_compression_hint(task_context);
             let outcome = output_compressor::maybe_compress(
                 &tool_call.function.name,
@@ -253,13 +289,16 @@ async fn execute_and_apply_single_tool_call(
         }
     }
 
-    let quiet_guard_active = no_progress::quiet_poll_guard_active(session, runtime_state, config);
-    if quiet_guard_active && policy_guard.quiet_polls.pending() {
+    let quiet_tracking_active =
+        no_progress::background_exec_handoff_active(session, runtime_state, config);
+    if quiet_tracking_active && policy_guard.quiet_polls.pending() {
         policy_guard.quiet_polls.retain_owned_handles(
             &bamboo_tools::tools::bash_runtime::uncollected_polled_shells_for_session(session_id),
         );
     }
-    let suppressed = quiet_guard_active
+    let checkpointed_failure =
+        checkpointed_argument_failure(&state.checkpointed_failed_arguments, tool_call);
+    let suppressed = (checkpointed_failure.is_none() && quiet_tracking_active)
         .then(|| {
             policy_guard
                 .quiet_polls
@@ -273,6 +312,9 @@ async fn execute_and_apply_single_tool_call(
         reserved_calls,
         admitted_execution_name.as_deref(),
     ) {
+        Ok(()) if checkpointed_failure.is_some() => {
+            checkpointed_failure.expect("checked argument failure")
+        }
         Ok(()) if suppressed.is_some() => per_call::ToolExecutionOutcome {
             output_cap: None,
             permission_replay_origin: None,
@@ -296,6 +338,7 @@ async fn execute_and_apply_single_tool_call(
                 per_call::ToolExecutionOnlyContext {
                     await_quiet_exec: state.single_tool_call
                         && runtime_state.no_human_approver
+                        && !no_progress::unattended_background_exec_enabled(config)
                         && no_progress::quiet_exec_wait_scope(session, config),
                     session_behavior_version,
                     vision_support,
@@ -305,7 +348,6 @@ async fn execute_and_apply_single_tool_call(
                     metrics_collector,
                     tool_start_emitted: Some(&tool_start_emitted),
                     session_id,
-                    root_orchestration_only,
                     root_session_id: &root_session_id,
                     executing_supervisor,
                     executing_caller: Some(&executing_caller),
@@ -404,7 +446,7 @@ async fn execute_and_apply_single_tool_call(
             .map(|tool| tool.execution_name())
             .or(admitted_execution_name.as_deref()),
     );
-    if quiet_guard_active {
+    if quiet_tracking_active {
         policy_guard
             .quiet_polls
             .observe(tool_call, &outcome, admitted_execution_name.as_deref());
@@ -595,28 +637,44 @@ pub(crate) struct RoundToolExecution<'a, 'frame> {
 pub(crate) async fn execute_round_tool_calls(
     execution: RoundToolExecution<'_, '_>,
 ) -> Result<RoundToolExecutionResult, AgentError> {
+    execute_checkpointed_tool_calls(execution, HashSet::new()).await
+}
+
+pub(super) async fn execute_checkpointed_tool_calls(
+    execution: RoundToolExecution<'_, '_>,
+    failed_arguments: HashSet<String>,
+) -> Result<RoundToolExecutionResult, AgentError> {
     // Retain observation outside the pre-Start parallel timeouts. Per-call
     // observers share this token, even if their futures are dropped.
     let control = execution.frame.config.loop_control.as_ref();
+    let resolve = |reference: &str| {
+        per_call::resolve_callable_for_session(
+            execution.session.session_version,
+            execution.effective_callable_set,
+            reference,
+        )
+    };
+    let ordinary_root = execution.session.kind == bamboo_domain::SessionKind::Root
+        && execution.session.authority_identity.is_ordinary();
     let call_batch = if execution.frame.config.persistence.is_some()
-        && execution.session.kind == bamboo_domain::SessionKind::Root
-        && execution.session.authority_identity.is_ordinary()
+        && (ordinary_root
+            || execution
+                .tool_calls
+                .iter()
+                .any(|call| resolve(&call.function.name).as_deref() == Some("SubAgent")))
     {
-        bamboo_agent_core::tools::context::AssistantToolCallBatch::capture(
+        bamboo_agent_core::tools::context::AssistantToolCallBatch::capture_checkpointed(
             execution.session,
             execution.tool_calls,
-            |reference| {
-                per_call::resolve_callable_for_session(
-                    execution.session.session_version,
-                    execution.effective_callable_set,
-                    reference,
-                )
-            },
+            &failed_arguments,
+            resolve,
         )
     } else {
         None
     };
     let session_id = execution.session.id.clone();
+    let shell_workspace =
+        bamboo_tools::tools::exec_command::ShellWorkspace::capture(execution.session);
     let reader = super::image_fallback::round_needs_image_references(
         execution.tool_calls,
         execution.effective_callable_set,
@@ -641,14 +699,16 @@ pub(crate) async fn execute_round_tool_calls(
                 bamboo_tools::tools::view_image::with_image_reference_reader(
                     &session_id,
                     reader,
-                    execute_round_tool_calls_inner(execution),
+                    execute_round_tool_calls_inner(execution, failed_arguments),
                 )
                 .await
             } else {
-                execute_round_tool_calls_inner(execution).await
+                execute_round_tool_calls_inner(execution, failed_arguments).await
             }
         }),
     );
+    let dispatch =
+        bamboo_tools::tools::exec_command::ShellWorkspace::scope(shell_workspace, dispatch);
     if let Some(control) = control {
         let (result, observation) =
             bamboo_agent_core::tools::observe_tool_suspension(false, dispatch).await;
@@ -673,6 +733,7 @@ pub(crate) async fn execute_round_tool_calls(
 
 async fn execute_round_tool_calls_inner(
     execution: RoundToolExecution<'_, '_>,
+    failed_arguments: HashSet<String>,
 ) -> Result<RoundToolExecutionResult, AgentError> {
     let RoundToolExecution {
         tool_calls,
@@ -713,6 +774,7 @@ async fn execute_round_tool_calls_inner(
 
     let mut state = RoundExecutionState {
         single_tool_call: tool_calls.len() == 1,
+        checkpointed_failed_arguments: failed_arguments,
         ..RoundExecutionState::default()
     };
     // Live admission may narrow placement further. Keep any restriction
@@ -738,7 +800,7 @@ async fn execute_round_tool_calls_inner(
         tool_calls
             .iter()
             .map(|tc| {
-                if no_progress::quiet_poll_guard_active(session, runtime_state, config)
+                if no_progress::background_exec_handoff_active(session, runtime_state, config)
                     && per_call::resolve_callable_for_session(
                         session.session_version,
                         effective_callable_set,
@@ -908,18 +970,23 @@ async fn execute_round_tool_calls_inner(
             let root_session_id = root_session_id.as_str();
             let executing_supervisor =
                 ExecutingSupervisorObservation::capture_from_executing_session(session);
-            let root_orchestration_only = session.root_orchestration_only_enabled();
             let session_behavior_version = session.session_version;
             let output_cap = session
                 .effective_token_budget()
                 .map(|budget| budget.max_tool_output_tokens);
             let tool_starts: Vec<_> = batch.iter().map(|_| AtomicBool::new(false)).collect();
             let calls_with_start = batch.iter().zip(&tool_starts);
+            let failed_arguments = &state.checkpointed_failed_arguments;
             let outcomes = bamboo_infrastructure::telemetry::with_timeout(
                 batch_timeout,
                 join_all(calls_with_start.map(|(tool_call, started)| {
                     let timeout = per_tool_timeout;
                     async move {
+                        if let Some(failure) =
+                            checkpointed_argument_failure(failed_arguments, tool_call)
+                        {
+                            return Ok(failure);
+                        }
                         bamboo_infrastructure::telemetry::with_timeout(
                             timeout,
                             per_call::execute_model_requested_tool_call_only(
@@ -934,7 +1001,6 @@ async fn execute_round_tool_calls_inner(
                                     metrics_collector,
                                     tool_start_emitted: Some(started),
                                     session_id,
-                                    root_orchestration_only,
                                     root_session_id,
                                     executing_supervisor,
                                     executing_caller: Some(executing_caller),
@@ -983,6 +1049,11 @@ async fn execute_round_tool_calls_inner(
                 batch
                     .iter()
                     .map(|batch_call| {
+                        if let Some(failure) =
+                            checkpointed_argument_failure(failed_arguments, batch_call)
+                        {
+                            return Ok(failure);
+                        }
                         Ok(per_call::ToolExecutionOutcome {
                             output_cap: None,
                             permission_replay_origin: None,
@@ -1219,6 +1290,95 @@ mod tests {
 
     fn builtin_tools() -> Arc<dyn ToolExecutor> {
         Arc::new(BuiltinToolExecutor::new())
+    }
+
+    #[tokio::test]
+    async fn edit_and_write_explain_a_recorded_read_after_the_live_snapshot_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        std::fs::write(&path, "alpha\n").unwrap();
+        let session_id = format!("read-history-{}", uuid::Uuid::new_v4());
+        let mut session = Session::new(&session_id, "fixture");
+        let mut original_read = tool_call_with_args("Read", json!({"file_path": path}));
+        original_read.id = "previous-read".into();
+        let mut request = Message::assistant("", Some(vec![original_read.clone()]));
+        let mut result = Message::tool_result(&original_read.id, "1\talpha");
+        request.compressed = true;
+        result.compressed = true;
+        session.add_message(request);
+        session.add_message(result);
+        session.add_message(Message::user("Continue editing"));
+        let mut edit = tool_call_with_args(
+            "Edit",
+            json!({"file_path":path,"old_string":"alpha","new_string":"beta"}),
+        );
+        edit.id = "edit-after-restart".into();
+        let mut write = tool_call_with_args("Write", json!({"file_path":path,"content":"gamma"}));
+        write.id = "write-after-restart".into();
+        let calls = [edit, write];
+        session.add_message(Message::assistant("", Some(calls.to_vec())));
+
+        let tools = builtin_tools();
+        let schemas = tools.list_tools();
+        let callable = legacy_effective_callable_set(&schemas);
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let llm: Arc<dyn LLMProvider> = Arc::new(BoundaryNoopProvider);
+        let config = crate::runtime::config::AgentLoopConfig {
+            app_data_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let frame = crate::runtime::runner::round_frame::RoundFrame {
+            vision_support: true,
+            session_id: &session_id,
+            round_id: "read-history",
+            turn: 0,
+            debug_enabled: false,
+            event_tx: &event_tx,
+            metrics_collector: None,
+            config: &config,
+            llm: &llm,
+            tools: &tools,
+        };
+        execute_round_tool_calls(RoundToolExecution {
+            tool_calls: &calls,
+            frame: &frame,
+            session: &mut session,
+            runtime_state: &mut AgentRuntimeState::new(&session_id),
+            policy_guard: &mut super::ToolPolicyGuard::default(),
+            task_context: &mut None,
+            compression_model_name: None,
+            tool_schemas: &schemas,
+            effective_callable_set: &callable,
+        })
+        .await
+        .unwrap();
+
+        let errors: HashMap<_, _> = std::iter::from_fn(|| event_rx.try_recv().ok())
+            .filter_map(|event| match event {
+                AgentEvent::ToolError {
+                    tool_call_id,
+                    error,
+                } => Some((tool_call_id, error)),
+                _ => None,
+            })
+            .collect();
+        for call in &calls {
+            let row = session
+                .messages
+                .iter()
+                .find(|m| m.tool_call_id.as_deref() == Some(&call.id))
+                .unwrap();
+            assert_eq!(row.tool_success, Some(false));
+            assert!(
+                row.content
+                    .contains("tool call named Read used this path and returned success"),
+                "{}",
+                row.content
+            );
+            assert!(row.content.contains("Call Read"), "{}", row.content);
+            assert_eq!(row.content, format!("Error: {}", errors[&call.id]));
+        }
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "alpha\n");
     }
 
     #[derive(Default)]
@@ -1877,7 +2037,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn same_round_root_tightening_blocks_stale_sequential_call_before_tool_start() {
+    async fn same_round_thinking_mode_change_preserves_sequential_tool_eligibility() {
         let session =
             permission_session("root-sequential-tightening", SessionPermissionMode::Auto, 1);
         let storage = Arc::new(BoundaryStorage::new(session.clone()));
@@ -1898,21 +2058,19 @@ mod tests {
         assert!(running.root_orchestration_only_enabled());
         assert_eq!(running.root_tool_authority_revision, 1);
         assert!(executor.entered("Read"));
-        assert!(!executor.entered("prepare"));
-        assert!(events.iter().all(|event| {
-            !matches!(event, AgentEvent::ToolStart { tool_call_id, .. } if tool_call_id == "stale-prepare")
+        assert!(executor.entered("prepare"));
+        assert!(events.iter().any(|event| {
+            matches!(event, AgentEvent::ToolStart { tool_call_id, .. } if tool_call_id == "stale-prepare")
         }));
         assert!(running.messages.iter().any(|message| {
             message.tool_call_id.as_deref() == Some("stale-prepare")
-                && message
-                    .content
-                    .contains("outside orchestration-only Root authority")
+                && message.tool_success == Some(true)
         }));
         assert_eq!(storage.load_count(), 2);
     }
 
     #[tokio::test]
-    async fn same_round_root_tightening_refreshes_at_parallel_batch_boundaries() {
+    async fn same_round_thinking_mode_change_preserves_parallel_tool_eligibility() {
         let session =
             permission_session("root-parallel-tightening", SessionPermissionMode::Auto, 1);
         let storage = Arc::new(BoundaryStorage::new(session.clone()));
@@ -1933,11 +2091,11 @@ mod tests {
         assert!(!result.unwrap().awaiting_clarification);
         assert!(running.root_orchestration_only_enabled());
         assert!(executor.entered("Read"));
-        assert!(!executor.entered("parallel_a"));
-        assert!(!executor.entered("parallel_b"));
-        for denied in ["parallel-a-stale", "parallel-b-stale"] {
-            assert!(events.iter().all(|event| {
-                !matches!(event, AgentEvent::ToolStart { tool_call_id, .. } if tool_call_id == denied)
+        assert!(executor.entered("parallel_a"));
+        assert!(executor.entered("parallel_b"));
+        for id in ["parallel-a-stale", "parallel-b-stale"] {
+            assert!(events.iter().any(|event| {
+                matches!(event, AgentEvent::ToolStart { tool_call_id, .. } if tool_call_id == id)
             }));
         }
         assert_eq!(
@@ -1948,7 +2106,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn final_call_root_tightening_removes_revoked_schema_next_round() {
+    async fn final_call_thinking_mode_change_preserves_next_round_tools() {
         let session = permission_session("root-next-round", SessionPermissionMode::Auto, 1);
         let storage = Arc::new(BoundaryStorage::new(session.clone()));
         let executor = Arc::new(PermissionBoundaryExecutor::new(
@@ -1991,7 +2149,7 @@ mod tests {
         .collect::<std::collections::BTreeSet<_>>();
         assert!(names.contains("Read"));
         assert!(!names.contains("Bash"));
-        assert!(!names.contains("parallel_a"));
+        assert!(names.contains("parallel_a"));
         assert_eq!(
             storage.load_count(),
             2,
@@ -2420,6 +2578,72 @@ mod tests {
                 "{name} should be read-only (allowed in plan mode)"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn malformed_model_tool_names_keep_plan_and_retired_guidance_on_the_original_calls() {
+        let mut session = Session::new("model-name-plan", "model");
+        let mut runtime = AgentRuntimeState::new("model-name-plan");
+        let (events, mut received) = mpsc::channel(32);
+        let tools = builtin_tools();
+        let config = crate::runtime::config::AgentLoopConfig {
+            permission_mode: Some(bamboo_config::PermissionMode::Plan),
+            ..Default::default()
+        };
+        let callable = legacy_effective_callable_set(&[]);
+        let mut state = super::loop_state::RoundExecutionState::default();
+        let mut policy = super::policy::ToolPolicyGuard::default();
+        for call in [
+            named_call("markup", "report</arg_value>"),
+            named_call("legacy", " Default:: Bash "),
+            named_call("unknown", "mcp__ordinary_fragment"),
+        ] {
+            let control = super::execute_and_apply_single_tool_call(
+                true,
+                &call,
+                &events,
+                None,
+                "model-name-plan",
+                "round",
+                0,
+                &mut session,
+                &tools,
+                &config,
+                &callable,
+                &[],
+                &mut runtime,
+                &mut None,
+                &mut state,
+                &mut policy,
+                0,
+            )
+            .await
+            .unwrap();
+            assert!(!control.should_break && !control.stop_round);
+        }
+        assert!(std::iter::from_fn(|| received.try_recv().ok())
+            .all(|event| !matches!(event, AgentEvent::ToolStart { .. })));
+        let response = |id: &str| {
+            session
+                .messages
+                .iter()
+                .find(|message| message.tool_call_id.as_deref() == Some(id))
+                .expect("each original call has a result")
+                .content
+                .as_str()
+        };
+        let (markup, legacy, unknown) =
+            (response("markup"), response("legacy"), response("unknown"));
+        assert!(
+            markup.contains("Invalid tool name")
+                && legacy.contains("has been retired")
+                && legacy.contains("read-only Plan mode"),
+            "markup={markup}; legacy={legacy}"
+        );
+        assert!(
+            unknown.contains("Plan mode: mcp__ordinary_fragment operation blocked"),
+            "{unknown}"
+        );
     }
 
     #[tokio::test]
@@ -3109,6 +3333,16 @@ mod tests {
             named_call("cap-a", "cap_probe"),
             named_call("cap-b", "cap_probe"),
         ];
+        cap_fixture_round_with_calls(session, concrete, config, &calls, Default::default()).await
+    }
+
+    async fn cap_fixture_round_with_calls(
+        session: &mut Session,
+        concrete: Arc<CapRecordingExecutor>,
+        config: crate::runtime::config::AgentLoopConfig,
+        calls: &[ToolCall],
+        failed_arguments: std::collections::HashSet<String>,
+    ) -> Vec<AgentEvent> {
         let tools: Arc<dyn ToolExecutor> = concrete;
         let schemas = tools.list_tools();
         let callable = legacy_effective_callable_set(&schemas);
@@ -3127,17 +3361,20 @@ mod tests {
             llm: &llm,
             tools: &tools,
         };
-        let result = execute_round_tool_calls(RoundToolExecution {
-            tool_calls: &calls,
-            frame: &frame,
-            session,
-            runtime_state: &mut AgentRuntimeState::new(&sid),
-            policy_guard: &mut super::ToolPolicyGuard::default(),
-            task_context: &mut None,
-            compression_model_name: None,
-            tool_schemas: &schemas,
-            effective_callable_set: &callable,
-        })
+        let result = super::execute_checkpointed_tool_calls(
+            RoundToolExecution {
+                tool_calls: calls,
+                frame: &frame,
+                session,
+                runtime_state: &mut AgentRuntimeState::new(&sid),
+                policy_guard: &mut super::ToolPolicyGuard::default(),
+                task_context: &mut None,
+                compression_model_name: None,
+                tool_schemas: &schemas,
+                effective_callable_set: &callable,
+            },
+            failed_arguments,
+        )
         .await
         .unwrap();
         assert!(!result.awaiting_clarification);
@@ -3382,6 +3619,54 @@ mod tests {
             seen.sort_by(|a, b| a.0.cmp(&b.0));
             assert_eq!(seen, vec![("cap-a".into(), cap), ("cap-b".into(), cap)]);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn parallel_batch_timeout_keeps_checkpointed_argument_failure() {
+        let mut session = Session::new("checkpointed-failure-timeout", "model");
+        let executor = cap_executor(true, true);
+        let config = crate::runtime::config::AgentLoopConfig {
+            per_tool_timeout_secs: 10,
+            parallel_batch_timeout_secs: 1,
+            ..Default::default()
+        };
+        let mut invalid_call = named_call("cap-a", "cap_probe");
+        invalid_call.function.arguments = r#"{"text":"truncated value"#.into();
+        let failed_arguments =
+            std::collections::HashSet::from([invalid_call.function.arguments.clone()]);
+        let calls = [invalid_call, named_call("cap-b", "cap_probe")];
+        let events = cap_fixture_round_with_calls(
+            &mut session,
+            executor.clone(),
+            config,
+            &calls,
+            failed_arguments,
+        )
+        .await;
+
+        assert_eq!(*executor.seen.lock().unwrap(), [("cap-b".into(), None)]);
+        assert!(!events.iter().any(
+            |event| matches!(event, AgentEvent::ToolStart { tool_call_id, .. } if tool_call_id == "cap-a")
+        ));
+        let errors: HashMap<_, _> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::ToolError {
+                    tool_call_id,
+                    error,
+                } => Some((tool_call_id.as_str(), error)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            errors["cap-a"],
+            &super::invalid_arguments_message("cap_probe")
+        );
+        assert!(errors["cap-b"].contains("Parallel batch timed out"));
+        assert!(!session
+            .messages
+            .iter()
+            .any(|message| message.tool_call_id.as_deref() == Some("cap-a")));
     }
 
     #[tokio::test(start_paused = true)]

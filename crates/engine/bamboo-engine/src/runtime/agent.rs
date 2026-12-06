@@ -428,6 +428,25 @@ impl Agent {
         }
     }
 
+    /// Use the Host's captured model limits without consulting disk or the provider.
+    #[doc(hidden)]
+    pub fn configured_chat_model_ceilings(
+        &self,
+        config: &bamboo_config::Config,
+        model: &str,
+    ) -> Option<(u32, u32)> {
+        let section = self
+            .runtime
+            .model_limits_section
+            .as_ref()
+            .map(|section| section.snapshot());
+        crate::runtime::runner::round_lifecycle::configured_model_ceilings(
+            section.as_ref().map(|snapshot| snapshot.data.as_ref()),
+            config.extra.get("model_limits"),
+            model,
+        )
+    }
+
     /// Resolve the selected auxiliary route against the Host's model limits.
     #[doc(hidden)]
     pub async fn effective_auxiliary_model_budget(
@@ -470,6 +489,9 @@ impl Agent {
         &self,
         session: &Session,
     ) -> Arc<super::context_compaction::ContextCompaction> {
+        self.runtime
+            .background_message_summaries
+            .discard(&session.id);
         self.runtime.context_compactions.begin(session)
     }
 
@@ -747,6 +769,22 @@ impl Agent {
     ) -> Self {
         let mut runtime = (*self.runtime).clone();
         runtime.live_bootstrap_host = Some(host);
+        Self::from_runtime(Arc::new(runtime))
+    }
+
+    /// Allow a Host-owned interactive run to follow explicit Session profile edits.
+    #[doc(hidden)]
+    pub fn with_session_model_selection(
+        &self,
+        registry: Arc<bamboo_llm::ProviderRegistry>,
+        sessions: crate::session_cache::SessionCache,
+    ) -> Self {
+        let mut runtime = (*self.runtime).clone();
+        runtime.session_model_router = Some(Arc::new(crate::runtime::config::SessionModelRouter {
+            config: runtime.config.clone(),
+            registry,
+            sessions,
+        }));
         Self::from_runtime(Arc::new(runtime))
     }
 

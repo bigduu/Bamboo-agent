@@ -1,5 +1,7 @@
 //! Host wiring for the explicit Supervisor Work Start route.
 use super::*;
+
+mod existing;
 use bamboo_domain::{
     ActorDirectoryError, ActorDirectoryPort, ProjectStatus, ProviderModelRef, Session,
     SessionCallerReference, SupervisorCurrentUserTarget,
@@ -10,6 +12,7 @@ use bamboo_engine::model_config_helper::{
 use bamboo_orchestration::managed_work;
 use bamboo_server_tools::session_control::root_creation::SupervisedRootCreateRequest;
 use bamboo_server_tools::session_control::root_run::SupervisedRootRunPort;
+pub use existing::BindWorkSession;
 use std::collections::BTreeMap;
 
 use crate::app_state::supervised_root_create::SupervisedRootCreator;
@@ -20,6 +23,7 @@ pub(super) struct ManagedWorkHost {
     pub(super) creator: Arc<SupervisedRootCreator>,
     pub(super) persistence: Arc<bamboo_storage::LockedSessionStore>,
     pub(super) providers: Arc<bamboo_llm::ProviderRegistry>,
+    pub(super) inbox: Arc<bamboo_storage::FileSessionInbox>,
     runs: OnceLock<Arc<SupervisedRootRunController>>,
 }
 
@@ -29,11 +33,13 @@ impl TicketApplication {
         creator: Arc<SupervisedRootCreator>,
         persistence: Arc<bamboo_storage::LockedSessionStore>,
         providers: Arc<bamboo_llm::ProviderRegistry>,
+        inbox: Arc<bamboo_storage::FileSessionInbox>,
     ) {
         let _ = self.managed_work_host.set(ManagedWorkHost {
             creator,
             persistence,
             providers,
+            inbox,
             runs: OnceLock::new(),
         });
     }
@@ -182,6 +188,7 @@ impl TicketApplication {
                     model: model.clone(),
                     thinking_mode,
                     section_id: placement.and_then(|(_, section)| section.map(str::to_owned)),
+                    existing: None,
                 })
             },
             &|packet| {
@@ -242,6 +249,11 @@ impl TicketApplication {
             .as_ref()
             .ok_or_else(|| Error::ScopeDenied("Worktree missing".into()))?;
         bamboo_engine::ticket_worker_plan::files::verify_workspace(workspace.clone()).await?;
+        if let Some(existing) = &target.existing {
+            return self
+                .deliver_existing_work(host, service, spec, &dispatch, target, existing)
+                .await;
+        }
         let request = SupervisedRootCreateRequest {
             operation_id: target.operation_id,
             expected_state_revision: target.scope_revision,
@@ -322,6 +334,32 @@ impl ManagedWorkHost {
             .as_ref()
             .expect("managed cancellation");
         let Some(receipt) = &assignment.runtime else {
+            if let Some(existing) = &target.existing {
+                let spec = &intent.immutable_spec;
+                let id = &existing.session.session_id;
+                let dispatch = ticket_runtime::dispatch_binding(service, key, spec)?;
+                let root = {
+                    let _guard = self.persistence.acquire_lock(id).await;
+                    self.creator.store.load_runtime_control_plane(id).await?
+                };
+                // An unrelated Root or a Root without this marker was never
+                // launched by this Work. Cancellation must leave it alone.
+                if let Some(root) = root.as_ref() {
+                    if ticket_runtime::read_dispatch(root)?.as_ref() == Some(&dispatch) {
+                        if !managed_work::matches_root(target, spec, root) {
+                            return Err(Error::ScopeDenied("Original Work Session changed".into()));
+                        }
+                        self.stop_unadmitted_root(
+                            &supervisor,
+                            id,
+                            Some(root),
+                            existing.prior_activation_id.as_deref(),
+                        )
+                        .await?;
+                    }
+                }
+                return managed_work::confirm_unadmitted_stop(service, key, spec);
+            }
             // The creation claim prevents a late first input. The cancelled
             // Ticket cannot admit a new Work run while the Host proves closure.
             let (digest, id) =
@@ -350,7 +388,7 @@ impl ManagedWorkHost {
                     ))
                 }
             }
-            self.stop_unadmitted_root(&supervisor, &id, root.as_ref())
+            self.stop_unadmitted_root(&supervisor, &id, root.as_ref(), None)
                 .await?;
             let current = self.creator.store.load_runtime_control_plane(&id).await?;
             if current.as_ref().map(|root| root.created_at)
@@ -410,6 +448,7 @@ impl ManagedWorkHost {
         supervisor: &Session,
         id: &str,
         root: Option<&Session>,
+        prior_activation_id: Option<&str>,
     ) -> Result<()> {
         let runs = self.runs.get().ok_or_else(host_unavailable)?;
         let runner = runs.runners.read().await.get(id).cloned();
@@ -432,7 +471,11 @@ impl ManagedWorkHost {
             return Ok(());
         }
         match self.creator.store.inspect_actor(id).await {
-            Ok(actor) if actor.activation.is_none() => {}
+            Ok(actor)
+                if actor.activation.as_ref().is_none_or(|activation| {
+                    prior_activation_id == Some(activation.activation_id.as_str())
+                        && !activation.status.is_live()
+                }) => {}
             Err(ActorDirectoryError::NotFound(_)) if root.is_none() => {}
             _ => {
                 return Err(Error::AuthorityUnavailable(

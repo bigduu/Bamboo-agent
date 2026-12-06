@@ -12,11 +12,48 @@ use tokio::io::AsyncReadExt;
 
 const MAX_ACTOR_PROBE_BYTES: u64 = 64 * 1024;
 
+#[derive(Debug, thiserror::Error)]
+#[error("Session terminal identity mismatch: {0}")]
+struct RecoveryIdentityMismatch(&'static str);
+
+pub(super) fn terminal_actor_observation_error(error: ActorDirectoryError) -> io::Error {
+    match error {
+        // Actor observation uses InvalidIdentity for a persisted Project ID
+        // that cannot be parsed. Other read and census failures retain their type.
+        ActorDirectoryError::InvalidIdentity => {
+            io::Error::other(RecoveryIdentityMismatch("project_id is malformed"))
+        }
+        error => io::Error::other(error),
+    }
+}
+
+/// Describe a deterministic terminal recovery failure. A scheduler must
+/// confirm the same physical version before deferring its next inspection.
+pub fn terminal_recovery_blocked_detail(error: &io::Error) -> Option<&'static str> {
+    let cause = error.get_ref()?;
+    if let Some(error) = cause.downcast_ref::<RecoveryIdentityMismatch>() {
+        return Some(error.0);
+    }
+    match cause.downcast_ref::<ActorDirectoryError>()? {
+        ActorDirectoryError::RootTerminalFactInvalid(detail) => Some(detail),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TerminalRecoveryVersion {
     directory: PathBuf,
     created_at: DateTime<Utc>,
     files: [Option<FileVersion>; 7],
+    has_live_activation: bool,
+}
+
+impl TerminalRecoveryVersion {
+    /// A successful inspection can only be parked if lease expiry cannot
+    /// make the same physical files eligible for recovery later.
+    pub fn is_quiescent(&self) -> bool {
+        !self.has_live_activation
+    }
 }
 
 pub enum TerminalRecoveryCandidate {
@@ -74,7 +111,7 @@ impl SessionStoreV2 {
             TerminalRecoveryCandidate::Absent
         } else {
             TerminalRecoveryCandidate::Inspect(
-                self.quiescent_recovery_version(entry, directory, &root, has_actor, has_marker)
+                self.terminal_recovery_version(entry, directory, &root, has_actor, has_marker)
                     .await
                     .map(Box::new),
             )
@@ -82,7 +119,7 @@ impl SessionStoreV2 {
         Some(RecoveryCandidates { terminal, inbox })
     }
 
-    async fn quiescent_recovery_version(
+    async fn terminal_recovery_version(
         &self,
         entry: &SessionIndexEntry,
         directory: PathBuf,
@@ -101,7 +138,7 @@ impl SessionStoreV2 {
         if actor_version.is_some() != initialized.is_some() {
             return None;
         }
-        if let Some(version) = actor_version {
+        let has_live_activation = if let Some(version) = actor_version {
             if version.len > MAX_ACTOR_PROBE_BYTES {
                 return None;
             }
@@ -114,16 +151,15 @@ impl SessionStoreV2 {
                 .await
                 .ok()?;
             let actor: ActorDirectoryEntry = serde_json::from_slice(&bytes).ok()?;
-            if file_version(&path).await != Some(version)
-                || actor.validate().is_err()
-                || actor
-                    .activation
-                    .is_some_and(|activation| activation.status.is_live())
-            {
-                // An unchanged live lease may become eligible by expiring.
+            if file_version(&path).await != Some(version) || actor.validate().is_err() {
                 return None;
             }
-        }
+            actor
+                .activation
+                .is_some_and(|activation| activation.status.is_live())
+        } else {
+            false
+        };
         let presentation =
             recovery_file_version(&directory.join(session_metadata::FILE_NAME)).await?;
         let root_proof =
@@ -135,6 +171,7 @@ impl SessionStoreV2 {
         Some(TerminalRecoveryVersion {
             directory,
             created_at: entry.created_at,
+            has_live_activation,
             files: [
                 Some(main),
                 Some(runtime),

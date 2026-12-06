@@ -9,6 +9,7 @@
 pub mod context_view;
 mod host_session_scope;
 pub mod jsonl;
+pub mod local_chat;
 pub mod search_index;
 pub mod session_inbox;
 mod session_inbox_budget;
@@ -28,7 +29,7 @@ pub use v2::{
     ActorTranscriptAppendError, ActorTranscriptGroupAppend, CleanupFailure, CleanupMode,
     CleanupResult, DurationMetricsSnapshot, ProjectSessionSummary,
     ProviderTranscriptMetricDistribution, ProviderTranscriptPersistenceMetricsSnapshot,
-    SavePersistenceMetricsSnapshot, SessionCopyProjectionGuard, SessionDeletionResult,
-    SessionForkError, SessionIndexEntry, SessionPersistenceMetricsSnapshot, SessionPlacement,
-    SessionStoreV2, SessionsIndex,
+    ProviderTranscriptRetentionMetrics, RootChildBudget, SavePersistenceMetricsSnapshot,
+    SessionCopyProjectionGuard, SessionDeletionResult, SessionForkError, SessionIndexEntry,
+    SessionPersistenceMetricsSnapshot, SessionPlacement, SessionStoreV2, SessionsIndex,
 };

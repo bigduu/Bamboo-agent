@@ -1,6 +1,7 @@
 //! Fresh Host resource observations after queue capacity is reserved.
 //! These checks do not grant execution or persist new retry/assignment facts.
 use super::*;
+use bamboo_domain::project::WorkContextWorkspace;
 
 impl TicketApplication {
     pub(super) fn validate_project_context(
@@ -8,7 +9,7 @@ impl TicketApplication {
         project_id: &bamboo_domain::ProjectId,
         context: Option<&ProjectContextSnapshot>,
         adopting: bool,
-    ) -> Result<()> {
+    ) -> Result<Option<WorkContextWorkspace>> {
         let store = bamboo_projects::ProjectStore::open(self.root.clone())
             .map_err(|e| Error::AuthorityUnavailable(e.to_string()))?;
         let manifest = store
@@ -17,30 +18,61 @@ impl TicketApplication {
         if manifest.status != bamboo_domain::ProjectStatus::Active {
             return Err(Error::InvalidTransition("Project is archived".into()));
         }
-        if let Some(context) = context {
-            if (adopting && context.project_revision != manifest.revision)
-                || context.resource_revision != manifest.resource_revision
-                || !manifest
-                    .workspace_roots()
-                    .any(|p| p == context.workspace_binding.path)
+        let Some(context) = context else {
+            return Ok(None);
+        };
+        if (adopting && context.project_revision != manifest.revision)
+            || context.resource_revision != manifest.resource_revision
+        {
+            return Err(Error::RevisionConflict);
+        }
+        let binding = &context.workspace_binding;
+        let matched = binding
+            .match_work_context(
+                manifest.project_path.as_deref(),
+                &manifest.workspace_bindings,
+            )
+            .ok_or(Error::RevisionConflict)?;
+        if matched == WorkContextWorkspace::Descendant {
+            // Project bindings are canonical. Recheck the checkout itself so
+            // a moved path, symlink or overlapping legacy registry cannot
+            // carry an adopted Work into another Project.
+            let path = Path::new(&binding.path);
+            if bamboo_projects::canonicalize_workspace_path(path)
+                .ok()
+                .as_deref()
+                != Some(binding.path.as_str())
+                || !std::fs::symlink_metadata(path.join(".git")).is_ok_and(|entry| entry.is_file())
+                || store
+                    .find_workspace_owner_for_path(&binding.path)
+                    .map_err(|error| Error::ScopeDenied(error.to_string()))?
+                    .is_none_or(|owner| {
+                        owner.id != *project_id
+                            || owner.status != manifest.status
+                            || owner.resource_revision != manifest.resource_revision
+                            || (adopting && owner.revision != manifest.revision)
+                    })
             {
                 return Err(Error::RevisionConflict);
             }
-            if let Some(binding) = manifest
-                .workspace_bindings
-                .iter()
-                .find(|b| b.path == context.workspace_binding.path)
-            {
-                if binding != &context.workspace_binding {
-                    return Err(Error::RevisionConflict);
-                }
-            } else if context.workspace_binding.git_common_dir.is_some()
-                || context.workspace_binding.label.is_some()
-            {
-                return Err(Error::InvalidTransition(
-                    "primary binding has no auxiliary metadata".into(),
-                ));
-            }
+        }
+        Ok(Some(matched))
+    }
+
+    pub(super) fn validate_project_execution_workspace(
+        &self,
+        project_id: &bamboo_domain::ProjectId,
+        context: &ProjectContextSnapshot,
+        workspace: Option<&ExecutionWorkspace>,
+    ) -> Result<()> {
+        let matched = self.validate_project_context(project_id, Some(context), false)?;
+        if matched == Some(WorkContextWorkspace::Descendant)
+            && workspace
+                .is_none_or(|workspace| workspace.worktree != context.workspace_binding.path)
+        {
+            return Err(Error::ScopeDenied(
+                "The assignment must use the adopted Project worktree".into(),
+            ));
         }
         Ok(())
     }
@@ -81,7 +113,11 @@ impl TicketApplication {
                 {
                     return Err(Error::IdempotencyConflict);
                 }
-                self.validate_project_context(project_id, Some(context), false)?;
+                self.validate_project_execution_workspace(
+                    project_id,
+                    context,
+                    spec.workspace.as_ref(),
+                )?;
             }
             _ => return Err(Error::IdempotencyConflict),
         }

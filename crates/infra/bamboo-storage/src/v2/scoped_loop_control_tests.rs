@@ -72,6 +72,10 @@ struct Fixture {
 }
 impl Fixture {
     async fn new(owned: bool) -> Self {
+        Self::new_with_mode(owned, false).await
+    }
+
+    async fn new_with_mode(owned: bool, ultra: bool) -> Self {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
         let reference: SupervisorReference = (&store
@@ -80,6 +84,7 @@ impl Fixture {
             .unwrap())
             .into();
         let mut target = Session::new("scoped-loop-target", "controlled-model");
+        target.set_root_orchestration_only(ultra).unwrap();
         target.set_project_id_meta("project-scoped");
         target.agent_runtime_state = Some(bamboo_domain::AgentRuntimeState {
             execution_id: Some(Uuid::new_v4().to_string()),
@@ -325,8 +330,8 @@ async fn scoped_control_is_never_provider_input_or_an_ordinary_claim_or_activati
 
 #[tokio::test]
 async fn scoped_checkpoint_publishes_typed_consumption_before_legacy_or_owned_ack() {
-    for owned in [false, true] {
-        let fixture = Fixture::new(owned).await;
+    for (owned, ultra) in [(false, false), (true, false), (false, true), (true, true)] {
+        let fixture = Fixture::new_with_mode(owned, ultra).await;
         let envelope = fixture.envelope();
         fixture.deliver(&envelope).await;
         let (inbox, claim) = fixture.claim().await;
@@ -363,6 +368,7 @@ async fn scoped_checkpoint_publishes_typed_consumption_before_legacy_or_owned_ac
             &durable, &envelope
         ));
         assert_eq!(durable.messages[0].id, fixture.target.messages[0].id);
+        assert_eq!(durable.root_orchestration_only_enabled(), ultra);
     }
 }
 
@@ -486,7 +492,13 @@ async fn scoped_canonical_permissions_and_pipeline_identity_fail_closed() {
                 });
             }
             3 => {
-                target.set_root_orchestration_only(true).unwrap();
+                target.agent_runtime_state.as_mut().unwrap().plan_mode =
+                    Some(bamboo_domain::PlanModeState {
+                        entered_at: Utc::now(),
+                        pre_permission_mode: "default".into(),
+                        plan_file_path: None,
+                        status: Default::default(),
+                    });
             }
             4 => {
                 target.agent_runtime_state.as_mut().unwrap().execution_id =

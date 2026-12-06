@@ -1057,6 +1057,55 @@ async fn interrupted_upgrade_ignores_old_interrupt_write_and_rejects_missing_sna
 }
 
 #[tokio::test]
+async fn inbox_write_shares_one_root_lease_per_check_and_reloads_before_replace() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (_temp, _, inbox) = fixture().await;
+    let (dir, filesystem) = inbox.owned_filesystem("target").await.unwrap();
+    let path = dir.join("lease-check.json");
+    tokio::fs::write(&path, b"committed").await.unwrap();
+    let requested = Utc::now() + Duration::minutes(5);
+    let initial = requested + Duration::minutes(1);
+    let shortened = requested - Duration::minutes(1);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    let checks = filesystem
+        .clone()
+        .with_root_lease_proof({
+            let reads = reads.clone();
+            move || {
+                Ok(if reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                    initial
+                } else {
+                    shortened
+                })
+            }
+        })
+        .with_verified_root_lease({
+            let observed = observed.clone();
+            move |deadline| {
+                observed.lock().unwrap().push(deadline);
+                Ok(())
+            }
+        })
+        .with_verified_root_lease(move |current| {
+            SessionStoreV2::validate_root_inbox_deadline(current, requested)
+        });
+
+    let error = checks.write(&path, b"stale").await.unwrap_err();
+    assert!(error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<bamboo_domain::SessionAuthorityConflict>()));
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    assert_eq!(*observed.lock().unwrap(), [initial, shortened]);
+    // An unrelated check cannot acquire the observation from a previous job.
+    let unbound = filesystem.with_verified_root_lease(|_| Ok(()));
+    assert!(unbound.write(&path, b"unbound").await.is_err());
+    assert_eq!(tokio::fs::read(path).await.unwrap(), b"committed");
+}
+
+#[tokio::test]
 async fn cancel_if_absent_treats_existing_tombstone_as_idempotent_success() {
     let (_temp, _, inbox) = fixture().await;
     immediate(&inbox, "scoped cancellation").await;

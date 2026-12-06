@@ -63,7 +63,7 @@ pub async fn handler_with_run(
         }
     };
     let id = path.into_inner();
-    if cancel_exact_run(&state, &id, run_id).await {
+    if state.local_chats.cancel(&id, Some(run_id)) || cancel_exact_run(&state, &id, run_id).await {
         HttpResponse::Ok().json(serde_json::json!({"success":true,"session_id":id,"run_id":run_id}))
     } else {
         crate::error::json_error(
@@ -137,6 +137,9 @@ pub(crate) async fn cancel_exact_run(state: &web::Data<AppState>, id: &str, run_
 /// Cancel a running agent session through the shared v1 HTTP / v2 WebSocket
 /// control path, returning whether an active cancellation was acknowledged.
 pub(crate) async fn cancel_session(state: &web::Data<AppState>, session_id: &str) -> bool {
+    if state.local_chats.cancel(session_id, None) {
+        return true;
+    }
     match cancel_running_runner(state, session_id).await {
         RunnerCancelOutcome::Triggered { run_id } => {
             // The authoritative token has already fired. Do not queue this

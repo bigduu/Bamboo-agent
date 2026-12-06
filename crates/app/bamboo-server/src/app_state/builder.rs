@@ -1,7 +1,8 @@
 use super::init::{
-    build_connect_manager, build_provider_handles_with_injected, build_schedule_manager,
-    build_spawn_scheduler, init_mcp_manager, init_metrics_service, init_schedule_store,
-    init_skill_manager, init_storage, load_permission_checker, spawn_session_map_cleanup_task,
+    build_connect_manager, build_provider_handles_with_injected,
+    build_schedule_manager_with_shutdown, build_spawn_scheduler, init_mcp_manager,
+    init_metrics_service, init_schedule_store, init_skill_manager,
+    init_storage_with_root_child_budget, load_permission_checker, spawn_session_map_cleanup_task,
 };
 use super::tools::{build_base_tools, build_root_tools};
 use super::*;
@@ -424,7 +425,12 @@ impl AppState {
         ));
         // Wire the configured-default-workspace resolver into agent-core. This keeps
         let data_dir = bamboo_home_dir.clone();
-        let (session_store, storage) = init_storage(&data_dir).await?;
+        let root_child_budget = bamboo_storage::RootChildBudget {
+            max_descendants: config.subagents().max_descendants_per_root,
+            max_active: config.subagents().max_admitted_per_root,
+        };
+        let (session_store, storage) =
+            init_storage_with_root_child_budget(&data_dir, root_child_budget).await?;
         let session_create_operations =
             Arc::new(super::session_create_operations::SessionCreateOperationStore::new(&data_dir));
         let mutation_idempotency =
@@ -754,6 +760,7 @@ impl AppState {
             root_creator.clone(),
             persistence.clone(),
             provider_registry.clone(),
+            file_session_inbox.clone(),
         );
         let diagnostics = Arc::new(crate::tools::diagnostics::DiagnosticsSource::default());
         let workflow_workspace_scope_guard =
@@ -761,6 +768,12 @@ impl AppState {
         let workspace_handoffs = Arc::new(
             crate::skill_runtime::WorkspaceHandoffs::new(storage.clone(), agent_runners.clone())
                 .with_actor_directory(session_store.clone()),
+        );
+        let discussions = crate::discussions::Discussions::new(
+            &bamboo_home_dir,
+            storage.clone(),
+            session_inbox.clone(),
+            session_activation_router.clone(),
         );
         let (base_tools, native_tool_ceiling) = build_base_tools(
             config.clone(),
@@ -787,6 +800,7 @@ impl AppState {
             diagnostics.clone(),
             workflow_workspace_scope_guard.clone(),
             workspace_handoffs.clone(),
+            discussions.clone(),
         );
 
         // The workflow engine executes against the base tool surface. The
@@ -908,6 +922,7 @@ impl AppState {
             agent_builder
                 .build()
                 .expect("agent runtime should be fully configured")
+                .with_session_model_selection(provider_registry.clone(), sessions.clone())
                 .with_managed_work_runtime(
                     bamboo_engine::ticket_runtime::managed::ManagedWorkRuntime {
                         service: tickets.managed_work_service(),
@@ -944,14 +959,17 @@ impl AppState {
             .with_root_account_sink(account_sink.clone())
             .with_ticket_draft_publisher(tickets.clone()),
         );
+        let host_spawner = Arc::downgrade(&child_completion_coordinator);
         session_activation_router
-            .set_spawner(child_completion_coordinator.clone())
+            .set_host_spawner(host_spawner)
             .await;
 
         // Initialize sub-session spawn scheduler (async background jobs).
         let config_snapshot = config.read().await.clone();
+        let mcp_proxy_shutdown = tokio_util::sync::CancellationToken::new();
+        let shutdown_on_drop = mcp_proxy_shutdown.clone().drop_guard();
         let memory_maintenance_admission =
-            bamboo_engine::auto_dream::MemoryMaintenanceAdmission::default();
+            bamboo_engine::auto_dream::MemoryMaintenanceAdmission::for_host(&mcp_proxy_shutdown);
         let managed_update_runtime = managed_lifecycle_hooks.map(|lifecycle_hooks| {
             super::planned_update::ManagedUpdateRuntime {
                 boot_refusal: super::planned_update::unsupported_host_routes(
@@ -973,7 +991,6 @@ impl AppState {
         // real MCP servers (single MCP host). The supervisor restarts the proxy
         // with bounded backoff after a transient WebSocket drop instead of
         // permanently disabling proxied tools for the worker's lifetime.
-        let mcp_proxy_shutdown = tokio_util::sync::CancellationToken::new();
         if let Some(broker) = config_snapshot.subagents().broker.clone() {
             if !broker.endpoint.trim().is_empty() {
                 let backend: std::sync::Arc<dyn bamboo_agent_core::tools::ToolExecutor> =
@@ -1212,7 +1229,7 @@ impl AppState {
             )))
             .await;
 
-        let schedule_manager = build_schedule_manager(
+        let schedule_manager = build_schedule_manager_with_shutdown(
             schedule_store.clone(),
             non_http_agent.clone(),
             tools_with_task.clone(),
@@ -1230,9 +1247,12 @@ impl AppState {
             project_store.clone(),
             workspace_resolver.clone(),
             workflow_runs.clone(),
+            Some(child_completion_coordinator.clone()),
+            mcp_proxy_shutdown.clone(),
         );
 
-        bamboo_engine::auto_dream::spawn_guarded_auto_dream_task(
+        let ledger_store = account_sink.ledger_store(data_dir.clone());
+        bamboo_engine::auto_dream::spawn_guarded_auto_dream_task_with_ledger(
             bamboo_engine::auto_dream::AutoDreamContext {
                 session_store: session_store.clone(),
                 storage: storage.clone(),
@@ -1243,6 +1263,7 @@ impl AppState {
             },
             project_context_resolver.as_ref().clone(),
             memory_maintenance_admission.clone(),
+            ledger_store.clone(),
         );
 
         // Background memory "gardener": opt-in blob remediation + near-duplicate
@@ -1264,7 +1285,7 @@ impl AppState {
         // Background ledger gardener: expiry + record↔schedule reconciliation
         // are deterministic and free; distillation uses the background model
         // and no-ops without one. The bridge handle is already bound above.
-        bamboo_engine::ledger_gardener::spawn_guarded_ledger_gardener_task(
+        bamboo_engine::ledger_gardener::spawn_guarded_ledger_gardener_task_with_ledger(
             bamboo_engine::ledger_gardener::LedgerGardenerContext {
                 dream: bamboo_engine::auto_dream::AutoDreamContext {
                     session_store: session_store.clone(),
@@ -1277,6 +1298,7 @@ impl AppState {
                 schedule_bridge: Some(ledger_schedule_bridge.clone()),
             },
             memory_maintenance_admission,
+            ledger_store,
         );
 
         let config_for_resolver = config.clone();
@@ -1520,6 +1542,7 @@ impl AppState {
             ),
         );
         if startup.start_inbox_reconciler() {
+            discussions.start_polling(mcp_proxy_shutdown.clone());
             tickets.spawn_project_scans(mcp_proxy_shutdown.clone());
             observer_subscriptions.spawn_material_notifications(mcp_proxy_shutdown.clone());
             observer_subscriptions.tick(chrono::Utc::now()).await;
@@ -1574,6 +1597,14 @@ impl AppState {
             .await
             .map_err(|error| AppError::InternalError(anyhow::anyhow!(error)))?,
         );
+        // Connect starts from the boot platform snapshot before config watching begins.
+        config_application
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .record_applied(
+                super::config_application::ConfigConsumer::ConnectManager,
+                &boot_application_inputs,
+            );
         // Dedicated adapter shared by Guardian, Workflow and native Work.
         // Guardian passes an explicit model and registers its own terminal wait;
         // native Work uses the same saved role resolver as the Root tools.
@@ -1584,7 +1615,9 @@ impl AppState {
             storage: storage.clone(),
             persistence: persistence.clone(),
             session_messenger: Some(session_messenger.clone()),
-            scheduler: spawn_scheduler.clone(),
+            scheduler: crate::tools::child_session_adapter::SchedulerBinding::Host(Arc::downgrade(
+                &spawn_scheduler,
+            )),
             sessions_cache: sessions.clone(),
             agent_runners: agent_runners.clone(),
             session_event_senders: session_event_senders.clone(),
@@ -1617,6 +1650,10 @@ impl AppState {
             .set_guardian_spawner(guardian_spawner.clone())
             .await;
 
+        if let Err(error) = child_adapter.reconcile_child_steering().await {
+            tracing::warn!(%error, "failed to reconcile Child steering on startup");
+        }
+
         // Recover an accepted auto-run after a crash between its durable save,
         // queue admission, and worker reservation. Draft children have no
         // launch intent, and the scheduler fences any stale generation again.
@@ -1635,7 +1672,7 @@ impl AppState {
         // backstops every lost child→parent wake (panicked child task, dead
         // spawn scheduler, clobbered resume, expired wait lease, ...). Spawned
         // AFTER `set_root_tools` above so a boot-time parent resume can spawn.
-        child_completion_coordinator.spawn_child_wait_watchdog();
+        child_completion_coordinator.spawn_child_wait_watchdog_until(mcp_proxy_shutdown.clone());
 
         // `ServiceManager` (issue #479 / epic #477 prereq): supervises
         // long-running "service" plugins. Always constructed — fully inert
@@ -1668,6 +1705,9 @@ impl AppState {
             })
         };
 
+        let local_chats =
+            crate::handlers::agent::local_chat::LocalChats::new(&bamboo_home_dir).await;
+
         // Publish the persisted retry policy before the watcher starts, so the
         // first request already uses the operator's values rather than the
         // provider's built-in defaults.
@@ -1695,7 +1735,10 @@ impl AppState {
         super::init::start_session_list_refresh(&session_store, mcp_proxy_shutdown.clone());
         Ok(Self {
             browser,
+            local_chats,
+            child_adapter,
             app_data_dir: bamboo_home_dir,
+            discussions,
             memory_store,
             tool_event_publisher,
             tool_event_router,
@@ -1751,6 +1794,7 @@ impl AppState {
             session_watchers,
             cancel_tokens: Arc::new(RwLock::new(HashMap::new())),
             mcp_proxy_shutdown,
+            _shutdown_on_drop: shutdown_on_drop,
             skill_manager,
             workflow_runs,
             mcp_manager,

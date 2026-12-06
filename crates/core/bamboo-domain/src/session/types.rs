@@ -74,6 +74,18 @@ impl MessagePhase {
     }
 }
 
+/// Timing and token use recorded when the final reply completes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FinalReplyTurnStats {
+    pub completed_at: DateTime<Utc>,
+    pub total_tokens: u64,
+}
+
+impl FinalReplyTurnStats {
+    pub const METADATA_KEY: &'static str = "turn_stats";
+}
+
 /// Message content in a conversation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -170,6 +182,20 @@ fn is_zero_usize(value: &usize) -> bool {
 }
 
 impl Message {
+    /// Validates the one metadata entry accepted on a Worker final reply.
+    pub fn has_only_final_reply_turn_stats(&self) -> bool {
+        self.role == Role::Assistant
+            && self.phase == Some(MessagePhase::FinalAnswer)
+            && self.tool_calls.is_none()
+            && self
+                .metadata
+                .as_ref()
+                .and_then(serde_json::Value::as_object)
+                .filter(|fields| fields.len() == 1)
+                .and_then(|fields| fields.get(FinalReplyTurnStats::METADATA_KEY))
+                .is_some_and(|stats| FinalReplyTurnStats::deserialize(stats).is_ok())
+    }
+
     pub fn user(content: impl Into<String>) -> Self {
         Self {
             id: Uuid::new_v4().to_string(),
@@ -350,6 +376,9 @@ impl Message {
         }
     }
 }
+
+/// Model-visible failure notice for an irrecoverable provider tool input.
+pub const INVALID_TOOL_CALLS_RUNTIME_KIND: &str = "invalid_tool_calls";
 
 /// Returns true if the message was synthesized by the runtime to resume a
 /// suspended session (child completion, retry, clarification, or gold
@@ -564,6 +593,10 @@ pub struct CompressionEvent {
     pub summarization_reduce_calls: u32,
     #[serde(default)]
     pub summarization_fallback_used: bool,
+    /// Original transcript length for a background message-summary pass.
+    /// Rows appended beyond this boundary were not eligible for this event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_summary_prefix_len: Option<usize>,
     /// Exact active input tokens before a summary-free retrieval-window
     /// boundary. Zero for summary events and legacy data.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
@@ -662,6 +695,7 @@ impl CompressionEvent {
             summarization_map_calls: 0,
             summarization_reduce_calls: 0,
             summarization_fallback_used: false,
+            message_summary_prefix_len: None,
             retrieval_active_tokens_before: 0,
             retrieval_active_message_count_before: 0,
             retrieval_active_state_sha256: None,
@@ -767,7 +801,7 @@ pub struct PromptSnapshot {
 }
 
 /// A complete conversation session with state management.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Session {
     pub id: String,
     /// Behavior contract selected at creation. Missing is supported legacy data,
@@ -909,6 +943,12 @@ pub struct Session {
     pub workspace: Option<String>,
 }
 
+impl Clone for Session {
+    fn clone(&self) -> Self {
+        self.clone_with_transcript(self.messages.clone(), self.provider_transcript.clone())
+    }
+}
+
 /// Session type marker for spawn-session support.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -919,6 +959,63 @@ pub enum SessionKind {
 }
 
 impl Session {
+    /// Copy the control state without allocating copies of either transcript.
+    pub fn clone_without_transcript(&self) -> Self {
+        self.clone_with_transcript(Vec::new(), Default::default())
+    }
+
+    fn clone_with_transcript(
+        &self,
+        messages: Vec<Message>,
+        provider_transcript: crate::session::provider_transcript::ProviderTranscriptState,
+    ) -> Self {
+        Self {
+            id: self.id.clone(),
+            session_version: self.session_version,
+            observed_runtime_session_version: self.observed_runtime_session_version,
+            title: self.title.clone(),
+            pinned: self.pinned,
+            title_version: self.title_version,
+            title_generated: self.title_generated,
+            metadata_version: self.metadata_version,
+            root_orchestration_only: self.root_orchestration_only,
+            root_tool_authority_revision: self.root_tool_authority_revision,
+            root_mode_transition_epoch: self.root_mode_transition_epoch,
+            root_mode_operations: self.root_mode_operations.clone(),
+            kind: self.kind,
+            authority_identity: self.authority_identity.clone(),
+            supervisor_management: self.supervisor_management.clone(),
+            conversation_reset: self.conversation_reset.clone(),
+            parent_session_id: self.parent_session_id.clone(),
+            parent_created_at: self.parent_created_at,
+            root_session_id: self.root_session_id.clone(),
+            spawn_depth: self.spawn_depth,
+            messages,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            task_list: self.task_list.clone(),
+            pending_question: self.pending_question.clone(),
+            model: self.model.clone(),
+            model_ref: self.model_ref.clone(),
+            reasoning_effort: self.reasoning_effort,
+            metadata: self.metadata.clone(),
+            token_budget: self.token_budget.clone(),
+            resolved_token_budget: self.resolved_token_budget.clone(),
+            token_usage: self.token_usage.clone(),
+            conversation_summary: self.conversation_summary.clone(),
+            prompt_snapshot: self.prompt_snapshot.clone(),
+            compression_events: self.compression_events.clone(),
+            model_context_state: self.model_context_state.clone(),
+            provider_transcript,
+            compression_instructions: self.compression_instructions.clone(),
+            agent_runtime_state: self.agent_runtime_state.clone(),
+            runtime_metadata: self.runtime_metadata.clone(),
+            force_manual_compression: self.force_manual_compression.clone(),
+            root_final_message_candidate: self.root_final_message_candidate.clone(),
+            workspace: self.workspace.clone(),
+        }
+    }
+
     pub fn category(&self) -> Option<&str> {
         if self.kind != SessionKind::Root {
             return None;

@@ -988,9 +988,53 @@ impl SessionMessageEnvelope {
 /// marker carrying the full idempotency-defining envelope semantics, not
 /// against cursor membership alone.
 pub fn is_matching_session_message(message: &Message, envelope: &SessionMessageEnvelope) -> bool {
-    let Ok(expected) = envelope.to_provider_message() else {
-        return false;
-    };
+    validate_session_message_match(message, envelope).is_ok()
+}
+
+pub(super) fn validate_session_message_match(
+    message: &Message,
+    envelope: &SessionMessageEnvelope,
+) -> Result<(), &'static str> {
+    let expected = envelope
+        .to_provider_message()
+        .map_err(|_| "input envelope cannot be rendered as a message")?;
+    if message.role != Role::User {
+        return Err("message.role differs from the input envelope");
+    }
+    if message.id != envelope.id.as_str() {
+        return Err("message.id differs from the input envelope");
+    }
+    if message.content != expected.content || message.content_parts != expected.content_parts {
+        // Before attributed peer presentation, public SDK callers could
+        // persist threaded PeerMessages verbatim. Accept only that exact old
+        // presentation with the same complete canonical marker below.
+        let legacy = match &envelope.body {
+            SessionMessageBody::Content(content)
+                if envelope.kind == SessionMessageKind::PeerMessage
+                    && envelope.thread_id.is_some() =>
+            {
+                Some(content)
+            }
+            _ => None,
+        };
+        let legacy_content_matches = legacy.is_some_and(|content| message.content == content.text);
+        let legacy_parts_match = legacy.is_some_and(|content| match &message.content_parts {
+            None => content.parts.is_empty(),
+            Some(parts) => !content.parts.is_empty() && parts == &content.parts,
+        });
+        if !(legacy_content_matches && legacy_parts_match) {
+            return Err(
+                if message.content == expected.content || legacy_content_matches {
+                    "message.content_parts differs from the input envelope"
+                } else {
+                    "message.content differs from the input envelope"
+                },
+            );
+        }
+    }
+    if message.never_compress != expected.never_compress {
+        return Err("message.never_compress differs from the input envelope");
+    }
     let provider_metadata_matches = || {
         let mut actual = message.metadata.as_ref()?.as_object()?.clone();
         let mut wanted = expected.metadata.as_ref()?.as_object()?.clone();
@@ -1004,33 +1048,13 @@ pub fn is_matching_session_message(message: &Message, envelope: &SessionMessageE
                 == expected.metadata.as_ref()?.get("session_message")?,
         )
     };
-    let presentation_matches = || {
-        if message.content == expected.content && message.content_parts == expected.content_parts {
-            return true;
-        }
-        // Before attributed peer presentation, public SDK callers could
-        // persist threaded PeerMessages verbatim. Accept only that exact old
-        // presentation with the same complete canonical marker below.
-        match &envelope.body {
-            SessionMessageBody::Content(content)
-                if envelope.kind == SessionMessageKind::PeerMessage
-                    && envelope.thread_id.is_some() =>
-            {
-                message.content == content.text
-                    && match &message.content_parts {
-                        None => content.parts.is_empty(),
-                        Some(parts) => !content.parts.is_empty() && parts == &content.parts,
-                    }
-            }
-            _ => false,
-        }
-    };
-    message.role == Role::User
-        && message.id == envelope.id.as_str()
-        && presentation_matches()
-        && message.never_compress == expected.never_compress
-        && provider_metadata_matches() == Some(true)
-        && canonical_marker_matches() == Some(true)
+    if provider_metadata_matches() != Some(true) {
+        return Err("message.metadata differs from the input envelope");
+    }
+    if canonical_marker_matches() != Some(true) {
+        return Err("message.metadata.session_message differs from the input envelope");
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -1089,6 +1113,9 @@ pub struct SessionInboxAdmissionState {
     /// execution finalization uses that gap to hand work to one successor.
     #[serde(default)]
     pub last_observed_sequence: u64,
+    /// Main-owned mode of the unfinished ordinary Root turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_chat_mode_pin: Option<Box<super::RootChatModePin>>,
 }
 
 impl SessionInboxAdmissionState {
@@ -1108,6 +1135,20 @@ impl SessionInboxAdmissionState {
                 id: entry.id.clone(),
                 generation: entry.sequence,
             })
+    }
+
+    /// Checkpoint order can differ from enqueue order when a caller selects
+    /// a receipt. Start at the earliest retained entry if the input aged out.
+    pub fn admissions_since(
+        &self,
+        id: &SessionMessageId,
+    ) -> impl Iterator<Item = &AdmittedSessionMessage> {
+        let first = self
+            .admitted
+            .iter()
+            .position(|entry| &entry.id == id)
+            .unwrap_or(0);
+        self.admitted.iter().skip(first)
     }
 
     pub(super) fn contains_at_sequence(&self, id: &SessionMessageId, sequence: u64) -> bool {
@@ -1289,6 +1330,8 @@ pub struct SessionInboxActivationIntent {
     /// is never a grant; storage validates the original guards before publish.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     supervised_root_origin: Option<super::SupervisedRootOutcomeInputOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    root_chat_mode: Option<super::RootChatModePrecondition>,
 }
 
 impl SessionInboxActivationIntent {
@@ -1299,6 +1342,7 @@ impl SessionInboxActivationIntent {
             delivery: None,
             expected_run_id: None,
             supervised_root_origin: None,
+            root_chat_mode: None,
         }
     }
 
@@ -1311,6 +1355,7 @@ impl SessionInboxActivationIntent {
             delivery: Some(delivery),
             expected_run_id: None,
             supervised_root_origin: None,
+            root_chat_mode: None,
         }
     }
 
@@ -1327,7 +1372,26 @@ impl SessionInboxActivationIntent {
             delivery: Some(SessionMessageDeliveryIntent::QueueOnly),
             expected_run_id: Some(expected_run_id.into()),
             supervised_root_origin: None,
+            root_chat_mode: None,
         })
+    }
+
+    /// v5 records the exact mode checked by the Root chat publisher.
+    pub fn for_root_chat_mode(
+        policy: SessionActivationPolicy,
+        mode: &super::RootChatModePrecondition,
+    ) -> Result<Self, SessionInboxError> {
+        let intent = Self {
+            version: 5,
+            root_chat_mode: Some(mode.clone()),
+            ..Self::new(policy)
+        };
+        intent.policy()?;
+        Ok(intent)
+    }
+
+    pub fn root_chat_mode(&self) -> Option<&super::RootChatModePrecondition> {
+        self.root_chat_mode.as_ref()
     }
 
     /// Preserve the existing scheduling choice while retaining historical
@@ -1380,17 +1444,20 @@ impl SessionInboxActivationIntent {
             self.policy,
             self.expected_run_id.as_deref(),
             self.supervised_root_origin.as_ref(),
+            self.root_chat_mode.as_ref(),
         ) {
-            (1, None, _, None, None)
-            | (2, Some(_), SessionActivationPolicy::RespectSpecificWait, None, None) => true,
+            (1, None, _, None, None, None)
+            | (2, Some(_), SessionActivationPolicy::RespectSpecificWait, None, None, None) => true,
             (
                 3,
                 Some(SessionMessageDeliveryIntent::QueueOnly),
                 SessionActivationPolicy::RespectSpecificWait,
                 Some(run_id),
                 None,
+                None,
             ) => valid_session_run_id(run_id),
-            (4, _, SessionActivationPolicy::RespectSpecificWait, None, Some(_)) => true,
+            (4, _, SessionActivationPolicy::RespectSpecificWait, None, Some(_), None) => true,
+            (5, None, _, None, None, Some(mode)) => mode.is_valid(),
             _ => false,
         };
         if !supported {
@@ -1678,6 +1745,13 @@ pub enum SessionInboxError {
     AdmissionCancelled,
     #[error(transparent)]
     ExpectedRunConflict(#[from] SessionRunConflict),
+    #[error("the Root mode changed before chat admission")]
+    RootChatModeConflict,
+    #[error("the Root mode changed before executing chat input {message_id}")]
+    RootChatModeExecutionConflict {
+        message_id: SessionMessageId,
+        generation: u64,
+    },
     #[error("session inbox target not found: {0}")]
     TargetNotFound(String),
     #[error("session inbox payload is {actual} bytes, limit is {limit}")]
@@ -1695,6 +1769,19 @@ pub enum SessionInboxError {
 }
 
 impl SessionInboxError {
+    pub fn rejected_root_chat_input(error: &std::io::Error) -> Option<SessionInboxReceipt> {
+        match error.get_ref()?.downcast_ref::<Self>()? {
+            Self::RootChatModeExecutionConflict {
+                message_id,
+                generation,
+            } => Some(SessionInboxReceipt {
+                id: message_id.clone(),
+                generation: *generation,
+            }),
+            _ => None,
+        }
+    }
+
     pub fn is_owned_lease_expired(error: &std::io::Error) -> bool {
         matches!(
             error
@@ -1953,6 +2040,30 @@ pub trait SessionInboxPort: Send + Sync {
         ))
     }
 
+    /// Admit a RuntimeInstruction into the exact target lifetime for its
+    /// next eligible turn. The receipt must carry no wake permission.
+    async fn queue_runtime_for_target(
+        &self,
+        _envelope: &SessionMessageEnvelope,
+        _target_created_at: DateTime<Utc>,
+    ) -> Result<SessionInboxReceipt, SessionInboxError> {
+        Err(SessionInboxError::InvalidClaim(
+            "lifetime-bound Runtime queuing is unsupported".into(),
+        ))
+    }
+
+    /// Admit a RuntimeInstruction into this Session lifetime with a durable wake
+    /// intent. The caller can reconcile activation after the receipt is stored.
+    async fn trigger_runtime_for_target(
+        &self,
+        _envelope: &SessionMessageEnvelope,
+        _target_created_at: DateTime<Utc>,
+    ) -> Result<SessionInboxReceipt, SessionInboxError> {
+        Err(SessionInboxError::InvalidClaim(
+            "lifetime-bound Runtime wake admission is unsupported".into(),
+        ))
+    }
+
     /// Publish one scheduled prompt to an already reserved Root turn. Its exact
     /// owner may consume the delivery, but the delivery cannot wake a Session.
     async fn deliver_paced_loop_for_run(
@@ -2012,6 +2123,19 @@ pub trait SessionInboxPort: Send + Sync {
         ))
     }
 
+    /// Publish one user's chat input while the same physical writer excludes
+    /// a Root mode selection or a change of lifetime.
+    async fn deliver_with_root_chat_mode(
+        &self,
+        _envelope: &SessionMessageEnvelope,
+        _policy: SessionActivationPolicy,
+        _mode: &super::RootChatModePrecondition,
+    ) -> Result<SessionInboxReceipt, SessionInboxError> {
+        Err(SessionInboxError::Storage(
+            "mode-checked Root chat admission is unsupported".into(),
+        ))
+    }
+
     /// Admit one threaded peer message only while both observed Session
     /// lifetimes and their current tree/Project membership remain valid.
     /// Retain the existing lifecycle authority through the durable receipt,
@@ -2047,6 +2171,20 @@ pub trait SessionInboxPort: Send + Sync {
     ) -> Result<SessionInboxDeliveryReceipt, SessionInboxError> {
         Err(SessionInboxError::Storage(
             "explicit peer delivery intent is unsupported".into(),
+        ))
+    }
+
+    /// Admit the exact Child steering message after its recorded stop. Read a
+    /// matching receipt before checking the predecessor of any new publication.
+    async fn deliver_stopped_child_steering(
+        &self,
+        _envelope: &SessionMessageEnvelope,
+        _parent: &super::ActorSession,
+        _child: &super::ActorSession,
+        _record: &super::ChildSteeringRecord,
+    ) -> Result<SessionInboxDeliveryReceipt, SessionInboxError> {
+        Err(SessionInboxError::Storage(
+            "durable Child steering Inbox admission is unsupported".into(),
         ))
     }
 

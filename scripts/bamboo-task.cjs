@@ -2,6 +2,7 @@
 // Thin client for the existing local Bamboo HTTP runtime. No local task store.
 'use strict';
 const { randomUUID } = require('node:crypto');
+const { setTimeout: delay } = require('node:timers/promises');
 const fs = require('node:fs/promises');
 const { constants: fsConstants } = require('node:fs');
 const path = require('node:path');
@@ -13,7 +14,7 @@ const MAX_PROMPT_JSON = 64 * 1024;
 const MAX_FRAME = 256 * 1024;
 const MAX_STREAM = 16 * 1024 * 1024;
 const DEFAULT_SUPERVISOR = 'bamboo-default-supervisor';
-const RECEIPT_CAPABILITY = 'http.native_receipt_run.v1';
+const CHAT_CAPABILITY = 'http.single_chat_turn.v1';
 const COMMANDS = {
   inspect: [],
   submit: ['supervisor', 'new', 'session-id', 'session-created-at', 'prompt-file', 'request-id', 'model', 'provider', 'workspace', 'project-id', 'watch', 'include-output', 'max-events'],
@@ -167,12 +168,12 @@ class Client {
     if (b.schema_version !== 1 || b.server?.product !== 'bamboo' || b.api?.name !== 'bamboo.agent' || b.api?.canonical_base_path !== '/api/v1' || b.api.min_version !== 1 || !(b.api.max_version >= 1)) fail('incompatible_bootstrap');
     // The route predates Actor-mode Chat receipts. Require the canonical
     // composite capability as well; probing a route alone cannot authorize POST.
-    const receiptCapability = Array.isArray(b.capabilities) && b.capabilities.includes(RECEIPT_CAPABILITY);
+    const singleChat = Array.isArray(b.capabilities) && b.capabilities.includes(CHAT_CAPABILITY);
     const probe = `/sessions/bamboo-cli-probe-${randomUUID()}/runs/cli-probe/output`;
     const { r, data } = await this.json(probe, 'GET', undefined, undefined, true);
     const supported = r.status === 400 && data?.error?.type === 'api_error' && data?.error?.message === 'Exact output requires one Bamboo-Session-Created-At header';
-    if (required && !(supported && receiptCapability)) fail('receipt_run_api_unavailable');
-    return { bootstrap_schema: 1, actor_chat_receipt_capability: receiptCapability, receipt_run_api_detected: supported, mutations_supported: supported && receiptCapability, probe_http_status: r.status };
+    if (required && !(supported && singleChat)) fail('receipt_run_api_unavailable');
+    return { bootstrap_schema: 1, receipt_run_api_detected: supported, single_chat_turn_capability: singleChat, mutations_supported: supported && singleChat, probe_http_status: r.status };
   }
   async session(sid) {
     const { data } = await this.json(`/sessions/${encodeURIComponent(sid)}`);
@@ -231,30 +232,83 @@ async function submit(c, o, ctx) {
   }
   ctx.session_created_at = s.created_at;
   if (s.kind !== 'root' || s.parent_session_id != null) fail('submission_requires_root');
-  // An explicit message_id selects referenced/legacy ingress on the server.
-  // Ordinary selected execution requires Native chat; its idempotency receipt
-  // preserves the server-generated message ID. Supervisor uses User ingress.
-  const { data: chat } = await c.post('/chat', { session_id: sid, message: prompt, ...(o.supervisor ? { message_id: ctx.request_id } : {}), ...model }, key('chat'), 'chat');
-  if (chat.session_id !== sid || !isId(chat.message_id) || !Number.isSafeInteger(chat.ingress_seq) || chat.ingress_seq <= 0) fail('invalid_chat_receipt');
+  const headers = { ...key('chat') };
+  if (!o.supervisor) {
+    headers['Bamboo-Output-Scope'] = 'activation-receipt';
+    headers['Bamboo-Session-Created-At'] = s.created_at;
+  }
+  const { r, data: turn } = await c.post('/chat', {
+    session_id: sid, message: prompt, ...(o.supervisor ? { message_id: ctx.request_id } : {}),
+    ...model, ...(o.model ? { execution: model } : {}),
+  }, headers, 'chat');
+  if (turn.session_id !== sid || !isId(turn.message_id) || !Number.isSafeInteger(turn.ingress_seq) || turn.ingress_seq <= 0) fail('invalid_chat_receipt');
   ctx.admission.chat = 'accepted';
-  ctx.message_id = chat.message_id;
-  ctx.ingress_seq = chat.ingress_seq;
-  const selected = o.supervisor ? {} : { 'Bamboo-Input-Id': chat.message_id, 'Bamboo-Ingress-Seq': String(chat.ingress_seq), 'Bamboo-Session-Created-At': s.created_at };
+  ctx.message_id = turn.message_id;
+  ctx.ingress_seq = turn.ingress_seq;
+  if (turn.status === 'start_failed') {
+    const code = turn.start_error?.http_status;
+    fail('turn_start_failed', 5, Number.isInteger(code) && code >= 400 && code < 600 ? { http_status: code } : {});
+  }
+  const allowed = o.supervisor ? ['started', 'already_running', 'completed', 'accepted', 'queued'] : ['started'];
+  if (!allowed.includes(turn.status)) fail('invalid_execution_receipt');
+  if (!o.supervisor && (r.status !== 202 || r.headers.get('Bamboo-Input-Id') !== turn.message_id ||
+      r.headers.get('Bamboo-Ingress-Seq') !== String(turn.ingress_seq) || r.headers.get('Bamboo-Output-Scope') !== 'activation-receipt' ||
+      instant(r.headers.get('Bamboo-Session-Created-At')) !== instant(s.created_at))) fail('selected_execution_not_acknowledged');
+  if (turn.run_id != null) ctx.run_id = id(turn.run_id, 6);
+  else if (turn.status === 'started') fail('invalid_execution_receipt');
+  const receipt = { ...ctx, execution_scope: o.supervisor ? 'session_activation' : 'selected_input', execution_status: turn.status, event_scope: 'session' };
+  if (!o.watch) return receipt;
+  emit({ ok: true, ...receipt, record: 'execution_receipt' });
   const observation = { ...o, 'session-id': sid };
-  // An idle session's events command can terminate immediately. Admission
-  // must precede subscribe, and the subscription must connect before execute.
-  const stream = o.watch ? await subscribe(c, observation, ctx) : undefined;
-  try {
-    const { r, data: run } = await c.post(`/sessions/${encodeURIComponent(sid)}/execute`, {}, { ...key('execute'), ...selected }, 'execute');
-    if (run.session_id !== sid || !isId(run.run_id) || !['started', 'already_running'].includes(run.status)) fail('invalid_execution_receipt');
-    ctx.run_id = run.run_id;
-    if (!o.supervisor && (r.status !== 202 || run.status !== 'started' || r.headers.get('Bamboo-Input-Id') !== chat.message_id || r.headers.get('Bamboo-Ingress-Seq') !== String(chat.ingress_seq) || r.headers.get('Bamboo-Output-Scope') !== 'activation-receipt' || instant(r.headers.get('Bamboo-Session-Created-At')) !== instant(s.created_at))) fail('selected_execution_not_acknowledged');
-    ctx.admission.execute = 'accepted';
-    const receipt = { ...ctx, execution_scope: o.supervisor ? 'session_activation' : 'selected_input', execution_status: run.status, event_scope: 'session' };
-    if (!o.watch) return receipt;
-    emit({ ok: true, ...receipt, record: 'execution_receipt' });
-    return { ...receipt, ...await events(c, observation, ctx, stream, run.run_id, run.status === 'started'), phase: ctx.phase };
-  } finally { await stream?.body?.cancel().catch(() => {}); }
+  const live = ctx.run_id && (turn.status === 'started' || turn.status === 'already_running');
+  const watch = live
+    ? await events(c, observation, ctx, ctx.run_id, turn.status === 'started')
+    : { stream_end: 'receipt_only', event_count: 0 };
+  // A short turn can finish before subscribe. Recover only output whose source
+  // can still be identified, including when session replay contains no tokens.
+  if (!live || watch.missed_start) {
+    if (o.supervisor) {
+      const queued = turn.status === 'queued' || turn.status === 'accepted';
+      if (queued || o['include-output']) {
+        ctx.phase = 'input_history';
+        let interval = 250;
+        for (;;) {
+          const slice = await inputHistory(c, sid, turn.message_id, queued);
+          if (!queued || slice.hasReply) {
+            watch.observation_scope = 'session';
+            if (queued) watch.stream_end = 'input_reply';
+            if (o['include-output']) watch.output = { messages: slice.messages };
+            break;
+          }
+          await delay(interval, undefined, { signal: c.signal });
+          interval = Math.min(interval * 2, 2000);
+        }
+      }
+    } else {
+      const exact = await status(c, { ...observation, 'run-id': ctx.run_id, 'session-created-at': s.created_at }, ctx);
+      Object.assign(watch, exact);
+    }
+  }
+  return { ...receipt, ...watch, phase: ctx.phase };
+}
+async function inputHistory(c, sid, inputId, queued) {
+  // An image-only successor User also ends this input's response.
+  const query = new URLSearchParams({ since_message_id: inputId, require_cursor: "true" });
+  const { data } = await c.json(`/history/${encodeURIComponent(sid)}?${query}`, 'GET', undefined, undefined, false, MAX_STREAM);
+  if (data.session_id !== sid || !Array.isArray(data.messages)) fail('input_history_unavailable');
+  if (queued && data.is_delta === false) return { messages: [], hasReply: false };
+  if (data.is_delta !== true || data.truncated === true) fail('input_history_unavailable');
+  const messages = [];
+  let hasReply = false;
+  for (const message of data.messages) {
+    if (message.role === 'user') break;
+    if (message.role === 'assistant' && typeof message.content === 'string') {
+      const reply = Boolean(message.content.trim() && message.phase !== 'commentary' && !message.tool_calls?.length);
+      if (!queued || reply) messages.push({ id: id(message.id, 6), content: message.content });
+      if (reply) hasReply = true;
+    }
+  }
+  return { messages, hasReply };
 }
 async function status(c, o, ctx) {
   const sid = o['session-id'];
@@ -290,8 +344,8 @@ async function subscribe(c, o, ctx) {
   if (!r.headers.get('content-type')?.toLowerCase().startsWith('text/event-stream')) { await r.body?.cancel(); fail('expected_event_stream'); }
   return r;
 }
-async function events(c, o, ctx, response, expectedRun, awaitStart = true) {
-  const r = response || await subscribe(c, o, ctx);
+async function events(c, o, ctx, expectedRun, awaitStart = true) {
+  const r = await subscribe(c, o, ctx);
   ctx.phase = 'events';
   const decoder = new TextDecoder('utf-8', { fatal: true });
   // An already-running Supervisor's start predates subscription and is not
@@ -307,7 +361,12 @@ async function events(c, o, ctx, response, expectedRun, awaitStart = true) {
     let event; try { event = JSON.parse(data); } catch { fail('invalid_event_json'); }
     if (!event || typeof event.type !== 'string' || !/^[a-z][a-z0-9_]{0,63}$/.test(event.type)) fail('invalid_event_envelope');
     if (!started) {
-      if (event.type !== 'execution_started' || event.run_id !== expectedRun || event.session_id !== o['session-id']) return;
+      if (event.type !== 'execution_started') {
+        if (['complete', 'cancelled', 'error'].includes(event.type)) reason = 'session_boundary';
+        else if (event.type === 'need_clarification') reason = 'session_pause';
+        return;
+      }
+      if (event.run_id !== expectedRun || event.session_id !== o['session-id']) { reason = 'session_generation_changed'; return; }
       started = true;
     } else if (expectedRun && event.type === 'execution_started' && event.run_id !== expectedRun) { reason = 'session_generation_changed'; return; }
     const view = { ok: true, command: 'events', session_id: o['session-id'], event_scope: 'session', event: { type: event.type } };
@@ -339,8 +398,7 @@ async function events(c, o, ctx, response, expectedRun, awaitStart = true) {
       reason = 'eof';
     }
   } finally { await r.body?.cancel().catch(() => {}); }
-  if (!started) fail('execution_start_not_observed');
-  return { session_id: o['session-id'], event_scope: 'session', stream_end: reason, event_count: count };
+  return { ...(!started ? { missed_start: true } : {}), session_id: o['session-id'], event_scope: 'session', stream_end: reason, event_count: count };
 }
 
 const hasPossibleWrite = ctx => Object.values(ctx.admission || {}).some(v => v === 'accepted' || v === 'unknown');
@@ -359,7 +417,7 @@ async function main() {
     ctx = { command: o.command, phase: 'start' };
     if (o['session-id']) ctx.session_id = o['session-id'];
     if (o['run-id']) ctx.run_id = o['run-id'];
-    if (o.command === 'submit') { ctx.request_id = o['request-id'] || randomUUID(); ctx.admission = { chat: 'not_sent', execute: 'not_sent' }; }
+    if (o.command === 'submit') { ctx.request_id = o['request-id'] || randomUUID(); ctx.admission = { chat: 'not_sent' }; }
     if (o.command === 'stop') ctx.admission = { stop: 'not_sent' };
     timer = setTimeout(() => controller.abort('timeout'), o.timeout);
     const c = new Client(o, controller.signal, ctx);

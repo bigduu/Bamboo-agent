@@ -6,7 +6,7 @@ fn responses_body() -> Value {
     json!({"model":"bamboo-agent","input":[]})
 }
 async fn responses_state(home: &Path, provider: Arc<dyn LLMProvider>) -> web::Data<AppState> {
-    let mut config = bamboo_llm::Config::from_data_dir(Some(home.into()));
+    let mut config = foreground_model_config(home);
     config.provider = "anthropic".into();
     config.providers_mut().anthropic = Some(bamboo_config::AnthropicConfig {
         model: Some("test-model".into()),
@@ -154,7 +154,7 @@ async fn responses_activation_real_skills_eof_then_action_uses_server_owned_prov
     let id = "responses-skills";
     seed(&state, id).await;
     let sibling = chat(&state, id, "RESPONSES_SKILL_SIBLING").await;
-    let (status,mut input)=http(&state,"/api/v1/chat",json!({"session_id":id,"message":"Read the proof and perform the action","workspace_path":home.path(),"workflow_selection":selection(&state,"native-proof").await})).await;
+    let (status,mut input)=http(&state,"/__test/chat/admit",json!({"session_id":id,"message":"Read the proof and perform the action","workspace_path":home.path(),"workflow_selection":selection(&state,"native-proof").await})).await;
     assert_eq!(status, StatusCode::CREATED, "{input}");
     input["session_created_at"] = json!(
         state
@@ -243,8 +243,8 @@ async fn responses_activation_four_entry_idempotency_cancel_prefix_410_and_proxy
     let headers = activation_headers(&selected, "four-entry-operation", id);
     let (status, native, _) = request_headers(
         &state,
-        &format!("/api/v1/execute/{id}"),
-        json!({}),
+        "/api/v1/chat",
+        serde_json::json!({"action":"resume","session_id":id,"execution":{}}),
         &receipt_headers(&selected, "four-entry-operation"),
     )
     .await;
@@ -406,10 +406,11 @@ async fn responses_activation_real_coordinator_409_background_410_and_stale_canc
         StatusCode::OK
     );
     provider.release.notify_one();
-    assert!(!matches!(
-        done(&state, id).await,
-        AgentStatus::Pending | AgentStatus::Running
-    ));
+    let status = done(&state, id).await;
+    assert!(
+        matches!(status, AgentStatus::Cancelled | AgentStatus::Completed),
+        "{status:?}"
+    );
     assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
 }
 
@@ -420,6 +421,7 @@ async fn responses_activation_strict_presence_null_headers_foreign_and_owner_rej
     let home = tempfile::tempdir().unwrap();
     let provider = OutputProvider::new(false);
     let state = responses_state(home.path(), provider.clone()).await;
+    defer_root_activation(&state).await;
     let id = "responses-validation";
     seed(&state, id).await;
     let input = chat(&state, id, "RESPONSES_KEEP_PENDING").await;
@@ -653,6 +655,7 @@ async fn responses_activation_preserves_ordinary_proxy_session_dto_sse_and_never
         calls: std::sync::Mutex::new(Vec::new()),
     });
     let state = responses_state(home.path(), provider.clone()).await;
+    defer_root_activation(&state).await;
     let id = "responses-proxy-ceiling";
     seed(&state, id).await;
     let input = chat(&state, id, "PROXY_MUST_NOT_CONSUME_ROOT_INPUT").await;

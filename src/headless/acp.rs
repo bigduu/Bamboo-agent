@@ -1,0 +1,480 @@
+//! ACP v1 stdio entrypoint for the same runtime as the headless CLI.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use actix_web::web;
+use agent_client_protocol::schema::{
+    CancelNotification, ContentBlock, ContentChunk, Implementation, InitializeRequest,
+    InitializeResponse, NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse,
+    ProtocolVersion, SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
+    SessionId, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
+    SetSessionConfigOptionResponse, StopReason, ToolCall, ToolCallStatus, ToolCallUpdate,
+    ToolCallUpdateFields, Usage,
+};
+use agent_client_protocol::{
+    on_receive_notification, on_receive_request, Agent, Error, JsonRpcNotification, JsonRpcRequest,
+    Stdio,
+};
+use bamboo_agent_core::{AgentEvent, TokenUsage};
+use bamboo_domain::ProviderModelRef;
+use bamboo_server::app_state::AppState;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::sync::mpsc;
+use tokio::task::LocalSet;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use super::{artifacts::RunStatus, HeadlessArgs, OutputMode, RunControl};
+
+#[derive(clap::Args)]
+pub struct AcpArgs {
+    /// Bamboo settings and session data directory.
+    #[arg(long)]
+    pub data_dir: Option<PathBuf>,
+    /// Model ID, optionally prefixed with its Bamboo provider and a colon.
+    #[arg(long)]
+    model: Option<String>,
+    /// Bamboo provider or provider instance ID.
+    #[arg(long)]
+    provider: Option<String>,
+    /// Headless permission mode for this process.
+    #[arg(long)]
+    permission_mode: Option<String>,
+    /// Reasoning effort override for each prompt.
+    #[arg(long)]
+    reasoning_effort: Option<String>,
+    /// Skill mode override for each prompt.
+    #[arg(long)]
+    skill_mode: Option<String>,
+    /// Cancel a prompt after this many seconds.
+    #[arg(long, value_name = "SECONDS")]
+    timeout: Option<u64>,
+    /// Base directory for per-session, per-prompt Bamboo run artifacts.
+    #[arg(long, value_name = "DIR")]
+    artifacts_dir: Option<PathBuf>,
+}
+
+// Keep the current ACP v1 request fields that this SDK does not expose, so
+// Bamboo can reject unsupported session instructions and cancel by request ID.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcRequest)]
+#[request(method = "session/new", response = NewSessionResponse)]
+#[serde(rename_all = "camelCase")]
+struct NewSessionParams {
+    #[serde(flatten)]
+    request: NewSessionRequest,
+    system_prompt: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcNotification)]
+#[notification(method = "$/cancel_request")]
+#[serde(rename_all = "camelCase")]
+struct CancelRequest {
+    request_id: Value,
+}
+
+#[derive(Default)]
+struct Sessions {
+    items: HashMap<SessionId, Session>,
+    active: Option<ActivePrompt>,
+}
+
+struct ActivePrompt {
+    session: SessionId,
+    request_id: Value,
+    cancellation: CancellationToken,
+}
+
+struct Session {
+    workspace: PathBuf,
+    bamboo_session: Option<String>,
+    usage: Option<TokenUsage>,
+}
+
+struct Prompt {
+    session: SessionId,
+    turn_id: Uuid,
+    args: HeadlessArgs,
+    cancellation: CancellationToken,
+}
+
+struct Endpoint {
+    state: web::Data<AppState>,
+    args: AcpArgs,
+    target: ProviderModelRef,
+    sessions: Mutex<Sessions>,
+}
+
+pub async fn serve(args: AcpArgs, data_dir: PathBuf) -> Result<(), String> {
+    super::validate_timeout_secs(args.timeout)?;
+    if let Some(permission_mode) = args.permission_mode.as_deref() {
+        super::parse_permission_mode(permission_mode)?;
+    }
+    let state = web::Data::new(
+        AppState::new(data_dir)
+            .await
+            .map_err(|error| format!("boot app state: {error}"))?,
+    );
+    let target = {
+        let config = state.config.read().await;
+        let selection = super::resolve_model_selection(
+            &args.model,
+            &args.provider,
+            config.effective_default_provider(),
+        )?;
+        match super::resolve_headless_target(&config, &state.provider_registry, &selection)? {
+            Some(target) => target,
+            None => {
+                let defaults = bamboo_engine::resolved_defaults::resolve_default_run_config(
+                    &config,
+                    &state.provider_registry,
+                );
+                match (
+                    defaults.model_roster.provider_name,
+                    defaults.model_roster.model,
+                ) {
+                    (Some(provider), Some(model)) => ProviderModelRef::new(provider, model),
+                    _ => {
+                        return Err(defaults
+                            .model_error
+                            .unwrap_or_else(|| "configure a Bamboo model for ACP".to_owned()))
+                    }
+                }
+            }
+        }
+    };
+    let endpoint = Arc::new(Endpoint {
+        state,
+        args,
+        target,
+        sessions: Mutex::default(),
+    });
+    let for_new = endpoint.clone();
+    let for_options = endpoint.clone();
+    let for_cancel = endpoint.clone();
+    let for_request_cancel = endpoint.clone();
+
+    // The Actix execute handlers may hold local response bodies across awaits.
+    // Keep the turn on this LocalSet and leave the ACP dispatch loop available
+    // for cancellation and session requests.
+    LocalSet::new()
+        .run_until(
+            Agent
+                .builder()
+                .name("bamboo")
+                .on_receive_request(
+                    async |_: InitializeRequest, responder, _| {
+                        responder.respond(
+                            InitializeResponse::new(ProtocolVersion::V1).agent_info(
+                                Implementation::new("bamboo", env!("CARGO_PKG_VERSION")),
+                            ),
+                        )
+                    },
+                    on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |request: NewSessionParams, responder, _| {
+                        responder.respond_with_result(for_new.new_session(request))
+                    },
+                    on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |request: SetSessionConfigOptionRequest, responder, _| {
+                        responder.respond_with_result(for_options.set_option(request))
+                    },
+                    on_receive_request!(),
+                )
+                .on_receive_notification(
+                    async move |request: CancelNotification, _| {
+                        for_cancel.cancel_prompt(|active| active.session == request.session_id);
+                        Ok(())
+                    },
+                    on_receive_notification!(),
+                )
+                .on_receive_notification(
+                    async move |request: CancelRequest, _| {
+                        for_request_cancel
+                            .cancel_prompt(|active| active.request_id == request.request_id);
+                        Ok(())
+                    },
+                    on_receive_notification!(),
+                )
+                .on_receive_request(
+                    async move |request: PromptRequest, responder, connection| {
+                        let prompt = match endpoint.admit_prompt(request, responder.id()) {
+                            Ok(prompt) => prompt,
+                            Err(error) => return responder.respond_with_error(error),
+                        };
+                        let endpoint = endpoint.clone();
+                        tokio::task::spawn_local(async move {
+                            let session = prompt.session.clone();
+                            let response = endpoint
+                                .run_prompt(prompt, |update| {
+                                    connection.send_notification(SessionNotification::new(
+                                        session.clone(),
+                                        update,
+                                    ))
+                                })
+                                .await;
+                            let _ = responder.respond_with_result(response);
+                        });
+                        Ok(())
+                    },
+                    on_receive_request!(),
+                )
+                .connect_to(Stdio::new()),
+        )
+        .await
+        .map_err(|error| error.to_string())
+}
+
+impl Endpoint {
+    fn new_session(&self, params: NewSessionParams) -> Result<NewSessionResponse, Error> {
+        let NewSessionParams {
+            request,
+            system_prompt,
+        } = params;
+        if !request.cwd.is_absolute() || !request.cwd.is_dir() {
+            return Err(invalid(
+                "ACP session cwd must be an existing absolute directory",
+            ));
+        }
+        if !request.mcp_servers.is_empty()
+            || !request.additional_directories.is_empty()
+            || system_prompt.is_some()
+        {
+            return Err(invalid(
+                "Configure MCP, workspace scope and instructions in Bamboo",
+            ));
+        }
+        let id = SessionId::new(Uuid::new_v4().to_string());
+        let session = Session {
+            workspace: request.cwd,
+            bamboo_session: None,
+            usage: None,
+        };
+        self.sessions.lock().items.insert(id.clone(), session);
+        Ok(NewSessionResponse::new(id).config_options(self.config_options()))
+    }
+
+    fn config_options(&self) -> Vec<SessionConfigOption> {
+        let model = &self.target.model;
+        vec![SessionConfigOption::select(
+            "model",
+            "Model",
+            model.clone(),
+            vec![SessionConfigSelectOption::new(model.clone(), model.clone())],
+        )
+        .category(SessionConfigOptionCategory::Model)]
+    }
+
+    fn set_option(
+        &self,
+        request: SetSessionConfigOptionRequest,
+    ) -> Result<SetSessionConfigOptionResponse, Error> {
+        if !self.sessions.lock().items.contains_key(&request.session_id) {
+            return Err(invalid("unknown ACP session"));
+        }
+        let value = request.value.0.as_ref();
+        let valid = request.config_id.0.as_ref() == "model"
+            && (value == self.target.model
+                || value == format!("{}/{}", self.target.provider, self.target.model));
+        if !valid {
+            return Err(invalid(
+                "ACP can select the model configured for this Bamboo process",
+            ));
+        }
+        Ok(SetSessionConfigOptionResponse::new(self.config_options()))
+    }
+
+    fn admit_prompt(&self, request: PromptRequest, request_id: Value) -> Result<Prompt, Error> {
+        let mut parts = Vec::new();
+        for part in request.prompt {
+            parts.push(match part {
+                ContentBlock::Text(text) => text.text,
+                ContentBlock::ResourceLink(link) => format!("{} ({})", link.name, link.uri),
+                _ => return Err(invalid("Bamboo ACP accepts text and resource links")),
+            });
+        }
+        let text = parts.join("\n");
+        if text.trim().is_empty() {
+            return Err(invalid("empty ACP prompt"));
+        }
+        let mut sessions = self.sessions.lock();
+        let session = sessions
+            .items
+            .get(&request.session_id)
+            .ok_or_else(|| invalid("unknown ACP session"))?;
+        if sessions.active.is_some() {
+            return Err(invalid("a Bamboo ACP prompt is already running"));
+        }
+        let turn_id = Uuid::new_v4();
+        let args = HeadlessArgs {
+            prompt: text,
+            session: session.bamboo_session.clone(),
+            model: Some(format!("{}:{}", self.target.provider, self.target.model)),
+            provider: None,
+            workspace: Some(session.workspace.clone()),
+            project_id: None,
+            data_dir: self.state.app_data_dir.clone(),
+            stream_json: false,
+            permission_mode: self.args.permission_mode.clone(),
+            reasoning_effort: self.args.reasoning_effort.clone(),
+            skill_mode: self.args.skill_mode.clone(),
+            timeout_secs: self.args.timeout,
+            artifacts_dir: self.args.artifacts_dir.as_ref().map(|directory| {
+                directory
+                    .join(request.session_id.0.as_ref())
+                    .join(turn_id.to_string())
+            }),
+        };
+        let cancellation = CancellationToken::new();
+        sessions.active = Some(ActivePrompt {
+            session: request.session_id.clone(),
+            request_id,
+            cancellation: cancellation.clone(),
+        });
+        Ok(Prompt {
+            session: request.session_id,
+            turn_id,
+            args,
+            cancellation,
+        })
+    }
+
+    fn cancel_prompt(&self, matches: impl FnOnce(&ActivePrompt) -> bool) {
+        let sessions = self.sessions.lock();
+        if let Some(active) = sessions.active.as_ref().filter(|active| matches(active)) {
+            active.cancellation.cancel();
+        }
+    }
+
+    async fn run_prompt(
+        &self,
+        prompt: Prompt,
+        mut notify: impl FnMut(SessionUpdate) -> Result<(), Error>,
+    ) -> Result<PromptResponse, Error> {
+        let (sender, mut events) = mpsc::unbounded_channel();
+        let control = RunControl {
+            events: Some(sender),
+            cancellation: prompt.cancellation,
+        };
+        let execute = super::execute(
+            prompt.args,
+            Some(self.state.clone()),
+            OutputMode::Protocol,
+            &control,
+        );
+        tokio::pin!(execute);
+        let mut sent_text = false;
+        let mut forward = |event| {
+            if let Some(update) = session_update(prompt.turn_id, event) {
+                sent_text |= matches!(update, SessionUpdate::AgentMessageChunk(_));
+                if notify(update).is_err() {
+                    control.cancellation.cancel();
+                }
+            }
+        };
+        let (terminal, exit) = loop {
+            tokio::select! {
+                result = &mut execute => break result,
+                Some(event) = events.recv() => forward(event),
+            }
+        };
+        while let Ok(event) = events.try_recv() {
+            forward(event);
+        }
+
+        let usage = {
+            let mut sessions = self.sessions.lock();
+            sessions.active = None;
+            let session = sessions
+                .items
+                .get_mut(&prompt.session)
+                .expect("admitted ACP session");
+            if terminal.session_id.is_some() {
+                session.bamboo_session = terminal.session_id;
+            }
+            if let Some(usage) = terminal.usage {
+                session
+                    .usage
+                    .get_or_insert_with(TokenUsage::default)
+                    .add_assign(usage);
+            }
+            session.usage
+        };
+        let stop = if control.cancellation.is_cancelled()
+            || matches!(terminal.termination, Some(RunStatus::Cancelled))
+        {
+            StopReason::Cancelled
+        } else {
+            exit.map_err(|error| Error::internal_error().data(json!({"detail": error})))?;
+            if let Some(reply) = terminal.reply.filter(|_| !sent_text) {
+                notify(SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                    reply.into(),
+                )))?;
+            }
+            StopReason::EndTurn
+        };
+        Ok(PromptResponse::new(stop).usage(usage.map(|usage| {
+            Usage::new(
+                usage.total_tokens,
+                usage.prompt_tokens,
+                usage.completion_tokens,
+            )
+        })))
+    }
+}
+
+fn invalid(message: &str) -> Error {
+    Error::invalid_params().data(json!({"detail": message}))
+}
+
+fn session_update(turn: Uuid, event: AgentEvent) -> Option<SessionUpdate> {
+    let call_id = |id: String| format!("{turn}:{id}");
+    let tool_output = |id, status, text: String| {
+        SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+            call_id(id),
+            ToolCallUpdateFields::new()
+                .status(status)
+                .content(vec![text.into()]),
+        ))
+    };
+    Some(match event {
+        AgentEvent::Token { content } => {
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(content.into()))
+        }
+        AgentEvent::ReasoningToken { content } => {
+            SessionUpdate::AgentThoughtChunk(ContentChunk::new(content.into()))
+        }
+        AgentEvent::ToolStart {
+            tool_call_id,
+            tool_name,
+            arguments,
+        } => SessionUpdate::ToolCall(
+            ToolCall::new(call_id(tool_call_id), tool_name)
+                .status(ToolCallStatus::InProgress)
+                .raw_input(arguments),
+        ),
+        AgentEvent::ToolComplete {
+            tool_call_id,
+            result,
+        } => tool_output(
+            tool_call_id,
+            if result.success {
+                ToolCallStatus::Completed
+            } else {
+                ToolCallStatus::Failed
+            },
+            result.result,
+        ),
+        AgentEvent::ToolError {
+            tool_call_id,
+            error,
+        } => tool_output(tool_call_id, ToolCallStatus::Failed, error),
+        _ => return None,
+    })
+}

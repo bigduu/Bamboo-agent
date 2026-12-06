@@ -1,15 +1,21 @@
-# Provider and MCP configuration application diagnostics
+# Configuration application diagnostics
 
 `GET /api/v1/bamboo/config/live-health` retains its existing `providers` and
 `mcp` health objects and adds a secret-free `application` object. Health reports
 input validation and last-known-good recovery. Application receipts report the
 configuration actually used by a runtime consumer.
 
-The foundation ([#1891](https://github.com/bigduu/Bamboo-agent/issues/1891))
-tracks `provider-runtime`; [#1892](https://github.com/bigduu/Bamboo-agent/issues/1892)
-adds `mcp-runtime`. Connect and future-use readers remain explicitly `unknown`
-until their instrumentation in [#1893](https://github.com/bigduu/Bamboo-agent/issues/1893).
-Listeners and background services remain `unknown` and need separate instrumentation.
+Provider and MCP report successful runtime publications. Connect records the
+platform configuration used when the Host starts, including project mappings.
+A later change to those inputs reports `pending_restart` and retains the boot
+receipt. The listener, background memory cadence and broker/cluster continue
+to report `unknown` until their startup inputs can be observed.
+
+Run defaults, tool filters, auxiliary models and notification sinks report
+`ready_for_next_use` when their desired settings match live Config. Their
+`published_dependencies` identify the configuration available to the next
+run, round or event. Their `applied_dependencies` and `last_applied_at`
+stay empty. A desired change awaiting publication reports `pending_apply`. Model-reader readiness describes the published model selectors. Provider initialization has its own receipt. A published credential revision appears only when that revision and its materialized inputs agree.
 
 `application.source` is `process_observed_facade`. Section revisions identify
 the effective snapshots observed by this process, including retained LKG. An
@@ -39,8 +45,8 @@ never exposed.
 
 Receipts are process-local and rebuilt on restart. They add no persistence file,
 watcher, restart operation or second configuration authority. Legacy/injected
-states without a facade report `unknown`. Coverage is limited to the listed
-Provider fields; `core.headless_auth` is separately tracked in
+states without a facade report `unknown`. Each consumer reports the fields it observes.
+Tracking for `core.headless_auth` continues in
 [#1876](https://github.com/bigduu/Bamboo-agent/issues/1876).
 
 MCP receipts acknowledge successful transactional manager/client/tool-index

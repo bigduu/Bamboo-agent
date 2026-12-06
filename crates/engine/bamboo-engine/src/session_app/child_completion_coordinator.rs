@@ -4,7 +4,7 @@
 //! durable parent wait state, and notifies the parent of each terminal outcome.
 //! The configured wait policy independently decides when its wait is released.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock as StdRwLock, Weak};
 use std::time::Duration;
 
@@ -15,11 +15,15 @@ use bamboo_domain::{
     AgentHookPoint, BackgroundExecConversation, BackgroundExecWaitOwner, HookPayload,
     HookToolOutcome, SessionActivationPolicy, SessionChildOutcome, SessionMessageBody,
     SessionMessageContent, SessionMessageEnvelope, SessionMessageId, SessionMessageKind,
-    SessionMessageSource, SessionProviderMessage,
+    SessionMessageSource, SessionProviderMessage, SessionRuntimeInstruction,
 };
 
 use crate::app_context::AgentSessionContext;
 use crate::execution::agent_spawn::spawn_session_execution_with_title_generation;
+use crate::execution::child_completion::{
+    is_local_chat_delegation_parent, CHILD_STOP_UNCONFIRMED_INSTRUCTION,
+    CHILD_WAIT_WATCHDOG_SUBSYSTEM,
+};
 use crate::execution::{
     reserve_runner_core, reserve_session_execution, AgentRunner, AgentStatus, ChildCompletion,
     ChildCompletionHandler, ChildCompletionSource, ReserveOutcome, SessionCompletionHook,
@@ -48,6 +52,7 @@ use bamboo_domain::session::runtime_state::{
     AgentRuntimeState, AgentStatusState, ChildWaitPolicy, WaitingForBashState,
     WaitingForChildrenState,
 };
+use bamboo_domain::{BackgroundExecOutputPreview, BackgroundExecTerminalOutput};
 use bamboo_llm::{Config, ProviderModelRouter, ProviderRegistry};
 use bamboo_storage::LockedSessionStore;
 use chrono::{DateTime, Utc};
@@ -154,18 +159,18 @@ fn write_runtime_state(session: &mut Session, runtime_state: &AgentRuntimeState)
 /// Re-read and prepare an activation target under the same per-session
 /// persistence lock that commits the generic suspension clear.
 ///
-/// The boolean is false while a human response is pending or has its own
-/// successor, a child/Bash wait is respected, or a managed update owns resume.
+/// The boolean reports whether the durable wait permits activation. An eligible
+/// Child keeps its suspension intact if this dispatch has no live scheduler.
 async fn prepare_session_inbox_activation(
     persistence: &LockedSessionStore,
     session_id: &str,
     interrupt_specific_wait: bool,
     expected_birth: Option<chrono::DateTime<Utc>>,
+    child_scheduler_available: bool,
 ) -> std::io::Result<Option<(Session, bool)>> {
-    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let ready_for_mutation = ready.clone();
+    let mut eligible = false;
     let saved = persistence
-        .update_runtime_config(session_id, move |latest| {
+        .update_runtime_config(session_id, |latest| {
             // Inbox steering never answers a human question. Check under the
             // same final writer lock, including when an earlier user envelope
             // has already advanced the prefix's interrupt watermark.
@@ -173,6 +178,7 @@ async fn prepare_session_inbox_activation(
                 latest.created_at != birth || crate::ticket_runtime::is_managed_work_root(latest)
             }) || latest.is_parked_for_planned_update()
                 || latest.has_pending_question()
+                || is_local_chat_delegation_parent(latest)
                 || latest
                     .metadata
                     .contains_key(bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY)
@@ -197,6 +203,10 @@ async fn prepare_session_inbox_activation(
             if specifically_waiting && !interrupt_specific_wait {
                 return;
             }
+            eligible = true;
+            if latest.kind == SessionKind::Child && !child_scheduler_available {
+                return;
+            }
             // Explicit steering interrupts only this reasoning gate. The
             // durable child/Bash wait remains owned so later terminal events
             // still have exactly one coordinator and can authorize their
@@ -207,10 +217,9 @@ async fn prepare_session_inbox_activation(
             write_runtime_state(latest, &runtime_state);
             latest.metadata.remove("runtime.suspend_reason");
             latest.updated_at = Utc::now();
-            ready_for_mutation.store(true, std::sync::atomic::Ordering::Release);
         })
         .await?;
-    Ok(saved.map(|session| (session, ready.load(std::sync::atomic::Ordering::Acquire))))
+    Ok(saved.map(|session| (session, eligible)))
 }
 
 fn is_error_like(status: &str) -> bool {
@@ -486,6 +495,43 @@ fn repaired_child_requires_source(child: &Session) -> bool {
             .metadata
             .contains_key("runtime.reconciled_activation_fence"),
     }
+}
+
+fn queued_child_launch_ended_before_run(child: &Session) -> bool {
+    // Closing an unstarted generation preserves the predecessor's Host run
+    // and seal. Its durable launch tombstone proves only this launch's status.
+    child.kind == SessionKind::Child
+        && matches!(
+            child.last_run_status().as_deref(),
+            Some("cancelled" | "error" | "skipped")
+        )
+        && child
+            .runtime_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.child_cancelled_generation)
+            == Some(child.child_launch_generation())
+        && (child.host_run_id().is_none() || !child.host_run_matches_launch())
+}
+
+fn child_requires_completion_source(child: &Session) -> bool {
+    repaired_child_requires_source(child)
+        || (ChildCompletionSource::has_source_record(child)
+            && !queued_child_launch_ended_before_run(child))
+}
+
+fn current_child_wait_source(child: &Session) -> Option<ChildCompletionSource> {
+    if queued_child_launch_ended_before_run(child) {
+        return None;
+    }
+    ChildCompletionSource::from_committed_session(child)
+}
+
+fn waited_child_matches_parent(child: &Session, parent: &Session) -> bool {
+    completion_child_is_owned(&parent.id, child.parent_session_id.as_deref())
+        && child.created_at >= parent.created_at
+        && child
+            .parent_created_at
+            .is_none_or(|birth| birth == parent.created_at)
 }
 
 #[cfg(test)]
@@ -914,6 +960,27 @@ pub type ReservedRootExecutionAdapter = Arc<
         + Sync,
 >;
 
+/// Capture the Host's execution surface for one reserved Root shell continuation.
+pub struct RootShellResume {
+    pub agent: Arc<Agent>,
+    pub tools: Arc<dyn ToolExecutor>,
+    pub provider: Result<crate::model_config_helper::ResolvedPrimaryModel, String>,
+    pub gold_config: Option<crate::runtime::config::GoldConfig>,
+    pub bash_resume_hook: Arc<dyn BashResumeHook>,
+    pub on_complete: SessionCompletionHook,
+    pub on_history_committed: crate::execution::agent_spawn::SessionHistoryCommittedHook,
+}
+
+pub type RootShellResumeResolver = Arc<
+    dyn for<'a> Fn(
+            &'a Session,
+            &'a str,
+        )
+            -> futures::future::BoxFuture<'a, std::io::Result<Option<RootShellResume>>>
+        + Send
+        + Sync,
+>;
+
 /// The CLI owns this binding while its original invocation is active.
 pub struct HeadlessRunDeadlineBinding {
     session_id: String,
@@ -939,6 +1006,7 @@ pub struct ChildCompletionCoordinator {
     ticket_draft_publisher:
         Option<Weak<dyn super::child_session::ticket_creator::TicketDraftPublisher>>,
     reserved_root_adapter: Arc<StdRwLock<Option<ReservedRootExecutionAdapter>>>,
+    root_shell_resume_resolver: Arc<OnceLock<RootShellResumeResolver>>,
     /// Late-bound guardian reviewer spawner, set post-construction by the server
     /// (mirrors `root_tools`). Re-injected into resumed runs so a guardian's
     /// reject→fix verdict can be re-reviewed across the suspend/resume boundary.
@@ -995,6 +1063,7 @@ impl ChildCompletionCoordinator {
             root_tools: Arc::new(RwLock::new(None)),
             ticket_draft_publisher: None,
             reserved_root_adapter: Arc::new(StdRwLock::new(None)),
+            root_shell_resume_resolver: Arc::default(),
             guardian_spawner: Arc::new(RwLock::new(None)),
             spawn_scheduler: Arc::new(RwLock::new(Weak::new())),
             headless_run_deadline: Arc::new(parking_lot::Mutex::new(Weak::new())),
@@ -1032,6 +1101,10 @@ impl ChildCompletionCoordinator {
 
     /// Register a host producer at the existing genuine reserved Root seam.
     /// This is optional; independent workers and embeddings retain None.
+    pub fn set_root_shell_resume_resolver(&self, resolver: RootShellResumeResolver) {
+        assert!(self.root_shell_resume_resolver.set(resolver).is_ok());
+    }
+
     pub fn set_reserved_root_execution_adapter(&self, adapter: ReservedRootExecutionAdapter) {
         *self
             .reserved_root_adapter
@@ -1664,7 +1737,8 @@ impl ChildCompletionCoordinator {
         let _per_parent_guard = per_parent.lock().await;
 
         let recovering_released_wait = released_replay.is_some();
-        let (parent, should_resume, messenger, child_admission, child_admissions) = loop {
+        let mut unavailable_siblings = HashSet::new();
+        let (parent, should_resume, messenger, child_admission, child_admissions) = 'check_wait: loop {
             let Some(mut parent) = self.load_session(&completion.parent_session_id).await else {
                 tracing::warn!(
                     parent_session_id = %completion.parent_session_id,
@@ -1673,6 +1747,12 @@ impl ChildCompletionCoordinator {
                 );
                 return;
             };
+            // Local Chat consumes the canonical Child result through its own
+            // turn journal. The lineage-only Root must not receive an Inbox
+            // outcome or start a second, Actor-owned parent turn.
+            if is_local_chat_delegation_parent(&parent) {
+                return;
+            }
 
             let expected_parent = parent.clone();
 
@@ -1731,7 +1811,7 @@ impl ChildCompletionCoordinator {
                     completed_child_ids.push(completion.child_session_id.clone());
                 }
                 for id in &wait.child_session_ids {
-                    if id == &completion.child_session_id {
+                    if id == &completion.child_session_id || unavailable_siblings.contains(id) {
                         continue;
                     }
                     // A later observation replaces an earlier one for a repeated ID.
@@ -1741,13 +1821,17 @@ impl ChildCompletionCoordinator {
                         .load_child_wait_session(&parent, id, false)
                         .await
                     {
-                        if completion_child_is_owned(&parent.id, child.parent_session_id.as_deref())
+                        if waited_child_matches_parent(&child, &parent)
                             && child
                                 .last_run_status()
                                 .as_deref()
                                 .is_some_and(is_terminal_child_status)
+                            && UnconfirmedChildStop::observe(&parent, &child).is_none()
                         {
-                            if repaired_child_requires_source(&child) {
+                            if repaired_child_requires_source(&child)
+                                || (self.agent.session_messenger().is_none()
+                                    && child_requires_completion_source(&child))
+                            {
                                 let confirmed = self
                                     .storage
                                     .load_child_wait_session(&parent, id, true)
@@ -1755,7 +1839,7 @@ impl ChildCompletionCoordinator {
                                     .ok()
                                     .flatten();
                                 if !confirmed.as_ref().is_some_and(|full| {
-                                    ChildCompletionSource::from_committed_session(full)
+                                    current_child_wait_source(full)
                                         .is_some_and(|source| source.matches_parent(full, &parent))
                                 }) {
                                     continue;
@@ -1808,6 +1892,12 @@ impl ChildCompletionCoordinator {
                     child.parent_session_id.as_deref(),
                 )
             });
+            if reported_control
+                .as_ref()
+                .is_some_and(|child| UnconfirmedChildStop::observe(&parent, child).is_some())
+            {
+                return;
+            }
             if completion.source.is_none()
                 && reported_control
                     .as_ref()
@@ -1844,12 +1934,33 @@ impl ChildCompletionCoordinator {
                 None
             };
 
-            if completion.source.is_none()
-                && loaded_child
-                    .as_ref()
-                    .is_some_and(repaired_child_requires_source)
+            if loaded_child
+                .as_ref()
+                .is_some_and(|child| UnconfirmedChildStop::observe(&parent, child).is_some())
             {
-                tracing::warn!(child_session_id = %completion.child_session_id, "repaired Child has no parent completion source; leaving wait armed");
+                return;
+            }
+
+            if completion.source.is_none()
+                && loaded_child.as_ref().is_some_and(|child| {
+                    if repaired_child_requires_source(child) {
+                        return true;
+                    }
+                    if queued_child_launch_ended_before_run(child) {
+                        return !waited_child_matches_parent(child, &parent)
+                            || child.last_run_status().as_deref()
+                                != Some(completion.status.as_str())
+                            || child.last_run_error() != completion.error;
+                    }
+                    ChildCompletionSource::has_source_record(child)
+                        && !ChildCompletionSource::from_committed_session(child).is_some_and(
+                            |source| {
+                                source.matches_completion(&completion)
+                                    && source.matches_parent(child, &parent)
+                            },
+                        )
+                })
+            {
                 return;
             }
 
@@ -1859,7 +1970,7 @@ impl ChildCompletionCoordinator {
             if let Some(source) = completion.source.as_ref() {
                 if loaded_child
                     .as_ref()
-                    .and_then(ChildCompletionSource::from_committed_session)
+                    .and_then(current_child_wait_source)
                     .as_ref()
                     != Some(source)
                     || !source.matches_completion(&completion)
@@ -2086,6 +2197,168 @@ impl ChildCompletionCoordinator {
             if recovering_released_wait && messenger.is_none() {
                 return;
             }
+            let mut sibling_envelopes = Vec::new();
+            // A waited sibling can commit its terminal state before its
+            // completion callback acquires this parent lock. Clearing an already
+            // satisfied wait after staging only the current callback would drop
+            // every later callback at the no-wait guard above. Stage those exact
+            // waited-for terminal siblings first, using the same wait identity and
+            // Inbox protocol. Any/FirstError still do not wait for running siblings.
+            if should_resume {
+                if let (Some(wait), Some(_)) = (active_wait.as_ref(), messenger.as_ref()) {
+                    let parent_run_id = if let Some(router) = self.agent.activation_router() {
+                        router
+                            .child_completion_successor_run(
+                                &completion.parent_session_id,
+                                true,
+                                None,
+                            )
+                            .await
+                    } else {
+                        None
+                    };
+                    for child_id in &wait.child_session_ids {
+                        if child_id == &completion.child_session_id
+                            || !completed_child_ids.contains(child_id)
+                        {
+                            continue;
+                        }
+                        // Recheck the child's durable lineage before loading its transcript.
+                        let owned = match self
+                            .storage
+                            .load_child_wait_session(&parent, child_id, false)
+                            .await
+                        {
+                            Ok(Some(child)) => waited_child_matches_parent(&child, &parent),
+                            _ => false,
+                        };
+                        let sibling = if owned {
+                            self.storage
+                                .load_child_wait_session(&parent, child_id, true)
+                                .await
+                        } else {
+                            unavailable_siblings.insert(child_id.clone());
+                            continue 'check_wait;
+                        };
+                        let sibling = match sibling {
+                            Ok(Some(child))
+                                if waited_child_matches_parent(&child, &parent)
+                                    && child
+                                        .last_run_status()
+                                        .as_deref()
+                                        .is_some_and(is_terminal_child_status) =>
+                            {
+                                child
+                            }
+                            _ => {
+                                unavailable_siblings.insert(child_id.clone());
+                                continue 'check_wait;
+                            }
+                        };
+                        let source = current_child_wait_source(&sibling);
+                        if UnconfirmedChildStop::observe(&parent, &sibling).is_some()
+                            || (child_requires_completion_source(&sibling) && source.is_none())
+                        {
+                            unavailable_siblings.insert(child_id.clone());
+                            continue 'check_wait;
+                        }
+                        let sibling_completion = ChildCompletion {
+                            parent_session_id: completion.parent_session_id.clone(),
+                            child_session_id: child_id.clone(),
+                            status: sibling.last_run_status().expect("terminal status checked"),
+                            error: sibling.last_run_error(),
+                            completed_at: sibling.updated_at,
+                            source,
+                        };
+                        if sibling_completion
+                            .source
+                            .as_ref()
+                            .is_some_and(|source| !source.matches_parent(&sibling, &parent))
+                        {
+                            unavailable_siblings.insert(child_id.clone());
+                            continue 'check_wait;
+                        }
+                        let result = sibling_completion
+                            .source
+                            .as_ref()
+                            .and_then(|source| source.result(&sibling, &parent));
+                        let mut typed_result = match self
+                            .project_child_completion(&sibling_completion, &sibling, &parent)
+                            .await
+                        {
+                            Ok(projection) => projection,
+                            Err(error) => {
+                                tracing::warn!(%error, %child_id,
+                                    "Sibling result publication failed; leaving wait armed");
+                                return;
+                            }
+                        };
+                        let mut presentation = if let Some(projection) = typed_result.as_ref() {
+                            typed_child_resume_message(
+                                &sibling_completion,
+                                remaining_children,
+                                projection,
+                            )
+                        } else {
+                            runtime_resume_message(
+                                &sibling_completion,
+                                remaining_children,
+                                result.as_deref(),
+                            )
+                        };
+                        let mut envelope = child_completion_envelope(
+                            &sibling_completion,
+                            wait.registered_at,
+                            result.clone(),
+                            &presentation,
+                        );
+                        if let Some(run_id) = parent_run_id.as_ref() {
+                            envelope.correlation_id =
+                                Some(format!("child_completion_after_run:{run_id}"));
+                        }
+                        if let Some(projection) = typed_result.as_mut() {
+                            if !bound_typed_child_delivery(
+                                &mut envelope,
+                                &mut presentation,
+                                projection,
+                                &sibling_completion,
+                                remaining_children,
+                            ) {
+                                tracing::warn!(%child_id, "typed terminal sibling wrapper exceeds budget; leaving wait armed");
+                                return;
+                            }
+                        }
+                        let previous_delivery = match self
+                            .legacy_child_delivery(&parent, &sibling_completion)
+                            .await
+                        {
+                            Ok(delivery) => delivery,
+                            Err(error) => {
+                                tracing::warn!(%child_id, %error,
+                                    "cannot verify historical sibling delivery; leaving wait armed");
+                                return;
+                            }
+                        };
+                        if let Some((previous, _)) = previous_delivery {
+                            envelope = previous;
+                        } else if let Err(error) = self
+                            .reuse_legacy_child_delivery(
+                                &mut envelope,
+                                &sibling_completion,
+                                Some(wait),
+                                result.as_deref(),
+                            )
+                            .await
+                        {
+                            tracing::warn!(%child_id, %error,
+                                "cannot verify existing sibling delivery; leaving wait armed");
+                            return;
+                        }
+                        sibling_envelopes.push((child_id.clone(), envelope));
+                    }
+                }
+            }
+
             let mut child_admission = if let Some(messenger) = messenger.as_ref() {
                 let mut envelope = child_completion_envelope(
                     &completion,
@@ -2208,193 +2481,33 @@ impl ChildCompletionCoordinator {
 
             let mut child_admissions = child_admission.iter().cloned().collect::<Vec<_>>();
 
-            // A waited sibling can commit its terminal state before its
-            // completion callback acquires this parent lock. Clearing an already
-            // satisfied wait after staging only the current callback would drop
-            // every later callback at the no-wait guard above. Stage those exact
-            // waited-for terminal siblings first, using the same wait identity and
-            // Inbox protocol. Any/FirstError still do not wait for running siblings.
-            if should_resume {
-                if let (Some(wait), Some(messenger)) = (active_wait.as_ref(), messenger.as_ref()) {
-                    let parent_run_id = if let Some(router) = self.agent.activation_router() {
-                        router
-                            .child_completion_successor_run(
-                                &completion.parent_session_id,
-                                true,
-                                None,
-                            )
-                            .await
-                    } else {
-                        None
-                    };
-                    for child_id in &wait.child_session_ids {
-                        if child_id == &completion.child_session_id
-                            || !completed_child_ids.contains(child_id)
-                        {
-                            continue;
-                        }
-                        // Recheck the child's durable lineage before loading its transcript.
-                        let owned = match self
-                            .storage
-                            .load_child_wait_session(&parent, child_id, false)
-                            .await
-                        {
-                            Ok(Some(child)) => completion_child_is_owned(
-                                &completion.parent_session_id,
-                                child.parent_session_id.as_deref(),
-                            ),
-                            _ => false,
-                        };
-                        let sibling = if owned {
-                            self.storage
-                                .load_child_wait_session(&parent, child_id, true)
+            if let Some(messenger) = messenger.as_ref() {
+                for (child_id, envelope) in sibling_envelopes {
+                    match messenger.admit(envelope).await {
+                        Ok(admission) => {
+                            if let Err(error) = messenger
+                                .prepare_message_activation(
+                                    &admission,
+                                    SessionActivationPolicy::RespectSpecificWait,
+                                )
                                 .await
-                        } else {
-                            tracing::warn!(%child_id, "terminal sibling ownership unavailable; leaving parent wait armed");
-                            return;
-                        };
-                        let sibling = match sibling {
-                            Ok(Some(child))
-                                if completion_child_is_owned(
-                                    &completion.parent_session_id,
-                                    child.parent_session_id.as_deref(),
-                                ) && child
-                                    .last_run_status()
-                                    .as_deref()
-                                    .is_some_and(is_terminal_child_status) =>
                             {
-                                child
-                            }
-                            _ => {
-                                tracing::warn!(%child_id, "terminal sibling snapshot unavailable; leaving parent wait armed");
-                                return;
-                            }
-                        };
-                        if (ChildCompletionSource::has_source_record(&sibling)
-                            || repaired_child_requires_source(&sibling))
-                            && ChildCompletionSource::from_committed_session(&sibling).is_none()
-                        {
-                            tracing::warn!(%child_id, "terminal sibling source is invalid; leaving wait armed");
-                            return;
-                        }
-                        let sibling_completion = ChildCompletion {
-                            parent_session_id: completion.parent_session_id.clone(),
-                            child_session_id: child_id.clone(),
-                            status: sibling.last_run_status().expect("terminal status checked"),
-                            error: sibling.last_run_error(),
-                            completed_at: sibling.updated_at,
-                            source: ChildCompletionSource::from_committed_session(&sibling),
-                        };
-                        if sibling_completion
-                            .source
-                            .as_ref()
-                            .is_some_and(|source| !source.matches_parent(&sibling, &parent))
-                        {
-                            tracing::warn!(%child_id, "terminal sibling parent context is stale; leaving wait armed");
-                            return;
-                        }
-                        let result = sibling_completion
-                            .source
-                            .as_ref()
-                            .and_then(|source| source.result(&sibling, &parent));
-                        let mut typed_result = match self
-                            .project_child_completion(&sibling_completion, &sibling, &parent)
-                            .await
-                        {
-                            Ok(projection) => projection,
-                            Err(error) => {
-                                tracing::warn!(%error, %child_id,
-                                    "Sibling result publication failed; leaving wait armed");
-                                return;
-                            }
-                        };
-                        let mut presentation = if let Some(projection) = typed_result.as_ref() {
-                            typed_child_resume_message(
-                                &sibling_completion,
-                                remaining_children,
-                                projection,
-                            )
-                        } else {
-                            runtime_resume_message(
-                                &sibling_completion,
-                                remaining_children,
-                                result.as_deref(),
-                            )
-                        };
-                        let mut envelope = child_completion_envelope(
-                            &sibling_completion,
-                            wait.registered_at,
-                            result.clone(),
-                            &presentation,
-                        );
-                        if let Some(run_id) = parent_run_id.as_ref() {
-                            envelope.correlation_id =
-                                Some(format!("child_completion_after_run:{run_id}"));
-                        }
-                        if let Some(projection) = typed_result.as_mut() {
-                            if !bound_typed_child_delivery(
-                                &mut envelope,
-                                &mut presentation,
-                                projection,
-                                &sibling_completion,
-                                remaining_children,
-                            ) {
-                                tracing::warn!(%child_id, "typed terminal sibling wrapper exceeds budget; leaving wait armed");
-                                return;
-                            }
-                        }
-                        let previous_delivery = match self
-                            .legacy_child_delivery(&parent, &sibling_completion)
-                            .await
-                        {
-                            Ok(delivery) => delivery,
-                            Err(error) => {
                                 tracing::warn!(%child_id, %error,
-                                    "cannot verify historical sibling delivery; leaving wait armed");
-                                return;
-                            }
-                        };
-                        if let Some((previous, _)) = previous_delivery {
-                            envelope = previous;
-                        } else if let Err(error) = self
-                            .reuse_legacy_child_delivery(
-                                &mut envelope,
-                                &sibling_completion,
-                                Some(wait),
-                                result.as_deref(),
-                            )
-                            .await
-                        {
-                            tracing::warn!(%child_id, %error,
-                                "cannot verify existing sibling delivery; leaving wait armed");
-                            return;
-                        }
-                        match messenger.admit(envelope).await {
-                            Ok(admission) => {
-                                if let Err(error) = messenger
-                                    .prepare_message_activation(
-                                        &admission,
-                                        SessionActivationPolicy::RespectSpecificWait,
-                                    )
-                                    .await
-                                {
-                                    tracing::warn!(%child_id, %error,
                                         "terminal sibling notification permission failed; leaving wait armed");
-                                    return;
-                                }
-                                child_admissions.push(admission.clone());
-                                // Keep every permission separately, while one
-                                // request coalesces the batch's activation.
-                                if child_admission.as_ref().is_none_or(|current| {
-                                    admission.delivery.generation > current.delivery.generation
-                                }) {
-                                    child_admission = Some(admission);
-                                }
-                            }
-                            Err(error) => {
-                                tracing::warn!(%child_id, %error, "terminal sibling admission failed; leaving parent wait armed");
                                 return;
                             }
+                            child_admissions.push(admission.clone());
+                            // Keep every permission separately, while one
+                            // request coalesces the batch's activation.
+                            if child_admission.as_ref().is_none_or(|current| {
+                                admission.delivery.generation > current.delivery.generation
+                            }) {
+                                child_admission = Some(admission);
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(%child_id, %error, "terminal sibling admission failed; leaving parent wait armed");
+                            return;
                         }
                     }
                 }
@@ -2728,6 +2841,33 @@ impl ChildCompletionCoordinator {
             )
         });
 
+        let notice = startup_message.as_ref().or_else(|| session.messages.last());
+        let shell_resume = if session.kind == SessionKind::Root
+            && from_config
+            && paced_loop_turn.is_none()
+            && execution_reservation.root_actor_writer().is_some()
+            && notice.is_some_and(|message| {
+                bamboo_domain::session::is_system_resume_message(message)
+                    && message.metadata.as_ref().is_some_and(|metadata| {
+                        metadata[RUNTIME_RESUME_MESSAGE_KIND_KEY] == BASH_COMPLETION_RESUME_KIND
+                    })
+            }) {
+            if let Some(resolve) = self.root_shell_resume_resolver.get() {
+                match resolve(&session, execution_reservation.run_id()).await {
+                    Ok(resume) => resume,
+                    Err(error) => {
+                        tracing::warn!(%session_id, %error, "reserved Root shell resume rejected");
+                        execution_reservation.abandon().await;
+                        return;
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let Some(root_tools) = self.root_tools.read().await.clone() else {
             tracing::error!(%session_id, "cannot resume parent after child completion: root tool surface is not initialized");
             return;
@@ -2738,7 +2878,9 @@ impl ChildCompletionCoordinator {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let (agent, root_tools) = if let Some(adapter) = adapter {
+        let (agent, root_tools) = if let Some(resume) = shell_resume.as_ref() {
+            (resume.agent.clone(), resume.tools.clone())
+        } else if let Some(adapter) = adapter {
             // A registered Root producer freezes its finite Source here.
             // Resolve the existing execution context first, while the exact
             // Actor reservation is held. Otherwise an initially unassigned
@@ -2776,83 +2918,118 @@ impl ChildCompletionCoordinator {
 
         let config_snapshot = self.config.read().await.clone();
         let model = session.model.clone();
-        let session_model_ref = session_effective_model_ref(&session);
-        let requested_provider = session_model_ref
-            .as_ref()
-            .map(|model_ref| model_ref.provider.as_str())
-            .unwrap_or(config.provider_name.as_str());
-        let resolved_provider_name = match resolve_provider_routing_key(
-            &config_snapshot,
-            requested_provider,
-            &self.provider_registry,
-        ) {
-            Ok(provider) => provider,
-            Err(error) => {
-                tracing::error!(
-                    session_id = %session_id,
-                    provider = requested_provider,
-                    %error,
-                    "child-completion resume provider is unavailable; refusing to fall back"
-                );
-                execution_reservation.abandon().await;
-                return;
-            }
-        };
-        let (selected_provider, managed_origin) = if let Some(mut model_ref) = session_model_ref {
-            model_ref.provider = resolved_provider_name.clone();
-            persist_model_ref(&mut session, &model_ref);
-            match self.provider_router.route_with_origin(&model_ref) {
-                Ok(selection) => selection,
-                Err(error) => {
-                    tracing::error!(
-                        session_id = %session_id,
-                        provider = %model_ref.provider,
-                        model = %model_ref.model,
-                        %error,
-                        "child-completion resume provider routing failed closed"
-                    );
-                    execution_reservation.abandon().await;
-                    return;
+        let (resolved_provider_name, selected_provider, managed_origin) = if let Some(resume) =
+            shell_resume.as_ref()
+        {
+            match resume.provider.as_ref() {
+                Ok(provider) => (
+                    provider.target.provider.clone(),
+                    Some(provider.provider.clone()),
+                    provider.managed_origin.clone(),
+                ),
+                Err(reason) => {
+                    if let Err(error) = execution_reservation.reject_startup(
+                        bamboo_agent_core::AgentError::LLMNonRetryable(reason.clone()),
+                    ) {
+                        tracing::warn!(%session_id, %error, "native Schedule startup rejection lost its Root Actor");
+                        execution_reservation.abandon().await;
+                        return;
+                    }
+                    let provider_name = session_effective_model_ref(&session)
+                        .map(|target| target.provider)
+                        .unwrap_or_else(|| config.provider_name.clone());
+                    (provider_name, None, None)
                 }
             }
         } else {
-            match self
-                .provider_registry
-                .get_with_origin(&resolved_provider_name)
-            {
-                Some(selection) => selection,
-                None => {
+            let session_model_ref = session_effective_model_ref(&session);
+            let requested_provider = session_model_ref
+                .as_ref()
+                .map(|model_ref| model_ref.provider.as_str())
+                .unwrap_or(config.provider_name.as_str());
+            let resolved_provider_name = match resolve_provider_routing_key(
+                &config_snapshot,
+                requested_provider,
+                &self.provider_registry,
+            ) {
+                Ok(provider) => provider,
+                Err(error) => {
                     tracing::error!(
                         session_id = %session_id,
-                        provider = %resolved_provider_name,
-                        "child-completion resume provider disappeared after resolution; refusing to fall back"
+                        provider = requested_provider,
+                        %error,
+                        "child-completion resume provider is unavailable; refusing to fall back"
                     );
                     execution_reservation.abandon().await;
                     return;
                 }
-            }
+            };
+            let (selected_provider, managed_origin) = if let Some(mut model_ref) = session_model_ref
+            {
+                model_ref.provider = resolved_provider_name.clone();
+                persist_model_ref(&mut session, &model_ref);
+                match self.provider_router.route_with_origin(&model_ref) {
+                    Ok(selection) => selection,
+                    Err(error) => {
+                        tracing::error!(
+                            session_id = %session_id,
+                            provider = %model_ref.provider,
+                            model = %model_ref.model,
+                            %error,
+                            "child-completion resume provider routing failed closed"
+                        );
+                        execution_reservation.abandon().await;
+                        return;
+                    }
+                }
+            } else {
+                match self
+                    .provider_registry
+                    .get_with_origin(&resolved_provider_name)
+                {
+                    Some(selection) => selection,
+                    None => {
+                        tracing::error!(
+                            session_id = %session_id,
+                            provider = %resolved_provider_name,
+                            "child-completion resume provider disappeared after resolution; refusing to fall back"
+                        );
+                        execution_reservation.abandon().await;
+                        return;
+                    }
+                }
+            };
+            (
+                resolved_provider_name,
+                Some(selected_provider),
+                managed_origin,
+            )
         };
-        let legacy_vision_provider_source =
+        let legacy_vision_provider_source = selected_provider.as_ref().and_then(|provider| {
             bamboo_llm::provider_registry::LegacyVisionProviderSource::capture(
                 &config_snapshot,
                 &resolved_provider_name,
-                selected_provider.clone(),
+                provider.clone(),
                 managed_origin.clone(),
             )
             .ok()
-            .map(Arc::new);
-        let agent = match make_child_resume_gold_resolver(
-            self.config.clone(),
-            resolved_provider_name.clone(),
-            selected_provider.clone(),
-            managed_origin,
-        ) {
-            Some(resolver) => Arc::new(
-                agent.with_child_resume_gold_target_resolver(selected_provider.clone(), resolver),
-            ),
+            .map(Arc::new)
+        });
+        let agent = match selected_provider.as_ref().and_then(|provider| {
+            make_child_resume_gold_resolver(
+                self.config.clone(),
+                resolved_provider_name.clone(),
+                provider.clone(),
+                managed_origin,
+            )
+            .map(|resolver| (provider, resolver))
+        }) {
+            Some((provider, resolver)) => {
+                Arc::new(agent.with_child_resume_gold_target_resolver(provider.clone(), resolver))
+            }
             None => agent,
         };
-        let agent = if from_config {
+        let agent = if from_config && shell_resume.is_none() {
             Arc::new(agent.with_config_derived_image_fallback())
         } else {
             agent
@@ -2876,14 +3053,19 @@ impl ChildCompletionCoordinator {
             .get("reasoning_effort_source")
             .cloned()
             .unwrap_or_default();
-        let gold_config = resolve_gold_config(
-            &config_snapshot,
-            session
-                .metadata
-                .get(GOLD_CONFIG_METADATA_KEY)
-                .map(String::as_str),
-        )
-        .or(config.gold_config.clone());
+        let gold_config = shell_resume.as_ref().map_or_else(
+            || {
+                resolve_gold_config(
+                    &config_snapshot,
+                    session
+                        .metadata
+                        .get(GOLD_CONFIG_METADATA_KEY)
+                        .map(String::as_str),
+                )
+                .or(config.gold_config.clone())
+            },
+            |resume| resume.gold_config.clone(),
+        );
 
         let (mpsc_tx, _forwarder, mut history_commit_barrier) =
             crate::execution::create_event_forwarder_with_root_actor(
@@ -2894,7 +3076,8 @@ impl ChildCompletionCoordinator {
                 self.account_feed_inbox.clone(),
                 root_publication,
             );
-        let title_context = if session.kind == SessionKind::Root
+        let title_context = if shell_resume.is_none()
+            && session.kind == SessionKind::Root
             && session.authority_identity.is_ordinary()
             && !session.title_generated
             && !crate::ticket_runtime::is_managed_work_root(&session)
@@ -2956,13 +3139,13 @@ impl ChildCompletionCoordinator {
 
         consume_pending_clarification_resume(&mut session);
         execution_reservation.set_run_deadline(self.headless_run_deadline_for(&session_id));
-        let execution = SessionExecutionArgs {
+        let mut execution = SessionExecutionArgs {
             agent,
             session_id,
             session,
             execution_reservation,
             tools_override: Some(root_tools),
-            provider_override: Some(selected_provider),
+            provider_override: selected_provider,
             model_roster,
             reasoning_effort,
             reasoning_effort_source,
@@ -3002,6 +3185,25 @@ impl ChildCompletionCoordinator {
             // in turn (issue #546).
             child_completion_handler: Some(Arc::new(self.clone())),
         };
+        if let Some(resume) = shell_resume {
+            execution.bash_resume_hook = Some(resume.bash_resume_hook);
+            execution.bash_completion_sink = None;
+            execution.disabled_tools = None;
+            execution.disabled_skill_ids = None;
+            execution.image_fallback = None;
+            execution.guardian_config = None;
+            execution.guardian_spawner = None;
+            execution.child_completion_handler = None;
+            execution.on_complete = Some(resume.on_complete);
+            if let Err(error) = execution
+                .execution_reservation
+                .set_history_committed_hook(resume.on_history_committed)
+            {
+                tracing::warn!(session_id = %execution.session_id, %error, "native Schedule finalization lost its Root Actor");
+                execution.execution_reservation.abandon().await;
+                return;
+            }
+        }
         spawn_session_execution_with_title_generation(
             execution,
             None,
@@ -3041,6 +3243,9 @@ impl ChildCompletionCoordinator {
         target_session_id: &str,
         runtime_startup: Option<bamboo_domain::SessionRuntimeStartup>,
     ) -> Result<SessionActivationReserveOutcome, bamboo_domain::SessionActivationError> {
+        // Keep the Child launch path alive across Inbox I/O and the session
+        // writer lock. A standalone Root can still activate without it.
+        let child_scheduler = self.spawn_scheduler.read().await.upgrade();
         let Some(inbox) = self.agent.session_inbox() else {
             return Err(bamboo_domain::SessionActivationError::Internal(
                 "agent runtime has no SessionInbox".to_string(),
@@ -3073,6 +3278,7 @@ impl ChildCompletionCoordinator {
             runtime_startup
                 .as_ref()
                 .map(|startup| startup.target_created_at),
+            child_scheduler.is_some(),
         )
         .await
         .map_err(|error| {
@@ -3134,7 +3340,7 @@ impl ChildCompletionCoordinator {
                 ))
             }
             SessionKind::Child => {
-                let scheduler = self.spawn_scheduler.read().await.upgrade().ok_or_else(|| {
+                let scheduler = child_scheduler.ok_or_else(|| {
                     bamboo_domain::SessionActivationError::Internal(
                         "child spawn scheduler is not initialized".to_string(),
                     )
@@ -4212,6 +4418,7 @@ impl ChildCompletionCoordinator {
         let coordinator = self.clone();
         tokio::spawn(async move {
             let info = job.completion().await;
+            let terminal_output = job.terminal_output().await;
             let stop_confirmed = job.stop_confirmed().await;
             drop(job);
             coordinator
@@ -4220,6 +4427,7 @@ impl ChildCompletionCoordinator {
                     ShellCompletionKind::Exec,
                     Some(session_created_at),
                     expected_wait_owner,
+                    terminal_output,
                     stop_confirmed,
                 )
                 .await;
@@ -4331,13 +4539,14 @@ fn bash_completion_injection_body(info: &BashCompletionInfo) -> String {
 }
 
 fn bash_completion_envelope(info: &BashCompletionInfo) -> bamboo_domain::SessionMessageEnvelope {
-    shell_completion_envelope(info, ShellCompletionKind::Bash, None)
+    shell_completion_envelope(info, ShellCompletionKind::Bash, None, None)
 }
 
 fn shell_completion_envelope(
     info: &BashCompletionInfo,
     kind: ShellCompletionKind,
     wait_owner: Option<&BackgroundExecWaitOwner>,
+    output_preview: Option<&BackgroundExecOutputPreview>,
 ) -> bamboo_domain::SessionMessageEnvelope {
     let provider_message = match kind {
         ShellCompletionKind::Exec => exec_completion_message(info),
@@ -4373,6 +4582,9 @@ fn shell_completion_envelope(
     };
     if let Some(owner) = wait_owner {
         data["wait_owner"] = serde_json::json!(owner);
+    }
+    if let Some(preview) = output_preview {
+        data["output_preview"] = serde_json::json!(preview);
     }
     // The id covers the immutable completion snapshot. An exact delivery retry
     // (whose transport timestamp may differ) is idempotent; a changed status,
@@ -4473,7 +4685,7 @@ impl ChildCompletionCoordinator {
         kind: ShellCompletionKind,
         expected_birth: Option<chrono::DateTime<Utc>>,
     ) {
-        self.deliver_shell_completion_with_proof(info, kind, expected_birth, None, false)
+        self.deliver_shell_completion_with_proof(info, kind, expected_birth, None, None, false)
             .await;
     }
 
@@ -4483,6 +4695,7 @@ impl ChildCompletionCoordinator {
         kind: ShellCompletionKind,
         expected_birth: Option<chrono::DateTime<Utc>>,
         expected_wait_owner: Option<BackgroundExecWaitOwner>,
+        terminal_output: Option<BackgroundExecTerminalOutput>,
         stop_confirmed: bool,
     ) {
         // A background shell completes outside the originating tool call, so
@@ -4531,7 +4744,11 @@ impl ChildCompletionCoordinator {
         if kind == ShellCompletionKind::Exec && has_background_exec_stop(&session, &info.bash_id) {
             if stop_confirmed {
                 if let Err(error) = self
-                    .finish_background_exec_stop_from_monitor(&session, &info.bash_id)
+                    .finish_background_exec_stop_from_monitor(
+                        &session,
+                        &info.bash_id,
+                        terminal_output,
+                    )
                     .await
                 {
                     tracing::warn!(session_id = %session.id, %error, "background exec stop confirmation could not be saved");
@@ -4587,7 +4804,12 @@ impl ChildCompletionCoordinator {
             Some(messenger) => match if kind == ShellCompletionKind::Exec {
                 messenger
                     .admit_runtime_for_target(
-                        shell_completion_envelope(&info, kind, wait_owner.as_ref()),
+                        shell_completion_envelope(
+                            &info,
+                            kind,
+                            wait_owner.as_ref(),
+                            terminal_output.as_ref().map(|output| &output.preview),
+                        ),
                         expected_birth.unwrap_or(session.created_at),
                     )
                     .await
@@ -4906,6 +5128,109 @@ struct ChildReplayRetry {
     retry_at: tokio::time::Instant,
 }
 
+/// The native backend has recorded that it could not confirm this exact
+/// execution's stop. A notice of that observation carries no Child outcome.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+struct UnconfirmedChildStop {
+    child_id: String,
+    child_birth: DateTime<Utc>,
+    launch_generation: u64,
+    run_id: String,
+    observed_at: DateTime<Utc>,
+}
+
+impl UnconfirmedChildStop {
+    fn observe(parent: &Session, child: &Session) -> Option<Self> {
+        let metadata = &child.metadata;
+        let root_id = if parent.kind == SessionKind::Root {
+            &parent.id
+        } else {
+            &parent.root_session_id
+        };
+        if metadata.get("runtime.local_task.state").map(String::as_str) != Some("stop_unconfirmed")
+            || metadata
+                .get("runtime.local_task.reason")
+                .map(String::as_str)
+                != Some("execution_stop_unconfirmed")
+            || metadata.contains_key("runtime.local_task.instance")
+            || !child.authority_identity.is_ordinary()
+            || !waited_child_matches_parent(child, parent)
+            || child.kind != SessionKind::Child
+            || child.root_session_id != *root_id
+            || !child.host_run_matches_launch()
+        {
+            return None;
+        }
+        let run_id = child.host_run_id().filter(|id| !id.is_empty())?;
+        let birth =
+            DateTime::parse_from_rfc3339(metadata.get("runtime.local_task.child_birth")?).ok()?;
+        let observed_at =
+            DateTime::parse_from_rfc3339(metadata.get("runtime.local_task.observed_at")?)
+                .ok()?
+                .with_timezone(&Utc);
+        if birth != child.created_at
+            || observed_at < child.created_at
+            || metadata
+                .get("runtime.local_task.run_id")
+                .map(String::as_str)
+                != Some(run_id)
+        {
+            return None;
+        }
+        Some(Self {
+            child_id: child.id.clone(),
+            child_birth: child.created_at,
+            launch_generation: child.child_launch_generation(),
+            run_id: run_id.into(),
+            observed_at,
+        })
+    }
+
+    fn notice(
+        &self,
+        parent: &Session,
+        wait: &WaitingForChildrenState,
+    ) -> Result<SessionMessageEnvelope, bamboo_domain::ConversationGenerationError> {
+        let created_at = self.observed_at.max(wait.registered_at);
+        let message = child_wait_watchdog_resume_message(format!(
+            "The Host could not confirm that child {} stopped at {}. Its outcome was unknown at that point. Check the child's current status before starting a replacement.",
+            self.child_id,
+            self.observed_at.to_rfc3339(),
+        ));
+        let id = SessionMessageId::stable(
+            CHILD_STOP_UNCONFIRMED_INSTRUCTION,
+            &serde_json::json!({
+                "parent_id": parent.id,
+                "parent_birth": parent.created_at,
+                "conversation": parent.conversation_reset_sha256()?,
+                "wait_registered_at": wait.registered_at,
+                "wait_tool_call": wait.registered_by_tool_call_id,
+                "stop": self,
+            }),
+        );
+        let presentation = session_provider_message(&message);
+        Ok(SessionMessageEnvelope {
+            id,
+            source: SessionMessageSource::Runtime {
+                subsystem: CHILD_WAIT_WATCHDOG_SUBSYSTEM.into(),
+            },
+            target_session_id: parent.id.clone(),
+            kind: SessionMessageKind::RuntimeInstruction,
+            body: SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
+                instruction: CHILD_STOP_UNCONFIRMED_INSTRUCTION.into(),
+                content: Some(presentation.content.clone()),
+                data: None,
+                provider_message: Some(presentation),
+            }),
+            created_at,
+            thread_id: None,
+            in_reply_to: None,
+            attempt: None,
+            correlation_id: None,
+        })
+    }
+}
+
 #[derive(PartialEq, Eq)]
 struct ChildReplayObservation {
     created_at: chrono::DateTime<Utc>,
@@ -4950,9 +5275,20 @@ impl ChildCompletionCoordinator {
     /// Spawn the watchdog: one boot-time reconciliation pass, then a sweep
     /// every [`CHILD_WAIT_SWEEP_INTERVAL_SECS`]. Call once at server startup.
     pub fn spawn_child_wait_watchdog(self: &Arc<Self>) {
+        self.spawn_child_wait_watchdog_until(tokio_util::sync::CancellationToken::new());
+    }
+
+    /// Finishes any reconciliation already in progress before retiring the Host watchdog.
+    pub fn spawn_child_wait_watchdog_until(
+        self: &Arc<Self>,
+        shutdown: tokio_util::sync::CancellationToken,
+    ) {
         let coordinator = Arc::clone(self);
         tokio::spawn(async move {
             use futures::FutureExt;
+            if shutdown.is_cancelled() {
+                return;
+            }
             if std::panic::AssertUnwindSafe(coordinator.reconcile_orphans_at_boot())
                 .catch_unwind()
                 .await
@@ -4968,7 +5304,11 @@ impl ChildCompletionCoordinator {
             ticker.tick().await;
             let mut wait_states = HashMap::new();
             loop {
-                ticker.tick().await;
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => break,
+                    _ = ticker.tick() => {}
+                }
                 if std::panic::AssertUnwindSafe(coordinator.sweep_child_waits(&mut wait_states))
                     .catch_unwind()
                     .await
@@ -5151,7 +5491,9 @@ impl ChildCompletionCoordinator {
                     }
                     _ => ChildWaitWatchdogState::new(registration, wait),
                 };
-                let rejected_now = self.sweep_child_wait(&session, &mut state).await;
+                let rejected_now = self
+                    .sweep_child_wait(&session, &mut state, Utc::now())
+                    .await;
                 state.force_resume_rejected |= rejected_now;
                 (state.force_resume_rejected
                     || !state.replay_retries.is_empty()
@@ -5190,6 +5532,17 @@ impl ChildCompletionCoordinator {
         parent_session_id: &str,
         wait: WaitingForChildrenState,
     ) {
+        self.sweep_child_wait_at_for_test(parent_session_id, wait, Utc::now())
+            .await;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn sweep_child_wait_at_for_test(
+        &self,
+        parent_session_id: &str,
+        wait: WaitingForChildrenState,
+        now: DateTime<Utc>,
+    ) {
         let Some(parent) = self.load_control_plane(parent_session_id).await else {
             return;
         };
@@ -5201,12 +5554,18 @@ impl ChildCompletionCoordinator {
         self.sweep_child_wait(
             &parent,
             &mut ChildWaitWatchdogState::new(registration, wait),
+            now,
         )
         .await;
     }
 
     /// Report a deterministic rejection of the unfenced force-resume path.
-    async fn sweep_child_wait(&self, parent: &Session, state: &mut ChildWaitWatchdogState) -> bool {
+    async fn sweep_child_wait(
+        &self,
+        parent: &Session,
+        state: &mut ChildWaitWatchdogState,
+        now: DateTime<Utc>,
+    ) -> bool {
         let parent_session_id = parent.id.as_str();
         let root_session_id = if parent.kind == SessionKind::Root {
             parent_session_id
@@ -5214,7 +5573,6 @@ impl ChildCompletionCoordinator {
             parent.root_session_id.as_str()
         };
         let wait = &state.wait;
-        let now = Utc::now();
         state
             .replay_retries
             .retain(|child_id, _| wait.child_session_ids.contains(child_id));
@@ -5295,20 +5653,13 @@ impl ChildCompletionCoordinator {
             owned: bool,
         }
 
-        let mut terminal: Vec<(String, String)> = Vec::new();
+        let mut terminal = Vec::new();
         let mut dead: Vec<DeadChild> = Vec::new();
         let mut unfinished_child = false;
+        let mut unconfirmed_notices = Vec::new();
         for child_id in &wait.child_session_ids {
             let status = statuses.get(child_id).and_then(|status| status.as_deref());
-            if let Some(status) = status {
-                if is_terminal_child_status(status) {
-                    terminal.push((child_id.clone(), status.to_string()));
-                    continue;
-                }
-            }
-            if !is_dead_child_candidate_status(status) {
-                continue;
-            }
+            let terminal_status = status.filter(|status| is_terminal_child_status(status));
 
             // Ownership check BEFORE anything destructive: `SubAgent.wait` ids
             // are model-provided and unvalidated, so an id absent from the
@@ -5317,6 +5668,56 @@ impl ChildCompletionCoordinator {
             // mutated, cancelled, or finalized here — but the parent's bogus
             // wait entry still needs a synthetic completion to clear it.
             let control_plane = self.load_control_plane(child_id).await;
+            if let Some((child, stop)) = control_plane.as_ref().and_then(|child| {
+                UnconfirmedChildStop::observe(parent, child).map(|stop| (child, stop))
+            }) {
+                unfinished_child |= wait.wait_for == ChildWaitPolicy::All;
+                let age = now.signed_duration_since(stop.observed_at.max(wait.registered_at));
+                if age
+                    .to_std()
+                    .is_ok_and(|age| age >= CHILD_REPLAY_RETRY_INTERVAL)
+                    && !wait.provisional_deliveries.contains_key(child_id)
+                    && child.subagent_type().as_deref() != Some("guardian")
+                    && !child.metadata.contains_key("ticket.runtime.dispatch.v1")
+                    && !child
+                        .metadata
+                        .get(bamboo_subagent::proto::WORKFLOW_USAGE_REQUESTED_KEY)
+                        .is_some_and(|value| value == "true")
+                {
+                    let observed = ChildReplayObservation::read(child, status.unwrap_or_default());
+                    let now = tokio::time::Instant::now();
+                    let unchanged_retry = state
+                        .replay_retries
+                        .get(child_id)
+                        .is_some_and(|retry| retry.observed == observed && now < retry.retry_at);
+                    if !unchanged_retry {
+                        state.replay_retries.insert(
+                            child_id.clone(),
+                            ChildReplayRetry {
+                                observed,
+                                retry_at: now + CHILD_REPLAY_RETRY_INTERVAL,
+                            },
+                        );
+                        unconfirmed_notices.push(stop);
+                    }
+                }
+                // The native backend still owns this run, including when its
+                // public status resembles a finished or lost Child.
+                continue;
+            }
+            if let Some(status) = terminal_status {
+                unfinished_child |= wait.wait_for == ChildWaitPolicy::All
+                    && state.replay_retries.get(child_id).is_some_and(|retry| {
+                        control_plane.as_ref().is_some_and(|child| {
+                            retry.observed == ChildReplayObservation::read(child, status)
+                        })
+                    });
+                terminal.push((child_id.clone(), status.to_owned(), control_plane));
+                continue;
+            }
+            if !is_dead_child_candidate_status(status) {
+                continue;
+            }
             let owned = control_plane
                 .as_ref()
                 .is_some_and(|cp| cp.parent_session_id.as_deref() == Some(parent_session_id));
@@ -5488,9 +5889,8 @@ impl ChildCompletionCoordinator {
         // All wait. Replay every observed terminal generation through the same
         // source/ownership checks and permanent Inbox receipts as the push path.
         // Error-like outcomes go first so FirstError releases promptly.
-        terminal.sort_by_key(|(_, status)| !is_error_like(status));
-        for (child_id, status) in terminal {
-            let control_plane = self.load_control_plane(&child_id).await;
+        terminal.sort_by_key(|(_, status, _)| !is_error_like(status));
+        for (child_id, status, control_plane) in terminal {
             let mut completion = ChildCompletion {
                 parent_session_id: parent_session_id.into(),
                 child_session_id: child_id.clone(),
@@ -5504,7 +5904,7 @@ impl ChildCompletionCoordinator {
             // latest answer. Check ownership before loading any transcript.
             if let Some(observed_child) = control_plane
                 .as_ref()
-                .filter(|child| child.parent_session_id.as_deref() == Some(parent_session_id))
+                .filter(|child| waited_child_matches_parent(child, parent))
             {
                 let observed = ChildReplayObservation::read(observed_child, &completion.status);
                 let candidate = state.acknowledged_replays.get(&child_id).filter(|replay| {
@@ -5544,14 +5944,19 @@ impl ChildCompletionCoordinator {
                     {
                         continue;
                     }
-                    let Ok(Some(child)) = self.storage.load_session(&child_id).await else {
+                    let Ok(Some(child)) = self
+                        .storage
+                        .load_child_wait_session(parent, &child_id, true)
+                        .await
+                    else {
                         continue;
                     };
-                    completion.source = ChildCompletionSource::from_committed_session(&child)
-                        .filter(|source| source.matches_completion(&completion));
-                    if (ChildCompletionSource::has_source_record(&child)
-                        || repaired_child_requires_source(&child))
-                        && completion.source.is_none()
+                    completion.source = current_child_wait_source(&child).filter(|source| {
+                        source.matches_completion(&completion)
+                            && source.matches_parent(&child, parent)
+                    });
+                    if !waited_child_matches_parent(&child, parent)
+                        || (child_requires_completion_source(&child) && completion.source.is_none())
                     {
                         let retry_at = tokio::time::Instant::now() + CHILD_REPLAY_RETRY_INTERVAL;
                         if let Some(retry) = retry {
@@ -5605,13 +6010,87 @@ impl ChildCompletionCoordinator {
                 state.acknowledged_replays.insert(child_id, acknowledged);
             }
         }
+        for stop in unconfirmed_notices {
+            if let Err(error) = self
+                .notify_unconfirmed_child_stop(parent, wait, &stop)
+                .await
+            {
+                tracing::debug!(%parent_session_id, child_id = %stop.child_id, %error,
+                    "unconfirmed Child stop notice remains pending");
+            }
+        }
         false
     }
 
-    /// Repair only the selected Child's logical state. The caller's requested
-    /// status, local runner absence and cancel ACK grant no terminal authority,
-    /// Worker-stop proof or parent delivery permission. Existing published
-    /// sources retain their normal replay path; a repair snapshot is no source.
+    async fn notify_unconfirmed_child_stop(
+        &self,
+        parent: &Session,
+        wait: &WaitingForChildrenState,
+        stop: &UnconfirmedChildStop,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let Some(inbox) = self.agent.session_inbox() else {
+            return Ok(());
+        };
+        let per_parent = session_resume_lock(&parent.id);
+        let _held = per_parent.lock().await;
+        let Some(current) = self.load_control_plane(&parent.id).await else {
+            return Ok(());
+        };
+        let permits_notice = |session: &Session| {
+            let runtime = read_runtime_state(session);
+            session.created_at == parent.created_at
+                && session.check_conversation_generation(parent).is_ok()
+                && session.authority_identity.is_ordinary()
+                && !crate::ticket_runtime::is_managed_work_root(session)
+                && !bash_resume_has_conflicting_gate(session)
+                && !read_guardian_state(session).is_some_and(|state| state.phase.is_pending())
+                && runtime.waiting_for_bash.is_none()
+                && runtime.plan_mode.as_ref().is_none_or(|plan| {
+                    plan.status != bamboo_domain::PlanModeStatus::AwaitingApproval
+                })
+                && runtime.waiting_for_children.as_ref() == Some(wait)
+        };
+        if !permits_notice(&current) {
+            return Ok(());
+        }
+        let envelope = stop.notice(&current, wait)?;
+        if inbox.was_admitted(&current.id, &envelope.id).await? {
+            return Ok(());
+        }
+        let child = self
+            .storage
+            .load_child_wait_session(&current, &stop.child_id, false)
+            .await?;
+        if child
+            .as_ref()
+            .and_then(|child| UnconfirmedChildStop::observe(&current, child))
+            .as_ref()
+            != Some(stop)
+        {
+            return Ok(());
+        }
+        let mut observed = current.clone();
+        if !self
+            .persistence
+            .compare_exchange_child_wait_and_publish(
+                &current,
+                &mut observed,
+                true,
+                Arc::new(|_| {}),
+            )
+            .await?
+            || !permits_notice(&observed)
+        {
+            return Ok(());
+        }
+        // An observed stop does not grant the wake authority of a verified
+        // outcome. The next eligible continuation will admit this notice.
+        inbox
+            .queue_runtime_for_target(&envelope, current.created_at)
+            .await?;
+        Ok(())
+    }
+
     async fn synthesize_child_completion(
         &self,
         parent_session_id: &str,
@@ -7486,6 +7965,154 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unusable_terminal_sibling_does_not_block_verified_outcomes() {
+        for (policy, healthy_status) in [
+            (ChildWaitPolicy::Any, "completed"),
+            (ChildWaitPolicy::FirstError, "error"),
+            (ChildWaitPolicy::All, "completed"),
+        ] {
+            let (_temp, store, inbox, coordinator, _, launches) = completion_inbox_fixture().await;
+            let parent_id = "timeout-sibling-parent";
+            let healthy_id = "healthy-child";
+            let timed_out_id = "timeout-without-proof";
+            save_waiting_test_parent(
+                &store,
+                parent_id,
+                vec![healthy_id.into(), timed_out_id.into()],
+                policy,
+            )
+            .await;
+            let parent = store.load_session(parent_id).await.unwrap().unwrap();
+            let mut timed_out = Session::new_child_of(timed_out_id, &parent, "model", "Child");
+            timed_out.add_message(Message::assistant("output before cancellation", None));
+            timed_out.set_last_run_status("timeout");
+            ChildCompletionSource::prepare(&mut timed_out, "unconfirmed-run", &Default::default());
+            assert!(ChildCompletionSource::defer_for_durable_delivery(
+                &mut timed_out,
+                "unconfirmed-run"
+            )
+            .unwrap());
+            store.save_session(&timed_out).await.unwrap();
+            let healthy =
+                save_completion_test_child(&store, parent_id, healthy_id, healthy_status).await;
+
+            coordinator.on_child_completed(healthy).await;
+
+            let parent = store.load_session(parent_id).await.unwrap().unwrap();
+            assert_eq!(
+                read_runtime_state(&parent).waiting_for_children.is_some(),
+                policy == ChildWaitPolicy::All,
+                "only All still needs the unconfirmed sibling for {policy:?}"
+            );
+            assert_eq!(launches.load(Ordering::SeqCst), 1, "{policy:?}");
+            let claims = inbox.claim(parent_id, 8).await.unwrap();
+            assert_eq!(claims.len(), 1, "{policy:?}");
+            assert!(matches!(
+                &claims[0].envelope.body,
+                SessionMessageBody::ChildOutcome(outcome)
+                    if outcome.child_session_id == healthy_id && outcome.status == healthy_status
+            ));
+            assert!(claims[0]
+                .envelope
+                .to_provider_message()
+                .unwrap()
+                .content
+                .contains("Remaining child sessions: 1"));
+            let timed_out = store.load_session(timed_out_id).await.unwrap().unwrap();
+            assert!(ChildCompletionSource::from_committed_session(&timed_out).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn unstarted_queued_successor_can_settle_its_wait_without_using_the_old_seal() {
+        let outcomes = [
+            ("cancelled", "Cancelled by parent before activation"),
+            ("skipped", "No pending message to execute"),
+            ("error", "Child launch failed: scheduler unavailable"),
+        ];
+        for (status, reason, replay) in outcomes
+            .into_iter()
+            .flat_map(|(status, reason)| [(status, reason, false), (status, reason, true)])
+        {
+            let (_temp, store, inbox, coordinator, _, launches) = completion_inbox_fixture().await;
+            let parent_id = "queued-successor-parent";
+            let child_id = "queued-successor-child";
+            save_waiting_test_parent(
+                &store,
+                parent_id,
+                vec![child_id.into()],
+                ChildWaitPolicy::All,
+            )
+            .await;
+            let parent = store.load_session(parent_id).await.unwrap().unwrap();
+            let wait = read_runtime_state(&parent).waiting_for_children.unwrap();
+            let mut child = Session::new_child_of(child_id, &parent, "model", "Resident Child");
+            child.set_host_run_id("previous-host-run");
+            child.set_last_run_status("completed");
+            child.add_message(Message::assistant("prior result must stay private", None));
+            ChildCompletionSource::prepare(&mut child, "previous-host-run", &Default::default());
+            assert!(ChildCompletionSource::from_committed_session(&child).is_some());
+            store.save_session(&child).await.unwrap();
+
+            child.advance_child_launch_generation().unwrap();
+            child.mark_child_auto_run_launch_intent();
+            child.set_last_run_status("pending");
+            store.save_session(&child).await.unwrap();
+            child.cancel_child_launch_generation();
+            child.set_last_run_status(status);
+            child.set_last_run_error(reason);
+            child.synchronize_terminal_runtime_status();
+            store.save_session(&child).await.unwrap();
+            assert!(ChildCompletionSource::has_source_record(&child));
+            assert!(ChildCompletionSource::from_committed_session(&child).is_none());
+
+            if replay {
+                coordinator
+                    .sweep_child_wait_at_for_test(
+                        parent_id,
+                        wait,
+                        Utc::now() + chrono::TimeDelta::seconds(61),
+                    )
+                    .await;
+            } else {
+                let callback = ChildCompletion {
+                    parent_session_id: parent_id.into(),
+                    child_session_id: child_id.into(),
+                    status: status.into(),
+                    error: Some(reason.into()),
+                    completed_at: child.updated_at,
+                    source: None,
+                };
+                for (reported_status, reported_error) in [("completed", None), (status, None)] {
+                    coordinator
+                        .on_child_completed(ChildCompletion {
+                            status: reported_status.into(),
+                            error: reported_error,
+                            ..callback.clone()
+                        })
+                        .await;
+                    assert_eq!(launches.load(Ordering::SeqCst), 0, "{status}");
+                }
+                coordinator.on_child_completed(callback).await;
+            }
+
+            assert_eq!(
+                launches.load(Ordering::SeqCst),
+                1,
+                "{status}, replay={replay}"
+            );
+            let claims = inbox.claim(parent_id, 8).await.unwrap();
+            assert_eq!(claims.len(), 1);
+            assert!(
+                matches!(&claims[0].envelope.body, SessionMessageBody::ChildOutcome(outcome)
+                if outcome.child_session_id == child_id && outcome.status == status && outcome.result.is_none())
+            );
+            let parent = store.load_session(parent_id).await.unwrap().unwrap();
+            assert!(read_runtime_state(&parent).waiting_for_children.is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn workflow_skill_teaching_child_completion_respects_parent_wait() {
         for tracked in [false, true] {
             let (_temp, store, inbox, coordinator, _, launches) = completion_inbox_fixture().await;
@@ -8448,6 +9075,7 @@ mod tests {
             parent_id,
             backlog.interrupt_pending(),
             None,
+            true,
         )
         .await
         .unwrap()
@@ -10178,10 +10806,11 @@ mod tests {
             .await
             .unwrap();
 
-        let (prepared, ready) = prepare_session_inbox_activation(&locked, &session.id, false, None)
-            .await
-            .unwrap()
-            .unwrap();
+        let (prepared, ready) =
+            prepare_session_inbox_activation(&locked, &session.id, false, None, true)
+                .await
+                .unwrap()
+                .unwrap();
         assert!(!ready, "latest durable specific wait must block activation");
         let state = read_runtime_state(&prepared);
         assert!(state.waiting_for_children.is_some());

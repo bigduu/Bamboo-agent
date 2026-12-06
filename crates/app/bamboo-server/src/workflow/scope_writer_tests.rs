@@ -2,9 +2,13 @@ use super::*;
 use actix_web::{http::StatusCode, test, web, App};
 use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolExecutionContext, ToolExecutor};
 use bamboo_agent_core::Session;
+use bamboo_engine::WorkflowRunRepository;
 use bamboo_server_tools::project_tools::WorkspaceScopeGuard;
 use std::sync::atomic::AtomicUsize;
+use std::time::Duration;
 use tokio::sync::Semaphore;
+
+use crate::app_state::planned_update::{HostUpdatePreparation, HostUpdateReadiness};
 
 struct NoProvider(Arc<AtomicUsize>);
 
@@ -38,6 +42,10 @@ struct ScopeWriterFixture {
 
 impl ScopeWriterFixture {
     async fn new(blocking_run: bool) -> Self {
+        Self::new_with_update_support(blocking_run, false).await
+    }
+
+    async fn new_with_update_support(blocking_run: bool, managed_update: bool) -> Self {
         let home = tempfile::tempdir().unwrap();
         let physical_home = home.path().canonicalize().unwrap();
         let workspace = tempfile::tempdir().unwrap();
@@ -53,12 +61,19 @@ impl ScopeWriterFixture {
         .unwrap();
         std::fs::write(bundle.join("workflow.yaml"), "workflow_schema: 1\nid: scope-writer-fence\nrevision: 1\nsteps:\n  - id: inspect\n    type: tool\n    tool: Read\n    args: {}\n    capabilities: [read]\nplan: {type: step, step: inspect}\n").unwrap();
         let provider_calls = Arc::new(AtomicUsize::new(0));
-        let mut state = crate::app_state::AppState::new_with_provider(
-            physical_home.clone(),
-            bamboo_llm::Config::default(),
-            Arc::new(NoProvider(provider_calls.clone())),
-        )
-        .await
+        let config = bamboo_llm::Config::default();
+        let provider = Arc::new(NoProvider(provider_calls.clone()));
+        let mut state = if managed_update {
+            crate::app_state::AppState::new_with_provider_for_managed_update_test(
+                physical_home.clone(),
+                config,
+                provider,
+            )
+            .await
+        } else {
+            crate::app_state::AppState::new_with_provider(physical_home.clone(), config, provider)
+                .await
+        }
         .unwrap();
         let project = state
             .project_store
@@ -231,11 +246,227 @@ impl ScopeWriterFixture {
 }
 
 #[actix_web::test]
+async fn managed_update_waits_for_workflow_physical_drain() {
+    let fixture = ScopeWriterFixture::new_with_update_support(true, true).await;
+    let app = test::init_service(
+        App::new()
+            .app_data(fixture.state.clone())
+            .configure(crate::routes::configure_routes),
+    )
+    .await;
+    let collection = format!("/api/v1/sessions/{}/workflow-runs", fixture.session.id);
+    let run_id = fixture.run_id.as_deref().unwrap();
+    let run = format!("{collection}/{run_id}");
+    let mut preparation = fixture.state.begin_planned_update().await.unwrap();
+    observe_workflow_update(&mut preparation, true).await;
+
+    for uri in [&collection, &run] {
+        let blocked =
+            test::call_service(&app, test::TestRequest::get().uri(uri).to_request()).await;
+        assert_eq!(blocked.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let problem: Value = test::read_body_json(blocked).await;
+        assert_eq!(problem["code"], "managed_update_in_progress");
+    }
+    let request = json!({"workflow_id": "scope-writer-fence", "revision": 1});
+    for uri in [
+        collection.clone(),
+        format!("{run}/restart"),
+        format!("{run}/continue"),
+    ] {
+        let blocked = test::call_service(
+            &app,
+            test::TestRequest::post()
+                .uri(&uri)
+                .set_json(&request)
+                .to_request(),
+        )
+        .await;
+        assert_eq!(blocked.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    fixture.finish_and_drain().await;
+    observe_workflow_update(&mut preparation, false).await;
+    drop(preparation);
+    let saved = test::call_service(&app, test::TestRequest::get().uri(&run).to_request()).await;
+    assert_eq!(saved.status(), StatusCode::OK);
+    let saved: Value = test::read_body_json(saved).await;
+    assert_eq!(saved["status"], "succeeded");
+    let reopened = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri(&collection)
+            .set_json(&request)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(reopened.status(), StatusCode::ACCEPTED);
+    let next: Value = test::read_body_json(reopened).await;
+    assert_ne!(next["run_id"].as_str().unwrap(), run_id);
+    fixture.finish_and_drain().await;
+    assert_eq!(fixture.provider_calls.load(Ordering::SeqCst), 0);
+}
+
+#[actix_web::test]
+async fn update_refused_by_schedule_leaves_workflow_observation_open() {
+    let fixture = ScopeWriterFixture::new_with_update_support(true, true).await;
+    fixture
+        .state
+        .schedule_manager
+        .update_admission()
+        .record_dispatch()
+        .await
+        .unwrap();
+    let refused = fixture
+        .state
+        .begin_planned_update()
+        .await
+        .err()
+        .expect("an admitted Schedule must refuse preparation");
+    assert_eq!(refused.kind(), std::io::ErrorKind::Unsupported);
+    assert!(refused.to_string().contains("scheduled work"));
+
+    // The scheduled terminal watcher uses the same progress method.
+    let run_id = fixture.run_id.as_deref().unwrap();
+    let access = &fixture.state.workflow_runs;
+    assert_eq!(
+        access
+            .progress_for_session(&fixture.session.id, run_id, 0)
+            .await
+            .unwrap()
+            .snapshot
+            .status,
+        WorkflowRunStatus::Running
+    );
+    fixture.finish_and_drain().await;
+    assert_eq!(
+        access
+            .progress_for_session(&fixture.session.id, run_id, 0)
+            .await
+            .unwrap()
+            .snapshot
+            .status,
+        WorkflowRunStatus::Succeeded
+    );
+}
+
+#[actix_web::test]
+async fn immediate_managed_update_preserves_workflow_cancel_before_commit() {
+    let fixture = ScopeWriterFixture::new_with_update_support(true, true).await;
+    let app = test::init_service(
+        App::new()
+            .app_data(fixture.state.clone())
+            .configure(crate::routes::configure_routes),
+    )
+    .await;
+    let collection = format!("/api/v1/sessions/{}/workflow-runs", fixture.session.id);
+    let run_id = fixture.run_id.as_deref().unwrap();
+    let mut preparation = fixture.state.begin_update(true).await.unwrap();
+    observe_workflow_update(&mut preparation, true).await;
+
+    let other_session = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri(&format!(
+                "/api/v1/sessions/other-workflow-session/workflow-runs/{run_id}/cancel"
+            ))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(other_session.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let cancelled = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri(&format!("{collection}/{run_id}/cancel"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(cancelled.status(), StatusCode::OK);
+    let cancelled: Value = test::read_body_json(cancelled).await;
+    assert_eq!(cancelled["status"], "cancelled");
+    // The cancellation is saved while the already-entered tool still owns work.
+    observe_workflow_update(&mut preparation, true).await;
+    fixture.finish_and_drain().await;
+    observe_workflow_update(&mut preparation, false).await;
+    preparation
+        .commit(|parked| {
+            assert!(parked.is_empty());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if matches!(
+                preparation.observe_committed().await.unwrap(),
+                HostUpdateReadiness::Ready
+            ) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("committed managed update should finish");
+    drop(preparation);
+    let blocked = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri(&collection)
+            .set_json(json!({"workflow_id": "scope-writer-fence", "revision": 1}))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(blocked.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let repo = FileWorkflowRunRepository::new(fixture._home.path().join("workflow-runs")).unwrap();
+    let restored = repo.load(run_id).await.unwrap().unwrap();
+    assert_eq!(restored.session_id, fixture.session.id);
+    assert_eq!(restored.status, WorkflowRunStatus::Cancelled);
+    assert_eq!(fixture.provider_calls.load(Ordering::SeqCst), 0);
+}
+
+async fn observe_workflow_update(preparation: &mut HostUpdatePreparation, workflow_active: bool) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match preparation
+                .observe()
+                .await
+                .expect("live Workflow work should delay a managed update")
+            {
+                HostUpdateReadiness::Busy { message, .. }
+                    if workflow_active && message.contains("Workflow") =>
+                {
+                    break
+                }
+                HostUpdateReadiness::Ready => {
+                    assert!(!workflow_active, "an active Workflow still owns work");
+                    break;
+                }
+                HostUpdateReadiness::Busy { .. } => {
+                    tokio::time::sleep(Duration::from_millis(15)).await
+                }
+            }
+        }
+    })
+    .await
+    .expect(if workflow_active {
+        "managed update should report live Workflow work"
+    } else {
+        "managed update should become ready after Workflow work drains"
+    });
+}
+
+#[actix_web::test]
 async fn workflow_chat_rejects_scope_change_until_physical_drain() {
     let fixture = ScopeWriterFixture::new(true).await;
     let app = test::init_service(
         App::new()
             .app_data(fixture.state.clone())
+            .route(
+                "/__test/chat/admit",
+                web::post().to(crate::handlers::agent::chat::handler),
+            )
             .configure(crate::routes::configure_routes),
     )
     .await;
@@ -249,7 +480,7 @@ async fn workflow_chat_rejects_scope_change_until_physical_drain() {
     let plain = test::call_service(
         &app,
         test::TestRequest::post()
-            .uri("/api/v1/chat")
+            .uri("/__test/chat/admit")
             .set_json(json!({"session_id":fixture.session.id,"model":"test-model","message":"Same-scope follow-up"}))
             .to_request(),
     )
@@ -306,7 +537,7 @@ async fn workflow_chat_rejects_scope_change_until_physical_drain() {
     let response = test::call_service(
         &app,
         test::TestRequest::post()
-            .uri("/api/v1/chat")
+            .uri("/__test/chat/admit")
             .set_json(json!({"session_id":fixture.session.id,"model":"test-model","message":"Change after drain","workspace_path":fixture.next_workspace}))
             .to_request(),
     )

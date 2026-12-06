@@ -3,8 +3,9 @@ use super::root_actor_runtime::{conflict, RootActorWriteProof};
 use super::*;
 use crate::session_inbox::{FileSessionInbox, InboxAuthority, OwnedFilesystem};
 use bamboo_domain::{
-    RootActorRuntimePublisher, RootActorRuntimeWrite, SessionActivationPolicy, SessionInboxError,
-    SessionInboxOwnedClaim, SessionInboxPort, SessionMessageEnvelope,
+    RootActorRuntimePublisher, RootActorRuntimeWrite, RootChatModePin, SessionActivationPolicy,
+    SessionInboxActivationIntent, SessionInboxError, SessionInboxOwnedClaim, SessionInboxPort,
+    SessionMessageEnvelope,
 };
 
 /// A detached physical job can outlive the async waiter. Dropping the waiter
@@ -109,15 +110,190 @@ pub(super) fn retain_managed_workspace_bindings(
 
 #[derive(Clone)]
 pub(super) struct RootActorInputProof {
-    root: RootActorWriteProof,
     inbox: FileSessionInbox,
     directory: PathBuf,
     claim: SessionInboxOwnedClaim,
+    intent: Option<Box<SessionInboxActivationIntent>>,
+    message_policy: Option<SessionActivationPolicy>,
+    chat_mode_pin: Option<Box<RootChatModePin>>,
+}
+
+pub(super) async fn root_chat_mode_acks_complete(
+    cursor: &bamboo_domain::SessionInboxAdmissionState,
+    pin: &RootChatModePin,
+    directory: &Path,
+) -> bool {
+    if !FileSessionInbox::has_owned_admitted_receipt(directory, &pin.message_id, pin.generation)
+        .await
+    {
+        return false;
+    }
+    for entry in cursor.admissions_since(&pin.message_id) {
+        if entry.id != pin.message_id
+            && !FileSessionInbox::has_owned_admitted_receipt(directory, &entry.id, entry.sequence)
+                .await
+        {
+            return false;
+        }
+    }
+    true
+}
+
+pub(super) async fn retain_root_chat_mode_pin(
+    candidate: &mut Session,
+    durable: Option<&Session>,
+    input: Option<&RootActorInputProof>,
+    finalized: bool,
+    directory: &Path,
+) -> io::Result<()> {
+    let cursor = durable.and_then(Session::session_inbox_admission);
+    let prior = cursor.and_then(|state| state.root_chat_mode_pin.as_ref());
+    let claim = input.map(|input| &input.claim.claim);
+    let new_input = claim.is_some_and(|claim| {
+        cursor
+            .and_then(|cursor| cursor.receipt_for(claim.envelope.id.as_str()))
+            .is_none_or(|receipt| receipt.generation != claim.generation)
+    });
+    let prior_settled = match (prior.filter(|pin| pin.terminal_checkpointed), cursor) {
+        (Some(pin), Some(cursor)) => root_chat_mode_acks_complete(cursor, pin, directory).await,
+        _ => false,
+    };
+    let proposed = input
+        .filter(|_| new_input || !prior_settled)
+        .and_then(|input| input.chat_mode_pin.as_ref());
+    let pin = prior.filter(|_| !prior_settled).or(proposed);
+
+    let keep = if let Some(pin) = pin {
+        if !pin.expected.matches_tool_mode(candidate) {
+            return Err(conflict(
+                "the unfinished chat turn owns the effective Root mode",
+            ));
+        }
+        let status = candidate.last_run_status();
+        let terminal = finalized
+            && matches!(status.as_deref(), Some("completed" | "cancelled" | "error"))
+            && !candidate.has_runtime_wait()
+            && cursor.is_some_and(|durable| {
+                candidate.session_inbox_admission().is_some_and(|proposed| {
+                    proposed.last_admitted_sequence >= durable.last_admitted_sequence
+                })
+            });
+        let released = match cursor.filter(|_| terminal) {
+            Some(cursor) => root_chat_mode_acks_complete(cursor, pin, directory).await,
+            None => false,
+        };
+        (!released).then(|| {
+            let mut pin = pin.clone();
+            // A selected newer input can complete before an earlier ACK.
+            // Preserve the actual completed outcome for a later mode CAS.
+            pin.terminal_checkpointed = !new_input && pin.terminal_checkpointed
+                || terminal && matches!(status.as_deref(), Some("completed" | "cancelled"));
+            pin
+        })
+    } else {
+        None
+    };
+    if candidate
+        .session_inbox_admission()
+        .and_then(|state| state.root_chat_mode_pin.as_ref())
+        != keep.as_ref()
+    {
+        candidate.session_inbox_admission_mut().root_chat_mode_pin = keep;
+    }
+    Ok(())
 }
 
 impl RootActorInputProof {
-    pub(super) fn validate(&self, allow_terminal: bool) -> io::Result<()> {
-        self.root.validate_deadline(self.claim.lease.expires_at)?;
+    fn capture(
+        inbox: FileSessionInbox,
+        directory: PathBuf,
+        claim: SessionInboxOwnedClaim,
+        root: &RootActorWriteProof,
+    ) -> io::Result<Self> {
+        let (envelope, intent, message_policy) = inbox
+            .locked_owned_claim_with_message_policy(
+                &directory,
+                &claim.claim.envelope.target_session_id,
+                &claim,
+                Utc::now(),
+                false,
+            )
+            .map_err(input_claim_error)?;
+        let chat_mode_pin = if let Some(expected) = intent
+            .as_ref()
+            .and_then(SessionInboxActivationIntent::root_chat_mode)
+        {
+            let (durable, expiry) = root.validate_with_lease_expiry()?;
+            SessionStoreV2::validate_root_inbox_deadline(expiry, claim.lease.expires_at)?;
+            let pin = durable
+                .session_inbox_admission()
+                .and_then(|state| state.root_chat_mode_pin.as_ref());
+            let already_checkpointed = durable
+                .messages
+                .iter()
+                .any(|message| bamboo_domain::is_matching_session_message(message, &envelope));
+            if !envelope.is_human_interactive_input() {
+                return Err(conflict("mode-bound Root input is not interactive chat"));
+            }
+            if !already_checkpointed && !expected.matches_session(&durable) {
+                return Err(io::Error::other(
+                    SessionInboxError::RootChatModeExecutionConflict {
+                        message_id: envelope.id,
+                        generation: claim.claim.generation,
+                    },
+                ));
+            }
+            // Hosts from the publication-only contract could checkpoint this
+            // input before a later mode change. Finish its exact ACK against
+            // the existing typed transcript and cursor without granting a new
+            // admission or changing the mode of a later turn.
+            if already_checkpointed && !expected.matches_tool_mode(&durable) {
+                if pin.is_some_and(|pin| pin.message_id == envelope.id) {
+                    return Err(conflict(
+                        "checkpointed chat pin differs from its effective Root mode",
+                    ));
+                }
+                let receipt = durable
+                    .session_inbox_admission()
+                    .and_then(|cursor| cursor.receipt_for(envelope.id.as_str()));
+                if receipt.is_none_or(|receipt| receipt.generation != claim.claim.generation) {
+                    return Err(conflict(
+                        "historical chat checkpoint lacks its exact admission cursor",
+                    ));
+                }
+                pin.cloned()
+            } else if already_checkpointed && pin.is_some() {
+                pin.cloned()
+            } else {
+                Some(Box::new(RootChatModePin {
+                    message_id: envelope.id,
+                    generation: claim.claim.generation,
+                    expected: expected.clone(),
+                    terminal_checkpointed: false,
+                }))
+            }
+        } else {
+            None
+        };
+        Ok(Self {
+            inbox,
+            directory,
+            claim,
+            intent: intent.map(Box::new),
+            message_policy,
+            chat_mode_pin,
+        })
+    }
+
+    pub(super) fn validate_locked_claim(
+        &self,
+        root_lease_expires_at: DateTime<Utc>,
+        allow_terminal: bool,
+    ) -> io::Result<()> {
+        SessionStoreV2::validate_root_inbox_deadline(
+            root_lease_expires_at,
+            self.claim.lease.expires_at,
+        )?;
         self.inbox
             .locked_owned_claim(
                 &self.directory,
@@ -149,30 +325,24 @@ impl RootActorInputProof {
     /// checkpoint marker; its original intent comes from the locked transport.
     pub(super) fn outcomes_after_input(
         &self,
+        root: &RootActorWriteProof,
         durable: &Session,
         runtime: Option<&Session>,
     ) -> io::Result<(
         Option<bamboo_domain::SupervisedRootOutcomes>,
         Option<String>,
     )> {
-        self.root.validate_deadline(self.claim.lease.expires_at)?;
-        let (envelope, intent, message_policy) = self
-            .inbox
-            .locked_owned_claim_with_message_policy(
-                &self.directory,
-                &self.claim.claim.envelope.target_session_id,
-                &self.claim,
-                Utc::now(),
-                false,
-            )
-            .map_err(input_claim_error)?;
+        root.validate_deadline(self.claim.lease.expires_at)?;
+        let envelope = &self.claim.claim.envelope;
+        let intent = self.intent.as_deref();
+        let message_policy = self.message_policy;
         if envelope.is_child_wait_expiry_notice()
             && (intent.is_some()
                 || message_policy != Some(SessionActivationPolicy::RespectSpecificWait)
                 || !runtime.is_some_and(|latest| {
                     bamboo_domain::CommittedChildWaitExpiry::matches_input(
                         latest,
-                        &envelope,
+                        envelope,
                         self.claim.claim.generation,
                     )
                 }))
@@ -194,12 +364,11 @@ impl RootActorInputProof {
             return Err(conflict("Runtime startup has a newer Human gate"));
         }
         let origin = intent
-            .as_ref()
             .and_then(bamboo_domain::SessionInboxActivationIntent::supervised_root_origin)
             .cloned();
         if origin
             .as_ref()
-            .is_some_and(|origin| !origin.matches_input_envelope(&envelope))
+            .is_some_and(|origin| !origin.matches_input_envelope(envelope))
         {
             return Err(conflict("Root input origin differs from its owned claim"));
         }
@@ -210,7 +379,7 @@ impl RootActorInputProof {
         if previous.is_none() && origin.is_none() {
             return Ok((None, None));
         }
-        let owner = self.root.owner();
+        let owner = root.owner();
         let mut outcomes = match previous {
             Some(outcomes) => outcomes,
             None => bamboo_domain::SupervisedRootOutcomes::new(&durable.id, durable.created_at)
@@ -236,7 +405,7 @@ impl RootActorInputProof {
                     .reserve_background_exec_resume(
                         &owner.fence,
                         durable,
-                        &envelope,
+                        envelope,
                         self.claim.claim.generation,
                     )
                     .map_err(conflict)?;
@@ -280,7 +449,7 @@ impl RootActorInputProof {
             .record_input(
                 &owner.fence,
                 bamboo_domain::SupervisedRootOutcomeInput {
-                    receipt_id: envelope.id,
+                    receipt_id: envelope.id.clone(),
                     generation: self.claim.claim.generation,
                     supervisor_origin: origin,
                 },
@@ -377,28 +546,10 @@ impl SessionStoreV2 {
             .map_err(conflict)?;
         Ok((
             directory,
-            filesystem.with_check(Arc::new(move || proof.validate().map(|_| ()))),
+            filesystem.with_root_lease_proof(move || {
+                proof.validate_with_lease_expiry().map(|(_, expiry)| expiry)
+            }),
         ))
-    }
-
-    /// Read only while the Inbox operation retains the canonical Root writer.
-    pub(crate) fn root_inbox_live_deadline(
-        &self,
-        owner: &RootActorRuntimeWrite,
-    ) -> io::Result<DateTime<Utc>> {
-        RootActorWriteProof::new(self.sessions_dir.join(&owner.fence.actor_id), owner.clone())
-            .validate_with_lease_expiry()
-            .map(|(_, deadline)| deadline)
-    }
-
-    pub(crate) fn root_inbox_lease_check(
-        &self,
-        owner: &RootActorRuntimeWrite,
-        deadline: DateTime<Utc>,
-    ) -> Arc<dyn Fn() -> io::Result<()> + Send + Sync> {
-        let proof =
-            RootActorWriteProof::new(self.sessions_dir.join(&owner.fence.actor_id), owner.clone());
-        Arc::new(move || proof.validate_deadline(deadline))
     }
 
     pub(crate) fn root_inbox_terminal_check(
@@ -651,22 +802,84 @@ impl SessionStoreV2 {
             )
             .await
             .map_err(conflict)?;
-        let input = RootActorInputProof {
-            root: root_proof.clone(),
-            inbox: inbox.clone(),
-            directory: directory.clone(),
-            claim: claim.clone(),
+        let input = {
+            let inbox = inbox.clone();
+            let directory = directory.clone();
+            let claim = claim.clone();
+            let root = root_proof.clone();
+            Self::default_writer_job(&guards, move || {
+                RootActorInputProof::capture(inbox, directory, claim, &root)
+            })
+            .await
+        };
+        let input = match input {
+            Ok(input) => input,
+            Err(error) if SessionInboxError::rejected_root_chat_input(&error).is_some() => {
+                // Earlier Hosts projected referenced chat as pending at
+                // publication. Remove that exact unlaunched work marker before
+                // retiring its transport so a crash cannot leave a dangling ID.
+                let mut current = self
+                    .load_session_unlocked(&session.id)
+                    .await?
+                    .ok_or_else(|| conflict("Root disappeared before retiring chat input"))?;
+                if current.retire_queued_chat_projection(&claim.claim.envelope.id) {
+                    Arc::get_mut(&mut guards)
+                        .expect("Root retirement writer")
+                        ._input_filesystem = Some(filesystem.clone());
+                    Box::pin(self.save_runtime_state_after_lock(
+                        &current,
+                        &Self::root_rel_path(&session.id),
+                        total_started,
+                        &guards,
+                        Some(publish.clone()),
+                        None,
+                    ))
+                    .await?;
+                }
+                // Move exactly the verified, not-yet-committed lease to the
+                // existing terminal tombstones. No adjacent input is touched.
+                let verified = {
+                    let inbox = inbox.clone();
+                    let directory = directory.clone();
+                    let claim = claim.clone();
+                    filesystem
+                        .with_root_lease_proof(move || {
+                            root_proof
+                                .validate_with_lease_expiry()
+                                .map(|(_, expiry)| expiry)
+                        })
+                        .with_verified_root_lease(move |expiry| {
+                            Self::validate_root_inbox_deadline(expiry, claim.lease.expires_at)?;
+                            inbox
+                                .locked_owned_claim(
+                                    &directory,
+                                    &claim.claim.envelope.target_session_id,
+                                    &claim,
+                                    Utc::now(),
+                                    false,
+                                )
+                                .map(|_| ())
+                                .map_err(input_claim_error)
+                        })
+                };
+                let name = &claim.claim.claim_id;
+                verified
+                    .cancel_if_absent(&directory, &directory.join("cur").join(name), name)
+                    .await?;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
         };
         let ack_input = Arc::new(input.clone());
         let cleanup_input = ack_input.clone();
         // The committed receipt fixes the exact claim under these same guards.
         // Its cleanup still requires the live Root and the canonical checkpoint.
-        let cleanup = filesystem.with_check(Arc::new(move || {
+        let cleanup = filesystem.with_root_lease_proof(move || {
             root_proof.validate_inbox_cleanup(|durable| cleanup_input.validate_transcript(durable))
-        }));
-        let filesystem = cleanup
-            .clone()
-            .with_check(Arc::new(move || ack_input.validate(true)));
+        });
+        let filesystem = cleanup.clone().with_verified_root_lease(move |deadline| {
+            ack_input.validate_locked_claim(deadline, true)
+        });
         let mutable = Arc::get_mut(&mut guards).expect("new Root writer has no borrowers");
         mutable.input = Some(input);
         mutable._input_filesystem = Some(filesystem.clone());

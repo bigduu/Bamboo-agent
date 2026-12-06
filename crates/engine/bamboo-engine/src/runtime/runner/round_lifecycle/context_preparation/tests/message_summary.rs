@@ -6,9 +6,13 @@ use super::*;
 use crate::runtime::config::AuxiliaryModelConfig;
 use bamboo_domain::{ProviderModelRef, ReasoningEffort};
 use bamboo_llm::prompt_ir::PromptIR;
-use bamboo_llm::provider::{LLMRequestOptions, ProviderVisibleToolFootprint};
+use bamboo_llm::provider::{
+    LLMRequestOptions, ProviderVisibleToolFootprint, ProviderVisibleToolSegment,
+    ProviderVisibleToolSegmentKind,
+};
 use bamboo_llm::ResolvedModel;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
@@ -74,6 +78,378 @@ fn automatic_message_summary_session() -> Session {
     session
 }
 
+const BACKGROUND_SUMMARY: &str = "The prior design was verified.";
+
+struct GatedBackgroundSummary {
+    requests: Mutex<Vec<Vec<Message>>>,
+    started: tokio::sync::Notify,
+    dropped: tokio::sync::Notify,
+    release: tokio::sync::Semaphore,
+    output: &'static str,
+}
+
+impl Default for GatedBackgroundSummary {
+    fn default() -> Self {
+        Self {
+            requests: Mutex::default(),
+            started: tokio::sync::Notify::new(),
+            dropped: tokio::sync::Notify::new(),
+            release: tokio::sync::Semaphore::new(0),
+            output: BACKGROUND_SUMMARY,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl LLMProvider for GatedBackgroundSummary {
+    async fn chat_stream(
+        &self,
+        messages: &[Message],
+        _tools: &[ToolSchema],
+        _max_output_tokens: Option<u32>,
+        _model: &str,
+    ) -> bamboo_llm::provider::Result<LLMStream> {
+        struct NotifyOnDrop<'a>(&'a tokio::sync::Notify);
+        impl Drop for NotifyOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.notify_one();
+            }
+        }
+        self.requests.lock().unwrap().push(messages.to_vec());
+        if !messages
+            .iter()
+            .any(|message| message.content.contains("final reduce stage"))
+        {
+            let _notify = NotifyOnDrop(&self.dropped);
+            self.started.notify_one();
+            self.release.acquire().await.unwrap().forget();
+        }
+        Ok(Box::pin(stream::iter([
+            Ok(LLMChunk::Token(self.output.into())),
+            Ok(LLMChunk::Done),
+        ])))
+    }
+}
+
+async fn wait_for_background_result(
+    jobs: &crate::runtime::context_compaction::BackgroundMessageSummaries,
+    session: &Session,
+) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !jobs.result_ready(&session.id) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("background summary did not finish");
+}
+
+#[tokio::test]
+async fn background_message_summary_keeps_rounds_running_and_commits_only_its_prefix() {
+    use crate::runtime::runner::round_lifecycle::execute_llm_round;
+    use std::time::Duration;
+
+    let summary = Arc::new(GatedBackgroundSummary::default());
+    let mut config = message_summary_config(summary.clone());
+    let jobs = crate::runtime::context_compaction::BackgroundMessageSummaries::default();
+    let (persistence, checkpoints) = RetrievalCheckpointPersistence::succeeding();
+    config.background_message_summaries = Some(jobs.clone());
+    config.persistence = Some(persistence.clone());
+    let (llm, main_requests) = prompt_capture_llm();
+    let (events, mut received) = mpsc::channel(64);
+    let mut session = message_summary_session();
+    session.messages[1]
+        .content
+        .push_str(&" earlier design evidence".repeat(200));
+    let prefix_len = session.messages.len();
+    let original_prefix = serde_json::to_value(&session.messages).unwrap();
+    let cancel = CancellationToken::new();
+    let id = session.id.clone();
+
+    // This models the low-usage advisory flag from a completed compact_context
+    // call. The provider cannot finish summarizing until the test releases it.
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        execute_llm_round(
+            &mut session,
+            &config,
+            &llm,
+            &events,
+            &cancel,
+            &id,
+            "test-model",
+            &[],
+            None,
+            None,
+            None,
+        ),
+    )
+    .await
+    .expect("the main round waited for background compression")
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), summary.started.notified())
+        .await
+        .expect("the compression model did not receive the checkpoint");
+    assert_eq!(main_requests.lock().unwrap().len(), 1);
+    assert!(session.compression_events.is_empty());
+    assert!(session.force_manual_compression.is_none());
+
+    session.add_message(Message::user("New user message after the checkpoint"));
+    session.add_message(Message::assistant(
+        "New tool call after the checkpoint",
+        Some(vec![ToolCall {
+            id: "later-call".into(),
+            tool_type: "function".into(),
+            function: FunctionCall {
+                name: "later_tool".into(),
+                arguments: "{}".into(),
+            },
+        }]),
+    ));
+    session.add_message(Message::tool_result("later-call", "New raw tool result"));
+    let suffix = serde_json::to_value(&session.messages[prefix_len..]).unwrap();
+
+    // A fresh run uses the Host's same pending-job registry. The foreground
+    // request still sees the original context while the worker is pending.
+    let cancel = CancellationToken::new();
+    let mut config = message_summary_config(summary.clone());
+    config.background_message_summaries = Some(jobs.clone());
+    config.persistence = Some(persistence);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        execute_llm_round(
+            &mut session,
+            &config,
+            &llm,
+            &events,
+            &cancel,
+            &id,
+            "test-model",
+            &[],
+            None,
+            None,
+            None,
+        ),
+    )
+    .await
+    .expect("a later main round waited for the same background job")
+    .unwrap();
+    assert_eq!(summary.requests.lock().unwrap().len(), 1);
+    assert!(session.compression_events.is_empty());
+    assert!(checkpoints
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|state| state.compression_events.is_empty()));
+
+    summary.release.add_permits(1);
+    wait_for_background_result(&jobs, &session).await;
+    execute_llm_round(
+        &mut session,
+        &config,
+        &llm,
+        &events,
+        &cancel,
+        &id,
+        "test-model",
+        &[],
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let summary_requests = summary.requests.lock().unwrap();
+    assert_eq!(summary_requests.len(), 2, "one map/reduce pass");
+    assert!(summary_requests.iter().flatten().all(|message| {
+        !message
+            .content
+            .contains("New user message after the checkpoint")
+            && !message.content.contains("New raw tool result")
+    }));
+    drop(summary_requests);
+    assert_eq!(session.compression_events.len(), 1);
+    assert_eq!(
+        session.compression_events[0].message_summary_prefix_len,
+        Some(prefix_len)
+    );
+    assert_eq!(
+        session.conversation_summary.as_ref().unwrap().content,
+        BACKGROUND_SUMMARY
+    );
+    assert!(
+        !session.messages[prefix_len - 1].compressed,
+        "the checkpoint's user anchor stays active"
+    );
+    assert_eq!(
+        serde_json::to_value(&session.messages[prefix_len..]).unwrap(),
+        suffix
+    );
+    let mut raw = session.messages[..prefix_len].to_vec();
+    for message in &mut raw {
+        message.compressed = false;
+        message.compressed_by_event_id = None;
+    }
+    assert_eq!(serde_json::to_value(raw).unwrap(), original_prefix);
+    let captured = main_requests.lock().unwrap();
+    assert_eq!(captured.len(), 3);
+    assert!(captured[1]
+        .iter()
+        .any(|message| message.content.contains("OLDER_USER_PROSE")));
+    assert!(captured[2]
+        .iter()
+        .any(|message| message.content.contains(BACKGROUND_SUMMARY)));
+    assert!(captured[2]
+        .iter()
+        .any(|message| message.content == "New raw tool result"));
+    assert!(!captured[2]
+        .iter()
+        .any(|message| message.content.contains("OLDER_USER_PROSE")));
+    let receipts = std::iter::from_fn(|| received.try_recv().ok())
+        .filter(|event| matches!(event, AgentEvent::ContextSummarized { .. }))
+        .count();
+    assert_eq!(receipts, 1);
+}
+
+#[tokio::test]
+async fn background_message_summary_discards_a_rewritten_prefix() {
+    let summary = Arc::new(GatedBackgroundSummary::default());
+    let mut config = message_summary_config(summary.clone());
+    let jobs = crate::runtime::context_compaction::BackgroundMessageSummaries::default();
+    config.background_message_summaries = Some(jobs.clone());
+    let (persistence, checkpoints) = RetrievalCheckpointPersistence::succeeding();
+    config.persistence = Some(persistence);
+    let mut session = automatic_message_summary_session();
+    let id = session.id.clone();
+    let llm = noop_llm();
+    prepare_round_context(&mut session, &config, "test-model", &id, &[], &llm, None)
+        .await
+        .unwrap();
+
+    session.messages[1].never_compress = true;
+    session.add_message(Message::user("Later request"));
+    let before = archive_state(&session);
+    summary.release.add_permits(1);
+    wait_for_background_result(&jobs, &session).await;
+    prepare_round_context(&mut session, &config, "test-model", &id, &[], &llm, None)
+        .await
+        .unwrap();
+    assert_eq!(archive_state(&session), before);
+    assert!(session.conversation_summary.is_none());
+    assert!(session.compression_events.is_empty());
+    assert!(checkpoints
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|state| state.compression_events.is_empty()));
+    assert_eq!(
+        summary.requests.lock().unwrap().len(),
+        2,
+        "one map/reduce pass"
+    );
+}
+
+#[tokio::test]
+async fn stopping_the_originating_run_cancels_background_message_summary() {
+    use std::time::Duration;
+
+    let summary = Arc::new(GatedBackgroundSummary::default());
+    let mut config = message_summary_config(summary.clone());
+    config.background_message_summaries = Some(Default::default());
+    config.persistence = Some(RetrievalCheckpointPersistence::succeeding().0);
+    let mut session = message_summary_session();
+    let id = session.id.clone();
+    let archive = archive_state(&session);
+    let llm = noop_llm();
+    let (events, _received) = mpsc::channel(32);
+    let cancel = CancellationToken::new();
+    prepare_round_context(
+        &mut session,
+        &config,
+        "test-model",
+        &id,
+        &[],
+        &llm,
+        Some((&events, &cancel)),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), summary.started.notified())
+        .await
+        .unwrap();
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(5), summary.dropped.notified())
+        .await
+        .expect("the auxiliary provider call outlived its cancelled turn");
+
+    prepare_round_context(&mut session, &config, "test-model", &id, &[], &llm, None)
+        .await
+        .unwrap();
+    assert_eq!(archive_state(&session), archive);
+    assert!(session.compression_events.is_empty());
+    assert!(session.conversation_summary.is_none());
+    assert_eq!(summary.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn background_message_summary_yields_to_blocking_recovery_without_headroom() {
+    use std::time::Duration;
+
+    let summary = Arc::new(GatedBackgroundSummary::default());
+    let mut config = message_summary_config(summary.clone());
+    config.background_message_summaries = Some(Default::default());
+    config.persistence = Some(RetrievalCheckpointPersistence::succeeding().0);
+    let mut session = message_summary_session();
+    let id = session.id.clone();
+    let llm = noop_llm();
+    prepare_round_context(&mut session, &config, "test-model", &id, &[], &llm, None)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), summary.started.notified())
+        .await
+        .unwrap();
+    // A completed tool result exhausts the measured input budget. It must be
+    // included in the blocking recovery, outside the original checkpoint.
+    let mut call = session.messages[2].tool_calls.as_ref().unwrap()[0].clone();
+    call.id = "overflow-call".into();
+    session.add_message(Message::assistant("Later investigation", Some(vec![call])));
+    session.add_message(Message::tool_result(
+        "overflow-call",
+        "detail ".repeat(35_000),
+    ));
+    {
+        let prepare =
+            prepare_round_context(&mut session, &config, "test-model", &id, &[], &llm, None);
+        tokio::pin!(prepare);
+        tokio::select! {
+            outcome = &mut prepare => panic!("hard pressure did not block for recovery: {outcome:?}"),
+            started = tokio::time::timeout(Duration::from_secs(5), summary.started.notified()) => {
+                started.expect("no summary request from the blocking recovery");
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(5), summary.dropped.notified())
+            .await
+            .expect("the old background provider request was not dropped");
+        summary.release.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(5), &mut prepare)
+            .await
+            .expect("the blocking summary did not finish")
+            .unwrap();
+    }
+    assert_eq!(
+        summary.requests.lock().unwrap().len(),
+        3,
+        "one cancelled map and one complete pass"
+    );
+    assert_eq!(session.compression_events.len(), 1);
+    assert!(session.compression_events[0]
+        .message_summary_prefix_len
+        .is_none());
+    assert!(session.messages.last().unwrap().compressed);
+}
+
+const COMPLETED_SUMMARY: &str = "A compact statement of the retained decisions.";
+
 struct OversizedCompletedSummary {
     requests: Arc<AtomicUsize>,
     oversized: std::sync::atomic::AtomicBool,
@@ -93,7 +469,7 @@ impl LLMProvider for OversizedCompletedSummary {
         let summary = if self.oversized.load(Ordering::Relaxed) {
             " evidence".repeat(12_000)
         } else {
-            "A compact statement of the retained decisions.".to_owned()
+            COMPLETED_SUMMARY.to_owned()
         };
         Ok(Box::pin(stream::iter([
             Ok(LLMChunk::Token(summary)),
@@ -113,6 +489,637 @@ impl LLMProvider for OversizedCompletedSummary {
         self.chat_stream(messages, tools, max_output_tokens, model)
             .await
     }
+}
+
+#[derive(Default)]
+struct OversizedSummaryProjection {
+    context_to_reject: Option<String>,
+}
+
+#[async_trait::async_trait]
+impl LLMProvider for OversizedSummaryProjection {
+    async fn chat_stream(
+        &self,
+        _messages: &[Message],
+        _tools: &[ToolSchema],
+        _max_output_tokens: Option<u32>,
+        _model: &str,
+    ) -> bamboo_llm::provider::Result<LLMStream> {
+        panic!("round preparation should not dispatch the main request");
+    }
+
+    async fn provider_visible_tool_footprint(
+        &self,
+        ir: &PromptIR,
+        tools: &[ToolSchema],
+        _model: &str,
+        _required_tool: Option<&str>,
+    ) -> bamboo_llm::provider::Result<ProviderVisibleToolFootprint> {
+        let smaller_projection = tools
+            .iter()
+            .any(|tool| tool.function.description == "Compact document lookup");
+        if !smaller_projection
+            && contains_completed_summary(ir)
+            && self
+                .context_to_reject
+                .as_deref()
+                .is_none_or(|context| prompt_contains(ir, context))
+        {
+            return Ok(ProviderVisibleToolFootprint {
+                segments: vec![ProviderVisibleToolSegment {
+                    kind: ProviderVisibleToolSegmentKind::InitialFullDefinition,
+                    serialized: serde_json::json!([{
+                        "name": "provider_visible_fixture",
+                        "description": "retained provider schema detail ".repeat(12_000),
+                    }])
+                    .to_string(),
+                }],
+            });
+        }
+        Ok(ProviderVisibleToolFootprint::default())
+    }
+}
+
+fn contains_completed_summary(ir: &PromptIR) -> bool {
+    prompt_contains(ir, COMPLETED_SUMMARY)
+}
+
+fn prompt_contains(ir: &PromptIR, text: &str) -> bool {
+    ir.system_text.contains(text)
+        || ir
+            .segments
+            .iter()
+            .flat_map(|segment| &segment.messages)
+            .any(|message| message.content.contains(text))
+}
+
+struct SwitchingSummary {
+    on_replacement: Arc<AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl LLMProvider for SwitchingSummary {
+    async fn chat_stream(
+        &self,
+        _messages: &[Message],
+        _tools: &[ToolSchema],
+        _max_output_tokens: Option<u32>,
+        _model: &str,
+    ) -> bamboo_llm::provider::Result<LLMStream> {
+        self.on_replacement.store(true, Ordering::SeqCst);
+        Ok(Box::pin(stream::iter([
+            Ok(LLMChunk::Token(COMPLETED_SUMMARY.into())),
+            Ok(LLMChunk::Done),
+        ])))
+    }
+}
+
+struct SummaryProjectionRoute {
+    on_replacement: Arc<AtomicBool>,
+    restore_original: bool,
+    oversized: bool,
+    finalized_requests: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl LLMProvider for SummaryProjectionRoute {
+    async fn chat_stream(
+        &self,
+        _messages: &[Message],
+        _tools: &[ToolSchema],
+        _max_output_tokens: Option<u32>,
+        _model: &str,
+    ) -> bamboo_llm::provider::Result<LLMStream> {
+        panic!("round preparation should not dispatch the main request");
+    }
+
+    async fn provider_visible_tool_footprint(
+        &self,
+        ir: &PromptIR,
+        tools: &[ToolSchema],
+        model: &str,
+        required_tool: Option<&str>,
+    ) -> bamboo_llm::provider::Result<ProviderVisibleToolFootprint> {
+        if contains_completed_summary(ir) {
+            assert!(self.on_replacement.load(Ordering::SeqCst));
+            self.finalized_requests.fetch_add(1, Ordering::SeqCst);
+            if self.restore_original {
+                self.on_replacement.store(false, Ordering::SeqCst);
+            }
+        }
+        if self.oversized {
+            OversizedSummaryProjection::default()
+                .provider_visible_tool_footprint(ir, tools, model, required_tool)
+                .await
+        } else {
+            Ok(ProviderVisibleToolFootprint::default())
+        }
+    }
+}
+
+struct LiveSummaryProjectionRoute {
+    on_replacement: Arc<AtomicBool>,
+    original: Arc<dyn LLMProvider>,
+    replacement: Arc<dyn LLMProvider>,
+}
+
+impl LiveSummaryProjectionRoute {
+    fn current(&self) -> &Arc<dyn LLMProvider> {
+        if self.on_replacement.load(Ordering::SeqCst) {
+            &self.replacement
+        } else {
+            &self.original
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl LLMProvider for LiveSummaryProjectionRoute {
+    fn queued_provider_snapshot(
+        &self,
+    ) -> bamboo_llm::provider::Result<Option<Arc<dyn LLMProvider>>> {
+        Ok(Some(self.current().clone()))
+    }
+
+    async fn chat_stream(
+        &self,
+        _messages: &[Message],
+        _tools: &[ToolSchema],
+        _max_output_tokens: Option<u32>,
+        _model: &str,
+    ) -> bamboo_llm::provider::Result<LLMStream> {
+        panic!("round preparation should not dispatch the main request");
+    }
+
+    async fn provider_visible_tool_footprint(
+        &self,
+        ir: &PromptIR,
+        tools: &[ToolSchema],
+        model: &str,
+        required_tool: Option<&str>,
+    ) -> bamboo_llm::provider::Result<ProviderVisibleToolFootprint> {
+        self.current()
+            .provider_visible_tool_footprint(ir, tools, model, required_tool)
+            .await
+    }
+}
+
+#[tokio::test]
+async fn late_automatic_summary_projection_uses_the_bound_primary_route() {
+    use super::super::super::maybe_apply_mid_turn_context_compression;
+
+    for restore_original in [true, false] {
+        let on_replacement = Arc::new(AtomicBool::new(false));
+        let original_requests = Arc::new(AtomicUsize::new(0));
+        let replacement_requests = Arc::new(AtomicUsize::new(0));
+        let llm: Arc<dyn LLMProvider> = Arc::new(LiveSummaryProjectionRoute {
+            on_replacement: on_replacement.clone(),
+            original: Arc::new(SummaryProjectionRoute {
+                on_replacement: on_replacement.clone(),
+                restore_original,
+                oversized: false,
+                finalized_requests: original_requests.clone(),
+            }),
+            replacement: Arc::new(SummaryProjectionRoute {
+                on_replacement: on_replacement.clone(),
+                restore_original,
+                oversized: true,
+                finalized_requests: replacement_requests.clone(),
+            }),
+        });
+        let config = message_summary_config(Arc::new(SwitchingSummary { on_replacement }));
+        let mut session = automatic_message_summary_session();
+        let before = archive_state(&session);
+        let (events, mut received) = mpsc::channel(32);
+        let applied = maybe_apply_mid_turn_context_compression(
+            &mut session,
+            &config,
+            &llm,
+            &events,
+            "message-summary-1827",
+            "test-model",
+            &[],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            applied, restore_original,
+            "apply only on the bound live route"
+        );
+        assert_eq!(original_requests.load(Ordering::SeqCst), 1);
+        assert_eq!(replacement_requests.load(Ordering::SeqCst), 0);
+        if restore_original {
+            assert_eq!(session.compression_events.len(), 1);
+        } else {
+            assert_eq!(archive_state(&session), before);
+            assert!(session.conversation_summary.is_none());
+            assert!(
+                std::iter::from_fn(|| received.try_recv().ok()).any(|event| matches!(
+                    event,
+                    AgentEvent::ContextCompressionStatus {status, .. }
+                        if status == "cancelled_primary_route_changed"
+                ))
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn automatic_summary_rejected_by_the_complete_provider_request_is_not_repeated() {
+    use super::super::super::maybe_apply_mid_turn_context_compression;
+
+    let requests = Arc::new(AtomicUsize::new(0));
+    let config = message_summary_config(Arc::new(OversizedCompletedSummary {
+        requests: requests.clone(),
+        oversized: std::sync::atomic::AtomicBool::new(false),
+        last_effort: Mutex::new(None),
+    }));
+    let llm: Arc<dyn LLMProvider> = Arc::new(OversizedSummaryProjection::default());
+    let original_tools = [ToolSchema {
+        schema_type: "function".into(),
+        function: FunctionSchema {
+            name: "document_lookup".into(),
+            description: "Extended document lookup".into(),
+            parameters: serde_json::json!({"type":"object","properties":{}}),
+        },
+    }];
+    let mut session = automatic_message_summary_session();
+    let before = archive_state(&session);
+    let (events, mut received) = mpsc::channel(32);
+    assert!(!maybe_apply_mid_turn_context_compression(
+        &mut session,
+        &config,
+        &llm,
+        &events,
+        "message-summary-1827",
+        "test-model",
+        &original_tools,
+    )
+    .await
+    .unwrap());
+    assert!(
+        std::iter::from_fn(|| received.try_recv().ok()).any(|event| matches!(
+            event,
+            AgentEvent::ContextCompressionStatus { phase, status }
+                if phase == "mid-turn"
+                    && status.starts_with("failed_postcondition:provider request exceeds target (projected=")
+                    && status.contains(", target=")
+        )),
+        "the finalized summary must reach the complete provider request rejection",
+    );
+    let first_requests = requests.load(Ordering::Relaxed);
+    assert!(first_requests > 0);
+
+    session
+        .model_context_state
+        .get_or_insert_with(Default::default)
+        .advance_state_revision();
+    let cancel = CancellationToken::new();
+    prepare_round_context(
+        &mut session,
+        &config,
+        "test-model",
+        "message-summary-1827",
+        &original_tools,
+        &llm,
+        Some((&events, &cancel)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(archive_state(&session), before);
+    assert!(session.conversation_summary.is_none());
+    assert!(session.compression_events.is_empty());
+    assert_eq!(
+        requests.load(Ordering::Relaxed),
+        first_requests,
+        "preparing the same rejected candidate must not dispatch another summary",
+    );
+    assert!(
+        std::iter::from_fn(|| received.try_recv().ok()).any(|event| matches!(
+            event,
+            AgentEvent::ContextCompressionStatus { phase, status }
+                if phase == "pre-turn" && status == "deferred_no_progress"
+        ))
+    );
+
+    let budget = session.token_budget.clone().unwrap();
+    let manual = maybe_apply_summary_context_compression_with_budget(
+        &mut session,
+        &config,
+        "test-model",
+        "message-summary-1827",
+        &original_tools,
+        &llm,
+        &budget,
+        None,
+        "manual",
+        Some(CompressionTriggerType::Manual),
+        None,
+        None,
+        &super::super::RoundSummaryDeadline::new(),
+    )
+    .await;
+    assert!(matches!(manual, Err(AgentError::Budget(message))
+        if message.contains("Estimated provider request exceeds the compression target")));
+    let manual_requests = requests.load(Ordering::Relaxed);
+    assert!(manual_requests > first_requests);
+    assert!(!force_overflow_context_recovery(
+        &mut session,
+        &config,
+        "test-model",
+        "message-summary-1827",
+        &original_tools,
+        &llm,
+        None,
+    )
+    .await
+    .unwrap());
+    let overflow_requests = requests.load(Ordering::Relaxed);
+    assert!(overflow_requests > manual_requests);
+    assert_eq!(archive_state(&session), before);
+    assert!(session.conversation_summary.is_none());
+
+    let new_route: Arc<dyn LLMProvider> = Arc::new(OversizedSummaryProjection::default());
+    assert!(!maybe_apply_mid_turn_context_compression(
+        &mut session,
+        &config,
+        &new_route,
+        &events,
+        "message-summary-1827",
+        "test-model",
+        &original_tools,
+    )
+    .await
+    .unwrap());
+    let new_route_requests = requests.load(Ordering::Relaxed);
+    assert!(new_route_requests > overflow_requests);
+    assert_eq!(archive_state(&session), before);
+
+    let mut changed_tools = original_tools.clone();
+    changed_tools[0].function.description = "Compact document lookup".into();
+    prepare_round_context(
+        &mut session,
+        &config,
+        "test-model",
+        "message-summary-1827",
+        &changed_tools,
+        &new_route,
+        Some((&events, &cancel)),
+    )
+    .await
+    .unwrap();
+    assert!(requests.load(Ordering::Relaxed) > new_route_requests);
+    assert_eq!(session.compression_events.len(), 1);
+    assert!(session.conversation_summary.is_some());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn summary_rejection_with_a_changed_shell_snapshot_does_not_suppress_retry() {
+    use super::super::super::maybe_apply_mid_turn_context_compression;
+    use bamboo_agent_core::tools::{Tool, ToolCtx, ToolOutcome};
+    use bamboo_tools::tools::{ExecCommandTool, WriteStdinTool};
+    use std::time::Duration;
+
+    let summary = Arc::new(GatedBackgroundSummary {
+        output: COMPLETED_SUMMARY,
+        ..Default::default()
+    });
+    let config = message_summary_config(summary.clone());
+    let llm: Arc<dyn LLMProvider> = Arc::new(OversizedSummaryProjection {
+        context_to_reject: Some("Shell session handles".into()),
+    });
+    let mut session = automatic_message_summary_session();
+    session.id = "late-summary-shell-snapshot".into();
+    let id = session.id.clone();
+    let before = archive_state(&session);
+    let (events, mut received) = mpsc::channel(32);
+    let poll = WriteStdinTool::new();
+    let schemas = [poll.to_schema()];
+    let tool_context = || {
+        let mut context = ToolCtx::none("late-summary-shell-snapshot");
+        context.session_id = Some(Arc::from(id.as_str()));
+        context
+    };
+    let (handle, rejected) = {
+        let first = maybe_apply_mid_turn_context_compression(
+            &mut session,
+            &config,
+            &llm,
+            &events,
+            &id,
+            "test-model",
+            &schemas,
+        );
+        tokio::pin!(first);
+        tokio::select! {
+            result = &mut first => panic!("summary did not reach the model: {result:?}"),
+            started = tokio::time::timeout(Duration::from_secs(5), summary.started.notified()) => {
+                started.expect("summary provider did not start");
+            }
+        }
+        let ToolOutcome::Completed(shell) = ExecCommandTool::new()
+            .invoke(
+                serde_json::json!({"cmd": "cat", "interactive": true, "yield_time_ms": 250}),
+                tool_context(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected a live shell");
+        };
+        let shell: serde_json::Value = serde_json::from_str(&shell.result).unwrap();
+        assert_eq!(shell["status"], "running");
+        let handle = shell["session_id"].as_str().unwrap().to_owned();
+        summary.release.add_permits(8);
+        (handle, first.await)
+    };
+    let ToolOutcome::Completed(terminal) = poll
+        .invoke(
+            serde_json::json!({"session_id": handle, "eof": true, "yield_time_ms": 5000}),
+            tool_context(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected a terminal shell result");
+    };
+    let terminal: serde_json::Value = serde_json::from_str(&terminal.result).unwrap();
+    assert_eq!(terminal["exit_code"], 0);
+    assert!(!rejected.unwrap());
+    assert_eq!(archive_state(&session), before);
+    assert!(
+        std::iter::from_fn(|| received.try_recv().ok()).any(|event| matches!(
+            event,
+            AgentEvent::ContextCompressionStatus {status, .. }
+                if status.starts_with("failed_postcondition:provider request exceeds target")
+        ))
+    );
+    let initial_requests = summary.requests.lock().unwrap().len();
+
+    let cancel = CancellationToken::new();
+    prepare_round_context(
+        &mut session,
+        &config,
+        "test-model",
+        &id,
+        &schemas,
+        &llm,
+        Some((&events, &cancel)),
+    )
+    .await
+    .unwrap();
+    assert!(summary.requests.lock().unwrap().len() > initial_requests);
+    assert_eq!(session.compression_events.len(), 1);
+}
+
+#[tokio::test]
+async fn equivalent_size_task_edit_allows_a_new_summary_projection() {
+    use super::super::super::maybe_apply_mid_turn_context_compression;
+    use super::super::{
+        build_compression_context_blocks, retrieval_window_preflight, summary_boundary_fixed_tokens,
+    };
+    use bamboo_domain::{TaskItem, TaskItemStatus, TaskList};
+
+    async fn projection_costs(
+        session: &Session,
+        config: &AgentLoopConfig,
+        llm: &Arc<dyn LLMProvider>,
+    ) -> (u32, usize, bool, u32, u32) {
+        let budget = config
+            .context_management
+            .apply_compression_policy(session.token_budget.clone().unwrap());
+        let counter = TiktokenTokenCounter::default();
+        let preflight =
+            retrieval_window_preflight(session, config, "test-model", &[], llm, &budget, &counter)
+                .await
+                .unwrap();
+        let fixed = summary_boundary_fixed_tokens(
+            session,
+            config,
+            "test-model",
+            &[],
+            llm,
+            &budget,
+            &counter,
+            None,
+        )
+        .await
+        .unwrap();
+        let block_tokens = build_compression_context_blocks(session, None)
+            .iter()
+            .map(|block| counter.count_message(&block.render_runtime_context_message()))
+            .sum();
+        (
+            preflight.active_tokens,
+            preflight.ledger_rendered_bytes,
+            preflight.history_slice_callable,
+            fixed,
+            block_tokens,
+        )
+    }
+
+    let requests = Arc::new(AtomicUsize::new(0));
+    let config = message_summary_config(Arc::new(OversizedCompletedSummary {
+        requests: requests.clone(),
+        oversized: AtomicBool::new(false),
+        last_effort: Mutex::new(None),
+    }));
+    let mut session = automatic_message_summary_session();
+    let now = chrono::Utc::now();
+    session.task_list = Some(TaskList {
+        session_id: session.id.clone(),
+        title: String::new(),
+        items: vec![TaskItem {
+            id: "current-task".into(),
+            description: "Document the chosen approach".into(),
+            status: TaskItemStatus::InProgress,
+            ..TaskItem::default()
+        }],
+        created_at: now,
+        updated_at: now,
+    });
+    // Event framing can vary the estimated cost of equal-width titles.
+    // Use the real preflight and the fixed projection to find an actual tie.
+    let probe: Arc<dyn LLMProvider> = Arc::new(OversizedSummaryProjection::default());
+    let mut titles = HashMap::new();
+    let mut equivalent = None;
+    for index in 0..128 {
+        let title = format!("Review subject {index:03}");
+        session.task_list.as_mut().unwrap().title = title.clone();
+        let costs = projection_costs(&session, &config, &probe).await;
+        if let Some(original) = titles.insert(costs, title.clone()) {
+            equivalent = Some((original, title));
+            break;
+        }
+    }
+    let (original, replacement) = equivalent.expect("provider projections with matching estimates");
+    let llm: Arc<dyn LLMProvider> = Arc::new(OversizedSummaryProjection {
+        context_to_reject: Some(format!("Current Task List: {original}")),
+    });
+    session.task_list.as_mut().unwrap().title = original;
+    let (events, mut received) = mpsc::channel(32);
+    assert!(!maybe_apply_mid_turn_context_compression(
+        &mut session,
+        &config,
+        &llm,
+        &events,
+        "message-summary-1827",
+        "test-model",
+        &[],
+    )
+    .await
+    .unwrap());
+    assert!(
+        std::iter::from_fn(|| received.try_recv().ok()).any(|event| matches!(
+            event,
+            AgentEvent::ContextCompressionStatus {status, .. }
+                if status.starts_with("failed_postcondition:provider request exceeds target")
+        ))
+    );
+    let first_requests = requests.load(Ordering::Relaxed);
+    assert!(first_requests > 0);
+    assert!(session.conversation_summary.is_none());
+
+    let cancel = CancellationToken::new();
+    prepare_round_context(
+        &mut session,
+        &config,
+        "test-model",
+        "message-summary-1827",
+        &[],
+        &llm,
+        Some((&events, &cancel)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(requests.load(Ordering::Relaxed), first_requests);
+
+    let original_costs = projection_costs(&session, &config, &llm).await;
+    session.task_list.as_mut().unwrap().title = replacement;
+    assert_eq!(
+        projection_costs(&session, &config, &llm).await,
+        original_costs
+    );
+
+    prepare_round_context(
+        &mut session,
+        &config,
+        "test-model",
+        "message-summary-1827",
+        &[],
+        &llm,
+        Some((&events, &cancel)),
+    )
+    .await
+    .unwrap();
+    assert!(
+        requests.load(Ordering::Relaxed) > first_requests,
+        "the same-size Task edit must reopen projection"
+    );
+    assert_eq!(session.compression_events.len(), 1);
+    assert!(session.conversation_summary.is_some());
 }
 
 #[tokio::test]
@@ -890,6 +1897,10 @@ async fn run_message_summary_with_events(
 async fn message_summary_excludes_tools_and_metadata_from_summary_and_next_request() {
     let mut session = message_summary_session();
     session.force_manual_compression = Some("PRIVATE_MANUAL_TOOL_ARGUMENT".into());
+    session.messages.insert(
+        session.messages.len() - 1,
+        Message::tool_result("older-call", "PRIVATE_TOOL_ORPHAN"),
+    );
     let originals = session.messages.clone();
     let current = session.messages.last().unwrap().clone();
     let boundary = provider_transcript_boundary_sha256(Some("test"), Some("openai")).unwrap();
@@ -947,6 +1958,7 @@ async fn message_summary_excludes_tools_and_metadata_from_summary_and_next_reque
         "PRIVATE_METADATA",
         "PRIVATE_NATIVE_REASONING",
         "PRIVATE_MANUAL_TOOL_ARGUMENT",
+        "PRIVATE_TOOL_ORPHAN",
     ] {
         assert!(!sent.contains(excluded), "summary source leaked {excluded}");
     }
@@ -1084,6 +2096,11 @@ async fn automatic_message_summary_compresses_once_after_the_last_tool_result() 
     session
         .messages
         .insert(previous_turn_end, abandoned_poll.clone());
+    let late_result =
+        Message::tool_result("private-tool-call", "Late output from the earlier batch");
+    session
+        .messages
+        .insert(previous_turn_end + 1, late_result.clone());
     let mut second = calls[0].clone();
     second.id = "last-call".into();
     calls.push(second);
@@ -1181,22 +2198,29 @@ async fn automatic_message_summary_compresses_once_after_the_last_tool_result() 
         .collect::<Vec<_>>();
     assert_eq!(statuses, ["started", "completed"]);
 
-    let saved = storage.load_session(&session.id).await.unwrap().unwrap();
+    let reopened = bamboo_storage::SessionStoreV2::new(directory.path().to_path_buf())
+        .await
+        .unwrap();
+    let saved = reopened.load_session(&session.id).await.unwrap().unwrap();
     assert_eq!(saved.compression_events.len(), 1);
     assert_eq!(saved.compression_events[0].id, applied.id);
     assert_eq!(saved.messages.len(), session.messages.len());
-    let mut saved_poll = saved.messages[previous_turn_end].clone();
-    assert!(saved_poll.compressed);
-    assert_eq!(
-        saved_poll.compressed_by_event_id.take(),
-        Some(applied.id.clone())
-    );
-    saved_poll.compressed = false;
-    assert_eq!(
-        serde_json::to_value(&saved_poll).unwrap(),
-        serde_json::to_value(&abandoned_poll).unwrap(),
-        "archive the exact historical call without fabricating a result"
-    );
+    for (saved, original) in saved.messages[previous_turn_end..]
+        .iter()
+        .zip([abandoned_poll, late_result])
+    {
+        let mut saved = saved.clone();
+        assert!(saved.compressed);
+        assert_eq!(
+            saved.compressed_by_event_id.take().as_ref(),
+            Some(&applied.id)
+        );
+        saved.compressed = false;
+        assert_eq!(
+            serde_json::to_value(saved).unwrap(),
+            serde_json::to_value(original).unwrap()
+        );
+    }
 }
 
 #[tokio::test]

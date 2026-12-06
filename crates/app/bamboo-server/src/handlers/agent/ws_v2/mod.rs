@@ -3,7 +3,7 @@
 //! One WebSocket replaces the two v1 SSE streams (`GET /events/{id}` +
 //! `GET /stream`) plus a minimal `stop` control uplink, so a mobile client uses
 //! ONE connection instead of two SSE + scattered POSTs. The v1 SSE/REST
-//! endpoints stay UNCHANGED (dual-track per `docs/api-v2-transport.md` §8.1).
+//! endpoints remain available.
 //!
 //! ## Channels (server→client)
 //! - `feed` — the account `ChangeEvent` stream (reuses `plan_replay` + journal).
@@ -868,6 +868,16 @@ async fn subscribe_with_actor_resume(
                 return;
             }
             forwarders::spawn_side_chat_forwarder(state, source_id, out_tx, encoding, ch.to_owned())
+        }
+        Channel::Agent(sid) if state.local_chats.contains(&sid).await => {
+            forwarders::spawn_local_chat_forwarder(
+                state.clone(),
+                sid,
+                out_tx,
+                encoding,
+                ch.to_owned(),
+                actor_host_owner,
+            )
         }
         Channel::Agent(sid) => {
             // The session must exist; otherwise ignore (parity with the v1

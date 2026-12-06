@@ -885,6 +885,103 @@ fn direct_request(
         .build()
 }
 
+#[tokio::test]
+async fn background_message_summary_requires_feature_flag() {
+    use bamboo_compression::{BudgetStrategy, TokenBudget};
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct SummaryProbe {
+        summary_started: Notify,
+        main_requests: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl LLMProvider for SummaryProbe {
+        async fn chat_stream(
+            &self,
+            _messages: &[Message],
+            _tools: &[ToolSchema],
+            _max_output_tokens: Option<u32>,
+            model: &str,
+        ) -> Result<LLMStream, LLMError> {
+            if model == "flag-summary-model" {
+                self.summary_started.notify_one();
+                return std::future::pending().await;
+            }
+            self.main_requests.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::pin(stream::iter([
+                Ok(LLMChunk::Token("main reply".into())),
+                Ok(LLMChunk::Done),
+            ])))
+        }
+    }
+
+    for enabled in [false, true] {
+        let mut config = bamboo_llm::Config::default();
+        assert!(!config.features.async_message_summary);
+        config.context_management.strategy =
+            bamboo_config::ContextManagementStrategy::MessageSummary;
+        config.features.async_message_summary = enabled;
+        let probe = Arc::new(SummaryProbe::default());
+        let (directory, agent, storage) =
+            build_direct_execute_agent_with_config(probe.clone(), None, None, config).await;
+        let mut session = Session::new("async-message-summary-feature", "test-model");
+        session.token_budget = Some(TokenBudget::with_safety_margin(
+            32_000,
+            1_000,
+            BudgetStrategy::default(),
+            0,
+        ));
+        session.add_message(Message::user("Earlier design requirements. ".repeat(500)));
+        session.add_message(Message::assistant("Earlier design was verified.", None));
+        session.add_message(Message::user("Continue with the current request."));
+        session.force_manual_compression = Some(String::new());
+        storage.save_session(&session).await.unwrap();
+        let cancel = CancellationToken::new();
+        let (event_tx, _events) = mpsc::channel(64);
+        let request = crate::runtime::ExecuteRequestBuilder::new("", event_tx, cancel.clone())
+            .model("test-model")
+            .summarization_model("flag-summary-model")
+            .summarization_model_provider(probe.clone())
+            .app_data_dir(directory.path().to_path_buf())
+            .build();
+        {
+            let execute = agent.execute(&mut session, request);
+            tokio::pin!(execute);
+            if enabled {
+                tokio::time::timeout(Duration::from_secs(5), &mut execute)
+                    .await
+                    .expect("the enabled background job must not wait on a summary")
+                    .unwrap();
+                tokio::time::timeout(Duration::from_secs(5), probe.summary_started.notified())
+                    .await
+                    .expect("the enabled summary provider should be started");
+                assert_eq!(probe.main_requests.load(Ordering::SeqCst), 1);
+                cancel.cancel();
+            } else {
+                tokio::select! {
+                    _ = &mut execute => panic!("the disabled flag must retain synchronous compression"),
+                    started = tokio::time::timeout(Duration::from_secs(5), probe.summary_started.notified()) => {
+                        started.expect("the synchronous summary provider should be started");
+                    }
+                }
+                assert_eq!(probe.main_requests.load(Ordering::SeqCst), 0);
+                cancel.cancel();
+                let result = tokio::time::timeout(Duration::from_secs(5), &mut execute)
+                    .await
+                    .expect("cancellation must release the synchronous summary");
+                assert!(matches!(
+                    result,
+                    Err(bamboo_agent_core::AgentError::Cancelled)
+                ));
+            }
+        }
+        assert!(session.compression_events.is_empty());
+    }
+}
+
 struct RoundModelLimitProvider {
     section: Arc<bamboo_config::LiveSection<bamboo_config::ModelLimitsSection>>,
     output_limits: Mutex<Vec<Option<u32>>>,

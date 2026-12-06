@@ -683,6 +683,7 @@ fn make_queued_run_record(
         status: ScheduleRunStatus::Queued,
         outcome_reason: None,
         session_id: None,
+        session_created_at: None,
         workflow_run_id: None,
         dispatch_lag_ms: None,
         execution_duration_ms: None,
@@ -714,6 +715,7 @@ fn make_fallback_run_record(
         status,
         outcome_reason: None,
         session_id: None,
+        session_created_at: None,
         workflow_run_id: None,
         dispatch_lag_ms: None,
         execution_duration_ms: None,
@@ -801,6 +803,22 @@ fn apply_terminal_run_status(
             )))
         }
     }
+}
+
+fn workflow_occurrence<'a>(
+    records: &'a mut HashMap<String, ScheduleRunRecord>,
+    schedule_id: &str,
+    run_id: &str,
+    expected: ScheduleRunStatus,
+) -> io::Result<&'a mut ScheduleRunRecord> {
+    records
+        .get_mut(run_id)
+        .filter(|record| {
+            record.schedule_id == schedule_id
+                && record.run_id == run_id
+                && record.status == expected
+        })
+        .ok_or_else(|| other_io_error("expected Workflow schedule record is unavailable"))
 }
 
 #[derive(Debug, Clone)]
@@ -898,6 +916,19 @@ impl ScheduleStore {
         let out = f(&mut index)?;
         self.persist_updated_index(&mut index).await?;
         Ok(out)
+    }
+
+    async fn update_index_after_persistence<T>(
+        &self,
+        update: impl FnOnce(&mut SchedulesIndex) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let _guard = self.write_lock.lock().await;
+        let mut index = self.index.write().await;
+        let mut updated = index.clone();
+        let result = update(&mut updated)?;
+        self.persist_updated_index(&mut updated).await?;
+        *index = updated;
+        Ok(result)
     }
 
     async fn persist_updated_index(&self, index: &mut SchedulesIndex) -> io::Result<()> {
@@ -1869,26 +1900,91 @@ impl ScheduleStore {
         run_id: &str,
         workflow_run_id: &str,
     ) -> io::Result<()> {
-        let _guard = self.write_lock.lock().await;
-        let mut index = self.index.write().await;
-        let mut updated = index.clone();
-        let record = updated
-            .run_records
-            .get_mut(run_id)
-            .filter(|record| {
-                record.schedule_id == schedule_id && record.status == ScheduleRunStatus::Running
-            })
-            .ok_or_else(|| other_io_error("running schedule record is unavailable"))?;
-        record.workflow_run_id = Some(workflow_run_id.to_string());
-        updated.updated_at = Utc::now();
-        atomic_write_json(
-            &self.index_path,
-            serde_json::to_vec_pretty(&updated)
-                .map_err(|error| other_io_error(error.to_string()))?,
-        )
-        .await?;
-        *index = updated;
-        Ok(())
+        self.update_index_after_persistence(|index| {
+            let record = workflow_occurrence(
+                &mut index.run_records,
+                schedule_id,
+                run_id,
+                ScheduleRunStatus::Running,
+            )?;
+            record.workflow_run_id = Some(workflow_run_id.to_string());
+            Ok(())
+        })
+        .await
+    }
+
+    pub(super) async fn bind_workflow_occurrence_session(
+        &self,
+        schedule_id: &str,
+        run_id: &str,
+        session_id: &str,
+    ) -> io::Result<()> {
+        self.update_index_after_persistence(|index| {
+            let record = workflow_occurrence(
+                &mut index.run_records,
+                schedule_id,
+                run_id,
+                ScheduleRunStatus::Running,
+            )?;
+            record.session_id = Some(session_id.to_owned());
+            Ok(())
+        })
+        .await
+    }
+
+    /// Commit the exact occurrence. Missed is only for a rejected queue
+    /// handoff. A job without a correlation can settle only before binding.
+    pub(super) async fn finish_workflow_occurrence(
+        &self,
+        schedule_id: &str,
+        run_id: &str,
+        correlation: Option<(&str, &str)>,
+        status: ScheduleRunStatus,
+        outcome_reason: Option<String>,
+    ) -> io::Result<()> {
+        self.update_index_after_persistence(|index| {
+            let missed = status == ScheduleRunStatus::Missed;
+            let expected = if missed {
+                ScheduleRunStatus::Queued
+            } else {
+                ScheduleRunStatus::Running
+            };
+            let record =
+                workflow_occurrence(&mut index.run_records, schedule_id, run_id, expected)?;
+            let correlated = match correlation {
+                Some((session_id, workflow_id)) => {
+                    record.session_id.as_deref() == Some(session_id)
+                        && record.workflow_run_id.as_deref() == Some(workflow_id)
+                }
+                None => record.workflow_run_id.is_none(),
+            };
+            if !correlated {
+                return Err(other_io_error("running Workflow correlation changed"));
+            }
+            let now = Utc::now();
+            if let Some(entry) = index
+                .schedules
+                .get_mut(schedule_id)
+                .filter(|entry| entry.id == schedule_id)
+            {
+                if missed {
+                    entry.state.queued_run_count = entry.state.queued_run_count.saturating_sub(1);
+                    record_missed_occurrence(entry);
+                } else {
+                    apply_terminal_run_status(entry, status, now)?;
+                }
+                entry.updated_at = now;
+            } else if !index
+                .schedules
+                .values()
+                .any(|entry| entry.id == schedule_id)
+            {
+                return Err(other_io_error("Workflow schedule is unavailable"));
+            }
+            update_run_record_terminal(record, status, now, outcome_reason, None);
+            Ok(())
+        })
+        .await
     }
 
     pub(crate) async fn note_workflow_unknown(
@@ -1927,6 +2023,76 @@ impl ScheduleStore {
                 });
             record.session_id = Some(session_id.to_string());
             Ok(())
+        })
+        .await
+    }
+
+    pub(super) async fn bind_native_run_session(
+        &self,
+        schedule_id: &str,
+        run_id: &str,
+        session: &bamboo_domain::Session,
+    ) -> io::Result<()> {
+        self.update_index_after_persistence(|index| {
+            let record = index
+                .run_records
+                .get_mut(run_id)
+                .filter(|record| {
+                    record.schedule_id == schedule_id
+                        && record.status == ScheduleRunStatus::Running
+                        && record.session_id.is_none()
+                        && record.workflow_run_id.is_none()
+                })
+                .ok_or_else(|| {
+                    other_io_error("unbound native Schedule occurrence is unavailable")
+                })?;
+            record.session_id = Some(session.id.clone());
+            record.session_created_at = Some(session.created_at);
+            Ok(())
+        })
+        .await
+    }
+
+    pub(super) async fn list_running_native_occurrences(&self) -> Vec<ScheduleRunRecord> {
+        self.index
+            .read()
+            .await
+            .run_records
+            .values()
+            .filter(|record| {
+                record.status == ScheduleRunStatus::Running
+                    && record.session_created_at.is_some()
+                    && record.workflow_run_id.is_none()
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub(super) async fn finish_native_occurrence(
+        &self,
+        schedule_id: &str,
+        run_id: &str,
+        session: &bamboo_domain::Session,
+        status: ScheduleRunStatus,
+        outcome_reason: Option<String>,
+    ) -> io::Result<bool> {
+        self.update_index_after_persistence(|index| {
+            let Some(record) = index.run_records.get_mut(run_id).filter(|record| {
+                record.schedule_id == schedule_id
+                    && record.status == ScheduleRunStatus::Running
+                    && record.session_id.as_deref() == Some(session.id.as_str())
+                    && record.session_created_at == Some(session.created_at)
+                    && record.workflow_run_id.is_none()
+            }) else {
+                return Ok(false);
+            };
+            let now = Utc::now();
+            if let Some(entry) = index.schedules.get_mut(schedule_id) {
+                apply_terminal_run_status(entry, status, now)?;
+                entry.updated_at = now;
+            }
+            update_run_record_terminal(record, status, now, outcome_reason, None);
+            Ok(true)
         })
         .await
     }
@@ -2015,6 +2181,23 @@ impl ScheduleStore {
             .await
     }
 
+    /// Remove a manual claim after the worker queue rejects that exact job.
+    pub(super) async fn discard_unsubmitted_manual_run(
+        &self,
+        schedule_id: &str,
+        run_id: &str,
+    ) -> io::Result<()> {
+        self.update_index(|index| {
+            if index.run_records.get(run_id).is_some_and(|record| {
+                record.schedule_id == schedule_id && record.status == ScheduleRunStatus::Queued
+            }) {
+                index.run_records.remove(run_id);
+            }
+            Ok(())
+        })
+        .await
+    }
+
     async fn create_run_now_inner(
         &self,
         id: &str,
@@ -2080,6 +2263,7 @@ mod tests {
             status,
             outcome_reason: None,
             session_id: None,
+            session_created_at: None,
             workflow_run_id: None,
             dispatch_lag_ms: None,
             execution_duration_ms: None,

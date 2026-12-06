@@ -100,6 +100,8 @@ fn metadata_revision_exhausted(session_id: &str) -> HttpResponse {
 enum ConfigPatchError {
     StaleVersion(u64),
     RevisionExhausted,
+    InvalidModel(String),
+    ActiveUltra,
     PermissionScopeChanged,
     PermissionAudit(bamboo_domain::PermissionAuditRevisionExhausted),
 }
@@ -222,6 +224,9 @@ pub async fn patch_session(
     req: web::Json<SessionPatchBody>,
 ) -> Result<HttpResponse> {
     let session_id = path.into_inner();
+    if state.local_chats.contains(&session_id).await {
+        return Ok(crate::handlers::agent::local_chat::unsupported_mutation());
+    }
     let req = match req.into_inner() {
         SessionPatchBody::Category(patch) => {
             return patch_category(state, session_id, &http_req, patch.category.as_deref()).await;
@@ -604,15 +609,15 @@ pub async fn patch_session(
                         .release_activation_across_cached_scopes(&commit_session_id)
                         .await;
                 }
+                let workspace = match session.workspace_path_meta().map(std::path::PathBuf::from) {
+                    Some(path) => Some(tokio::fs::canonicalize(&path).await.unwrap_or(path)),
+                    None => None,
+                };
                 commit_state.sessions.insert(
                     commit_session_id.clone(),
                     std::sync::Arc::new(bamboo_engine::SessionSnapshot::new(session.clone())),
                 );
-                if let Some(workspace) = session
-                    .workspace_path_meta()
-                    .map(std::path::PathBuf::from)
-                    .and_then(|path| std::fs::canonicalize(&path).ok().or(Some(path)))
-                {
+                if let Some(workspace) = workspace {
                     commit_state.workspace_resolver.publish_resolved_workspace(
                         &commit_session_id,
                         workspace,
@@ -793,8 +798,8 @@ pub async fn patch_session(
             patch_test_hooks::pause_after_authoritative_fields(&session_id).await;
         }
 
-        // Serialize local commits and cache publication. The Supervisor
-        // reloads under the physical writer lock as other Hosts also write it.
+        // Serialize local commits and cache publication. Model edits also reload
+        // under the physical writer lock to preserve concurrent runtime writes.
         let guard = state.persistence.acquire_lock(&session_id).await;
         let Some(mut session) = state
             .persistence
@@ -817,6 +822,28 @@ pub async fn patch_session(
             &patch_test_hooks::execution_profile_key(&state.app_data_dir, &session_id),
         )
         .await;
+        let edits_model_profile = req.model.is_some()
+            || req.model_ref.is_some()
+            || req.provider.is_some()
+            || req.reasoning_effort.is_some()
+            || req.clear_reasoning_effort == Some(true);
+        let active_profile = edits_model_profile && is_session_running(&state, &session_id).await;
+        let active_model_config = if active_profile {
+            if !bamboo_engine::session_app::provider_model::supports_live_model_selection(&session)
+            {
+                return Ok(HttpResponse::Conflict().json(serde_json::json!({
+                    "error": crate::error::error_value("This running execution has a fixed model assignment"),
+                    "session_id": session_id,
+                })));
+            }
+            if req.model_ref.is_some() || req.model.is_some() || req.provider.is_some() {
+                Some(state.config.read().await.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let supervisor = session.supervisor_incarnation_id().is_some();
         let edit = |session: &mut bamboo_domain::Session| {
             if let Some(expected) = config_expected_version {
@@ -834,6 +861,12 @@ pub async fn patch_session(
                 return Err(ConfigPatchError::PermissionScopeChanged);
             }
 
+            if active_profile
+                && session.root_orchestration_only_enabled()
+                && (req.reasoning_effort.is_some() || req.clear_reasoning_effort == Some(true))
+            {
+                return Err(ConfigPatchError::ActiveUltra);
+            }
             let prev_model = session.model.clone();
             let prev_model_ref = session.model_ref.clone();
             let prev_provider = session.provider_name();
@@ -893,25 +926,51 @@ pub async fn patch_session(
 
             let model_changed = session.model != prev_model
                 || session.model_ref != prev_model_ref
-                || (supervisor && session.provider_name() != prev_provider);
+                || session.provider_name() != prev_provider;
+            if model_changed {
+                if let Some(live) = active_model_config.as_ref() {
+                    let target = session.model_ref.clone().unwrap_or_else(|| {
+                        bamboo_domain::ProviderModelRef::new(
+                            session
+                                .provider_name()
+                                .unwrap_or_else(|| live.effective_default_provider().into()),
+                            &session.model,
+                        )
+                    });
+                    bamboo_engine::model_config_helper::try_resolve_primary_model(
+                        live,
+                        &state.provider_registry,
+                        &target,
+                    )
+                    .map_err(|error| ConfigPatchError::InvalidModel(error.to_string()))?;
+                }
+                if session.model != prev_model || session.provider_name() != prev_provider {
+                    session.clear_responses_continuation();
+                }
+            }
             let reasoning_changed = session.reasoning_effort != prev_reasoning;
             let config_changed =
                 model_changed || reasoning_changed || permission_transition.is_some();
             if config_changed {
                 session.metadata_version = match session.metadata_version.checked_add(1) {
                     Some(version) => version,
-                    None if !supervisor => u64::MAX,
+                    None if !supervisor && !model_changed && !reasoning_changed => u64::MAX,
                     None => return Err(ConfigPatchError::RevisionExhausted),
                 };
+            }
+            if model_changed || reasoning_changed {
+                session
+                    .advance_model_selection_revision()
+                    .ok_or(ConfigPatchError::RevisionExhausted)?;
             }
             session.updated_at = chrono::Utc::now();
             Ok((model_changed, reasoning_changed, permission_transition))
         };
 
-        let outcome = if supervisor {
+        let outcome = if supervisor || edits_model_profile {
             match state
                 .session_store
-                .update_supervisor_execution_profile(&session, edit)
+                .update_session_execution_profile(&session, edit)
                 .await
             {
                 Ok(result) => result.map(|(committed, changes)| {
@@ -957,6 +1016,18 @@ pub async fn patch_session(
             }
             Err(ConfigPatchError::RevisionExhausted) => {
                 return Ok(metadata_revision_exhausted(&session_id));
+            }
+            Err(ConfigPatchError::ActiveUltra) => {
+                return Ok(HttpResponse::Conflict().json(serde_json::json!({
+                    "error": crate::error::error_value("Ordinary reasoning effort is locked while Ultra is running"),
+                    "session_id": session_id,
+                })));
+            }
+            Err(ConfigPatchError::InvalidModel(detail)) => {
+                return Ok(HttpResponse::BadRequest().json(serde_json::json!({
+                    "error": crate::error::error_value(detail),
+                    "session_id": session_id,
+                })));
             }
             Err(ConfigPatchError::PermissionScopeChanged) => {
                 return Ok(HttpResponse::PreconditionFailed().json(serde_json::json!({

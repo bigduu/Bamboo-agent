@@ -26,12 +26,15 @@ Counters persist across reloads and are scoped to the goal. A resumed goal respe
 
 A terminal Gold review confirms achievement before the Goal becomes complete.
 Gold can continue an unfinished Goal across successive work rounds within the
-Run's resource limits. The saved continuation count records how many automatic
-work rounds have started. If the no-progress guard stops the Run or verification
-becomes unavailable, the objective and review history remain available for
-resume. The old `max_auto_continuations` config field is accepted for
-compatibility with stored settings. The previous `continuation_budget` stop
-reason remains readable in saved history.
+Run's resource limits. A blocked report goes through Gold review regardless of
+the number of prior attempts. The terminal gate accepts a blocked verdict when
+it meets the confidence threshold, identifies a required external prerequisite,
+and gives no actionable next step. The saved continuation count records how many
+automatic work rounds have started. If the no-progress guard stops the Run or
+verification becomes unavailable, the objective and review history remain
+available for resume. The old `max_auto_continuations` config field is accepted
+for compatibility with stored settings. The previous `continuation_budget`
+stop reason remains readable in saved history.
 
 A session can explicitly set `gold_config.resume_after_restart` to `true`
 to allow one startup continuation of that Goal. This applies to an ordinary

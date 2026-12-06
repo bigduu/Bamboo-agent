@@ -7,7 +7,9 @@
 use async_trait::async_trait;
 use bamboo_domain::session::runtime_state::ChildWaitPolicy;
 use bamboo_domain::Session;
-use bamboo_domain::{AdmissionCommit, AdmissionGate, IdleChildDraftCall};
+use bamboo_domain::{
+    AdmissionCommit, AdmissionGate, ChildSteeringInput, ChildSteeringRecord, IdleChildDraftCall,
+};
 use std::collections::HashMap;
 
 mod actions;
@@ -25,9 +27,10 @@ pub mod ticket_creator;
 mod tests;
 
 pub use actions::{
-    apply_child_session_update, assemble_session_tree, build_session_tree_action,
-    cancel_child_action, create_child_action, create_idle_child_draft_action,
-    create_shared_child_action, create_ticket_child_action, delete_child_action, get_child_action,
+    apply_child_draft_message, apply_child_session_update, assemble_session_tree,
+    build_session_tree_action, cancel_child_action, create_child_action,
+    create_idle_child_draft_action, create_shared_child_action, create_ticket_child_action,
+    delete_child_action, deliver_stopped_child_steering, get_child_action,
     rollback_failed_wait_launch, run_child_action, send_message_to_child_action,
     send_message_to_child_action_with_gate, update_child_action,
     update_child_action_with_background, ChildSessionUpdate, SessionTreeNode,
@@ -42,6 +45,43 @@ pub use helpers::{
 pub use inspection::{inspect_child_action, inspect_child_report_action};
 pub use result_projection::{unavailable_child_result, MAX_CHILD_RESULT_BYTES};
 pub use shared_workspace::resolve_shared_child_workspace;
+
+/// One idle assignment to an existing resident. Both the workspace and task
+/// are part of the same durable tool call.
+pub struct ResidentIdleAssignment {
+    pub workspace: String,
+    pub workspace_source: crate::project_context::WorkspaceSource,
+    pub permission_audit: bamboo_domain::PermissionAuditSeed,
+    pub no_human_approver: bool,
+    pub task: ResidentIdleTask,
+}
+
+pub enum ResidentIdleTask {
+    Reset(ChildSessionUpdate),
+    Accumulate(String),
+}
+
+impl ResidentIdleAssignment {
+    pub fn apply(self, child: &mut Session) -> Result<(), ChildSessionError> {
+        match self.task {
+            ResidentIdleTask::Reset(update) => {
+                apply_child_session_update(child, update)?;
+            }
+            ResidentIdleTask::Accumulate(message) => apply_child_draft_message(child, &message)?,
+        }
+        child.workspace = Some(self.workspace.clone());
+        child.set_workspace_path_meta(&self.workspace);
+        child.metadata.insert(
+            crate::project_context::WORKSPACE_SOURCE_METADATA_KEY.into(),
+            self.workspace_source.as_str().into(),
+        );
+        child
+            .agent_runtime_state
+            .get_or_insert_with(bamboo_domain::AgentRuntimeState::default)
+            .no_human_approver = self.no_human_approver;
+        Ok(())
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Error type
@@ -108,6 +148,7 @@ pub struct ChildRunnerInfo {
 #[derive(Debug)]
 pub enum ChildSessionMessageDelivery {
     Activated(crate::SessionMessengerReceipt),
+    AlreadyDelivered(bamboo_domain::SessionInboxReceipt),
     ActivationAuthorizationPending {
         delivery: bamboo_domain::SessionInboxReceipt,
         error: String,
@@ -374,6 +415,10 @@ pub trait ChildSessionPort: Send + Sync {
     ) -> Result<Session, ChildSessionError> {
         self.load_child_for_parent(caller_id, child_id).await
     }
+    /// Inspect the current physical stop observation for an authorized Child.
+    async fn is_child_stop_unconfirmed(&self, _child: &Session) -> bool {
+        false
+    }
     /// Read bounded operational evidence for an already authorized direct child.
     /// Implementations without a durable diagnostic source must say so.
     async fn inspect_child_diagnostics(
@@ -414,6 +459,29 @@ pub trait ChildSessionPort: Send + Sync {
             "atomic idle child drafts are unavailable in this runtime".into(),
         ))
     }
+
+    /// Resolve the original target without using the current name index.
+    async fn recorded_resident_idle_assignment_target(
+        &self,
+        _call: &IdleChildDraftCall,
+    ) -> Result<Option<String>, ChildSessionError> {
+        Ok(None)
+    }
+
+    /// Recover the exact published assignment, or apply the supplied task to
+    /// the idle resident. Without a task this only reconciles an exact replay.
+    async fn commit_or_read_resident_idle_assignment(
+        &self,
+        _call: &IdleChildDraftCall,
+        _admission: &AdmissionGate,
+        _resident_id: &str,
+        _resident_name: &str,
+        _assignment: Option<ResidentIdleAssignment>,
+    ) -> Result<Option<Session>, ChildSessionError> {
+        Err(ChildSessionError::Execution(
+            "atomic idle resident assignments are unavailable in this runtime".into(),
+        ))
+    }
     /// Atomically apply an update to the latest child snapshot. The adapter
     /// must fence activation, reject execution changes to active generations,
     /// and preserve concurrent transcript appends. Embeddings without those
@@ -440,6 +508,53 @@ pub trait ChildSessionPort: Send + Sync {
         Err(ChildSessionError::Execution(
             "atomic draft child message append is unavailable in this runtime".into(),
         ))
+    }
+    /// Own the durable interruption and any replay of the original call.
+    /// Only an idle target with no matching operation returns None.
+    async fn interrupt_and_deliver_child_message(
+        &self,
+        _parent: &Session,
+        child: &Session,
+        _input: ChildSteeringInput<'_>,
+        _gate: Option<&AdmissionGate>,
+    ) -> Result<Option<serde_json::Value>, ChildSessionError> {
+        if self.is_child_running(&child.id).await {
+            return Err(ChildSessionError::Execution(
+                "durable Child steering is unavailable in this runtime".into(),
+            ));
+        }
+        Ok(None)
+    }
+
+    /// Publish the exact stopped operation as one draft message.
+    async fn append_interrupted_child_draft(
+        &self,
+        _child: &Session,
+        _record: &ChildSteeringRecord,
+    ) -> Result<Session, ChildSessionError> {
+        Err(ChildSessionError::Execution(
+            "durable Child steering drafts are unavailable in this runtime".into(),
+        ))
+    }
+
+    /// Admit the exact post-stop input with the original parent and Child births.
+    async fn send_interrupted_child_message(
+        &self,
+        _parent: &Session,
+        _child: &Session,
+        _record: &ChildSteeringRecord,
+    ) -> Result<ChildSessionMessageDelivery, ChildSessionError> {
+        Err(ChildSessionError::Execution(
+            "durable Child steering delivery is unavailable in this runtime".into(),
+        ))
+    }
+
+    async fn child_steering_status(
+        &self,
+        _parent_id: &str,
+        _child: &Session,
+    ) -> Option<serde_json::Value> {
+        None
     }
     /// Save a child session whose `agent_runtime_state` posture
     /// (`permission_mode` / `no_human_approver`) the caller just set
@@ -606,6 +721,39 @@ pub trait ChildSessionPort: Send + Sync {
         let _ = (parent_session_id, child_session_id);
         Err(ChildSessionError::Execution(
             "parent-wait rollback is not configured for this runtime".to_string(),
+        ))
+    }
+
+    /// Arm an identified Inbox attempt. The caller can reconcile an uncertain
+    /// acknowledgement using the same attempt without deleting an independent wait.
+    async fn arm_parent_delivery_wait(
+        &self,
+        parent: &Session,
+        child_id: &str,
+        attempt: &bamboo_domain::ChildDeliveryWaitAttempt,
+    ) -> Result<(), ChildSessionError> {
+        self.register_parent_wait_for_child(&parent.id, child_id, Some(&attempt.tool_call_id))
+            .await
+    }
+
+    async fn update_parent_delivery_wait(
+        &self,
+        parent: &Session,
+        child_id: &str,
+        _attempt: &bamboo_domain::ChildDeliveryWaitAttempt,
+        update: bamboo_domain::ChildDeliveryWaitUpdate,
+    ) -> Result<bamboo_domain::ChildDeliveryWaitOutcome, ChildSessionError> {
+        // Older ports can still deliver and keep an existing wait. They cannot
+        // safely remove a later registration using only the child ID.
+        let current = self.load_parent_session(&parent.id).await?;
+        let waiting = current.created_at == parent.created_at
+            && current
+                .agent_runtime_state
+                .as_ref()
+                .and_then(|state| state.waiting_for_children.as_ref())
+                .is_some_and(|wait| wait.child_session_ids.iter().any(|id| id == child_id));
+        Ok(bamboo_domain::ChildDeliveryWaitOutcome::for_untracked_wait(
+            waiting, update,
         ))
     }
 

@@ -129,7 +129,7 @@ fn preview_for_log(value: &str, max_chars: usize) -> String {
     preview.replace('\n', "\\n").replace('\r', "\\r")
 }
 
-fn attempt_repair_truncated_json(arguments: &str) -> Option<String> {
+fn attempt_repair_truncated_json(arguments: &str, close_open_strings: bool) -> Option<String> {
     let args_raw = arguments.trim();
     if args_raw.is_empty() {
         return None;
@@ -171,7 +171,7 @@ fn attempt_repair_truncated_json(arguments: &str) -> Option<String> {
         }
     }
 
-    if !in_string && stack.is_empty() {
+    if (in_string && !close_open_strings) || (!in_string && stack.is_empty()) {
         return None;
     }
 
@@ -194,6 +194,21 @@ fn attempt_repair_truncated_json(arguments: &str) -> Option<String> {
 /// 2) attempt repair for truncated/incomplete JSON
 /// 3) fallback to empty object to keep the session alive
 pub fn parse_tool_args_best_effort(arguments: &str) -> (serde_json::Value, Option<String>) {
+    parse_tool_args_with_repair(arguments, true)
+}
+
+/// Repair missing container delimiters in a completed provider tool call.
+/// An unterminated string can be missing part of its value.
+pub fn parse_streamed_tool_args_best_effort(
+    arguments: &str,
+) -> (serde_json::Value, Option<String>) {
+    parse_tool_args_with_repair(arguments, false)
+}
+
+fn parse_tool_args_with_repair(
+    arguments: &str,
+    close_open_strings: bool,
+) -> (serde_json::Value, Option<String>) {
     let args_raw = arguments.trim();
     if args_raw.is_empty() {
         return (serde_json::json!({}), None);
@@ -202,7 +217,8 @@ pub fn parse_tool_args_best_effort(arguments: &str) -> (serde_json::Value, Optio
     match serde_json::from_str::<serde_json::Value>(args_raw) {
         Ok(parsed) => (parsed, None),
         Err(primary_error) => {
-            if let Some(repaired_json) = attempt_repair_truncated_json(args_raw) {
+            if let Some(repaired_json) = attempt_repair_truncated_json(args_raw, close_open_strings)
+            {
                 match serde_json::from_str::<serde_json::Value>(&repaired_json) {
                     Ok(parsed) => {
                         let warning = format!(
@@ -557,10 +573,11 @@ async fn execute_sub_actions_with_persistence(
 
         processed += 1;
 
-        // Agentic results may enqueue further model actions. Apply the same
-        // exact authority as the outer catalog before ToolStart and pin that
-        // owner through dispatch; a composition or alias must not reselect it.
-        let execution_name = if session.model_orchestration_only_enabled() {
+        // Supervisor actions and fresh Root spawn calls use the selected exact
+        // owner. Compositions and legacy aliases cannot reselect that owner.
+        let execution_name = if session.model_orchestration_only_enabled()
+            || bamboo_domain::independent_root_spawn_reference(&action.function.name)
+        {
             let selected = tools.resolve_reference_for_session(session, &action.function.name);
             if selected
                 .as_deref()
@@ -570,7 +587,7 @@ async fn execute_sub_actions_with_persistence(
                     format!("supervisor_delegation_required: {} is outside Supervisor orchestration authority; delegate to an authorized worker or report the recoverable blocker", action.function.name)
                 } else {
                     format!(
-                        "Tool '{}' is outside orchestration-only Root authority",
+                        "Tool '{}' has no eligible owner in this session",
                         action.function.name
                     )
                 };
@@ -1024,7 +1041,8 @@ mod tests {
         use bamboo_domain::{SessionAuthorityIdentity, DEFAULT_SUPERVISOR_SESSION_ID};
         // Fresh Root calls retain their installed owner across legacy behavior stamps.
         for version in [None, Some(1), Some(2)] {
-            for (supervisor, ultra) in [(true, false), (true, true), (false, true)] {
+            for (supervisor, ultra) in [(true, false), (true, true), (false, false), (false, true)]
+            {
                 for reference in [
                     "spawn_session",
                     "spawnSession",
@@ -1103,7 +1121,8 @@ mod tests {
     async fn fresh_nested_spawn_missing_or_plan_denied_root_owner_refuses_without_child_fallback() {
         use bamboo_domain::{SessionAuthorityIdentity, DEFAULT_SUPERVISOR_SESSION_ID};
         for version in [None, Some(1), Some(2)] {
-            for (supervisor, ultra) in [(true, false), (true, true), (false, true)] {
+            for (supervisor, ultra) in [(true, false), (true, true), (false, false), (false, true)]
+            {
                 for (installed_root, plan_read_only) in [(false, false), (true, true)] {
                     for reference in [
                         "spawn_session",

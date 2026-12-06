@@ -360,80 +360,19 @@ pub fn sanitize_root_patch(patch_obj: &mut Map<String, Value>) {
     }
 }
 
-/// Replace masked API key placeholders in a patch with the current config's plain keys.
-///
-/// The UI sends masked values (e.g. `****...****`) to indicate "do not change this key".
-/// This function resolves those back to the existing plain-text key from the live config.
-pub fn preserve_masked_provider_api_keys(patch_obj: &mut Map<String, Value>, current: &Config) {
-    if let Some(patch_providers) = patch_obj
-        .get_mut("providers")
-        .and_then(|v| v.as_object_mut())
-    {
-        for (provider_name, provider_patch) in patch_providers.iter_mut() {
-            let Some(patch_cfg_obj) = provider_patch.as_object_mut() else {
-                continue;
-            };
-
-            let Some(api_key) = patch_cfg_obj.get("api_key").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            if !is_masked_api_key(api_key) {
-                continue;
-            }
-
-            let existing_plain = match provider_name.as_str() {
-                "openai" => current.providers.openai.as_ref().map(|c| c.api_key.clone()),
-                "anthropic" => current
-                    .providers
-                    .anthropic
-                    .as_ref()
-                    .map(|c| c.api_key.clone()),
-                "gemini" => current.providers.gemini.as_ref().map(|c| c.api_key.clone()),
-                "bodhi" => current.providers.bodhi.as_ref().map(|c| c.api_key.clone()),
-                _ => None,
-            };
-
-            if let Some(existing_plain) = existing_plain {
-                if !existing_plain.trim().is_empty() {
-                    patch_cfg_obj.insert("api_key".to_string(), Value::String(existing_plain));
-                } else {
-                    patch_cfg_obj.remove("api_key");
-                }
-            } else {
-                patch_cfg_obj.remove("api_key");
-            }
-        }
-    }
-
-    if let Some(patch_instances) = patch_obj
-        .get_mut("provider_instances")
-        .and_then(|v| v.as_object_mut())
-    {
-        for (instance_id, instance_patch) in patch_instances.iter_mut() {
-            let Some(patch_cfg_obj) = instance_patch.as_object_mut() else {
-                continue;
-            };
-
-            let Some(api_key) = patch_cfg_obj.get("api_key").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            if !is_masked_api_key(api_key) {
-                continue;
-            }
-
-            let existing_plain = current
-                .provider_instances
-                .get(instance_id)
-                .map(|instance| instance.api_key.clone());
-
-            if let Some(existing_plain) = existing_plain {
-                if !existing_plain.trim().is_empty() {
-                    patch_cfg_obj.insert("api_key".to_string(), Value::String(existing_plain));
-                } else {
-                    patch_cfg_obj.remove("api_key");
-                }
-            } else {
-                patch_cfg_obj.remove("api_key");
+/// Treat a masked echo as an omitted key in a metadata patch.
+pub fn remove_masked_provider_api_keys(patch_obj: &mut Map<String, Value>) {
+    for domain in ["providers", "provider_instances"] {
+        let Some(providers) = patch_obj.get_mut(domain).and_then(Value::as_object_mut) else {
+            continue;
+        };
+        for provider in providers.values_mut().filter_map(Value::as_object_mut) {
+            if provider
+                .get("api_key")
+                .and_then(Value::as_str)
+                .is_some_and(is_masked_api_key)
+            {
+                provider.remove("api_key");
             }
         }
     }
@@ -715,7 +654,7 @@ pub fn clear_connect_ciphertext_for_explicit_clears(
 /// Replace masked notification-channel secret placeholders (ntfy `token`, Bark
 /// `device_key`) in a patch with the current config's plaintext values.
 ///
-/// Mirrors [`preserve_masked_provider_api_keys`]: the UI sends the masked
+/// Like [`remove_masked_provider_api_keys`]: the UI sends the masked
 /// placeholder to mean "do not change this secret"; this resolves that back to
 /// the live plaintext so the merge doesn't wipe it. A masked value with no
 /// existing plaintext (nothing configured yet) is dropped from the patch
@@ -2406,13 +2345,16 @@ mod tests {
     }
 
     #[test]
-    fn native_root_admission_limit_is_optional_positive_and_clearable() {
+    fn root_child_limits_are_optional_positive_and_clearable() {
         let mut current = Config::default();
         current.subagents.max_concurrent = Some(4);
         assert_eq!(current.subagents.max_admitted_per_root, None);
+        assert_eq!(current.subagents.max_descendants_per_root, None);
 
-        let configured =
-            merge_and_deserialize(&current, json!({"subagents": {"max_admitted_per_root": 2}}));
+        let configured = merge_and_deserialize(
+            &current,
+            json!({"subagents": {"max_admitted_per_root": 2, "max_descendants_per_root": 5}}),
+        );
         assert_eq!(
             configured
                 .subagents
@@ -2421,15 +2363,27 @@ mod tests {
             Some(2)
         );
         assert_eq!(configured.subagents.max_concurrent, Some(4));
+        assert_eq!(
+            configured
+                .subagents
+                .max_descendants_per_root
+                .map(|limit| limit.get()),
+            Some(5)
+        );
 
         let cleared = merge_and_deserialize(
             &configured,
-            json!({"subagents": {"max_admitted_per_root": null}}),
+            json!({"subagents": {"max_admitted_per_root": null, "max_descendants_per_root": null}}),
         );
         assert_eq!(cleared.subagents.max_admitted_per_root, None);
+        assert_eq!(cleared.subagents.max_descendants_per_root, None);
         assert_eq!(cleared.subagents.max_concurrent, Some(4));
         assert!(serde_json::from_value::<crate::SubagentsConfig>(
             json!({"max_admitted_per_root": 0})
+        )
+        .is_err());
+        assert!(serde_json::from_value::<crate::SubagentsConfig>(
+            json!({"max_descendants_per_root": 0})
         )
         .is_err());
     }

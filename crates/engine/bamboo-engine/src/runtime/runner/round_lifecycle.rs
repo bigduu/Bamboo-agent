@@ -26,6 +26,7 @@ use bamboo_metrics::TokenUsage as MetricsTokenUsage;
 use token_estimation::estimate_completion_tokens;
 
 mod context_ledger;
+pub(crate) use context_ledger::MessageDigests;
 mod context_preparation;
 mod prefix_drift;
 mod stream_execution;
@@ -1048,8 +1049,12 @@ mod tests {
                 vec!["Read", "browser"],
                 Some(vec!["Read", "browser"]),
             ),
-            (&ultra, vec!["Read", "browser_eval"], None),
-            (&ultra, vec!["load_skill"], None),
+            (
+                &ultra,
+                vec!["Read", "browser_eval"],
+                Some(vec!["Read", "browser_eval"]),
+            ),
+            (&ultra, vec!["load_skill"], Some(vec!["load_skill"])),
             (&ultra, vec!["Workspace"], None),
             (&ultra, vec!["read_file"], None),
         ] {
@@ -1209,7 +1214,14 @@ mod tests {
                 ),
                 (
                     &ultra,
-                    vec!["Read", "SubAgent", "Task", "discover_capabilities"],
+                    vec![
+                        "Read",
+                        "SubAgent",
+                        "skills_list",
+                        "skills_read",
+                        "Task",
+                        "discover_capabilities",
+                    ],
                 ),
                 (
                     &supervisor,
@@ -1288,7 +1300,14 @@ mod tests {
                 .iter()
                 .map(|tool| tool.function.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["Read", "SubAgent", "Task", "exec_command", "write_stdin"]
+            vec![
+                "Read",
+                "SubAgent",
+                "Task",
+                "exec_command",
+                "write_stdin",
+                "discover_capabilities"
+            ]
         );
         let callable = crate::runtime::runner::loop_execution::effective_callable_set_for_round(
             &session,
@@ -1298,9 +1317,8 @@ mod tests {
         for name in ["Read", "SubAgent", "Task", "exec_command", "write_stdin"] {
             assert!(callable.contains_execution_name(name), "{name}");
         }
-        for name in ["Plan", "discover_capabilities"] {
-            assert!(!callable.contains_execution_name(name), "{name}");
-        }
+        assert!(!callable.contains_execution_name("Plan"));
+        assert!(!callable.contains_execution_name("discover_capabilities"));
     }
 
     #[tokio::test]

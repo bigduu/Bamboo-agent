@@ -65,7 +65,7 @@ use crate::handlers::agent::events::{
     has_running_child, reconcile_abandoned_startup, startup_reconcile_delay,
     terminal_event_with_locked_runners, Coalescer,
 };
-use crate::handlers::agent::stream::{plan_replay, ReplayPlan};
+use crate::handlers::agent::stream::{account_event_visible, plan_replay, ReplayPlan};
 
 /// What the driver sends to the WS writer: an already-encoded frame (a JSON text
 /// frame or a MessagePack binary frame), tagged so the driver picks
@@ -393,7 +393,9 @@ pub(crate) fn spawn_feed_forwarder(
             }
         }
         for ce in events {
-            if !send_env(&out, encoding, feed_envelope(&ce)).await {
+            if account_event_visible(&ce, None)
+                && !send_env(&out, encoding, feed_envelope(&ce)).await
+            {
                 return;
             }
         }
@@ -408,6 +410,10 @@ pub(crate) fn spawn_feed_forwarder(
                     if ce.seq <= last_replayed {
                         continue; // dedupe the replay/live overlap
                     }
+                    last_replayed = ce.seq;
+                    if !account_event_visible(&ce, None) {
+                        continue;
+                    }
                     let envelope = feed_envelope(&ce);
                     let envelope =
                         if fresh && matches!(ce.event, AgentEvent::SessionTitleUpdated { .. }) {
@@ -418,7 +424,6 @@ pub(crate) fn spawn_feed_forwarder(
                     if !send_env(&out, encoding, envelope).await {
                         return;
                     }
-                    last_replayed = ce.seq;
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     // If the journal cannot recover the whole gap, the retained
@@ -431,10 +436,12 @@ pub(crate) fn spawn_feed_forwarder(
                             if ce.seq <= last_replayed {
                                 continue;
                             }
-                            if !send_env(&out, encoding, feed_envelope(&ce)).await {
+                            last_replayed = ce.seq;
+                            if account_event_visible(&ce, None)
+                                && !send_env(&out, encoding, feed_envelope(&ce)).await
+                            {
                                 return;
                             }
-                            last_replayed = ce.seq;
                         }
                     }
                 }
@@ -851,6 +858,170 @@ pub(crate) fn spawn_side_chat_forwarder(
             if !send(update).await {
                 return;
             }
+        }
+    })
+}
+
+/// Rebuild the live preview on each attach, then send only newly produced
+/// suffixes. The watch channel coalesces updates while a socket is backlogged.
+pub(crate) fn spawn_local_chat_forwarder(
+    state: web::Data<AppState>,
+    session_id: String,
+    out: OutboundTx,
+    encoding: Encoding,
+    ch: String,
+    may_resume: bool,
+) -> tokio::task::JoinHandle<()> {
+    use super::super::local_chat;
+
+    tokio::spawn(async move {
+        let seq = AgentSeq::default();
+        if may_resume {
+            local_chat::resume_delegation(&state, &session_id).await;
+        }
+        enum Source {
+            Live(Arc<local_chat::LiveRun>),
+            Recorded {
+                run_id: String,
+                started_at: String,
+                terminal: Box<AgentEvent>,
+                committed: bool,
+            },
+        }
+
+        let source = state
+            .local_chats
+            .read(&session_id, |log, persistence, run| {
+                if let Some(run) = run {
+                    return Some(Source::Live(run.clone()));
+                }
+                log.turns.last().map(|turn| Source::Recorded {
+                    run_id: turn.input.user.id.clone(),
+                    started_at: turn.input.user.created_at.to_rfc3339(),
+                    terminal: Box::new(local_chat::terminal_event(turn.outcome.as_ref())),
+                    committed: turn.outcome.is_some()
+                        && persistence == local_chat::Persistence::Saved,
+                })
+            })
+            .await;
+        let (terminal, committed) = match source {
+            Ok(Some(source)) => {
+                let (run_id, started_at) = match &source {
+                    Source::Live(run) => (run.id.clone(), run.started_at.to_rfc3339()),
+                    Source::Recorded {
+                        run_id, started_at, ..
+                    } => (run_id.clone(), started_at.clone()),
+                };
+                let started = AgentEvent::ExecutionStarted {
+                    session_id: session_id.clone(),
+                    run_id,
+                    started_at,
+                };
+                if !emit_agent_event(&out, encoding, &ch, &seq, started, &session_id).await {
+                    return;
+                }
+                match source {
+                    Source::Recorded {
+                        terminal,
+                        committed,
+                        ..
+                    } => (*terminal, committed),
+                    Source::Live(run) => {
+                        let mut progress = run.progress.subscribe();
+                        let mut text_offset = 0;
+                        let mut reasoning_offset = 0;
+                        let mut initial = true;
+                        loop {
+                            let (text, reasoning, terminal, committed) = {
+                                let view = progress.borrow_and_update();
+                                let text = view.text[text_offset..].to_owned();
+                                let reasoning = view.reasoning[reasoning_offset..].to_owned();
+                                text_offset = view.text.len();
+                                reasoning_offset = view.reasoning.len();
+                                (text, reasoning, view.terminal.clone(), view.committed)
+                            };
+                            if initial {
+                                initial = false;
+                                let snapshot = serde_json::json!({
+                                    "type": "local_chat_snapshot", "content": text, "reasoning": reasoning
+                                });
+                                if !send_env(
+                                    &out,
+                                    encoding,
+                                    ServerEnvelope::event(&ch, seq.next(), snapshot),
+                                )
+                                .await
+                                {
+                                    return;
+                                }
+                            } else {
+                                for event in [
+                                    AgentEvent::ReasoningToken { content: reasoning },
+                                    AgentEvent::Token { content: text },
+                                ] {
+                                    let has_content = match &event {
+                                        AgentEvent::ReasoningToken { content }
+                                        | AgentEvent::Token { content } => !content.is_empty(),
+                                        _ => unreachable!(),
+                                    };
+                                    if has_content
+                                        && !emit_agent_event(
+                                            &out,
+                                            encoding,
+                                            &ch,
+                                            &seq,
+                                            event,
+                                            &session_id,
+                                        )
+                                        .await
+                                    {
+                                        return;
+                                    }
+                                }
+                            }
+                            if let Some(terminal) = terminal {
+                                break (terminal, committed);
+                            }
+                            if progress.changed().await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(%session_id, %error, "Could not replay local chat terminal status");
+                (
+                    AgentEvent::Error {
+                        message: "Could not load the local chat".into(),
+                    },
+                    false,
+                )
+            }
+        };
+        if committed
+            && !emit_agent_event(
+                &out,
+                encoding,
+                &ch,
+                &seq,
+                AgentEvent::SessionHistoryCommitted {
+                    session_id: session_id.clone(),
+                },
+                &session_id,
+            )
+            .await
+        {
+            return;
+        }
+        if emit_agent_event(&out, encoding, &ch, &seq, terminal, &session_id).await {
+            let _ = send_env(
+                &out,
+                encoding,
+                ServerEnvelope::control(&ch, seq.next(), terminal_control("complete")),
+            )
+            .await;
         }
     })
 }
@@ -1819,6 +1990,57 @@ mod tests {
             OutFrame::Text(text) => serde_json::from_str(&text).expect("frame is JSON"),
             OutFrame::Binary(_) => panic!("JSON mode must not emit binary frames"),
         }
+    }
+
+    #[tokio::test]
+    async fn account_websocket_omits_ledger_notifications_in_replayed_and_live_frames() {
+        use bamboo_domain::ledger::{LedgerRecordChange, LedgerRecordChangeKind, LedgerScope};
+
+        let directory = tempfile::tempdir().unwrap();
+        let (mut journal, _) = journal::EventJournal::open(directory.path().to_owned()).unwrap();
+        let frame = |seq, event| ChangeEvent {
+            seq,
+            ts: chrono::Utc::now(),
+            session_id: None,
+            event,
+        };
+        let ledger_change = || AgentEvent::LedgerRecordChanged {
+            change: LedgerRecordChange {
+                scope: LedgerScope::Project,
+                project_key: Some("project-a".to_owned()),
+                record_id: "rec_project".to_owned(),
+                revision: chrono::Utc::now(),
+                kind: LedgerRecordChangeKind::Updated,
+            },
+        };
+        let account_change = || AgentEvent::SessionDeleted {
+            session_id: "feed-control".to_owned(),
+        };
+        journal.append(&frame(1, ledger_change())).unwrap();
+        journal.append(&frame(2, account_change())).unwrap();
+
+        let (bus, subscription) = broadcast::channel(4);
+        let (out, mut frames) = mpsc::channel(4);
+        let forwarder = spawn_feed_forwarder(
+            out,
+            Encoding::Json,
+            subscription,
+            directory.path().to_owned(),
+            0,
+            2,
+        );
+        assert_eq!(next_json(&mut frames).await["seq"], 2);
+
+        let private = frame(3, ledger_change());
+        let control = frame(4, account_change());
+        journal.append(&private).unwrap();
+        journal.append(&control).unwrap();
+        bus.send(Arc::new(private)).unwrap();
+        bus.send(Arc::new(control)).unwrap();
+        assert_eq!(next_json(&mut frames).await["seq"], 4);
+        drop(bus);
+        forwarder.await.unwrap();
+        assert!(frames.recv().await.is_none());
     }
 
     async fn test_state(session_id: &str) -> (web::Data<AppState>, tempfile::TempDir) {

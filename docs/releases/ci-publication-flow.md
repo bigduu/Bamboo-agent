@@ -1,49 +1,10 @@
 # CI and publication flow
 
-Use the same [delivery workflow](../delivery-workflow.md) and
-[Actions audit](../ci-workflow-audit.md) regardless of which agent owns the work.
-The current workflow files and branch protection are authoritative during rollout.
+- [Feature workflow](../../.github/workflows/ci.yml), [feature test catalog](../../scripts/run-feature-tests.cjs), and [routing tests](../../scripts/ci-routing.test.cjs)
+- [Native diagnostics](../../scripts/native-test-owner.cjs) and [CI policy tests](../../scripts/ci-policy.test.cjs)
+- [Archived workflow audit](https://github.com/bigduu/Bamboo-agent/blob/cf923ce5642a88e54caf10dbdae4132371e0f734/docs/ci-workflow-audit.md)
 
 ## Feature: test before dev
-
-Create a feature branch and PR to `dev`. Code CI runs Linux Unit and E2E in
-independently rerunnable test shards; native-platform cases are available by
-manual dispatch. Root and docs Markdown-only changes run Quick Checks. Fix failures on that feature branch before
-merging. Run focused local tests for changed behavior; retain the actual CI
-source and results for review.
-
-Run each selection once for the same source, platform and configuration. Reuse
-compatible compiled test executables and frontend artifacts; do not add a second
-workflow that runs an already-owned selection. Different platform or feature
-configurations can require distinct outputs. A cache hit alone is not a test
-result.
-
-The four Linux `agent-tests-*` jobs run Bamboo Agent integration targets.
-`agent-tests-0` retains both default Ticket runtime targets and their additive
-feature context. The slower Actor and Broker targets have explicit owners in
-`agent-tests-1` through `agent-tests-3`. Other integration targets are assigned
-by name hash, and the routing test checks complete, disjoint ownership.
-
-The Linux `packages-1` shard owns the default LiteLLM wire-types suite. Its
-additive `schema` context runs the three schema-only cases with the same target
-directory and checks that the test names match the compiled catalog.
-
-Ubuntu Quick Checks run the complete Supervisor, Lotus artifact and release
-frontend policy Node suites once. Manual Windows and macOS diagnostics run nine system cases:
-bounded file reading, canonical artifact paths, four process/listener binding
-cases, actual archive staging/preservation and both LF/CRLF Git/Bash guards.
-macOS checks real process ownership with `ps/lsof`; Windows checks the explicit
-unsupported-process-binding refusal instead of claiming native Host acceptance.
-The native runner selects their exact names with Node's built-in test runner and
-requires all nine successful executions with no failed, cancelled, skipped or
-todo cases. A renamed, missing or duplicated case fails the job. Platform-free
-protocol, manifest/hash and release-selection policies stay in Ubuntu Quick;
-the existing native Rust acceptance still runs separately.
-
-For Windows Project read-only proof, dispatch the existing Ticket Platform
-Adapter workflow with the candidate branch and exact source SHA. Its Windows
-job checks the current Project proof, writer contention and unsafe replacement
-paths. The normal Linux Project suite still owns the Unix cases.
 
 ```sh
 gh workflow run ticket-platform-adapter.yml -R bigduu/Bamboo-agent \

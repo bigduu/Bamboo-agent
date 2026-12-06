@@ -5,6 +5,9 @@ pub mod conversion;
 #[cfg(feature = "litellm-wire-types")]
 mod litellm;
 pub mod stream;
+mod tool_input;
+
+use tool_input::ToolInputWarnings;
 
 // Re-export commonly used types
 pub use api_types::*;
@@ -848,10 +851,7 @@ impl AnthropicProvider {
             completion_diagnostics,
             ..Default::default()
         }));
-        Ok(anthropic_stream_with_usage_on_error(
-            response.into_response(),
-            state,
-        ))
+        Ok(anthropic_response_stream(response.into_response(), state))
     }
 }
 
@@ -1604,14 +1604,19 @@ fn prepare_anthropic_turns(
             .map_or(0, |idx| idx + 1)
     });
 
+    let mut warnings = ToolInputWarnings::default();
     for (idx, m) in ordered_messages.into_iter().enumerate() {
         match m.role {
             Role::System => system_parts.push(m.content.as_str()),
             Role::User | Role::Assistant | Role::Tool => {
                 let keep_image = latest_image_batch_start.is_some_and(|start| idx >= start);
-                let Some(turn) =
-                    prepare_anthropic_turn(m, keep_image, thinking_enabled, thinking_replay_always)
-                else {
+                let Some(turn) = prepare_anthropic_turn(
+                    m,
+                    keep_image,
+                    thinking_enabled,
+                    thinking_replay_always,
+                    &mut warnings,
+                ) else {
                     continue;
                 };
                 // Coalesce consecutive SAME-ROLE messages into one. Anthropic
@@ -1659,6 +1664,8 @@ fn prepare_anthropic_turns(
         }
     }
 
+    warnings.report();
+
     // The system prompt's cache breakpoint is applied by the caller based on the
     // cache plan, since whether the system prompt is stable enough to cache is a
     // policy decision, not a serialization detail.
@@ -1702,6 +1709,7 @@ fn prepare_anthropic_turn(
     keep_image: bool,
     thinking_enabled: bool,
     thinking_replay_always: bool,
+    warnings: &mut ToolInputWarnings,
 ) -> Option<PreparedAnthropicTurn> {
     match message.role {
         // A System message belongs in the top-level `system` field, not the
@@ -1775,7 +1783,7 @@ fn prepare_anthropic_turn(
 
             if let Some(tool_calls) = &message.tool_calls {
                 for tc in tool_calls {
-                    blocks.push(tool_call_to_tool_use_block(tc));
+                    blocks.push(tool_call_to_tool_use_block(&message.id, tc, warnings));
                 }
             }
 
@@ -1851,13 +1859,16 @@ fn message_to_anthropic_json(
     thinking_enabled: bool,
     thinking_replay_always: bool,
 ) -> Option<Value> {
-    prepare_anthropic_turn(
+    let mut warnings = ToolInputWarnings::default();
+    let turn = prepare_anthropic_turn(
         message,
         keep_image,
         thinking_enabled,
         thinking_replay_always,
-    )
-    .map(|turn| json!(turn))
+        &mut warnings,
+    );
+    warnings.report();
+    turn.map(|turn| json!(turn))
 }
 
 #[cfg(test)]
@@ -1969,49 +1980,16 @@ fn parse_data_url_base64(url: &str) -> Option<(String, String)> {
     Some((media_type.to_string(), data.to_string()))
 }
 
-/// Convert a tool-call `arguments` string into an Anthropic `tool_use.input`.
-///
-/// Anthropic requires `input` to be a JSON **object**, so anything that is not
-/// one maps to `{ "_raw": <original> }`: empty/whitespace (a zero-argument tool
-/// call → `{}`), invalid JSON, or valid-but-non-object JSON (`"5"`, `[1,2]`,
-/// `true`, `"str"`). A non-object `input` is rejected with 400
-/// `invalid_request_error` and — because the `tool_use` is persisted in
-/// conversation history — then poisons every subsequent request in the session.
-///
-/// Shared by the outbound request builder (`tool_call_to_tool_use_block`) and
-/// the response conversion (`conversion::convert_messages_response`) so the two
-/// sites cannot drift.
-pub(super) fn tool_arguments_to_input(arguments: &str) -> Value {
-    let trimmed = arguments.trim();
-    if trimmed.is_empty() {
-        return json!({});
-    }
-    match serde_json::from_str::<Value>(trimmed) {
-        Ok(value) if value.is_object() => value,
-        Ok(_) => {
-            tracing::warn!(
-                "Anthropic tool_use input fallback to _raw object: arguments are valid JSON but not an object, args_len={}",
-                trimmed.len(),
-            );
-            json!({ "_raw": arguments })
-        }
-        Err(error) => {
-            tracing::warn!(
-                "Anthropic tool_use input fallback to _raw object: invalid JSON arguments, args_len={}, error_kind={:?}",
-                trimmed.len(),
-                error.classify()
-            );
-            json!({ "_raw": arguments })
-        }
-    }
-}
-
-fn tool_call_to_tool_use_block(tool_call: &bamboo_domain::ToolCall) -> Value {
+fn tool_call_to_tool_use_block(
+    message_id: &str,
+    tool_call: &bamboo_domain::ToolCall,
+    warnings: &mut ToolInputWarnings,
+) -> Value {
     json!({
         "type": "tool_use",
         "id": tool_call.id,
         "name": tool_call.function.name,
-        "input": tool_arguments_to_input(&tool_call.function.arguments),
+        "input": warnings.input(message_id, &tool_call.id, &tool_call.function.name, &tool_call.function.arguments),
     })
 }
 
@@ -2274,7 +2252,7 @@ impl AnthropicUsageSnapshot {
     }
 }
 
-pub(super) fn anthropic_stream_with_usage_on_error(
+pub(super) fn anthropic_response_stream(
     response: reqwest::Response,
     state: Arc<Mutex<AnthropicStreamState>>,
 ) -> LLMStream {
@@ -2289,9 +2267,8 @@ pub(super) fn anthropic_stream_with_usage_on_error(
     finish_anthropic_stream(stream, state)
 }
 
-// Preserve known usage when the body errors. The message_start event can
-// already contain all three prompt components.
-// Success remains terminal-only so later fields can still invalidate a value.
+// The Messages stop event normally publishes usage. A transport error or EOF
+// can arrive first, after the provider has already reported some counters.
 fn finish_anthropic_stream(
     upstream: LLMStream,
     state: Arc<Mutex<AnthropicStreamState>>,
@@ -2299,27 +2276,25 @@ fn finish_anthropic_stream(
     use futures::StreamExt;
 
     Box::pin(futures::stream::unfold(
-        (upstream, state, None),
+        (upstream.fuse(), state, None),
         |(mut upstream, state, pending_error)| async move {
             if let Some(error) = pending_error {
                 return Some((Err(error), (upstream, state, None)));
             }
-            let item = upstream.next().await?;
-            match item {
-                Err(error) => {
-                    let snapshot = {
-                        let mut state = state
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        state.usage_snapshot.take_terminal()
-                    };
-                    if let Some(snapshot) = snapshot {
-                        Some((Ok(snapshot), (upstream, state, Some(error))))
-                    } else {
-                        Some((Err(error), (upstream, state, None)))
-                    }
-                }
-                Ok(chunk) => Some((Ok(chunk), (upstream, state, None))),
+            let error = match upstream.next().await {
+                Some(Ok(chunk)) => return Some((Ok(chunk), (upstream, state, None))),
+                Some(Err(error)) => Some(error),
+                None => None,
+            };
+            let snapshot = state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .usage_snapshot
+                .take_terminal();
+            if let Some(snapshot) = snapshot {
+                Some((Ok(snapshot), (upstream, state, error)))
+            } else {
+                error.map(|error| (Err(error), (upstream, state, None)))
             }
         },
     ))
@@ -2806,7 +2781,10 @@ pub fn parse_anthropic_sse_event(
     state.usage_snapshot.observe(event_type, data);
     if matches!(event_type, "message_start" | "message_delta") {
         if let Some(diagnostics) = &state.completion_diagnostics {
-            diagnostics.record_pending_usage(state.usage_snapshot.usage());
+            diagnostics.record_pending_usage(
+                ProviderProtocol::AnthropicMessages2023_06_01,
+                state.usage_snapshot.usage(),
+            );
         }
     }
     match event_type {
@@ -5198,8 +5176,15 @@ mod anthropic_request_building {
             &format!("{{\"secret\":\"{SENTINEL}\""),
         )
         .unwrap();
-        let _ = super::tool_arguments_to_input(SENTINEL);
-        let _ = super::tool_arguments_to_input(&json!(SENTINEL).to_string());
+        let mut warnings = super::ToolInputWarnings::default();
+        let _ = warnings.input("private-payload-test", "invalid", "fixture_tool", SENTINEL);
+        let _ = warnings.input(
+            "private-payload-test",
+            "scalar",
+            "fixture_tool",
+            &json!(SENTINEL).to_string(),
+        );
+        warnings.report();
 
         let logs = events
             .lock()
@@ -5568,9 +5553,227 @@ mod anthropic_request_building {
         );
     }
 
+    fn history_warning_capture() -> (tracing::subscriber::DefaultGuard, EventCapture) {
+        let capture = EventCapture::default();
+        let guard = tracing::subscriber::set_default(capture.clone());
+        tracing::callsite::rebuild_interest_cache();
+        (guard, capture)
+    }
+
+    fn warning_test_call(id: String, arguments: &str) -> ToolCall {
+        ToolCall {
+            id,
+            tool_type: "function".into(),
+            function: FunctionCall {
+                name: "fixture_tool".into(),
+                arguments: arguments.into(),
+            },
+        }
+    }
+
+    #[test]
+    fn unchanged_anthropic_history_and_response_warn_once_per_fallback_block() {
+        let _lock = EVENT_CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_guard, capture) = history_warning_capture();
+        let calls = (0..346)
+            .map(|n| warning_test_call(format!("history_{n}"), "{"))
+            .chain([warning_test_call("empty".into(), "")])
+            .collect::<Vec<_>>();
+        let mut messages = vec![
+            Message::user("history"),
+            Message::assistant("", Some(calls.clone())),
+        ];
+        messages.extend(
+            calls
+                .iter()
+                .map(|call| Message::tool_result(&call.id, "result")),
+        );
+        for replay in 0..16 {
+            let wire =
+                super::build_anthropic_request(&messages, &[], "model", 256, false, None, None);
+            let uses = wire["messages"][1]["content"].as_array().unwrap();
+            let results = wire["messages"][2]["content"].as_array().unwrap();
+            assert_eq!(uses.len(), calls.len());
+            assert_eq!(results.len(), calls.len());
+            for (idx, call) in calls.iter().enumerate() {
+                assert_eq!(uses[idx]["id"], call.id);
+                assert_eq!(results[idx]["tool_use_id"], call.id);
+                let expected = if call.id == "empty" {
+                    json!({})
+                } else {
+                    json!({"_raw":"{"})
+                };
+                assert_eq!(uses[idx]["input"], expected);
+            }
+            let warnings = capture
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| e.contains("error_kind=Eof"))
+                .count();
+            assert_eq!(warnings, 346, "history render {replay}");
+        }
+
+        // A new message can reuse a tool ID from an earlier message.
+        messages.push(Message::assistant(
+            "",
+            Some(vec![warning_test_call("history_0".into(), "{")]),
+        ));
+        super::build_anthropic_request(&messages, &[], "model", 256, false, None, None);
+
+        for (response_id, arguments) in [
+            ("response-a-3479", "[42]"),
+            ("response-a-3479", "[42]"),
+            ("response-b-3479", "[42]"),
+            ("response-b-3479", "!"),
+            ("response-b-3479", "!"),
+        ] {
+            let response = serde_json::from_value(json!({
+                "id": response_id, "choices": [{"index": 0, "finish_reason": "tool_calls",
+                    "message": {"role": "assistant", "content": "", "tool_calls": [{
+                        "id": "same-tool-id", "type": "function",
+                        "function": {"name": "fixture_tool", "arguments": arguments}
+                    }]}
+                }]
+            }))
+            .unwrap();
+            let converted = super::convert_messages_response(response, "model")
+                .unwrap_or_else(|err| panic!("{}", err.message));
+            assert_eq!(
+                serde_json::to_value(converted).unwrap()["content"][0]["input"],
+                json!({"_raw":arguments})
+            );
+        }
+        let events = capture.events.lock().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.contains("error_kind=Syntax"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.contains("error_kind=Eof"))
+                .count(),
+            347
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.contains("valid JSON but not an object"))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn repeated_tool_ids_in_anonymous_messages_and_proxy_responses_each_warn_once() {
+        use crate::api::models::ChatMessage;
+        use crate::protocol::FromProvider;
+        let _lock = EVENT_CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_guard, capture) = history_warning_capture();
+        let call = |id: &str, name: &str| {
+            json!({
+                "id":id, "type":"function", "function":{"name":name,"arguments":"{"}
+            })
+        };
+        let imported = |calls: Vec<Value>| {
+            let msg: ChatMessage = serde_json::from_value(json!({
+                "role":"assistant", "content":"", "tool_calls":calls
+            }))
+            .unwrap();
+            let message = Message::from_provider(msg).unwrap();
+            assert!(message.id.is_empty());
+            message
+        };
+        let count = || {
+            capture
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| e.contains("error_kind=Eof"))
+                .count()
+        };
+        for _ in 0..3 {
+            let messages = [
+                imported(vec![
+                    call("repeat", "first"),
+                    call("repeat", "first"),
+                    call("repeat", "other"),
+                ]),
+                imported(vec![
+                    call("repeat", "first"),
+                    call("", "other"),
+                    call("", "other"),
+                ]),
+            ];
+            let wire =
+                super::build_anthropic_request(&messages, &[], "model", 256, false, None, None);
+            let blocks = wire["messages"][0]["content"].as_array().unwrap();
+            assert_eq!(blocks.len(), 6);
+            assert!(blocks
+                .iter()
+                .all(|block| block["input"] == json!({"_raw":"{"})));
+            assert_eq!(count(), 6);
+        }
+
+        for (copies, expected) in [(2, 8), (2, 8), (3, 9), (3, 9)] {
+            let response = serde_json::from_value(json!({
+                "id":"duplicates-proxy-3479", "choices":[{"index":0,"finish_reason":"tool_calls",
+                    "message":{"role":"assistant","content":"","tool_calls":vec![call("repeat","first"); copies]}
+                }]
+            })).unwrap();
+            let converted = super::convert_messages_response(response, "model")
+                .unwrap_or_else(|err| panic!("{}", err.message));
+            assert_eq!(converted.content.len(), copies);
+            assert_eq!(count(), expected);
+        }
+    }
+
+    #[test]
+    fn oversized_anthropic_tool_input_batches_report_once_without_evicting_themselves() {
+        let _lock = EVENT_CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_guard, capture) = history_warning_capture();
+        let count = bamboo_domain::bounded_dedup::DEFAULT_BOUNDED_FINGERPRINT_CAPACITY + 1;
+        let calls = (0..count)
+            .map(|n| warning_test_call(format!("oversize_{n}"), "{"))
+            .collect();
+        let mut messages = vec![Message::assistant("", Some(calls))];
+        let render = |messages: &[Message]| {
+            super::build_anthropic_request(messages, &[], "model", 256, false, None, None)
+        };
+        let wire = render(&messages);
+        assert_eq!(render(&messages), wire);
+        assert_eq!(
+            wire["messages"][0]["content"].as_array().unwrap().len(),
+            count
+        );
+        messages[0]
+            .tool_calls
+            .as_mut()
+            .unwrap()
+            .push(warning_test_call("extra".into(), "{"));
+        let _ = render(&messages);
+        let events = capture.events.lock().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.contains("for a large batch"))
+                .count(),
+            2
+        );
+        assert!(!events.iter().any(|e| e.contains("error_kind=Eof")));
+    }
+
     #[test]
     fn tool_arguments_to_input_always_yields_an_object() {
-        use super::tool_arguments_to_input;
+        let mut warnings = super::ToolInputWarnings::default();
+        let mut tool_arguments_to_input =
+            |args: &str| warnings.input("wire-shapes", "call", "fixture_tool", args);
         // Anthropic requires `tool_use.input` to be a JSON object; a non-object
         // input is a 400 `invalid_request_error` that then poisons every
         // subsequent request in the session (the reported session-brick).
@@ -6585,6 +6788,65 @@ mod anthropic_stream_parse {
     use crate::types::LLMChunk;
 
     #[tokio::test]
+    async fn http_eof_preserves_reported_usage_without_inventing_message_stop() {
+        use futures::StreamExt;
+        use std::sync::{Arc, Mutex};
+
+        let start = "event: message_start\ndata: {\"message\":{\"usage\":{\"input_tokens\":10,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":3,\"output_tokens\":1}}}\n\n";
+        let delta = "event: message_delta\ndata: {\"usage\":{\"output_tokens\":7}}\n\n";
+        let invalid = "event: message_delta\ndata: {\"usage\":{\"cache_read_input_tokens\":-1,\"output_tokens\":0}}\n\n";
+        let stop = "event: message_stop\ndata: {}\n\n";
+        for (body, expected, done_count) in [
+            (
+                format!("{start}{delta}"),
+                Some((Some(13), Some(7), Some(3))),
+                0,
+            ),
+            (start.to_owned(), Some((Some(13), None, Some(3))), 0),
+            (format!("{start}{invalid}"), Some((None, Some(0), None)), 0),
+            (
+                format!("{start}{delta}{stop}"),
+                Some((Some(13), Some(7), Some(3))),
+                1,
+            ),
+            (String::new(), None, 0),
+            ("event: ping\ndata: {}\n\n".into(), None, 0),
+        ] {
+            let response = reqwest::Response::from(
+                http::Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(body)
+                    .unwrap(),
+            );
+            let mut stream = super::anthropic_response_stream(
+                response,
+                Arc::new(Mutex::new(super::AnthropicStreamState::default())),
+            );
+            let mut snapshots = Vec::new();
+            let mut observed_done = 0;
+            while let Some(chunk) = stream.next().await {
+                match chunk.unwrap() {
+                    LLMChunk::ProviderUsage {
+                        input_tokens,
+                        output_tokens,
+                        cache_read_input_tokens,
+                        cache_creation_input_tokens,
+                        ..
+                    } => {
+                        assert_eq!(observed_done, 0);
+                        assert_eq!(cache_creation_input_tokens, Some(0));
+                        snapshots.push((input_tokens, output_tokens, cache_read_input_tokens));
+                    }
+                    LLMChunk::Done => observed_done += 1,
+                    _ => {}
+                }
+            }
+            assert_eq!(snapshots, expected.into_iter().collect::<Vec<_>>());
+            assert_eq!(observed_done, done_count);
+        }
+    }
+
+    #[tokio::test]
     async fn production_stream_delivers_anthropic_usage_before_done() {
         use futures::StreamExt;
         let body = concat!(
@@ -6735,7 +6997,7 @@ mod anthropic_stream_parse {
                 .unwrap(),
         );
         let state = Arc::new(Mutex::new(super::AnthropicStreamState::default()));
-        let mut stream = super::anthropic_stream_with_usage_on_error(response, state);
+        let mut stream = super::anthropic_response_stream(response, state);
         let mut usage_count = 0;
         let mut saw_error = false;
         while let Some(item) = stream.next().await {

@@ -163,6 +163,7 @@ pub struct AppState {
     pub browser: Arc<crate::browser::BrowserManager>,
     /// Application data directory (configured via `BAMBOO_DATA_DIR`; default `${HOME}/.bamboo`)
     pub app_data_dir: PathBuf,
+    pub(crate) discussions: crate::discussions::Discussions,
 
     /// Independent Jiandu store shared by every memory surface in this state.
     pub memory_store: bamboo_memory::memory_store::MemoryStore,
@@ -260,6 +261,8 @@ pub struct AppState {
 
     /// Concrete session store implementation (for index/list/cleanup APIs).
     pub session_store: Arc<SessionStoreV2>,
+    pub(crate) local_chats: crate::handlers::agent::local_chat::LocalChats,
+    pub(crate) child_adapter: Arc<crate::tools::ChildSessionAdapter>,
 
     /// Optional trusted embedding-host consent verifier. Never set by HTTP,
     /// model arguments, access configuration, locality or credential fallback.
@@ -393,10 +396,11 @@ pub struct AppState {
     /// allowing graceful shutdown of long-running operations.
     pub cancel_tokens: Arc<RwLock<HashMap<String, CancellationToken>>>,
 
-    /// Cancels the supervised MCP proxy service (issue #47) on shutdown so the
-    /// reconnect/backoff supervisor stops cleanly instead of looping forever
-    /// after an intended stop. Unused when no broker is configured.
+    /// Signals Host-owned background workers, including the MCP proxy supervisor
+    /// and Child wait watchdog, on graceful shutdown or final Host drop.
     pub mcp_proxy_shutdown: CancellationToken,
+    // Background workers also retire when an embedder drops the final Host.
+    _shutdown_on_drop: tokio_util::sync::DropGuard,
 
     /// Skill manager for prompt-based skill execution
     ///

@@ -49,6 +49,23 @@ pub(crate) fn validate_incarnation(expected: &Session, latest: &Session) -> io::
     Ok(())
 }
 
+pub(crate) fn validate_delivery_child(
+    parent: &Session,
+    child: Option<&Session>,
+    attempt: &bamboo_domain::ChildDeliveryWaitAttempt,
+) -> io::Result<()> {
+    if child.is_some_and(|child| {
+        child.parent_session_id.as_deref() == Some(parent.id.as_str())
+            && child.created_at == attempt.child_created_at
+    }) {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "Child Inbox wait target changed",
+    ))
+}
+
 pub(crate) fn terminal(status: &str) -> bool {
     matches!(
         status,
@@ -72,18 +89,21 @@ pub(crate) fn register_pending(
     latest: &mut Session,
     pending: Vec<(String, Option<String>)>,
     policy: ChildWaitPolicy,
+    explicit_wait: bool,
+    delivery: Option<&bamboo_domain::ChildDeliveryWaitAttempt>,
 ) -> io::Result<()> {
     let mut state = runtime(latest);
     let mut wait = state
         .waiting_for_children
         .take()
         .unwrap_or_else(|| WaitingForChildrenState::for_children(Vec::new(), policy, Utc::now()));
-    wait.wait_for = policy;
+    // Pre-launch arms add children to the live wait. Only an explicit wait
+    // chooses a new release condition for a group that already exists.
+    if explicit_wait {
+        wait.wait_for = policy;
+    }
     for (id, tag) in pending {
-        wait.child_session_ids.push(id);
-        if wait.registered_by_tool_call_id.is_none() {
-            wait.registered_by_tool_call_id = tag;
-        }
+        wait.register_child(id, tag, delivery);
     }
     wait.child_session_ids.sort();
     wait.child_session_ids.dedup();
@@ -309,73 +329,70 @@ impl SessionStoreV2 {
         validate_session_id(&parent.id)?;
         validate_session_id(root)?;
         let directory = self.abs_path_from_rel(&Self::child_rel_path(root, id));
-        let side = Self::read_runtime_sidecar_at(&directory.join(RUNTIME_SIDECAR_FILE), id).await?;
-        let Some(side) = side else {
-            // Ordinary compatibility: legacy Child Main remains authoritative
-            // when its optional sidecar is missing or corrupt.
-            let bytes = match cold_main::read(directory.join("session.json")).await {
-                Ok(bytes) => bytes,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-                Err(error) => return Err(error),
-            };
-            compact_main::validate_full_main(&bytes)?;
-            let main: Session = serde_json::from_slice(&bytes)
-                .map_err(|error| other_io_error(error.to_string()))?;
-            supervisor::validate_identity(&main)?;
-            self.validate_root_tool_authority_overlay(id, &main, None)
-                .await?;
-            if main.id != id
-                || main.kind != SessionKind::Child
-                || main.parent_session_id.as_deref() != Some(&parent.id)
-                || main.root_session_id != *root
-                || !self.session_lifetime_is_live(&main).await?
-            {
-                return Ok(None);
+        let read_main = || async {
+            match Self::load_session_main_at(&directory.join("session.json")).await {
+                Ok((main, _)) => Ok(Some(main)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error),
             }
-            return Ok(Some(if full {
-                main
-            } else {
-                runtime_sidecar_snapshot(&main)
-            }));
         };
-        if side.id != id
-            || side.kind != SessionKind::Child
-            || side.parent_session_id.as_deref() != Some(&parent.id)
-            || side.root_session_id != *root
-            || !self.session_lifetime_is_live(&side).await?
+        let runtime = directory.join(RUNTIME_SIDECAR_FILE);
+        let (main, side) = if full {
+            // The raw sidecar is paired with this exact Main. Resolving it
+            // against a separate Main first could mix two assignments.
+            let Some(main) = read_main().await? else {
+                return Ok(None);
+            };
+            let side = Self::read_runtime_sidecar_boxed_at(&runtime, id)
+                .await?
+                .map(|side| *side);
+            (Some(main), side)
+        } else if let Some(side) = Self::read_runtime_sidecar_at(&runtime, id).await? {
+            (None, Some(side))
+        } else {
+            // Legacy Child Main remains authoritative when its optional
+            // sidecar is missing or unreadable.
+            (read_main().await?, None)
+        };
+        let Some(observed) = side.as_ref().or(main.as_ref()) else {
+            return Ok(None);
+        };
+        if observed.id != id
+            || observed.kind != SessionKind::Child
+            || observed.parent_session_id.as_deref() != Some(&parent.id)
+            || observed.root_session_id != *root
+            || !self.session_lifetime_is_live(observed).await?
         {
             return Ok(None);
         }
-        if !full {
-            return Ok(Some(side));
-        }
-        let bytes = match cold_main::read(directory.join("session.json")).await {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
+        let Some(main) = main else {
+            return Ok(side);
         };
-        compact_main::validate_full_main(&bytes)?;
-        let main: Session =
-            serde_json::from_slice(&bytes).map_err(|error| other_io_error(error.to_string()))?;
-        if main.id != side.id
-            || main.created_at != side.created_at
-            || main.parent_session_id != side.parent_session_id
-            || main.root_session_id != side.root_session_id
-            || main.kind != side.kind
-            || main.spawn_depth != side.spawn_depth
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                bamboo_domain::SessionAuthorityConflict("child wait canonical pair changed".into()),
-            ));
+        if let Some(side) = side.as_ref() {
+            if main.id != side.id
+                || main.created_at != side.created_at
+                || main.parent_session_id != side.parent_session_id
+                || main.root_session_id != side.root_session_id
+                || main.kind != side.kind
+                || main.spawn_depth != side.spawn_depth
+                || !super::resident_idle_assignment::views_match(&main, side)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    bamboo_domain::SessionAuthorityConflict(
+                        "child wait canonical pair changed".into(),
+                    ),
+                ));
+            }
         }
-        supervisor::validate_overlay(&main, Some(&side))?;
-        self.validate_root_tool_authority_overlay(id, &main, Some(&side))
+        supervisor::validate_overlay(&main, side.as_ref())?;
+        self.validate_root_tool_authority_overlay(id, &main, side.as_ref())
             .await?;
-        if !self.session_lifetime_is_live(&main).await? {
-            return Ok(None);
-        }
-        Ok(Some(overlay_runtime_sidecar(main, Some(side))))
+        Ok(Some(if full {
+            overlay_runtime_sidecar(main, side)
+        } else {
+            runtime_sidecar_snapshot(&main)
+        }))
     }
 
     async fn child_wait_terminal_status(
@@ -412,6 +429,26 @@ impl SessionStoreV2 {
         check_terminal: bool,
         publish: RootActorRuntimePublisher,
     ) -> io::Result<(Session, usize)> {
+        self.register_child_wait_with_delivery(
+            expected,
+            batch,
+            policy,
+            check_terminal,
+            None,
+            publish,
+        )
+        .await
+    }
+
+    pub(super) async fn register_child_wait_with_delivery(
+        &self,
+        expected: &Session,
+        batch: &[(String, Option<String>)],
+        policy: ChildWaitPolicy,
+        check_terminal: bool,
+        delivery: Option<&bamboo_domain::ChildDeliveryWaitAttempt>,
+        publish: RootActorRuntimePublisher,
+    ) -> io::Result<(Session, usize)> {
         let started = Instant::now();
         let guards = self.child_wait_guards(&expected.id).await?;
         let mut latest = self
@@ -424,6 +461,12 @@ impl SessionStoreV2 {
         let mut pending = Vec::new();
         let mut satisfied = false;
         for entry in batch {
+            if let Some(attempt) = delivery {
+                let child = self
+                    .load_child_wait_session(&latest, &entry.0, false)
+                    .await?;
+                validate_delivery_child(&latest, child.as_ref(), attempt)?;
+            }
             if let Some(state) = latest.supervisor_management.as_ref() {
                 if let Some(child) = self
                     .load_child_wait_session(&latest, &entry.0, false)
@@ -465,7 +508,7 @@ impl SessionStoreV2 {
             return Ok((latest, 0));
         }
         let count = pending.len();
-        register_pending(&mut latest, pending, policy)?;
+        register_pending(&mut latest, pending, policy, check_terminal, delivery)?;
         let rel = Self::default_writer_rel_path(&latest)?;
         self.save_runtime_state_after_lock(&latest, &rel, started, &guards, None, None)
             .await?;

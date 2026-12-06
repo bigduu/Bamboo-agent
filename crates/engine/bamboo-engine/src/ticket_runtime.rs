@@ -40,6 +40,17 @@ pub struct TicketDispatchBinding {
     pub receipt_created_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
+impl TicketDispatchBinding {
+    /// The Ticket ledger fixes these fields at dispatch. The Host freezes the
+    /// execution policy at Child creation and records the receipt at admission.
+    pub fn matches_dispatch_intent(&self, expected: &Self) -> bool {
+        self.dispatch_key == expected.dispatch_key
+            && self.spec_hash == expected.spec_hash
+            && self.assignment_id == expected.assignment_id
+            && self.binding == expected.binding
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum DispatchObservation {
@@ -319,17 +330,36 @@ pub async fn query_dispatch(
                 },
             );
         };
-        if !bamboo_orchestration::managed_work::matches_root(target, spec, &root)
-            || read_dispatch(&root)?.as_ref() != Some(&expected)
-        {
-            return Ok(unknown("canonical managed Root dispatch changed"));
+        if !bamboo_orchestration::managed_work::matches_root(target, spec, &root) {
+            return Ok(unknown("canonical managed Root identity changed"));
+        }
+        let current_dispatch = read_dispatch(&root)?;
+        if current_dispatch.as_ref() != Some(&expected) {
+            return Ok(
+                if current_dispatch.is_none()
+                    && assignment.runtime.is_none()
+                    && target
+                        .existing
+                        .as_ref()
+                        .is_some_and(|target| target.matches_checkpoint(&root))
+                    && require_dispatch_permission(service, &expected).is_ok()
+                {
+                    DispatchObservation::Missing
+                } else {
+                    unknown("canonical managed Root dispatch changed")
+                },
+            );
         }
         return Ok(match (&intent.managed_admission, &assignment.runtime) {
             (None, None) if require_dispatch_permission(service, &expected).is_ok() => {
                 if matches!(
                     root.last_run_status().as_deref(),
                     Some("completed" | "error" | "cancelled" | "timeout" | "skipped")
-                ) {
+                ) && target
+                    .existing
+                    .as_ref()
+                    .is_none_or(|target| target.has_new_execution(&root))
+                {
                     unknown("managed Root finished without a confirmed Work admission")
                 } else {
                     DispatchObservation::Pending {
@@ -382,12 +412,7 @@ pub async fn query_dispatch(
     };
     let actual = read_dispatch(&child)?
         .ok_or_else(|| Error::ScopeDenied("Child lacks dispatch binding".into()))?;
-    let mut comparable = actual.clone();
-    comparable.receipt = None;
-    comparable.receipt_created_at = None;
-    comparable.max_rounds = None;
-    comparable.highest_reasoning = false;
-    if comparable != expected
+    if !actual.matches_dispatch_intent(&expected)
         || child.kind != SessionKind::Child
         || child.parent_session_id.as_deref() != Some(&binding.supervisor_session_id)
         || child

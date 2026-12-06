@@ -112,9 +112,69 @@ services have separate accounting.
 Known pre-execution failures report zero, and a missing execution snapshot
 reports `usage: null`.
 
+Use `--artifacts-dir` to keep the run's outputs in a fresh directory.
+
+```bash
+bamboo -p "Check the build." --stream-json --artifacts-dir ./evaluation/run-1
+```
+
+`run.json` records the run and session IDs, status, resolved model, effective
+reasoning and permission settings, configured context and tool policy, and
+accounted root usage. The settings are selected fields without credentials.
+`trajectory.json` is an [ATIF](https://docs.harborframework.com/agents/atif)
+projection of the root turn's saved text messages, reasoning, tool calls, and
+tool results. Bamboo checkpoints the prompt at startup and finalizes the saved
+trajectory on completion or a handled failure, including its own timeout. Use
+a separate output directory for each invocation.
+
+#### Evaluate Bamboo with Harbor
+
+[harbor-bamboo.yaml](../benchmarks/harbor-bamboo.yaml) runs Bamboo with the
+generic ACP agent in Harbor 0.28.0. The Docker runner mounts the selected
+Linux Bamboo binary and the supplied
+[Python ACP dependency constraint](../benchmarks/harbor-acp-constraints.in)
+into each agent sandbox. The constraint keeps Harbor's runner on the SDK
+version that provides its expected text helper.
+
+1. Use a Linux Bamboo binary with `bamboo acp` for your Docker architecture.
+   For a development build, run the following on Linux.
+
+   ```sh
+   BAMBOO_FRONTEND_BUILD_MODE=api-only cargo build --locked --release --bin bamboo
+   ```
+
+2. In a copy of the YAML file, set the task path, the absolute path to the
+   executable and constraint file, the Bamboo version, and the model ID and
+   endpoint. Set `BAMBOO_OPENAI_API_KEY` in your shell before starting Harbor. The model
+   YAML anchor gives Harbor and Bamboo the same model ID. Set the agent
+   command's permission mode and optional `--reasoning-effort`,
+   `--skill-mode`, and `--timeout` to suit the task. The template
+   uses Bamboo's OpenAI-compatible provider. Configure other Bamboo providers
+   with the corresponding provider flag and provider settings.
+
+3. Run the job with your config file.
+
+   ```sh
+   uvx --from 'harbor==0.28.0' harbor run --config ./harbor-bamboo.yaml
+   ```
+
+Harbor writes the verifier's score in the trial's `result.json` and the
+ACP-derived trajectory in `agent/trajectory.json`. Bamboo also writes its
+native files at `agent/bamboo/<session>/<prompt>/run.json` and
+`agent/bamboo/<session>/<prompt>/trajectory.json`. The native run
+report records the settings Bamboo resolved and the usage for that prompt.
+
+`bamboo acp` serves ACP v1 over stdio, with one active prompt per Bamboo
+process. It streams assistant text, reasoning and tool calls, and supports
+cancellation and consecutive prompts within an ACP session. The process exposes
+its configured model to the client. Use Bamboo settings for permissions, skills
+and MCP.
+
+[Harbor ACP documentation](https://docs.harborframework.com/agents/acp)
+
 ### b) HTTP server + curl
 
-With the server running, create the session and subscribe in terminal A:
+With the server running, submit a message and observe the resulting turn.
 
 ```bash
 SID=$(curl -s http://127.0.0.1:9562/api/v1/chat \
@@ -126,19 +186,15 @@ printf 'Session: %s\n' "$SID"
 curl -iNfsS "http://127.0.0.1:9562/api/v1/events/$SID"
 ```
 
-Keep terminal A open. Wait for its HTTP 200 response headers, then copy the
-printed session ID into terminal B and start execution:
+Chat starts the turn and returns the session ID. A short reply can finish before
+the event subscription opens. Read the session's history for the complete reply.
 
 ```bash
-SID="<session-id printed in terminal A>"
-curl -fsS -X POST "http://127.0.0.1:9562/api/v1/execute/$SID" \
-  -H 'Content-Type: application/json' -d '{}'
+curl -fsS "http://127.0.0.1:9562/api/v1/sessions/$SID/history" | jq '.messages'
 ```
 
-`chat` admits the input. `execute` starts the agent loop and `events` streams
-the events. Subscribe before executing to receive the live response. See
-the [API reference](./API.md#create-chat-message) for the input receipt and
-transcript behavior.
+Per-turn options and startup receipts are described in the
+[API reference](./API.md#create-chat-message).
 
 ### c) In-process Rust SDK (no server)
 

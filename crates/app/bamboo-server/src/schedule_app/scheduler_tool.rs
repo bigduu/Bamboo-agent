@@ -3,7 +3,7 @@ use serde::{de, Deserialize, Deserializer};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-use super::{ScheduleManager, ScheduleRunConfig, ScheduleRunJob, ScheduleStore, ScheduleTrigger};
+use super::{ScheduleManager, ScheduleRunConfig, ScheduleStore, ScheduleTrigger};
 use crate::handlers::agent::schedules::ScheduleView;
 use bamboo_agent_core::storage::Storage;
 use bamboo_agent_core::tools::{Tool, ToolCtx, ToolError, ToolOutcome, ToolResult};
@@ -580,38 +580,26 @@ impl Tool for ScheduleTasksTool {
                 Self::require_schedule_in_caller_scope(caller_project_id.as_ref(), &schedule)?;
                 self.validate_auto_execute_run_config(&schedule.run_config)
                     .await?;
-                let Some(claimed) = self
-                    .schedule_store
-                    .create_run_now_if_config(schedule_id, &schedule.run_config)
+                let Some(submitted) = self
+                    .schedule_manager
+                    .submit_run_now(schedule_id.to_owned(), schedule.run_config)
                     .await
-                    .map_err(|e| ToolError::Execution(format!("Failed to create run job: {e}")))?
+                    .map_err(|e| {
+                        ToolError::Execution(format!("Failed to submit schedule run: {e}"))
+                    })?
                 else {
                     return Err(ToolError::Execution(format!(
                         "Schedule not found: {schedule_id}"
                     )));
                 };
 
-                let enqueued_at = claimed.claimed_at;
-                self.schedule_manager
-                    .enqueue_run_now(ScheduleRunJob {
-                        run_id: claimed.run_id.clone(),
-                        schedule_id: claimed.schedule_id.clone(),
-                        schedule_name: claimed.schedule_name.clone(),
-                        run_config: claimed.run_config.clone(),
-                        scheduled_for: claimed.scheduled_for,
-                        claimed_at: claimed.claimed_at,
-                        was_catch_up: claimed.was_catch_up,
-                    })
-                    .await
-                    .map_err(|e| ToolError::Execution(format!("Failed to enqueue run: {e}")))?;
-
                 Ok(ToolOutcome::Completed(ToolResult {
                     success: true,
                     result: json!({
                         "success": true,
-                        "schedule_id": claimed.schedule_id,
-                        "run_id": claimed.run_id,
-                        "enqueued_at": enqueued_at
+                        "schedule_id": submitted.schedule_id,
+                        "run_id": submitted.run_id,
+                        "enqueued_at": submitted.enqueued_at
                     })
                     .to_string(),
                     display_preference: Some("Default".to_string()),

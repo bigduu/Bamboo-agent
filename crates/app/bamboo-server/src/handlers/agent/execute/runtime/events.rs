@@ -1349,26 +1349,30 @@ mod tests {
             })
             .unwrap();
         let (old_tx, old_rx) = mpsc::channel(4);
+        old_tx.try_send(task_list_updated()).unwrap();
         spawn_event_forwarder(
-            state,
+            state.clone(),
             session_id.to_string(),
             "run-old".to_string(),
             old_rx,
             session_tx,
             None,
         );
-        let _ = old_tx.send(task_list_updated()).await;
-        drop(old_tx);
+        timeout(Duration::from_secs(10), old_tx.closed())
+            .await
+            .expect("superseded forwarder should release its queued input");
 
         assert!(matches!(
             session_rx.recv().await.unwrap(),
             AgentEvent::ExecutionStarted { ref run_id, .. } if run_id == "run-new"
         ));
+        let next = session_rx.try_recv();
         assert!(
-            timeout(Duration::from_millis(100), session_rx.recv())
-                .await
-                .is_err(),
-            "superseded server forwarder must not publish Started or stale state"
+            matches!(
+                next,
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ),
+            "superseded forwarder published to the live successor or its channel closed: {next:?}"
         );
     }
 

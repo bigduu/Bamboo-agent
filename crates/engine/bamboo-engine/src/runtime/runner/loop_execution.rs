@@ -15,6 +15,7 @@ mod final_answer;
 mod gold;
 mod output_limit_split;
 mod pipeline;
+mod session_model;
 mod startup;
 
 #[cfg(test)]
@@ -63,6 +64,7 @@ pub(crate) async fn run_agent_loop_with_config(
             observation = observation.bind_local_scope(data_dir);
         }
     }
+    let background_summaries = config.background_message_summaries.clone();
     let result = observation
         .scope(run_agent_loop_with_config_inner(
             session,
@@ -70,10 +72,15 @@ pub(crate) async fn run_agent_loop_with_config(
             event_tx,
             llm,
             tools,
-            cancel_token,
+            cancel_token.clone(),
             config,
         ))
         .await;
+    if cancel_token.is_cancelled() || result.as_ref().is_err_and(|error| error.is_cancelled()) {
+        if let Some(summaries) = background_summaries {
+            summaries.discard(&session.id);
+        }
+    }
     observation.finish(super::telemetry_outcome(&result));
     result
 }
@@ -85,7 +92,7 @@ async fn run_agent_loop_with_config_inner(
     llm: Arc<dyn LLMProvider>,
     tools: Arc<dyn ToolExecutor>,
     cancel_token: CancellationToken,
-    config: AgentLoopConfig,
+    mut config: AgentLoopConfig,
 ) -> super::Result<()> {
     let scoped_transport = config
         .loop_control
@@ -306,7 +313,7 @@ async fn run_agent_loop_with_config_inner(
             llm,
             tools,
             &cancel_token,
-            &config,
+            &mut config,
             &mut state,
         )
         .await;

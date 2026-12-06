@@ -5,7 +5,7 @@ use bamboo_agent_core::tools::{
     ToolExecutionSessionFlags, ToolOutcome, ToolSchema,
 };
 use bamboo_domain::{
-    ActorActivationStatus, ActorDirectoryPort, Message, ReasoningEffort, Session,
+    ActorActivationStatus, ActorDirectoryPort, Message, ReasoningEffort, RootThinkingMode, Session,
     SessionCallerReference, SessionKind,
 };
 use bamboo_engine::session_activation::{
@@ -14,6 +14,7 @@ use bamboo_engine::session_activation::{
 use bamboo_llm::{LLMError, LLMProvider, LLMRequestOptions, LLMStream};
 use bamboo_server::{tools::ToolSurface, AppState};
 use bamboo_tickets::{AssignmentState, Authority, Command, ExecutionWorkspace, TicketService};
+use std::path::Path;
 
 async fn dispatch(state: &AppState, caller: &Session, command: &Command, success: bool) -> Value {
     let args = json!({
@@ -1103,14 +1104,6 @@ async fn project_manager_reads_old_project_sessions_with_an_empty_work_board() {
             "message": "Find the old Project chat about release notes and tell me what it decided.",
             "model": native_work::MODEL,
         }),
-        StatusCode::CREATED
-    );
-    owner_post!(
-        app,
-        &format!("/api/v1/execute/{manager_id}"),
-        &json!({
-            "model": native_work::MODEL
-        }),
         StatusCode::ACCEPTED
     );
     let first = tokio::time::timeout(WAIT, requests.recv())
@@ -1235,13 +1228,80 @@ async fn project_manager_reads_old_project_sessions_with_an_empty_work_board() {
 
 #[actix_web::test]
 async fn existing_project_work_survives_restart_and_dispatches_into_section() {
+    project_work_dispatch_after_restart(ProjectWorktreeSetup::Registered).await;
+}
+
+#[actix_web::test]
+async fn project_work_dispatches_to_a_git_worktree_discovered_under_its_folder() {
+    project_work_dispatch_after_restart(ProjectWorktreeSetup::SingleDiscovered).await;
+}
+
+#[actix_web::test]
+async fn project_manager_lists_choices_and_rejects_out_of_scope_checkouts() {
+    project_work_dispatch_after_restart(ProjectWorktreeSetup::MultipleDiscovered).await;
+}
+
+#[derive(PartialEq, Eq)]
+enum ProjectWorktreeSetup {
+    Registered,
+    SingleDiscovered,
+    MultipleDiscovered,
+}
+
+async fn project_work_dispatch_after_restart(setup: ProjectWorktreeSetup) {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_test_writer()
         .try_init();
     let home = tempfile::tempdir().unwrap();
     let path = home.path().canonicalize().unwrap();
-    let workspace = execution_workspace(&path);
+    let container = path.join("project-folder");
+    std::fs::create_dir(&container).unwrap();
+    let workspace = execution_workspace(&container);
+    let discover_worktree = setup != ProjectWorktreeSetup::Registered;
+    let foreign_project = path.join("project-folder-other");
+    let foreign = foreign_project.join("foreign");
+    let overlapping_project = container.join("restored-other");
+    let overlapping_worktree = overlapping_project.join("overlapping-worktree");
+    let second = container.join("another-worktree");
+    let detached = container.join("detached-worktree");
+    if setup == ProjectWorktreeSetup::MultipleDiscovered {
+        std::fs::create_dir(&foreign_project).unwrap();
+        std::fs::create_dir(&overlapping_project).unwrap();
+        let repo = Path::new(&workspace.repo);
+        for (checkout, branch) in [
+            (&second, "another"),
+            (&foreign, "foreign"),
+            (&overlapping_worktree, "overlapping"),
+        ] {
+            native_work::git(
+                repo,
+                &["worktree", "add", "-b", branch, checkout.to_str().unwrap()],
+            );
+        }
+        native_work::git(
+            repo,
+            &["worktree", "add", "--detach", detached.to_str().unwrap()],
+        );
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&foreign, container.join("foreign-alias")).unwrap();
+    }
+    let project_path = if discover_worktree {
+        assert!(!container.join(".git").exists());
+        container.to_str().unwrap().to_owned()
+    } else {
+        workspace.repo.clone()
+    };
+    let worktree_binding = WorkspaceBinding {
+        path: workspace.worktree.clone(),
+        label: None,
+        git_common_dir: None,
+    };
+    let bindings = if discover_worktree {
+        Vec::new()
+    } else {
+        vec![worktree_binding]
+    };
     let (send, mut requests) = mpsc::unbounded_channel();
     let provider = Arc::new(LocalProvider {
         requests: send,
@@ -1252,17 +1312,35 @@ async fn existing_project_work_survives_restart_and_dispatches_into_section() {
     let source_pins = BTreeMap::from([("installation-requirements".into(), "revision-1".into())]);
     let (project_id, manager_id, work_id) = {
         let state = web::Data::new(Box::pin(host(&path, provider.clone())).await);
+        let other = if setup == ProjectWorktreeSetup::MultipleDiscovered {
+            let other = state
+                .project_store
+                .create_with_project_path(
+                    "Other Project",
+                    None,
+                    overlapping_project.to_str().unwrap(),
+                    vec![],
+                )
+                .unwrap();
+            state
+                .project_store
+                .update_with_project_path(
+                    &other.id,
+                    other.revision,
+                    foreign_project.to_str().unwrap(),
+                    |_| Ok(()),
+                )
+                .unwrap()
+        } else {
+            state.project_store.create("Other Project", None).unwrap()
+        };
         let project = state
             .project_store
             .create_with_project_path(
                 "Project Manager acceptance",
                 Some("Project description fixture for the installation project".into()),
-                workspace.repo.clone(),
-                vec![WorkspaceBinding {
-                    path: workspace.worktree.clone(),
-                    label: None,
-                    git_common_dir: None,
-                }],
+                project_path.clone(),
+                bindings,
             )
             .unwrap();
         state
@@ -1332,7 +1410,15 @@ async fn existing_project_work_survives_restart_and_dispatches_into_section() {
                         project_id: project.id.clone(),
                         project_revision: current_project.revision,
                         resource_revision: current_project.resource_revision,
-                        workspace_binding: current_project.workspace_bindings[0].clone(),
+                        workspace_binding: current_project
+                            .workspace_bindings
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| WorkspaceBinding {
+                                path: project_path.clone(),
+                                label: None,
+                                git_common_dir: None,
+                            }),
                         contract_revision: work.contract_revision,
                         contract: work.contract,
                         sources: source_pins.clone(),
@@ -1377,7 +1463,6 @@ async fn existing_project_work_survives_restart_and_dispatches_into_section() {
             StatusCode::OK
         );
         let manager_id = manager["session_id"].as_str().unwrap().to_owned();
-        let other = state.project_store.create("Other Project", None).unwrap();
         let manager_session = state
             .storage
             .load_root_authority(&manager_id)
@@ -1401,6 +1486,21 @@ async fn existing_project_work_survives_restart_and_dispatches_into_section() {
         }
         drop(app);
         state.shutdown().await;
+        if setup == ProjectWorktreeSetup::MultipleDiscovered {
+            // The supported backup recovery path can restore the old nested root
+            // after another Project has registered the outer directory.
+            std::fs::write(state.project_store.paths().manifest_path(&other.id), b"{").unwrap();
+            let restored = state.project_store.get(&other.id).unwrap();
+            assert_eq!(
+                restored.project_path.as_deref(),
+                overlapping_project.to_str()
+            );
+            let error = state
+                .project_store
+                .find_workspace_owner_for_path(overlapping_worktree.to_str().unwrap())
+                .unwrap_err();
+            assert!(error.to_string().contains("multiple project bindings"));
+        }
         (project.id, manager_id, work_id)
     };
     let state = web::Data::new(Box::pin(host(&path, provider.clone())).await);
@@ -1436,12 +1536,57 @@ async fn existing_project_work_survives_restart_and_dispatches_into_section() {
     .await;
     assert_eq!(view["board"]["data"]["rows"][0]["ticket"]["id"], work_id);
     assert_eq!(view["sections"][1]["id"], section);
-    let start = json!({
+    let mut start = json!({
         "action": "start",
         "operation_id": uuid::Uuid::new_v4(),
         "work_id": work_id,
         "section_id": section,
     });
+    if setup == ProjectWorktreeSetup::MultipleDiscovered {
+        let page = project_tool(
+            &state,
+            &manager,
+            "project_manager_work",
+            json!({"action":"list_worktrees", "limit":1}),
+            true,
+        )
+        .await;
+        assert_eq!(page["worktrees"].as_array().unwrap().len(), 1);
+        assert_eq!(page["worktrees"][0]["path"], json!(second));
+        let page = project_tool(
+            &state,
+            &manager,
+            "project_manager_work",
+            json!({"action":"list_worktrees", "offset":page["next_offset"]}),
+            true,
+        )
+        .await;
+        assert_eq!(page["worktrees"].as_array().unwrap().len(), 1);
+        assert_eq!(page["worktrees"][0]["path"], workspace.worktree);
+        assert!(page["next_offset"].is_null());
+        assert_eq!(page["inventory_incomplete"], false);
+
+        let mut invalid_choices = vec![
+            Value::Null,
+            json!(project_path),
+            json!(workspace.repo),
+            json!(foreign),
+            json!(overlapping_worktree),
+            json!(detached),
+        ];
+        #[cfg(unix)]
+        invalid_choices.push(json!(container.join("foreign-alias")));
+        for invalid in invalid_choices {
+            let mut request = start.clone();
+            request["worktree"] = invalid;
+            let refused =
+                project_tool(&state, &manager, "project_manager_work", request, false).await;
+            let error = refused["error"].as_str().unwrap();
+            assert!(error.contains("resource_blocked"), "{error}");
+            assert!(error.contains("list_worktrees"), "{error}");
+        }
+        start["worktree"] = json!(workspace.worktree);
+    }
     let mut outside = start.clone();
     outside["work_id"] = json!("another-project-ticket");
     project_tool(&state, &manager, "project_manager_work", outside, false).await;
@@ -1460,12 +1605,6 @@ async fn existing_project_work_survives_restart_and_dispatches_into_section() {
             "message": format!("Start Work {work_id}. Choose an existing Section based on the card."),
             "model": native_work::MODEL,
         }),
-        StatusCode::CREATED
-    );
-    owner_post!(
-        app,
-        &format!("/api/v1/execute/{}", manager.id),
-        &json!({ "model": native_work::MODEL }),
         StatusCode::ACCEPTED
     );
     let intake = tokio::time::timeout(WAIT, requests.recv())
@@ -1511,6 +1650,14 @@ async fn existing_project_work_survives_restart_and_dispatches_into_section() {
         .await
         .expect("first dispatch model request")
         .unwrap();
+    if first
+        .messages
+        .iter()
+        .any(|message| message.tool_call_id.as_deref() == Some("start-project-ticket"))
+    {
+        let result = model_tool_result(&first, "start-project-ticket");
+        assert_eq!(result["errors"], json!([]), "{result}");
+    }
     let second = tokio::time::timeout(WAIT, requests.recv())
         .await
         .expect("second dispatch model request")
@@ -1577,6 +1724,7 @@ async fn existing_project_work_survives_restart_and_dispatches_into_section() {
     assert_eq!(snapshot.assignments.len(), 1);
     let adopted = &snapshot.project.contexts[&snapshot.project.assignment_contexts[assignment_id]];
     assert_eq!(adopted.sources, source_pins);
+    assert_eq!(adopted.workspace_binding.path, workspace.worktree);
     let receipt = snapshot.assignments[assignment_id]
         .runtime
         .as_ref()
@@ -1589,10 +1737,21 @@ async fn existing_project_work_survives_restart_and_dispatches_into_section() {
         .unwrap();
     assert_eq!(session.kind, SessionKind::Root);
     assert_eq!(
+        session.workspace_path_meta().as_deref(),
+        Some(workspace.worktree.as_str())
+    );
+    assert_eq!(
         session.project_id_meta().as_deref(),
         Some(project_id.as_str())
     );
     let manifest = state.project_store.get(&project_id).unwrap();
+    if discover_worktree {
+        assert!(manifest.workspace_bindings.is_empty());
+        assert_eq!(
+            manifest.project_path.as_deref(),
+            Some(project_path.as_str())
+        );
+    }
     assert_eq!(
         manifest.sidebar.unwrap().session_sections[&session.id].as_deref(),
         Some(section.as_str())
@@ -1822,12 +1981,6 @@ async fn ordinary_project_session_drafts_work_through_the_named_ticket_creator()
         app,
         "/api/v1/chat",
         &json!({"session_id": ordinary.id, "message":"We should follow up separately on the installation acceptance checklist.", "model":native_work::MODEL}),
-        StatusCode::CREATED
-    );
-    owner_post!(
-        app,
-        &format!("/api/v1/execute/{}", ordinary.id),
-        &json!({ "model": native_work::MODEL }),
         StatusCode::ACCEPTED
     );
     let admission = tokio::time::timeout(WAIT, requests.recv())
@@ -1954,6 +2107,376 @@ async fn ordinary_project_session_drafts_work_through_the_named_ticket_creator()
     assert_eq!(brief.source_session_id, ordinary.id);
     assert!(brief.sources.len() >= 2);
     assert!(snapshot.assignments.is_empty());
+    drop(app);
+    state.shutdown().await;
+}
+
+#[actix_web::test]
+async fn owner_binds_an_existing_project_session_and_submits_from_its_next_run() {
+    existing_session_work_runs_under_its_original_identity(RootThinkingMode::Standard, false).await;
+}
+
+#[actix_web::test]
+async fn owner_binds_an_existing_ultra_session_and_submits_from_its_next_run() {
+    existing_session_work_runs_under_its_original_identity(RootThinkingMode::Ultra, false).await;
+}
+
+#[actix_web::test]
+async fn owner_binding_reports_failed_admission_even_with_the_prior_run_id() {
+    existing_session_work_runs_under_its_original_identity(RootThinkingMode::Standard, true).await;
+}
+
+async fn existing_session_work_runs_under_its_original_identity(
+    thinking_mode: RootThinkingMode,
+    admission_failure: bool,
+) {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().canonicalize().unwrap();
+    let workspace = execution_workspace(&path);
+    let retained_file = std::path::Path::new(&workspace.worktree).join("already-in-progress.txt");
+    std::fs::write(&retained_file, "ordinary session progress").unwrap();
+    let (send, mut requests) = mpsc::unbounded_channel();
+    let provider = Arc::new(LocalProvider {
+        requests: send,
+        calls: AtomicUsize::new(0),
+        max_requests: 4,
+    });
+    let state = web::Data::new(host(&path, provider.clone()).await);
+    let project = state
+        .project_store
+        .create_with_project_path(
+            "Existing Work execution Session",
+            None,
+            workspace.repo.clone(),
+            vec![WorkspaceBinding {
+                path: workspace.worktree.clone(),
+                label: None,
+                git_common_dir: None,
+            }],
+        )
+        .unwrap();
+    let mut ordinary = Session::new("existing-project-conversation", native_work::MODEL);
+    ordinary
+        .set_root_orchestration_only(thinking_mode == RootThinkingMode::Ultra)
+        .unwrap();
+    ordinary.title = "Existing planning conversation".into();
+    ordinary.title_generated = true;
+    ordinary.task_list = Some(bamboo_domain::TaskList {
+        session_id: ordinary.id.clone(),
+        title: "Previous ordinary Task plan".into(),
+        items: vec![bamboo_domain::TaskItem {
+            id: "previous".into(),
+            description: "An item from the ordinary Session".into(),
+            status: bamboo_domain::TaskItemStatus::Completed,
+            ..Default::default()
+        }],
+        created_at: ordinary.created_at,
+        updated_at: ordinary.created_at,
+    });
+    ordinary.set_task_list_version_meta("17");
+    ordinary.set_project_id_meta(project.id.to_string());
+    ordinary.set_workspace_path_meta(workspace.worktree.clone());
+    ordinary.model_ref = Some(bamboo_domain::ProviderModelRef::new(
+        "openai",
+        native_work::MODEL,
+    ));
+    state.storage.save_session(&ordinary).await.unwrap();
+    let ordinary = state
+        .storage
+        .load_session(&ordinary.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .configure(bamboo_server::configure_routes),
+    )
+    .await;
+    let (service, owner) = state
+        .tickets
+        .authority(Principal::User {
+            user_id: "host-owner".into(),
+        })
+        .await
+        .unwrap();
+    let create = service
+        .prepare_command(
+            &owner,
+            "existing-session-work",
+            vec![
+                Operation::Create {
+                    temp_id: "work".into(),
+                    kind: TicketKind::Work,
+                    parent: None,
+                    contract: Contract {
+                        title: "Verify the existing solution".into(),
+                        objective: "Review the solution in the Project worktree".into(),
+                        acceptance: vec!["Report the verification result".into()],
+                        constraints: Vec::new(),
+                        allowed_tools: BTreeSet::from(["Task".into()]),
+                        user_acceptance_required: true,
+                    },
+                    depends_on: BTreeSet::new(),
+                },
+                Operation::AssociateProject {
+                    ticket_id: "work".into(),
+                    project_id: project.id.clone(),
+                },
+            ],
+        )
+        .unwrap();
+    let work_id = service.work_update(&owner, &create).unwrap().ids["work"].clone();
+    let bind = json!({
+        "operation_id": uuid::Uuid::new_v4(),
+        "project_id": project.id,
+        "work_id": work_id,
+        "expected_record_revision": service.published().unwrap().1.tickets[&work_id].record_revision,
+        "session_id": ordinary.id,
+        "session_created_at": ordinary.created_at
+    });
+    let endpoint = "/api/v1/tickets/bind-work-session";
+
+    owner_post!(
+        app,
+        "/api/v1/chat",
+        &json!({"session_id": ordinary.id, "message": "Keep the original planning detail", "model": native_work::MODEL}),
+        StatusCode::ACCEPTED
+    );
+    let prior_request = tokio::time::timeout(WAIT, requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    owner_post!(app, endpoint, &bind, StatusCode::LOCKED);
+    assert!(service.published().unwrap().1.assignments.is_empty());
+    prior_request
+        .reply
+        .send(LLMChunk::Token("Original planning answer.".into()))
+        .unwrap();
+    let prior_run = tokio::time::timeout(WAIT, async {
+        loop {
+            if !state
+                .session_activation_router
+                .has_activation_owner_or_reservation(&ordinary.id)
+                .await
+            {
+                let session = state
+                    .storage
+                    .load_session(&ordinary.id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if session.last_run_status().as_deref() == Some("completed") {
+                    break session.agent_runtime_state.unwrap().run_id;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("ordinary session must finish its first real Run");
+
+    let mut stale = bind.clone();
+    stale["session_created_at"] = json!(ordinary.created_at - chrono::Duration::seconds(1));
+    owner_post!(app, endpoint, &stale, StatusCode::FORBIDDEN);
+    assert!(service.published().unwrap().1.assignments.is_empty());
+
+    if admission_failure {
+        let gate = Arc::new(HeldActivation {
+            real: Some(state.child_completion_coordinator.clone()),
+            abandon_prepared: false,
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            calls: AtomicUsize::new(0),
+        });
+        state
+            .session_activation_router
+            .set_spawner(gate.clone())
+            .await;
+        let worktree_git = std::path::Path::new(&workspace.worktree).join(".git");
+        let moved_git = worktree_git.with_file_name("held-fixture-git");
+        let invalidate_worktree = async {
+            tokio::time::timeout(WAIT, gate.entered.notified())
+                .await
+                .unwrap();
+            std::fs::rename(&worktree_git, &moved_git).unwrap();
+            gate.release.notify_one();
+        };
+        let (published, ()) = tokio::join!(
+            async { owner_post!(app, endpoint, &bind, StatusCode::OK) },
+            invalidate_worktree,
+        );
+        let assignment_id = published["receipt"]["ids"]["assignment"].as_str().unwrap();
+        let failed = tokio::time::timeout(WAIT, async {
+            loop {
+                let session = state
+                    .storage
+                    .load_session(&ordinary.id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if session.last_run_status().as_deref() == Some("error") {
+                    break session;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("changed worktree should fail the prepared Run before Work admission");
+        assert_eq!(
+            failed.agent_runtime_state.as_ref().unwrap().run_id,
+            prior_run
+        );
+        let snapshot = service.published().unwrap().1;
+        let assignment = &snapshot.assignments[assignment_id];
+        assert!(assignment.runtime.is_none());
+        assert!(matches!(
+            state
+                .tickets
+                .query_dispatch(&assignment.dispatch_key)
+                .await
+                .unwrap(),
+            ticket_runtime::DispatchObservation::OutcomeUnknown { receipt: None, .. }
+        ));
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        std::fs::rename(&moved_git, &worktree_git).unwrap();
+        drop(app);
+        state.shutdown().await;
+        return;
+    }
+
+    let published = owner_post!(app, endpoint, &bind, StatusCode::OK);
+    assert_eq!(published["errors"], json!([]), "{published}");
+    let assignment_id = published["receipt"]["ids"]["assignment"].as_str().unwrap();
+    let request = match tokio::time::timeout(WAIT, requests.recv()).await {
+        Ok(Some(request)) => request,
+        _ => {
+            let session = state
+                .storage
+                .load_session(&ordinary.id)
+                .await
+                .unwrap()
+                .unwrap();
+            panic!(
+                "Work did not reach original Session: {published}; {:?}",
+                session.last_run_error()
+            )
+        }
+    };
+    assert!(request
+        .messages
+        .iter()
+        .any(|message| message.content.contains("Original planning answer.")));
+    assert!(request
+        .messages
+        .iter()
+        .any(|message| message.content.contains(&work_id)));
+    assert_eq!(
+        request
+            .tools
+            .iter()
+            .map(|tool| tool.function.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Task"]
+    );
+    let snapshot = service.published().unwrap().1;
+    let assignment = &snapshot.assignments[assignment_id];
+    let receipt = assignment.runtime.clone().unwrap();
+    assert_eq!(assignment.state, AssignmentState::Running);
+    assert_eq!(receipt.session_id, ordinary.id);
+    assert_ne!(receipt.run_id, prior_run);
+    assert_eq!(
+        owner_post!(app, endpoint, &bind, StatusCode::OK)["receipt"],
+        published["receipt"],
+    );
+    owner_post!(app, endpoint, &stale, StatusCode::CONFLICT);
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+
+    model_tool(
+        request,
+        "existing-work-task",
+        "Task",
+        json!({"tasks":[{"id":"check","content":"Review the original result","status":"completed"}]}),
+    );
+    let reply = tokio::time::timeout(WAIT, requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let task = reply
+        .messages
+        .iter()
+        .find(|msg| msg.tool_call_id.as_deref() == Some("existing-work-task"))
+        .unwrap();
+    assert_eq!(task.tool_success, Some(true), "{}", task.content);
+    reply.reply.send(LLMChunk::Token(RESULT.into())).unwrap();
+    let submitted = tokio::time::timeout(WAIT, async {
+        loop {
+            let snapshot = service.published().unwrap().1;
+            if let Some(submission) = &snapshot.tickets[&work_id].current_submission {
+                break submission.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("original Session's Run must submit to the chosen Work");
+    let facts = service
+        .work_submission_facts(&owner, &work_id, &submitted, None)
+        .unwrap()
+        .data;
+    assert!(facts.assignment.process_stopped);
+    assert_eq!(
+        facts.submission.artifacts[0].sha256,
+        content_hash(RESULT.as_bytes())
+    );
+    assert_eq!(
+        service.published().unwrap().1.tickets[&work_id].state,
+        WorkState::Submitted
+    );
+    let saved = state
+        .storage
+        .load_session(&ordinary.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.created_at, ordinary.created_at);
+    assert_eq!(saved.title, ordinary.title);
+    assert_eq!(saved.workspace_path_meta(), ordinary.workspace_path_meta());
+    assert_eq!(saved.model_ref, ordinary.model_ref);
+    assert_eq!(saved.root_thinking_mode(), thinking_mode);
+    assert_eq!(
+        saved.root_mode_transition_epoch,
+        ordinary.root_mode_transition_epoch
+    );
+    assert_eq!(saved.conversation_reset, ordinary.conversation_reset);
+    let work_plan = saved.task_list.as_ref().expect("Work LocalPlan projection");
+    assert_eq!(work_plan.items[0].id, "check");
+    assert!(
+        saved
+            .task_list_version_meta()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            > 17
+    );
+    assert!(saved
+        .messages
+        .iter()
+        .any(|message| message.content == "Original planning answer."));
+    assert_eq!(
+        std::fs::read_to_string(retained_file).unwrap(),
+        "ordinary session progress"
+    );
+    assert_eq!(
+        state
+            .session_store
+            .list_index_entries()
+            .await
+            .iter()
+            .filter(|entry| entry.kind == SessionKind::Root)
+            .count(),
+        2
+    );
     drop(app);
     state.shutdown().await;
 }

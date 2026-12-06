@@ -182,7 +182,7 @@ async fn compat_activation_real_skills_reader_pages_then_action_preserves_curren
     let id = "compat-skills-reader";
     seed(&state, id).await;
     let sibling = chat(&state, id, "NEVER_READ_THIS_SIBLING").await;
-    let (status,mut selected)=http(&state,"/api/v1/chat",json!({"session_id":id,"message":"Read the proof and perform the action","workspace_path":home.path(),"workflow_selection":selection(&state,"native-proof").await})).await;
+    let (status,mut selected)=http(&state,"/__test/chat/admit",json!({"session_id":id,"message":"Read the proof and perform the action","workspace_path":home.path(),"workflow_selection":selection(&state,"native-proof").await})).await;
     assert_eq!(status, StatusCode::CREATED, "{selected}");
     selected["session_created_at"] = json!(
         state
@@ -281,8 +281,8 @@ async fn compat_activation_native_shared_idempotency_cancel_and_retained_prefix(
     let headers = receipt_headers(&selected, "compat-native-key");
     let (status, native, _) = request_headers(
         &state,
-        &format!("/api/v1/execute/{id}"),
-        json!({}),
+        "/api/v1/chat",
+        serde_json::json!({"action":"resume","session_id":id,"execution":{}}),
         &headers,
     )
     .await;
@@ -437,10 +437,11 @@ async fn compat_activation_real_coordinator_wins_receipt_race_without_adoption_o
     .await;
     assert_eq!(status, StatusCode::OK, "{stopped}");
     provider.release.notify_one();
-    assert!(!matches!(
-        done(&state, id).await,
-        AgentStatus::Running | AgentStatus::Pending
-    ));
+    let status = done(&state, id).await;
+    assert!(
+        matches!(status, AgentStatus::Cancelled | AgentStatus::Completed),
+        "{status:?}"
+    );
     assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
     assert_eq!(state.session_inbox.inspect(id).await.unwrap().pending, 0);
 }
@@ -451,6 +452,7 @@ async fn compat_activation_invalid_body_headers_and_foreign_receipts_never_fallb
     let home = tempfile::tempdir().unwrap();
     let provider = OutputProvider::new(false);
     let state = state(home.path(), provider.clone()).await;
+    defer_root_activation(&state).await;
     let id = "compat-reject";
     seed(&state, id).await;
     let selected = chat(&state, id, "KEEP_SELECTED_PENDING").await;
@@ -588,6 +590,7 @@ async fn compat_activation_other_protocol_entries_explicitly_unsupported_without
     let home = tempfile::tempdir().unwrap();
     let provider = OutputProvider::new(false);
     let state = state(home.path(), provider.clone()).await;
+    defer_root_activation(&state).await;
     let id = "compat-other-protocols";
     seed(&state, id).await;
     let input = chat(&state, id, "DO_NOT_CONSUME_FROM_OTHER_PROTOCOLS").await;
@@ -633,6 +636,7 @@ async fn compat_activation_unselected_four_protocol_forwarding_remains_stateless
     let home = tempfile::tempdir().unwrap();
     let provider = OutputProvider::new(false);
     let state = state(home.path(), provider.clone()).await;
+    defer_root_activation(&state).await;
     state
         .config
         .write()
@@ -693,6 +697,7 @@ async fn compat_activation_authenticated_owner_ceiling_and_duplicate_headers_fai
     let home = tempfile::tempdir().unwrap();
     let provider = OutputProvider::new(false);
     let state = state(home.path(), provider.clone()).await;
+    defer_root_activation(&state).await;
     let id = "compat-owner-ceiling";
     seed(&state, id).await;
     let input = chat(&state, id, "AUTHORIZATION_CANNOT_BE_PROMOTED").await;

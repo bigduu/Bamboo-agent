@@ -244,7 +244,12 @@ struct Fixture {
 
 impl Fixture {
     async fn new(attack: Option<ToolCall>) -> Self {
-        let home = tempfile::tempdir().unwrap();
+        // The named Agent catalog checks the fixture home's ancestor paths.
+        let temporary_root = tempfile::env::temp_dir()
+            .canonicalize()
+            .expect("resolve Supervisor Observer fixture temporary directory");
+        let home =
+            tempfile::tempdir_in(temporary_root).expect("create Supervisor Observer fixture home");
         let probe = Arc::new(Probe::new(attack));
         let state = state(home.path(), probe.clone()).await;
         let service = SupervisorSessionService::new(state.session_store.clone());

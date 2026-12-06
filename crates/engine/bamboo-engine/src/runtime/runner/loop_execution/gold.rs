@@ -218,20 +218,21 @@ fn decide_goal_terminal_action(
     verdict: &GoldEvaluationResult,
     floor: GoldConfidence,
 ) -> GoalTerminalAction {
+    let confident = verdict.confidence.meets(floor);
+    let waiting_on_dependency =
+        confident && !verdict.missing_information.is_empty() && verdict.next_action.is_none();
     match verdict.decision {
         GoldDecision::Achieved
-            if verdict.confidence.meets(floor)
+            if confident
                 && verdict.missing_information.is_empty()
                 && verdict.next_action.is_none() =>
         {
             GoalTerminalAction::Stop(GoalRuntimeStatus::Complete)
         }
-        GoldDecision::Blocked => GoalTerminalAction::Stop(GoalRuntimeStatus::Blocked),
-        GoldDecision::NeedInput
-            if verdict.confidence.meets(floor)
-                && !verdict.missing_information.is_empty()
-                && verdict.next_action.is_none() =>
-        {
+        GoldDecision::Blocked if waiting_on_dependency => {
+            GoalTerminalAction::Stop(GoalRuntimeStatus::Blocked)
+        }
+        GoldDecision::NeedInput if waiting_on_dependency => {
             GoalTerminalAction::Stop(GoalRuntimeStatus::NeedInput)
         }
         GoldDecision::Exhausted => GoalTerminalAction::Stop(GoalRuntimeStatus::BudgetLimited),
@@ -277,7 +278,7 @@ Completion audit — before deciding the goal is achieved, treat completion as u
 - Treat uncertain, indirect, or merely-consistent-with-completion evidence as NOT achieved; gather stronger evidence or keep working.\n\
 - The audit must PROVE completion, not merely fail to find obvious remaining work.\n\n\
 How to finish: only when current evidence proves every requirement is satisfied and no required work remains, call `update_goal` with status \"complete\". Do not mark complete merely because the budget is nearly exhausted or because you are stopping.\n\n\
-Blocked audit: do not call `update_goal` with status \"blocked\" the first time a blocker appears. Use it only when the SAME blocking condition has repeated for at least three consecutive goal turns and you genuinely cannot progress without user input or an external-state change. Never use \"blocked\" merely because the work is hard, slow, uncertain, or incomplete.";
+Before reporting \"blocked\", check the available evidence and pursue useful independent work. If a specific user input or external state change is essential to any further progress, explain which prerequisite is missing and report it with `update_goal`.";
 
 /// Build the hidden continuation message injected after a terminal round when
 /// the goal is not yet verified complete. Carries the Codex completion-audit
@@ -295,14 +296,14 @@ fn goal_continue_runtime_message(
             result.missing_information.join("; ")
         )
     };
-    let next_action_line = if result.decision == GoldDecision::NeedInput {
-        "The double-check did not establish that user input is required. Check the available evidence and take a safe independent step.\n".to_string()
-    } else {
-        result
+    let next_action_line = match result.decision {
+        GoldDecision::NeedInput => "The double-check did not establish that user input is required. Check the available evidence and take a safe independent step.\n".to_string(),
+        GoldDecision::Blocked if result.next_action.is_none() => "Check the reported prerequisite against the available evidence and look for a safe independent step.\n".to_string(),
+        _ => result
             .next_action
             .as_deref()
             .map(|action| format!("Suggested next action: {action}\n"))
-            .unwrap_or_default()
+            .unwrap_or_default(),
     };
 
     let body = format!(
@@ -815,6 +816,7 @@ mod tests {
         .unwrap();
         let mut state = crate::runtime::runner::loop_execution::startup::LoopRunState {
             session_id: session.id.clone(),
+            final_reply_id: None,
             execution_id: "queued-gold-fixture-run".into(),
             current_inputs: None,
             model_name: "model".into(),
@@ -953,17 +955,41 @@ mod tests {
     }
 
     #[test]
-    fn policy_hard_stops_map_to_statuses() {
-        for (decision, status) in [
-            (GoldDecision::Blocked, GoalRuntimeStatus::Blocked),
-            (GoldDecision::Exhausted, GoalRuntimeStatus::BudgetLimited),
+    fn policy_exhaustion_stops_at_the_budget() {
+        assert_eq!(
+            decide_goal_terminal_action(
+                &verdict(GoldDecision::Exhausted, GoldConfidence::Low),
+                GoldConfidence::Medium,
+            ),
+            GoalTerminalAction::Stop(GoalRuntimeStatus::BudgetLimited)
+        );
+    }
+
+    #[test]
+    fn policy_blocked_requires_confidence_a_named_prerequisite_and_no_next_action() {
+        let mut result = verdict(GoldDecision::Blocked, GoldConfidence::High);
+        result.missing_information = vec!["the release owner must restore the registry".into()];
+        assert_eq!(
+            decide_goal_terminal_action(&result, GoldConfidence::Medium),
+            GoalTerminalAction::Stop(GoalRuntimeStatus::Blocked)
+        );
+        for result in [
+            GoldEvaluationResult {
+                confidence: GoldConfidence::Low,
+                ..result.clone()
+            },
+            GoldEvaluationResult {
+                missing_information: Vec::new(),
+                ..result.clone()
+            },
+            GoldEvaluationResult {
+                next_action: Some("verify the already published assets".into()),
+                ..result
+            },
         ] {
             assert_eq!(
-                decide_goal_terminal_action(
-                    &verdict(decision, GoldConfidence::Low),
-                    GoldConfidence::Medium,
-                ),
-                GoalTerminalAction::Stop(status)
+                decide_goal_terminal_action(&result, GoldConfidence::Medium),
+                GoalTerminalAction::Continue
             );
         }
     }
@@ -1407,6 +1433,7 @@ mod tests {
 
         let mut state = crate::runtime::runner::loop_execution::startup::LoopRunState {
             session_id: "session-gold-eval".to_string(),
+            final_reply_id: None,
             execution_id: "gold-eval-execution".to_string(),
             current_inputs: None,
             model_name: "model".to_string(),

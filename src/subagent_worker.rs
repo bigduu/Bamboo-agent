@@ -2273,9 +2273,11 @@ impl ChildExecutor for BambooRuntimeExecutor {
                 tree_host.as_ref(),
                 logical_identity.as_ref(),
             ) {
-                let scoped = sub_agent
-                    .clone()
-                    .with_owned_tree_host(host.clone(), identity.session_id.clone());
+                let scoped = sub_agent.clone().with_owned_tree_host(
+                    host.clone(),
+                    identity.session_id.clone(),
+                    run.forwarded_idle_drafts,
+                );
                 tools = Arc::new(bamboo_server::tools::OverlayToolExecutor::new(
                     tools,
                     Arc::new(scoped),
@@ -3349,6 +3351,7 @@ mod tests {
             ],
             activation_run_id: Some(activation_run_id.to_string()),
             execution_epoch: 1,
+            forwarded_idle_drafts: false,
             initial_session_messages: deliveries,
             secrets: RunSecrets::default(),
         }

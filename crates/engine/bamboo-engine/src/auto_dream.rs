@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::RwLock;
+use tokio_util::sync::CancellationToken;
 
 use bamboo_agent_core::{Message, Role, Session, SessionKind};
 use bamboo_domain::ledger::{LedgerRecord, LedgerScope, RecordActor, RecordKind};
@@ -44,6 +45,8 @@ use crate::project_context::{ProjectContextResolver, SessionProjectIdentity};
 
 const DREAM_RUNTIME_SESSION_ID: &str = "__dream__";
 const DREAM_TRACING_TARGET: &str = "bamboo.auto_dream";
+const EXTRACTION_SYSTEM_PROMPT: &str = "Return one complete JSON object matching the durable-memory and Ledger extraction schema in the request. Follow its source and pagination rules.";
+const NOTEBOOK_SYSTEM_PROMPT: &str = "You are Bamboo's background Dream consolidator. Return only the Dream notebook body sections as plain markdown. Do not return an outer '# Bamboo Dream Notebook' title, metadata lines, or markdown fences.";
 // Auto-Dream tick cadence now lives in `MemoryConfig::auto_dream_interval_secs`
 // (default 30 min); see `spawn_auto_dream_task`.
 const DREAM_FULL_REBUILD_INTERVAL_SECS: i64 = 60 * 60 * 24 * 30;
@@ -52,6 +55,8 @@ const DREAM_MAX_SUMMARY_CHARS: usize = 12_000;
 const EXTRACTION_MAX_TOPICS_PER_SESSION: usize = 4;
 const EXTRACTION_MAX_TOPIC_CHARS: usize = 1_500;
 const EXTRACTION_MAX_CANDIDATES: usize = 8;
+const EXTRACTION_RETRY_MAX_CANDIDATES: usize = 2;
+const EXTRACTION_MAX_RESPONSE_CHARS: usize = 12_000;
 const EXTRACTION_MAX_PAGES_PER_SOURCE_BATCH: usize = 32;
 const EXTRACTION_MAX_CANDIDATES_PER_SOURCE_BATCH: usize =
     EXTRACTION_MAX_CANDIDATES * EXTRACTION_MAX_PAGES_PER_SOURCE_BATCH;
@@ -2368,21 +2373,21 @@ async fn extract_durable_candidate_batch(
     let mut ledger_fingerprints = HashSet::new();
     let provider_aliases = HashMap::from([(provider_session_alias(0), session_id.to_string())]);
 
+    let mut retry_available = true;
     for page_index in 0..EXTRACTION_MAX_PAGES_PER_SOURCE_BATCH {
-        let raw = collect_stream_text(provider.clone(), model, request_prompt).await?;
-        let mut page_memory = parse_extraction_candidates(&raw)?;
-        let source_exhausted = extraction_page_source_exhausted(&raw)?;
-        page_memory.retain_mut(|candidate| {
+        let (mut page, source_exhausted) =
+            collect_extraction_page(provider, model, request_prompt, &mut retry_available).await?;
+        page.memory.retain_mut(|candidate| {
             restore_provider_session_alias(&mut candidate.session_id, &provider_aliases)
         });
-        let mut page_ledger = parse_ledger_candidates(&raw);
-        page_ledger.retain_mut(|candidate| {
+        page.ledger.retain_mut(|candidate| {
             restore_provider_session_alias(&mut candidate.session_id, &provider_aliases)
         });
         let memory_count_before = memory.len();
         let ledger_count_before = ledger.len();
 
-        for candidate in page_memory
+        for candidate in page
+            .memory
             .into_iter()
             .filter(durable_candidate_is_secret_safe)
         {
@@ -2392,7 +2397,8 @@ async fn extract_durable_candidate_batch(
                 memory.push(candidate);
             }
         }
-        for candidate in page_ledger
+        for candidate in page
+            .ledger
             .into_iter()
             .filter(ledger_candidate_is_secret_safe)
         {
@@ -2422,10 +2428,75 @@ async fn extract_durable_candidate_batch(
     ))
 }
 
-fn extraction_page_source_exhausted(raw: &str) -> Result<bool, String> {
-    let value =
-        serde_json::from_str::<serde_json::Value>(bamboo_memory::auto_dream::strip_json_fence(raw))
-            .map_err(|error| format!("failed to parse extraction page status: {error}"))?;
+async fn collect_extraction_page(
+    provider: &Arc<dyn LLMProvider>,
+    model: &str,
+    mut prompt: String,
+    retry_available: &mut bool,
+) -> Result<(ExtractedCandidateBatch, bool), String> {
+    let mut page_limit = EXTRACTION_MAX_CANDIDATES;
+    loop {
+        let raw = collect_complete_stream_text(
+            provider.clone(),
+            model,
+            EXTRACTION_SYSTEM_PROMPT,
+            &prompt,
+        )
+        .await?;
+        let error = if raw.chars().nth(EXTRACTION_MAX_RESPONSE_CHARS).is_some() {
+            format!("AutoDream extraction page exceeded {EXTRACTION_MAX_RESPONSE_CHARS} characters")
+        } else {
+            let payload = bamboo_memory::auto_dream::strip_json_fence(&raw);
+            match serde_json::from_str::<serde_json::Value>(payload) {
+                Ok(value) => return parse_extraction_page(&raw, &value, page_limit),
+                Err(error) => {
+                    let message = format!("failed to parse durable extraction candidates: {error}");
+                    if !error.is_eof() || !payload.starts_with('{') {
+                        return Err(message);
+                    }
+                    message
+                }
+            }
+        };
+
+        if !std::mem::take(retry_available) {
+            return Err(error);
+        }
+        // Ask for a complete replacement using the same source and already-returned
+        // candidates. The failed page contributes no text or candidates to the retry.
+        page_limit = EXTRACTION_RETRY_MAX_CANDIDATES;
+        tracing::info!(target: DREAM_TRACING_TARGET, event = "extraction_page_retry", "Retrying an incomplete or oversized extraction page");
+        prompt.push_str(&format!(
+            "\n\n## Retry this extraction page\nReturn compact JSON with at most {page_limit} durable-memory candidates and {page_limit} Ledger candidates. Include both candidates and ledger_candidates arrays, using [] when empty, and an explicit source_exhausted boolean. Set it to false whenever candidates remain for another page."
+        ));
+    }
+}
+
+fn parse_extraction_page(
+    raw: &str,
+    value: &serde_json::Value,
+    page_limit: usize,
+) -> Result<(ExtractedCandidateBatch, bool), String> {
+    let memory = parse_extraction_candidates(raw)?;
+    let source_exhausted = extraction_page_source_exhausted(value, page_limit)?;
+    let ledger = if page_limit == EXTRACTION_RETRY_MAX_CANDIDATES {
+        if !value["candidates"].is_array() || !value["ledger_candidates"].is_array() {
+            return Err(
+                "AutoDream extraction retry page must include both candidate arrays".into(),
+            );
+        }
+        Vec::<LedgerExtractionCandidate>::deserialize(&value["ledger_candidates"])
+            .map_err(|error| format!("invalid Ledger candidates on extraction retry: {error}"))?
+    } else {
+        parse_ledger_candidates(raw)
+    };
+    Ok((ExtractedCandidateBatch { memory, ledger }, source_exhausted))
+}
+
+fn extraction_page_source_exhausted(
+    value: &serde_json::Value,
+    page_limit: usize,
+) -> Result<bool, String> {
     let candidate_count = |field: &str| {
         value
             .get(field)
@@ -2438,10 +2509,9 @@ fn extraction_page_source_exhausted(raw: &str) -> Result<bool, String> {
         ("durable-memory", memory_candidate_count),
         ("Ledger", ledger_candidate_count),
     ] {
-        if count > EXTRACTION_MAX_CANDIDATES {
+        if count > page_limit {
             return Err(format!(
-                "AutoDream extraction page returned {count} {label} candidates; maximum is {}",
-                EXTRACTION_MAX_CANDIDATES
+                "AutoDream extraction page returned {count} {label} candidates; maximum is {page_limit}"
             ));
         }
     }
@@ -2450,6 +2520,9 @@ fn extraction_page_source_exhausted(raw: &str) -> Result<bool, String> {
     match value.get("source_exhausted") {
         Some(serde_json::Value::Bool(exhausted)) => Ok(*exhausted),
         Some(_) => Err("AutoDream extraction source_exhausted must be a boolean".to_string()),
+        None if page_limit == EXTRACTION_RETRY_MAX_CANDIDATES => Err(
+            "AutoDream extraction retry page must declare source_exhausted; source watermark was not acknowledged".to_string(),
+        ),
         None if !page_is_saturated => Ok(true),
         None => Err(
             "AutoDream extraction saturated the eight-candidate page without source_exhausted; source watermark was not acknowledged"
@@ -3014,26 +3087,13 @@ async fn persist_ledger_candidates(
     Ok(writes)
 }
 
-async fn collect_stream_text(
-    provider: Arc<dyn LLMProvider>,
-    model: &str,
-    prompt: String,
-) -> Result<String, String> {
-    let content = collect_complete_stream_text(provider, model, prompt).await?;
-    Ok(truncate_chars(&content, DREAM_MAX_SUMMARY_CHARS))
-}
-
 async fn collect_complete_stream_text(
     provider: Arc<dyn LLMProvider>,
     model: &str,
-    prompt: String,
+    system_prompt: &str,
+    prompt: &str,
 ) -> Result<String, String> {
-    let messages = vec![
-        Message::system(
-            "You are Bamboo's background Dream consolidator. Return only the Dream notebook body sections as plain markdown. Do not return an outer '# Bamboo Dream Notebook' title, metadata lines, or markdown fences."
-        ),
-        Message::user(prompt),
-    ];
+    let messages = vec![Message::system(system_prompt), Message::user(prompt)];
     let options = LLMRequestOptions {
         session_id: Some(DREAM_RUNTIME_SESSION_ID.to_string()),
         reasoning_effort: Some(ReasoningEffort::High),
@@ -3129,7 +3189,9 @@ async fn build_dream_notebook_body(
             build_consolidation_prompt(&to_consolidation_sessions(&source_window.sessions))
         }
     };
-    let raw_body = collect_complete_stream_text(provider.clone(), model, prompt).await?;
+    let raw_body =
+        collect_complete_stream_text(provider.clone(), model, NOTEBOOK_SYSTEM_PROMPT, &prompt)
+            .await?;
     if !extraction_sources_are_secret_safe(&[raw_body.as_str()]) {
         return Err("auto-dream rejected secret-like notebook output".to_string());
     }
@@ -3175,6 +3237,7 @@ fn full_rebuild_marker_line(
 async fn run_auto_dream_once_for_scope(
     ctx: &AutoDreamContext,
     memory: &MemoryStore,
+    ledger: &LedgerStore,
     scope: MemoryScope,
     project_key: Option<&str>,
     require_auto_dream_enabled: bool,
@@ -3289,12 +3352,11 @@ async fn run_auto_dream_once_for_scope(
         project_key,
     )
     .await;
-    let ledger = ledger_store_for_context(ctx);
     let extraction_writes = extract_and_persist_durable_candidates_with_project_resolver(
         ctx,
         &bg_provider,
         memory,
-        &ledger,
+        ledger,
         &model,
         &extraction_sessions,
         project_resolver,
@@ -3408,7 +3470,8 @@ async fn run_auto_dream_once_with_store(
     ctx: &AutoDreamContext,
     memory: &MemoryStore,
 ) -> Result<Option<AutoDreamRunResult>, String> {
-    run_auto_dream_once_for_scope(ctx, memory, MemoryScope::Global, None, true, None).await
+    let ledger = ledger_store_for_context(ctx);
+    run_auto_dream_once_for_scope(ctx, memory, &ledger, MemoryScope::Global, None, true, None).await
 }
 
 pub async fn run_auto_dream_once(
@@ -3423,9 +3486,11 @@ pub async fn run_auto_dream_once_with_project_resolver(
     project_resolver: &ProjectContextResolver,
 ) -> Result<Option<AutoDreamRunResult>, String> {
     let memory = memory_store_for_context(ctx);
+    let ledger = ledger_store_for_context(ctx);
     run_auto_dream_once_for_scope(
         ctx,
         &memory,
+        &ledger,
         MemoryScope::Global,
         None,
         true,
@@ -3439,22 +3504,25 @@ pub async fn run_project_auto_dream_once_for_project(
     ctx: &AutoDreamContext,
     project_id: &bamboo_domain::ProjectId,
 ) -> Result<Option<AutoDreamRunResult>, String> {
-    let memory = memory_store_for_context(ctx).for_project(project_id);
-    run_project_auto_dream_once_with_store(ctx, &memory, project_id.as_str()).await
+    let ledger = ledger_store_for_context(ctx);
+    run_project_auto_dream_once_for_project_with_ledger(ctx, project_id, &ledger).await
 }
 
-async fn run_project_auto_dream_once_with_store(
+pub async fn run_project_auto_dream_once_for_project_with_ledger(
     ctx: &AutoDreamContext,
-    memory: &MemoryStore,
-    project_key: &str,
+    project_id: &bamboo_domain::ProjectId,
+    ledger: &LedgerStore,
 ) -> Result<Option<AutoDreamRunResult>, String> {
+    let memory = memory_store_for_context(ctx).for_project(project_id);
+    let project_key = project_id.as_str();
     let project_key = project_key.trim();
     if project_key.is_empty() {
         return Err("project Dream generation requires a non-empty project_key".to_string());
     }
     run_auto_dream_once_for_scope(
         ctx,
-        memory,
+        &memory,
+        ledger,
         MemoryScope::Project,
         Some(project_key),
         false,
@@ -3465,21 +3533,49 @@ async fn run_project_auto_dream_once_with_store(
 
 /// Admission of the three Host-owned periodic memory workers.
 #[derive(Clone)]
-pub struct MemoryMaintenanceAdmission(Arc<tokio::sync::Semaphore>);
+pub struct MemoryMaintenanceAdmission {
+    permits: Arc<tokio::sync::Semaphore>,
+    shutdown: CancellationToken,
+}
 
 impl Default for MemoryMaintenanceAdmission {
     fn default() -> Self {
-        Self(Arc::new(tokio::sync::Semaphore::new(3)))
+        Self::new(CancellationToken::new())
     }
 }
 
 impl MemoryMaintenanceAdmission {
+    fn new(shutdown: CancellationToken) -> Self {
+        Self {
+            permits: Arc::new(tokio::sync::Semaphore::new(3)),
+            shutdown,
+        }
+    }
+
+    /// A committed update can retire these workers without cancelling the Host.
+    pub fn for_host(shutdown: &CancellationToken) -> Self {
+        Self::new(shutdown.child_token())
+    }
+
+    // Race only pre-admission waits. A pass holding a permit finishes normally.
+    pub(crate) async fn while_running<F: std::future::Future>(&self, wait: F) -> Option<F::Output> {
+        tokio::select! {
+            biased;
+            _ = self.shutdown.cancelled() => None,
+            ready = wait => (!self.shutdown.is_cancelled()).then_some(ready),
+        }
+    }
+
     pub(crate) async fn enter(&self) -> Option<tokio::sync::SemaphorePermit<'_>> {
-        self.0.acquire().await.ok()
+        self.while_running(self.permits.acquire()).await?.ok()
     }
 
     pub fn try_hold_for_update(&self) -> std::io::Result<Option<MemoryMaintenanceUpdateHold>> {
-        match self.0.clone().try_acquire_many_owned(3) {
+        let hold = self.permits.clone().try_acquire_many_owned(3);
+        if self.shutdown.is_cancelled() {
+            return Err(std::io::Error::other("Memory maintenance is shutting down"));
+        }
+        match hold {
             Ok(permit) => Ok(Some(MemoryMaintenanceUpdateHold {
                 admission: self.clone(),
                 _permit: permit,
@@ -3499,19 +3595,27 @@ pub struct MemoryMaintenanceUpdateHold {
 
 impl MemoryMaintenanceUpdateHold {
     pub fn close(self) {
-        self.admission.0.close();
+        self.admission.permits.close();
+        self.admission.shutdown.cancel();
     }
 }
 
 pub fn spawn_auto_dream_task(ctx: AutoDreamContext) {
-    spawn_auto_dream_task_inner(ctx, None, None);
+    let ledger = ledger_store_for_context(&ctx);
+    spawn_auto_dream_task_inner(ctx, None, MemoryMaintenanceAdmission::default(), ledger);
 }
 
 pub fn spawn_auto_dream_task_with_project_resolver(
     ctx: AutoDreamContext,
     project_resolver: ProjectContextResolver,
 ) {
-    spawn_auto_dream_task_inner(ctx, Some(project_resolver), None);
+    let ledger = ledger_store_for_context(&ctx);
+    spawn_auto_dream_task_inner(
+        ctx,
+        Some(project_resolver),
+        MemoryMaintenanceAdmission::default(),
+        ledger,
+    );
 }
 
 pub fn spawn_guarded_auto_dream_task(
@@ -3519,40 +3623,53 @@ pub fn spawn_guarded_auto_dream_task(
     project_resolver: ProjectContextResolver,
     admission: MemoryMaintenanceAdmission,
 ) {
-    spawn_auto_dream_task_inner(ctx, Some(project_resolver), Some(admission));
+    let ledger = ledger_store_for_context(&ctx);
+    spawn_guarded_auto_dream_task_with_ledger(ctx, project_resolver, admission, ledger);
+}
+
+pub fn spawn_guarded_auto_dream_task_with_ledger(
+    ctx: AutoDreamContext,
+    project_resolver: ProjectContextResolver,
+    admission: MemoryMaintenanceAdmission,
+    ledger: LedgerStore,
+) {
+    spawn_auto_dream_task_inner(ctx, Some(project_resolver), admission, ledger);
 }
 
 fn spawn_auto_dream_task_inner(
     ctx: AutoDreamContext,
     project_resolver: Option<ProjectContextResolver>,
-    admission: Option<MemoryMaintenanceAdmission>,
+    admission: MemoryMaintenanceAdmission,
+    ledger: LedgerStore,
 ) {
     tokio::spawn(async move {
-        let interval_secs = ctx
-            .config
-            .read()
-            .await
-            .memory()
-            .as_ref()
-            .map(|memory| memory.auto_dream_interval_secs)
-            .filter(|secs| *secs > 0)
-            // Fall back to the config default (single source of truth for the
-            // 30-minute cadence) when memory config is absent or set to 0.
-            .unwrap_or_else(|| bamboo_config::MemoryConfig::default().auto_dream_interval_secs);
+        let interval_secs = {
+            let Some(config) = admission.while_running(ctx.config.read()).await else {
+                return;
+            };
+            config
+                .memory()
+                .as_ref()
+                .map(|memory| memory.auto_dream_interval_secs)
+                .filter(|secs| *secs > 0)
+                .unwrap_or_else(|| bamboo_config::MemoryConfig::default().auto_dream_interval_secs)
+        };
         let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
-        loop {
-            ticker.tick().await;
-            let _permit = match &admission {
-                Some(admission) => match admission.enter().await {
-                    Some(permit) => Some(permit),
-                    None => break,
-                },
-                None => None,
+        while admission.while_running(ticker.tick()).await.is_some() {
+            let Some(_permit) = admission.enter().await else {
+                break;
             };
-            let result = match project_resolver.as_ref() {
-                Some(resolver) => run_auto_dream_once_with_project_resolver(&ctx, resolver).await,
-                None => run_auto_dream_once(&ctx).await,
-            };
+            let memory = memory_store_for_context(&ctx);
+            let result = run_auto_dream_once_for_scope(
+                &ctx,
+                &memory,
+                &ledger,
+                MemoryScope::Global,
+                None,
+                true,
+                project_resolver.as_ref(),
+            )
+            .await;
             if let Err(error) = result {
                 tracing::warn!(
                     target: DREAM_TRACING_TARGET,
@@ -3597,6 +3714,139 @@ mod tests {
         > {
             Ok((&self.0.id == project_id).then(|| self.0.clone()))
         }
+    }
+
+    #[tokio::test]
+    async fn memory_worker_shutdown_wakes_timer_and_queued_admission_but_keeps_active_permits() {
+        let host = CancellationToken::new();
+        let admission = MemoryMaintenanceAdmission::for_host(&host);
+        let active = [
+            admission.enter().await.unwrap(),
+            admission.enter().await.unwrap(),
+            admission.enter().await.unwrap(),
+        ];
+        assert!(admission.try_hold_for_update().unwrap().is_none());
+        let day = Duration::from_secs(86_400);
+        let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + day, day);
+        let mut sleeping = std::pin::pin!(admission.while_running(timer.tick()));
+        let mut queued = std::pin::pin!(admission.enter());
+        assert!(futures::poll!(&mut sleeping).is_pending());
+        assert!(futures::poll!(&mut queued).is_pending());
+
+        host.cancel();
+
+        assert!(matches!(
+            futures::poll!(&mut sleeping),
+            std::task::Poll::Ready(None)
+        ));
+        assert!(matches!(
+            futures::poll!(&mut queued),
+            std::task::Poll::Ready(None)
+        ));
+        assert!(admission.try_hold_for_update().is_err());
+        assert_eq!(admission.permits.available_permits(), 0);
+        drop(active);
+        assert_eq!(admission.permits.available_permits(), 3);
+        assert!(admission.enter().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn memory_worker_shutdown_during_acquisition_releases_the_new_permit() {
+        let host = CancellationToken::new();
+        let admission = MemoryMaintenanceAdmission::for_host(&host);
+        let result = admission
+            .while_running(async {
+                host.cancel();
+                admission.permits.acquire().await.unwrap()
+            })
+            .await;
+        assert!(result.is_none());
+        assert_eq!(admission.permits.available_permits(), 3);
+    }
+
+    #[tokio::test]
+    async fn memory_worker_update_hold_reopens_on_drop_and_only_closes_its_own_workers_on_commit() {
+        let host = CancellationToken::new();
+        let admission = MemoryMaintenanceAdmission::for_host(&host);
+        let hold = admission.try_hold_for_update().unwrap().unwrap();
+        {
+            let mut waiting = std::pin::pin!(admission.enter());
+            assert!(futures::poll!(&mut waiting).is_pending());
+            drop(hold);
+            assert!(matches!(
+                futures::poll!(&mut waiting),
+                std::task::Poll::Ready(Some(_))
+            ));
+        }
+        let hold = admission.try_hold_for_update().unwrap().unwrap();
+        let mut waiting = std::pin::pin!(admission.enter());
+        assert!(futures::poll!(&mut waiting).is_pending());
+        hold.close();
+        assert!(matches!(
+            futures::poll!(&mut waiting),
+            std::task::Poll::Ready(None)
+        ));
+        assert!(admission.try_hold_for_update().is_err());
+        assert!(!host.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn memory_workers_release_their_real_session_store_while_startup_config_is_held() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(SessionStoreV2::new(home.path().to_owned()).await.unwrap());
+        let observed_store = Arc::downgrade(&store);
+        let config = Arc::new(RwLock::new(Config::default()));
+        let held_config = config.write().await;
+        let ctx = AutoDreamContext {
+            storage: store.clone(),
+            session_store: store,
+            memory: MemoryStore::new(home.path()),
+            provider: Arc::new(SequenceProvider::new(vec![])),
+            config: config.clone(),
+            provider_registry: test_registry(),
+        };
+        let project_id = ProjectId::parse("memory-shutdown").unwrap();
+        let resolver = ProjectContextResolver::new(Arc::new(StaticProjectSource(
+            crate::project_context::ProjectDescriptor {
+                id: project_id.clone(),
+                name: "Memory shutdown".into(),
+                project_path: None,
+                home: home.path().to_owned(),
+                workspace_bindings: Vec::new(),
+                resources: ProjectResourceSummary {
+                    project_id,
+                    resource_revision: 1,
+                    resources: Vec::new(),
+                },
+            },
+        )));
+        let host = CancellationToken::new();
+        let admission = MemoryMaintenanceAdmission::for_host(&host);
+        spawn_guarded_auto_dream_task(ctx.clone(), resolver.clone(), admission.clone());
+        crate::gardener::spawn_guarded_gardener_task(
+            ctx.clone(),
+            Arc::new(resolver),
+            admission.clone(),
+        );
+        crate::ledger_gardener::spawn_guarded_ledger_gardener_task(
+            crate::ledger_gardener::LedgerGardenerContext {
+                dream: ctx,
+                schedule_bridge: None,
+            },
+            admission,
+        );
+        tokio::task::yield_now().await;
+        assert!(observed_store.upgrade().is_some());
+
+        host.cancel();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while observed_store.upgrade().is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("idle workers retained the Session store after Host shutdown");
+        drop(held_config);
     }
 
     fn config_with_memory(memory: bamboo_config::MemoryConfig) -> Config {
@@ -4208,6 +4458,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn memory_worker_shutdown_finishes_an_admitted_dream_before_releasing_its_storage() {
+        use crate::app_context::model_routing_test_support::{Failure, RoutingContext};
+
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+        let session = RoutingContext::session();
+        store.save_session(&session).await.unwrap();
+        let paused = Arc::new(PausedCandidateStorage {
+            inner: store.clone(),
+            loads: AtomicUsize::new(0),
+            reached: tokio::sync::Barrier::new(2),
+            release: tokio::sync::Barrier::new(2),
+        });
+        let observed = Arc::downgrade(&paused);
+        let memory = MemoryStore::new(home.path().join("jiandu"));
+        memory
+            .write_session_topic(&session.id, "default", "Synthetic context")
+            .await
+            .unwrap();
+        let routes = RoutingContext::new(None);
+        routes
+            .config
+            .write()
+            .await
+            .memory_mut()
+            .get_or_insert_with(Default::default)
+            .auto_dream_enabled = true;
+        *routes.providers["memory-c"].failure.lock().unwrap() = Some(Failure::Auth);
+        let ctx = AutoDreamContext {
+            session_store: store,
+            storage: paused.clone(),
+            memory,
+            provider: routes.providers["chat-a"].clone(),
+            config: routes.config.clone(),
+            provider_registry: routes.registry.clone(),
+        };
+        let host = CancellationToken::new();
+        let admission = MemoryMaintenanceAdmission::for_host(&host);
+        let ledger = ledger_store_for_context(&ctx);
+        spawn_auto_dream_task_inner(ctx, None, admission.clone(), ledger);
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            paused.reached.wait().await;
+            assert!(admission.try_hold_for_update().unwrap().is_none());
+            host.cancel();
+            routes.assert_no_requests();
+            paused.release.wait().await;
+            drop(paused);
+            while observed.upgrade().is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("admitted Dream must resume, finish and release its storage");
+        assert_eq!(
+            routes.providers["memory-c"].requests.lock().unwrap().len(),
+            1
+        );
+    }
+
+    #[tokio::test]
     async fn dream_uses_current_background_route_after_candidate_scan() {
         use crate::app_context::model_routing_test_support::{Failure, RoutingContext};
         let temp = tempfile::tempdir().unwrap();
@@ -4371,19 +4682,24 @@ mod tests {
     #[derive(Clone)]
     struct SequenceProvider {
         responses: Arc<Mutex<Vec<String>>>,
-        prompts: Arc<Mutex<Vec<String>>>,
+        requests: Arc<Mutex<Vec<(String, String)>>>,
     }
 
     impl SequenceProvider {
         fn new(responses: Vec<String>) -> Self {
             Self {
                 responses: Arc::new(Mutex::new(responses)),
-                prompts: Arc::new(Mutex::new(Vec::new())),
+                requests: Arc::new(Mutex::new(Vec::new())),
             }
         }
 
         fn recorded_prompts(&self) -> Vec<String> {
-            self.prompts.lock().expect("lock poisoned").clone()
+            self.requests
+                .lock()
+                .expect("lock poisoned")
+                .iter()
+                .map(|(_, prompt)| prompt.clone())
+                .collect()
         }
     }
 
@@ -4429,6 +4745,10 @@ mod tests {
     }
 
     fn extraction_response(title: &str, content: &str) -> String {
+        extraction_page_response(title, content, true)
+    }
+
+    fn extraction_page_response(title: &str, content: &str, source_exhausted: bool) -> String {
         serde_json::json!({
             "candidates": [{
                 "title": title,
@@ -4440,7 +4760,7 @@ mod tests {
                 "confidence": "high"
             }],
             "ledger_candidates": [],
-            "source_exhausted": true
+            "source_exhausted": source_exhausted
         })
         .to_string()
     }
@@ -4454,8 +4774,11 @@ mod tests {
             _max_output_tokens: Option<u32>,
             _model: &str,
         ) -> Result<LLMStream, LLMError> {
-            if let Some(prompt) = messages.last().map(|message| message.content.clone()) {
-                self.prompts.lock().expect("lock poisoned").push(prompt);
+            if let (Some(system), Some(prompt)) = (messages.first(), messages.last()) {
+                self.requests
+                    .lock()
+                    .expect("lock poisoned")
+                    .push((system.content.clone(), prompt.content.clone()));
             }
             let text = self.responses.lock().expect("lock poisoned").remove(0);
             Ok(Box::pin(stream::iter(vec![
@@ -4544,9 +4867,10 @@ mod tests {
     #[tokio::test]
     async fn complete_stream_text_rejects_clean_eof_without_done() {
         let provider: Arc<dyn LLMProvider> = Arc::new(IncompleteProvider);
-        let error = collect_complete_stream_text(provider, "test-model", "prompt".to_string())
-            .await
-            .expect_err("clean EOF without Done must remain retryable");
+        let error =
+            collect_complete_stream_text(provider, "test-model", NOTEBOOK_SYSTEM_PROMPT, "prompt")
+                .await
+                .expect_err("clean EOF without Done must remain retryable");
         assert_eq!(error, "auto-dream stream ended before completion");
     }
 
@@ -6610,6 +6934,114 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn truncated_extraction_retries_the_same_continuation_without_replaying_partial_candidates(
+    ) {
+        let first = extraction_page_response("First fact", "Keep this fact", false);
+        let partial = r#"```json
+{"candidates":[{"title":"Discarded draft","type":"reference","content":"Uncommitted draft"},{"title":"cut"#;
+        let last = extraction_response("Final fact", "Keep this too");
+        let sequence = Arc::new(SequenceProvider::new(vec![first, partial.into(), last]));
+        let provider: Arc<dyn LLMProvider> = sequence.clone();
+        let batch = extract_durable_candidate_batch(
+            &provider,
+            "fixture",
+            "Review this source".into(),
+            "pagination-session",
+        )
+        .await
+        .unwrap();
+
+        let titles: Vec<_> = batch
+            .memory
+            .iter()
+            .map(|candidate| candidate.title.as_str())
+            .collect();
+        assert_eq!(titles, ["First fact", "Final fact"]);
+        let prompts = sequence.recorded_prompts();
+        assert_eq!(prompts.len(), 3);
+        assert!(prompts[1].contains("Exhaustive continuation page 2"));
+        assert!(prompts[1].contains("First fact"));
+        assert!(prompts[2].starts_with(&prompts[1]));
+        assert!(prompts[2].len() > prompts[1].len());
+        assert!(!prompts[2].contains("Discarded draft"));
+    }
+
+    #[tokio::test]
+    async fn extraction_repair_requires_complete_arrays_before_writes_or_watermarks() {
+        let truncated = r#"{"candidates":["#;
+        let mut payload: serde_json::Value = serde_json::from_str(&extraction_response(
+            "First fact",
+            "Keep complete memory on an ordinary page",
+        ))
+        .unwrap();
+        payload["ledger_candidates"] = serde_json::json!([
+            { "title": "Renew", "kind": "todo", "due_at": 42 }
+        ]);
+        let malformed_ledger = payload.to_string();
+        let normal: Arc<dyn LLMProvider> =
+            Arc::new(SequenceProvider::new(vec![malformed_ledger.clone()]));
+        let ordinary = extract_durable_candidate_batch(
+            &normal,
+            "fixture",
+            "Review this source".into(),
+            "ordinary-session",
+        )
+        .await
+        .expect("ordinary mixed pages retain valid memory");
+        assert_eq!(ordinary.memory.len(), 1);
+        assert!(ordinary.ledger.is_empty());
+
+        assert_rejected_extraction_source(
+            vec![truncated.into(), malformed_ledger],
+            "invalid Ledger candidates on extraction retry",
+        )
+        .await;
+        for incomplete in [
+            r#"{"source_exhausted":true}"#,
+            r#"{"ledger_candidates":[],"source_exhausted":true}"#,
+            r#"{"candidates":[],"source_exhausted":true}"#,
+        ] {
+            assert_rejected_extraction_source(
+                vec![truncated.into(), incomplete.into()],
+                "must include both candidate arrays",
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn extraction_repair_budget_and_page_status_preserve_unacknowledged_sources() {
+        let truncated = r#"{"candidates":[{"title":"incomplete"#;
+        let more = extraction_page_response("First fact", "Still pending", false);
+        assert_rejected_extraction_source(
+            vec![truncated.into(), more, truncated.into()],
+            "EOF while parsing a string",
+        )
+        .await;
+
+        let large = format!(
+            r#"{{"candidates":[],{}"source_exhausted":true}}"#,
+            " ".repeat(EXTRACTION_MAX_RESPONSE_CHARS),
+        );
+        assert!(parse_extraction_candidates(&large).is_ok());
+        assert_rejected_extraction_source(
+            vec![large, r#"{"candidates":[]}"#.into()],
+            "must declare source_exhausted",
+        )
+        .await;
+        assert_rejected_extraction_source(
+            vec![
+                truncated.into(),
+                r#"{"ledger_candidates":[{},{},{}],"source_exhausted":true}"#.into(),
+            ],
+            "maximum is 2",
+        )
+        .await;
+        assert_rejected_extraction_source(vec!["plain text".into()], "expected value").await;
+        assert_rejected_extraction_source(vec![String::new()], "empty content").await;
+    }
+
+    #[tokio::test]
     async fn saturated_extraction_pages_continue_to_exhaustion_and_reject_no_progress() {
         let first_page_candidates = (0..EXTRACTION_MAX_CANDIDATES)
             .map(|index| {
@@ -7214,6 +7646,11 @@ mod tests {
 
     #[tokio::test]
     async fn extraction_rejects_unknown_envelope_fields_before_sinks_and_watermark() {
+        assert_rejected_extraction_source(vec![r#"{"credential_label":"password","candidates":[{"title":"Production database","type":"reference","content":"hunter2","session_id":"session-unknown-field"}]}"#
+                .to_string()], "unknown field").await;
+    }
+
+    async fn assert_rejected_extraction_source(responses: Vec<String>, message: &str) {
         let temp_dir = tempfile::tempdir().expect("tempdir");
         bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
         let session_store = Arc::new(
@@ -7222,10 +7659,9 @@ mod tests {
                 .expect("session store"),
         );
         let storage: Arc<dyn Storage> = session_store.clone();
-        let provider: Arc<dyn LLMProvider> = Arc::new(SequenceProvider::new(vec![
-            r#"{"credential_label":"password","candidates":[{"title":"Production database","type":"reference","content":"hunter2","session_id":"session-unknown-field"}]}"#
-                .to_string(),
-        ]));
+        let expected_calls = responses.len();
+        let sequence = Arc::new(SequenceProvider::new(responses));
+        let provider: Arc<dyn LLMProvider> = sequence.clone();
 
         let mut session = bamboo_agent_core::Session::new("session-unknown-field", "model");
         session.add_message(Message::user("Remember the production database."));
@@ -7255,7 +7691,7 @@ mod tests {
         .await;
         let ledger = LedgerStore::new(temp_dir.path());
 
-        extract_and_persist_durable_candidates(
+        let outcome = extract_and_persist_durable_candidates(
             &context,
             &provider,
             &memory,
@@ -7263,8 +7699,19 @@ mod tests {
             "fast-model",
             &sessions,
         )
-        .await
-        .expect_err("unknown envelope fields must fail the extraction");
+        .await;
+        assert!(
+            memory
+                .read_session_state("session-unknown-field")
+                .await
+                .expect("read extraction state")
+                .last_extracted_at
+                .is_none(),
+            "a rejected provider payload must not acknowledge its source"
+        );
+        let error = outcome.expect_err("a rejected page must fail extraction");
+        assert!(error.contains(message), "{error}");
+        assert_eq!(sequence.recorded_prompts().len(), expected_calls);
         assert!(memory
             .list_memory_documents(MemoryScope::Global, None)
             .await
@@ -7275,15 +7722,6 @@ mod tests {
             .await
             .expect("list Ledger")
             .is_empty());
-        assert!(
-            memory
-                .read_session_state("session-unknown-field")
-                .await
-                .expect("read extraction state")
-                .last_extracted_at
-                .is_none(),
-            "a rejected provider payload must not acknowledge its source"
-        );
     }
 
     #[tokio::test]
@@ -7357,6 +7795,12 @@ mod tests {
 
         let prompts = provider.recorded_prompts();
         assert_eq!(prompts.len(), 2, "one extraction and one Dream call");
+        {
+            let requests = provider.requests.lock().expect("lock poisoned");
+            assert!(requests[0].0.contains("JSON"));
+            assert!(!requests[0].0.contains("plain markdown"));
+            assert!(requests[1].0.contains("plain markdown"));
+        }
         assert!(
             prompts[0].contains("Extract only durable memory candidates"),
             "the extraction model call must run first"

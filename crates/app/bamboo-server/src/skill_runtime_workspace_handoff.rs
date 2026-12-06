@@ -109,7 +109,7 @@ impl WorkspaceHandoffs {
         session: &Session,
         reservation: &SessionExecutionReservation,
     ) -> Result<Arc<bamboo_engine::Agent>, ToolError> {
-        if !ordinary_main(session) {
+        if !registered_main(session) {
             return Ok(agent.clone());
         }
         let owner = reservation
@@ -762,7 +762,7 @@ impl LegacyOwner {
         session: &Session,
         diagnostic_id: Option<&str>,
     ) -> Result<(), ToolError> {
-        if !ordinary_main(session) {
+        if !registered_main(session) {
             return Err(denied(
                 "Legacy Workspace requires the actual ordinary Main Root",
             ));
@@ -801,7 +801,7 @@ impl LegacyWorkspaceRun {
             .read()
             .map_err(|_| denied("Legacy Workspace scope is unavailable"))?;
         if !self.is_live()
-            || !ordinary_main(session)
+            || !registered_main(session)
             || session.id != state.adopted.session_id
             || session.created_at != state.adopted.created_at
             || session.project_id_meta() != state.adopted.project

@@ -3,11 +3,13 @@ use std::io;
 use sha2::{Digest, Sha256};
 
 use super::{
-    model_context::sha256_hex, Session, SessionCallerReference, SIDE_CHAT_CLEAR_EPOCH_KEY,
+    model_context::sha256_hex, Session, SessionCallerReference, SessionKind,
+    SIDE_CHAT_CLEAR_EPOCH_KEY,
 };
 
 /// The source of one explicit idle Child creation. The Child ID addresses the
 /// tool call; the separate request digest detects reuse with changed input.
+#[derive(Clone)]
 pub struct IdleChildDraftCall {
     parent: SessionCallerReference,
     parent_project: Option<String>,
@@ -17,6 +19,26 @@ pub struct IdleChildDraftCall {
 }
 
 impl IdleChildDraftCall {
+    pub fn is_idle_create_request(args: &serde_json::Value, allow_resident: bool) -> bool {
+        matches!(
+            args.get("action").and_then(serde_json::Value::as_str),
+            None | Some("create")
+        ) && args.get("auto_run").and_then(serde_json::Value::as_bool) == Some(false)
+            && (allow_resident
+                || args
+                    .get("lifecycle")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    != Some("resident"))
+    }
+
+    pub fn supports_parent(parent: &SessionCallerReference) -> bool {
+        match parent.kind {
+            SessionKind::Root => parent.is_ordinary_root(),
+            SessionKind::Child => parent.authority_identity.is_ordinary(),
+        }
+    }
+
     pub fn new(
         parent: &Session,
         assistant_message_id: &str,

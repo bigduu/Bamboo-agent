@@ -66,15 +66,17 @@ pub fn history_page_start<T: Borrow<Message>>(messages: &[T], end: usize, limit:
     let batch = messages[..start]
         .iter()
         .rposition(|message| matches!(message.borrow().role, Role::User | Role::Assistant))
-        .filter(|&index| {
-            let message = messages[index].borrow();
-            message.role == Role::Assistant
-                && message
-                    .tool_calls
-                    .as_ref()
-                    .is_some_and(|calls| !calls.is_empty())
-        });
+        .filter(|&index| opens_history_tool_group(messages[index].borrow()));
     batch.unwrap_or(start)
+}
+
+/// Later Tool/System records stay with this assistant until the next User/Assistant.
+pub fn opens_history_tool_group(message: &Message) -> bool {
+    message.role == Role::Assistant
+        && message
+            .tool_calls
+            .as_ref()
+            .is_some_and(|calls| !calls.is_empty())
 }
 
 /// The lifetime and reset revision of a transcript being read.
@@ -101,6 +103,47 @@ pub struct SessionHistoryWindow {
     pub total_message_count: usize,
     pub compression_events: Vec<CompressionEvent>,
     pub metadata: HashMap<String, String>,
+}
+
+/// A page of earlier visible messages and the occurrence just beyond its end.
+/// The HTTP cursor witness is verified against that occurrence and the same scope.
+pub struct SessionHistoryBefore {
+    pub window: SessionHistoryWindow,
+    /// Absent if the ordinal is missing or splits an assistant tool group.
+    pub boundary: Option<Message>,
+}
+
+impl SessionHistoryBefore {
+    pub fn from_session(mut session: Session, end: usize, limit: usize) -> Self {
+        session
+            .messages
+            .retain(|message| !is_hidden_from_ui(message));
+        let total = session.messages.len();
+        let messages =
+            if end > 0 && end < total && history_page_start(&session.messages, end + 1, 1) == end {
+                let start = history_page_start(&session.messages, end, limit);
+                session.messages.drain(start..=end).collect()
+            } else {
+                Vec::new()
+            };
+        Self::from_records(session, total, messages)
+    }
+
+    /// Records are visible, tool-group-aligned and include the cursor occurrence last.
+    /// An empty selection represents an invalid boundary in this snapshot.
+    pub fn from_records(session: Session, total: usize, mut messages: Vec<Message>) -> Self {
+        let boundary = messages.pop();
+        Self {
+            window: SessionHistoryWindow {
+                scope: HistoryScope::from(&session),
+                messages,
+                total_message_count: total,
+                compression_events: session.compression_events,
+                metadata: session.metadata,
+            },
+            boundary,
+        }
+    }
 }
 
 impl SessionHistoryWindow {

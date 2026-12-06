@@ -758,7 +758,8 @@ async fn non_dispatch_update_rejects_start_without_claiming_or_publishing() {
 
 #[tokio::test]
 async fn revoking_upstream_reaches_dependent_runtime_cancellation_and_stop() {
-    let (_root, app, service, authority, workspace, ids) = missing_child_fixture(false).await;
+    let (_host, _root, app, service, authority, workspace, ids) =
+        missing_child_fixture(false).await;
     let snapshot = service.published().unwrap().1;
     let runtime = Authority::from_verified_host(snapshot.binding.clone(), Principal::Runtime);
     let upstream_assignment = &snapshot.assignments[&ids["assignment"]];
@@ -892,7 +893,8 @@ async fn revoking_upstream_reaches_dependent_runtime_cancellation_and_stop() {
 
 #[tokio::test]
 async fn ticket_start_preflight_replay_cannot_admit_after_nonlocal_placement_change() {
-    let (_root, app, service, authority, _workspace, ids) = missing_child_fixture(false).await;
+    let (_host, _root, app, service, authority, _workspace, ids) =
+        missing_child_fixture(false).await;
     let receipt = service.published().unwrap().1.receipts["start-cancel-fixture"].clone();
     let command: Command = serde_json::from_str(&receipt.canonical_request).unwrap();
     {
@@ -932,6 +934,7 @@ async fn ticket_start_preflight_replay_cannot_admit_after_nonlocal_placement_cha
 async fn missing_child_fixture(
     enqueue_failure: bool,
 ) -> (
+    crate::AppState,
     tempfile::TempDir,
     TicketApplication,
     Arc<TicketService>,
@@ -1026,14 +1029,15 @@ async fn missing_child_fixture(
         .await
         .unwrap()
         .is_none());
-    (root, app, service, authority, workspace, ids)
+    // The installed adapter borrows its scheduler from this live Host.
+    (state, root, app, service, authority, workspace, ids)
 }
 
 #[tokio::test]
 async fn ticket_review_unadmitted_cancel_and_pause_release_missing_child_claims() {
     for enqueue_failure in [false, true] {
         for pause in [false, true] {
-            let (_root, app, service, authority, workspace, ids) =
+            let (_host, _root, app, service, authority, workspace, ids) =
                 missing_child_fixture(enqueue_failure).await;
             let operation = if pause {
                 Operation::Pause {
@@ -1084,7 +1088,8 @@ async fn ticket_review_unadmitted_cancel_and_pause_release_missing_child_claims(
 
 #[tokio::test]
 async fn ticket_review_admitted_missing_child_preserves_quarantine() {
-    let (_root, app, service, authority, workspace, ids) = missing_child_fixture(false).await;
+    let (_host, _root, app, service, authority, workspace, ids) =
+        missing_child_fixture(false).await;
     let snapshot = service.published().unwrap().1;
     let assignment = &snapshot.assignments[&ids["assignment"]];
     // Trusted admission fixture only; canonical absence is never physical stop proof.
@@ -1536,10 +1541,10 @@ struct NativeResultFixture {
 
 impl NativeResultFixture {
     async fn new() -> Self {
-        use bamboo_domain::{Message, Session, SessionInboxLimits};
-        use bamboo_engine::execution::spawn::SessionInboxRuntimeBinding;
-        use bamboo_storage::{FileSessionInbox, LockedSessionStore};
+        Self::with_dispatch_policy(None, false).await
+    }
 
+    async fn with_dispatch_policy(max_rounds: Option<u32>, highest_reasoning: bool) -> Self {
         let root = tempfile::tempdir().unwrap();
         let storage = Arc::new(
             SessionStoreV2::new(root.path().to_path_buf())
@@ -1547,6 +1552,35 @@ impl NativeResultFixture {
                 .unwrap(),
         );
         let app = TicketApplication::open(root.path(), storage.clone(), config(true)).await;
+        let (child, work_id, assignment_id) = Self::add_finished_child(
+            &app,
+            &storage,
+            "native-result-create",
+            max_rounds,
+            highest_reasoning,
+        )
+        .await;
+        Self {
+            root,
+            storage,
+            app,
+            child,
+            work_id,
+            assignment_id,
+        }
+    }
+
+    async fn add_finished_child(
+        app: &TicketApplication,
+        storage: &Arc<SessionStoreV2>,
+        operation_id: &str,
+        max_rounds: Option<u32>,
+        highest_reasoning: bool,
+    ) -> (bamboo_domain::Session, String, String) {
+        use bamboo_domain::{Message, Session, SessionInboxLimits};
+        use bamboo_engine::execution::spawn::SessionInboxRuntimeBinding;
+        use bamboo_storage::{FileSessionInbox, LockedSessionStore};
+
         let (service, authority) = app
             .authority(Principal::User {
                 user_id: "host-owner".into(),
@@ -1556,7 +1590,7 @@ impl NativeResultFixture {
         let command = service
             .prepare_command(
                 &authority,
-                "native-result-create",
+                operation_id,
                 vec![
                     Operation::Create {
                         temp_id: "work".into(),
@@ -1580,12 +1614,14 @@ impl NativeResultFixture {
         let snapshot = service.published().unwrap().1;
         let assignment = &snapshot.assignments[&ids["assignment"]];
         let intent = &snapshot.intents[&assignment.dispatch_key];
-        let dispatch = ticket_runtime::dispatch_binding(
+        let mut dispatch = ticket_runtime::dispatch_binding(
             &service,
             &assignment.dispatch_key,
             &intent.immutable_spec,
         )
         .unwrap();
+        dispatch.max_rounds = max_rounds;
+        dispatch.highest_reasoning = highest_reasoning;
         let supervisor = storage
             .load_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
             .await
@@ -1653,14 +1689,7 @@ impl NativeResultFixture {
         child.set_last_run_status("completed");
         child.add_message(Message::assistant("canonical native result bytes", None));
         storage.save_session(&child).await.unwrap();
-        Self {
-            root,
-            storage,
-            app,
-            child,
-            work_id: ids["work"].clone(),
-            assignment_id: assignment.id.clone(),
-        }
+        (child, ids["work"].clone(), assignment.id.clone())
     }
 
     async fn restart(&mut self) {
@@ -1746,6 +1775,177 @@ async fn native_result_recovery_replays_only_canonical_completed_publication() {
 }
 
 #[tokio::test]
+async fn native_result_recovery_publishes_a_child_with_frozen_ultra_policy_once() {
+    let mut f = NativeResultFixture::with_dispatch_policy(Some(7), true).await;
+    let original = ticket_runtime::read_dispatch(&f.child).unwrap().unwrap();
+    assert!(original.highest_reasoning);
+    let receipt = original.receipt.as_ref().unwrap();
+
+    for _ in 0..2 {
+        f.restart().await;
+        assert!(!f.app.config.read().await.features.work_ultra_by_default);
+        f.app.reconcile_completed_native_results().await.unwrap();
+        let snapshot = f.app.service().unwrap().published().unwrap().1;
+        assert_eq!(snapshot.tickets[&f.work_id].state, WorkState::Submitted);
+        assert!(snapshot.assignments[&f.assignment_id].process_stopped);
+        assert_eq!(snapshot.submissions.len(), 1);
+        assert_eq!(
+            &snapshot.submissions.values().next().unwrap().runtime,
+            receipt
+        );
+        let saved = f.storage.load_session(&f.child.id).await.unwrap().unwrap();
+        assert_eq!(
+            ticket_runtime::read_dispatch(&saved).unwrap().as_ref(),
+            Some(&original)
+        );
+    }
+}
+
+#[tokio::test]
+async fn native_result_reports_changed_identity_once_across_host_restarts() {
+    const CHILD_ROOT: &str = "BAMBOO_TEST_NATIVE_RESULT_REOPEN_ROOT";
+    const BIRTH: &str = "runtime.local_task.child_birth";
+    const TEST: &str = "app_state::ticket_application::tests::native_result_reports_changed_identity_once_across_host_restarts";
+    const BLOCKED: &str = "completed native Ticket result blocked until identity evidence changes";
+
+    if let Some(dir) = std::env::var_os(CHILD_ROOT) {
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_env_filter("bamboo_server::app_state::builder=warn,bamboo_server::app_state::ticket_application=warn")
+            .with_test_writer()
+            .try_init().unwrap();
+        let mut settings = config(false).read().await.clone();
+        settings
+            .memory_mut()
+            .get_or_insert_with(Default::default)
+            .auto_dream_enabled = false;
+        let provider = Arc::new(crate::app_state::UnconfiguredProvider {
+            message: "fixture".into(),
+        });
+        let host = crate::AppState::new_with_provider(dir.into(), settings, provider)
+            .await
+            .unwrap();
+        let snapshot = host.tickets.service().unwrap().published().unwrap().1;
+        println!("native-test-submissions={}", snapshot.submissions.len());
+        host.shutdown().await;
+        return;
+    }
+
+    async fn reopen(root: &Path) -> String {
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+                .env(CHILD_ROOT, root)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .expect("Host restart completed")
+        .unwrap();
+        let log = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "{log}");
+        assert!(
+            !log.contains("failed to reconcile completed native Ticket results on startup"),
+            "{log}"
+        );
+        log
+    }
+
+    async fn set_birth(fixture: &NativeResultFixture, value: Option<&str>) {
+        let mut child = fixture
+            .storage
+            .load_session(&fixture.child.id)
+            .await
+            .unwrap()
+            .unwrap();
+        if let Some(value) = value {
+            child.metadata.insert(BIRTH.into(), value.into());
+        } else {
+            child.metadata.remove(BIRTH);
+        }
+        child.metadata_version += 1;
+        fixture.storage.save_session(&child).await.unwrap();
+    }
+
+    let mut fixture = NativeResultFixture::new().await;
+    let scope_id = fixture
+        .app
+        .service()
+        .unwrap()
+        .published()
+        .unwrap()
+        .1
+        .binding
+        .scope_id;
+    let diagnostic_file = fixture
+        .root
+        .path()
+        .join("diagnostics")
+        .join("native-ticket-results-v1")
+        .join(format!(
+            "{}.json",
+            bamboo_tickets::content_hash(scope_id.as_bytes())
+        ));
+    let birth = fixture.child.metadata[BIRTH].clone();
+    set_birth(&fixture, None).await;
+    Arc::get_mut(&mut fixture.app.service).unwrap().take();
+    let first = reopen(fixture.root.path()).await;
+    assert_eq!(first.matches(BLOCKED).count(), 1, "{first}");
+    assert!(first.contains(&fixture.assignment_id), "{first}");
+    assert!(first.contains(BIRTH), "{first}");
+    assert!(first.contains("native-test-submissions=0"), "{first}");
+    let second = reopen(fixture.root.path()).await;
+    assert!(!second.contains(BLOCKED), "{second}");
+    assert!(second.contains("native-test-submissions=0"), "{second}");
+
+    set_birth(&fixture, Some("changed-fixture-birth")).await;
+    let changed = reopen(fixture.root.path()).await;
+    assert_eq!(changed.matches(BLOCKED).count(), 1, "{changed}");
+    assert!(changed.contains(BIRTH), "{changed}");
+    assert!(!changed.contains("changed-fixture-birth"), "{changed}");
+    let recorded = std::fs::read_to_string(&diagnostic_file).unwrap();
+    assert!(recorded.contains(&fixture.assignment_id));
+    assert!(recorded.contains(BIRTH));
+    assert!(recorded.contains("changed"));
+    assert!(!recorded.contains("changed-fixture-birth"));
+
+    set_birth(&fixture, Some(&birth)).await;
+    let repaired = reopen(fixture.root.path()).await;
+    assert!(!repaired.contains(BLOCKED), "{repaired}");
+    assert!(repaired.contains("native-test-submissions=1"), "{repaired}");
+    let repeated = reopen(fixture.root.path()).await;
+    assert!(!repeated.contains(BLOCKED), "{repeated}");
+    assert!(repeated.contains("native-test-submissions=1"), "{repeated}");
+
+    // A later loss of the same evidence is a new incident. A valid sibling
+    // in this ledger still publishes during the same Host startup.
+    fixture.app =
+        TicketApplication::open(fixture.root.path(), fixture.storage.clone(), config(true)).await;
+    let (_, sibling_work, _) = NativeResultFixture::add_finished_child(
+        &fixture.app,
+        &fixture.storage,
+        "native-result-second",
+        None,
+        false,
+    )
+    .await;
+    set_birth(&fixture, None).await;
+    Arc::get_mut(&mut fixture.app.service).unwrap().take();
+    let sibling = reopen(fixture.root.path()).await;
+    assert_eq!(sibling.matches(BLOCKED).count(), 1, "{sibling}");
+    assert!(sibling.contains(&fixture.assignment_id), "{sibling}");
+    assert!(sibling.contains("native-test-submissions=2"), "{sibling}");
+    fixture.restart().await;
+    let snapshot = fixture.app.service().unwrap().published().unwrap().1;
+    assert_eq!(snapshot.tickets[&sibling_work].state, WorkState::Submitted);
+}
+
+#[tokio::test]
 async fn native_result_recovery_rejects_incomplete_or_wrong_canonical_evidence() {
     for case in [
         "missing-stop",
@@ -1767,6 +1967,9 @@ async fn native_result_recovery_rejects_incomplete_or_wrong_canonical_evidence()
         "native-birth",
         "missing-dispatch",
         "malformed-dispatch",
+        "dispatch-key",
+        "dispatch-spec",
+        "dispatch-assignment",
         "dispatch-birth",
         "dispatch-run",
         "wrong-plan",
@@ -1823,6 +2026,9 @@ async fn native_result_recovery_rejects_incomplete_or_wrong_canonical_evidence()
                 dispatch.receipt_created_at =
                     Some(f.child.created_at - chrono::Duration::seconds(1))
             }
+            "dispatch-key" => dispatch.dispatch_key = "another-dispatch".into(),
+            "dispatch-spec" => dispatch.spec_hash = "another-spec".into(),
+            "dispatch-assignment" => dispatch.assignment_id = "another-assignment".into(),
             "dispatch-run" => dispatch.receipt.as_mut().unwrap().run_id = "wrong-run".into(),
             "wrong-plan" => {
                 f.child.metadata.insert(

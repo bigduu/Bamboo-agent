@@ -11,7 +11,10 @@ use serde::Serialize;
 
 use crate::app_state::AppState;
 use crate::handlers::{
-    agent::ws_v2::{SUBPROTOCOL_JSON, SUBPROTOCOL_MSGPACK},
+    agent::{
+        sessions::{CONTENT_SEARCH_FEATURE, PROJECT_CATEGORY_LIST_FEATURE},
+        ws_v2::{SUBPROTOCOL_JSON, SUBPROTOCOL_MSGPACK},
+    },
     settings::{bootstrap_access_snapshot, BootstrapAccessSnapshot},
 };
 
@@ -42,10 +45,12 @@ const CAPABILITIES: &[&str] = &[
     "realtime.stop_control.v1",
     // Actor Chat receipts + selected execute/output + exact HTTP stop.
     // This describes implemented transport support, never owner authority.
-    "http.native_receipt_run.v1",
+    "http.single_chat_turn.v1",
     "http.session_message_fork.v1",
     "sessions.manual_categories.v1",
     "sessions.create_category.v1",
+    PROJECT_CATEGORY_LIST_FEATURE,
+    CONTENT_SEARCH_FEATURE,
     "projects.session_category_suggestion.v1",
 ];
 
@@ -202,10 +207,12 @@ mod tests {
                     "realtime.feed_cursor.v1",
                     "realtime.feed_reset.v1",
                     "realtime.stop_control.v1",
-                    "http.native_receipt_run.v1",
+                    "http.single_chat_turn.v1",
                     "http.session_message_fork.v1",
                     "sessions.manual_categories.v1",
                     "sessions.create_category.v1",
+                    "sessions.project_category_list.v1",
+                    "sessions.content_search.v1",
                     "projects.session_category_suggestion.v1",
                 ],
                 "auth": {

@@ -476,6 +476,7 @@ impl SourcePool {
             })
             .collect();
         Ok(CapturedSkill {
+            main_bytes: main.len(),
             main,
             metadata,
             policies,
@@ -597,6 +598,14 @@ impl PartialEq for SourceBinding {
 impl Eq for SourceBinding {}
 
 impl SourceBinding {
+    pub(crate) fn candidate_key(&self) -> CandidateKey {
+        CandidateKey::new(
+            self.source.join(&self.bundle).join("SKILL.md"),
+            self.scope,
+            self.mode.clone(),
+        )
+    }
+
     /// Tagged physical/raw identity from this existing canonical capture.
     pub(crate) fn metadata_identity(&self) -> String {
         fn physical(hash: &mut Sha256, value: PhysicalIdentity) {
@@ -797,6 +806,8 @@ impl SourceBinding {
 
 #[derive(Debug)]
 pub(crate) struct CapturedSkill {
+    /// Raw header length survives moving the validated header into the parser.
+    pub main_bytes: usize,
     pub main: String,
     pub metadata: BundleMetadata,
     pub policies: HashMap<String, Arc<Vec<u8>>>,
@@ -805,9 +816,9 @@ pub(crate) struct CapturedSkill {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct CandidateKey {
-    file: PathBuf,
-    source: SkillDirectorySource,
-    mode: Option<String>,
+    pub(crate) file: PathBuf,
+    pub(crate) source: SkillDirectorySource,
+    pub(crate) mode: Option<String>,
 }
 
 impl CandidateKey {

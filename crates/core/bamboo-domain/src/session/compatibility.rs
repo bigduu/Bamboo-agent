@@ -229,10 +229,7 @@ mod tests {
                     assert!(session.execution_compatibility().execution_allowed);
                     session.check_execution_compatibility().unwrap();
                     assert_eq!(serde_json::to_value(&session).unwrap(), before);
-                    assert_eq!(
-                        session.allows_model_tool_execution("Bash"),
-                        !ultra && !supervisor
-                    );
+                    assert_eq!(session.allows_model_tool_execution("Bash"), !supervisor);
                     let mut child = Session::new_child_of("child", &session, "model", "child");
                     child.session_version = version;
                     assert!(child.execution_compatibility().execution_allowed);

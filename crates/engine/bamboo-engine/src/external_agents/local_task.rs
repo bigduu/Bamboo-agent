@@ -221,6 +221,8 @@ impl Execution {
 }
 
 struct ChildAdmission {
+    // The coordinator still publishes the Child's outcome after its Actor
+    // lease becomes terminal. Keep its Root permit through that publication.
     _root: Option<OwnedSemaphorePermit>,
     _host: OwnedSemaphorePermit,
 }
@@ -933,7 +935,12 @@ impl ExternalChildRunner for LocalTaskChildRunner {
                 now,
             })
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|error| match error {
+                ActorDirectoryError::RootChildAdmissionLimit => {
+                    ChildPreparationError::RootAdmissionLimit
+                }
+                other => other.to_string().into(),
+            })?;
         let setup = async {
             let owner = ChildActorRuntimeWrite::from_session(claimed.fence(), session)
                 .map_err(|e| e.to_string())?;

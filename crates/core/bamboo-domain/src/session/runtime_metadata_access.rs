@@ -14,6 +14,13 @@
 
 use super::runtime_metadata::{keys, SessionRuntimeMetadata};
 use super::types::{Session, SessionKind};
+use chrono::{DateTime, SecondsFormat, Utc};
+
+pub const PENDING_TURN_ID_KEY: &str = "execute.pending_turn_message_id";
+pub const QUEUED_CHAT_INGRESS_KEY: &str = "chat.queued_ingress.v1";
+pub const STARTUP_HANDOFF_AT_KEY: &str = "execute.startup_handoff_at";
+
+const MODEL_SELECTION_REVISION: &str = "session.model_selection_revision";
 
 impl Session {
     /// Mutable handle to the typed runtime metadata, creating it on demand.
@@ -100,6 +107,48 @@ impl Session {
         self.prune_runtime_metadata();
     }
 
+    pub fn mark_startup_handoff_at(&mut self, at: DateTime<Utc>) {
+        self.metadata.insert(
+            STARTUP_HANDOFF_AT_KEY.into(),
+            at.to_rfc3339_opts(SecondsFormat::Millis, true),
+        );
+    }
+
+    /// Project the current transcript tail as work pending execution.
+    pub fn mark_turn_pending_at(&mut self, at: DateTime<Utc>) {
+        if let Some(message) = self.messages.last() {
+            self.metadata
+                .insert(PENDING_TURN_ID_KEY.into(), message.id.clone());
+        }
+        self.set_last_run_status("pending");
+        self.clear_last_run_error();
+        self.mark_startup_handoff_at(at);
+    }
+
+    /// Remove the legacy pending projection for this exact retired input.
+    pub fn retire_queued_chat_projection(&mut self, id: &super::SessionMessageId) -> bool {
+        if self
+            .metadata
+            .get(QUEUED_CHAT_INGRESS_KEY)
+            .map(String::as_str)
+            != Some(id.as_str())
+        {
+            return false;
+        }
+        self.metadata.remove(QUEUED_CHAT_INGRESS_KEY);
+        self.metadata.remove(PENDING_TURN_ID_KEY);
+        self.metadata.remove(STARTUP_HANDOFF_AT_KEY);
+        if self.last_run_status().as_deref() == Some("pending") {
+            let status = if self.has_runtime_wait() {
+                "suspended"
+            } else {
+                "cancelled"
+            };
+            self.set_last_run_status(status);
+        }
+        true
+    }
+
     /// The queued launch identity is durable on the logical Child session,
     /// independent of a process-local runner or scheduler entry.
     pub fn child_launch_generation(&self) -> u64 {
@@ -163,6 +212,65 @@ impl Session {
     }
 
     // ------------------------------------------------------------------
+    /// Revision of the model/effort explicitly selected through the Session API.
+    /// Older sessions keep their original execution defaults until edited.
+    pub fn model_selection_revision(&self) -> Option<u64> {
+        self.metadata.get(MODEL_SELECTION_REVISION)?.parse().ok()
+    }
+
+    pub fn advance_model_selection_revision(&mut self) -> Option<u64> {
+        let revision = self
+            .model_selection_revision()
+            .unwrap_or_default()
+            .checked_add(1)?;
+        self.metadata
+            .insert(MODEL_SELECTION_REVISION.into(), revision.to_string());
+        Some(revision)
+    }
+
+    /// A Responses continuation belongs to the provider and model that issued it.
+    pub fn clear_responses_continuation(&mut self) {
+        self.metadata.remove("responses.previous_response_id");
+        if let Some(runtime) = self.agent_runtime_state.as_mut() {
+            runtime.llm.responses_previous_id = None;
+        }
+    }
+
+    /// Runtime snapshots own the transcript. Only an explicit selection may
+    /// supersede a saved selection for the same session lifetime.
+    pub fn adopt_model_selection(&mut self, latest: &Self) {
+        let Some(revision) = latest.model_selection_revision() else {
+            return;
+        };
+        if self.id != latest.id
+            || self.created_at != latest.created_at
+            || self.authority_identity != latest.authority_identity
+            || self
+                .model_selection_revision()
+                .is_some_and(|own| own > revision)
+        {
+            return;
+        }
+        let selected_provider = latest.provider_name();
+        if self.model != latest.model || self.provider_name() != selected_provider {
+            self.clear_responses_continuation();
+        }
+        self.model.clone_from(&latest.model);
+        self.model_ref.clone_from(&latest.model_ref);
+        self.reasoning_effort = latest.reasoning_effort;
+        match selected_provider {
+            Some(provider) => self.set_provider_name(provider),
+            None => {
+                self.metadata.remove(keys::PROVIDER_NAME);
+                if let Some(meta) = self.runtime_metadata.as_mut() {
+                    meta.provider_name = None;
+                }
+            }
+        }
+        self.metadata
+            .insert(MODEL_SELECTION_REVISION.into(), revision.to_string());
+    }
+
     // pending_injected_messages (JSON-string on the legacy map)
     // ------------------------------------------------------------------
 

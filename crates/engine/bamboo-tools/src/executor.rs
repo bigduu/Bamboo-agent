@@ -576,6 +576,18 @@ impl BuiltinToolExecutor {
                 || (execution_name == "Read" && resources.is_ordinary_root_update_scope()))
                 && self.is_framework_builtin_instance(execution_name, &tool)
         });
+        let shell_workspace = if execution_name == "exec_command"
+            && self.is_framework_builtin_instance(execution_name, &tool)
+        {
+            crate::tools::exec_command::ShellWorkspace::for_dispatch(ctx.session_id, || {
+                self.permission_checker
+                    .as_ref()?
+                    .permission_config()?
+                    .session_workspace(ctx.session_id?)
+            })
+        } else {
+            None
+        };
         let outcome = if let Some(resources) = owned_resources {
             let tool_ctx = ctx.to_tool_ctx();
             let output_cap = bamboo_agent_core::tools::observed_tool_output_cap(&tool_ctx);
@@ -588,6 +600,8 @@ impl BuiltinToolExecutor {
             let invoke = async move {
                 let invoke = async move {
                     let future = tool.invoke(args, tool_ctx);
+                    let future =
+                        crate::tools::exec_command::ShellWorkspace::scope(shell_workspace, future);
                     let future = crate::with_approval_proxy(approval, future);
                     let future =
                         crate::with_hook_permission_override(permission_override, &call_id, future);
@@ -633,7 +647,11 @@ impl BuiltinToolExecutor {
                 )
             })?
         } else {
-            tool.invoke(args, ctx.to_tool_ctx()).await
+            crate::tools::exec_command::ShellWorkspace::scope(
+                shell_workspace,
+                tool.invoke(args, ctx.to_tool_ctx()),
+            )
+            .await
         };
         // Inline/custom tools also normalize here. An already normalized
         // Completed outcome is idempotent and never requests a second kill.
@@ -731,7 +749,19 @@ impl BuiltinToolExecutor {
         } else {
             check_permissions(&tool_name, &args)
         }
-        .map_err(permission_error_to_tool_error)?;
+        .map_err(|error| {
+            if execution_name == "write_stdin"
+                && matches!(&error, PermissionError::CheckFailed(_))
+                && !args["session_id"].is_string()
+                && self.eligible_native_tool(execution_name)
+            {
+                ToolError::InvalidArguments(
+                    "Pass the string session_id returned by exec_command to write_stdin.".into(),
+                )
+            } else {
+                permission_error_to_tool_error(error)
+            }
+        })?;
         if let Some(contexts) = contexts {
             let proactive_permission_request =
                 tool_name.eq_ignore_ascii_case("request_permissions");
@@ -2304,6 +2334,56 @@ mod tests {
         let result = executor.execute(&call).await.unwrap();
         assert!(result.success);
         assert!(result.result.contains("canonical-list.txt"));
+    }
+
+    #[tokio::test]
+    async fn write_stdin_identifies_the_required_session_handle() {
+        use crate::permission::AllowAllPermissionChecker;
+
+        let executor =
+            BuiltinToolExecutor::new_with_permissions(Arc::new(AllowAllPermissionChecker));
+        let plain = BuiltinToolExecutor::new();
+        for name in ["write_stdin", "default::write_stdin"] {
+            let missing = make_tool_call(name, json!({"chars":""}));
+            let error = plain.execute(&missing).await.unwrap_err();
+            assert!(matches!(error, ToolError::InvalidArguments(message)
+                if message.contains("session_id") && !message.contains("Permission")));
+
+            for args in [
+                json!({"chars":""}),
+                json!({"session_id":null}),
+                json!({"session_id":71}),
+            ] {
+                let call = make_tool_call(name, args);
+                let ctx = tool_event_context(&call, Some("stdin-args"), Some("stdin-args"));
+                let error = executor
+                    .check_permissions_for(&call, &ctx)
+                    .await
+                    .unwrap_err();
+                let dispatched = executor.execute_with_context(&call, ctx).await.unwrap_err();
+                for error in [error, dispatched] {
+                    assert!(
+                        matches!(&error, ToolError::InvalidArguments(message)
+                        if message.contains("session_id") && message.contains("exec_command")
+                           && !message.contains("Permission")),
+                        "{error}"
+                    );
+                }
+            }
+            let call = make_tool_call(
+                name,
+                json!({"session_id":"unknown-stdin-fixture","chars":""}),
+            );
+            let ctx = tool_event_context(&call, Some("stdin-args"), Some("stdin-args"));
+            assert!(executor
+                .check_permissions_for(&call, &ctx)
+                .await
+                .unwrap()
+                .is_none());
+            let result = executor.execute_with_context(&call, ctx).await.unwrap_err();
+            assert!(matches!(result, ToolError::Execution(message)
+                if message.contains("Exec session not found or not owned")));
+        }
     }
 
     #[test]

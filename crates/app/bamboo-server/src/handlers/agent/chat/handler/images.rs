@@ -388,6 +388,7 @@ mod tests {
                 None,
                 false,
                 envelope.clone(),
+                None,
                 host_guard,
                 None,
             )

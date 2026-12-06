@@ -15,8 +15,8 @@ pub use bamboo_tools::tools::loop_control::LoopControlRequest;
 
 use super::config::AgentLoopConfig;
 use super::counted_loop::{
-    self, CountedLoopConfig, LoopState, LoopStatus, TaskListStop, WorkspaceFileStop,
-    MAX_LOOP_ITERATIONS, MAX_LOOP_PROMPT_BYTES, MAX_LOOP_ROUNDS,
+    self, CountedLoopConfig, LoopState, LoopStatus, TaskListStop, TestCommandStop,
+    WorkspaceFileStop, MAX_LOOP_ITERATIONS, MAX_LOOP_PROMPT_BYTES, MAX_LOOP_ROUNDS,
 };
 
 pub(crate) mod output_limits;
@@ -124,7 +124,6 @@ impl LoopControlConfig {
             || session.parent_session_id.is_some()
             || !session.authority_identity.is_ordinary()
             || session.supervisor_incarnation_id().is_some()
-            || session.root_orchestration_only_enabled()
             || !self.owner.has_current_owner(session).await
         {
             return Err(fatal(
@@ -148,7 +147,6 @@ impl LoopControlConfig {
             || session.parent_session_id.is_some()
             || !session.authority_identity.is_ordinary()
             || session.supervisor_incarnation_id().is_some()
-            || session.root_orchestration_only_enabled()
             || !self.owner.owns_session(router, session).await
         {
             return Err(fatal("current ordinary Root activation owner required"));
@@ -332,6 +330,8 @@ pub struct LoopStatusSnapshot {
     pub task_list_stop: Option<TaskListStop>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace_file_stop: Option<WorkspaceFileStop>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub test_command_stop: Option<TestCommandStop>,
 }
 
 /// Inspect only an already-authorized Session value. This grants no target read,
@@ -366,7 +366,8 @@ pub fn inspect_loop(session: &Session) -> Result<LoopStatusSnapshot, AgentError>
             .as_ref()
             .map_or(0, |s| s.max_total_rounds.saturating_sub(s.rounds_started)),
         task_list_stop: state.as_ref().and_then(|s| s.task_list_stop),
-        workspace_file_stop: state.and_then(|s| s.workspace_file_stop),
+        workspace_file_stop: state.as_ref().and_then(|s| s.workspace_file_stop.clone()),
+        test_command_stop: state.and_then(|s| s.test_command_stop),
     })
 }
 
@@ -666,6 +667,7 @@ fn accept_command_at_boundary(
                 }),
                 task_list_stop: None,
                 workspace_file_stop: None,
+                test_command_stop: None,
             }
         }
         LoopControlRequest::Update {
