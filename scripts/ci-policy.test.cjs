@@ -11,7 +11,6 @@ const historical = require("./tests/main-authority-bootstrap-fixture.cjs").legac
 const legacyTest = (name, fn) => test(`historical: ${name}`, t => fn(t, historical.ci, id => job(id, historical.ci), historical.contributingRelease))
 
 const workflow = readFileSync(".github/workflows/ci.yml", "utf8")
-const codeqlWorkflow = readFileSync(".github/workflows/codeql.yml", "utf8")
 const contributing = readFileSync("CONTRIBUTING.md", "utf8")
 const frozenCacheWriteHeader = [
   "  BAMBOO_RELEASE_CACHE_WRITE_ALLOWED: >-",
@@ -719,12 +718,18 @@ legacyTest("main promotion and manual native platform test policy stays intact",
   assert.match(build, /os: \[ubuntu-latest, macos-latest, windows-latest\]/u)
 })
 
-test("CodeQL stays on feature and manual paths without compiling Rust", () => {
-  assert.match(codeqlWorkflow, /workflow_dispatch:\n/u)
-  assert.match(codeqlWorkflow, /pull_request:\n\s+branches: \[ dev \]/u)
-  assert.doesNotMatch(codeqlWorkflow, /push:|branches: \[[^\]]*main/u)
-  assert.match(codeqlWorkflow, /language: \[ actions, javascript-typescript, python, rust \]/u)
-  assert.match(codeqlWorkflow, /build-mode: none/u)
+test("Bamboo workflows are CI and publication entrypoints", () => {
+  const expected = [
+    "ci.yml",
+    "docker-publish.yml",
+    "docs.yml",
+    "publish-crate.yml",
+    "publish-desktop-browser.yml",
+    "publish-executable-downloads.yml",
+    "publish-npm.yml",
+  ]
+  const actual = readdirSync(".github/workflows").filter(file => /\.ya?ml$/u.test(file)).sort()
+  assert.deepEqual(actual, expected)
 })
 
 const promotionScript = () => {
