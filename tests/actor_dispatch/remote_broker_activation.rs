@@ -132,6 +132,7 @@ struct Probe {
     held_closed: Arc<AtomicUsize>,
     nested_draft: AtomicBool,
     nested_draft_id: Mutex<Option<String>>,
+    peer_probe_result: Mutex<Option<String>>,
     operation: AtomicUsize,
     turn: AtomicUsize,
     step: AtomicUsize,
@@ -190,12 +191,17 @@ async fn response(body: web::Json<Value>, p: web::Data<Probe>) -> HttpResponse {
                             tokio::time::sleep(Duration::from_millis(20)).await;
                         }
                     });
-            } else {
+            } else if let Some(probe) =
+                body["messages"].as_array().unwrap().iter().find(|message| {
+                    message["role"] == "tool" && message["tool_call_id"] == "worker-peer-list"
+                })
+            {
                 assert!(body["tools"]
                     .as_array()
                     .unwrap()
                     .iter()
                     .any(|tool| { tool["function"]["name"] == "SubAgent" }));
+                *p.peer_probe_result.lock().unwrap() = probe["content"].as_str().map(str::to_owned);
                 let args = json!({
                     "action":"create", "title":"Forwarded idle draft",
                     "responsibility":"Keep this draft idle",
@@ -204,6 +210,12 @@ async fn response(body: web::Json<Value>, p: web::Data<Probe>) -> HttpResponse {
                 (
                     json!({"tool_calls":[{"index":0,"id":"worker-idle-draft","type":"function",
                         "function":{"name":"SubAgent","arguments":args.to_string()}}]}),
+                    "tool_calls",
+                )
+            } else {
+                (
+                    json!({"tool_calls":[{"index":0,"id":"worker-peer-list","type":"function",
+                        "function":{"name":"session_message","arguments":"{\"action\":\"list_targets\"}"}}]}),
                     "tool_calls",
                 )
             }
@@ -1146,6 +1158,7 @@ async fn fixture(forwarded_idle_draft: bool) {
         held_closed: Arc::new(AtomicUsize::new(0)),
         nested_draft: AtomicBool::new(false),
         nested_draft_id: Mutex::new(None),
+        peer_probe_result: Mutex::new(None),
         operation: AtomicUsize::new(0),
         turn: AtomicUsize::new(0),
         step: AtomicUsize::new(0),
@@ -1337,6 +1350,27 @@ async fn fixture(forwarded_idle_draft: bool) {
         handle.stop(false).await;
         drop(_broker);
         std::fs::remove_dir_all(&data).unwrap();
+        let result = p
+            .peer_probe_result
+            .lock()
+            .unwrap()
+            .take()
+            .expect("remote Worker must report a result for session_message list_targets");
+        let targets = serde_json::from_str::<Value>(&result).unwrap_or_else(|error| {
+            panic!(
+                "remote Worker did not return logical peer targets: {error}; {}",
+                diagnostic_text(&result)
+            )
+        });
+        assert!(
+            targets["targets"].as_array().is_some_and(|targets| {
+                targets
+                    .iter()
+                    .any(|target| target["session_id"] == "remote-root")
+            }),
+            "remote Worker could not discover its canonical Root: {}",
+            diagnostic_text(&result)
+        );
         return;
     }
     let mut child_id = String::new();
