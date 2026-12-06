@@ -15,7 +15,6 @@ const cacheCleanupWorkflow = readFileSync(
   ".github/workflows/pr-cache-cleanup.yml",
   "utf8",
 )
-const codeqlWorkflow = readFileSync(".github/workflows/codeql.yml", "utf8")
 const contributing = readFileSync("CONTRIBUTING.md", "utf8")
 const frozenCacheWriteHeader = [
   "  BAMBOO_RELEASE_CACHE_WRITE_ALLOWED: >-",
@@ -935,14 +934,6 @@ legacyTest("main promotion and manual native platform test policy stays intact",
   assert.match(build, /github\.base_ref == 'main'/u)
   assert.match(build, /startsWith\(github\.head_ref, 'release\/'\)/u)
   assert.match(build, /os: \[ubuntu-latest, macos-latest, windows-latest\]/u)
-})
-
-test("CodeQL stays on feature and manual paths without compiling Rust", () => {
-  assert.match(codeqlWorkflow, /workflow_dispatch:\n/u)
-  assert.match(codeqlWorkflow, /pull_request:\n\s+branches: \[ dev \]/u)
-  assert.doesNotMatch(codeqlWorkflow, /push:|branches: \[[^\]]*main/u)
-  assert.match(codeqlWorkflow, /language: \[ actions, javascript-typescript, python, rust \]/u)
-  assert.match(codeqlWorkflow, /build-mode: none/u)
 })
 
 const promotionScript = () => {

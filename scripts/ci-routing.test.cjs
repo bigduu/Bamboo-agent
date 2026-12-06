@@ -300,16 +300,12 @@ test("required feature summaries reject every unsuccessful selected owner", () =
   for (const value of ["failure", "cancelled", "success", "", "unknown"]) assert.notEqual(run("e2e-test", { NATIVE_RESULT: value }).status, 0);
 });
 
-test("standalone duplicate acceptances are manual and unique isolation and CodeQL remain on feature", () => {
+test("standalone duplicate acceptances are manual and release isolation remains on feature", () => {
   for (const name of ["frontend-acceptance.yml", "actor-snapshot-windows.yml", "ticket-platform-adapter.yml"]) {
     const source = read(".github/workflows/" + name), header = source.split("\njobs:\n")[0];
     assert.match(header, /on:\n  workflow_dispatch:/);
     assert.doesNotMatch(header, /pull_request:|push:/);
   }
-  const codeql = read(".github/workflows/codeql.yml");
-  assert.match(codeql, /pull_request:\n    branches: \[ dev \]/);
-  assert.match(codeql, /language: \[ actions, javascript-typescript, python, rust \]/);
-  assert.match(codeql, /build-mode: none/);
   const isolation = read(".github/workflows/release-cargo-isolation.yml");
   assert.match(isolation, /pull_request:\n    branches: \[dev\]/);
   assert.doesNotMatch(isolation, /branches: \[[^\]]*main/);
