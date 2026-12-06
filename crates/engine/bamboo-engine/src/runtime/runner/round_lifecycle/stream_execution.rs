@@ -2813,6 +2813,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         thinking_tokens: 0,
         cache_read_input_tokens: previous_cache_read_input_tokens,
         provider_prompt_usage: previous_provider_prompt_usage,
+        context_pressure: budget.context_pressure(final_usage.input_tokens),
     };
 
     session.token_usage = Some(usage.clone());

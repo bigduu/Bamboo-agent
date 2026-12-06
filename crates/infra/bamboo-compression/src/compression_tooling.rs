@@ -6,8 +6,9 @@ use bamboo_domain::MessagePhase;
 use bamboo_domain::{
     is_post_compaction_recovery, message_summary_archive_message_ids,
     message_summary_archive_prefix_ids, message_summary_tool_work_pending, sha256_hex,
-    CompressionEvent, CompressionEventKind, CompressionTriggerType, ConversationSummary, Message,
-    MessageSummaryToolProtocolError, ModelContextResetReason, Session,
+    CompressionEvent, CompressionEventKind, CompressionTriggerType, ContextPressureUsage,
+    ConversationSummary, Message, MessageSummaryToolProtocolError, ModelContextResetReason,
+    Session,
 };
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -194,6 +195,7 @@ pub struct CompressionPlan {
     pub summary_content: String,
     pub active_usage_before_percent: f64,
     pub active_usage_after_percent: f64,
+    pub context_pressure_after: Option<ContextPressureUsage>,
     pub trigger_percent: u8,
     pub target_percent: u8,
     pub segments_removed: usize,
@@ -918,6 +920,7 @@ pub fn finalize_compression_candidate_plan(
             projected_tokens,
             candidate.context_window,
         ),
+        context_pressure_after: None,
         trigger_percent: candidate.trigger_percent,
         target_percent: candidate.target_percent,
         segments_removed: candidate.segments_removed,
@@ -1312,6 +1315,7 @@ fn build_compression_plan_with_summary_internal(
         summary_content,
         active_usage_before_percent: active_before,
         active_usage_after_percent: active_after,
+        context_pressure_after: None,
         trigger_percent: effective_trigger_percent(budget),
         target_percent: budget.compression_thresholds().target_usage_percent,
         segments_removed,
@@ -1931,6 +1935,7 @@ pub fn apply_compression_plan(session: &mut Session, plan: CompressionPlan) -> u
         thinking_tokens: 0,
         cache_read_input_tokens: previous_cache_read_input_tokens,
         provider_prompt_usage: previous_provider_prompt_usage,
+        context_pressure: plan.context_pressure_after,
     });
 
     session.reset_model_context_epoch(ModelContextResetReason::Compression);
@@ -2316,6 +2321,7 @@ mod tests {
             budget_limit: 10_000,
             truncation_occurred: true,
             segments_removed: 12,
+            context_pressure: None,
             prompt_cached_tool_outputs: 0,
             prompt_cached_tool_tokens_saved: 0,
             thinking_tokens: 0,
@@ -2998,6 +3004,7 @@ mod tests {
             budget_limit: 1100,
             truncation_occurred: false,
             segments_removed: 0,
+            context_pressure: None,
             prompt_cached_tool_outputs: 0,
             prompt_cached_tool_tokens_saved: 0,
             thinking_tokens: 0,
