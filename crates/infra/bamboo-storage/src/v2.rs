@@ -1537,6 +1537,12 @@ pub struct SessionsIndex {
 }
 
 impl SessionsIndex {
+    fn entries(&self, projected_only: bool) -> impl Iterator<Item = &SessionIndexEntry> {
+        self.sessions.iter().filter_map(move |(id, entry)| {
+            (!projected_only || self.projected_at.contains_key(id)).then_some(entry)
+        })
+    }
+
     fn empty() -> Self {
         Self {
             version: SESSIONS_INDEX_VERSION,
@@ -4123,15 +4129,21 @@ impl SessionStoreV2 {
         self.snapshot_index_entries(true).await
     }
 
+    /// Inspect published entries while the in-memory catalog is read-locked.
+    /// The callback can filter and select rows before cloning the result.
+    pub async fn with_published_session_entries<T>(
+        &self,
+        read: impl FnOnce(&mut dyn Iterator<Item = &SessionIndexEntry>) -> T,
+    ) -> T {
+        let index = self.index.read().await;
+        let mut entries = index.entries(true);
+        read(&mut entries)
+    }
+
     async fn snapshot_index_entries(&self, projected_only: bool) -> Vec<SessionIndexEntry> {
         let mut items: Vec<_> = {
             let index = self.index.read().await;
-            index
-                .sessions
-                .iter()
-                .filter(|(id, _)| !projected_only || index.projected_at.contains_key(*id))
-                .map(|(_, entry)| entry.clone())
-                .collect()
+            index.entries(projected_only).cloned().collect()
         };
         items.sort_by_key(|entry| std::cmp::Reverse(entry.updated_at));
         items
@@ -8918,7 +8930,7 @@ impl SessionStoreV2 {
             None => None,
         };
         let session = reconciled.as_ref().unwrap_or(session);
-        let normalized = self
+        let (normalized, previous) = self
             .normalize_terminal_runtime_write(session, rel, guards)
             .await?;
         let session = &normalized;
@@ -8972,12 +8984,10 @@ impl SessionStoreV2 {
                 ));
             }
         }
-        let previous = Self::read_runtime_sidecar_at(
-            &self.abs_path_from_rel(rel).join(RUNTIME_SIDECAR_FILE),
-            &session.id,
-        )
-        .await?;
-        if let Some(previous) = previous.as_ref() {
+        // Normalization read the effective sidecar under the same physical
+        // writer guards. The strict Main/runtime checks above still apply.
+        let previous = previous.as_deref();
+        if let Some(previous) = previous {
             reject_incompatible_session_write(previous)?;
             reject_conversation_generation_change(session, previous)?;
             // Runtime does not own Main's stamp. Legacy absence and v1 have
@@ -9032,7 +9042,7 @@ impl SessionStoreV2 {
         let mut runtime_snapshot = runtime_sidecar_snapshot(session);
         Self::adopt_managed_task_blocker(
             &mut runtime_snapshot,
-            previous.as_ref(),
+            previous,
             guards.root_actor.as_ref(),
         );
         let runtime_bytes = serde_json::to_vec_pretty(&runtime_snapshot)
@@ -9047,7 +9057,6 @@ impl SessionStoreV2 {
         let tree = self.acquire_actor_tree_write_guard(root_id).await?;
         guards.hold_tree(tree);
         let tree_projection_changed = previous
-            .as_ref()
             .and_then(|side| actor_tree_runtime_projection(side, session))
             .as_ref()
             != Some(&actor_tree_session_projection(session));
@@ -9076,9 +9085,7 @@ impl SessionStoreV2 {
         // A different store may have registered a wait after this store
         // cached its index. Compare the previous durable sidecar too, so a
         // clear still updates the shared row when our cached row says no wait.
-        let waits_changed = previous
-            .as_ref()
-            .is_none_or(|saved| saved.persisted_wait_presence() != waits);
+        let waits_changed = previous.is_none_or(|saved| saved.persisted_wait_presence() != waits);
         let runtime_index_changed = waits_changed
             || self.get_index_entry(&session.id).await.is_none_or(|entry| {
                 entry.workspace_path != workspace_path
@@ -9201,7 +9208,7 @@ impl SessionStoreV2 {
 
         self.check_root_birth_guards(session, guards, true).await?;
         let intended_rel = Self::default_writer_rel_path(session)?;
-        let mut normalized = self
+        let (mut normalized, previous_runtime) = self
             .normalize_terminal_runtime_write(session, &intended_rel, guards)
             .await?;
         if let Some(value) = paced_loop {
@@ -9244,15 +9251,7 @@ impl SessionStoreV2 {
                     session,
                     guards.resident_idle_assignment.is_some(),
                 )?;
-                if let Some(mut previous_runtime) = Self::read_runtime_sidecar_at(
-                    &current_main
-                        .parent()
-                        .expect("session.json has a parent")
-                        .join(RUNTIME_SIDECAR_FILE),
-                    &session.id,
-                )
-                .await?
-                {
+                if let Some(mut previous_runtime) = previous_runtime.map(|session| *session) {
                     if resident_idle_assignment::prepared_assignment_committed(
                         &durable,
                         &mut previous_runtime,
@@ -9283,15 +9282,7 @@ impl SessionStoreV2 {
                 // Repairing an interrupted Main creation may reuse this exact
                 // Root context, but cannot reset a future contract retained in
                 // the runtime sidecar just because Main is absent.
-                if let Some(previous_runtime) = Self::read_runtime_sidecar_at(
-                    &current_main
-                        .parent()
-                        .expect("session.json has a parent")
-                        .join(RUNTIME_SIDECAR_FILE),
-                    &session.id,
-                )
-                .await?
-                {
+                if let Some(previous_runtime) = previous_runtime {
                     reject_incompatible_session_write(&previous_runtime)?;
                 }
                 None

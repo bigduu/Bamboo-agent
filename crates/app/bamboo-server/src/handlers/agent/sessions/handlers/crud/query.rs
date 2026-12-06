@@ -1,7 +1,9 @@
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 
 use actix_web::{web, HttpResponse, Result};
 use bamboo_agent_core::SessionKind;
+use bamboo_storage::SessionIndexEntry;
 
 use crate::app_state::AppState;
 use crate::error::AppError;
@@ -15,8 +17,8 @@ use super::running::{is_session_running, running_session_ids};
 
 fn reconcile_local_status(
     state: &AppState,
-    entry: &mut bamboo_storage::SessionIndexEntry,
-    running: &mut std::collections::HashSet<String>,
+    entry: &mut SessionIndexEntry,
+    running: &mut HashSet<String>,
 ) {
     if state
         .local_chats
@@ -53,6 +55,114 @@ fn clamp_page_size(limit: Option<usize>) -> usize {
         .clamp(1, MAX_SESSIONS_PAGE)
 }
 
+fn session_list_page<'a>(
+    published: impl Iterator<Item = &'a SessionIndexEntry>,
+    local: &[SessionIndexEntry],
+    running: &HashSet<String>,
+    matches: impl Fn(&SessionIndexEntry) -> bool,
+    offset: usize,
+    limit: usize,
+) -> (usize, Vec<SessionSummary>) {
+    struct Row<'a> {
+        entry: &'a SessionIndexEntry,
+        local: bool,
+        position: usize,
+    }
+
+    let actors = published
+        .filter(|entry| {
+            entry.session_origin.as_deref()
+                != Some(bamboo_storage::local_chat::DELEGATION_LINEAGE_ORIGIN)
+        })
+        .enumerate()
+        .map(|(position, entry)| Row {
+            entry,
+            local: false,
+            position,
+        });
+    let chats = local.iter().enumerate().map(|(position, entry)| Row {
+        entry,
+        local: true,
+        position,
+    });
+
+    // Counts cover the full visible catalog, even when children are filtered
+    // out or lie on another page.
+    let mut running_child_counts = HashMap::<&str, u32>::new();
+    let mut subagent_counts = HashMap::<&str, u32>::new();
+    let mut candidates = Vec::new();
+    for row in actors.chain(chats) {
+        let entry = row.entry;
+        if entry.kind == SessionKind::Child {
+            *subagent_counts.entry(&entry.root_session_id).or_default() += 1;
+        }
+        if running.contains(&entry.id) {
+            if let Some(parent_id) = &entry.parent_session_id {
+                *running_child_counts.entry(parent_id).or_default() += 1;
+            }
+        }
+        if matches(entry) {
+            candidates.push(row);
+        }
+    }
+
+    let total = candidates.len();
+    let end = offset.saturating_add(limit).min(total);
+    if offset >= end {
+        return (total, Vec::new());
+    }
+    let compare = |left: &Row<'_>, right: &Row<'_>| {
+        let updated = || right.entry.updated_at.cmp(&left.entry.updated_at);
+        let order = if local.is_empty() {
+            updated()
+        } else {
+            // Keep the tie order of the two original stable sorts: Actors by
+            // updated_at, then local chats in registry order.
+            right
+                .entry
+                .last_activity_at
+                .cmp(&left.entry.last_activity_at)
+                .then_with(|| left.local.cmp(&right.local))
+                .then_with(|| {
+                    if left.local {
+                        Ordering::Equal
+                    } else {
+                        updated()
+                    }
+                })
+        };
+        order.then_with(|| left.position.cmp(&right.position))
+    };
+    if end < total {
+        candidates.select_nth_unstable_by(end, compare);
+        candidates.truncate(end);
+    }
+    if offset > 0 {
+        candidates.select_nth_unstable_by(offset, compare);
+    }
+    let page = &mut candidates[offset..];
+    page.sort_unstable_by(compare);
+    let sessions = page
+        .iter()
+        .map(|row| {
+            let entry = row.entry;
+            let mut summary =
+                SessionSummary::from_entry(entry.clone(), running.contains(&entry.id));
+            summary.running_child_count = running_child_counts
+                .get(summary.id.as_str())
+                .copied()
+                .unwrap_or(0);
+            summary.refresh_activity();
+            summary.subagent_count = subagent_counts
+                .get(summary.id.as_str())
+                .copied()
+                .unwrap_or(0);
+            summary
+        })
+        .collect();
+    (total, sessions)
+}
+
 /// `GET /api/v1/sessions`
 pub async fn list_sessions(
     state: web::Data<AppState>,
@@ -79,82 +189,37 @@ pub async fn list_sessions(
         .map_err(|error| AppError::BadRequest(error.to_string()))?;
 
     let mut running = running_session_ids(&state).await;
-    let mut entries = state.session_store.session_list_snapshot().await;
-    entries.retain(|entry| {
-        entry.session_origin.as_deref()
-            != Some(bamboo_storage::local_chat::DELEGATION_LINEAGE_ORIGIN)
-    });
     let mut local = state.local_chats.list().await;
-    if !local.is_empty() {
-        for entry in &mut local {
-            reconcile_local_status(&state, entry, &mut running);
-        }
-        entries.extend(local);
-        entries.sort_by_key(|entry| std::cmp::Reverse(entry.last_activity_at));
+    for entry in &mut local {
+        reconcile_local_status(&state, entry, &mut running);
     }
-
-    // Compute running child counts per parent session over the FULL set: a
-    // parent's running children may land on a different page, so this count must
-    // not be paginated or it would be wrong for parents shown on this page.
-    let mut running_child_counts: HashMap<String, u32> = HashMap::new();
-    // Root rows also need the flattened tree size before filtering and
-    // pagination. Clients use this count to decide whether to hydrate a tree.
-    let mut subagent_counts: HashMap<String, u32> = HashMap::new();
-    for entry in &entries {
-        if entry.kind == SessionKind::Child {
-            *subagent_counts
-                .entry(entry.root_session_id.clone())
-                .or_insert(0) += 1;
-        }
-        if running.contains(&entry.id) {
-            if let Some(parent_id) = &entry.parent_session_id {
-                *running_child_counts.entry(parent_id.clone()).or_insert(0) += 1;
-            }
-        }
-    }
-
-    // Filter before applying the page window. Otherwise a recent child-heavy
-    // tree can consume the page and hide ordinary root conversations.
-    // `list_index_entries` is already newest-first, so retaining matches keeps
-    // the existing deterministic order.
-    let filtered_entries: Vec<_> = entries
-        .into_iter()
-        .filter(|entry| query.kind.is_none_or(|kind| entry.kind == kind))
-        .filter(|entry| {
-            query
-                .root_session_id
-                .as_deref()
-                .is_none_or(|root_session_id| entry.root_session_id == root_session_id)
-        })
-        .filter(|entry| {
-            project_id.is_none_or(|id| entry.project_id.as_deref().map(str::trim) == Some(id))
-        })
-        .filter(|entry| {
-            !filter_by_category
-                || (entry.kind == SessionKind::Root && entry.category.as_deref() == category)
-        })
-        .collect();
-
-    // Server-enforced pagination bounds the filtered response so both root and
-    // tree queries stay finite as the session index grows (#252).
-    let total = filtered_entries.len();
     let limit = clamp_page_size(query.limit);
-    let offset = query.offset.unwrap_or(0).min(total);
-
-    let sessions: Vec<SessionSummary> = filtered_entries
-        .into_iter()
-        .skip(offset)
-        .take(limit)
-        .map(|entry| {
-            let is_running = running.contains(&entry.id);
-            let mut summary = SessionSummary::from_entry(entry, is_running);
-            summary.running_child_count =
-                running_child_counts.get(&summary.id).copied().unwrap_or(0);
-            summary.refresh_activity();
-            summary.subagent_count = subagent_counts.get(&summary.id).copied().unwrap_or(0);
-            summary
+    let offset = query.offset.unwrap_or(0);
+    let (total, sessions) = state
+        .session_store
+        .with_published_session_entries(|entries| {
+            session_list_page(
+                entries,
+                &local,
+                &running,
+                |entry| {
+                    query.kind.is_none_or(|kind| entry.kind == kind)
+                        && query
+                            .root_session_id
+                            .as_deref()
+                            .is_none_or(|root_session_id| entry.root_session_id == root_session_id)
+                        && project_id
+                            .is_none_or(|id| entry.project_id.as_deref().map(str::trim) == Some(id))
+                        && (!filter_by_category
+                            || (entry.kind == SessionKind::Root
+                                && entry.category.as_deref() == category))
+                },
+                offset,
+                limit,
+            )
         })
-        .collect();
+        .await;
+    let offset = offset.min(total);
 
     let end = offset + sessions.len();
     let next_offset = if end < total { Some(end) } else { None };
@@ -415,7 +480,11 @@ pub async fn get_session(
 // actix test-macro re-export.
 #[cfg(test)]
 mod clamp_tests {
-    use super::{clamp_page_size, DEFAULT_SESSIONS_PAGE, MAX_SESSIONS_PAGE};
+    use super::{
+        clamp_page_size, session_list_page, HashSet, SessionIndexEntry, SessionKind,
+        DEFAULT_SESSIONS_PAGE, MAX_SESSIONS_PAGE,
+    };
+    use chrono::{DateTime, TimeDelta, Utc};
 
     #[test]
     fn clamp_page_size_defaults_and_caps() {
@@ -426,6 +495,73 @@ mod clamp_tests {
         // Over the hard cap is clamped down; zero is clamped up to 1.
         assert_eq!(clamp_page_size(Some(10_000_000)), MAX_SESSIONS_PAGE);
         assert_eq!(clamp_page_size(Some(0)), 1);
+    }
+
+    #[test]
+    fn page_selection_keeps_ties_and_counts_children_outside_the_filter() {
+        let entry = |id: &str, updated: i64, activity: i64| SessionIndexEntry {
+            id: id.into(),
+            kind: SessionKind::Root,
+            updated_at: DateTime::<Utc>::UNIX_EPOCH + TimeDelta::seconds(updated),
+            last_activity_at: DateTime::<Utc>::UNIX_EPOCH + TimeDelta::seconds(activity),
+            ..Default::default()
+        };
+        let child = SessionIndexEntry {
+            kind: SessionKind::Child,
+            root_session_id: "actor-first".into(),
+            parent_session_id: Some("actor-first".into()),
+            ..entry("child", 5, 5)
+        };
+        let hidden = SessionIndexEntry {
+            id: "hidden".into(),
+            session_origin: Some(bamboo_storage::local_chat::DELEGATION_LINEAGE_ORIGIN.into()),
+            ..child.clone()
+        };
+        let actors = [
+            entry("actor-first", 2, 1),
+            entry("actor-newer", 3, 1),
+            entry("actor-second", 2, 1),
+            entry("actor-quiet", 4, 0),
+            child,
+            hidden,
+        ];
+        let chats = [entry("chat-first", 0, 1), entry("chat-second", 4, 1)];
+        let running = HashSet::from(["child".into(), "hidden".into()]);
+        let actor_order = ["actor-quiet", "actor-newer", "actor-first", "actor-second"];
+        let mixed_order = [
+            "actor-newer",
+            "actor-first",
+            "actor-second",
+            "chat-first",
+            "chat-second",
+            "actor-quiet",
+        ];
+
+        for (local, expected) in [(&[][..], &actor_order[..]), (&chats[..], &mixed_order[..])] {
+            for offset in (0..=expected.len()).chain([usize::MAX]) {
+                for limit in [1, 2, 100] {
+                    let (total, page) = session_list_page(
+                        actors.iter(),
+                        local,
+                        &running,
+                        |row| row.kind == SessionKind::Root,
+                        offset,
+                        limit,
+                    );
+                    let expected_page: Vec<_> =
+                        expected.iter().copied().skip(offset).take(limit).collect();
+                    assert_eq!(total, expected.len());
+                    assert_eq!(
+                        page.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+                        expected_page
+                    );
+                    if let Some(parent) = page.iter().find(|row| row.id == "actor-first") {
+                        assert_eq!(parent.subagent_count, 1);
+                        assert_eq!(parent.running_child_count, 1);
+                    }
+                }
+            }
+        }
     }
 }
 
