@@ -125,6 +125,66 @@ async fn reserve_root(
 }
 
 #[actix_web::test]
+async fn native_skill_tools_explain_missing_current_user() {
+    let _proof = HTTP_PROOF.lock().await;
+    let home = tempfile::tempdir().unwrap();
+    write_skill(home.path(), "native-proof", true);
+    let provider = ultra_provider(home.path());
+    let state = state(home.path(), provider.clone()).await;
+    let id = "native-skills-missing-user";
+    seed(&state, id).await;
+    let executor = reserve_root(&state, &provider, id).await;
+    let execution_id = executor
+        .run
+        .current
+        .read()
+        .unwrap()
+        .execution_id
+        .clone()
+        .unwrap();
+    let host = NativeHost {
+        run: executor.run.clone(),
+    };
+    host.observe_current_inputs(id, &execution_id, None)
+        .unwrap();
+
+    let mut results = Vec::new();
+    for (name, args) in [
+        ("skills_list", json!({})),
+        ("skills_read", json!({"package":"native-proof"})),
+    ] {
+        let call = ToolCall {
+            id: format!("missing-user-{name}"),
+            tool_type: "function".into(),
+            function: FunctionCall {
+                name: name.into(),
+                arguments: args.to_string(),
+            },
+        };
+        let result = executor
+            .execute_with_context(
+                &call,
+                ToolExecutionContext {
+                    session_id: Some(id),
+                    ..ToolExecutionContext::none(&call.id)
+                },
+            )
+            .await;
+        results.push((name, result));
+    }
+    let (status, body) = http(&state, &format!("/api/v1/sessions/{id}/stop"), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(matches!(done(&state, id).await, AgentStatus::Cancelled));
+    for (name, result) in results {
+        let error = result.expect_err("Skill tools require an active User input");
+        assert!(
+            error.to_string().contains("Wait for a new User request"),
+            "{name}: {error}"
+        );
+    }
+}
+
+#[actix_web::test]
 async fn native_http_ultra_shares_standard_inventory_and_executes_jiandu_recall() {
     let _proof = HTTP_PROOF.lock().await;
     let home = tempfile::tempdir().unwrap();
