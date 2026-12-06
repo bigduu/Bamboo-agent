@@ -162,6 +162,7 @@ async fn wait_for_idle_root(state: &AppState, id: &str) {
 async fn single_chat_starts_actor_and_replays_only_the_original_input() {
     let ChatFixture {
         home,
+        state,
         api,
         http,
         calls,
@@ -169,7 +170,6 @@ async fn single_chat_starts_actor_and_replays_only_the_original_input() {
         host,
         provider_handle,
         provider_task,
-        ..
     } = chat_fixture(None).await;
     let chat = format!("{api}/chat");
     let first = json!({"message":FIRST,"model_ref":{"provider":"openai","model":"gpt-4.1-mini"},
@@ -260,17 +260,19 @@ async fn single_chat_starts_actor_and_replays_only_the_original_input() {
             old.status()
         );
     }
-    let resume: Value = http
+    let resume = http
         .post(&chat)
         .json(&json!({"action":"resume","session_id":id}))
         .send()
         .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
         .unwrap();
+    let resume_status = resume.status();
+    let resume: Value = resume.json().await.unwrap();
+    if !resume_status.is_success() {
+        let inbox = state.session_inbox.inspect(id).await.unwrap();
+        let current_run = state.session_activation_router.current_run_id(id).await;
+        panic!("plain resume returned {resume_status}: {resume}; Inbox {inbox:?}, owner {current_run:?}");
+    }
     assert!(
         matches!(
             resume["status"].as_str(),
@@ -307,27 +309,17 @@ async fn single_chat_starts_actor_and_replays_only_the_original_input() {
     stop_server(provider_handle, provider_task).await;
 }
 
-#[actix_web::test]
-async fn single_chat_followup_yields_to_a_root_successor() {
-    use crate::handlers::agent::execute::{checked_selection_probe, selection_probe};
-    use bamboo_domain::{SessionActivationPort, SessionMessageId};
+async fn reserve_root_handoff_predecessor(
+    fixture: &ChatFixture,
+) -> (
+    String,
+    bamboo_engine::execution::SessionExecutionReservation,
+) {
     use bamboo_engine::execution::{reserve_session_execution, SessionExecutionReserveOutcome};
 
-    let gate = web::Data::new(FollowupGate::default());
-    let ChatFixture {
-        home: _home,
-        state,
-        api,
-        http,
-        calls,
-        handle,
-        host,
-        provider_handle,
-        provider_task,
-    } = chat_fixture(Some(gate.clone())).await;
-    let chat = format!("{api}/chat");
-    let first = http
-        .post(&chat)
+    let first = fixture
+        .http
+        .post(format!("{}/chat", fixture.api))
         .json(&json!({"message":FIRST,"model_ref":{"provider":"openai","model":"gpt-4.1-mini"},"thinking_mode":"standard"}))
         .send()
         .await
@@ -338,11 +330,10 @@ async fn single_chat_followup_yields_to_a_root_successor() {
         .await
         .unwrap();
     let id = first["session_id"].as_str().unwrap();
-    wait_for_reply(&http, &api, id, "answer to first").await;
-    wait_for_idle_root(&state, id).await;
+    wait_for_reply(&fixture.http, &fixture.api, id, "answer to first").await;
+    let state = &fixture.state;
+    wait_for_idle_root(state, id).await;
 
-    // Hold an actual Root writer through the first selection, then give
-    // its admitted follow-up to the real coordinator during the second.
     let sender = state.get_session_event_sender(id).await;
     let SessionExecutionReserveOutcome::Reserved(mut predecessor) = reserve_session_execution(
         &state.agent,
@@ -360,6 +351,32 @@ async fn single_chat_followup_yields_to_a_root_successor() {
         .bind_root_actor(&state.agent, &session)
         .await
         .unwrap();
+    (id.to_owned(), predecessor)
+}
+
+#[actix_web::test]
+async fn single_chat_followup_yields_to_a_root_successor() {
+    use crate::handlers::agent::execute::{checked_selection_probe, selection_probe};
+    use bamboo_domain::{SessionActivationPort, SessionMessageId};
+
+    let gate = web::Data::new(FollowupGate::default());
+    let fixture = chat_fixture(Some(gate.clone())).await;
+    let (id, predecessor) = reserve_root_handoff_predecessor(&fixture).await;
+    let id = id.as_str();
+    let ChatFixture {
+        home: _home,
+        state,
+        api,
+        http,
+        calls,
+        handle,
+        host,
+        provider_handle,
+        provider_task,
+    } = fixture;
+    let chat = format!("{api}/chat");
+    // Hold an actual Root writer through the first selection, then give
+    // its admitted follow-up to the real coordinator during the second.
     let (_probe, initial_selection, continue_selection) = selection_probe(id);
     let (second_selection, continue_reservation) = checked_selection_probe(id);
     let input =
@@ -436,6 +453,199 @@ async fn single_chat_followup_yields_to_a_root_successor() {
         .was_admitted(id, &input_id)
         .await
         .unwrap());
+    assert_eq!(state.session_inbox.inspect(id).await.unwrap().pending, 0);
+    assert_eq!(*calls.lock().unwrap(), [FIRST, FOLLOW]);
+    stop_server(handle, host).await;
+    stop_server(provider_handle, provider_task).await;
+}
+
+#[actix_web::test]
+async fn single_chat_plain_resume_reports_the_running_root_successor() {
+    resume_during_root_handoff(SuccessorPhase::Running).await;
+}
+
+#[actix_web::test]
+async fn single_chat_plain_resume_completes_while_the_terminal_history_is_publishing() {
+    resume_during_root_handoff(SuccessorPhase::Finalizing).await;
+}
+
+#[actix_web::test]
+async fn single_chat_plain_resume_completes_after_the_root_successor_finishes() {
+    resume_during_root_handoff(SuccessorPhase::Finished).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SuccessorPhase {
+    Running,
+    Finalizing,
+    Finished,
+}
+
+async fn resume_during_root_handoff(phase: SuccessorPhase) {
+    use crate::handlers::agent::execute::{checked_selection_probe, selection_probe};
+    use bamboo_domain::session::runtime_metadata_access::QUEUED_CHAT_INGRESS_KEY;
+    use bamboo_domain::{SessionActivationPort, SessionMessageId};
+    use bamboo_engine::execution::event_forwarder::pause_history_commit_for_test;
+
+    let gate = web::Data::new(FollowupGate::default());
+    let fixture = chat_fixture(Some(gate.clone())).await;
+    let (id, predecessor) = reserve_root_handoff_predecessor(&fixture).await;
+    let id = id.as_str();
+    let ChatFixture {
+        home: _home,
+        state,
+        api,
+        http,
+        calls,
+        handle,
+        host,
+        provider_handle,
+        provider_task,
+    } = fixture;
+    let chat = format!("{api}/chat");
+    let queued = http
+        .post(&chat)
+        .json(&json!({"session_id":id,"message":FOLLOW,"message_id":"queued-before-plain-resume"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(queued["message_id"], "queued-before-plain-resume");
+    assert!(
+        matches!(
+            queued["status"].as_str(),
+            Some("queued" | "already_running")
+        ),
+        "{queued}"
+    );
+
+    let (_probe, initial_selection, continue_selection) = selection_probe(id);
+    let (second_selection, continue_reservation) = checked_selection_probe(id);
+    let resume = http
+        .post(&chat)
+        .json(&json!({"action":"resume","session_id":id}))
+        .send();
+    let transition = async {
+        assert!(!initial_selection.await.unwrap());
+        let hold = state
+            .session_activation_router
+            .hold_admissions_for_update()
+            .await
+            .unwrap();
+        predecessor.abandon().await;
+        continue_selection.send(()).unwrap();
+        assert!(!second_selection.await.unwrap());
+        let inbox = state.session_inbox.inspect(id).await.unwrap();
+        assert_eq!(inbox.pending, 1);
+        assert!(inbox.activation_pending());
+        assert_eq!(queued["ingress_seq"], inbox.activation_generation);
+        drop(hold);
+        state
+            .session_activation_router
+            .request_activation(id, inbox.activation_generation)
+            .await
+            .unwrap();
+        gate.entered.notified().await;
+        let run_id = state
+            .session_activation_router
+            .current_run_id(id)
+            .await
+            .unwrap();
+        let resume_history = match phase {
+            SuccessorPhase::Running => {
+                assert!(state.session_activation_router.owns_run(id, &run_id).await);
+                None
+            }
+            SuccessorPhase::Finalizing => {
+                let (entered, release) = pause_history_commit_for_test(id);
+                gate.release.notify_one();
+                entered.await.unwrap();
+                let canonical = state.storage.load_session(id).await.unwrap().unwrap();
+                assert_eq!(canonical.last_run_status().as_deref(), Some("completed"));
+                assert!(state
+                    .session_store
+                    .has_root_terminal_checkpoint_for_run(&canonical, &run_id)
+                    .await
+                    .unwrap());
+                let router = &state.session_activation_router;
+                assert_eq!(
+                    router.current_run_id(id).await.as_deref(),
+                    Some(run_id.as_str())
+                );
+                assert!(!router.owns_run(id, &run_id).await);
+                {
+                    let runners = state.agent_runners.read().await;
+                    let runner = runners.get(id).unwrap();
+                    assert_eq!(runner.run_id, run_id);
+                    assert!(matches!(
+                        runner.status,
+                        crate::app_state::AgentStatus::Running
+                    ));
+                }
+                Some(release)
+            }
+            SuccessorPhase::Finished => {
+                gate.release.notify_one();
+                wait_for_reply(&http, &api, id, "answer to follow-up").await;
+                wait_for_idle_root(&state, id).await;
+                None
+            }
+        };
+        if phase != SuccessorPhase::Running {
+            let inbox = state.session_inbox.inspect(id).await.unwrap();
+            assert_eq!((inbox.pending, inbox.claimed), (0, 0));
+            let session = state.storage.load_session(id).await.unwrap().unwrap();
+            let input = SessionMessageId::parse("queued-before-plain-resume").unwrap();
+            assert_eq!(
+                session
+                    .metadata
+                    .get(QUEUED_CHAT_INGRESS_KEY)
+                    .map(String::as_str),
+                Some(input.as_str())
+            );
+            assert!(state.session_inbox.was_admitted(id, &input).await.unwrap());
+        }
+        continue_reservation.send(()).unwrap();
+        (run_id, resume_history)
+    };
+    let (response, (successor_run, resume_history)) =
+        tokio::time::timeout(Duration::from_secs(35), async {
+            tokio::join!(resume, transition)
+        })
+        .await
+        .expect("plain resume and the Root successor both reach the handoff");
+    let response = response.unwrap();
+    let http_status = response.status();
+    let resumed = response.json::<Value>().await.unwrap();
+    if phase == SuccessorPhase::Running {
+        gate.release.notify_one();
+    }
+    if let Some(resume_history) = resume_history {
+        resume_history.send(()).unwrap();
+    }
+    assert!(http_status.is_success(), "{http_status}: {resumed}");
+    if phase != SuccessorPhase::Running {
+        assert_eq!(resumed["status"], "completed");
+        assert!(resumed.get("run_id").is_none());
+    } else {
+        assert_eq!(resumed["status"], "already_running");
+        assert_eq!(resumed["run_id"], successor_run);
+    }
+    wait_for_reply(&http, &api, id, "answer to follow-up").await;
+    wait_for_idle_root(&state, id).await;
+    let session = state.storage.load_session(id).await.unwrap().unwrap();
+    assert_eq!(
+        session
+            .messages
+            .iter()
+            .filter(|message| message.role == bamboo_agent_core::Role::User)
+            .count(),
+        2
+    );
     assert_eq!(state.session_inbox.inspect(id).await.unwrap().pending, 0);
     assert_eq!(*calls.lock().unwrap(), [FIRST, FOLLOW]);
     stop_server(handle, host).await;

@@ -534,6 +534,75 @@ async fn root_terminal_main_outcome_survives_multiple_presentation_commits() {
 }
 
 #[tokio::test]
+async fn root_terminal_checkpoint_rejects_a_newer_actor_observation_in_presentation() {
+    let f = Fixture::new(false, 300).await;
+    let mut terminal = f.current().await;
+    terminal.add_message(Message::assistant("first Root result", None));
+    terminal.set_last_run_status("completed");
+    terminal.synchronize_terminal_runtime_status();
+    f.store
+        .save_finalized_root_actor_runtime(&f.owner, &mut terminal, None, Arc::new(|_| {}))
+        .await
+        .unwrap();
+    assert!(f
+        .store
+        .has_root_terminal_checkpoint_for_run(&f.current().await, &f.owner.fence.run_id)
+        .await
+        .unwrap());
+    f.store
+        .finish_root_activation_observed(
+            &f.owner,
+            Utc::now(),
+            ActorActivationFinish::Succeeded,
+            None,
+        )
+        .await
+        .unwrap();
+    let main_before = fs::read(f.path("session.json")).await.unwrap();
+
+    let successor = f.successor("root-run-B").await;
+    let mut next = f.current().await;
+    next.add_message(Message::assistant("second Root result", None));
+    next.set_last_run_status("completed");
+    next.synchronize_terminal_runtime_status();
+    let fault = DefaultWriteHook::install(
+        &f.store,
+        "session.json",
+        DurableWritePhase::BeforeReplace,
+        true,
+    );
+    fault.release();
+    assert!(f
+        .store
+        .save_finalized_root_actor_runtime(&successor, &mut next, None, Arc::new(|_| {}))
+        .await
+        .is_err());
+    *f.store.default_write_hook.lock().unwrap() = None;
+
+    let mut rename = f.current().await;
+    rename.title = "New title after the Runtime write".into();
+    rename.title_version += 1;
+    rename.metadata_version += 1;
+    rename.updated_at = Utc::now();
+    f.store.save_manual_title(&rename).await.unwrap();
+
+    let mut main: Session = serde_json::from_slice(&main_before).unwrap();
+    assert!(SessionStoreV2::root_runtime_matches_activation(&main, &f.owner.fence).unwrap());
+    crate::v2::session_metadata::overlay(f.path("session.json").parent().unwrap(), &mut main)
+        .await
+        .unwrap();
+    assert!(SessionStoreV2::root_runtime_matches_activation(&main, &successor.fence).unwrap());
+    let observed = f.current().await;
+    assert_eq!(observed.last_run_status().as_deref(), Some("completed"));
+    assert!(!f
+        .store
+        .has_root_terminal_checkpoint_for_run(&observed, &successor.fence.run_id)
+        .await
+        .unwrap());
+    assert_eq!(fs::read(f.path("session.json")).await.unwrap(), main_before);
+}
+
+#[tokio::test]
 async fn root_terminal_scope_observation_survives_actor_refresh_without_project_aba() {
     for mode in ["one-ui", "two-ui", "project-aba", "manual-title"] {
         let f = Fixture::new(false, 300).await;
