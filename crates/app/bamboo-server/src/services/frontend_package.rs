@@ -812,7 +812,7 @@ mod tests {
         }
         let manifest = read_bundled_manifest(None).expect("embedded manifest should be valid");
         assert_eq!(manifest.frontend_name, "lotus-next");
-        assert_eq!(manifest.frontend_version, "2026.11.41");
+        assert_eq!(manifest.frontend_version, "2026.12.4");
 
         let package_path =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("frontend_package/lotus-frontend.zip");
@@ -830,14 +830,14 @@ mod tests {
         .expect("universal manifest should parse");
         assert_eq!(
             universal["sourceRevision"],
-            "42587247484f9aa371a0e06c0aec13d294b88e35"
+            "54e8f15ab1c15fdd24d85104d66a637f528a311d"
         );
         assert_eq!(universal["sourceDirty"], false);
         assert_eq!(
             universal["resourcesSha256"],
-            "c5191c4b5cf08bf716f8a9ee3fdc24940976018fdd8fee101498f59ae6cb3d8f"
+            "4245665c588ce772665c15abf833134b0030d5efd484ad565fec4ce2e7c77942"
         );
-        assert_eq!(universal["resources"].as_array().unwrap().len(), 669);
+        assert_eq!(universal["resources"].as_array().unwrap().len(), 691);
     }
 
     #[test]
