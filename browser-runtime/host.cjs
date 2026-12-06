@@ -1379,7 +1379,7 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
   const browser = runtime.browser;
   const downloadCdp = runtime.downloadCdp;
   let epoch = randomBytes(6).readUIntBE(0, 6);
-  let tabs = [];
+  const tabs = [];
   const tabByPage = new WeakMap();
   let activeTabId;
   let activeCapture;
@@ -3288,21 +3288,44 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
     const navigation = existingNavigation ?? await observeActionNavigation(page, deadlineAt);
     const ownsNavigation = !existingNavigation;
     const interrupted = () => expectedEpoch !== epoch || navigation.started;
+    const tab = tabByPage.get(page);
     let downAttempted = false;
     let safeDrop = false;
     let failure;
+    async function sendInput(stage, send) {
+      const remaining = deadlineAt - Date.now();
+      const timeout = targetError('navigation_timeout', `browser drag timed out while ${stage}`);
+      let timer;
+      try {
+        if (remaining <= 0) throw timeout;
+        const deadline = new Promise((_, reject) => {
+          timer = setTimeout(() => reject(timeout), remaining);
+        });
+        await Promise.race([send(), deadline]);
+      } catch (error) {
+        if (error === timeout && (remaining > 0 || downAttempted)) {
+          // A native input command can still complete after its deadline.
+          // Retire its tab before another action can address it.
+          removeTab(tab);
+          void page.close().catch(() => {});
+        }
+        throw error;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
     try {
       if (expectedEpoch !== epoch) throw staleEpochError();
       if (!navigation.started) {
         try {
           if (validateTarget) await validateTarget('source', source);
-          pointerTimeout(deadlineAt);
-          await page.mouse.move(source.x, source.y);
+          await sendInput('moving to the source', () => page.mouse.move(source.x, source.y));
           if (!interrupted()) {
             if (validateTarget) await validateTarget('source', source);
-            pointerTimeout(deadlineAt);
-            downAttempted = true;
-            await page.mouse.down({ button });
+            await sendInput('pressing the button', () => {
+              downAttempted = true;
+              return page.mouse.down({ button });
+            });
             let current = source;
             if (!interrupted() && typeof destination === 'function') {
               const viewport = page.viewportSize();
@@ -3310,19 +3333,17 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
                 x: source.x + (source.x + 8 < viewport.width ? 8 : -8),
                 y: source.y + (source.y + 8 < viewport.height ? 8 : -8),
               };
-              pointerTimeout(deadlineAt);
-              await page.mouse.move(current.x, current.y);
+              await sendInput('starting the drag', () => page.mouse.move(current.x, current.y));
               if (!interrupted()) destination = await destination();
             }
             if (!interrupted()) {
               if (validateTarget) await validateTarget('destination', destination);
               for (let step = 1; step <= 12; step++) {
                 if (interrupted()) break;
-                pointerTimeout(deadlineAt);
-                await page.mouse.move(
+                await sendInput('moving the drag', () => page.mouse.move(
                   current.x + (destination.x - current.x) * step / 12,
                   current.y + (destination.y - current.y) * step / 12,
-                );
+                ));
               }
               if (!interrupted()) {
                 if (validateTarget) await validateTarget('destination', destination);
@@ -3331,13 +3352,16 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
             }
           }
         } catch (error) {
+          if (error?.code === 'navigation_timeout') throw error;
           if (!interrupted()) failure = error;
         } finally {
-          if (downAttempted) {
+          if (downAttempted && tabs.includes(tab)) {
             // Clear button state without finishing a rejected gesture over an
             // unrelated overlay or on a new page.
-            if (interrupted() || !safeDrop) await page.mouse.move(-1, -1).catch(() => {});
-            await page.mouse.up({ button }).catch(() => {});
+            if (interrupted() || !safeDrop) {
+              await sendInput('moving off the page', () => page.mouse.move(-1, -1).catch(() => {}));
+            }
+            await sendInput('releasing the button', () => page.mouse.up({ button }).catch(() => {}));
           }
         }
       }
@@ -3352,6 +3376,16 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
     if (activeTabId === tab.id) return;
     activeTabId = tab.id;
     advanceEpoch();
+  }
+
+  function removeTab(tab) {
+    const closedIndex = tabs.indexOf(tab);
+    if (closedIndex < 0) return;
+    if (pendingDialog?.tabId === tab.id) expireDialog(pendingDialog);
+    tabs.splice(closedIndex, 1);
+    if (activeTabId !== tab.id) return;
+    activeTabId = tabs[Math.min(closedIndex, tabs.length - 1)]?.id;
+    if (!shuttingDown) advanceEpoch();
   }
 
   function adoptPage(target) {
@@ -3457,16 +3491,7 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
       // the active view, including iframe content.
       if (activeTabId === tab.id) advanceEpoch();
     });
-    target.on('close', () => {
-      if (pendingDialog?.tabId === tab.id) expireDialog(pendingDialog);
-      const closedIndex = tabs.indexOf(tab);
-      tabs = tabs.filter(candidate => candidate !== tab);
-      if (activeTabId !== tab.id) return;
-      activeTabId = tabs[Math.min(closedIndex, tabs.length - 1)]?.id;
-      if (!shuttingDown) {
-        advanceEpoch();
-      }
-    });
+    target.on('close', () => removeTab(tab));
     // A popup becomes the visible workbench tab. Explicit new tabs use this same
     // path, so a page cannot exist without an opaque ID and navigation guard.
     activateTab(tab);
@@ -3857,7 +3882,8 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
               }, deadlineAt);
             }, deadlineAt);
           } catch (error) {
-            if (!navigation.started && args.expected_epoch === epoch) throw error;
+            if (error?.code === 'navigation_timeout' ||
+                (!navigation.started && args.expected_epoch === epoch)) throw error;
           }
           await navigation.finish();
           return state();
