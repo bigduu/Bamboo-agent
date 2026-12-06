@@ -5,6 +5,9 @@ use bamboo_domain::{BackgroundExecOutputPreview, BackgroundExecTerminalOutput};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::borrow::Cow;
+use std::collections::VecDeque;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -36,7 +39,7 @@ const QUIET_POLL_ADVISORY: &str = "No new output after three consecutive empty p
 
 #[derive(Debug, Clone)]
 struct CapturedOutput {
-    bytes: Vec<u8>,
+    bytes: VecDeque<u8>,
     omitted_bytes: usize,
     retained_log: Option<RetainedOutputLog>,
     completion: Option<(&'static str, Option<i32>)>,
@@ -45,7 +48,7 @@ struct CapturedOutput {
     started_at: Instant,
     last_output_at: Instant,
     last_output_time: Option<DateTime<Utc>>,
-    preview: Vec<u8>,
+    preview: VecDeque<u8>,
     preview_truncated: bool,
     background_observer: Option<(DateTime<Utc>, String)>,
     consecutive_empty_readouts: usize,
@@ -60,7 +63,7 @@ impl Default for CapturedOutput {
     fn default() -> Self {
         let now = Instant::now();
         Self {
-            bytes: Vec::new(),
+            bytes: VecDeque::new(),
             omitted_bytes: 0,
             retained_log: None,
             completion: None,
@@ -69,7 +72,7 @@ impl Default for CapturedOutput {
             started_at: now,
             last_output_at: now,
             last_output_time: None,
-            preview: Vec::new(),
+            preview: VecDeque::new(),
             preview_truncated: false,
             background_observer: None,
             consecutive_empty_readouts: 0,
@@ -82,8 +85,9 @@ impl Default for CapturedOutput {
 
 impl CapturedOutput {
     fn background_preview(&self) -> BackgroundExecOutputPreview {
+        let preview = capture_range(&self.preview, 0..self.preview.len());
         BackgroundExecOutputPreview {
-            output: String::from_utf8_lossy(&self.preview).into_owned(),
+            output: String::from_utf8_lossy(&preview).into_owned(),
             output_truncated: self.preview_truncated,
             last_output_at: self.last_output_time,
         }
@@ -139,13 +143,12 @@ impl CapturedOutput {
 #[derive(Debug, Clone, Default)]
 struct RetainedOutputLog {
     first_offset: u64,
-    bytes: Vec<u8>,
+    bytes: VecDeque<u8>,
 }
 
 impl RetainedOutputLog {
     fn append(&mut self, bytes: &[u8]) {
-        self.bytes.extend_from_slice(bytes);
-        self.first_offset += trim_capture(&mut self.bytes, MAX_CAPTURE_BYTES) as u64;
+        self.first_offset += append_capture(&mut self.bytes, bytes, MAX_CAPTURE_BYTES) as u64;
     }
 
     fn range(&self, id: &str, next_offset: Option<u64>) -> OutputLogRange {
@@ -157,38 +160,75 @@ impl RetainedOutputLog {
         }
     }
 
-    fn read(&self, offset: u64, max_output_tokens: Option<usize>) -> Result<&str, ToolError> {
+    fn read(&self, offset: u64, max_output_tokens: Option<usize>) -> Result<String, ToolError> {
         let end_offset = self.first_offset + self.bytes.len() as u64;
-        let text = std::str::from_utf8(&self.bytes).expect("polled capture is normalized UTF-8");
-        let page = offset
+        let start = offset
             .checked_sub(self.first_offset)
             .and_then(|index| usize::try_from(index).ok())
-            .and_then(|index| text.get(index..))
+            .filter(|index| {
+                *index <= self.bytes.len()
+                    && !self.bytes.get(*index).is_some_and(is_utf8_continuation)
+            })
             .ok_or_else(|| {
                 ToolError::InvalidArguments(format!(
                     "output_offset must be a UTF-8 boundary within retained log offsets {}..={end_offset}",
                     self.first_offset
                 ))
             })?;
-        let end = json_output_prefix_end(page, encoded_output_budget(max_output_tokens));
-        if end == 0 && !page.is_empty() {
+        let budget = encoded_output_budget(max_output_tokens);
+        // Encoding only adds bytes. Bound the range before joining the ring.
+        let mut end = start.saturating_add(budget).min(self.bytes.len());
+        while self.bytes.get(end).is_some_and(is_utf8_continuation) {
+            end -= 1;
+        }
+        let window = capture_range(&self.bytes, start..end);
+        let text = std::str::from_utf8(&window).expect("polled capture is normalized UTF-8");
+        let end = json_output_prefix_end(text, budget);
+        if end == 0 && start < self.bytes.len() {
             return Err(ToolError::InvalidArguments(
                 "max_output_tokens cannot fit the next log character; increase it and retry the same output_offset".into(),
             ));
         }
-        Ok(&page[..end])
+        Ok(text[..end].to_owned())
     }
 }
 
-fn trim_capture(bytes: &mut Vec<u8>, limit: usize) -> usize {
-    let mut excess = bytes.len().saturating_sub(limit);
+fn is_utf8_continuation(byte: &u8) -> bool {
+    *byte & 0b1100_0000 == 0b1000_0000
+}
+
+fn append_capture(buffer: &mut VecDeque<u8>, bytes: &[u8], limit: usize) -> usize {
+    let buffered = buffer.len();
+    let mut excess = (buffered + bytes.len()).saturating_sub(limit);
     if excess > 0 {
-        while excess < bytes.len() && bytes[excess] & 0b1100_0000 == 0b1000_0000 {
+        let byte_at = |index| {
+            if index < buffered {
+                buffer.get(index)
+            } else {
+                bytes.get(index - buffered)
+            }
+        };
+        while byte_at(excess).is_some_and(is_utf8_continuation) {
             excess += 1;
         }
-        bytes.drain(..excess);
+        buffer.drain(..excess.min(buffered));
     }
+    buffer.extend(&bytes[excess.saturating_sub(buffered)..]);
     excess
+}
+
+fn capture_range(buffer: &VecDeque<u8>, range: Range<usize>) -> Cow<'_, [u8]> {
+    let (head, tail) = buffer.as_slices();
+    if range.end <= head.len() {
+        Cow::Borrowed(&head[range])
+    } else if range.start >= head.len() {
+        Cow::Borrowed(&tail[range.start - head.len()..range.end - head.len()])
+    } else {
+        let mut bytes = Vec::with_capacity(range.len());
+        bytes.extend_from_slice(&head[range.start..]);
+        bytes.extend_from_slice(&tail[..range.end - head.len()]);
+        Cow::Owned(bytes)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -267,12 +307,11 @@ impl PolledShellState {
         let mut output = self.output.lock().await;
         output.last_output_at = Instant::now();
         output.last_output_time = Some(Utc::now());
-        output.preview.extend_from_slice(bytes);
-        output.preview_truncated |= trim_capture(&mut output.preview, BACKGROUND_PREVIEW_BYTES) > 0;
+        output.preview_truncated |=
+            append_capture(&mut output.preview, bytes, BACKGROUND_PREVIEW_BYTES) > 0;
         output.consecutive_empty_readouts = 0;
         output.reset_poll_advisory();
-        output.bytes.extend_from_slice(bytes);
-        let excess = trim_capture(&mut output.bytes, MAX_CAPTURE_BYTES);
+        let excess = append_capture(&mut output.bytes, bytes, MAX_CAPTURE_BYTES);
         output.omitted_bytes = output.omitted_bytes.saturating_add(excess);
         if let Some(log) = output.retained_log.as_mut() {
             log.append(bytes);
@@ -443,8 +482,8 @@ impl PolledShellState {
                 advisory,
             }
         });
-        let bytes = std::mem::take(&mut output.bytes);
-        let decoded = String::from_utf8_lossy(&bytes);
+        let mut bytes = std::mem::take(&mut output.bytes);
+        let decoded = String::from_utf8_lossy(bytes.make_contiguous());
         let end = json_output_prefix_end(&decoded, encoded_output_budget(max_output_tokens));
         let omitted = std::mem::take(&mut output.omitted_bytes)
             .saturating_add(decoded.len().saturating_sub(end));
@@ -556,6 +595,7 @@ pub(super) async fn read_retained_output(
         ToolError::Execution("This command was not started with retain_output=true".into())
     })?;
     let page = log.read(offset, max_output_tokens)?;
+    let next_offset = offset + page.len() as u64;
     // The initial handoff can deliver a reaped exit before the capture task
     // records completion. An immediate log read must keep that terminal truth.
     let (status, exit_code) = output
@@ -565,12 +605,12 @@ pub(super) async fn read_retained_output(
     Ok(result_outcome(&ExecSessionResult {
         session_id: None,
         status,
-        output: page.to_owned(),
+        output: page,
         exit_code,
         output_omitted_bytes: 0,
         error: output.error.clone(),
         polling: None,
-        output_log: Some(log.range(id, Some(offset + page.len() as u64))),
+        output_log: Some(log.range(id, Some(next_offset))),
     }))
 }
 
