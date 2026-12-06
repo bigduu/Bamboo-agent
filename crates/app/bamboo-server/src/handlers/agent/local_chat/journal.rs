@@ -116,6 +116,9 @@ impl LocalChats {
         let (ownership, known, saved_index) =
             match blocking(move || {
                 let (ownership, known) = disk.claim_host()?;
+                if let Err(error) = disk.queue_search_backfill(&known) {
+                    tracing::warn!(%error, "Could not read the local chat search checkpoints");
+                }
                 let rows =
                     if known.is_empty() {
                         Vec::new()
@@ -142,6 +145,7 @@ impl LocalChats {
         let stop_flushing = CancellationToken::new();
         let index_dirty = Arc::new(Notify::new());
         if ownership.is_some() {
+            index_dirty.notify_one();
             tokio::spawn(flush_index(
                 store.clone(),
                 index_dirty.clone(),
@@ -377,6 +381,7 @@ impl LocalChats {
             registry.known.remove(id);
             registry.saved_index.remove(id);
             registry.chats.remove(id);
+            self.index_dirty.notify_one();
         } else {
             slot.get().expect("initialized chat").lock().deleting = false;
         }
@@ -449,7 +454,13 @@ async fn flush_index(store: Store, dirty: Arc<Notify>, stop: CancellationToken) 
             _ = tokio::time::sleep(RETRY_DELAY) => {}
         }
         let disk = store.clone();
-        if let Err(error) = blocking(move || disk.flush_index()).await {
+        if let Err(error) = blocking(move || {
+            let list = disk.flush_index();
+            let search = disk.flush_search_index();
+            list.and(search)
+        })
+        .await
+        {
             tracing::debug!(%error, "Retrying the local chat index update");
             tokio::select! {
                 _ = stop.cancelled() => return,
@@ -567,6 +578,52 @@ mod tests {
     use bamboo_domain::ProviderModelRef;
     use bamboo_storage::local_chat::{session_id, Input};
     use uuid::Uuid;
+
+    #[tokio::test]
+    async fn local_chat_startup_projects_existing_committed_searchable_messages() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Store::new(home.path());
+        let user = Message::user("A preexisting field notes journal");
+        let id = session_id(Uuid::parse_str(&user.id).unwrap());
+        let message_id = user.id.clone();
+        let mut transcript = Transcript::default();
+        let mut writer = store.open_writer(&id, transcript.position()).unwrap();
+        let record = transcript
+            .accept(
+                &id,
+                Input {
+                    user,
+                    receipt_digest: "fixture".into(),
+                    model_ref: ProviderModelRef::new("openai", "model"),
+                    reasoning_effort: None,
+                    system_prompt: String::new(),
+                    enhance_prompt: String::new(),
+                },
+            )
+            .unwrap();
+        writer.append(&record).unwrap();
+        drop(writer);
+        assert!(store.search_messages("field notes", 10).unwrap().is_empty());
+
+        let local = LocalChats::new(home.path()).await;
+        let hit = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let disk = store.clone();
+                let hits = blocking(move || disk.search_messages("field notes", 10))
+                    .await
+                    .unwrap();
+                if let Some(hit) = hits.into_iter().next() {
+                    break hit;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(hit.session_id, id);
+        assert_eq!(hit.message_id, message_id);
+        local.drain().await;
+    }
 
     #[tokio::test]
     async fn local_chat_reservation_replays_known_journal_after_eviction() {
