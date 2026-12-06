@@ -1306,6 +1306,12 @@ pub struct SessionIndexEntry {
 }
 
 impl SessionIndexEntry {
+    fn project_activity(&self) -> Option<(&str, DateTime<Utc>)> {
+        self.project_id
+            .as_deref()
+            .map(|project| (project, self.last_activity_at))
+    }
+
     fn root_project_category(&self) -> Option<(&str, &str)> {
         if self.kind != SessionKind::Root {
             return None;
@@ -1380,6 +1386,62 @@ impl ProjectCategoryCounts {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct ProjectActivity {
+    session_count: usize,
+    timestamps: BTreeMap<DateTime<Utc>, usize>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ProjectActivityIndex {
+    by_project: HashMap<String, ProjectActivity>,
+}
+
+impl ProjectActivityIndex {
+    fn increment(&mut self, project: &str, timestamp: DateTime<Utc>) {
+        let activity = self.by_project.entry(project.to_owned()).or_default();
+        activity.session_count += 1;
+        *activity.timestamps.entry(timestamp).or_default() += 1;
+    }
+
+    fn replace(
+        &mut self,
+        previous: Option<(&str, DateTime<Utc>)>,
+        next: Option<(&str, DateTime<Utc>)>,
+    ) {
+        if previous == next {
+            return;
+        }
+        if let Some((project, timestamp)) = previous {
+            if let Some(activity) = self.by_project.get_mut(project) {
+                if let Some(count) = activity.timestamps.get_mut(&timestamp) {
+                    activity.session_count -= 1;
+                    *count -= 1;
+                    if *count == 0 {
+                        activity.timestamps.remove(&timestamp);
+                    }
+                }
+                if activity.session_count == 0 {
+                    self.by_project.remove(project);
+                }
+            }
+        }
+        if let Some((project, timestamp)) = next {
+            self.increment(project, timestamp);
+        }
+    }
+
+    fn summary(&self, project: &str) -> ProjectSessionSummary {
+        let Some(activity) = self.by_project.get(project) else {
+            return ProjectSessionSummary::default();
+        };
+        ProjectSessionSummary {
+            session_count: activity.session_count,
+            last_activity_at: activity.timestamps.last_key_value().map(|(date, _)| *date),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionsIndex {
     pub version: u32,
@@ -1390,6 +1452,8 @@ pub struct SessionsIndex {
     /// Derived from the live catalog rows under the same cache lock.
     #[serde(skip)]
     project_categories: ProjectCategoryCounts,
+    #[serde(skip)]
+    project_activity: ProjectActivityIndex,
     /// Durable crash-resume marker for an old/corrupt index rebuild. It lets a
     /// second constructor join an in-progress rebuild without clearing entries
     /// already recovered (or concurrently published by live session saves).
@@ -1405,6 +1469,7 @@ impl SessionsIndex {
             sessions: HashMap::new(),
             projected_at: HashMap::new(),
             project_categories: ProjectCategoryCounts::default(),
+            project_activity: ProjectActivityIndex::default(),
             rebuild_in_progress: false,
         }
     }
@@ -1422,21 +1487,24 @@ impl SessionsIndex {
         }
     }
 
-    fn rebuild_project_categories(&mut self) {
-        let mut counts = ProjectCategoryCounts::default();
-        for (project, category) in self
-            .sessions
-            .values()
-            .filter_map(SessionIndexEntry::root_project_category)
-        {
-            counts.increment(project, category);
+    fn rebuild_project_projections(&mut self) {
+        let mut categories = ProjectCategoryCounts::default();
+        let mut activity = ProjectActivityIndex::default();
+        for entry in self.sessions.values() {
+            if let Some((project, category)) = entry.root_project_category() {
+                categories.increment(project, category);
+            }
+            if let Some((project, timestamp)) = entry.project_activity() {
+                activity.increment(project, timestamp);
+            }
         }
-        self.project_categories = counts;
+        self.project_categories = categories;
+        self.project_activity = activity;
     }
 
     fn replace_cached_snapshot(&mut self, mut snapshot: Self) {
         snapshot.retain_projections(self);
-        snapshot.rebuild_project_categories();
+        snapshot.rebuild_project_projections();
         *self = snapshot;
     }
 }
@@ -4097,16 +4165,8 @@ impl SessionStoreV2 {
         }
 
         let index = self.index.read().await;
-        for entry in index.sessions.values() {
-            if let Some(summary) = entry
-                .project_id
-                .as_deref()
-                .and_then(|id| summaries.get_mut(id))
-            {
-                summary.session_count += 1;
-                summary.last_activity_at =
-                    summary.last_activity_at.max(Some(entry.last_activity_at));
-            }
+        for (project, summary) in &mut summaries {
+            *summary = index.project_activity.summary(project);
         }
         summaries
     }
