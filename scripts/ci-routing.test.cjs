@@ -8,7 +8,6 @@ const { test } = require("node:test");
 const { runInNewContext } = require("node:vm");
 const read = file => fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n");
 const ci = read(".github/workflows/ci.yml");
-const frontend = read(".github/workflows/frontend-acceptance.yml");
 function job(source, id) {
   const marker = `\n  ${id}:\n`;
   const start = source.indexOf(marker); assert.notEqual(start, -1, `missing ${id}`);
@@ -20,7 +19,7 @@ function script(step) {
   assert.ok(match);
   return match[1].split("\n").map(line => line.replace(/^          /, "")).join("\n");
 }
-const featureJobs = ["quick-checks", "feature-shards", "native-feature-tests", "arm64-feature", "browser-runtime-tests", "msrv", "lint", "docs", "security", "deny"];
+const featureJobs = ["quick-checks", "feature-shards", "native-feature-tests", "arm64-feature", "browser-runtime-tests", "observer-e2e", "targeted-tests", "native-budget", "msrv", "lint", "docs", "security", "deny"];
 function assertRouting(source) {
   const header = source.split("\njobs:\n")[0];
   assert.match(header, /pull_request:\n    branches: \[ dev, main \]/);
@@ -30,7 +29,7 @@ function assertRouting(source) {
     const block = job(source, id);
     assert.match(block, /^    needs: validation-source$/m);
     assert.match(block, /^    if: needs.validation-source.outputs.feature == 'true'/m);
-    if (!["quick-checks", "native-feature-tests"].includes(id)) assert.match(block, /needs.validation-source.outputs.docs_only == 'false'/);
+    if (!["quick-checks", "native-feature-tests", "native-budget"].includes(id)) assert.match(block, /needs.validation-source.outputs.docs_only == 'false'/);
     assert.doesNotMatch(block, /continue-on-error:/);
   }
   assert.deepEqual([...source.matchAll(/^  ([a-z][a-z0-9-]*):$/gm)].map(row => row[1]).sort(),
@@ -221,10 +220,12 @@ test("feature source controller preserves the official log and rejects main or r
     const output = path.join(directory, "output"); fs.writeFileSync(output, "");
     const result = spawnSync("bash", ["-c", shell], { encoding: "utf8", env: { ...process.env,
       GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_SHA: sha, EXPECTED_SNAPSHOT_SHA: sha,
-      GITHUB_REF: "refs/heads/dev", GITHUB_BASE_REF: "", GITHUB_OUTPUT: output, ...overrides } });
+      GITHUB_REF: "refs/heads/dev", GITHUB_BASE_REF: "", GITHUB_OUTPUT: output,
+      WINDOWS_TICKET_PROBE: "none", NATIVE_DIAGNOSTICS: "false", ...overrides } });
     return { ...result, output: fs.readFileSync(output, "utf8") };
   };
-  for (const overrides of [{}, { GITHUB_EVENT_NAME: "pull_request", GITHUB_BASE_REF: "dev" }]) {
+  for (const overrides of [{}, { GITHUB_EVENT_NAME: "pull_request", GITHUB_BASE_REF: "dev" },
+    { WINDOWS_TICKET_PROBE: "rust-graph", NATIVE_DIAGNOSTICS: "true" }]) {
     const result = run(overrides); assert.equal(result.status, 0, result.stderr);
     assert.equal(result.output, "full=false\nfeature=true\n");
     assert.equal(result.stdout, `Event source: ${sha}; full validation: false\n`);
@@ -234,6 +235,7 @@ test("feature source controller preserves the official log and rejects main or r
     { EXPECTED_SNAPSHOT_SHA: "A".repeat(40) }, { EXPECTED_SNAPSHOT_SHA: `${sha}\nfeature=true` },
     { EXPECTED_SNAPSHOT_SHA: "$(touch injected)" }, { GITHUB_SHA: "" },
     { GITHUB_REF: "refs/heads/main" }, { GITHUB_REF: "refs/heads/release/" + sha },
+    { WINDOWS_TICKET_PROBE: "rust-graph" },
     { GITHUB_EVENT_NAME: "push" }, { GITHUB_EVENT_NAME: "pull_request", GITHUB_BASE_REF: "main" },
     { GITHUB_EVENT_NAME: "pull_request", GITHUB_BASE_REF: "integration/batch" },
     { GITHUB_EVENT_NAME: "pull_request_target" }, { GITHUB_EVENT_NAME: "unknown" },
@@ -261,20 +263,51 @@ test("documentation routing uses the actual merge and never skips embedded Markd
   git("checkout", "-qb", "docs-only"); fs.writeFileSync(path.join(directory, "README.md"), "docs\n");
   git("commit", "-qam", "docs"); git("checkout", "-q", "main"); git("merge", "--no-ff", "-qm", "docs merge", "docs-only");
   const firstMerge = git("rev-parse", "HEAD");
-  const classify = (before, after) => spawnSync(process.execPath, [path.resolve("scripts/ci-change-scope.cjs"), before, after], { cwd: directory, encoding: "utf8" });
+  const classify = (before, after, ...flags) => spawnSync(process.execPath, [path.resolve("scripts/ci-change-scope.cjs"), before, after, ...flags], { cwd: directory, encoding: "utf8" });
   assert.equal(classify(base, firstMerge).stdout.trim(), "true");
   git("checkout", "-qb", "renamed-source"); git("mv", "source.rs", "docs/source.md");
   git("commit", "-qm", "rename source"); git("checkout", "-q", "main"); git("merge", "--no-ff", "-qm", "rename merge", "renamed-source");
   const secondMerge = git("rev-parse", "HEAD");
   assert.equal(classify(firstMerge, secondMerge).stdout.trim(), "false");
   assert.notEqual(classify(base, secondMerge).status, 0);
+  assert.equal(classify(base, firstMerge, "--github-output").stdout.trim(),
+    "docs_only=true\ntargeted_tests=[]\nobserver_e2e=false");
+
+  const cases = [
+    ["Cargo.lock", ["jiandu-registry"]],
+    ["crates/infra/bamboo-storage/src/v2/host_root_create.rs", ["root-birth-lint"]],
+    ["crates/engine/bamboo-engine/src/session_app/child_session/planner_artifact.rs", ["planner-lint"]],
+    ["crates/core/bamboo-domain/src/observer_subscription.rs", ["observer-lint"]],
+    ["scripts/release-cargo-upload.cjs", ["release-cargo-isolation"]],
+    [".github/workflows/ci.yml", ["jiandu-registry", "root-birth-lint", "planner-lint", "observer-lint", "release-cargo-isolation"]],
+  ];
+  for (const [index, [file, checks]] of cases.entries()) {
+    const branch = "scope-" + index;
+    const before = git("rev-parse", "HEAD");
+    git("checkout", "-qb", branch);
+    const changed = path.join(directory, file);
+    fs.mkdirSync(path.dirname(changed), { recursive: true });
+    fs.writeFileSync(changed, "fixture\n");
+    git("add", file); git("commit", "-qm", branch);
+    git("checkout", "-q", "main"); git("merge", "--no-ff", "-qm", branch, branch);
+    const result = classify(before, git("rev-parse", "HEAD"), "--github-output");
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(result.stdout.trim().split("\n"), [
+      "docs_only=false", "targeted_tests=" + JSON.stringify(checks),
+      "observer_e2e=" + checks.includes("observer-lint"),
+    ], file);
+  }
 });
 
 test("required feature summaries reject every unsuccessful selected owner", () => {
   const defaults = { SOURCE_RESULT: "success", FEATURE_VALIDATION: "true", DOCS_ONLY: "false", NATIVE_REQUESTED: "false", GITHUB_EVENT_NAME: "pull_request", GITHUB_BASE_REF: "dev" };
   const fields = ["QUICK_RESULT", "FEATURE_RESULT", "NATIVE_RESULT", "BROWSER_RESULT", "LINT_RESULT", "MSRV_RESULT", "DOCS_RESULT", "SECURITY_RESULT", "DENY_RESULT"];
   for (const field of fields) defaults[field] = "success";
-  defaults.NATIVE_RESULT = "skipped";
+  Object.assign(defaults, {
+    NATIVE_RESULT: "skipped", TARGETED_TESTS: "[]", TARGETED_RESULT: "skipped",
+    OBSERVER_REQUESTED: "false", OBSERVER_RESULT: "skipped",
+    BUDGET_REQUESTED: "false", BUDGET_RESULT: "skipped",
+  });
   const run = (id, overrides = {}) => spawnSync("bash", ["-c", script(job(ci, id))], { encoding: "utf8", env: { ...process.env, ...defaults, ...overrides } });
   assert.equal(run("test").status, 0);
   assert.equal(run("test", { GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_BASE_REF: "" }).status, 0);
@@ -291,6 +324,18 @@ test("required feature summaries reject every unsuccessful selected owner", () =
   assert.notEqual(run("test", { ...documentation, DOCS_ONLY: "true", GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_BASE_REF: "" }).status, 0);
   for (const overrides of [{ FEATURE_VALIDATION: "false" }, { GITHUB_BASE_REF: "main" }, { GITHUB_EVENT_NAME: "push" }]) assert.notEqual(run("test", overrides).status, 0);
   assert.equal(run("e2e-test").status, 0);
+  const scopes = [
+    ["test", "TARGETED_TESTS", '["jiandu-registry"]', "TARGETED_RESULT", {}],
+    ["e2e-test", "OBSERVER_REQUESTED", "true", "OBSERVER_RESULT", {}],
+    ["e2e-test", "BUDGET_REQUESTED", "true", "BUDGET_RESULT", { GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_BASE_REF: "" }],
+  ];
+  for (const [id, selection, selected, result, env] of scopes) {
+    assert.equal(run(id, { ...env, [selection]: selected, [result]: "success" }).status, 0, selection);
+    assert.notEqual(run(id, { ...env, [result]: "success" }).status, 0, selection);
+    for (const value of ["failure", "cancelled", "skipped", "", "unknown"]) {
+      assert.notEqual(run(id, { ...env, [selection]: selected, [result]: value }).status, 0, selection + ":" + value);
+    }
+  }
   const shards = { SOURCE_RESULT: "success", SHARDS_RESULT: "success", ARM64_RESULT: "success" };
   const runFeature = (arm64) => spawnSync("bash", ["-c", script(job(ci, "feature-tests"))],
     { env: { ...process.env, ...shards, ARM64_RESULT: arm64 } });
@@ -300,129 +345,35 @@ test("required feature summaries reject every unsuccessful selected owner", () =
   for (const value of ["failure", "cancelled", "success", "", "unknown"]) assert.notEqual(run("e2e-test", { NATIVE_RESULT: value }).status, 0);
 });
 
-test("standalone duplicate acceptances are manual and unique isolation and CodeQL remain on feature", () => {
-  for (const name of ["frontend-acceptance.yml", "actor-snapshot-windows.yml", "ticket-platform-adapter.yml"]) {
-    const source = read(".github/workflows/" + name), header = source.split("\njobs:\n")[0];
-    assert.match(header, /on:\n  workflow_dispatch:/);
-    assert.doesNotMatch(header, /pull_request:|push:/);
-  }
-  const codeql = read(".github/workflows/codeql.yml");
-  assert.match(codeql, /pull_request:\n    branches: \[ dev \]/);
-  assert.match(codeql, /language: \[ actions, javascript-typescript, python, rust \]/);
-  assert.match(codeql, /build-mode: none/);
-  const isolation = read(".github/workflows/release-cargo-isolation.yml");
-  assert.match(isolation, /pull_request:\n    branches: \[dev\]/);
-  assert.doesNotMatch(isolation, /branches: \[[^\]]*main/);
-  assert.doesNotMatch(isolation, /node --test[^\n]*(?:release-frontend-policy|lotus-next-artifact)/, "Quick Checks already owns these suites");
-  // These accepted joint/API-only configurations are intentionally distinct.
-  for (const name of ["trusted-observer.yml", "delegated-planner-acceptance.yml", "observer-subscriptions.yml"]) assert.match(read(".github/workflows/" + name), /BAMBOO_FRONTEND_BUILD_MODE: api-only/);
+test("the existing CI Test owns the Cargo isolation, ENOSPC, and source package checks", () => {
+  const targeted = job(ci, "targeted-tests");
+  assert.match(targeted, /runs-on: ubuntu-24.04/);
+  assert.match(targeted, /BAMBOO_CARGO_INTEGRATION: "1"/);
+  assert.match(targeted, /BAMBOO_CARGO_DISK_INTEGRATION: "1"/);
+  assert.match(targeted, /cargo package --allow-dirty --locked -p bamboo-domain/);
+  assert.doesNotMatch(targeted, /secrets\.|node --test[^\n]*(?:release-frontend-policy|lotus-next-artifact)/);
 });
 
-test("Windows Project acceptance requires an exact source and stays on its manual owner", () => {
-  const workflow = read(".github/workflows/ticket-platform-adapter.yml");
-  const windows = job(workflow, "windows");
-  assert.match(workflow, /windows_project_sha:\n.*\n        required: false\n        default: ''/);
-  assert.doesNotMatch(job(workflow, "native-budget"), /windows_project_sha|read_only::windows/);
-  assert.match(windows, /runs-on: windows-latest/);
-  assert.match(windows, /ref: \$\{\{ github.sha \}\}\n\s+persist-credentials: false/);
-  assert.match(windows, /test "\$EXPECTED_SNAPSHOT_SHA" = "\$GITHUB_SHA"/);
-  assert.match(windows, /test "\$RUNNER_ARCH" = X64/);
-  assert.match(windows, /host: x86_64-pc-windows-msvc/);
-  assert.match(windows, /cargo test --locked -p bamboo-projects --lib read_only::windows::tests::/);
-  assert.match(windows, /grep -Fxc "test read_only::windows::tests::\$name \.\.\. ok"/);
-  const sourceChecks = windows.match(/test "\$\(git rev-parse HEAD\)" = "\$EXPECTED_SNAPSHOT_SHA"/g);
-  assert.equal(sourceChecks?.length, 2);
-  const cleanChecks = windows.match(/test -z "\$\(git status --porcelain --untracked-files=all\)"/g);
-  assert.equal(cleanChecks?.length, 2);
-});
-
-test("the Windows Ticket probes are opt-in and exact-source", () => {
-  const workflow = read(".github/workflows/ticket-platform-adapter.yml");
-  const windows = job(workflow, "windows");
-  assert.match(workflow, /windows_ticket_probe_sha:\n.*\n        required: false\n        default: ''/);
-  assert.match(workflow, /windows_ticket_probe_case:\n.*\n        required: false\n        default: directory-flush\n        type: choice\n        options:\n          - directory-flush\n          - writer-lock\n          - publication\n          - publication-process-exit\n          - scope-identity\n          - rust-writer\n          - rust-immutable\n          - rust-head\n          - rust-graph\n          - rust-graph-process-exit/);
-  assert.doesNotMatch(job(workflow, "native-budget"), /windows_ticket_probe_(?:sha|case)|directory-flush-probe/);
-  assert.match(windows, /Probe Windows Ticket primitives as a standard user\n\s+if: inputs\.windows_ticket_probe_sha != '' && inputs\.windows_ticket_probe_case != 'rust-writer' && inputs\.windows_ticket_probe_case != 'rust-immutable' && inputs\.windows_ticket_probe_case != 'rust-head' && inputs\.windows_ticket_probe_case != 'rust-graph' && inputs\.windows_ticket_probe_case != 'rust-graph-process-exit'\n\s+env:\n\s+PROBE_CASE: \$\{\{ inputs\.windows_ticket_probe_case \}\}\n\s+shell: pwsh\n\s+run: \.\/scripts\/run-windows-ticket-directory-flush-probe\.ps1 -ProbeCase \$env:PROBE_CASE/);
-  assert.match(windows, /Probe the Rust Windows Ticket writer as a standard user\n\s+if: inputs\.windows_ticket_probe_sha != '' && inputs\.windows_ticket_probe_case == 'rust-writer'\n\s+shell: pwsh\n\s+run: \.\/scripts\/run-windows-ticket-directory-flush-probe\.ps1 -ProbeCase rust-writer/);
-  assert.ok(windows.indexOf("Install Rust") < windows.indexOf("Probe the Rust Windows Ticket writer as a standard user"));
-  assert.ok(windows.indexOf("Probe the Rust Windows Ticket writer as a standard user") < windows.indexOf("Verify the Windows Ticket probe left the exact source clean"));
-  assert.match(windows, /Probe Rust Windows Ticket immutable publication as a standard user\n\s+if: inputs\.windows_ticket_probe_sha != '' && inputs\.windows_ticket_probe_case == 'rust-immutable'\n\s+shell: pwsh\n\s+run: \.\/scripts\/run-windows-ticket-directory-flush-probe\.ps1 -ProbeCase rust-immutable/);
-  assert.ok(windows.indexOf("Install Rust") < windows.indexOf("Probe Rust Windows Ticket immutable publication as a standard user"));
-  assert.ok(windows.indexOf("Probe Rust Windows Ticket immutable publication as a standard user") < windows.indexOf("Verify the Windows Ticket probe left the exact source clean"));
-  assert.match(windows, /Probe Rust Windows Ticket HEAD replacement as a standard user\n\s+if: inputs\.windows_ticket_probe_sha != '' && inputs\.windows_ticket_probe_case == 'rust-head'\n\s+shell: pwsh\n\s+run: \.\/scripts\/run-windows-ticket-directory-flush-probe\.ps1 -ProbeCase rust-head/);
-  assert.ok(windows.indexOf("Install Rust") < windows.indexOf("Probe Rust Windows Ticket HEAD replacement as a standard user"));
-  assert.ok(windows.indexOf("Probe Rust Windows Ticket HEAD replacement as a standard user") < windows.indexOf("Verify the Windows Ticket probe left the exact source clean"));
-  assert.match(windows, /Probe Rust Windows Ticket graph publication as a standard user\n\s+if: inputs\.windows_ticket_probe_sha != '' && inputs\.windows_ticket_probe_case == 'rust-graph'\n\s+shell: pwsh\n\s+run: \.\/scripts\/run-windows-ticket-directory-flush-probe\.ps1 -ProbeCase rust-graph/);
-  assert.ok(windows.indexOf("Install Rust") < windows.indexOf("Probe Rust Windows Ticket graph publication as a standard user"));
-  assert.ok(windows.indexOf("Probe Rust Windows Ticket graph publication as a standard user") < windows.indexOf("Verify the Windows Ticket probe left the exact source clean"));
-  assert.match(windows, /Probe Rust Windows Ticket graph reopen after writer exit\n\s+if: inputs\.windows_ticket_probe_sha != '' && inputs\.windows_ticket_probe_case == 'rust-graph-process-exit'\n\s+shell: pwsh\n\s+run: \.\/scripts\/run-windows-ticket-directory-flush-probe\.ps1 -ProbeCase rust-graph-process-exit/);
-  assert.ok(windows.indexOf("Install Rust") < windows.indexOf("Probe Rust Windows Ticket graph reopen after writer exit"));
-  assert.ok(windows.indexOf("Probe Rust Windows Ticket graph reopen after writer exit") < windows.indexOf("Verify the Windows Ticket probe left the exact source clean"));
-  assert.match(windows, /test "\$EXPECTED_PROBE_SHA" = "\$GITHUB_SHA"/);
-  assert.match(windows, /if: always\(\) && inputs\.windows_ticket_probe_sha != ''/);
-  const exactChecks = windows.match(/test "\$\(git rev-parse HEAD\)" = "\$EXPECTED_PROBE_SHA"\n\s+source_status=\$\(git status --porcelain --untracked-files=all\)\n\s+test -z "\$source_status"/g);
-  assert.equal(exactChecks?.length, 2);
-});
-
-test("frontend source acceptance retains the exact-head build and focused frontend tests", () => {
-  assert.doesNotMatch(frontend.split("\njobs:\n")[0], /pull_request:|push:/);
-  assert.doesNotMatch(frontend, /branches: \[dev\]|paths:/);
-  assert.match(frontend, /snapshot_sha:\n.*\n        required: true\n        type: string/);
-  for (const id of ["lint", "build", "test"]) {
-    const block = job(frontend, id);
-    assert.match(block, /ref: \$\{\{ github.event_name == 'pull_request' && github.event.pull_request.head.sha \|\| github.sha \}\}/);
-    assert.match(block, /test "\$EXPECTED_SNAPSHOT_SHA" = "\$GITHUB_SHA"/);
-    assert.match(block, /source_status="\$\(git status --porcelain --untracked-files=all\)"/);
-    assert.match(block, /test -z "\$source_status"/);
-    assert.doesNotMatch(block, /continue-on-error:/);
-  }
-  assert.ok(job(frontend, "build").includes("        run: cargo build --locked\n"));
-  for (const mode of ["--no-run", "--no-fail-fast"]) {
-    for (const target of [
-      "-p bamboo-agent --test frontend_packaging",
-      "-p bamboo-server --test frontend_build_contract",
-      "-p bamboo-server --lib services::frontend_package::tests",
-    ]) assert.ok(job(frontend, "test").includes(`          cargo test --locked ${mode} ${target}\n`));
-  }
-  assert.doesNotMatch(job(frontend, "test"), /^\s*cargo test --locked --(?:no-run|no-fail-fast)\s*$/m);
-  assert.match(job(frontend, "lint"), /cargo clippy --all-features --/);
-});
-
-test("source guards propagate Git inspection errors and reject dirty or mismatched sources", (t) => {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "bamboo-ci-source-"));
-  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
-  const repo = path.join(directory, "repo"); const bin = path.join(directory, "bin");
-  fs.mkdirSync(repo); fs.mkdirSync(bin); fs.writeFileSync(path.join(repo, "Cargo.lock"), "# fixture\n");
-  const git = (...args) => {
-    const result = spawnSync("git", args, { cwd: repo, encoding: "utf8" });
-    assert.equal(result.status, 0, result.stderr); return result.stdout.trim();
-  };
-  const realGit = spawnSync("which", ["git"], { encoding: "utf8" }).stdout.trim();
-  git("init", "-q"); git("add", ".");
-  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture");
-  const sha = git("rev-parse", "HEAD");
-  const tree = git("rev-parse", "HEAD^{tree}");
-  fs.writeFileSync(path.join(bin, "git"), '#!/bin/bash\nif [[ "$1" == status && "$FAIL_STATUS" == 1 ]]; then echo "fatal: inspection failed" >&2; exit 23; fi\nexec "$REAL_GIT" "$@"\n', { mode: 0o755 });
-  const guards = [];
-  for (const source of [job(frontend, "lint"), job(frontend, "build"), job(frontend, "test")]) {
-    for (const step of source.split(/(?=^      - )/m)) {
-      if (step.includes("source_status=")) guards.push(script(step));
-    }
-  }
-  assert.equal(guards.length, 5);
-  for (const shell of guards) {
-    const run = (overrides = {}) => spawnSync("bash", ["-c", shell], { cwd: repo, encoding: "utf8", env: { ...process.env,
-      PATH: `${bin}${path.delimiter}${process.env.PATH}`, REAL_GIT: realGit, FAIL_STATUS: "0",
-      GITHUB_SHA: sha, EXPECTED_SHA: sha, EXPECTED_TREE: tree,
-      BUILD_SOURCE_SHA: sha, BUILD_SOURCE_TREE: tree, GITHUB_OUTPUT: path.join(directory, "outputs"),
-      GITHUB_EVENT_NAME: "workflow_dispatch", EXPECTED_SNAPSHOT_SHA: sha, ...overrides } });
-    assert.equal(run().status, 0);
-    assert.notEqual(run({ FAIL_STATUS: "1" }).status, 0, "Git status failure must not be clean success");
-    assert.notEqual(run({ GITHUB_SHA: "b".repeat(40), EXPECTED_SHA: "b".repeat(40) }).status, 0);
-    fs.writeFileSync(path.join(repo, "untracked"), "dirty\n"); assert.notEqual(run().status, 0); fs.unlinkSync(path.join(repo, "untracked"));
-    fs.writeFileSync(path.join(repo, "Cargo.lock"), "# changed\n"); assert.notEqual(run().status, 0);
-    git("add", "Cargo.lock"); assert.notEqual(run().status, 0); git("reset", "--hard", sha);
-  }
+test("Windows Ticket and Project cases run in the existing native Windows CI job", () => {
+  const native = job(ci, "native-feature-tests");
+  assert.match(native, /os: \[windows-2025, macos-latest\]/);
+  assert.match(native, /name: Require the committed native inputs\n[\s\S]*test "\$\(git rev-parse HEAD\)" = "\$GITHUB_SHA"/);
+  assert.match(native, /name: Verify native CI source stayed clean\n        if: always\(\)/);
+  assert.match(native, /run: cargo test --locked -p bamboo-tickets --lib workspace_files::physical::tests::unsupported_platform_file_operations_fail_closed_without_mutation -- --exact/);
+  assert.match(native, /test "\$RUNNER_ARCH" = X64/);
+  assert.match(native, /host: x86_64-pc-windows-msvc/);
+  assert.match(native, /cargo test --locked -p bamboo-projects --lib read_only::windows::tests::/);
+  assert.match(native, /grep -Fxc "test read_only::windows::tests::\$name \.\.\. ok"/);
+  const choices = [
+    "none", "directory-flush", "writer-lock", "publication", "publication-process-exit",
+    "scope-identity", "rust-writer", "rust-immutable", "rust-head", "rust-graph", "rust-graph-process-exit",
+  ];
+  const input = ci.split("      windows_ticket_probe:\n")[1].split("\n  pull_request:")[0];
+  assert.match(input, /type: choice\n        default: none/);
+  assert.deepEqual([...input.matchAll(/^          - ([\w-]+)$/gm)].map(match => match[1]), choices);
+  assert.match(native, /if: runner\.os == 'Windows' && inputs\.windows_ticket_probe != 'none'/);
+  assert.match(native, /run: \.\/scripts\/run-windows-ticket-directory-flush-probe\.ps1 -ProbeCase \$env:PROBE_CASE/);
+  assert.doesNotMatch(job(ci, "native-budget"), /windows_ticket_probe|read_only::windows/);
 });
 
 const pythonBody = (body, delimiter) => body.split(`<<'${delimiter}'\n`)[1].split(`\n${delimiter}`)[0];
