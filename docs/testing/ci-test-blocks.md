@@ -28,12 +28,18 @@ Each case uses its own data and provider. Real lease waits overlap with
 independent cases in the same harness. The recovery and dispatch fixtures
 bound each Host to two HTTP workers so cases can share the runner. The Ticket fixture's startup-log
 regression runs once in `ticket_runtime`. This harness reuses the same
-fixture for nine synthetic Ticket modules and runs on `agent-tests-0`.
+fixture for nine synthetic Ticket modules and runs on `agent-tests-2`.
 
 Each additive owner shares a shard with its relevant default catalog; serial
 selections and the SSH fixture stay with their package. Dependencies may be compiled in more than one isolated runner; the
 workflow does not run a separate workspace build or repeat a test selection.
 Root and docs Markdown-only PRs run Quick Checks without product compilation.
+
+The browser shard also owns the Server additive context and lists the full
+default Server library catalog from its compiled binary. The Settings shard
+runs the server Child tool cases alongside its own cases. Cargo evidence
+records elapsed milliseconds for each command so later adjustments can
+distinguish compilation from test execution.
 
 The default infrastructure context must compile and execute the telemetry
 feature-unavailable regression. Tickets retain the direct production publication
@@ -69,10 +75,8 @@ Ordinary cases in existing ungated targets join default execution automatically.
 
 Supervisor role/current-user cases remain ordinary tests in their existing
 Domain, Engine, Server, Storage, Tickets and server-tools Cargo targets. They
-join that default catalog without another automatic Linux producer. The retained
-`supervisor-role-acceptance.yml` is a manual API-only diagnostic bound to the
-exact dispatch SHA; it does not supply feature admission. Original feature-head
-receipts, including `447a1e13`, retain their original source and configuration.
+join that default catalog. Original feature-head receipts, including
+`447a1e13`, retain their original source and configuration.
 
 The original serial storage selectors retain --test-threads=1, including their
 matching session-merge regression. The Cargo invocation excludes those qualified
@@ -115,9 +119,11 @@ suite fits; a tiny executor fixture or cache hit does not prove capacity.
 
 Cargo cache writes prioritize the longer merge-gate jobs. The Ticket, Server
 settings, packages-0, Windows ARM64 and MSRV jobs save dependency outputs. The
-Linux Shell shard can save its separate Ubuntu 22.04 cache when selected. The
-other jobs can restore compatible dependencies. Cargo still compiles and
-validates workspace crates from the exact event source.
+Linux Shell shard saves a separate Ubuntu 22.04 cache when selected. The
+selected Observer tests save their API-only test dependencies, and Planner
+lint saves dependencies for the shared Planner and Observer API-only lint
+checks. Cargo compiles and validates workspace crates from the exact event
+source.
 
 Same-repository feature PRs can warm these caches for their own retries.
 To seed shared caches for later PRs, dispatch CI on the current exact `dev`
@@ -135,7 +141,8 @@ ordinary Linux PR Cargo-test producers, including tests hidden behind supported
 repository wrappers. Native OS, containment boundaries, explicit manual
 diagnostics and pinned legacy routes retain named scoped exceptions.
 
-Mac/Windows TLS and recorder diagnostics run only on manual dispatch.
+Manual CI with native diagnostics enabled runs macOS and Windows TLS and
+recorder diagnostics, plus the 41-case Windows Actor acceptance.
 The macOS TLS guard deliberately uses a dev profile for compact-unwind checks.
 Native consolidation needs one owner/target per OS and compatible configuration;
 this slice does not establish ecosystem-wide zero duplicate compilation.

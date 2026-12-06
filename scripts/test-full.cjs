@@ -36,14 +36,14 @@ const SERVER_SKILL_TESTS = 'skill_runtime::tests::';
 
 function serverSelections(target) {
   const names = ['server-skills', ...SERVER_LIB_SHARDS];
-  const filters = [SERVER_SKILL_TESTS, ...SERVER_FILTERS];
+  const filters = [[SERVER_SKILL_TESTS], ...SERVER_FILTERS];
   return names.map((name, index) => ({
     name,
     target,
     args: [
       ...[...SERVER_ISOLATED_CASES, NOVA_INSTALLER_TESTS].flatMap(filter => ['--skip', filter]),
-      ...filters.slice(0, index).flatMap(filter => ['--skip', filter]),
-      ...filters.slice(index, index + 1),
+      ...filters.slice(0, index).flat().flatMap(filter => ['--skip', filter]),
+      ...filters[index],
     ],
   }));
 }

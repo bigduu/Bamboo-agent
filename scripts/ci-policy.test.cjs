@@ -11,11 +11,6 @@ const historical = require("./tests/main-authority-bootstrap-fixture.cjs").legac
 const legacyTest = (name, fn) => test(`historical: ${name}`, t => fn(t, historical.ci, id => job(id, historical.ci), historical.contributingRelease))
 
 const workflow = readFileSync(".github/workflows/ci.yml", "utf8")
-const cacheCleanupWorkflow = readFileSync(
-  ".github/workflows/pr-cache-cleanup.yml",
-  "utf8",
-)
-const codeqlWorkflow = readFileSync(".github/workflows/codeql.yml", "utf8")
 const contributing = readFileSync("CONTRIBUTING.md", "utf8")
 const frozenCacheWriteHeader = [
   "  BAMBOO_RELEASE_CACHE_WRITE_ALLOWED: >-",
@@ -67,9 +62,8 @@ function assertCargoFailureCollection(source) {
 }
 
 legacyTest("runtime Cargo gates collect failures without masking their nonzero exit", (_, workflow, job, contributing) => {
-  const frontend = readFileSync(".github/workflows/frontend-acceptance.yml", "utf8")
   const macHelper = readFileSync("scripts/run-macos-server-lib-tests.sh", "utf8")
-  for (const source of [workflow, frontend, macHelper]) {
+  for (const source of [workflow, macHelper]) {
     assertCargoFailureCollection(source)
     for (const match of source.matchAll(/cargo test --locked[^\n]*/gu)) {
       if (match[0].includes("--no-run")) continue
@@ -316,8 +310,8 @@ test("feature shards bound debug artifacts and record capacity without changing 
   assert.match(feature, /^    timeout-minutes: 90$/mu)
   for (const profile of ["DEV", "TEST"]) {
     const setting = `CARGO_PROFILE_${profile}_DEBUG: "0"`
-    for (const owner of [feature, job("arm64-feature")]) assert.ok(owner.includes(setting))
-    assert.equal(workflow.split(setting).length - 1, 2, "debug overrides belong to feature test jobs")
+    for (const owner of [feature, job("arm64-feature"), job("observer-e2e")]) assert.ok(owner.includes(setting))
+    assert.equal(workflow.split(setting).length - 1, 3, "debug overrides belong to feature test jobs")
   }
   assert.match(workflow, /^  CARGO_INCREMENTAL: "0"$/mu)
   assert.match(feature, /rustc -vV\n            cargo -V/u)
@@ -357,10 +351,10 @@ test("serial Root birth selectors reuse canonical storage compilation and preser
   assert.deepEqual([...source.matchAll(/async fn (root_birth_[a-z_]+)\(/gu)].map(match => match[1]).sort(), [...ROOT_BIRTH_CASES].sort())
   const args = cargoArguments({ name: "bamboo-storage" })
   assert.deepEqual(args.slice(args.indexOf("--") + 1), SERIAL_STORAGE_SELECTORS.flatMap(prefix => ["--skip", prefix]))
-  const lint = readFileSync(".github/workflows/root-birth-acceptance.yml", "utf8")
+  const lint = ciStep(job("targeted-tests"), "Check affected production library under the original strict policy")
   assert.doesNotMatch(lint, /cargo test/u)
   assert.match(lint, /cargo clippy --locked --all-features --lib -p bamboo-storage -- -D warnings/u)
-  assert.match(lint, /test "\$actual" = "\$EXPECTED_SOURCE"/u)
+  assert.ok(lint.includes("if: matrix.check == 'root-birth-lint'"))
 })
 
 const OBSERVER_FAULT_HOST_CASES = [
@@ -371,145 +365,58 @@ const OBSERVER_FAULT_HOST_CASES = [
   "fault_delivery_failure_is_bounded_durable_and_preserves_original_payload",
 ]
 
-function assertSubscriptionException(source) {
-  // Keep the complete original joint recipe as an explicit manual diagnostic.
-  // Only its entrypoint/source binding and the separate Clippy owner changed.
-  // This remains API-only feature-head evidence, never canonical-M admission.
-  const extension = "          faults = {\n" + OBSERVER_FAULT_HOST_CASES
-    .map(name => `              '${name}',\n`).join("") +
-    "          }\n          expected |= {f'app_state::observer_subscriptions::tests::fault::{name}' for name in faults}\n"
-  assert.ok(source.includes(extension), "Require all five exact fault cases")
-  const original = source
-    .replace("      - 'crates/app/bamboo-server/src/app_state/observer_fault_tests.rs'\n", "")
-    .replace(extension, "")
-    .replace("print('Six canonical windows, exact legacy serde, five fail-closed Inbox regressions, seven subscription and five fault Host fixtures passed')",
-      "print('Six canonical windows, exact legacy serde, five fail-closed Inbox regressions and all seven actual subscription Host fixtures passed')")
-  assert.equal(createHash("sha256").update(original).digest("hex"), "5a9ec1ee32d1e0faaee714a21bba5e64775b6a2bc61bc0ea90c88f29f6823431")
-  assert.equal(createHash("sha256").update(source).digest("hex"), "4ba96e60f4fb4b2a28aa1614e385a76f90f1c9d648d4a17a5a78166e72b4a0e5")
-  assert.match(source, /on:\n  workflow_dispatch:\n/u)
-  assert.doesNotMatch(source.split("\npermissions:")[0], /pull_request:|push:/u)
-  assert.match(source, /runs-on: ubuntu-latest/u)
-  assert.match(source, /BAMBOO_FRONTEND_BUILD_MODE: api-only/u)
-  assert.match(source, /EXPECTED_SOURCE_SHA: \$\{\{ github\.sha \}\}/u)
-  assert.match(source, /ref: \$\{\{ github\.sha \}\}/u)
-  assert.match(source, /test "\$actual" = "\$EXPECTED_SOURCE_SHA"/u)
-  assert.match(source, /cargo test --locked -p bamboo-domain -p bamboo-engine -p bamboo-server --lib --/u)
-  assert.match(source, /--test-threads=1 --color=never/u)
-  assert.doesNotMatch(source, /cargo clippy/u)
-}
-
 const OBSERVER_SHARED_SERDE_CASE = "session::supervisor_management::tests::supervisor_management_public_serde_is_legacy_compatible_and_children_drop_state"
-function observerRecipe(source, name) {
+function ciStep(source, name) {
   const marker = `      - name: ${name}\n`, start = source.indexOf(marker)
-  assert.notEqual(start, -1, `Missing Observer recipe ${name}`)
+  assert.notEqual(start, -1, `Missing CI step ${name}`)
   const end = source.indexOf("\n      - ", start + marker.length)
   return source.slice(start, end === -1 ? undefined : end).trimEnd()
 }
-function assertObserverRuntimeOwner(definitions) {
-  const combined = definitions["trusted-observer.yml"], manual = definitions["observer-subscriptions.yml"]
-  assertLinuxTestOwnership({ "trusted-observer.yml": combined, "observer-subscriptions.yml": manual })
-  const paths = source => [...source.split("\npermissions:")[0].matchAll(/^      - '([^']+)'$/gmu)].map(row => row[1]).sort()
-  assert.deepEqual(paths(combined), paths(definitions["observer-api-lint.yml"]).filter(file => file !== ".github/workflows/observer-api-lint.yml"))
-  assert.match(combined, /pull_request:\n    branches: \[dev\]/u)
-  assert.doesNotMatch(manual.split("\npermissions:")[0], /pull_request:|push:/u)
-  assert.match(combined, /timeout-minutes: 180/u)
-  const firstName = "Run real management, proof, lock-order and native Host cases"
-  const secondName = "Run exact canonical state and seven real subscription Host cases"
-  assert.ok(combined.indexOf(firstName) < combined.indexOf(secondName))
-  const first = observerRecipe(combined, firstName), second = observerRecipe(combined, secondName)
-  assert.match(first, /timeout-minutes: 90/u)
-  assert.ok(first.includes(`assert '${OBSERVER_SHARED_SERDE_CASE}' in results['domain']`), "The first joint recipe must prove the shared case passed")
-  const expected = observerRecipe(manual, secondName)
-    .replace(`name: ${secondName}\n`, `name: ${secondName}\n        if: success()\n        timeout-minutes: 90\n`)
-    .replace('            --test-threads=1 --color=never \\\n', `            --skip ${OBSERVER_SHARED_SERDE_CASE} \\\n            --test-threads=1 --color=never \\\n`)
-    .replace(`assert results['domain'] - window == {'${OBSERVER_SHARED_SERDE_CASE}'}`, "assert results['domain'] == window, 'Shared serde case already passed in the first joint recipe'")
-    .replace("assert len(window) == 6", "assert len(window) == 7")
-    .replace("'subscription_unavailable_observer_retries_are_bounded_without_borrowing_authority',\n          }",
-      "'subscription_unavailable_observer_retries_are_bounded_without_borrowing_authority',\n              'historical_pending_requires_supervisor_receipt_before_observer_cursor',\n          }")
-    .replace("Six canonical windows, exact legacy serde,", "Seven canonical windows, shared serde already covered,")
-    .replace("regressions, seven subscription", "regressions, eight subscription")
-  assert.equal(second, expected, "Preserve the complete original joint recipe, skipping only the already-passed serde case")
-  assert.equal((combined.match(/--skip /gu) ?? []).length, 1)
-  assert.match(second, /cargo test --locked -p bamboo-domain -p bamboo-engine -p bamboo-server --lib --/u)
-  assert.equal((combined.match(/CARGO_TARGET_DIR:/gu) ?? []).length, 1)
+function assertObserverRuntime(source) {
+  const observer = job("observer-e2e", source)
+  assert.match(observer, /needs\.validation-source\.outputs\.observer_e2e == 'true'/u)
+  assert.match(observer, /CARGO_BUILD_JOBS: '2'/u)
+  assert.match(observer, /BAMBOO_FRONTEND_BUILD_MODE: api-only/u)
+  assert.match(observer, /ref: \$\{\{ github\.sha \}\}/u)
+  assert.match(observer, /test "\$actual" = "\$EXPECTED_SOURCE_SHA"/u)
+  assert.match(observer, /timeout-minutes: 180/u)
+  assert.doesNotMatch(observer, /cargo clippy/u)
+  const management = ciStep(observer, "Run real management, proof, lock-order and native Host cases")
+  const subscriptions = ciStep(observer, "Run exact canonical state and seven real subscription Host cases")
+  assert.ok(observer.indexOf(management) < observer.indexOf(subscriptions))
+  assert.ok(management.includes("assert '" + OBSERVER_SHARED_SERDE_CASE + "' in results['domain']"))
+  assert.ok(subscriptions.includes("--skip " + OBSERVER_SHARED_SERDE_CASE))
+  assert.equal((observer.match(/--skip /gu) ?? []).length, 1)
+  for (const name of OBSERVER_FAULT_HOST_CASES) assert.ok(subscriptions.includes(name), name)
+  assert.equal(createHash("sha256").update(management).digest("hex"), "f79637bf017c4769de15b7f1b762a84d7a38da0426571c6b5e7592b59738529c")
+  assert.equal(createHash("sha256").update(subscriptions).digest("hex"), "7360ed2aed7d7417decd7e75e2029df258b130a7ae6a560d632cebcebe675fa5")
 }
 
-test("one automatic Observer job preserves both joint graphs and executes shared serde once", () => {
-  const definitions = Object.fromEntries(readdirSync(".github/workflows").filter(file => /\.ya?ml$/u.test(file))
-    .map(file => [file, readFileSync(path.join(".github/workflows", file), "utf8")]))
-  assertObserverRuntimeOwner(definitions)
-  const name = "trusted-observer.yml", source = definitions[name]
-  for (const [before, after] of [[`--skip ${OBSERVER_SHARED_SERDE_CASE}`, "--skip supervisor_management"],
-    [`--skip ${OBSERVER_SHARED_SERDE_CASE}`, ""], ["        if: success()", "        if: always()"],
+test("CI runs both original Observer configurations and executes shared serde once", () => {
+  assertObserverRuntime(workflow)
+  const step = ciStep(job("observer-e2e"), "Run exact canonical state and seven real subscription Host cases")
+  for (const [before, after] of [
+    ["--skip " + OBSERVER_SHARED_SERDE_CASE, "--skip supervisor_management"],
+    ["        if: success()", "        if: always()"],
     ["-p bamboo-domain -p bamboo-engine -p bamboo-server --lib", "-p bamboo-engine -p bamboo-server --lib"],
-    ["Shared serde case already passed in the first joint recipe", "ignored duplicate"],
-    ["assert len(window) == 7", "assert len(window) >= 0"]]) {
-    assert.ok(source.includes(before), before)
-    assert.throws(() => assertObserverRuntimeOwner({ ...definitions, [name]: source.replace(before, after) }))
+    ["assert len(window) == 7", "assert len(window) >= 0"],
+  ]) {
+    assert.ok(step.includes(before), before)
+    assert.throws(() => assertObserverRuntime(workflow.replace(step, step.replace(before, after))))
   }
-  assert.throws(() => assertObserverRuntimeOwner({ ...definitions, "observer-subscriptions.yml": definitions["observer-subscriptions.yml"]
-    .replace("  workflow_dispatch:", "  pull_request:\n    branches: [dev]") }))
 })
 
-function assertObserverLintOwner(definitions) {
-  const filename = "observer-api-lint.yml", owner = definitions[filename]
-  assert.equal(typeof owner, "string", "Require the single shared Observer lint owner")
-  const paths = source => (source.split("\npermissions:\n")[0].match(/^      - .+$/gmu) ?? []).map(line => {
-    assert.match(line, /^      - '[^']+'$/u)
-    return line.slice(9, -1)
-  })
-  const originals = ["trusted-observer.yml", "observer-subscriptions.yml"]
-  const expected = [...new Set([...originals.flatMap(file => paths(definitions[file])), `.github/workflows/${filename}`])].sort()
-  assert.deepEqual(paths(owner).sort(), expected, "Preserve the complete union of both runtime path filters")
-  const trigger = owner.split("\non:\n")[1].split("\npermissions:\n")[0]
-  assert.deepEqual(trigger.match(/^  \S.*$/gmu), ["  pull_request:"])
-  assert.match(trigger, /^    branches: \[dev\]$/mu)
-  assert.deepEqual([...owner.split("\njobs:\n")[1].matchAll(/^  ([a-z-]+):$/gmu)].map(row => row[1]), ["lint"])
-  assert.match(owner, /runs-on: ubuntu-latest/u)
-  assert.match(owner, /uses: dtolnay\/rust-toolchain@stable\n        with:\n          components: clippy/u)
-  for (const line of ["CARGO_BUILD_JOBS: '1'", "CARGO_INCREMENTAL: '0'", "RUST_MIN_STACK: '8388608'",
-    "BAMBOO_FRONTEND_BUILD_MODE: api-only", "EXPECTED_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}",
-    "ref: ${{ github.event.pull_request.head.sha }}", "save-if: false"]) assert.ok(owner.includes(line), line)
-  assert.equal((owner.match(/test "\$actual" = "\$EXPECTED_SOURCE_SHA"/gu) ?? []).length, 2)
-  assert.equal((owner.match(/test -z "\$status"/gu) ?? []).length, 2)
-  assert.match(owner, /name: Verify exact source stayed clean\n        if: always\(\)/u)
-  assert.doesNotMatch(owner, /continue-on-error|CARGO_PROFILE_|RUSTFLAGS|cargo test|npm |secrets\./u)
-  const normalized = owner.replace(/\\\r?\n[ \t]*/gu, " ").replace(/[ \t]+/gu, " ")
-  const policy = normalized.match(/policy=\(([\s\S]*?)\)/u)?.[1].trim().split(/\s+/u)
-  assert.deepEqual(policy, ["-D", "warnings", "-A", "deprecated", "-A", "clippy::module_inception", "-A", "clippy::incompatible_msrv",
-    "-A", "clippy::needless_borrows_for_generic_args", "-A", "clippy::too-many-arguments", "-A", "clippy::while-let-loop",
-    "-A", "clippy::type_complexity", "-A", "dead-code"])
-  assert.match(normalized, /cargo clippy --locked --all-features --lib -p bamboo-domain -p bamboo-storage -p bamboo-engine -p bamboo-server-tools -p bamboo-server -- "\$\{policy\[@\]\}"/u)
-  assert.doesNotMatch(normalized, /cargo clippy[^\n]*(?:--workspace|--tests|--bins)/u)
-  const packages = ["bamboo-domain", "bamboo-engine", "bamboo-server", "bamboo-server-tools", "bamboo-storage"]
-  const owners = Object.entries(definitions).flatMap(([file, source]) => {
-    if (!source.includes("BAMBOO_FRONTEND_BUILD_MODE: api-only")) return []
-    return [...source.replace(/\\\r?\n[ \t]*/gu, " ").matchAll(/cargo clippy[^\n]+/gu)].filter(([command]) =>
-      JSON.stringify([...command.matchAll(/(?:^| )-p ([a-z-]+)/gu)].map(row => row[1]).sort()) === JSON.stringify(packages)).map(() => file)
-  })
-  assert.deepEqual(owners, [filename], "The identical five-library API-only analysis must execute once")
-  for (const file of originals) assert.doesNotMatch(definitions[file], /cargo clippy/u)
-}
-
-test("Observer API-only Clippy has one owner for the union of both runtime paths", () => {
-  const definitions = Object.fromEntries(readdirSync(".github/workflows").filter(file => /\.ya?ml$/u.test(file))
-    .map(file => [file, readFileSync(path.join(".github/workflows", file), "utf8")]))
-  assertObserverLintOwner(definitions)
-  const name = "observer-api-lint.yml", owner = definitions[name]
-  for (const [before, after] of [["BAMBOO_FRONTEND_BUILD_MODE: api-only", "BAMBOO_FRONTEND_BUILD_MODE: embedded"],
-    ["ref: ${{ github.event.pull_request.head.sha }}", "ref: ${{ github.sha }}"],
-    ["branches: [dev]", "branches: [main]"], ["--all-features", "--no-default-features"],
-    ["-p bamboo-server-tools ", ""], ["-D warnings", "-A warnings"], ['test -z "$status"', "true"],
-    ["save-if: false", "save-if: true"], ["  pull_request:", '  "push":\n  pull_request:']]) {
-    assert.ok(owner.includes(before), before)
-    assert.throws(() => assertObserverLintOwner({ ...definitions, [name]: owner.replace(before, after) }))
-  }
-  for (const file of ["crates/core/bamboo-domain/src/session/supervisor_management.rs",
-    "crates/infra/bamboo-storage/src/v2/child_wait_control_plane.rs", "crates/app/bamboo-server/src/app_state/builder.rs"]) {
-    assert.throws(() => assertObserverLintOwner({ ...definitions, [name]: owner.replace(`      - '${file}'\n`, "") }))
-  }
-  assert.throws(() => assertObserverLintOwner({ ...definitions, [name]: undefined }))
-  assert.throws(() => assertObserverLintOwner({ ...definitions, "extra-api-lint.yml": owner }))
+test("CI owns the scoped Observer API-only Clippy check once", () => {
+  const tests = job("targeted-tests")
+  const lint = ciStep(tests, "Run the shared five-library API-only Clippy policy")
+  assert.match(tests, /CARGO_BUILD_JOBS:.*\(matrix\.check == 'planner-lint' \|\| matrix\.check == 'observer-lint'\) && '2' \|\| '1'/u)
+  assert.match(tests, /BAMBOO_FRONTEND_BUILD_MODE:.*matrix\.check == 'observer-lint'.*'api-only'/u)
+  assert.match(tests, /ref: \$\{\{ github\.sha \}\}/u)
+  assert.match(tests, /shared-key:.*'observer-lint'\) && 'bamboo-ci-api-only-check'/u)
+  assert.match(lint, /if: matrix\.check == 'observer-lint'/u)
+  assert.match(lint, /cargo clippy --locked --all-features --lib -p bamboo-domain -p bamboo-storage \\\n\s+-p bamboo-engine -p bamboo-server-tools -p bamboo-server/u)
+  assert.match(lint, /policy=\(-D warnings/u)
+  assert.equal(workflow.split("Run the shared five-library API-only Clippy policy").length, 2)
 })
 
 function assertLinuxTestOwnership(definitions) {
@@ -519,6 +426,9 @@ function assertLinuxTestOwnership(definitions) {
       "feature-shards": "Canonical test shards and the change-scoped x86_64 shell sandbox case",
       "arm64-feature": "Native embedded frontend and the change-scoped Linux ARM64 shell sandbox case",
       "quick-checks": "Small synthetic workflow/controller policy fixtures",
+      "targeted-tests": "Scoped source, lint and synthetic release isolation checks",
+      "observer-e2e": "Both joint API-only Observer contexts",
+      "native-budget": "Manually selected API-only Native Work budget checks",
       test: "Pinned legacy release policy fixtures; feature mode is admission only",
       "test-crates": "Pinned legacy release Unit acceptance until source cutover",
       "e2e-crates": "Pinned legacy release E2E acceptance until source cutover",
@@ -526,21 +436,8 @@ function assertLinuxTestOwnership(definitions) {
       build: "Pinned legacy release native-platform tests until source cutover",
       "tool-event-recorder-e2e": "Pinned legacy recorder coverage; feature runs in its owned native matrix",
     },
-    "frontend-acceptance.yml": {
-      build: "Pinned legacy original-release-head build and policy fixtures",
-      test: "Pinned legacy original-release-head consumer contract",
-    },
-    "release-cargo-isolation.yml": { isolation: "Synthetic credential/ENOSPC containment boundary" },
-    "trusted-observer.yml": { observer: "Accepted API-only/F multi-package Observer configuration; not M evidence" },
-    "observer-subscriptions.yml": { observer: "Inherited 6cfe API-only/F subscription joint graph; temporary exact configuration, not M evidence" },
-    "ticket-platform-adapter.yml": { "native-budget": "Explicit manual snapshot diagnosis; normal PR job is Windows" },
   }
   for (const [file, source] of Object.entries(definitions)) {
-    if (file === "observer-subscriptions.yml") assertSubscriptionException(source)
-    if (file === "delegated-planner-acceptance.yml") {
-      // Keep the original API-only Clippy configurations for retained artifacts.
-      assert.equal(createHash("sha256").update(source).digest("hex"), "31a1022246889543ee3d2ac0b32c9de1d59d21a8705ec3c1494901eabe096689")
-    }
     if (!/^  pull_request:\s*$/mu.test(source)) continue
     const jobs = source.slice(source.indexOf("\njobs:\n") + 7)
       .split(/(?=^  [a-z][a-z0-9-]*:\n)/mu).filter(Boolean)
@@ -553,20 +450,6 @@ function assertLinuxTestOwnership(definitions) {
       if (!/\bcargo(?: \+[^\s]+)? test\b/u.test(code) &&
           !(/["']cargo["']/u.test(code) && /["']test["']/u.test(code))) continue
       assert.ok(registered[file]?.[id], `Ordinary Linux Rust tests must join the canonical feature executor: ${file}:${id}; consolidate targets or review an explicit scoped exception`)
-      if (file === "trusted-observer.yml") {
-        // Preserve this separately accepted F/config exactly; never relabel it as M.
-        assert.equal(createHash("sha256").update(source).digest("hex"), "aa6c09cd846756df8908d26b555a9131ccf05f0fe3c984fe9ca4771fa3c76de2")
-        assert.match(block, /BAMBOO_FRONTEND_BUILD_MODE: api-only/u)
-        assert.match(block, /EXPECTED_SOURCE_SHA: \$\{\{ github\.event\.pull_request\.head\.sha \}\}/u)
-        assert.match(block, /ref: \$\{\{ github\.event\.pull_request\.head\.sha \}\}/u)
-        assert.match(block, /test "\$actual" = "\$EXPECTED_SOURCE_SHA"/u)
-        assert.match(block, /cargo test --locked -p bamboo-domain -p bamboo-storage -p bamboo-server --lib --/u)
-        assert.doesNotMatch(block, /cargo clippy/u)
-      }
-      if (file === "ticket-platform-adapter.yml") {
-        assert.match(block, /^    if: github.event_name == 'workflow_dispatch' && inputs.snapshot_sha != ''$/mu)
-      }
-      if (file === "frontend-acceptance.yml") assert.match(source, /pull_request:\n    branches: \[main\]/u)
       if (file === "ci.yml" && ["test-crates", "e2e-crates", "test-ssh"].includes(id)) {
         assert.match(block, /^    if: needs.validation-source.outputs.full == 'true'$/mu)
       }
@@ -613,100 +496,11 @@ test("all agents share canonical feature tests instead of adding ordinary Linux 
   const definitions = Object.fromEntries(readdirSync(directory).filter(file => /\.ya?ml$/u.test(file))
     .map(file => [file, readFileSync(path.join(directory, file), "utf8")]))
   assertLinuxTestOwnership(definitions)
-  assertObserverLintOwner(definitions)
-  assertObserverRuntimeOwner(definitions)
-  for (const [before, after] of [["BAMBOO_FRONTEND_BUILD_MODE: api-only", "BAMBOO_FRONTEND_BUILD_MODE: embedded"],
-    ["ref: ${{ github.event.pull_request.head.sha }}", "ref: ${{ github.sha }}"],
-    ["-p bamboo-domain -p bamboo-storage -p bamboo-server --lib", "-p bamboo-server --lib"]]) {
-    assert.throws(() => assertLinuxTestOwnership({ ...definitions,
-      "trusted-observer.yml": definitions["trusted-observer.yml"].replace(before, after) }))
-  }
-  for (const [before, after] of [["BAMBOO_FRONTEND_BUILD_MODE: api-only", "BAMBOO_FRONTEND_BUILD_MODE: embedded"],
-    ["ref: ${{ github.event.pull_request.head.sha }}", "ref: ${{ github.sha }}"],
-    ["--test required_child_context_packet", "--lib"], ["--all-features", "--no-default-features"]]) {
-    assert.throws(() => assertLinuxTestOwnership({ ...definitions,
-      "delegated-planner-acceptance.yml": definitions["delegated-planner-acceptance.yml"].replace(before, after) }))
-  }
   const duplicate = "name: New delegated planner acceptance\non:\n  pull_request:\n    branches: [dev]\njobs:\n  planner:\n    runs-on: ubuntu-latest\n    steps:\n      - run: cargo test --locked -p bamboo-agent --test required_child_context_packet\n"
   assert.throws(() => assertLinuxTestOwnership({ ...definitions, "unregistered-planner-acceptance.yml": duplicate }), /must join the canonical feature executor/u)
   const unregistered = workflow + "\n  extra-linux-tests:\n    runs-on: ubuntu-latest\n    steps:\n      - run: cargo test --locked -p bamboo-server --lib\n"
   assert.throws(() => assertLinuxTestOwnership({ ...definitions, "ci.yml": unregistered }), /must join the canonical feature executor/u)
-  assert.throws(() => assertLinuxTestOwnership({ ...definitions, "ticket-platform-adapter.yml": definitions["ticket-platform-adapter.yml"]
-    .replace("  workflow_dispatch:\n", "  pull_request:\n    branches: [dev]\n  workflow_dispatch:\n")
-    .replace("if: github.event_name == 'workflow_dispatch' && inputs.snapshot_sha != ''", "if: github.event_name == 'pull_request'") }), /workflow_dispatch/u)
-})
 
-test("Supervisor API-only diagnostics are manual and bind the exact dispatch before checkout", () => {
-  const source = readFileSync(".github/workflows/supervisor-role-acceptance.yml", "utf8")
-  assert.match(source, /^  workflow_dispatch:$/mu)
-  assert.doesNotMatch(source, /^  (?:pull_request|push):/mu)
-  assert.match(source, /snapshot_sha:\n        description: .+\n        required: true\n        type: string/u)
-  assert.match(source, /EXPECTED_SOURCE_SHA: \$\{\{ inputs\.snapshot_sha \}\}/u)
-  assert.match(source, /DISPATCH_SOURCE_SHA: \$\{\{ github\.sha \}\}/u)
-  assert.match(source, /BAMBOO_FRONTEND_BUILD_MODE: api-only/u)
-  assert.match(source, /cancel-in-progress: false/u)
-  assert.doesNotMatch(source, /continue-on-error: true|\|\| true/u)
-  const marker = "      - name: Validate exact diagnostic source\n        run: |\n"
-  assert.ok(source.indexOf(marker) < source.indexOf("      - uses: actions/checkout@"))
-  const script = source.split(marker)[1].split("\n      - ")[0].split("\n")
-    .map(line => line.replace(/^          /u, "")).join("\n")
-  const sha = "a".repeat(40)
-  for (const [snapshot, dispatched, valid] of [[sha, sha, true], [sha, "b".repeat(40), false],
-    ["A".repeat(40), "A".repeat(40), false], ["a".repeat(39), "a".repeat(39), false],
-    ["", "", false], [sha + "\n", sha, false], ["$(exit 0)", sha, false]]) {
-    const result = spawnSync("bash", ["-c", script], { encoding: "utf8",
-      env: { PATH: process.env.PATH, EXPECTED_SOURCE_SHA: snapshot, DISPATCH_SOURCE_SHA: dispatched } })
-    assert.equal(result.status === 0, valid, "foreign/malformed diagnostic source must fail closed")
-  }
-  const ownerCase = "only_canonical_ticket_child_of_the_current_supervisor_avoids_orphan_wait"
-  const ownerBlock = source.split("run_nonempty work-owner")[1].split("run_nonempty engine")[0]
-  assert.ok(ownerBlock.includes(`ticket_runtime::tests::${ownerCase}`))
-  assert.ok(ownerBlock.includes("-- --exact --test-threads=1"))
-  assert.ok(source.includes(`--skip ${ownerCase}`), "the explicit case cannot run twice in the broad selector")
-  assert.equal((source.match(/test "\$\(git rev-parse HEAD\)" = "\$EXPECTED_SOURCE_SHA"/gu) || []).length, 2)
-})
-
-test("Original Epic API-only diagnostic binds its exact dispatch source", () => {
-  const source = readFileSync(".github/workflows/supervisor-epic-acceptance.yml", "utf8")
-  assert.match(source, /^  workflow_dispatch:$/mu)
-  assert.doesNotMatch(source, /^  (?:pull_request|push):/mu)
-  assert.match(source, /EXPECTED_SOURCE_SHA: \$\{\{ inputs\.snapshot_sha \}\}/u)
-  assert.match(source, /DISPATCH_SOURCE_SHA: \$\{\{ github\.sha \}\}/u)
-  assert.match(source, /ref: \$\{\{ inputs\.snapshot_sha \}\}/u)
-  assert.match(source, /cancel-in-progress: false/u)
-  const marker = "      - name: Require a fixed diagnostic source\n"
-  assert.ok(source.indexOf(marker) < source.indexOf("      - uses: actions/checkout@"))
-  const block = source.split(marker)[1].split("\n      - ")[0]
-  const script = block.split("        run: |\n")[1].replace(/^          /gmu, "")
-  const sha = "a".repeat(40)
-  for (const [snapshot, dispatched, valid] of [[sha, sha, true], [sha, "b".repeat(40), false],
-    ["b".repeat(40), "b".repeat(40), true], ["A".repeat(40), "A".repeat(40), false],
-    ["a".repeat(39), sha, false], ["", "", false], [sha + "\n", sha, false], ["$(exit 0)", sha, false]]) {
-    const result = spawnSync("bash", ["-c", script], { encoding: "utf8",
-      env: { PATH: process.env.PATH, EXPECTED_SOURCE_SHA: snapshot, DISPATCH_SOURCE_SHA: dispatched } })
-    assert.equal(result.status === 0, valid, "foreign/malformed diagnostic source must fail closed")
-  }
-})
-
-test("manual subscription diagnostic retains the original API-only joint recipe", () => {
-  const source = readFileSync(".github/workflows/observer-subscriptions.yml", "utf8")
-  assertLinuxTestOwnership({ "observer-subscriptions.yml": source })
-  for (const [before, after] of [["BAMBOO_FRONTEND_BUILD_MODE: api-only", "BAMBOO_FRONTEND_BUILD_MODE: embedded"],
-    ["ref: ${{ github.sha }}", "ref: dev"],
-    ["EXPECTED_SOURCE_SHA: ${{ github.sha }}", "EXPECTED_SOURCE_SHA: dev"],
-    ["ubuntu-latest", "windows-latest"], ["  workflow_dispatch:", "  pull_request:\n    branches: [dev]"],
-    ["-p bamboo-domain -p bamboo-engine -p bamboo-server --lib", "-p bamboo-server --lib"],
-    ["observer_subscription session::supervisor_management::tests::", "observer_subscription"],
-    ["--test-threads=1", "--test-threads=2"],
-    ["assert len(window) == 6", "assert len(window) >= 0"]]) {
-    assert.ok(source.includes(before), before)
-    assert.throws(() => assertLinuxTestOwnership({ "observer-subscriptions.yml": source.replace(before, after) }))
-  }
-  for (const name of OBSERVER_FAULT_HOST_CASES) {
-    assert.ok(source.includes(name), name)
-    assert.throws(() => assertLinuxTestOwnership({ "observer-subscriptions.yml": source.replace(name, name + "_unowned") }))
-  }
-  assert.throws(() => assertLinuxTestOwnership({ "unregistered-subscriptions.yml": source.replace("  workflow_dispatch:", "  pull_request:\n    branches: [dev]") }), /must join the canonical feature executor/u)
 })
 
 function serverCommand(id) {
@@ -908,18 +702,6 @@ legacyTest("ordinary PR caches remain reusable and frozen validation restores wi
   }
   assert.match(job("build"), /save-if: .*github\.base_ref == 'main'/u)
   assert.doesNotMatch(workflow, /cache-on-failure: true/u)
-
-  assert.match(cacheCleanupWorkflow, /pull_request:\n    branches: \[ dev, main \]\n    types: \[ closed \]/u)
-  assert.match(
-    cacheCleanupWorkflow,
-    /if: github\.event\.pull_request\.head\.repo\.full_name == github\.repository/u,
-  )
-  assert.match(cacheCleanupWorkflow, /permissions:\n      actions: write/u)
-  assert.match(
-    cacheCleanupWorkflow,
-    /gh cache delete --all --ref "refs\/pull\/\$\{PR_NUMBER\}\/merge" --succeed-on-no-caches/u,
-  )
-  assert.doesNotMatch(cacheCleanupWorkflow, /actions\/checkout|pull_request_target/u)
 })
 
 legacyTest("legacy release jobs retain explicit full-validation selection", (_, workflow, job, contributing) => {
@@ -949,12 +731,18 @@ legacyTest("main promotion and manual native platform test policy stays intact",
   assert.match(build, /os: \[ubuntu-latest, macos-latest, windows-latest\]/u)
 })
 
-test("CodeQL stays on feature and manual paths without compiling Rust", () => {
-  assert.match(codeqlWorkflow, /workflow_dispatch:\n/u)
-  assert.match(codeqlWorkflow, /pull_request:\n\s+branches: \[ dev \]/u)
-  assert.doesNotMatch(codeqlWorkflow, /push:|branches: \[[^\]]*main/u)
-  assert.match(codeqlWorkflow, /language: \[ actions, javascript-typescript, python, rust \]/u)
-  assert.match(codeqlWorkflow, /build-mode: none/u)
+test("Bamboo workflows are CI and publication entrypoints", () => {
+  const expected = [
+    "ci.yml",
+    "docker-publish.yml",
+    "docs.yml",
+    "publish-crate.yml",
+    "publish-desktop-browser.yml",
+    "publish-executable-downloads.yml",
+    "publish-npm.yml",
+  ]
+  const actual = readdirSync(".github/workflows").filter(file => /\.ya?ml$/u.test(file)).sort()
+  assert.deepEqual(actual, expected)
 })
 
 const promotionScript = () => {
@@ -1255,15 +1043,8 @@ assert counts == fixture.get("counts", {"release": 2, "dev": 2, "compare": 2}), 
   }
 })
 
-// Keep one generic frontend controller. Every run is bound to its actual event
-// head; both profile gates remain required without sharing compiled products.
-const frontendWorkflow = readFileSync(
-  ".github/workflows/frontend-acceptance.yml", "utf8",
-)
 test("this frozen batch cannot save cache on source, integration, promotion or main push", () => {
-  const actor = readFileSync(".github/workflows/actor-snapshot-windows.yml", "utf8")
   const docs = readFileSync(".github/workflows/docs.yml", "utf8")
-  const sources = [workflow, frontendWorkflow, actor]
   assert.doesNotMatch(docs, /rust-cache|cargo doc/u)
   const header = frozenCacheWriteHeader.join("\n")
   const expression = frozenCacheWriteHeader.slice(1).join("\n").trim().slice(3, -2)
@@ -1293,27 +1074,21 @@ test("this frozen batch cannot save cache on source, integration, promotion or m
     startsWith: (text, prefix) => String(text).toLowerCase().startsWith(prefix.toLowerCase()),
     contains: (text, part) => String(text).toLowerCase().includes(part.toLowerCase()),
   }, { timeout: 1000 })
-  let caches = 0
-  for (const source of sources) {
-    const actualHeader = source.match(/^  BAMBOO_RELEASE_CACHE_WRITE_ALLOWED: >-\n((?:    .*\n)+)/mu)
-    const actualExpression = actualHeader ? actualHeader[1].trim().slice(3, -2) : "true"
-    const steps = source.split(/\n      - /u).filter((step) => step.includes("uses: swatinem/rust-cache@v2"))
-    for (const step of steps) {
-      const saveExpression = cacheSaveExpression(step)
-      caches += 1
-      for (const [name, github, expected] of cases) {
-        const allowed = evaluate(actualExpression, github, true)
-        if (!expected) assert.equal(evaluate(saveExpression, github, allowed), false, `${name} must not save cache`)
-      }
-      if (saveExpression !== "false") {
-        assert.ok(saveExpression.includes("env.BAMBOO_RELEASE_CACHE_WRITE_ALLOWED == 'true'"))
-      }
+  const actualHeader = workflow.match(/^  BAMBOO_RELEASE_CACHE_WRITE_ALLOWED: >-\n((?:    .*\n)+)/mu)
+  const actualExpression = actualHeader ? actualHeader[1].trim().slice(3, -2) : "true"
+  const steps = workflow.split(/\n      - /u).filter((step) => step.includes("uses: swatinem/rust-cache@v2"))
+  assert.equal(steps.length, 10, "check every Cargo cache action")
+  for (const step of steps) {
+    const saveExpression = cacheSaveExpression(step)
+    if (saveExpression === "false") continue
+    for (const [name, github, expected] of cases) {
+      const allowed = evaluate(actualExpression, github, true)
+      if (!expected) assert.equal(evaluate(saveExpression, github, allowed), false, `${name} must not save cache`)
     }
-    assert.equal(source.split(header).length, 2, "one shared batch predicate must govern each workflow")
-    for (const [name, github, expected] of cases) assert.equal(evaluate(expression, github, true), expected, name)
+    assert.ok(saveExpression.includes("env.BAMBOO_RELEASE_CACHE_WRITE_ALLOWED == 'true'"))
   }
-  assert.equal(caches, 9, "all Cargo cache actions retain the frozen batch policy")
-  assert.ok(actor.includes(cacheSaveIf("github.event_name == 'pull_request' && github.base_ref == 'dev'")))
+  assert.equal(workflow.split(header).length, 2, "one shared batch predicate must govern each workflow")
+  for (const [name, github, expected] of cases) assert.equal(evaluate(expression, github, true), expected, name)
   const publisher = readFileSync(".github/workflows/publish-crate.yml", "utf8")
   const nativePublisher = publisher.split('  executables:\n')[1].split('  publish-executables:\n')[0]
   assert.match(nativePublisher, /uses: Swatinem\/rust-cache@[0-9a-f]{40}/u)
@@ -1353,442 +1128,16 @@ test("feature cache writes use trusted dev sources and one writer per critical g
   assert.equal(maySave("arm64-feature", { matrix: { target: "aarch64-unknown-linux-gnu" } }), false)
   assert.equal(maySave("msrv"), true)
   assert.equal(maySave("msrv", { env: { ...env, BAMBOO_FEATURE_CACHE_WRITE_ALLOWED: "false" } }), false)
-  for (const id of ["native-feature-tests", "lint", "docs", "security"]) assert.equal(maySave(id), false, id)
+  assert.equal(maySave("observer-e2e"), true)
+  for (const check of ["planner-lint", "observer-lint", "root-birth-lint", "jiandu-registry", "release-cargo-isolation"]) {
+    assert.equal(maySave("targeted-tests", { matrix: { check } }), check === "planner-lint", check)
+  }
+  for (const id of ["feature-shards", "arm64-feature", "msrv", "observer-e2e", "targeted-tests"]) {
+    assert.match(job(id), /cache-workspace-crates: false/u)
+  }
+  for (const id of ["native-feature-tests", "native-budget", "lint", "docs", "security"]) assert.equal(maySave(id), false, id)
 })
 
-const frontendHead = "${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}"
-const frontendAcceptanceTargets = [
-  "-p bamboo-agent --test frontend_packaging",
-  "-p bamboo-server --test frontend_build_contract",
-  "-p bamboo-server --lib services::frontend_package::tests",
-]
-const frontendJobs = (source) => {
-  const parts = source.replace(/\r\n/gu, "\n").split("\njobs:\n")
-  assert.equal(parts.length, 2, "exactly one jobs block is required")
-  const sections = parts[1].replace(/^  #.*(?:\n|$)/gmu, "").split(/^  ([a-z][a-z-]*):\n/gmu)
-  assert.equal(sections.length, 7, "exactly the original lint plus build and test jobs are allowed")
-  assert.deepEqual([sections[1], sections[3], sections[5]], ["lint", "build", "test"])
-  return [sections[4], sections[6]].map((section) => {
-    const [settings, ...steps] = section.split(/(?=^      - )/mu)
-    return { settings, steps: steps.map((step) => step.trimEnd()) }
-  })
-}
-const frontendStep = (job, name) => {
-  const matches = job.steps.filter((step) => step.startsWith(`      - name: ${name}\n`))
-  assert.equal(matches.length, 1, `exactly one ${name} step is required`)
-  return matches[0]
-}
-const frontendScript = (step) => {
-  const match = step.match(/^        run: \|\n([\s\S]*)$/mu)
-  assert.ok(match, "guard must be an executable block")
-  return match[1].split("\n").map((line) => line.replace(/^          /u, "")).join("\n")
-}
-function assertFrontendPolicy(source) {
-  source = source.replace(/\r\n/gu, "\n")
-  const header = source.slice(0, source.indexOf("\njobs:\n")).split("\n").filter((line) => line.trim() && !line.trimStart().startsWith("#"))
-  assert.deepEqual(header, [
-    "name: Frontend consumer acceptance",
-    "on:",
-    "  workflow_dispatch:",
-    "    inputs:",
-    "      snapshot_sha:",
-    "        description: Exact 40-character SHA of the selected ref for source acceptance",
-    "        required: true",
-    "        type: string",
-    "permissions:",
-    "  contents: read",
-    "env:",
-    "  PYTHONDONTWRITEBYTECODE: \"1\"",
-    ...frozenCacheWriteHeader,
-  ], "manual snapshot routing binds the actual source without Cargo environment overrides")
-  const lint = source.split("\n  lint:\n")[1].split("\n  build:\n")[0].replace(/^  #.*(?:\n|$)/gmu, "").trimEnd()
-  assert.equal(lint, [
-    "    name: Original release Clippy and frontend policy",
-    "    runs-on: ubuntu-latest",
-    "    steps:",
-    "      - uses: actions/checkout@v7",
-    "        with:",
-    "          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}",
-    "",
-    "      - name: Require the exact clean candidate source",
-    "        env:",
-    "          EXPECTED_SNAPSHOT_SHA: ${{ inputs.snapshot_sha }}",
-    "          EXPECTED_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}",
-    "        run: |",
-    "          set -euo pipefail",
-    "          if [[ \"$GITHUB_EVENT_NAME\" == workflow_dispatch ]]; then",
-    "            [[ \"$EXPECTED_SNAPSHOT_SHA\" =~ ^[0-9a-f]{40}$ ]]",
-    "            test \"$EXPECTED_SNAPSHOT_SHA\" = \"$GITHUB_SHA\"",
-    "          fi",
-    "          test \"$(git rev-parse HEAD)\" = \"$EXPECTED_SHA\"",
-    "          source_status=\"$(git status --porcelain --untracked-files=all)\"",
-    "          test -z \"$source_status\"",
-    "",
-    "      - name: Setup Node.js",
-    "        uses: actions/setup-node@v7",
-    "        with:",
-    "          node-version: lts/*",
-    "",
-    "      - name: Verify exact committed frontend and release policies",
-    "        run: |",
-    "          node --test scripts/lotus-next-artifact.test.cjs scripts/release-frontend-policy.test.cjs",
-    "          node scripts/frontend-package.cjs verify",
-    "",
-    "      - name: Install Rust",
-    "        uses: dtolnay/rust-toolchain@stable",
-    "        with:",
-    "          components: rustfmt, clippy",
-    "",
-    "      - name: Rust cache",
-    "        uses: swatinem/rust-cache@v2",
-    "        with:",
-    "          shared-key: bamboo-ci-lint-${{ runner.os }}",
-    "          " + cacheSaveIf("github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.base_ref == 'dev')"),
-    "",
-    "      - name: Check formatting",
-    "        run: cargo fmt --all -- --check",
-    "",
-    "      - name: Run clippy",
-    "        run: |",
-    "          cargo clippy --all-features -- \\",
-    "            -D warnings \\",
-    "            -A deprecated \\",
-    "            -A clippy::module_inception \\",
-    "            -A clippy::incompatible_msrv \\",
-    "            -A clippy::needless_borrows_for_generic_args \\",
-    "            -A clippy::too-many-arguments \\",
-    "            -A clippy::while-let-loop \\",
-    "            -A clippy::type_complexity \\",
-    "            -A dead-code",
-    "",
-    "      - name: Require source files to remain unchanged",
-    "        run: git diff --exit-code",
-  ].join("\n"), "the lint source guards and Clippy arguments remain exact; frozen validation only changes cache saving")
-  const jobs = frontendJobs(source)
-  source = "  build:\n" + source.split("  build:\n")[1]
-  const withoutFinalConditions = source.replaceAll(
-    "      - name: Require the exact clean source after execution\n        if: always()\n",
-    "      - name: Require the exact clean source after execution\n",
-  )
-  assert.doesNotMatch(withoutFinalConditions, /^\s*(?:if|continue-on-error|working-directory|defaults|strategy|container|services|secrets|environment):/mu)
-  assert.doesNotMatch(source, /(?:actions\/(?:cache|upload-artifact|download-artifact)|rust-cache)@|\b(?:git reset|git clean|git checkout|git switch|cargo install|cargo publish)\b/u)
-  assert.doesNotMatch(source, /^\s*permissions:/mu)
-  assert.deepEqual([...source.matchAll(/^      - uses: (.*)$/gmu)].map((m) => m[1]), ["actions/checkout@v7", "actions/checkout@v7"])
-  assert.deepEqual([...source.matchAll(/^        uses: (.*)$/gmu)].map((m) => m[1]), ["actions/setup-node@v7", "dtolnay/rust-toolchain@stable", "actions/setup-node@v7", "dtolnay/rust-toolchain@stable"])
-  for (const [index, frontendJob] of jobs.entries()) {
-    assert.ok(frontendJob.settings.startsWith(`    name: Original release ${index === 0 ? "Build" : "Test"} on frozen consumer source\n`))
-    assert.doesNotMatch(frontendJob.settings, /^    env:/mu, "job environments must not alter Cargo or test behavior")
-    assert.match(frontendJob.settings, new RegExp(`^    runs-on: ubuntu-latest\n    timeout-minutes: ${index === 0 ? 45 : 75}$`, "mu"))
-    if (index === 0) {
-      assert.doesNotMatch(frontendJob.settings, /^    needs:/mu)
-      for (const [name, step, field] of [["source_sha", "source", "sha"], ["source_tree", "source", "tree"], ["rustc_version", "toolchain", "rustc_version"], ["cargo_version", "toolchain", "cargo_version"]]) {
-        assert.ok(frontendJob.settings.includes(`      ${name}: \${{ steps.${step}.outputs.${field} }}`))
-      }
-    } else {
-      assert.match(frontendJob.settings, /^    needs: build$/mu)
-    }
-    assert.equal(frontendJob.steps[0], `      - uses: actions/checkout@v7\n        with:\n          ref: ${frontendHead}\n          persist-credentials: false`)
-    const names = frontendJob.steps.slice(1).map((step) => step.match(/^      - name: (.*)$/mu)?.[1])
-    assert.deepEqual(names, [
-      "Require the exact clean candidate source", "Setup Node.js", "Test original CI policy", "Install Rust",
-      "Record and bind the actual Rust toolchain", "Check formatting",
-      ...(index === 0 ? ["Build locked Rust workspace"] : ["Compile locked frontend acceptance targets", "Test locked frontend acceptance targets"]),
-      "Require source files to remain unchanged",
-      "Require the exact clean source after execution",
-    ])
-    assert.equal(frontendStep(frontendJob, "Setup Node.js"), "      - name: Setup Node.js\n        uses: actions/setup-node@v7\n        with:\n          node-version: lts/*\n          package-manager-cache: false")
-    assert.equal(frontendStep(frontendJob, "Install Rust"), "      - name: Install Rust\n        uses: dtolnay/rust-toolchain@stable\n        with:\n          components: rustfmt")
-    for (const [name, command, timeout] of [
-      ["Test original CI policy", "node --test scripts/ci-policy.test.cjs"],
-      ["Check formatting", "cargo fmt --all -- --check"],
-      ...(index === 0 ? [["Build locked Rust workspace", "cargo build --locked"]] : [
-        ["Compile locked frontend acceptance targets", frontendAcceptanceTargets.map(target => `cargo test --locked --no-run ${target}`).join("\n"), 15],
-        ["Test locked frontend acceptance targets", frontendAcceptanceTargets.map(target => `cargo test --locked --no-fail-fast ${target}`).join("\n"), 45],
-      ]),
-      ["Require source files to remain unchanged", "git diff --exit-code"],
-    ]) {
-      const run = timeout ? `|\n${command.split("\n").map(line => `          ${line}`).join("\n")}` : command
-      assert.equal(frontendStep(frontendJob, name), `      - name: ${name}\n${timeout ? `        timeout-minutes: ${timeout}\n` : ""}        run: ${run}${timeout ? '\n        env:\n          RUST_MIN_STACK: "8388608"' : ""}`)
-    }
-    assert.equal(frontendStep(frontendJob, "Require the exact clean source after execution"), [
-      "      - name: Require the exact clean source after execution", "        if: always()", "        env:",
-      `          EXPECTED_SHA: ${frontendHead}`, "          EXPECTED_TREE: ${{ steps.source.outputs.tree }}",
-      "        shell: bash", "        run: |",
-      "          set -euo pipefail",
-      '          source_sha="$(git rev-parse HEAD)"',
-      '          source_tree="$(git rev-parse \'HEAD^{tree}\')"',
-      '          source_status="$(git status --porcelain --untracked-files=all)"',
-      `          printf 'Final source: %s, tree: %s\\n' "$source_sha" "$source_tree"`,
-      `          printf '%s\\n' "$source_status"`,
-      '          test "$source_sha" = "$EXPECTED_SHA"',
-      '          test "$source_tree" = "$EXPECTED_TREE"',
-      '          test -z "$source_status"',
-    ].join("\n"))
-    const guard = frontendStep(frontendJob, "Require the exact clean candidate source")
-    assert.equal(guard.split("        run: |\n")[0], "      - name: Require the exact clean candidate source\n        id: source\n        env:\n" +
-      "          EXPECTED_SNAPSHOT_SHA: ${{ inputs.snapshot_sha }}\n" +
-      `          EXPECTED_SHA: ${frontendHead}\n` + (index === 0 ? "" :
-        "          BUILD_SOURCE_SHA: ${{ needs.build.outputs.source_sha }}\n          BUILD_SOURCE_TREE: ${{ needs.build.outputs.source_tree }}\n") + "        shell: bash\n")
-    for (const line of ['if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then', '  [[ "$EXPECTED_SNAPSHOT_SHA" =~ ^[0-9a-f]{40}$ ]]', '  test "$EXPECTED_SNAPSHOT_SHA" = "$GITHUB_SHA"', 'fi', 'test "$source_sha" = "$EXPECTED_SHA"', 'source_status="$(git status --porcelain --untracked-files=all)"', 'test -z "$source_status"']) {
-      assert.ok(frontendScript(guard).split("\n").includes(line), `missing source guard: ${line}`)
-    }
-    const toolchain = frontendStep(frontendJob, "Record and bind the actual Rust toolchain")
-    assert.equal(toolchain.split("        run: |\n")[0], "      - name: Record and bind the actual Rust toolchain\n        id: toolchain\n" + (index === 0 ? "" :
-      "        env:\n          BUILD_RUSTC_VERSION: ${{ needs.build.outputs.rustc_version }}\n          BUILD_CARGO_VERSION: ${{ needs.build.outputs.cargo_version }}\n") + "        shell: bash\n")
-    for (const line of ['rustc --version --verbose', 'cargo --version --verbose', 'test -n "$rustc_version"', 'test -n "$cargo_version"']) {
-      assert.ok(frontendScript(toolchain).split("\n").includes(line))
-    }
-    if (index === 1) {
-      for (const [variable, output, actual] of [["BUILD_SOURCE_SHA", "source_sha", "source_sha"], ["BUILD_SOURCE_TREE", "source_tree", "source_tree"], ["BUILD_RUSTC_VERSION", "rustc_version", "rustc_version"], ["BUILD_CARGO_VERSION", "cargo_version", "cargo_version"]]) {
-        const step = variable.startsWith("BUILD_SOURCE") ? guard : toolchain
-        assert.ok(step.includes(`          ${variable}: \${{ needs.build.outputs.${output} }}`))
-        assert.ok(frontendScript(step).split("\n").includes(`test "$${actual}" = "$${variable}"`))
-      }
-    }
-  }
-}
-
-test("frontend acceptance preserves the locked build, focused tests and actual-head identity", () => {
-  assert.equal(require("node:fs").existsSync(".github/workflows/frontend-acceptance-recovery.yml"), false,
-    "the unused fixed-source recovery controller must not coexist with the generic workflow")
-  assertFrontendPolicy(frontendWorkflow)
-  for (const [from, to] of [
-    ["  workflow_dispatch:", "  workflow_dispatch:\n    inputs:\n      source:\n        type: string"],
-    ["  workflow_dispatch:", "  workflow_dispatch:\n  pull_request:\n    branches: [main]"],
-    ['PYTHONDONTWRITEBYTECODE: "1"', 'PYTHONDONTWRITEBYTECODE: "0"'],
-    ["contents: read", "contents: write"],
-    ["permissions:\n", 'env:\n  RUST_TEST_THREADS: "1"\npermissions:\n'],
-    ["permissions:\n", 'env:\n  CARGO_PROFILE_TEST_OPT_LEVEL: "3"\npermissions:\n'],
-    ["    needs: build", '    env:\n      CARGO_PROFILE_TEST_OPT_LEVEL: "3"\n    needs: build'],
-    ["        id: source", '        env:\n          RUST_TEST_THREADS: "1"\n        id: source'],
-    [`ref: ${frontendHead}`, "ref: dev"],
-    [`ref: ${frontendHead}`, "ref: 1cda5e1dbae79769052300b26d134bd4ecccf9b3"],
-    ["needs: build", "needs: []"],
-    ["name: Original release Test on frozen consumer source", "name: Different Test"],
-    ["timeout-minutes: 45", "timeout-minutes: 60"],
-    ["timeout-minutes: 15", "timeout-minutes: 30"],
-    ["timeout-minutes: 75", "timeout-minutes: 45"],
-    ["name: Test locked frontend acceptance targets\n        timeout-minutes: 45", "name: Test locked frontend acceptance targets\n        timeout-minutes: 30"],
-    ["name: Test locked frontend acceptance targets\n        timeout-minutes: 45", "name: Test locked frontend acceptance targets\n        timeout-minutes: 60"],
-    ["package-manager-cache: false", "package-manager-cache: true"],
-    ["components: rustfmt\n", "toolchain: 1.99.0\n          components: rustfmt\n"],
-    ["run: cargo build --locked", "run: true"],
-    ["cargo test --locked --no-run -p bamboo-agent --test frontend_packaging\n", "cargo test --locked --no-run\n"],
-    ["cargo test --locked --no-fail-fast -p bamboo-agent --test frontend_packaging\n", "cargo test --locked --no-fail-fast\n"],
-    ["--test frontend_packaging", "--test actor_recovery"],
-    ["--test frontend_build_contract", "--tests"],
-    ["--lib services::frontend_package::tests", "--lib"],
-    ["cargo test --locked --no-fail-fast -p bamboo-server --test frontend_build_contract", "cargo test --locked --no-fail-fast -p bamboo-server --test frontend_build_contract -- --skip slow"],
-    ["cargo test --locked --no-fail-fast -p bamboo-server --lib services::frontend_package::tests", "cargo test --locked --no-fail-fast -p bamboo-server --lib services::frontend_package::tests || true"],
-    ['RUST_MIN_STACK: "8388608"', 'RUST_MIN_STACK: "16777216"'],
-    ["run: git diff --exit-code", "run: true"],
-    ["        if: always()\n", ""],
-    ["        if: always()", "        if: success()"],
-    ['source_status="$(git status --porcelain --untracked-files=all)"', 'source_status="$(git diff --name-only)"'],
-    ['source_status="$(git status --porcelain --untracked-files=all)"', 'source_status="$(git status --porcelain --untracked-files=no)"'],
-    ['test -z "$source_status"', "true"],
-    ['test "$source_tree" = "$EXPECTED_TREE"', "true"],
-    ['test "$source_sha" = "$BUILD_SOURCE_SHA"', "true"],
-    ['test "$cargo_version" = "$BUILD_CARGO_VERSION"', "true"],
-    ["        run: |\n          cargo test --locked --no-run", "        continue-on-error: true\n        run: |\n          cargo test --locked --no-run"],
-    ["    needs: build", "    if: always()\n    needs: build"],
-    ["      - name: Check formatting", "      - uses: actions/cache@v4\n      - name: Check formatting"],
-    ["      - name: Require source files to remain unchanged", "      - name: Reset source\n        run: git reset --hard\n      - name: Require source files to remain unchanged"],
-  ]) {
-    assert.ok(frontendWorkflow.includes(from), `mutation target exists: ${from}`)
-    assert.throws(() => assertFrontendPolicy(frontendWorkflow.replace(from, to)), `reject unsafe frontend mutation: ${to}`)
-  }
-})
-
-test("frontend acceptance compile and test commands propagate each target failure", () => {
-  const frontendTest = frontendJobs(frontendWorkflow)[1]
-  for (const name of ["Compile locked frontend acceptance targets", "Test locked frontend acceptance targets"]) {
-    const script = frontendScript(frontendStep(frontendTest, name).split("\n        env:")[0])
-    for (const failAt of [0, 1, 2, 3]) {
-      // Use the runner's fail-fast shell with a function, never real Cargo.
-      const result = spawnSync("bash", ["-e", "-o", "pipefail", "-c", [
-        "calls=0",
-        "cargo() {",
-        "  calls=$((calls + 1))",
-        "  printf '%s\\n' \"$*\"",
-        "  if [[ $calls == $FAIL_AT ]]; then return 23; fi",
-        "  return 0",
-        "}",
-        script,
-      ].join("\n")], { encoding: "utf8", env: { ...process.env, FAIL_AT: String(failAt) } })
-      assert.equal(result.status, failAt ? 23 : 0, `${name}: failure at target ${failAt}; ${result.stderr}`)
-      assert.equal(result.stdout.trim().split("\n").length, failAt || 3, `${name}: stop at the failing target`)
-    }
-  }
-})
-
-test("frontend acceptance source guards reject drift and dirty entries on both jobs", () => {
-  const directory = mkdtempSync(path.join(os.tmpdir(), "bamboo-frontend-source-"))
-  const checkout = path.join(directory, "checkout")
-  require("node:fs").mkdirSync(path.join(checkout, ".cargo"), { recursive: true })
-  const git = (...args) => {
-    const result = spawnSync("git", args, { cwd: checkout, encoding: "utf8" })
-    assert.equal(result.status, 0, result.stderr)
-    return result.stdout.trim()
-  }
-  try {
-    git("init", "--quiet")
-    writeFileSync(path.join(checkout, ".cargo/config.toml"), "# fixture\n")
-    git("add", ".")
-    git("-c", "user.name=ci-policy", "-c", "user.email=ci-policy@example.invalid", "commit", "--quiet", "-m", "fixture")
-    const sha = git("rev-parse", "HEAD")
-    const tree = git("rev-parse", "HEAD^{tree}")
-    for (const source of [frontendWorkflow, frontendWorkflow.replace(/\n/gu, "\r\n")]) {
-      for (const [index, frontendJob] of frontendJobs(source).entries()) {
-        const script = frontendScript(frontendStep(frontendJob, "Require the exact clean candidate source"))
-        const run = (env = {}) => spawnSync("bash", ["-e", "-o", "pipefail", "-c", script], {
-          cwd: checkout, encoding: "utf8", env: { ...process.env,
-            EXPECTED_SHA: sha,
-            GITHUB_SHA: sha, GITHUB_EVENT_NAME: "pull_request", EXPECTED_SNAPSHOT_SHA: "",
-            BUILD_SOURCE_SHA: sha, BUILD_SOURCE_TREE: tree,
-            GITHUB_OUTPUT: path.join(directory, "outputs"),
-            ...env,
-          },
-        })
-        writeFileSync(path.join(directory, "outputs"), "")
-        const accepted = run()
-        assert.equal(accepted.status, 0, accepted.stderr)
-        assert.equal(readFileSync(path.join(directory, "outputs"), "utf8"), `sha=${sha}\ntree=${tree}\n`)
-        writeFileSync(path.join(directory, "outputs"), "")
-        assert.equal(run({ GITHUB_EVENT_NAME: "workflow_dispatch", EXPECTED_SNAPSHOT_SHA: sha }).status, 0,
-          "an exact manual snapshot is accepted")
-        for (const snapshot of ["", "a".repeat(39), "A".repeat(40), "0".repeat(40)]) {
-          assert.notEqual(run({ GITHUB_EVENT_NAME: "workflow_dispatch", EXPECTED_SNAPSHOT_SHA: snapshot }).status, 0,
-            "missing, malformed or mismatched manual snapshots fail closed")
-        }
-        assert.notEqual(run({ GITHUB_EVENT_NAME: "workflow_dispatch", EXPECTED_SNAPSHOT_SHA: sha, GITHUB_SHA: "0".repeat(40) }).status, 0,
-          "manual snapshot must bind the actual dispatch source")
-        assert.equal(readFileSync(path.join(directory, "outputs"), "utf8"), `sha=${sha}\ntree=${tree}\n`)
-        for (const env of [{ EXPECTED_SHA: "0".repeat(40) },
-          ...(index === 1 ? [{ BUILD_SOURCE_SHA: "" }, { BUILD_SOURCE_TREE: "2".repeat(40) }] : [])]) {
-          assert.notEqual(run(env).status, 0, "mismatched or missing identity fails closed")
-        }
-        writeFileSync(path.join(checkout, ".cargo/config.toml"), "# dirty\n")
-        assert.notEqual(run().status, 0, "tracked changes fail closed")
-        git("checkout", "--", ".cargo/config.toml")
-        writeFileSync(path.join(checkout, "untracked.txt"), "fixture\n")
-        assert.notEqual(run().status, 0, "untracked changes fail closed")
-        rmSync(path.join(checkout, "untracked.txt"))
-        const finalDiff = frontendStep(frontendJob, "Require source files to remain unchanged").split("        run: ")[1]
-        assert.equal(spawnSync("bash", ["-e", "-c", finalDiff], { cwd: checkout }).status, 0)
-        writeFileSync(path.join(checkout, ".cargo/config.toml"), "# test changed source\n")
-        assert.notEqual(spawnSync("bash", ["-e", "-c", finalDiff], { cwd: checkout }).status, 0, "actual final diff rejects tested source changes")
-        git("checkout", "--", ".cargo/config.toml")
-      }
-    }
-  } finally {
-    rmSync(directory, { recursive: true, force: true })
-  }
-})
-
-test("frontend acceptance toolchain guards reject changed compilers and cross-job tools", () => {
-  const directory = mkdtempSync(path.join(os.tmpdir(), "bamboo-frontend-toolchain-"))
-  const rustcVersion = "rustc current-fixture"
-  const cargoVersion = "cargo current-fixture"
-  writeFileSync(path.join(directory, "rustc"), [
-    "#!/bin/bash", 'printf "%s\\n" "$FIXTURE_RUSTC_VERSION"', "",
-  ].join("\n"), { mode: 0o755 })
-  writeFileSync(path.join(directory, "cargo"), '#!/bin/bash\nprintf "%s\\n" "$FIXTURE_CARGO_VERSION"\n', { mode: 0o755 })
-  try {
-    for (const [index, frontendJob] of frontendJobs(frontendWorkflow).entries()) {
-      const script = frontendScript(frontendStep(frontendJob, "Record and bind the actual Rust toolchain"))
-      const run = (env = {}) => spawnSync("bash", ["-e", "-o", "pipefail", "-c", script], {
-        encoding: "utf8", env: { ...process.env,
-          PATH: `${directory}${path.delimiter}${process.env.PATH}`,
-          GITHUB_OUTPUT: path.join(directory, "outputs"),
-          FIXTURE_RUSTC_VERSION: rustcVersion, FIXTURE_CARGO_VERSION: cargoVersion,
-          BUILD_RUSTC_VERSION: rustcVersion, BUILD_CARGO_VERSION: cargoVersion, ...env,
-        },
-      })
-      const accepted = run()
-      assert.equal(accepted.status, 0, accepted.stderr)
-      for (const env of [{ FIXTURE_RUSTC_VERSION: "" }, { FIXTURE_CARGO_VERSION: "" },
-        ...(index === 1 ? [{ FIXTURE_RUSTC_VERSION: "rustc changed" }, { BUILD_RUSTC_VERSION: "" }, { BUILD_CARGO_VERSION: "" }, { FIXTURE_CARGO_VERSION: "cargo changed" }] : [])]) {
-        assert.notEqual(run(env).status, 0, "changed or unbound toolchain fails closed")
-      }
-    }
-  } finally {
-    rmSync(directory, { recursive: true, force: true })
-  }
-})
-
-test("frontend acceptance final guards inspect actual HEAD, index and untracked files", () => {
-  const directory = mkdtempSync(path.join(os.tmpdir(), "bamboo-frontend-final-source-"))
-  const statusTools = mkdtempSync(path.join(os.tmpdir(), "bamboo-frontend-status-failure-"))
-  const realGit = spawnSync("bash", ["-c", "command -v git"], { encoding: "utf8" })
-  assert.equal(realGit.status, 0, realGit.stderr)
-  writeFileSync(path.join(statusTools, "git"), [
-    "#!/bin/bash", 'if [[ "$1" == status ]]; then exit 23; fi', 'exec "$FIXTURE_REAL_GIT" "$@"', "",
-  ].join("\n"), { mode: 0o755 })
-  const git = (...args) => {
-    const result = spawnSync("git", args, { cwd: directory, encoding: "utf8" })
-    assert.equal(result.status, 0, result.stderr)
-    return result.stdout.trim()
-  }
-  try {
-    git("init", "--quiet")
-    writeFileSync(path.join(directory, "source.txt"), "accepted\n")
-    git("add", "source.txt")
-    const commit = (...args) => git("-c", "user.name=ci-policy", "-c", "user.email=ci-policy@example.invalid", "commit", "--quiet", ...args)
-    commit("-m", "accepted fixture")
-    const sha = git("rev-parse", "HEAD")
-    const tree = git("rev-parse", "HEAD^{tree}")
-    for (const source of [frontendWorkflow, frontendWorkflow.replace(/\n/gu, "\r\n")]) {
-      for (const frontendJob of frontendJobs(source)) {
-        const finalScript = frontendScript(frontendStep(frontendJob, "Require the exact clean source after execution"))
-        const run = (env = {}) => spawnSync("bash", ["-e", "-o", "pipefail", "-c", finalScript], {
-          cwd: directory, encoding: "utf8",
-          env: { ...process.env, EXPECTED_SHA: sha, EXPECTED_TREE: tree, ...env },
-        })
-        assert.equal(run().status, 0, "unchanged source is admitted")
-        assert.equal(run({
-          PATH: `${statusTools}${path.delimiter}${process.env.PATH}`,
-          FIXTURE_REAL_GIT: realGit.stdout.trim(),
-        }).status, 23, "git status failure must not be mistaken for a clean checkout")
-        assert.notEqual(run({ EXPECTED_SHA: "0".repeat(40) }).status, 0)
-        assert.notEqual(run({ EXPECTED_TREE: "1".repeat(40) }).status, 0)
-        writeFileSync(path.join(directory, "source.txt"), "changed by test\n")
-        assert.notEqual(run().status, 0, "unstaged source changes fail")
-        git("add", "source.txt")
-        git("diff", "--exit-code") // The original gate alone misses staged changes.
-        assert.notEqual(run().status, 0, "staged source changes fail")
-        assert.equal(git("diff", "--cached", "--name-only"), "source.txt", "guard must not erase staged evidence")
-        git("restore", "--source=HEAD", "--staged", "--worktree", "source.txt")
-        writeFileSync(path.join(directory, "unexpected.txt"), "test residue\n")
-        git("diff", "--exit-code") // The original gate alone also misses untracked files.
-        assert.notEqual(run().status, 0, "untracked files fail")
-        assert.equal(readFileSync(path.join(directory, "unexpected.txt"), "utf8"), "test residue\n", "guard must not clean untracked evidence")
-        git("add", "unexpected.txt")
-        git("diff", "--exit-code")
-        assert.notEqual(run().status, 0, "new staged files fail")
-        git("rm", "--cached", "unexpected.txt")
-        rmSync(path.join(directory, "unexpected.txt"))
-        commit("--allow-empty", "-m", "unexpected HEAD with identical tree")
-        assert.equal(git("rev-parse", "HEAD^{tree}"), tree)
-        assert.notEqual(run().status, 0, "a different clean HEAD with the same tree fails")
-        git("checkout", "--detach", sha)
-        writeFileSync(path.join(directory, "source.txt"), "new clean source\n")
-        git("add", "source.txt")
-        commit("-m", "unexpected changed tree")
-        assert.notEqual(run({ EXPECTED_SHA: git("rev-parse", "HEAD") }).status, 0, "a changed tree fails even if its HEAD is supplied")
-        assert.equal(run({ EXPECTED_SHA: git("rev-parse", "HEAD"), EXPECTED_TREE: git("rev-parse", "HEAD^{tree}") }).status, 0,
-          "a subsequent genuine event head and its recorded tree are accepted without a fixed source pin")
-        git("checkout", "--detach", sha)
-        assert.equal(run().status, 0, "restored accepted fixture is admitted")
-      }
-    }
-  } finally {
-    rmSync(directory, { recursive: true, force: true })
-    rmSync(statusTools, { recursive: true, force: true })
-  }
-})
-
-const actorWindowsWorkflow = readFileSync(".github/workflows/actor-snapshot-windows.yml", "utf8")
 const actorWindowsController = readFileSync("scripts/actor-windows-native.ps1", "utf8")
 const actorWindowsControllerTests = readFileSync("scripts/actor-windows-native.test.ps1", "utf8")
 const actorWindowsStep = (source, name) => {
@@ -1798,8 +1147,6 @@ const actorWindowsStep = (source, name) => {
   const end = source.indexOf("\n      - ", start + marker.length)
   return source.slice(start, end === -1 ? undefined : end)
 }
-const actorWindowsCompileName = "Compile and verify all 41 selected native tests"
-const actorWindowsRunName = "Execute 9 snapshot, 3 gateway, 19 directory, 5 scoped and 5 initial process tests"
 
 legacyTest("Supervisor driver self-tests cover dev, full validation and release platforms", (_, workflow, job, contributing) => {
   const name = "Test Supervisor driver and owned loopback process binding"
@@ -1919,19 +1266,16 @@ test("native Node selection uses the real runner and preserves failures before r
   assert.equal(run({ status: 0, stdout: nativeTap() }, nativeNode.FILES.slice(1)), 1)
 })
 
-test("native Windows acceptance remains available by manual dispatch", () => {
-  const header = actorWindowsWorkflow.split("\njobs:\n")[0]
-  assert.match(header, /on:\n  workflow_dispatch:/u)
-  assert.doesNotMatch(header, /pull_request:|push:/u)
-  assert.match(job("native-feature-tests"), /run: node scripts\/native-test-owner\.cjs/u)
-  assert.match(job("native-feature-tests"), /github.event_name == 'workflow_dispatch'/u)
+test("native Windows Actor acceptance runs through manual CI", () => {
+  const native = job("native-feature-tests")
+  assert.match(native, /github.event_name == 'workflow_dispatch' && inputs.native_diagnostics/u)
+  assert.match(native, /os: \[windows-2025, macos-latest\]/u)
+  assert.match(native, /toolchain: 1\.99\.0-x86_64-pc-windows-msvc/u)
+  assert.match(native, /run: node scripts\/native-test-owner\.cjs/u)
+  assert.match(native, /Preserve native ownership evidence including failures\n        if: always\(\)/u)
 })
 
-const assertActorWindowsAcceptance = (source, controller = actorWindowsController) => {
-  const compileStep = actorWindowsStep(source, actorWindowsCompileName)
-  const runtimeStep = actorWindowsStep(source, actorWindowsRunName)
-  assert.match(compileStep, /-CompileAcceptance/u)
-  assert.match(runtimeStep, /-ExecuteAcceptance/u)
+const assertActorWindowsAcceptance = (controller = actorWindowsController) => {
   const compile = controller.split('function Compile-ActorNativeAcceptance(')[1].split('\nfunction ')[0]
   const runtime = controller.split('function Run-ActorNativeAcceptance(')[1].split('\nforeach ')[0]
   const groups = [...compile.matchAll(/Assert-TestList '([^']+)' '([^']+)' @\(([\s\S]*?)\n\s*\) '([^']+)'/gu)]
@@ -1948,33 +1292,23 @@ const assertActorWindowsAcceptance = (source, controller = actorWindowsControlle
   assert.deepEqual(runs, groups.map(({ package: packageName, filter, names }) => ({
     package: packageName, filter, count: names.length,
   })))
-  assert.match(compileStep, /timeout-minutes: 20\n/u)
-  assert.match(runtimeStep, /timeout-minutes: 5\n/u)
   assert.doesNotMatch(runtime, /(?:&\s*|run:\s*)cargo\b/iu)
   assert.match(compile, /Save-ActorNativeManifest \$nativeContext/u)
   assert.match(runtime, /Read-ActorNativeManifest \$evidence/u)
   assert.match(runtime, /Assert-ActorNativeRun \$nativeContext \$package \$filter \$expectedCount \$logName/u)
 }
 
-test("native Windows retains the exact 41-case selection and original runtime budget", () => {
-  assertActorWindowsAcceptance(actorWindowsWorkflow)
-  assert.match(actorWindowsWorkflow, /runs-on: windows-2025\n    timeout-minutes: 30\n/u)
-  assert.match(actorWindowsWorkflow, /contents: read/u)
-  assert.match(actorWindowsWorkflow, /BAMBOO_FRONTEND_BUILD_MODE: api-only/u)
-  assert.match(actorWindowsWorkflow, /RUST_MIN_STACK: '8388608'/u)
-  assert.match(actorWindowsWorkflow, /toolchain: 1\.99\.0-x86_64-pc-windows-msvc/u)
+test("native Windows retains the exact 41-case selection", () => {
+  assertActorWindowsAcceptance()
   assert.match(actorWindowsController, /RUNNER_OS -ne 'Windows'.*RUNNER_ARCH -ne 'X64'/u)
   assert.match(actorWindowsController, /mklink \/J/u)
   assert.match(actorWindowsController, /\$junction\.LinkType -ne 'Junction'/u)
   assert.match(actorWindowsController, /fsutil reparsepoint query/u)
   assert.match(actorWindowsController, /'host: x86_64-pc-windows-msvc'/u)
   assert.match(actorWindowsController, /'release: 1\.99\.0'/u)
-  assert.match(actorWindowsWorkflow, /Retain native Windows evidence even on failure\n        if: always\(\)/u)
-  assert.throws(() => assertActorWindowsAcceptance(actorWindowsWorkflow, actorWindowsController.replace(
+  assert.throws(() => assertActorWindowsAcceptance(actorWindowsController.replace(
     "'background_scope_drain'", "'missing_original_case'")), "dropping or replacing a case must fail")
-  assert.throws(() => assertActorWindowsAcceptance(actorWindowsWorkflow.replace(
-    "timeout-minutes: 5\n", "timeout-minutes: 15\n")), "the runtime budget must not expand")
-  assert.throws(() => assertActorWindowsAcceptance(actorWindowsWorkflow, actorWindowsController.replace(
+  assert.throws(() => assertActorWindowsAcceptance(actorWindowsController.replace(
     "$nativeContext = Read-ActorNativeManifest $evidence",
     "$nativeContext = Read-ActorNativeManifest $evidence\n          & cargo test --locked --no-fail-fast")),
   "runtime must not re-enter Cargo")
@@ -2020,8 +1354,6 @@ test("native Windows runs source-bound immutable artifacts and preserves process
   assert.match(artifact, /FileAttributes\]::ReparsePoint/u)
   assert.match(functionBody("Get-ActorNativeIdentity"), /status --porcelain --untracked-files=all/u)
   assert.match(functionBody("Assert-ActorNativeRun"), /0 failed; 0 ignored/u)
-  const fixture = actorWindowsStep(actorWindowsWorkflow, "Test native executable controller guards")
-  assert.match(fixture, /run: \.\/scripts\/actor-windows-native\.test\.ps1/u)
   for (const failure of ["nonzero.*23", "counts did not prove", "no exit-code result",
     "selection differs", "Selected tests differ", "executable is missing, replaced or changed",
     "outside its owned directory", "source changed", "all five scopes and all 41 tests"]) {
@@ -2207,8 +1539,11 @@ test("Retained Planner artifact cases have one serial owner and the separate API
     assert.equal(new Set(recipe.names).size, recipe.names.length)
     assert.deepEqual(cargoArguments({ name }).slice(7), recipe.names.flatMap(name => ["--skip", name]))
   }
-  const planner = readFileSync(".github/workflows/delegated-planner-acceptance.yml", "utf8")
+  const targeted = job("targeted-tests")
+  const planner = ["Check affected production libraries under original CI lint policy",
+    "Check affected native integration target under original CI lint policy"]
+    .map(name => ciStep(targeted, name)).join("\n")
   assert.doesNotMatch(planner, /cargo test/u)
   assert.equal([...planner.matchAll(/cargo clippy/g)].length, 2)
-  assert.match(planner, /BAMBOO_FRONTEND_BUILD_MODE: api-only/u)
+  assert.match(targeted, /BAMBOO_FRONTEND_BUILD_MODE:.*matrix\.check == 'planner-lint'.*'api-only'/u)
 })

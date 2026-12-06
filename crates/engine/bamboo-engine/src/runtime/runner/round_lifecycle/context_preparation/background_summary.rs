@@ -1,11 +1,12 @@
 use super::{
     archived_message_tokens_saved, await_summary_step, base_compression_instructions,
     commit_message_summary_plan, context_compression_status, finalize_compression_candidate_plan,
-    make_context_summarizer, projected_summary_request_tokens, queued_identity_for,
-    resolve_summary_model_route, set_compaction_usage, AgentError, AgentEvent, AgentLoopConfig,
-    Arc, CancellationToken, CompressionTriggerType, Instant, LLMProvider, PreparedContext,
-    QueuedRouteIdentity, Session, SummaryInterruption, SummaryModelRoute, SummaryRequestBudget,
-    TokenBudget, TokenCounter, ToolSchema, AUTOMATIC_MESSAGE_SUMMARY_DEADLINE,
+    make_context_summarizer, projected_summary_request_tokens, publish_applied_compaction_usage,
+    queued_identity_for, resolve_summary_model_route, set_compaction_usage, AgentError, AgentEvent,
+    AgentLoopConfig, Arc, CancellationToken, CompressionTriggerType, Instant, LLMProvider,
+    PreparedContext, QueuedRouteIdentity, Session, SummaryInterruption, SummaryModelRoute,
+    SummaryRequestBudget, TokenBudget, TokenCounter, ToolSchema,
+    AUTOMATIC_MESSAGE_SUMMARY_DEADLINE,
 };
 use crate::runtime::context_compaction::{BackgroundMessageSummaries, BackgroundSummaryOutput};
 use bamboo_compression::{
@@ -183,6 +184,7 @@ pub(super) async fn adopt(
     let window = budget.compression_window_tokens();
     plan.active_usage_before_percent = context_window_usage_percent(current_input_tokens, window);
     plan.active_usage_after_percent = context_window_usage_percent(projected_tokens, window);
+    plan.context_pressure_after = budget.context_pressure(projected_tokens);
     plan.compression_ratio = if projected_tokens == 0 {
         0.0
     } else {
@@ -225,6 +227,7 @@ pub(super) async fn adopt(
             usage_after_percent: plan.active_usage_after_percent,
             trigger_type: trigger_type.into(),
         });
+        publish_applied_compaction_usage(session, tx);
     }
     if let Some(collector) = config.metrics_collector.as_ref() {
         collector.context_compressed(

@@ -434,7 +434,8 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // V2 cleanup coverage also protects the Actor lineage. Additive cases are unchanged.
 // Ticket fixtures use the local full-suite runner scratch directory.
 // Agent shard zero owns the default and additive Ticket fixture selections.
-const FEATURE_SOURCE_SHA256 = "4d8bf7c19f9211a84003258643f561ac8027c7fc35d9c17d2b9e56a2af8ab16e";
+// #3702 updates context pressure in the default Engine and Storage owners.
+const FEATURE_SOURCE_SHA256 = "41eef3efeee626d341d5359e4add13e78478c5c64dd979a4b2a39d42a9ea9044";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
@@ -473,8 +474,15 @@ const FEATURE_CONTEXTS = [
       "tests::wire_type_supports_schema_generation"] }] },
 ];
 
-const SERVER_FILTERS = ["browser::", "handlers::agent::chat::", "handlers::agent::execute::",
-  "handlers::settings::", "app_state::", "handlers::"];
+const SERVER_FILTERS = [
+  ["browser::"],
+  ["handlers::agent::chat::"],
+  ["handlers::agent::execute::"],
+  ["handlers::settings::", "tools::sub_agent_tests::"],
+  ["app_state::"],
+  ["handlers::"],
+  [],
+];
 const SERVER_LIB_SHARDS = ["server-browser", "server-chat", "server-execute", "server-settings",
   "server-app-state", "server-handlers", "server-other"];
 const FEATURE_SHARDS = ["agent-core", "agent-tests-0", "agent-tests-1", "agent-tests-2", "agent-tests-3",
@@ -483,8 +491,8 @@ const FEATURE_SHARDS = ["agent-core", "agent-tests-0", "agent-tests-1", "agent-t
 const AGENT_INTEGRATION_OVERRIDES = new Map([
   // The additive Ticket owner needs both default catalogs in the same job.
   ["ticket_runtime_publication", 0],
-  ["ticket_runtime", 0],
   ["ticket_runtime_files", 0],
+  ["ticket_runtime", 2],
   ["actor_recovery", 1],
   // Run the long Actor harnesses in parallel with native Shell verification.
   ["local_actor", 1],
@@ -493,6 +501,8 @@ const AGENT_INTEGRATION_OVERRIDES = new Map([
 function packageShard(name) {
   if (name === "bamboo-agent") return "agent";
   if (name === "bamboo-server") return "server";
+  // Keep the MCP build and its tests off the larger Storage and Tickets shard.
+  if (name === "bamboo-mcp") return "packages-2";
   return "packages-" + createHash("sha256").update(name).digest().readUInt32BE(0) % 5;
 }
 function defaultFeatures(owner) {
@@ -527,9 +537,8 @@ function defaultShardArguments(owner, shard) {
   }
   const index = SERVER_LIB_SHARDS.indexOf(shard);
   if (index >= 0) {
-    args.push("--lib");
-    if (index < SERVER_FILTERS.length) args.push(SERVER_FILTERS[index]);
-    args.push("--", ...SERVER_FILTERS.slice(0, index).flatMap((filter) => ["--skip", filter]));
+    args.push("--lib", "--", ...SERVER_FILTERS[index],
+      ...SERVER_FILTERS.slice(0, index).flat().flatMap((filter) => ["--skip", filter]));
   }
   return args;
 }
@@ -541,7 +550,8 @@ function selectShard(packages, featureContexts, shard) {
   assert.ok(selected.length, "Feature shard must contain at least one package: " + shard);
   const names = new Set(selected.map((owner) => owner.name));
   return { packages: selected, featureContexts: featureContexts.filter((context) => names.has(context.package) &&
-    (context.package !== "bamboo-agent" || shard === "agent-tests-0")) };
+    (context.package !== "bamboo-agent" || shard === "agent-tests-0") &&
+    (context.package !== "bamboo-server" || shard === "server-browser")) };
 }
 
 function selectedPackages(metadata) {
@@ -795,12 +805,14 @@ function runFeatureTests({ root = process.cwd(), environment = process.env, exec
     checkpoint("cargo", label, ["cargo", ...args]);
     const logPath = path.join(directory, label + ".log"), fd = fs.openSync(logPath, "wx");
     let result;
+    const startedAt = performance.now();
     try { result = execute("cargo", args, { cwd: root, env, stdio: ["ignore", fd, "inherit"] }); }
     finally { fs.closeSync(fd); }
+    const durationMs = Math.round(performance.now() - startedAt);
     assert.ok(fs.statSync(logPath).size <= 64 * 1024 * 1024, "Cargo evidence exceeds its bound");
     const log = fs.readFileSync(logPath, "utf8"), units = artifacts(log);
     if (echoLog) process.stdout.write(log.split("\n").filter((line) => !line.startsWith("{")).join("\n"));
-    const receipt = { label, command: ["cargo", ...args], targetDirectory: env.CARGO_TARGET_DIR,
+    const receipt = { label, command: ["cargo", ...args], targetDirectory: env.CARGO_TARGET_DIR, durationMs,
       status: result.error ? 1 : result.status ?? 1, artifacts: units.map(evidence) };
     contexts.push(receipt);
     checkpoint("cargo-finished", label, receipt.command);
