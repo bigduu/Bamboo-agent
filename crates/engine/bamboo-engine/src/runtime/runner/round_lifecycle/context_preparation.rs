@@ -555,7 +555,7 @@ fn observe_compaction(
     Some(attempt)
 }
 
-async fn publish_compaction_pressure(
+fn publish_compaction_pressure(
     session: &Session,
     event_tx: Option<&mpsc::Sender<AgentEvent>>,
     budget: &TokenBudget,
@@ -568,24 +568,22 @@ async fn publish_compaction_pressure(
         return;
     };
     pressure.usage_percent = usage_percent;
-    // Report the decision before potentially slow maintenance. Leave the
-    // previous model-call counters intact for the compression estimator.
+    // The display update shares the progress queue. The summary already owns
+    // its lifecycle slots, and this update leaves model-call counters intact.
     let mut usage = session.token_usage.clone().unwrap_or_default();
     usage.context_pressure = Some(pressure);
-    let _ = tx.send(AgentEvent::TokenBudgetUpdated { usage }).await;
+    let _ = tx.try_send(AgentEvent::TokenBudgetUpdated { usage });
 }
 
-async fn publish_applied_compaction_usage(session: &Session, tx: &mpsc::Sender<AgentEvent>) {
+fn publish_applied_compaction_usage(session: &Session, tx: &mpsc::Sender<AgentEvent>) {
     if let Some(usage) = session
         .token_usage
         .as_ref()
         .filter(|usage| usage.context_pressure.is_some())
     {
-        let _ = tx
-            .send(AgentEvent::TokenBudgetUpdated {
-                usage: usage.clone(),
-            })
-            .await;
+        let _ = tx.try_send(AgentEvent::TokenBudgetUpdated {
+            usage: usage.clone(),
+        });
     }
 }
 
@@ -1799,7 +1797,7 @@ async fn maybe_prepare_retrieval_window_context(
                     reset_reason,
                 })
                 .await;
-            publish_applied_compaction_usage(session, tx).await;
+            publish_applied_compaction_usage(session, tx);
         }
 
         tracing::info!(
@@ -2339,15 +2337,6 @@ async fn maybe_apply_summary_context_compression_with_budget(
     if !host_auto_requested && !critical_fallback_requested && !manual_requested {
         return Ok(false);
     }
-    publish_compaction_pressure(
-        session,
-        event_tx,
-        budget,
-        preflight.active_tokens,
-        usage_percent,
-    )
-    .await;
-
     let legacy_vision_images = config
         .image_fallback
         .as_ref()
@@ -2817,7 +2806,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
                         trigger_type: trigger_label.to_string(),
                     })
                     .await;
-                publish_applied_compaction_usage(session, tx).await;
+                publish_applied_compaction_usage(session, tx);
             }
             if let Some(collector) = config.metrics_collector.as_ref() {
                 collector.context_compressed(
@@ -3149,6 +3138,13 @@ async fn maybe_apply_summary_context_compression_with_budget(
             return finish_interrupted_summary(event_tx, phase_label, None, interruption);
         }
     };
+    publish_compaction_pressure(
+        session,
+        event_tx,
+        budget,
+        preflight.active_tokens,
+        usage_percent,
+    );
     let summarize = summarizer.summarize_with_report(&candidate.messages_to_summarize);
     let summary = match await_summary_step(summarize, cancel_token, deadline).await {
         Ok(summary) => summary,
@@ -3435,7 +3431,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
                 trigger_type: trigger_label.to_string(),
             })
             .await;
-        publish_applied_compaction_usage(session, tx).await;
+        publish_applied_compaction_usage(session, tx);
     }
 
     // Emit metrics event for observability.

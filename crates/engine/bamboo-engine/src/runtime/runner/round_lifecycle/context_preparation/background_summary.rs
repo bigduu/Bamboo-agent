@@ -227,7 +227,7 @@ pub(super) async fn adopt(
             usage_after_percent: plan.active_usage_after_percent,
             trigger_type: trigger_type.into(),
         });
-        publish_applied_compaction_usage(session, tx).await;
+        publish_applied_compaction_usage(session, tx);
     }
     if let Some(collector) = config.metrics_collector.as_ref() {
         collector.context_compressed(
