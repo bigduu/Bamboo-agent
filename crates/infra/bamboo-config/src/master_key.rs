@@ -12,6 +12,8 @@ use zeroize::Zeroizing;
 
 #[cfg(target_os = "linux")]
 mod linux_secret_service;
+#[cfg(all(test, target_os = "macos"))]
+mod macos_keychain_probe;
 #[cfg(any(target_os = "linux", windows, test))]
 mod native_record;
 #[cfg(any(windows, test))]
@@ -294,6 +296,15 @@ mod tests {
             key_id: Uuid::new_v4(),
             source,
         };
+        write_confirmed_selection(data_dir.path(), &identity, key);
+        (data_dir, identity)
+    }
+
+    pub(super) fn write_confirmed_selection(
+        data_dir: &Path,
+        identity: &MasterKeyIdentity,
+        key: &MasterKey,
+    ) {
         let mut nonce = [0; 12];
         rand::rng().fill(&mut nonce);
         let cipher = Aes256Gcm::new_from_slice(key.as_ref()).unwrap();
@@ -302,12 +313,12 @@ mod tests {
                 &Nonce::from(nonce),
                 Payload {
                     msg: CONFIRMATION_VALUE,
-                    aad: &confirmation_aad(&identity),
+                    aad: &confirmation_aad(identity),
                 },
             )
             .unwrap();
         write_selection(
-            data_dir.path(),
+            data_dir,
             &MasterKeySelection {
                 schema_version: MASTER_KEY_SELECTION_VERSION,
                 data_dir_id: identity.data_dir_id,
@@ -319,7 +330,6 @@ mod tests {
                 pending_key_id: None,
             },
         );
-        (data_dir, identity)
     }
 
     #[test]
