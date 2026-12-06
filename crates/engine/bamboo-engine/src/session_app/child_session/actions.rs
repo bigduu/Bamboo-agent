@@ -908,15 +908,17 @@ pub async fn get_child_action(
         "latest_user_message",
         &mut truncated_fields,
     );
-    let guidance = bounded_overview_field(
-        Some(compute_status_guidance(
+    let guidance = if port.is_child_stop_unconfirmed(&child).await {
+        "The Host could not confirm that this Child stopped. Verify that the original execution has stopped before retrying the assignment or starting a replacement."
+            .to_owned()
+    } else {
+        compute_status_guidance(
             status.as_deref(),
             runner_info.as_ref(),
             child.has_pending_injected_messages(),
-        )),
-        "guidance",
-        &mut truncated_fields,
-    );
+        )
+    };
+    let guidance = bounded_overview_field(Some(guidance), "guidance", &mut truncated_fields);
 
     let mut result = json!({
         "child_session_id": child.id,

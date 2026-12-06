@@ -7545,6 +7545,131 @@ async fn get_returns_runner_diagnostics() {
     assert!(payload.get("guidance").is_some());
 }
 
+#[tokio::test]
+async fn get_reports_unconfirmed_stop_when_native_child_host_lease_expired() {
+    assert_child_overview_stop_guidance(true).await;
+}
+
+#[tokio::test]
+async fn get_preserves_running_guidance_when_native_child_host_lease_is_live() {
+    assert_child_overview_stop_guidance(false).await;
+}
+
+async fn assert_child_overview_stop_guidance(lease_expired: bool) {
+    use bamboo_domain::{
+        ActorActivationClaim, ActorControlPlaneBinding, ActorPlacementIntent, ActorSnapshotLimits,
+        ActorSnapshotPort, ActorSnapshotPrincipal, PublicLocalTaskReason, PublicLocalTaskState,
+    };
+    use chrono::{TimeDelta, Utc};
+
+    let harness = build_test_harness_with_storage(None, None, true).await;
+    let store = &harness.adapter.session_store;
+    let mut child = harness.child().await;
+    let run_id = "quiet-native-child";
+    let observed_at = Utc::now();
+    child.set_last_run_status("running");
+    for (key, value) in [
+        ("runtime.kind", "external".into()),
+        ("external.protocol", "actor".into()),
+        ("external.agent_id", "local-actor".into()),
+        ("runtime.local_task.state", "running".into()),
+        ("runtime.local_task.run_id", run_id.into()),
+        (
+            "runtime.local_task.child_birth",
+            child.created_at.to_rfc3339(),
+        ),
+        ("runtime.local_task.observed_at", observed_at.to_rfc3339()),
+    ] {
+        child.metadata.insert(key.into(), value);
+    }
+    store.save_session(&child).await.unwrap();
+    store
+        .ensure_actor(&harness.parent_session_id)
+        .await
+        .unwrap();
+    store.ensure_actor(&child.id).await.unwrap();
+    store
+        .bind_control_plane(
+            &child.id,
+            ActorControlPlaneBinding {
+                policy_revision: None,
+                placement_intent: Some(ActorPlacementIntent::Local),
+            },
+        )
+        .await
+        .unwrap();
+    let claimed_at = if lease_expired {
+        observed_at - TimeDelta::minutes(2)
+    } else {
+        observed_at
+    };
+    let activation = store
+        .claim_activation(&ActorActivationClaim {
+            actor_id: child.id.clone(),
+            run_id: run_id.into(),
+            lease_owner: "lost-native-host".into(),
+            lease_expires_at: claimed_at + TimeDelta::minutes(1),
+            inbox_generation: 0,
+            placement_ref: None,
+            now: claimed_at,
+        })
+        .await
+        .unwrap();
+    store
+        .start_activation(&activation.fence(), claimed_at)
+        .await
+        .unwrap();
+    let snapshot = store
+        .actor_subtree_snapshot_v2(
+            ActorSnapshotPrincipal::host_owner(),
+            &child.root_session_id,
+            &child.id,
+            ActorSnapshotLimits::default(),
+        )
+        .await
+        .unwrap();
+    let observation = snapshot.nodes[0].local_task.as_ref().unwrap();
+    if lease_expired {
+        assert_eq!(observation.state, PublicLocalTaskState::StopUnconfirmed);
+        assert_eq!(
+            observation.reason,
+            Some(PublicLocalTaskReason::LeaseExpiredWithoutStop)
+        );
+    } else {
+        assert_eq!(observation.state, PublicLocalTaskState::Running);
+        assert_eq!(observation.reason, None);
+    }
+    let actor_before = store.inspect_actor(&child.id).await.unwrap();
+    let session_before = harness.child().await;
+
+    let result = invoke_completed(
+        &harness.tool,
+        json!({"action": "get", "child_session_id": child.id}),
+        child_inspection_ctx(&harness.parent_session_id),
+    )
+    .await
+    .unwrap();
+    let payload: serde_json::Value = serde_json::from_str(&result.result).unwrap();
+    let guidance = payload["guidance"].as_str().unwrap();
+    assert_eq!(payload["last_run_status"], "running");
+    if lease_expired {
+        assert!(guidance.contains("could not confirm"), "{payload}");
+        assert!(!guidance.contains("Child is active"), "{guidance}");
+        assert!(!guidance.contains("interrupt_running=true"), "{guidance}");
+    } else {
+        assert!(guidance.starts_with("Child is active."), "{guidance}");
+    }
+    assert_eq!(harness.activation.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(store.inspect_actor(&child.id).await.unwrap(), actor_before);
+    let session_after = harness.child().await;
+    assert_eq!(
+        session_after.last_run_status(),
+        session_before.last_run_status()
+    );
+    assert_eq!(session_after.metadata, session_before.metadata);
+    assert_eq!(session_after.updated_at, session_before.updated_at);
+}
+
 fn child_inspection_ctx(parent_session_id: &str) -> ToolCtx {
     ToolExecutionContext {
         executing_supervisor: None,
