@@ -64,7 +64,7 @@ pub(super) struct Write<T> {
 
 enum Change {
     Entry(String, Option<Box<SessionIndexEntry>>, bool),
-    Snapshot(SessionsIndex),
+    Snapshot(Box<SessionsIndex>),
 }
 
 enum Export {
@@ -190,6 +190,7 @@ fn load_snapshot(connection: &Connection, header: &Header) -> io::Result<Session
         projected_at: Default::default(),
         project_categories: Default::default(),
         project_activity: Default::default(),
+        active_runs: Default::default(),
     })
 }
 
@@ -521,7 +522,7 @@ impl SessionListIndex {
         let (connection, index) = tokio::task::spawn_blocking(move || {
             let _claim = claim;
             let (connection, mut index) = open_index(&home)?;
-            index.rebuild_project_projections();
+            index.rebuild_derived_indexes();
             Ok::<_, io::Error>((connection, index))
         })
         .await
@@ -671,6 +672,9 @@ impl SessionListIndex {
             index
                 .project_activity
                 .replace(cached.project_activity(), entry.project_activity());
+            index
+                .active_runs
+                .replace(&id, cached.recovery_status(), entry.recovery_status());
             *cached = entry;
         }
         if !newer_projection {
@@ -690,6 +694,7 @@ impl SessionListIndex {
         let entry = cache.sessions.get_mut(id)?;
         let previous_project = entry.project_id.clone();
         let previous_activity = entry.last_activity_at;
+        let previous_status = entry.recovery_status();
         let previous_category = entry
             .root_project_category()
             .map(|(_, category)| category.to_owned());
@@ -706,6 +711,9 @@ impl SessionListIndex {
                 .map(|project| (project, previous_activity)),
             entry.project_activity(),
         );
+        cache
+            .active_runs
+            .replace(id, previous_status, entry.recovery_status());
         // A partial edit can race a directory notification for another
         // field. Reject old in-flight reads and let the next refresh hydrate
         // the entire row, regardless of the notification's mtime.
@@ -804,7 +812,7 @@ impl SessionListIndex {
                     write_entry(tx, id, entry)?;
                 }
             }
-            Ok((result, Change::Snapshot(index)))
+            Ok((result, Change::Snapshot(Box::new(index))))
         })
         .await
     }
@@ -884,6 +892,16 @@ impl SessionListIndex {
                                 .as_deref()
                                 .and_then(SessionIndexEntry::project_activity),
                         );
+                        index.active_runs.replace(
+                            &id,
+                            index
+                                .sessions
+                                .get(&id)
+                                .and_then(SessionIndexEntry::recovery_status),
+                            entry
+                                .as_deref()
+                                .and_then(SessionIndexEntry::recovery_status),
+                        );
                         if let Some(entry) = entry {
                             index
                                 .projected_at
@@ -894,7 +912,7 @@ impl SessionListIndex {
                             index.projected_at.remove(&id);
                         }
                     }
-                    Change::Snapshot(snapshot) => index.replace_cached_snapshot(snapshot),
+                    Change::Snapshot(snapshot) => index.replace_cached_snapshot(*snapshot),
                 }
                 index.updated_at = current.updated_at;
                 state.cached_generation = current.generation;
@@ -948,6 +966,61 @@ mod tests {
             .database
             .run(|state| Ok(header(&state.connection)?.generation))
             .await
+    }
+
+    #[tokio::test]
+    #[ignore = "release benchmark for recovery candidates in a large session catalog"]
+    async fn benchmark_recovery_candidates() -> io::Result<()> {
+        const SAMPLES: usize = 200;
+        for size in [1_000, 20_000, 100_000] {
+            let home = tempfile::tempdir()?;
+            let store = SessionStoreV2::new(home.path().to_path_buf()).await?;
+            store
+                .update_index(move |index| {
+                    index.sessions.reserve(size);
+                    for number in 0..size {
+                        let id = format!("session-{number}");
+                        let status = match number {
+                            0..=3 => "suspended",
+                            4..=7 => "running",
+                            _ => "completed",
+                        };
+                        index.sessions.insert(
+                            id.clone(),
+                            SessionIndexEntry {
+                                rel_path: format!("sessions/{id}"),
+                                root_session_id: id.clone(),
+                                id,
+                                last_run_status: Some(status.to_owned()),
+                                ..SessionIndexEntry::default()
+                            },
+                        );
+                    }
+                    Ok(())
+                })
+                .await?;
+
+            for (status, range) in [("suspended", 0..4), ("running", 4..8)] {
+                let expected: Vec<_> = range
+                    .map(|number| (format!("session-{number}"), None))
+                    .collect();
+                let mut samples = Vec::with_capacity(SAMPLES);
+                for _ in 0..SAMPLES {
+                    let start = Instant::now();
+                    let mut entries = store.list_sessions_by_run_status(status).await?;
+                    samples.push(start.elapsed());
+                    entries.sort_unstable();
+                    assert_eq!(entries, expected);
+                }
+                samples.sort_unstable();
+                eprintln!(
+                    "BENCH recovery-candidates status={status} sessions={size} p50_ns={} p95_ns={}",
+                    samples[(SAMPLES - 1) / 2].as_nanos(),
+                    samples[(SAMPLES * 95).div_ceil(100) - 1].as_nanos()
+                );
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -1220,6 +1293,66 @@ mod tests {
             .project_session_category_counts(&right)
             .await
             .is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recovery_candidates_follow_status_changes_and_peer_deletion() -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let writer = SessionStoreV2::new(home.path().to_owned()).await?;
+        let mut root = Session::new("recovery-root", "model");
+        root.set_last_run_status("running");
+        writer.save_session(&root).await?;
+        let mut child = Session::new_child_of("recovery-child", &root, "model", "fixture");
+        child.set_last_run_status("suspended");
+        writer.save_session(&child).await?;
+
+        let peer = SessionStoreV2::new(home.path().to_owned()).await?;
+        let root_row = (root.id.clone(), None);
+        let child_row = (child.id.clone(), Some(root.id.clone()));
+        assert_eq!(
+            peer.list_sessions_by_run_status("suspended").await?,
+            vec![child_row.clone()]
+        );
+
+        child.set_last_run_status("running");
+        child.metadata_version += 1;
+        child.updated_at = Utc::now();
+        writer.save_session(&child).await?;
+        assert!(writer
+            .list_sessions_by_run_status("suspended")
+            .await?
+            .is_empty());
+        let mut running = writer.list_sessions_by_run_status("running").await?;
+        running.sort_unstable();
+        assert_eq!(running, vec![child_row.clone(), root_row.clone()]);
+
+        writer
+            .session_list_index
+            .edit_cached(&child.id, |entry| {
+                entry.last_run_status = Some("completed".into());
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            writer.list_sessions_by_run_status("running").await?,
+            vec![root_row.clone()]
+        );
+        assert_eq!(
+            writer.list_sessions_by_run_status("completed").await?,
+            vec![child_row]
+        );
+
+        assert!(writer.delete_session(&child.id).await?);
+        peer.refresh_session_list_snapshot().await?;
+        assert!(peer
+            .list_sessions_by_run_status("suspended")
+            .await?
+            .is_empty());
+        assert_eq!(
+            peer.list_sessions_by_run_status("running").await?,
+            vec![root_row]
+        );
         Ok(())
     }
 
