@@ -27,7 +27,6 @@ on:
       - 'crates/app/bamboo-server/src/app_state/mod.rs'
       - 'crates/app/bamboo-server/src/app_state/wake_reconciler.rs'
       - 'crates/engine/bamboo-engine/src/runtime/runner/state_bridge.rs'
-      - '.github/workflows/observer-subscriptions.yml'
 
 permissions:
   contents: read

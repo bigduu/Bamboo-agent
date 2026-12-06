@@ -8,7 +8,6 @@ const { test } = require("node:test");
 const { runInNewContext } = require("node:vm");
 const read = file => fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n");
 const ci = read(".github/workflows/ci.yml");
-const frontend = read(".github/workflows/frontend-acceptance.yml");
 function job(source, id) {
   const marker = `\n  ${id}:\n`;
   const start = source.indexOf(marker); assert.notEqual(start, -1, `missing ${id}`);
@@ -301,11 +300,9 @@ test("required feature summaries reject every unsuccessful selected owner", () =
 });
 
 test("standalone duplicate acceptances are manual and unique isolation and CodeQL remain on feature", () => {
-  for (const name of ["frontend-acceptance.yml", "actor-snapshot-windows.yml", "ticket-platform-adapter.yml"]) {
-    const source = read(".github/workflows/" + name), header = source.split("\njobs:\n")[0];
-    assert.match(header, /on:\n  workflow_dispatch:/);
-    assert.doesNotMatch(header, /pull_request:|push:/);
-  }
+  const ticket = read(".github/workflows/ticket-platform-adapter.yml").split("\njobs:\n")[0];
+  assert.match(ticket, /on:\n  workflow_dispatch:/);
+  assert.doesNotMatch(ticket, /pull_request:|push:/);
   const codeql = read(".github/workflows/codeql.yml");
   assert.match(codeql, /pull_request:\n    branches: \[ dev \]/);
   assert.match(codeql, /language: \[ actions, javascript-typescript, python, rust \]/);
@@ -315,7 +312,7 @@ test("standalone duplicate acceptances are manual and unique isolation and CodeQ
   assert.doesNotMatch(isolation, /branches: \[[^\]]*main/);
   assert.doesNotMatch(isolation, /node --test[^\n]*(?:release-frontend-policy|lotus-next-artifact)/, "Quick Checks already owns these suites");
   // These accepted joint/API-only configurations are intentionally distinct.
-  for (const name of ["trusted-observer.yml", "delegated-planner-acceptance.yml", "observer-subscriptions.yml"]) assert.match(read(".github/workflows/" + name), /BAMBOO_FRONTEND_BUILD_MODE: api-only/);
+  for (const name of ["trusted-observer.yml", "delegated-planner-acceptance.yml"]) assert.match(read(".github/workflows/" + name), /BAMBOO_FRONTEND_BUILD_MODE: api-only/);
 });
 
 test("Windows Project acceptance requires an exact source and stays on its manual owner", () => {
@@ -362,67 +359,6 @@ test("the Windows Ticket probes are opt-in and exact-source", () => {
   assert.match(windows, /if: always\(\) && inputs\.windows_ticket_probe_sha != ''/);
   const exactChecks = windows.match(/test "\$\(git rev-parse HEAD\)" = "\$EXPECTED_PROBE_SHA"\n\s+source_status=\$\(git status --porcelain --untracked-files=all\)\n\s+test -z "\$source_status"/g);
   assert.equal(exactChecks?.length, 2);
-});
-
-test("frontend source acceptance retains the exact-head build and focused frontend tests", () => {
-  assert.doesNotMatch(frontend.split("\njobs:\n")[0], /pull_request:|push:/);
-  assert.doesNotMatch(frontend, /branches: \[dev\]|paths:/);
-  assert.match(frontend, /snapshot_sha:\n.*\n        required: true\n        type: string/);
-  for (const id of ["lint", "build", "test"]) {
-    const block = job(frontend, id);
-    assert.match(block, /ref: \$\{\{ github.event_name == 'pull_request' && github.event.pull_request.head.sha \|\| github.sha \}\}/);
-    assert.match(block, /test "\$EXPECTED_SNAPSHOT_SHA" = "\$GITHUB_SHA"/);
-    assert.match(block, /source_status="\$\(git status --porcelain --untracked-files=all\)"/);
-    assert.match(block, /test -z "\$source_status"/);
-    assert.doesNotMatch(block, /continue-on-error:/);
-  }
-  assert.ok(job(frontend, "build").includes("        run: cargo build --locked\n"));
-  for (const mode of ["--no-run", "--no-fail-fast"]) {
-    for (const target of [
-      "-p bamboo-agent --test frontend_packaging",
-      "-p bamboo-server --test frontend_build_contract",
-      "-p bamboo-server --lib services::frontend_package::tests",
-    ]) assert.ok(job(frontend, "test").includes(`          cargo test --locked ${mode} ${target}\n`));
-  }
-  assert.doesNotMatch(job(frontend, "test"), /^\s*cargo test --locked --(?:no-run|no-fail-fast)\s*$/m);
-  assert.match(job(frontend, "lint"), /cargo clippy --all-features --/);
-});
-
-test("source guards propagate Git inspection errors and reject dirty or mismatched sources", (t) => {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "bamboo-ci-source-"));
-  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
-  const repo = path.join(directory, "repo"); const bin = path.join(directory, "bin");
-  fs.mkdirSync(repo); fs.mkdirSync(bin); fs.writeFileSync(path.join(repo, "Cargo.lock"), "# fixture\n");
-  const git = (...args) => {
-    const result = spawnSync("git", args, { cwd: repo, encoding: "utf8" });
-    assert.equal(result.status, 0, result.stderr); return result.stdout.trim();
-  };
-  const realGit = spawnSync("which", ["git"], { encoding: "utf8" }).stdout.trim();
-  git("init", "-q"); git("add", ".");
-  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture");
-  const sha = git("rev-parse", "HEAD");
-  const tree = git("rev-parse", "HEAD^{tree}");
-  fs.writeFileSync(path.join(bin, "git"), '#!/bin/bash\nif [[ "$1" == status && "$FAIL_STATUS" == 1 ]]; then echo "fatal: inspection failed" >&2; exit 23; fi\nexec "$REAL_GIT" "$@"\n', { mode: 0o755 });
-  const guards = [];
-  for (const source of [job(frontend, "lint"), job(frontend, "build"), job(frontend, "test")]) {
-    for (const step of source.split(/(?=^      - )/m)) {
-      if (step.includes("source_status=")) guards.push(script(step));
-    }
-  }
-  assert.equal(guards.length, 5);
-  for (const shell of guards) {
-    const run = (overrides = {}) => spawnSync("bash", ["-c", shell], { cwd: repo, encoding: "utf8", env: { ...process.env,
-      PATH: `${bin}${path.delimiter}${process.env.PATH}`, REAL_GIT: realGit, FAIL_STATUS: "0",
-      GITHUB_SHA: sha, EXPECTED_SHA: sha, EXPECTED_TREE: tree,
-      BUILD_SOURCE_SHA: sha, BUILD_SOURCE_TREE: tree, GITHUB_OUTPUT: path.join(directory, "outputs"),
-      GITHUB_EVENT_NAME: "workflow_dispatch", EXPECTED_SNAPSHOT_SHA: sha, ...overrides } });
-    assert.equal(run().status, 0);
-    assert.notEqual(run({ FAIL_STATUS: "1" }).status, 0, "Git status failure must not be clean success");
-    assert.notEqual(run({ GITHUB_SHA: "b".repeat(40), EXPECTED_SHA: "b".repeat(40) }).status, 0);
-    fs.writeFileSync(path.join(repo, "untracked"), "dirty\n"); assert.notEqual(run().status, 0); fs.unlinkSync(path.join(repo, "untracked"));
-    fs.writeFileSync(path.join(repo, "Cargo.lock"), "# changed\n"); assert.notEqual(run().status, 0);
-    git("add", "Cargo.lock"); assert.notEqual(run().status, 0); git("reset", "--hard", sha);
-  }
 });
 
 const pythonBody = (body, delimiter) => body.split(`<<'${delimiter}'\n`)[1].split(`\n${delimiter}`)[0];

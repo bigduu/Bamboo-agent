@@ -11,10 +11,8 @@ gh workflow run ticket-platform-adapter.yml -R bigduu/Bamboo-agent \
   --ref "$candidate_branch" -f windows_project_sha="$candidate_sha"
 ```
 
-`frontend-acceptance.yml` checks the embedded frontend package, build scripts and
-server resources. The relevant checks belong in feature CI; a standalone manual
-run is diagnosis, not another automatic release or Main test. Lotus browser E2E
-is a separate frontend test.
+Feature CI checks the embedded frontend package, build scripts and server
+resources. Lotus browser E2E runs in the frontend repository.
 
 The Linux and Windows ARM64 embedded frontend jobs upload their Cargo output and
 bounded Host failure diagnostics on failure. The `arm64-embedded-frontend` artifact
@@ -22,8 +20,7 @@ name includes the target, workflow run and attempt.
 
 The shared `observer-api-lint.yml` owns the five-library API-only Clippy check.
 `trusted-observer.yml` runs both Observer runtime selections in one feature job,
-reusing compatible compiled output and running the shared serde case once. The
-original subscription workflow remains available for manual diagnosis.
+reusing compatible compiled output and running the shared serde case once.
 
 The canonical feature driver runs the nine retained Planner artifact and
 recovery cases serially from its compiled default engine test binary. Retained
