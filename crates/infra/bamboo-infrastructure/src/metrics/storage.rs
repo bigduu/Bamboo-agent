@@ -1191,6 +1191,7 @@ impl MetricsStorage for SqliteMetricsStorage {
                 -- Repeated or interrupted initialization always retains a session lookup.
                 DROP INDEX IF EXISTS idx_round_session;
                 CREATE INDEX IF NOT EXISTS idx_round_started_at ON round_metrics(started_at);
+                CREATE INDEX IF NOT EXISTS idx_round_model_started_at ON round_metrics(model, started_at);
                 CREATE INDEX IF NOT EXISTS idx_prompt_memory_project_observed_at ON prompt_memory_round_observations(project_id, observed_at, round_id);
                 CREATE INDEX IF NOT EXISTS idx_prompt_memory_item_memory_round ON prompt_memory_project_exposures(memory_id, round_id);
                 CREATE TABLE IF NOT EXISTS forward_request_metrics (
@@ -1939,32 +1940,14 @@ impl MetricsStorage for SqliteMetricsStorage {
                 },
             )?;
 
-            let mut tool_params = Vec::new();
-            let tool_clause = if model.is_some() {
-                build_started_at_model_where_clause(
-                    "tool_call_metrics.started_at",
-                    "round_metrics.model",
-                    start_date,
-                    end_date,
-                    model.as_deref(),
-                    &mut tool_params,
-                )
+            let (tool_source, tool_clause, tool_params) = if model.is_some() {
+                model_tool_query_parts(connection, start_date, end_date, model.as_deref(), false)?
             } else {
-                build_started_at_where_clause(
-                    "started_at",
-                    start_date,
-                    end_date,
-                    &mut tool_params,
-                )
+                let mut params = Vec::new();
+                let filter = build_started_at_where_clause("started_at", start_date, end_date, &mut params);
+                ("tool_call_metrics", filter, params)
             };
-            let tool_sql = if model.is_some() {
-                format!(
-                    "SELECT COUNT(*) FROM tool_call_metrics JOIN round_metrics ON round_metrics.round_id = tool_call_metrics.round_id {}",
-                    tool_clause
-                )
-            } else {
-                format!("SELECT COUNT(*) FROM tool_call_metrics {}", tool_clause)
-            };
+            let tool_sql = format!("SELECT COUNT(*) FROM {tool_source} {tool_clause}");
             let total_tool_calls = connection.query_row(
                 &tool_sql,
                 params_from_iter(tool_params.iter()),
@@ -2100,18 +2083,10 @@ impl MetricsStorage for SqliteMetricsStorage {
 
             // A tool call has no model column, so attribute it through its
             // owning round while retaining the tool call's own occurrence date.
-            let mut tool_params = Vec::new();
-            let tool_clause = build_started_at_model_where_clause(
-                "tool_call_metrics.started_at",
-                "round_metrics.model",
-                start_date,
-                end_date,
-                model.as_deref(),
-                &mut tool_params,
-            );
+            let (tool_source, tool_clause, tool_params) =
+                model_tool_query_parts(connection, start_date, end_date, model.as_deref(), true)?;
             let tool_sql = format!(
-                "SELECT round_metrics.model, COUNT(*) FROM tool_call_metrics JOIN round_metrics ON round_metrics.round_id = tool_call_metrics.round_id {} GROUP BY round_metrics.model",
-                tool_clause
+                "SELECT round_metrics.model, COUNT(*) FROM {tool_source} {tool_clause} GROUP BY round_metrics.model",
             );
             {
                 let mut stmt = connection.prepare(&tool_sql)?;
@@ -2348,7 +2323,7 @@ impl MetricsStorage for SqliteMetricsStorage {
                 model.as_deref(),
             )?;
             let mut tool_by_day =
-                load_tool_breakdown_by_day(connection, &start_bound, &end_bound, model.as_deref())?;
+                load_tool_breakdown_by_day(connection, start_date, end_date, model.as_deref())?;
 
             // A continuation day may have rounds or tools but no new session.
             // Build the output keyset from all three occurrence dimensions so
@@ -2958,6 +2933,90 @@ fn build_started_at_model_where_clause(
         params_vec.push(model.to_string());
     }
     where_clause
+}
+
+const TOOL_ROUND_JOIN: &str =
+    "tool_call_metrics JOIN round_metrics ON round_metrics.round_id = tool_call_metrics.round_id";
+const TOOL_DATE_FIRST_JOIN: &str = "tool_call_metrics CROSS JOIN round_metrics ON round_metrics.round_id = tool_call_metrics.round_id";
+const TOOL_MODEL_FIRST_JOIN: &str = "round_metrics CROSS JOIN tool_call_metrics ON round_metrics.round_id = tool_call_metrics.round_id";
+const TOOL_ROUND_SCAN_JOIN: &str = "round_metrics NOT INDEXED CROSS JOIN tool_call_metrics ON round_metrics.round_id = tool_call_metrics.round_id";
+
+fn model_tool_query_parts(
+    connection: &Connection,
+    start_date: Option<NaiveDate>,
+    end_date: Option<NaiveDate>,
+    model: Option<&str>,
+    grouped_by_model: bool,
+) -> MetricsResult<(&'static str, String, Vec<String>)> {
+    let mut params = Vec::new();
+    let mut filter = build_started_at_where_clause(
+        "tool_call_metrics.started_at",
+        start_date,
+        end_date,
+        &mut params,
+    );
+    let Some(model) = model else {
+        return Ok((TOOL_ROUND_JOIN, filter, params));
+    };
+
+    // Choose the outer side by comparing bounded index probes. Rare models
+    // finish both probes quickly, while a popular model and a short date
+    // range can still use the tool date index even without planner statistics.
+    // The probes guide execution order and leave the final predicates intact.
+    const QUICK_LIMIT: i64 = 512;
+    const MAX_PROBE_LIMIT: i64 = 32_768;
+    let round_count = |limit: i64| {
+        connection.query_row(
+            "SELECT COUNT(*) FROM (SELECT 1 FROM round_metrics WHERE model = ?1 LIMIT ?2)",
+            params![model, limit],
+            |row| row.get::<_, i64>(0),
+        )
+    };
+    let model_rounds = round_count(QUICK_LIMIT)?;
+    let source = if filter.is_empty() {
+        filter = "WHERE round_metrics.model = ?".into();
+        if model_rounds < QUICK_LIMIT {
+            TOOL_MODEL_FIRST_JOIN
+        } else {
+            TOOL_ROUND_SCAN_JOIN
+        }
+    } else {
+        let from = if model_rounds == QUICK_LIMIT && start_date == end_date {
+            // Keep the date seek for single-day reports when the quick
+            // model probe cannot rule out scanning a popular model.
+            TOOL_DATE_FIRST_JOIN
+        } else {
+            let limit = if model_rounds < QUICK_LIMIT {
+                model_rounds + 1
+            } else {
+                MAX_PROBE_LIMIT
+            };
+            let probe =
+                format!("SELECT COUNT(*) FROM (SELECT 1 FROM tool_call_metrics {filter} LIMIT ?)");
+            let limit = limit.to_string();
+            let dated_tools: i64 = connection.query_row(
+                &probe,
+                params_from_iter(params.iter().chain(std::iter::once(&limit))),
+                |row| row.get(0),
+            )?;
+            let model_first = model_rounds < dated_tools
+                && (model_rounds < QUICK_LIMIT || round_count(dated_tools)? < dated_tools);
+            if model_first {
+                TOOL_MODEL_FIRST_JOIN
+            } else if grouped_by_model && dated_tools == MAX_PROBE_LIMIT {
+                // Both inputs reached the probe cap. Preserve the model
+                // rollup's round-first scan to avoid grouping date-ordered
+                // tool rows after looking up each owning round.
+                TOOL_ROUND_SCAN_JOIN
+            } else {
+                TOOL_DATE_FIRST_JOIN
+            }
+        };
+        filter.push_str(" AND round_metrics.model = ?");
+        from
+    };
+    params.push(model.to_string());
+    Ok((source, filter, params))
 }
 
 fn build_session_where_clause(
@@ -3777,44 +3836,23 @@ fn load_model_breakdown_by_day(
     Ok(by_day)
 }
 
-/// Loads per-tool invocation counts for a whole date range in ONE grouped query
-/// (`GROUP BY date_key, tool_name`), keyed by day — the tool-call analogue of
-/// [`load_model_breakdown_by_day`], used to avoid the daily-metrics N+1.
-///
-/// # Arguments
-///
-/// * `connection` - Database connection to use
-/// * `start_bound` / `end_bound` - Half-open `started_at` range.
-///
-/// # Returns
-///
-/// `date -> (tool name -> invocation count)` for every day with tool calls in range.
+/// Loads per-tool invocation counts grouped by day and tool name.
 fn load_tool_breakdown_by_day(
     connection: &Connection,
-    start_bound: &str,
-    end_bound: &str,
+    start_date: NaiveDate,
+    end_date: NaiveDate,
     model: Option<&str>,
 ) -> MetricsResult<HashMap<NaiveDate, HashMap<String, u32>>> {
-    let model_clause = if model.is_some() {
-        " AND round_metrics.model = ?3"
-    } else {
-        ""
-    };
+    let (source, filter, params_vec) =
+        model_tool_query_parts(connection, Some(start_date), Some(end_date), model, false)?;
     let sql = format!(
         r#"
         SELECT date(tool_call_metrics.started_at) AS date_key, tool_call_metrics.tool_name, COUNT(*)
-        FROM tool_call_metrics
-        JOIN round_metrics ON round_metrics.round_id = tool_call_metrics.round_id
-        WHERE tool_call_metrics.started_at >= ?1 AND tool_call_metrics.started_at < ?2{}
+        FROM {source}
+        {filter}
         GROUP BY date_key, tool_name
-        "#,
-        model_clause
+        "#
     );
-
-    let mut params_vec = vec![start_bound.to_string(), end_bound.to_string()];
-    if let Some(model) = model {
-        params_vec.push(model.to_string());
-    }
     let mut stmt = connection.prepare(&sql)?;
     let mut rows = stmt.query(params_from_iter(params_vec.iter()))?;
     let mut by_day: HashMap<NaiveDate, HashMap<String, u32>> = HashMap::new();
@@ -4032,6 +4070,7 @@ mod tests {
     fn assert_round_indexes(connection: &rusqlite::Connection) {
         for (name, expected) in [
             ("idx_round_session_started_at", ["session_id", "started_at"]),
+            ("idx_round_model_started_at", ["model", "started_at"]),
             ("idx_tool_round_started_at", ["round_id", "started_at"]),
         ] {
             let columns = connection
@@ -4126,6 +4165,49 @@ mod tests {
                     .map(|tool| format!("index-tool-0-{round_index}-{tool}"))
                     .collect::<Vec<_>>()
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn model_filtered_tool_counts_keep_tool_dates_on_both_join_paths() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("metrics.db");
+        let storage = SqliteMetricsStorage::new(&path);
+        storage.init().await.unwrap();
+        let connection = super::open_connection(&path).unwrap();
+        seed_round_index_fixture(&connection);
+        connection
+            .execute_batch(
+                "UPDATE round_metrics SET model = 'preview' WHERE round_id = 'index-round-0-0';
+                 UPDATE tool_call_metrics SET started_at = '2026-02-10T12:00:00Z'
+                 WHERE tool_call_id = 'index-tool-0-0-0';",
+            )
+            .unwrap();
+
+        let session_day = NaiveDate::from_ymd_opt(2026, 2, 10).unwrap();
+        let old_round_day = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        for (day, model, source, expected_tools) in [
+            (session_day, "preview", super::TOOL_MODEL_FIRST_JOIN, 1),
+            (old_round_day, "model", super::TOOL_DATE_FIRST_JOIN, 0),
+        ] {
+            let (selected_source, _, _) = super::model_tool_query_parts(
+                &connection,
+                Some(day),
+                Some(day),
+                Some(model),
+                false,
+            )
+            .unwrap();
+            assert_eq!(selected_source, source);
+
+            let filter = ModelMetricsDateFilter {
+                start_date: Some(day),
+                end_date: Some(day),
+                model: Some(model.into()),
+            };
+            let summary = storage.summary_filtered(filter).await.unwrap();
+            assert_eq!(summary.total_tool_calls, expected_tools);
+            assert_eq!(summary.total_tokens.total_tokens, 0);
         }
     }
 
