@@ -212,6 +212,16 @@ impl TokenBudget {
             .min(self.max_input_tokens.unwrap_or(u32::MAX))
     }
 
+    pub fn context_pressure(&self, estimated_input_tokens: u32) -> Option<ContextPressureUsage> {
+        let window_tokens = self.compression_window_tokens();
+        (window_tokens > 0).then(|| ContextPressureUsage {
+            estimated_input_tokens,
+            window_tokens,
+            usage_percent: f64::from(estimated_input_tokens) / f64::from(window_tokens) * 100.0,
+            trigger_tokens: self.compression_trigger_context_tokens(),
+        })
+    }
+
     /// Maximum output that fits the measured request and this model's window.
     pub fn output_limit_for_input(&self, input_tokens: u32) -> u32 {
         if input_tokens > self.input_ceiling() {
@@ -398,8 +408,18 @@ impl ProviderPromptUsage {
     }
 }
 
+/// Estimated input pressure against the model's effective compression window.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct ContextPressureUsage {
+    pub estimated_input_tokens: u32,
+    pub window_tokens: u32,
+    /// Preflight may raise this estimate using the last observed pressure.
+    pub usage_percent: f64,
+    pub trigger_tokens: u32,
+}
+
 /// Token budget usage information sent to frontend.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TokenBudgetUsage {
     pub system_tokens: u32,
     pub summary_tokens: u32,
@@ -423,6 +443,10 @@ pub struct TokenBudgetUsage {
     /// or the provider did not report usable prompt usage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_prompt_usage: Option<ProviderPromptUsage>,
+    /// Provider-visible request estimate, separate from the legacy message
+    /// breakdown and the provider's reported usage and cache counters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_pressure: Option<ContextPressureUsage>,
 }
 
 #[cfg(test)]
