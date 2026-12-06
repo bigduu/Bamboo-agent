@@ -27,7 +27,7 @@ impl PendingPage {
             binding: binding.clone(),
             mentions: page
                 .iter()
-                .filter(|message| message.post.mention == Some(binding.member.id))
+                .filter(|message| message.post.recipients().any(|id| id == binding.member.id))
                 .cloned()
                 .collect(),
         })
@@ -136,7 +136,7 @@ impl Discussions {
         let data = json!({
             "group_id": binding.group_id, "group_title": binding.title, "sequence": message.sequence,
             "author": message.author, "author_kind": message.kind, "text": message.post.text,
-            "recipient_role": message.mention_role,
+            "recipient_role": message.recipient_role(member_id),
         });
         let envelope = SessionMessageEnvelope {
             id: SessionMessageId::stable("discussion-mention:v1", &json!([binding.group_id, binding.member.id, message.sequence])),

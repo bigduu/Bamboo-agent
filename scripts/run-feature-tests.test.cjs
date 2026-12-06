@@ -38,9 +38,9 @@ test("feature shards partition package targets and additive owners exactly once"
   const agent = packages.find(item => item.name === "bamboo-agent");
   const agentShards = [
     ["ticket_runtime", "ticket_runtime_files", "ticket_runtime_publication"],
-    ["actor_recovery"],
-    ["local_actor"],
-    ["actor_dispatch", "project_shell_server"],
+    ["actor_recovery", "local_actor"],
+    ["actor_dispatch"],
+    ["project_shell_server"],
   ];
   agentShards.forEach((names, index) => {
     const targets = integrationTargets(agent, "agent-tests-" + index);
