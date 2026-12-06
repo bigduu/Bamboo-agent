@@ -13,7 +13,7 @@
 //! `sessions.json` at first open. A corrupt legacy file is backed up and invokes
 //! [`SessionStoreV2::rebuild_index_from_disk`] to recover rows from session files.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -1306,6 +1306,12 @@ pub struct SessionIndexEntry {
 }
 
 impl SessionIndexEntry {
+    fn recovery_status(&self) -> Option<&'static str> {
+        self.last_run_status
+            .as_deref()
+            .and_then(ActiveRunStatusIndex::indexed_status)
+    }
+
     fn project_activity(&self) -> Option<(&str, DateTime<Utc>)> {
         self.project_id
             .as_deref()
@@ -1442,6 +1448,36 @@ impl ProjectActivityIndex {
     }
 }
 
+/// The statuses queried by restart reconciliation and the periodic watchdog.
+/// Finished runs do not occupy this index.
+#[derive(Debug, Clone, Default)]
+struct ActiveRunStatusIndex {
+    by_status: HashMap<&'static str, BTreeSet<String>>,
+}
+
+impl ActiveRunStatusIndex {
+    fn indexed_status(status: &str) -> Option<&'static str> {
+        ["running", "suspended"]
+            .into_iter()
+            .find(|candidate| *candidate == status)
+    }
+
+    fn replace(&mut self, id: &str, previous: Option<&'static str>, next: Option<&'static str>) {
+        if previous == next {
+            return;
+        }
+        if let Some(ids) = previous.and_then(|status| self.by_status.get_mut(status)) {
+            ids.remove(id);
+        }
+        if let Some(status) = next {
+            self.by_status
+                .entry(status)
+                .or_default()
+                .insert(id.to_owned());
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionsIndex {
     pub version: u32,
@@ -1454,6 +1490,8 @@ pub struct SessionsIndex {
     project_categories: ProjectCategoryCounts,
     #[serde(skip)]
     project_activity: ProjectActivityIndex,
+    #[serde(skip)]
+    active_runs: ActiveRunStatusIndex,
     /// Durable crash-resume marker for an old/corrupt index rebuild. It lets a
     /// second constructor join an in-progress rebuild without clearing entries
     /// already recovered (or concurrently published by live session saves).
@@ -1470,6 +1508,7 @@ impl SessionsIndex {
             projected_at: HashMap::new(),
             project_categories: ProjectCategoryCounts::default(),
             project_activity: ProjectActivityIndex::default(),
+            active_runs: ActiveRunStatusIndex::default(),
             rebuild_in_progress: false,
         }
     }
@@ -1487,24 +1526,27 @@ impl SessionsIndex {
         }
     }
 
-    fn rebuild_project_projections(&mut self) {
+    fn rebuild_derived_indexes(&mut self) {
         let mut categories = ProjectCategoryCounts::default();
         let mut activity = ProjectActivityIndex::default();
-        for entry in self.sessions.values() {
+        let mut active_runs = ActiveRunStatusIndex::default();
+        for (id, entry) in &self.sessions {
             if let Some((project, category)) = entry.root_project_category() {
                 categories.increment(project, category);
             }
             if let Some((project, timestamp)) = entry.project_activity() {
                 activity.increment(project, timestamp);
             }
+            active_runs.replace(id, None, entry.recovery_status());
         }
         self.project_categories = categories;
         self.project_activity = activity;
+        self.active_runs = active_runs;
     }
 
     fn replace_cached_snapshot(&mut self, mut snapshot: Self) {
         snapshot.retain_projections(self);
-        snapshot.rebuild_project_projections();
+        snapshot.rebuild_derived_indexes();
         *self = snapshot;
     }
 }
@@ -10945,11 +10987,24 @@ impl Storage for SessionStoreV2 {
         status: &str,
     ) -> io::Result<Vec<(String, Option<String>)>> {
         let index = self.index.read().await;
+        let result_row =
+            |entry: &SessionIndexEntry| (entry.id.clone(), entry.parent_session_id.clone());
+        if let Some(status) = ActiveRunStatusIndex::indexed_status(status) {
+            return Ok(index
+                .active_runs
+                .by_status
+                .get(status)
+                .into_iter()
+                .flatten()
+                .filter_map(|id| index.sessions.get(id))
+                .map(result_row)
+                .collect());
+        }
         Ok(index
             .sessions
             .values()
             .filter(|entry| entry.last_run_status.as_deref() == Some(status))
-            .map(|entry| (entry.id.clone(), entry.parent_session_id.clone()))
+            .map(result_row)
             .collect())
     }
 
