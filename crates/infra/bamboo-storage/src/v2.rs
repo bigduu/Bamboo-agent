@@ -366,6 +366,7 @@ const SESSION_INDEX_LOCK_FILE: &str = ".sessions-index.lock";
 const SESSION_WRITE_LOCK_DIR: &str = ".session-write-locks";
 const ACTOR_TREE_LOCK_DIR: &str = ".actor-tree-locks";
 const ACTOR_TREE_REVISION_FILE: &str = ".actor-tree-revision.json";
+pub const NATIVE_CHILD_PLACEMENT_KEY: &str = "runtime.local_task.native_placement_v1";
 const MAX_ACTOR_TREE_REVISION: u64 = (1_u64 << 53) - 1;
 
 /// The revision is published before a tree-visible write. A failed write can
@@ -1111,6 +1112,7 @@ fn actor_tree_session_projection(session: &Session) -> serde_json::Value {
             session.metadata.get("runtime.local_task.observed_at"),
             session.metadata.get("runtime.local_task.reason"),
             session.metadata.get("runtime.local_task.instance"),
+            session.metadata.get(NATIVE_CHILD_PLACEMENT_KEY),
             session.metadata.get("runtime.kind"),
             session.metadata.get("external.agent_id"),
             session.metadata.get("external.protocol"),
@@ -2044,6 +2046,9 @@ pub struct SessionStoreV2 {
     persistence_metrics: Arc<SessionPersistenceMetrics>,
     provider_transcript_retention: Option<ProviderTranscriptRetention>,
     root_child_budget: RootChildBudget,
+    /// Shared by the Host's native Child runner and Actor snapshot reader.
+    /// Opening the same store in another runtime gets a new identity.
+    native_child_placement_runtime: Uuid,
     #[cfg(test)]
     recent_history_cold_reads: AtomicUsize,
     /// Coordinates destructive target lifecycle transitions with durable inbox
@@ -2115,6 +2120,7 @@ const COPY_TRANSIENT_METADATA_KEYS: &[&str] = &[
     bamboo_domain::session::SCHEDULE_NATIVE_POLICY_METADATA_KEY,
     bamboo_domain::session::SCHEDULE_NATIVE_CHECKPOINT_METADATA_KEY,
     "runtime.host_run_id",
+    NATIVE_CHILD_PLACEMENT_KEY,
     "runtime.root_writer_observation_v1",
     "runtime.host_launch_generation",
     "runtime.host_prior_activation_fence",
@@ -2427,6 +2433,7 @@ impl SessionStoreV2 {
             persistence_metrics,
             provider_transcript_retention,
             root_child_budget,
+            native_child_placement_runtime: Uuid::new_v4(),
             #[cfg(test)]
             recent_history_cold_reads: AtomicUsize::new(0),
             session_lifecycle_lock: std::sync::Arc::new(RwLock::new(())),
