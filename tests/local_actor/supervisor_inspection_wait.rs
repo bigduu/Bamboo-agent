@@ -1,6 +1,5 @@
 //! Controlled provider + actual serve/current_exe workers, in disposable homes.
 //! This proves runtime mechanisms, not a real model's choice of coordination tools.
-#![cfg(unix)]
 
 use actix_web::{web, App, HttpResponse, HttpServer};
 use bamboo_domain::{
@@ -8,6 +7,7 @@ use bamboo_domain::{
     Storage, DEFAULT_SUPERVISOR_SESSION_ID as SUPERVISOR,
 };
 use bamboo_storage::SessionStoreV2;
+use futures::{stream, StreamExt};
 use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
@@ -387,14 +387,14 @@ fn supervisor_inspection_wait_native_host_mechanism_and_directory_followup() {
         .stack_size(32 * 1024 * 1024)
         .spawn(|| {
             actix_web::rt::System::new().block_on(async {
-                for (case, ultra) in [
+                stream::iter([
                     (Case::Completed, false),
                     (Case::Failed, true),
                     (Case::Question, false),
                     (Case::Concurrent, true),
-                ] {
-                    fixture(case, ultra).await;
-                }
+                ])
+                .for_each_concurrent(2, |(case, ultra)| Box::pin(fixture(case, ultra)))
+                .await;
             })
         })
         .unwrap()
@@ -827,5 +827,5 @@ async fn fixture(case: Case, ultra: bool) {
     assert_eq!(outcomes(&canonical(&data, SUPERVISOR).await).len(), wanted);
     eprintln!("2451 controlled-provider/native-Host case={case:?} ultra={ultra}: before_wait provider={calls}, inspect={inspect_count}; quiet_ms={quiet_ms}, quiet_delta=0; outcomes={wanted}; final_provider={}; independent_root_calls=1",probe.root_calls.load(Ordering::SeqCst));
     drop(host);
-    provider_handle.stop(true).await;
+    provider_handle.stop(false).await;
 }

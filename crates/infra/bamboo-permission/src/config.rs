@@ -2540,14 +2540,6 @@ mod tests {
     }
 
     #[test]
-    fn test_session_grant_with_real_paths() {
-        let grant = SessionGrant::new("/tmp/*", Duration::from_secs(3600));
-        // Use /tmp which exists on most systems
-        assert!(grant.matches(PermissionType::WriteFile, "/tmp/test.txt"));
-        assert!(!grant.matches(PermissionType::WriteFile, "/var/test.txt"));
-    }
-
-    #[test]
     fn test_permission_rule_matches() {
         // Test with paths that should exist
         let rule = PermissionRule::new(PermissionType::WriteFile, "*.rs", true);

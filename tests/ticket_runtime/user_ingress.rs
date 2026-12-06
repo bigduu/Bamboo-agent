@@ -1,11 +1,8 @@
 //! Actual Host transport/Inbox/SDK/replay evidence; no model-semantic claim.
-#![cfg(unix)]
-#[path = "support/ticket_runtime.rs"]
-mod fixture;
+use crate::fixture::command;
+use crate::fixture::{get, post, Fixture};
 use bamboo_domain::{Storage, DEFAULT_SUPERVISOR_SESSION_ID};
 use bamboo_storage::SessionStoreV2;
-use fixture::command;
-use fixture::{get, post, Fixture};
 use serde_json::json;
 use std::time::Duration;
 

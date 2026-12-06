@@ -37,10 +37,10 @@ test("feature shards partition package targets and additive owners exactly once"
   }
   const agent = packages.find(item => item.name === "bamboo-agent");
   const agentShards = [
-    ["ticket_runtime_files", "ticket_runtime_publication"],
-    ["ordinary_root_actor_writer", "ordinary_root_inbox_lifecycle"],
-    ["compact_subagent_facade", "remote_broker_activation"],
-    ["local_zero_tool_actor", "native_tool_ceiling"],
+    ["ticket_runtime", "ticket_runtime_files", "ticket_runtime_publication"],
+    ["actor_recovery"],
+    ["actor_dispatch"],
+    ["local_actor"],
   ];
   agentShards.forEach((names, index) => {
     const targets = integrationTargets(agent, "agent-tests-" + index);
@@ -146,7 +146,7 @@ test("ordinary owners preserve isolated defaults and feature owners select only 
       assert.deepEqual(args.slice(args.indexOf("--") + 1), SERIAL_STORAGE_SELECTORS.flatMap((name) => ["--skip", name]));
     } else assert.ok(!args.includes("--"));
   }
-  assert.equal(FEATURE_CONTEXTS.flatMap((context) => context.targets.flatMap((target) => target.added)).length, 23);
+  assert.equal(FEATURE_CONTEXTS.flatMap((context) => context.targets.flatMap((target) => target.added)).length, 22);
   assert.ok(FEATURE_CONTEXTS.find((context) => context.package === "bamboo-infrastructure")
     .targets.find((target) => target.name === "bamboo_infrastructure").added
     .includes("telemetry::config::tests::zero_export_sampling_keeps_local_spans_without_sending_them"));
@@ -224,30 +224,28 @@ test("new or removed feature cases fail closed without rerunning common defaults
   }
 });
 
-test("A95 live target catalogs keep the shared helper additive only for publication", (t) => {
+test("Ticket fault targets run only their additive cases", (t) => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "bamboo-target-runtime-")));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const helper = "fixture::startup_log_rejects_previous_launch_and_foreign_listener";
-  // Original run40425939556/Mbc2a artifact12702667670: publication was empty;
-  // files already passed this helper in its default harness. Preserve that RED.
+  const defaultCase = "actual_native_worker_writes_only_its_git_worktree_and_submits_managed_code";
   const before = { "test/ticket_runtime_publication": [], "test/ticket_runtime_files": [
-    "actual_native_worker_writes_only_its_git_worktree_and_submits_managed_code",
-    "expired_capacity_lease_cannot_admit_same_worktree_while_native_pid_is_alive", helper,
+    defaultCase,
+    "expired_capacity_lease_cannot_admit_same_worktree_while_native_pid_is_alive",
     "inspect_uses_fresh_connection_after_idle_peer_close_without_retry"] };
   const context = FEATURE_CONTEXTS.find(item => item.package === "bamboo-agent");
-  // Publication's four names came from the original failure. The files extension
-  // is the existing reviewed source expectation, not an observed feature PASS.
-  const after = { "test/ticket_runtime_publication": [helper,
+  const after = { "test/ticket_runtime_publication": [
     "actual_admission_exit_retains_exact_prepared_run_without_worker_execution",
     "actual_intent_exit_before_or_after_head_never_launches_unpublished_or_unknown_work",
     "actual_result_exit_recovers_submission_before_broker_ack_without_reexecution"].sort(),
     "test/ticket_runtime_files": [...before["test/ticket_runtime_files"],
       "actual_stopped_native_unknown_file_is_reconciled_offline_without_rewriting_or_acceptance"].sort() };
-  assert.equal(context.targets[0].added.filter(name => name === helper).length, 1);
-  assert.equal(context.targets[1].added.includes(helper), false);
   validateFeatureCatalog(context, before, after);
-  assert.throws(() => validateFeatureCatalog({ ...context, targets: context.targets.map(target => ({
-    ...target, added: target.added.filter(name => name !== helper) })) }, before, after), /Unowned additive cases/);
+  // Original run 40425939556 included a duplicate fixture case in the
+  // feature publication catalog. The default Ticket owner now runs it once.
+  assert.throws(() => validateFeatureCatalog(context, before, {
+    ...after, "test/ticket_runtime_publication": [...after["test/ticket_runtime_publication"], helper],
+  }), /Unowned additive cases/);
 
   const metadata = metadataFixture();
   metadata.packages[0].targets = context.targets.map(target => ({ name: target.name, kind: [target.kind], test: true }));
@@ -281,7 +279,7 @@ test("A95 live target catalogs keep the shared helper additive only for publicat
         for (const row of rows) fs.writeSync(options.stdio[1], JSON.stringify(row) + "\n");
         if (runtime) {
           const names = args.slice(args.indexOf("--") + 1).filter(name => !name.startsWith("--"));
-          if (!publication && fault === "repeated-default") names.push(helper);
+          if (!publication && fault === "repeated-default") names.push(defaultCase);
           for (const name of names) fs.writeSync(options.stdio[1], "test " + name + " ... ok\n");
         }
         return { status: publication && fault === "exit" ? 23 : 0 };
@@ -290,8 +288,7 @@ test("A95 live target catalogs keep the shared helper additive only for publicat
     const runtimeCalls = calls.filter(args => !args.includes("--no-run"));
     assert.equal(runtimeCalls.length, 2, "the other target retains its result after a failure");
     assert.deepEqual(runtimeCalls.map(args => args[args.indexOf("--test") + 1]), context.targets.map(target => target.name));
-    assert.equal(runtimeCalls[0].includes(helper), true);
-    assert.equal(runtimeCalls[1].includes(helper), false, "files' default helper never repeats");
+    assert.ok(runtimeCalls.every(args => !args.includes(helper) && !args.includes(defaultCase)));
     assert.equal(result.status === 0, fault === "none", fault);
     const progress = JSON.parse(fs.readFileSync(path.join(result.directory, "progress.json"), "utf8"));
     assert.equal(progress.complete, fault === "none", fault);

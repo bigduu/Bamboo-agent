@@ -1,12 +1,9 @@
 //! Actual Host/model tools/native Workers, with a scripted HTTP provider.
 //! Tests orchestration and authority, not real-model semantic judgment.
-#![cfg(unix)]
-#[path = "support/ticket_runtime.rs"]
-mod fixture;
+use crate::fixture::{get, post, Fixture, Probe};
 use bamboo_domain::{Role, Storage, DEFAULT_SUPERVISOR_SESSION_ID};
 use bamboo_engine::ticket_worker_plan::tickets::content_hash;
 use bamboo_storage::SessionStoreV2;
-use fixture::{get, post, Fixture, Probe};
 use serde_json::{json, Value};
 use std::{sync::atomic::Ordering, time::Duration};
 

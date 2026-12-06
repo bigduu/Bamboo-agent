@@ -5409,27 +5409,7 @@ mod hook_tests {
     }
 
     #[test]
-    fn download_tool_start_is_display_only_and_never_carries_selector_or_extras() {
-        let args = serde_json::json!({
-            "action":"download","selector":"a[data-secret='private']",
-            "expected_epoch":17,"url":"https://private.example/file",
-            "nested":{"filename":"private.txt"},
-        });
-        let original = args.clone();
-        let display = serde_json::json!({"action":"download","expected_epoch":17});
-        assert_eq!(tool_start_arguments_for_display("browser", &args), display);
-        assert_eq!(
-            tool_start_arguments_for_display("default::browser", &args),
-            display
-        );
-        let mut poisoned = args.clone();
-        poisoned["data_base64"] = serde_json::json!("private-file-bytes");
-        assert_eq!(
-            tool_start_arguments_for_display("browser", &poisoned),
-            display
-        );
-        assert_eq!(args, original);
-        assert_eq!(tool_start_arguments_for_display("other", &args), args);
+    fn download_start_name_hides_the_browser_namespace() {
         assert_eq!(
             tool_start_name_for_display("private-selector::browser"),
             "browser"

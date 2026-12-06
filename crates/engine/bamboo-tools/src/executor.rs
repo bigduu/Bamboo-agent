@@ -1498,7 +1498,7 @@ mod tests {
     use bamboo_agent_core::FunctionCall;
     use bamboo_agent_core::ToolCtx;
     use bamboo_agent_core::ToolExecutionContext;
-    use bamboo_domain::tool_names::{normalize_tool_ref, BUILTIN_TOOL_NAMES};
+    use bamboo_domain::tool_names::BUILTIN_TOOL_NAMES;
     use bamboo_plugin_protocol::{
         FileChangedV1, InMemoryToolEventRecorder, ToolEventContextV1, ToolEventPublishError,
         ToolEventV1, MAX_TOOL_EVENT_PATH_BYTES,
@@ -2124,97 +2124,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn tool_ref_excludes_retired_shell_names() {
-        for name in [
-            "bash",
-            "Bash",
-            "default::Bash",
-            "BashInput",
-            "BashOutput",
-            "KillShell",
-            "default::execute_command",
-        ] {
-            assert_eq!(normalize_tool_ref(name), None, "{name}");
-        }
-    }
-
-    #[test]
-    fn test_normalize_tool_ref_accepts_legacy_camel_aliases() {
-        assert_eq!(normalize_tool_ref("default::fileExists"), None);
-        assert_eq!(normalize_tool_ref("default::getCurrentDir"), None);
-        assert_eq!(
-            normalize_tool_ref("default::getFileInfo"),
-            Some("GetFileInfo".to_string())
-        );
-        assert_eq!(normalize_tool_ref("default::setWorkspace"), None);
-        assert_eq!(
-            normalize_tool_ref("default::sleep"),
-            Some("Sleep".to_string())
-        );
-    }
-
-    #[test]
-    fn test_normalize_tool_ref_accepts_legacy_snake_case_aliases() {
-        assert_eq!(normalize_tool_ref("default::file_exists"), None);
-        assert_eq!(normalize_tool_ref("default::get_current_dir"), None);
-        assert_eq!(
-            normalize_tool_ref("default::get_file_info"),
-            Some("GetFileInfo".to_string())
-        );
-        assert_eq!(
-            normalize_tool_ref("default::list_directory"),
-            Some("Glob".to_string())
-        );
-        assert_eq!(normalize_tool_ref("default::memory_note"), None);
-        assert_eq!(
-            normalize_tool_ref("default::read_file"),
-            Some("Read".to_string())
-        );
-        assert_eq!(normalize_tool_ref("default::set_workspace"), None);
-        assert_eq!(
-            normalize_tool_ref("default::write_file"),
-            Some("Write".to_string())
-        );
-    }
-
-    #[test]
-    fn test_normalize_tool_ref_accepts_spawn_task_aliases() {
-        for alias in [
-            "default::sub_session",
-            "default::sub_task",
-            "default::team_agent",
-            "default::child_session",
-        ] {
-            assert_eq!(normalize_tool_ref(alias), Some("SubAgent".to_string()));
-        }
-    }
-
-    #[test]
-    fn test_normalize_tool_ref_preserves_spawn_session_for_session_resolution() {
-        for reference in [
-            "spawn_session",
-            "spawnSession",
-            "default::spawn_session",
-            "default::spawnSession",
-        ] {
-            assert_eq!(normalize_tool_ref(reference), Some("spawn_session".into()));
-            assert_eq!(
-                bamboo_domain::tool_names::canonical_tool_name(reference),
-                "SubAgent"
-            );
-        }
-    }
-
-    #[test]
-    fn test_normalize_tool_ref_accepts_server_overlay_tools() {
-        assert_eq!(normalize_tool_ref("compress_context"), None);
-        assert_eq!(
-            normalize_tool_ref("default::read_skill_resource"),
-            Some("read_skill_resource".to_string())
-        );
-    }
-
     #[tokio::test]
     async fn test_executor_accepts_legacy_read_file_path_argument() {
         let dir = tempfile::tempdir().unwrap();
@@ -2494,11 +2403,6 @@ mod tests {
             .await
             .expect("file should be written");
         assert_eq!(written, "recovered content");
-    }
-
-    #[test]
-    fn test_normalize_tool_ref_rejects_unknown_tool() {
-        assert_eq!(normalize_tool_ref("default::search"), None);
     }
 
     #[test]

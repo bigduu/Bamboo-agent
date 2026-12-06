@@ -1,10 +1,9 @@
 //! Ordinary local Root input lifecycle through the real Host and Child processes.
 //! Only the OpenAI-compatible provider is controlled; canonical V2 storage is read-only evidence.
-#![cfg(unix)]
 
-#[path = "support/ordinary_root_host.rs"]
+#[path = "../support/ordinary_root_host.rs"]
 mod host_startup;
-#[path = "support/session_coordination_flow.rs"]
+#[path = "../support/session_coordination_flow.rs"]
 mod session_coordination_flow;
 
 use actix_web::{web, App, HttpResponse, HttpServer};
@@ -506,7 +505,7 @@ mod fixture_transport_regression {
             .to_string();
         assert!(redirect.contains("status=307"), "{redirect}");
         assert_eq!(calls.load(Ordering::SeqCst), 3, "one redirecting POST");
-        handle.stop(true).await;
+        handle.stop(false).await;
     }
 }
 
@@ -830,7 +829,7 @@ impl Fixture {
         self.probe.release_child.send_replace(true);
         self.probe.release_root.send_replace(true);
         drop(self.host.take());
-        self.provider_handle.stop(true).await;
+        self.provider_handle.stop(false).await;
     }
 }
 

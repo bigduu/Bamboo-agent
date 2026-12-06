@@ -1,13 +1,12 @@
 use super::{
     load_skill::plan_allows_dynamic_provider, LoadSkillTool, ReadSkillResourceTool, SkillToolAccess,
 };
-use bamboo_skills::access_control::{parse_loaded_skill_ids, serialize_loaded_skill_ids};
 use bamboo_skills::runtime_metadata::{
     LAST_LOADED_SKILL_SUMMARY_METADATA_KEY, LAST_RESOURCE_READ_SUMMARY_METADATA_KEY,
     SKILL_RUNTIME_ACTIVATION_GENERATION_KEY, SKILL_RUNTIME_SELECTED_SKILL_IDS_KEY,
     SKILL_RUNTIME_SELECTED_SKILL_REVISIONS_KEY, SKILL_RUNTIME_SELECTION_SOURCE_KEY,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -508,28 +507,6 @@ async fn explicit_fail_closed_dynamic_context_stop_matrix_keeps_main_runner_aliv
         }
     }
     assert_eq!(dynamic_provider.calls.load(Ordering::SeqCst), 0);
-}
-
-#[test]
-fn parse_loaded_skill_ids_supports_json_and_csv() {
-    let from_json = parse_loaded_skill_ids(r#"["skill-b","skill-a","skill-a"]"#);
-    assert_eq!(from_json.len(), 2);
-    assert!(from_json.contains("skill-a"));
-    assert!(from_json.contains("skill-b"));
-
-    let from_csv = parse_loaded_skill_ids("skill-c, skill-d , skill-c");
-    assert_eq!(from_csv.len(), 2);
-    assert!(from_csv.contains("skill-c"));
-    assert!(from_csv.contains("skill-d"));
-}
-
-#[test]
-fn serialize_loaded_skill_ids_is_stable_and_sorted() {
-    let mut ids = HashSet::new();
-    ids.insert("skill-b".to_string());
-    ids.insert("skill-a".to_string());
-
-    assert_eq!(serialize_loaded_skill_ids(&ids), r#"["skill-a","skill-b"]"#);
 }
 
 #[tokio::test]

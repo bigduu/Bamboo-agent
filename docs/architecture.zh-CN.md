@@ -89,4 +89,4 @@ flowchart TD
     Remote --> Checkout["核对分配的 Git 工作区"]
 ```
 
-宿主管理子会话的身份和历史。使用固定远端 Worker 时，Broker 投递消息，Worker 在执行前核对工作区。[远端部署架构](./design/architecture-overview.md) · [固定远端验收](../tests/remote_broker_activation.rs) · [部署服务](./guides/DEPLOY.md)
+宿主管理子会话的身份和历史。使用固定远端 Worker 时，Broker 投递消息，Worker 在执行前核对工作区。[远端部署架构](./design/architecture-overview.md) · [固定远端验收](../tests/actor_dispatch/remote_broker_activation.rs) · [部署服务](./guides/DEPLOY.md)

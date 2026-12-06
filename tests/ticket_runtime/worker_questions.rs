@@ -1,8 +1,6 @@
 //! Real five Native Workers; controlled routing evidence, not model semantics.
-#![cfg(unix)]
-#[path = "support/ticket_runtime.rs"]
-mod fixture;
-use fixture::{command, get, post, Fixture};
+use crate::fixture;
+use crate::fixture::{command, get, post, Fixture};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, sync::atomic::Ordering, time::Duration};
 

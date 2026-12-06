@@ -126,7 +126,21 @@
       "priority": 10,
       "group": "restart-takeover",
       "kind": "test",
-      "targetRegex": "^(ordinary_root_owned_inbox_restart|patrol_restart|child_owner_replacement|ticket_runtime_lifecycle|local_legacy_idle_resume|startup_sidecar_actor_fence)$"
+      "targetRegex": "^(ordinary_root_owned_inbox_restart|patrol_restart|local_legacy_idle_resume|startup_sidecar_actor_fence)$"
+    },
+    {
+      "priority": 10,
+      "group": "restart-takeover",
+      "kind": "test",
+      "targetRegex": "^ticket_runtime$",
+      "testRegex": "^runtime_lifecycle::"
+    },
+    {
+      "priority": 10,
+      "group": "restart-takeover",
+      "kind": "test",
+      "targetRegex": "^actor_recovery$",
+      "testRegex": "^child_owner_replacement::"
     },
     {
       "priority": 10,
@@ -149,7 +163,35 @@
       "priority": 20,
       "group": "cross-process",
       "kind": "test",
-      "targetRegex": "^(e2e_subprocess|bus_e2e|broker_deploy_e2e|deploy_agent_tool_e2e|remote_broker_activation|scoped_broker_worker|subagent_worker_e2e|subagent_actor_via_server|supervisor_native_stdio|ordinary_actor_mvp|ordinary_root_actor_writer|local_zero_tool_actor|local_parent_question_actor|ticket_live_host|ticket_live_worker|ticket_offline_host|ticket_offline_runtime|ticket_runtime_mvp|ticket_supervisor_acceptance|required_child_context_packet|child_ordinary_effort|child_creation_identity|native_tool_ceiling|ticket_runtime_files|ticket_runtime_publication|ticket_worker_questions|ticket_user_ingress)$"
+      "targetRegex": "^(e2e_subprocess|bus_e2e|broker_deploy_e2e|deploy_agent_tool_e2e|scoped_broker_worker|subagent_worker_e2e|subagent_actor_via_server|supervisor_native_stdio|ordinary_actor_mvp|local_parent_question_actor|ticket_live_host|ticket_live_worker|ticket_offline_host|required_child_context_packet|child_ordinary_effort|child_creation_identity|ticket_runtime_files|ticket_runtime_publication)$"
+    },
+    {
+      "priority": 20,
+      "group": "cross-process",
+      "kind": "test",
+      "targetRegex": "^ticket_runtime$",
+      "testRegex": "^(offline_runtime|runtime_mvp|supervisor_acceptance|worker_questions|user_ingress)::"
+    },
+    {
+      "priority": 20,
+      "group": "cross-process",
+      "kind": "test",
+      "targetRegex": "^local_actor$",
+      "testRegex": "^(local_zero_tool_actor|native_tool_ceiling)::"
+    },
+    {
+      "priority": 20,
+      "group": "cross-process",
+      "kind": "test",
+      "targetRegex": "^actor_recovery$",
+      "testRegex": "^ordinary_root_actor_writer::"
+    },
+    {
+      "priority": 20,
+      "group": "cross-process",
+      "kind": "test",
+      "targetRegex": "^actor_dispatch$",
+      "testRegex": "^remote_broker_activation::"
     },
     {
       "priority": 20,
@@ -171,7 +213,14 @@
       "priority": 30,
       "group": "config-credentials",
       "kind": "test",
-      "targetRegex": "^(config_comprehensive|encryption_tests|provider_instance_default_disable|named_profile_application|env_cache_isolation)$"
+      "targetRegex": "^(config_comprehensive|encryption_tests|provider_instance_default_disable|env_cache_isolation)$"
+    },
+    {
+      "priority": 30,
+      "group": "config-credentials",
+      "kind": "test",
+      "targetRegex": "^actor_dispatch$",
+      "testRegex": "^named_profile_application::"
     },
     {
       "priority": 30,
@@ -221,7 +270,14 @@
       "priority": 30,
       "group": "session-permissions",
       "kind": "test",
-      "targetRegex": "^(session_inspector_tool|session_index_token_usage|ordinary_root_inbox_lifecycle|root_parent_outcome_writer|chat_workspace_provider_isolation|create_session_workspace_provider_isolation)$"
+      "targetRegex": "^(session_inspector_tool|session_index_token_usage|root_parent_outcome_writer|chat_workspace_provider_isolation|create_session_workspace_provider_isolation)$"
+    },
+    {
+      "priority": 30,
+      "group": "session-permissions",
+      "kind": "test",
+      "targetRegex": "^actor_recovery$",
+      "testRegex": "^ordinary_root_inbox_lifecycle::"
     },
     {
       "priority": 40,
@@ -237,7 +293,21 @@
       "priority": 40,
       "group": "engine-compression",
       "kind": "test",
-      "targetRegex": "^(compact_subagent_facade|supervisor_inspection_wait|skill_output_budget)$"
+      "targetRegex": "^skill_output_budget$"
+    },
+    {
+      "priority": 40,
+      "group": "engine-compression",
+      "kind": "test",
+      "targetRegex": "^local_actor$",
+      "testRegex": "^supervisor_inspection_wait::"
+    },
+    {
+      "priority": 40,
+      "group": "engine-compression",
+      "kind": "test",
+      "targetRegex": "^actor_dispatch$",
+      "testRegex": "^compact_subagent_facade::"
     }
   ],
   "fallbackGroup": "other",
