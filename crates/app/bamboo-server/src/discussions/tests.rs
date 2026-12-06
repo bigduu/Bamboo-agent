@@ -19,6 +19,17 @@ struct Reviewer {
     group: Uuid,
 }
 
+fn discussion_call(tool: &ToolSchema, id: &str, args: Value) -> LLMChunk {
+    LLMChunk::ToolCalls(vec![ToolCall {
+        id: id.into(),
+        tool_type: "function".into(),
+        function: FunctionCall {
+            name: tool.function.name.clone(),
+            arguments: args.to_string(),
+        },
+    }])
+}
+
 #[async_trait]
 impl LLMProvider for Reviewer {
     async fn chat_stream(
@@ -32,7 +43,66 @@ impl LLMProvider for Reviewer {
             .iter()
             .find(|message| message.content.contains("Please review the pagination"));
         let tool = tools.iter().find(|tool| tool.function.name == "discussion");
-        let chunk = if let (Some(mention), Some(tool)) = (mention, tool) {
+        let proactive = messages.iter().rev().find_map(|message| {
+            if message
+                .content
+                .starts_with("There is a new message from the owner in your discussion.")
+            {
+                Some(("goal", "Checked the shared goal."))
+            } else if message
+                .content
+                .starts_with("You joined this discussion as a proactive participant.")
+            {
+                Some(("joined", "Review underway."))
+            } else {
+                None
+            }
+        });
+        let chunk = if let (Some((phase, update)), Some(tool)) = (proactive, tool) {
+            assert!(messages
+                .iter()
+                .any(|message| message.content == "PRIVATE REVIEWER CONTEXT"));
+            assert!(!messages
+                .iter()
+                .any(|message| message.content == "PRIVATE IMPLEMENTER CONTEXT"));
+            let read_id = format!("discussion-progress-read-{phase}");
+            let post_id = format!("discussion-progress-post-{phase}");
+            if messages
+                .iter()
+                .any(|message| message.tool_call_id.as_deref() == Some(post_id.as_str()))
+            {
+                LLMChunk::Token("Progress shared.".into())
+            } else if let Some(read) = messages
+                .iter()
+                .find(|message| message.tool_call_id.as_deref() == Some(read_id.as_str()))
+            {
+                let history: Value = serde_json::from_str(&read.content)
+                    .expect("Agent read its role and discussion");
+                assert_eq!(history["you"]["role"], "Review boundary cases");
+                if phase == "goal" {
+                    assert!(
+                        history["discussion"]["messages"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|message| message["post"]["text"]
+                                == "Verify the shared review goal.")
+                    );
+                }
+                discussion_call(
+                    tool,
+                    &post_id,
+                    json!({"action":"post", "group_id":self.group,
+                    "operation_id":Uuid::new_v4(), "text":update}),
+                )
+            } else {
+                discussion_call(
+                    tool,
+                    &read_id,
+                    json!({"action":"read","group_id":self.group,"after":0}),
+                )
+            }
+        } else if let (Some(mention), Some(tool)) = (mention, tool) {
             assert!(mention.content.contains("Review boundary cases"));
             assert!(messages
                 .iter()
@@ -40,16 +110,6 @@ impl LLMProvider for Reviewer {
             assert!(!messages
                 .iter()
                 .any(|m| m.content.contains("PRIVATE IMPLEMENTER CONTEXT")));
-            let call = |id: &str, args: Value| {
-                LLMChunk::ToolCalls(vec![ToolCall {
-                    id: id.into(),
-                    tool_type: "function".into(),
-                    function: FunctionCall {
-                        name: tool.function.name.clone(),
-                        arguments: args.to_string(),
-                    },
-                }])
-            };
             if messages
                 .iter()
                 .any(|message| message.tool_call_id.as_deref() == Some("discussion-post"))
@@ -72,13 +132,15 @@ impl LLMProvider for Reviewer {
                     .iter()
                     .find(|member| member["name"] == "Implementer")
                     .unwrap();
-                call(
+                discussion_call(
+                    tool,
                     "discussion-post",
                     json!({"action":"post", "group_id":self.group,
                     "operation_id":Uuid::new_v4(), "text":"Try the same cursor twice.", "mention":implementer["id"]}),
                 )
             } else {
-                call(
+                discussion_call(
+                    tool,
                     "discussion-read",
                     json!({"action":"read", "group_id":self.group, "after":0}),
                 )
@@ -210,6 +272,175 @@ async fn response_json(request: reqwest::RequestBuilder) -> Value {
     let body = response.json::<Value>().await.unwrap();
     assert_eq!(status, StatusCode::OK, "{body}");
     body
+}
+
+#[test]
+fn proactive_agent_reports_progress_on_join_and_without_mentions() {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| actix_web::rt::System::new().block_on(exercise_proactive_participation()))
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn exercise_proactive_participation() {
+    let group = Uuid::new_v4();
+    let host = Host::start(
+        group,
+        &[
+            ("implementer", "PRIVATE IMPLEMENTER CONTEXT"),
+            ("reviewer", "PRIVATE REVIEWER CONTEXT"),
+        ],
+    )
+    .await;
+    let client = Client::new();
+    response_json(client.post(host.owner_url("")).json(&json!({
+        "operation_id":group, "title":"Shared review",
+        "settings":{"session_id":"implementer","name":"Implementer","role":"Build the change"}
+    })))
+    .await;
+    let add_url = host.owner_url(&format!("/{group}/members"));
+    let settings = json!({"session_id":"reviewer","name":"Reviewer","role":"Review boundary cases","auto_participate":true});
+    let added = response_json(client.post(&add_url).json(&settings)).await;
+    assert_eq!(added["local_members"][0]["auto_participate"], false);
+    assert_eq!(added["local_members"][1]["auto_participate"], true);
+    assert_eq!(
+        response_json(client.post(&add_url).json(&settings)).await,
+        added
+    );
+    let reviewer = added["local_members"][1]["member_id"].as_str().unwrap();
+    let room = host.owner_url(&format!("/{group}"));
+    let post_url = host.owner_url(&format!("/{group}/messages"));
+    let wait_for_progress = |update: &'static str| {
+        let client = &client;
+        let room = &room;
+        async move {
+            tokio::time::timeout(Duration::from_secs(18), async {
+                loop {
+                    let page = response_json(client.get(room)).await;
+                    if let Some(post) = page["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|entry| entry["post"]["text"] == update)
+                    {
+                        assert_eq!(post["kind"], "agent");
+                        assert_eq!(post["author"]["id"], reviewer);
+                        assert!(post["post"]["mention"].is_null());
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("Missing discussion update: {update}"));
+        }
+    };
+
+    host.state.discussions.poll().await.unwrap();
+    wait_for_progress("Review underway.").await;
+    response_json(client.post(&post_url).json(&json!({
+        "operation_id": Uuid::new_v4(), "text":"Verify the shared review goal."
+    })))
+    .await;
+    host.state.discussions.poll().await.unwrap();
+    wait_for_progress("Checked the shared goal.").await;
+    host.state.discussions.poll().await.unwrap();
+    let quiet = host
+        .state
+        .session_inbox
+        .inspect("implementer")
+        .await
+        .unwrap();
+    assert_eq!(
+        quiet.pending + quiet.claimed,
+        0,
+        "the opted-out Agent stays idle through owner messages and peer progress"
+    );
+
+    let update = response_json(client.patch(format!("{add_url}/{reviewer}")).json(&json!({
+        "role":"Review boundary cases","auto_participate":false
+    })))
+    .await;
+    assert_eq!(update["local_members"][1]["auto_participate"], false);
+    response_json(client.post(&post_url).json(&json!({
+        "operation_id":Uuid::new_v4(), "text":"A new request after opt-out."
+    })))
+    .await;
+    host.state.discussions.poll().await.unwrap();
+    let page = response_json(client.get(&room)).await;
+    assert_eq!(page["messages"].as_array().unwrap().len(), 4);
+    let history = host
+        .state
+        .storage
+        .load_session("reviewer")
+        .await
+        .unwrap()
+        .unwrap();
+    let notices: Vec<_> = history
+        .messages
+        .iter()
+        .filter(|message| {
+            message
+                .content
+                .starts_with("You joined this discussion as a proactive participant.")
+                || message
+                    .content
+                    .starts_with("There is a new message from the owner in your discussion.")
+        })
+        .collect();
+    assert_eq!(
+        notices.len(),
+        2,
+        "peer progress and later opt-out messages generate no additional activation"
+    );
+    assert!(!page.to_string().contains("PRIVATE"));
+
+    let mention = response_json(client.post(&post_url).json(&json!({
+        "operation_id":Uuid::new_v4(), "text":"Queue a directed review request.",
+        "mention":reviewer,
+    })))
+    .await;
+    let mention_sequence = mention["sequence"].as_u64().unwrap();
+    let reviewer_id = Uuid::parse_str(reviewer).unwrap();
+    let reviewer_cursor = || {
+        host.state.discussions.store.read(move |state| {
+            Ok(state
+                .group_bindings(group)
+                .find(|binding| binding.member.id == reviewer_id)
+                .unwrap()
+                .delivery_cursor)
+        })
+    };
+    host.state.discussions.poll().await.unwrap();
+    assert_eq!(reviewer_cursor().await.unwrap(), mention_sequence);
+
+    // Simulate an Inbox receipt surviving its cursor checkpoint across a setting change.
+    response_json(client.patch(format!("{add_url}/{reviewer}")).json(&json!({
+        "role":"Review boundary cases","auto_participate":true
+    })))
+    .await;
+    host.state
+        .discussions
+        .store
+        .update(move |state| {
+            let binding = state
+                .group_bindings_mut(group)
+                .find(|binding| binding.member.id == reviewer_id)
+                .unwrap();
+            binding.delivery_cursor = mention_sequence - 1;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let fresh = response_json(client.post(&post_url).json(&json!({
+        "operation_id":Uuid::new_v4(), "text":"Continue the shared review."
+    })))
+    .await;
+    host.state.discussions.poll().await.unwrap();
+    assert!(reviewer_cursor().await.unwrap() >= fresh["sequence"].as_u64().unwrap());
+    host.server.stop(true).await;
 }
 
 #[test]

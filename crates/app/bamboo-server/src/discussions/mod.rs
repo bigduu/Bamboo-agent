@@ -24,6 +24,7 @@ mod tool;
 pub(crate) use tool::DiscussionTool;
 pub(crate) const FEATURE: &str = "agent_discussions_v1";
 pub(crate) const MULTIPLE_MENTIONS_FEATURE: &str = "agent_discussion_multi_mentions_v1";
+pub(crate) const PARTICIPATION_FEATURE: &str = "agent_discussion_participation_v1";
 const MAX_GROUPS: usize = 16;
 const MAX_MEMBERS: usize = 24;
 const MAX_MESSAGES: usize = 1_000;
@@ -77,6 +78,8 @@ pub(super) struct Settings {
     pub role: String,
     #[serde(default)]
     pub wake_on_mention: bool,
+    #[serde(default)]
+    pub auto_participate: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -96,6 +99,27 @@ pub(super) struct Binding {
     session_birth: DateTime<Utc>,
     wake_on_mention: bool,
     delivery_cursor: u64,
+    #[serde(default)]
+    auto_participate: bool,
+    #[serde(default)]
+    participation_after: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    participation_start: Option<ParticipationStart>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct ParticipationStart {
+    id: Uuid,
+    created_at: DateTime<Utc>,
+}
+
+impl ParticipationStart {
+    fn new() -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            created_at: Utc::now(),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -115,9 +139,14 @@ struct LocalMemberSession {
     member_id: Uuid,
     session_id: String,
     session_birth: DateTime<Utc>,
+    auto_participate: bool,
 }
 
 impl Binding {
+    fn follows_group_message(&self, sequence: u64) -> bool {
+        self.auto_participate && sequence > self.participation_after
+    }
+
     fn matches_session(&self, session_id: &str, birth: DateTime<Utc>) -> bool {
         self.session_id == session_id && self.session_birth == birth
     }
@@ -127,6 +156,7 @@ impl Binding {
             && self.member.role == other.member.role
             && self.matches_session(&other.session_id, other.session_birth)
             && self.wake_on_mention == other.wake_on_mention
+            && self.auto_participate == other.auto_participate
     }
 }
 
@@ -146,6 +176,7 @@ fn summary(state: &store::State, primary: &Binding) -> Option<BindingSummary> {
                 member_id: binding.member.id,
                 session_id: binding.session_id.clone(),
                 session_birth: binding.session_birth,
+                auto_participate: binding.auto_participate,
             })
             .collect(),
     })
@@ -395,6 +426,9 @@ impl Discussions {
             session_birth: session.created_at,
             wake_on_mention: settings.wake_on_mention,
             delivery_cursor: 0,
+            auto_participate: settings.auto_participate,
+            participation_after: 0,
+            participation_start: settings.auto_participate.then(ParticipationStart::new),
         })
     }
 
@@ -455,28 +489,43 @@ impl Discussions {
                 let mut binding = proposed.clone();
                 binding.title = Some(group.name.clone());
                 binding.delivery_cursor = group.messages.len() as u64;
+                binding.participation_after = binding.delivery_cursor;
                 state.local_members.entry(id).or_default().push(binding);
                 group_summary(state, id)
             })
             .await
     }
 
-    async fn update_member_role(
+    async fn update_member(
         &self,
         id: Uuid,
         member_id: Uuid,
         role: String,
+        auto_participate: Option<bool>,
     ) -> Result<BindingSummary> {
         let role = role.trim().to_owned();
         bounded(&role, 512, "Enter a role of up to 512 UTF-8 bytes")?;
         let _membership = self.membership.lock().await;
         self.store
             .update(move |state| {
+                let sequence = state
+                    .groups
+                    .get(&id)
+                    .ok_or_else(binding_unavailable)?
+                    .messages
+                    .len() as u64;
                 let binding = state
                     .group_bindings_mut(id)
                     .find(|binding| binding.member.id == member_id)
                     .ok_or_else(binding_unavailable)?;
                 binding.member.role = role.clone();
+                if let Some(enabled) =
+                    auto_participate.filter(|enabled| *enabled != binding.auto_participate)
+                {
+                    binding.auto_participate = enabled;
+                    binding.participation_after = sequence;
+                    binding.participation_start = enabled.then(ParticipationStart::new);
+                }
                 group_summary(state, id)
             })
             .await
