@@ -1273,7 +1273,7 @@ async fn completed_automatic_summary_that_archives_nothing_is_not_immediately_re
 struct PendingSummaryProvider {
     started: Arc<tokio::sync::Notify>,
     dropped: Arc<tokio::sync::Notify>,
-    failure_delay: Option<std::time::Duration>,
+    failure: Option<Arc<tokio::sync::Notify>>,
 }
 
 #[async_trait::async_trait]
@@ -1293,8 +1293,8 @@ impl LLMProvider for PendingSummaryProvider {
         }
         let _drop = DropNotice(self.dropped.clone());
         self.started.notify_one();
-        if let Some(delay) = self.failure_delay {
-            tokio::time::sleep(delay).await;
+        if let Some(failure) = &self.failure {
+            failure.notified().await;
             return Err(LLMError::Stream("test summary stream failed".to_owned()));
         }
         std::future::pending().await
@@ -1312,7 +1312,7 @@ async fn stopping_a_round_cancels_pending_automatic_message_summary() {
     let provider = Arc::new(PendingSummaryProvider {
         started: started.clone(),
         dropped: dropped.clone(),
-        failure_delay: None,
+        failure: None,
     });
     let mut config = message_summary_config(provider);
     let compactions = ContextCompactions::default();
@@ -1390,7 +1390,7 @@ async fn stopping_a_round_cancels_pending_automatic_message_summary() {
     );
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn automatic_message_summary_deadline_releases_the_round_without_archiving() {
     use crate::runtime::context_compaction::ContextCompactions;
     use crate::runtime::runner::round_lifecycle::execute_llm_round;
@@ -1402,7 +1402,7 @@ async fn automatic_message_summary_deadline_releases_the_round_without_archiving
     let provider = Arc::new(PendingSummaryProvider {
         started: started.clone(),
         dropped: dropped.clone(),
-        failure_delay: None,
+        failure: None,
     });
     let mut config = message_summary_config(provider);
     let compactions = ContextCompactions::default();
@@ -1416,6 +1416,7 @@ async fn automatic_message_summary_deadline_releases_the_round_without_archiving
     let (events, mut received) = mpsc::channel(32);
     let (llm, main_requests) = prompt_capture_llm();
     {
+        let before_deadline = tokio::time::Instant::now() + Duration::from_secs(299);
         let round = execute_llm_round(
             &mut session,
             &config,
@@ -1437,13 +1438,17 @@ async fn automatic_message_summary_deadline_releases_the_round_without_archiving
             }
         }
         assert!(compactions.current("message-summary-1827").is_some());
+        // The round sets its summary deadline between polling the round and
+        // entering the provider. Keep that startup on wall time.
+        let after_deadline = tokio::time::Instant::now() + Duration::from_secs(301);
+        tokio::time::pause();
         assert!(
-            tokio::time::timeout(Duration::from_secs(299), &mut round)
+            tokio::time::timeout_at(before_deadline, &mut round)
                 .await
                 .is_err(),
             "the summary remains eligible before the five-minute deadline",
         );
-        tokio::time::timeout(Duration::from_secs(2), &mut round)
+        tokio::time::timeout_at(after_deadline, &mut round)
             .await
             .unwrap_or_else(|_| {
                 let status = std::iter::from_fn(|| received.try_recv().ok())
@@ -1504,7 +1509,7 @@ async fn mid_turn_summary_deadline_settles_with_progress_backpressure() {
     let config = message_summary_config(Arc::new(PendingSummaryProvider {
         started: started.clone(),
         dropped: dropped.clone(),
-        failure_delay: None,
+        failure: None,
     }));
     let model = config.model_name.as_deref().unwrap();
     let mut session = automatic_message_summary_session();
@@ -1630,16 +1635,17 @@ async fn automatic_summary_setup_outcomes_do_not_wait_for_progress_slots() {
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn failed_automatic_summary_reports_through_a_full_progress_queue() {
     use super::super::super::maybe_apply_mid_turn_context_compression;
     use std::time::Duration;
 
     let started = Arc::new(tokio::sync::Notify::new());
+    let failure = Arc::new(tokio::sync::Notify::new());
     let config = message_summary_config(Arc::new(PendingSummaryProvider {
         started: started.clone(),
         dropped: Arc::new(tokio::sync::Notify::new()),
-        failure_delay: Some(Duration::from_secs(299)),
+        failure: Some(failure.clone()),
     }));
     let mut session = automatic_message_summary_session();
     let llm = noop_llm();
@@ -1660,6 +1666,7 @@ async fn failed_automatic_summary_reports_through_a_full_progress_queue() {
             result.expect("automatic summary provider should start");
         }
     }
+    tokio::time::pause();
     for _ in 0..events.capacity() {
         events
             .try_send(AgentEvent::ContextCompressionStatus {
@@ -1668,7 +1675,8 @@ async fn failed_automatic_summary_reports_through_a_full_progress_queue() {
             })
             .unwrap();
     }
-    let result = tokio::time::timeout(Duration::from_secs(300), &mut compaction)
+    failure.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(1), &mut compaction)
         .await
         .expect("reporting a provider failure must not wait for a progress slot");
     assert!(matches!(result, Err(AgentError::Budget(_))));
@@ -1681,7 +1689,7 @@ async fn failed_automatic_summary_reports_through_a_full_progress_queue() {
     );
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn archive_projection_timeout_is_shared_by_the_round_reprepare() {
     use crate::runtime::runner::round_lifecycle::execute_llm_round;
     use std::time::Duration;
@@ -1772,6 +1780,7 @@ async fn archive_projection_timeout_is_shared_by_the_round_reprepare() {
                 result.expect("staged summary should reach the projection");
             }
         }
+        tokio::time::pause();
         tokio::time::timeout(Duration::from_secs(301), &mut round)
             .await
             .expect("a bookkeeping reprepare must not restart the deadline")
@@ -1797,7 +1806,7 @@ async fn archive_projection_timeout_is_shared_by_the_round_reprepare() {
     );
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn summary_archive_checkpoint_can_finish_after_the_provider_deadline() {
     use super::super::super::maybe_apply_mid_turn_context_compression;
     use std::time::Duration;
@@ -1850,6 +1859,7 @@ async fn summary_archive_checkpoint_can_finish_after_the_provider_deadline() {
                 result.expect("a timely summary should enter the archive checkpoint");
             }
         }
+        tokio::time::pause();
         let applied = tokio::time::timeout(Duration::from_secs(302), &mut compaction)
             .await
             .expect("the admitted checkpoint should complete")
