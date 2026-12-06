@@ -188,6 +188,7 @@ fn load_snapshot(connection: &Connection, header: &Header) -> io::Result<Session
         rebuild_in_progress: header.rebuild_in_progress,
         sessions,
         projected_at: Default::default(),
+        project_categories: Default::default(),
     })
 }
 
@@ -518,7 +519,9 @@ impl SessionListIndex {
         let home = directory.to_owned();
         let (connection, index) = tokio::task::spawn_blocking(move || {
             let _claim = claim;
-            open_index(&home)
+            let (connection, mut index) = open_index(&home)?;
+            index.rebuild_project_categories();
+            Ok::<_, io::Error>((connection, index))
         })
         .await
         .map_err(io::Error::other)??;
@@ -561,10 +564,8 @@ impl SessionListIndex {
                 let tx = state.connection.transaction().map_err(sql)?;
                 let current = header(&tx)?;
                 if current.generation != state.cached_generation {
-                    let mut index = load_snapshot(&tx, &current)?;
-                    let mut cached = cache.blocking_write();
-                    index.retain_projections(&cached);
-                    *cached = index;
+                    let index = load_snapshot(&tx, &current)?;
+                    cache.blocking_write().replace_cached_snapshot(index);
                     state.cached_generation = current.generation;
                 }
                 let cached = cache.blocking_read();
@@ -645,7 +646,7 @@ impl SessionListIndex {
         observed_at: SystemTime,
         keep_cached_hint: bool,
     ) -> Option<SessionIndexEntry> {
-        let mut index = self.cache.write().await;
+        let index = &mut *self.cache.write().await;
         let projected_at = index.projected_at.get(&entry.id).copied();
         let newer_projection = projected_at.is_some_and(|stamp| stamp.observed_at() > observed_at);
         let Some(cached) = index.sessions.get_mut(&entry.id) else {
@@ -662,6 +663,10 @@ impl SessionListIndex {
             if keep_cached_hint && entry.material_notification_hint.is_none() {
                 entry.material_notification_hint = cached.material_notification_hint.take();
             }
+            index.project_categories.replace(
+                cached.root_project_category(),
+                entry.root_project_category(),
+            );
             *cached = entry;
         }
         if !newer_projection {
@@ -677,8 +682,18 @@ impl SessionListIndex {
         id: &str,
         edit: impl FnOnce(&mut SessionIndexEntry) -> T,
     ) -> Option<T> {
-        let mut cache = self.cache.write().await;
-        let result = edit(cache.sessions.get_mut(id)?);
+        let cache = &mut *self.cache.write().await;
+        let entry = cache.sessions.get_mut(id)?;
+        let previous = entry
+            .root_project_category()
+            .map(|(project, category)| (project.to_owned(), category.to_owned()));
+        let result = edit(entry);
+        cache.project_categories.replace(
+            previous
+                .as_ref()
+                .map(|(project, category)| (project.as_str(), category.as_str())),
+            entry.root_project_category(),
+        );
         // A partial edit can race a directory notification for another
         // field. Reject old in-flight reads and let the next refresh hydrate
         // the entire row, regardless of the notification's mtime.
@@ -833,25 +848,32 @@ impl SessionListIndex {
                 // Commit and the local projection publish in the same owned job,
                 // so cancellation of the waiting caller cannot leave stale cache.
                 let mut index = cache.blocking_write();
-                if let Some(mut refreshed) = refreshed {
-                    refreshed.retain_projections(&index);
-                    *index = refreshed;
+                if let Some(refreshed) = refreshed {
+                    index.replace_cached_snapshot(refreshed);
                 }
                 match change {
-                    Change::Entry(id, Some(entry), _) => {
-                        index
-                            .projected_at
-                            .insert(id.clone(), ProjectionStamp::Full(SystemTime::now()));
-                        index.sessions.insert(id, *entry);
+                    Change::Entry(id, entry, _) => {
+                        let index = &mut *index;
+                        index.project_categories.replace(
+                            index
+                                .sessions
+                                .get(&id)
+                                .and_then(SessionIndexEntry::root_project_category),
+                            entry
+                                .as_deref()
+                                .and_then(SessionIndexEntry::root_project_category),
+                        );
+                        if let Some(entry) = entry {
+                            index
+                                .projected_at
+                                .insert(id.clone(), ProjectionStamp::Full(SystemTime::now()));
+                            index.sessions.insert(id, *entry);
+                        } else {
+                            index.sessions.remove(&id);
+                            index.projected_at.remove(&id);
+                        }
                     }
-                    Change::Entry(id, None, _) => {
-                        index.sessions.remove(&id);
-                        index.projected_at.remove(&id);
-                    }
-                    Change::Snapshot(mut snapshot) => {
-                        snapshot.retain_projections(&index);
-                        *index = snapshot;
-                    }
+                    Change::Snapshot(snapshot) => index.replace_cached_snapshot(snapshot),
                 }
                 index.updated_at = current.updated_at;
                 state.cached_generation = current.generation;
@@ -890,8 +912,10 @@ async fn export_when_idle(database: Weak<Database>, mut changes: mpsc::Receiver<
 #[cfg(test)]
 mod tests {
     use bamboo_domain::{
-        ActorDirectoryPort, Message, Session, SessionPresentationMutation, Storage,
+        ActorDirectoryPort, Message, ProjectId, Session, SessionPresentationMutation, Storage,
+        SESSION_CATEGORY_METADATA_KEY,
     };
+    use std::collections::BTreeMap;
 
     use super::super::SessionStoreV2;
     use super::*;
@@ -902,6 +926,114 @@ mod tests {
             .database
             .run(|state| Ok(header(&state.connection)?.generation))
             .await
+    }
+
+    #[tokio::test]
+    #[ignore = "release-mode performance benchmark"]
+    async fn benchmark_project_session_category_counts() -> io::Result<()> {
+        let project = ProjectId::parse("selected").unwrap();
+        let categories = ["Build", "Docs", "Support"];
+        let expected: BTreeMap<_, _> = categories
+            .iter()
+            .map(|name| (name.to_string(), 32))
+            .collect();
+
+        for size in [100, 1_000, 20_000, 120_000] {
+            let home = tempfile::tempdir()?;
+            let store = SessionStoreV2::new(home.path().to_owned()).await?;
+            store
+                .update_index(move |index| {
+                    index.sessions.reserve(size);
+                    for number in 0..size {
+                        let id = format!("session-{number}");
+                        let project_id = if number < 96 {
+                            "selected".to_owned()
+                        } else {
+                            format!("project-{}", number % 64)
+                        };
+                        index.sessions.insert(
+                            id.clone(),
+                            SessionIndexEntry {
+                                rel_path: format!("sessions/{id}"),
+                                root_session_id: id.clone(),
+                                id,
+                                project_id: Some(project_id),
+                                category: Some(categories[number % categories.len()].to_owned()),
+                                ..SessionIndexEntry::default()
+                            },
+                        );
+                    }
+                    Ok(())
+                })
+                .await?;
+
+            for _ in 0..10 {
+                assert_eq!(
+                    store.project_session_category_counts(&project).await,
+                    expected
+                );
+            }
+            let mut samples = Vec::with_capacity(200);
+            for _ in 0..200 {
+                let start = Instant::now();
+                let counts = store.project_session_category_counts(&project).await;
+                samples.push(start.elapsed());
+                assert_eq!(counts, expected);
+            }
+            samples.sort_unstable();
+            eprintln!(
+                "sessions={size:>6} p50={:?} p95={:?}",
+                samples[99], samples[189],
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn project_category_counts_follow_runtime_moves_and_peer_deletion() -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let writer = SessionStoreV2::new(home.path().to_owned()).await?;
+        let left = ProjectId::parse("left").unwrap();
+        let right = ProjectId::parse("right").unwrap();
+        let new_session = |id| {
+            let mut session = Session::new(id, "model");
+            session.set_project_id_meta(left.as_str());
+            session
+                .metadata
+                .insert(SESSION_CATEGORY_METADATA_KEY.into(), "Support".into());
+            session
+        };
+        let mut moved = new_session("moved-category-root");
+        writer.save_session(&moved).await?;
+        writer
+            .save_session(&new_session("kept-category-root"))
+            .await?;
+
+        let peer = SessionStoreV2::new(home.path().to_owned()).await?;
+        let one = BTreeMap::from([("Support".to_owned(), 1)]);
+        assert_eq!(
+            peer.project_session_category_counts(&left).await,
+            BTreeMap::from([("Support".to_owned(), 2)])
+        );
+
+        moved.set_project_id_meta(right.as_str());
+        moved.metadata_version += 1;
+        writer.save_runtime_state(&moved).await?;
+        assert_eq!(writer.project_session_category_counts(&left).await, one);
+        assert_eq!(writer.project_session_category_counts(&right).await, one);
+
+        assert!(writer.delete_session(&moved.id).await?);
+        assert!(writer
+            .project_session_category_counts(&right)
+            .await
+            .is_empty());
+        peer.refresh_session_list_snapshot().await?;
+        assert_eq!(peer.project_session_category_counts(&left).await, one);
+        assert!(peer
+            .project_session_category_counts(&right)
+            .await
+            .is_empty());
+        Ok(())
     }
 
     #[tokio::test]

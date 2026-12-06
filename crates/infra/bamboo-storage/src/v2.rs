@@ -1304,6 +1304,13 @@ pub struct SessionIndexEntry {
 }
 
 impl SessionIndexEntry {
+    fn root_project_category(&self) -> Option<(&str, &str)> {
+        if self.kind != SessionKind::Root {
+            return None;
+        }
+        self.project_id.as_deref().zip(self.category.as_deref())
+    }
+
     fn same_location(&self, other: &Self) -> bool {
         self.id == other.id
             && self.created_at == other.created_at
@@ -1333,6 +1340,44 @@ impl ProjectionStamp {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct ProjectCategoryCounts {
+    by_project: HashMap<String, BTreeMap<String, usize>>,
+}
+
+impl ProjectCategoryCounts {
+    fn increment(&mut self, project: &str, category: &str) {
+        *self
+            .by_project
+            .entry(project.to_owned())
+            .or_default()
+            .entry(category.to_owned())
+            .or_default() += 1;
+    }
+
+    fn replace(&mut self, previous: Option<(&str, &str)>, next: Option<(&str, &str)>) {
+        if previous == next {
+            return;
+        }
+        if let Some((project, category)) = previous {
+            if let Some(counts) = self.by_project.get_mut(project) {
+                if let Some(count) = counts.get_mut(category) {
+                    *count -= 1;
+                    if *count == 0 {
+                        counts.remove(category);
+                    }
+                }
+                if counts.is_empty() {
+                    self.by_project.remove(project);
+                }
+            }
+        }
+        if let Some((project, category)) = next {
+            self.increment(project, category);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionsIndex {
     pub version: u32,
@@ -1340,6 +1385,9 @@ pub struct SessionsIndex {
     pub sessions: HashMap<String, SessionIndexEntry>,
     #[serde(skip)]
     projected_at: HashMap<String, ProjectionStamp>,
+    /// Derived from the live catalog rows under the same cache lock.
+    #[serde(skip)]
+    project_categories: ProjectCategoryCounts,
     /// Durable crash-resume marker for an old/corrupt index rebuild. It lets a
     /// second constructor join an in-progress rebuild without clearing entries
     /// already recovered (or concurrently published by live session saves).
@@ -1354,6 +1402,7 @@ impl SessionsIndex {
             updated_at: Utc::now(),
             sessions: HashMap::new(),
             projected_at: HashMap::new(),
+            project_categories: ProjectCategoryCounts::default(),
             rebuild_in_progress: false,
         }
     }
@@ -1369,6 +1418,24 @@ impl SessionsIndex {
                 }
             }
         }
+    }
+
+    fn rebuild_project_categories(&mut self) {
+        let mut counts = ProjectCategoryCounts::default();
+        for (project, category) in self
+            .sessions
+            .values()
+            .filter_map(SessionIndexEntry::root_project_category)
+        {
+            counts.increment(project, category);
+        }
+        self.project_categories = counts;
+    }
+
+    fn replace_cached_snapshot(&mut self, mut snapshot: Self) {
+        snapshot.retain_projections(self);
+        snapshot.rebuild_project_categories();
+        *self = snapshot;
     }
 }
 
@@ -4041,17 +4108,14 @@ impl SessionStoreV2 {
         &self,
         project_id: &ProjectId,
     ) -> BTreeMap<String, usize> {
-        let index = self.index.read().await;
-        let mut counts = BTreeMap::new();
-        for entry in index.sessions.values().filter(|entry| {
-            entry.kind == SessionKind::Root
-                && entry.project_id.as_deref() == Some(project_id.as_str())
-        }) {
-            if let Some(category) = &entry.category {
-                *counts.entry(category.clone()).or_default() += 1;
-            }
-        }
-        counts
+        self.index
+            .read()
+            .await
+            .project_categories
+            .by_project
+            .get(project_id.as_str())
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub async fn recent_index_entries_matching(
