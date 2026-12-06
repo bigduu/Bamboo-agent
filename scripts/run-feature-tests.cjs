@@ -432,7 +432,7 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #3637 exercises the native Child round-trip and cold Local Chat recovery in
 // server-other. Journal cases use default Storage (packages-0), whose existing
 // V2 cleanup coverage also protects the Actor lineage. Additive cases are unchanged.
-const FEATURE_SOURCE_SHA256 = "9093e88413ea9fb5c2567ac27ef0d14845e5f6ff3ffd6edc3c703e4791004e0f";
+const FEATURE_SOURCE_SHA256 = "f6c6172df442248e596ca1723f456b1988dc93841ba0cfc2a935f98de508f0f2";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
