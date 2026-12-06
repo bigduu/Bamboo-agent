@@ -3900,7 +3900,11 @@ impl ExternalChildRunner for ActorChildRunner {
                 secrets: run_secrets.clone(),
             };
             run_spec.session_peer_send = run_spec.session_peer_discovery
-                && run_spec.permission_policy.is_some()
+                && run_spec.permission_policy.as_ref().is_some_and(|policy| {
+                    policy
+                        .resolved_modes()
+                        .is_ok_and(|(_, mode)| mode != bamboo_domain::PermissionMode::Plan)
+                })
                 && strict_remote.is_some_and(|route| {
                     route
                         .requirements
@@ -7161,13 +7165,20 @@ fn remote_peer_send_allowed(
     request: &bamboo_subagent::proto::RemotePeerSendRequest,
 ) -> bool {
     use bamboo_tools::permission::{PermissionEvaluation, PermissionOutcome};
-    if permission.policy_revision() != posture.policy_revision
-        || ensure_no_active_scoped_session_denies(permission, &caller.id).is_err()
-        || caller.parent_session_id.as_deref() != Some(request.target_session_id.as_str())
-        || caller
+    let configured_mode = permission.mode();
+    let resolution = bamboo_domain::resolve_permission_mode_with_read_only(
+        posture.resolution.requested,
+        configured_mode,
+        caller
             .agent_runtime_state
             .as_ref()
-            .is_some_and(|state| state.plan_mode.is_some())
+            .is_some_and(|state| state.plan_mode.is_some()),
+    );
+    if permission.policy_revision() != posture.policy_revision
+        || resolution != posture.resolution
+        || resolution.effective == bamboo_domain::PermissionMode::Plan
+        || ensure_no_active_scoped_session_denies(permission, &caller.id).is_err()
+        || caller.parent_session_id.as_deref() != Some(request.target_session_id.as_str())
     {
         return false;
     }
@@ -7205,7 +7216,9 @@ fn remote_peer_send_allowed(
                 PermissionOutcome::Allow { .. }
             )
         });
-    allowed && permission.policy_revision() == posture.policy_revision
+    allowed
+        && permission.policy_revision() == posture.policy_revision
+        && permission.mode() == configured_mode
 }
 
 async fn invoke_active_subagent(
@@ -15412,6 +15425,15 @@ mod tests {
             "request",
             &request
         ));
+        permission.set_mode(bamboo_domain::PermissionMode::Plan);
+        assert!(!remote_peer_send_allowed(
+            &permission,
+            &posture,
+            &child,
+            "request",
+            &request
+        ));
+        permission.set_mode(bamboo_domain::PermissionMode::Default);
         permission.add_rule(PermissionRule::new(
             PermissionType::ExecuteCommand,
             "session_message send",
