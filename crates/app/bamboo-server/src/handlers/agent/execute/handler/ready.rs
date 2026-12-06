@@ -41,7 +41,7 @@ pub(super) struct ReadyExecution<'a> {
     pub startup_turn_id: Option<String>,
     pub untrusted_inputs: Option<bamboo_engine::config::UntrustedExecutionInputs>,
     pub generate_title: bool,
-    pub origin: ExecuteOrigin,
+    pub origin: ExecuteOrigin<'a>,
     pub native_main: bool,
     pub effective_model: String,
     pub effective_reasoning_effort: Option<bamboo_domain::reasoning::ReasoningEffort>,
@@ -309,7 +309,7 @@ pub(super) async fn handle_execute_ready(context: ExecuteReadyContext<'_>) -> Ht
                 rid
             );
             let sync_info = build_sync_info_from_session(&session);
-            return already_running_response(session_id, sync_info, Some(rid));
+            return already_running_response(ready.origin, session_id, sync_info, Some(rid));
         }
     };
 
@@ -608,10 +608,10 @@ pub(super) async fn handle_execute_ready(context: ExecuteReadyContext<'_>) -> Ht
         native_binding,
         ready.upstream_retry,
         ready.live_bootstrap_resume,
-        matches!(ready.origin, ExecuteOrigin::Http),
+        ready.origin.is_http(),
     );
 
-    started_response(session_id, sync_info, run_id)
+    started_response(ready.origin, session_id, sync_info, run_id)
 }
 
 async fn rollback_startup(

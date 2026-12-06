@@ -16,26 +16,20 @@ use std::{process::Command, sync::atomic::Ordering, time::Duration};
 async fn actual_completed_plain_root_import_preserves_full_proof_and_replays_without_acceptance() {
     let mut f = Fixture::new().await;
     let id = "ticket-1481-historical-root";
-    post(
+    let execution = post(
         &f.client,
         &f.base,
         "/chat",
         &json!({
             "session_id":id,"message":"Return one plain acknowledgement without tools.",
-            "provider":"openai","model":"ticket-model","root_orchestration_only":false
+            "provider":"openai","model":"ticket-model","root_orchestration_only":false,
+            "execution":{"run_budget":{"max_rounds":2}}
         }),
     )
     .await;
     // This reader loads the Host-created Root's current derived index. A
     // reader initialized before /chat would retain an empty cached index.
     let storage = SessionStoreV2::new(f.data.clone()).await.unwrap();
-    let execution = post(
-        &f.client,
-        &f.base,
-        &format!("/execute/{id}"),
-        &json!({"max_rounds":2}),
-    )
-    .await;
     let directory = f.data.join("sessions").join(id);
     let actor_path = directory.join("actor-authority.json");
     let (mut finished, actor) = tokio::time::timeout(Duration::from_secs(90), async {

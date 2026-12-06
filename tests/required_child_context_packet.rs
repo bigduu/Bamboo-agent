@@ -5,7 +5,10 @@
 #![cfg(unix)]
 use actix_web::{web, App, HttpResponse, HttpServer};
 use bamboo_agent_core::storage::Storage;
-use bamboo_domain::{ChildContextBinding, ChildContextPacket, Message, Role, TokenBudget};
+use bamboo_domain::{
+    AgentRuntimeState, ChildContextBinding, ChildContextPacket, Message, Role,
+    SessionPermissionMode, TokenBudget,
+};
 use bamboo_storage::SessionStoreV2;
 use serde_json::{json, Value};
 use std::{
@@ -298,33 +301,27 @@ async fn fixture(case: Case) {
         .local_addr()
         .unwrap()
         .port();
-    let mut host = start_host(&data, port);
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(15))
         .build()
         .unwrap();
     let base = format!("http://127.0.0.1:{port}/api/v1");
-    await_host(&mut host, &client, &base, &data).await;
-    let created = client.post(format!("{base}/chat")).json(&json!({"session_id":"packet-root","message":"ROOT_COMPLETE_INSTRUCTION 🪷",
-        "model":"root-packet-test","provider":"openai","model_ref":{"provider":"openai","model":"root-packet-test"},
-        "permission_mode":"bypass","workspace_path":data})).send().await.unwrap();
-    assert!(
-        created.status().is_success(),
-        "chat: {}",
-        created.text().await.unwrap()
-    );
-    // Stop the real host before fixture-only authoring so metadata refresh
-    // cannot race this cold store's load/save. Reopen it after the write.
-    drop(host);
+    // Seed only the synthetic background before the Host starts. The first
+    // human message arrives over real HTTP after the live configuration change.
     let store = SessionStoreV2::new(data.clone()).await.unwrap();
-    let mut parent = store.load_session("packet-root").await.unwrap().unwrap();
+    let mut parent = bamboo_domain::Session::new("packet-root", "root-packet-test");
+    // Chat sets the requested permission mode only when creating a session.
+    // Preserve this fixture's original mode now that it seeds an existing Root.
+    parent
+        .agent_runtime_state
+        .get_or_insert_with(AgentRuntimeState::default)
+        .set_permission_mode(SessionPermissionMode::Bypass);
     for index in 0..10 {
         let mut message = Message::assistant(format!("bounded background {index}"), None);
         message.id = format!("background-{index}");
-        parent.messages.insert(1 + index, message);
+        parent.add_message(message);
     }
-    parent.updated_at = chrono::Utc::now();
     store.save_session(&parent).await.unwrap();
     let mut host = start_host(&data, port);
     await_host(&mut host, &client, &base, &data).await;
@@ -338,17 +335,20 @@ async fn fixture(case: Case) {
         );
     }
     let started = client
-        .post(format!("{base}/execute/packet-root"))
-        .json(&json!({}))
+        .post(format!("{base}/chat"))
+        .json(&json!({
+            "session_id":"packet-root","message":"ROOT_COMPLETE_INSTRUCTION 🪷",
+            "model":"root-packet-test","provider":"openai",
+            "model_ref":{"provider":"openai","model":"root-packet-test"},
+            "permission_mode":"bypass","workspace_path":data
+        }))
         .send()
         .await
         .unwrap();
-    if !started.status().is_success() {
-        let status = started.status();
-        let response_body = started
-            .text()
-            .await
-            .unwrap_or_else(|error| format!("<response body read failed: {error}>"));
+    let status = started.status();
+    let response_body = started.text().await.unwrap();
+    let receipt = serde_json::from_str::<Value>(&response_body).ok();
+    if !status.is_success() || !receipt.is_some_and(|body| body["status"] == "started") {
         let host_pid = host.0.id();
         let host_exit = host.0.try_wait();
         let host_log = std::fs::read_to_string(data.join("host.log"))
@@ -363,7 +363,7 @@ async fn fixture(case: Case) {
             .collect::<Vec<_>>();
         let retained = temp.keep();
         panic!(
-            "execute rejected: case={case:?}, status={status}, body={response_body}, \
+            "chat rejected: case={case:?}, status={status}, body={response_body}, \
              host_pid={host_pid}, host_exit={host_exit:?}, root_calls={root_calls}, \
              provider_request_models={request_models:?}; retained fixture {}\n{host_log}",
             retained.display(),

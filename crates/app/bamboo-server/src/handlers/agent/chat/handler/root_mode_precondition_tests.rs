@@ -191,6 +191,7 @@ async fn root_chat_mode_reopened_host_rejects_old_birth_and_accepts_the_current_
     let app = test::init_service(
         App::new()
             .app_data(state.clone())
+            .configure(super::tests::configure_admission_only)
             .configure(crate::routes::configure_routes),
     )
     .await;
@@ -218,8 +219,13 @@ async fn root_chat_mode_reopened_host_rejects_old_birth_and_accepts_the_current_
     }))
     .unwrap();
     assert_eq!(observed, expectation(&replacement));
-    let accepted =
-        test::call_service(&app, chat_request(&replacement, &observed).to_request()).await;
+    let accepted = test::call_service(
+        &app,
+        chat_request(&replacement, &observed)
+            .uri("/__test/chat/admit")
+            .to_request(),
+    )
+    .await;
     let status = accepted.status();
     let accepted: Value = test::read_body_json(accepted).await;
     assert_eq!(status, StatusCode::CREATED, "{accepted}");
@@ -243,6 +249,7 @@ async fn root_chat_mode_referenced_input_preserves_the_publication_boundary() {
         let app = test::init_service(
             App::new()
                 .app_data(first.clone())
+                .configure(super::tests::configure_admission_only)
                 .configure(crate::routes::configure_routes),
         )
         .await;
@@ -265,7 +272,7 @@ async fn root_chat_mode_referenced_input_preserves_the_publication_boundary() {
         let chat = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri("/api/v1/chat")
+                .uri("/__test/chat/admit")
                 .peer_addr("127.0.0.1:5700".parse().unwrap())
                 .set_json(&body)
                 .to_request(),
@@ -373,7 +380,7 @@ async fn execution_host(
         terminal_failure,
     });
     let injected: Arc<dyn LLMProvider> = provider.clone();
-    // Let explicit HTTP Execute own this Inbox boundary even on reopen.
+    // These fixtures control when the admitted Inbox is consumed across Host reopen.
     let mut state =
         AppState::new_with_provider_for_legacy_ingress_test(home.into(), config, injected.clone())
             .await
@@ -386,10 +393,10 @@ async fn execution_host(
     (web::Data::new(state), provider)
 }
 
-fn execute_request(id: &str) -> test::TestRequest {
-    test::TestRequest::post()
-        .uri(&format!("/api/v1/execute/{id}"))
-        .set_json(json!({ "model": "test-model" }))
+fn resume_request(id: &str) -> test::TestRequest {
+    test::TestRequest::post().uri("/api/v1/chat").set_json(
+        json!({ "action": "resume", "session_id": id, "execution": {"model":"test-model"} }),
+    )
 }
 
 #[actix_web::test]
@@ -433,6 +440,7 @@ async fn verify_stale_chat_after_restart(legacy_marker: bool, valid_neighbor: bo
         let app = test::init_service(
             App::new()
                 .app_data(first.clone())
+                .configure(super::tests::configure_admission_only)
                 .configure(crate::routes::configure_routes),
         )
         .await;
@@ -446,6 +454,7 @@ async fn verify_stale_chat_after_restart(legacy_marker: bool, valid_neighbor: bo
         let response = test::call_service(
             &app,
             chat_request(&root, &mode)
+                .uri("/__test/chat/admit")
                 .set_json(json!({
                     "session_id": id,
                     "message": "Mode checked input",
@@ -494,7 +503,7 @@ async fn verify_stale_chat_after_restart(legacy_marker: bool, valid_neighbor: bo
             .configure(crate::routes::configure_routes),
     )
     .await;
-    let response = test::call_service(&app, execute_request(id).to_request()).await;
+    let response = test::call_service(&app, resume_request(id).to_request()).await;
     let status = response.status();
     let response: Value = test::read_body_json(response).await;
     if valid_neighbor {
@@ -621,11 +630,9 @@ async fn verify_pinned_root_chat(terminal_failure: bool) {
     let queued = test::call_service(&app, chat_request(&root, &mode).to_request()).await;
     let status = queued.status();
     let queued: Value = test::read_body_json(queued).await;
-    assert_eq!(status, StatusCode::CREATED, "{queued}");
-    let started = test::call_service(&app, execute_request(id).to_request()).await;
-    let status = started.status();
-    let started: Value = test::read_body_json(started).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+    assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+    assert_eq!(queued["status"], "started");
+    assert!(queued["run_id"].is_string());
     tokio::time::timeout(Duration::from_secs(10), provider.entered.acquire())
         .await
         .expect("the accepted turn reached the provider")

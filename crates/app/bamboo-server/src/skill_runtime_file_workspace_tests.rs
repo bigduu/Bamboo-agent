@@ -136,6 +136,12 @@ async fn native_http_external_write_and_edit_preserve_workspace_and_warm_reader(
         bamboo_engine::project_context::WORKSPACE_SOURCE_METADATA_KEY.into(),
         "explicit".into(),
     );
+    session.metadata.insert(
+        bamboo_engine::project_context::WORKSPACE_BINDING_STATUS_METADATA_KEY.into(),
+        bamboo_engine::project_context::WorkspaceBindingStatus::Registered
+            .as_str()
+            .into(),
+    );
     state.storage.save_session(&session).await.unwrap();
     state
         .workspace_resolver
@@ -157,16 +163,15 @@ async fn native_http_external_write_and_edit_preserve_workspace_and_warm_reader(
             },
         )
         .unwrap();
+    let before = state.storage.load_session(&id).await.unwrap().unwrap();
     let (status, input) = http(
         &state,
         "/api/v1/chat",
         json!({"session_id":id,"message":"Prepare a temporary issue body and finish the proof"}),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "{input}");
-    let before = state.storage.load_session(&id).await.unwrap().unwrap();
-    let (status, response) = http(&state, &format!("/api/v1/execute/{id}"), json!({})).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{response}");
+    assert_eq!(status, StatusCode::ACCEPTED, "{input}");
+    assert_eq!(input["status"], "started", "{input}");
     let terminal = done(&state, &id).await;
     let router = state.agent.activation_router().unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(10), async {

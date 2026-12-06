@@ -384,16 +384,8 @@ async fn actual_four_children_two_rounds_collect_parent_results() {
         );
         let store = SessionStoreV2::new(data.clone()).await.unwrap();
         if round == 1 {
-            let dispatch: Value = client
-                .post(format!("{base}/execute/four-child-root"))
-                .json(&json!({}))
-                .send()
-                .await
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
-            assert_eq!(dispatch["status"], "started");
+            let dispatch: Value = response.json().await.unwrap();
+            assert_eq!(dispatch["status"], "started", "{dispatch}");
         }
         // Later chat inputs activate the existing Root. The held four-child
         // wait and all canonical outcomes below prove that actual round.

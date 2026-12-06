@@ -12,7 +12,6 @@ mod common;
 mod config_flow;
 mod delete;
 mod events;
-mod execute;
 mod gemini;
 mod health;
 mod history;

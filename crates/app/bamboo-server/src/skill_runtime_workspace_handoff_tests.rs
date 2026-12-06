@@ -640,9 +640,8 @@ async fn run_case(case: Case) {
         json!({"session_id":id,"message":"Inspect the scoped workspace proof"}),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "{input}");
-    let (status, response) = http(&state, &format!("/api/v1/execute/{id}"), json!({})).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{response}");
+    assert_eq!(status, StatusCode::ACCEPTED, "{input}");
+    assert_eq!(input["status"], "started", "{input}");
     let terminal = done(&state, &id).await;
     let router = state.agent.activation_router().unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -1702,7 +1701,7 @@ async fn legacy_case(uncertain: bool) {
         .workspace_resolver
         .publish_resolved_workspace(&id, a, "controlled_legacy_initial");
     let message_id = format!("legacy-input-{}", uuid::Uuid::new_v4());
-    let (status, response) = http(&state, "/api/v1/chat", json!({
+    let (status, response) = http(&state, "/__test/chat/admit", json!({
         "session_id":id,"message":"Inspect the controlled legacy workspace proof","message_id":message_id
     })).await;
     assert_eq!(status, StatusCode::CREATED, "{response}");
@@ -1717,7 +1716,12 @@ async fn legacy_case(uncertain: bool) {
             .workspace_handoffs
             .lose_legacy_commit_confirmation(&id);
     }
-    let (status, response) = http(&state, &format!("/api/v1/execute/{id}"), json!({})).await;
+    let (status, response) = http(
+        &state,
+        "/api/v1/chat",
+        json!({"action":"resume","session_id":id}),
+    )
+    .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{response}");
     let terminal = done(&state, &id).await;
     let router = state.agent.activation_router().unwrap();
@@ -1815,7 +1819,7 @@ async fn legacy_case(uncertain: bool) {
         let successor_message_id = format!("legacy-successor-{}", uuid::Uuid::new_v4());
         let (status, response) = http(
             &state,
-            "/api/v1/chat",
+            "/__test/chat/admit",
             json!({
                 "session_id":id,"message":"Observe the committed workspace in a new turn",
                 "message_id":successor_message_id
@@ -1829,7 +1833,12 @@ async fn legacy_case(uncertain: bool) {
             Some(&successor_message_id),
             "the real successor retains referenced Legacy ingress"
         );
-        let (status, response) = http(&state, &format!("/api/v1/execute/{id}"), json!({})).await;
+        let (status, response) = http(
+            &state,
+            "/api/v1/chat",
+            json!({"action":"resume","session_id":id}),
+        )
+        .await;
         assert_eq!(status, StatusCode::ACCEPTED, "{response}");
         assert!(matches!(done(&state, &id).await, AgentStatus::Completed));
         tokio::time::timeout(std::time::Duration::from_secs(10), async {

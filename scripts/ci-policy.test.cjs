@@ -571,6 +571,9 @@ function assertLinuxTestOwnership(definitions) {
         const nativeKeys = block.split("      - name: Verify the Linux configuration key on GNOME Keyring and KDE Wallet\n")[1]?.split("\n      - ")[0]
         assert.ok(nativeKeys)
         assert.match(nativeKeys, /if: matrix\.shard == 'packages-4'/u)
+        assert.match(block, /uses: actions\/checkout@v7\n        with:\n          fetch-depth: 2/u)
+        assert.ok(nativeKeys.includes('test "$(git rev-parse "${GITHUB_SHA}^1")" = "$BASE_SHA"'))
+        assert.ok(nativeKeys.includes('changed="$(git diff --name-only "$BASE_SHA" "$GITHUB_SHA" --'))
         assert.match(nativeKeys, /default-bamboo-config\.log/u)
         assert.match(nativeKeys, /compiledExecutable\(log, owner, process\.env\.CARGO_TARGET_DIR, "bamboo_config", "lib"\)/u)
         assert.ok(nativeKeys.includes(secretServiceFixture))

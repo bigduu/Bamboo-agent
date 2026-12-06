@@ -32,13 +32,6 @@ async fn authenticated_chat_references_survive_inbox_sdk_replay_and_exact_retry(
             .status(),
         reqwest::StatusCode::CONFLICT
     );
-    post(
-        &f.client,
-        &f.base,
-        &format!("/execute/{DEFAULT_SUPERVISOR_SESSION_ID}"),
-        &json!({}),
-    )
-    .await;
     let store = SessionStoreV2::new(f.data.clone()).await.unwrap();
     let root = tokio::time::timeout(Duration::from_secs(20), async {
         loop {

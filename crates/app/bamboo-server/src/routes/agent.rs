@@ -237,7 +237,7 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
             "/browser/sessions/{session_id}/screenshot",
             web::get().to(agent::browser::screenshot),
         )
-        .route("/chat", web::post().to(agent::chat::handler))
+        .route("/chat", web::post().to(agent::chat::submit))
         .route(
             "/chat/recover",
             web::post().to(agent::chat::recover_first_chat),
@@ -556,30 +556,17 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
             "/schedules/{schedule_id}/runs/{run_id}/cancel",
             web::post().to(agent::schedules::cancel_schedule_run),
         )
-        // New separated execute + events endpoints
-        // `/execute/defaults` MUST be registered before the `/execute/{session_id}`
-        // dynamic route below (same precedent as `/sessions/cleanup` vs
-        // `/sessions/{session_id}` above) so a literal `defaults` path segment
-        // isn't swallowed as a session id.
+        // Read-only execution defaults used when composing a turn.
         .route(
             "/execute/defaults",
             web::get().to(agent::execute::defaults_handler),
         )
         // ── Session sub-resources — canonical nested form (#251 finding 4) ──
-        // Every per-session action below is nested under `/sessions/{session_id}/…`,
-        // matching the already-nested `messages`/`attachments` sub-resources. The
-        // flat root-level siblings further down (`/execute/{id}`, `/events/{id}`,
-        // `/stop/{id}`, `/history/{id}`, `/task/{id}`, `/respond/{id}`,
-        // `/child-approval/{id}`) are kept registered as LEGACY ALIASES pointing at
-        // the exact same handlers — old clients (Lotus, bamboo CLI/SDK, magpie)
-        // keep working unchanged. New callers should prefer the nested form.
+        // Flat aliases remain for session observation and control. Submitting
+        // new input and resuming a turn both use POST /chat.
         .route(
             "/sessions/{session_id}/execute/retry",
             web::get().to(agent::execute::retry_waiting_handler),
-        )
-        .route(
-            "/sessions/{session_id}/execute",
-            web::post().to(agent::execute::handler),
         )
         .route(
             "/sessions/{session_id}/events",
@@ -637,10 +624,6 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
         .route(
             "/execute/{session_id}/retry",
             web::get().to(agent::execute::retry_waiting_handler),
-        )
-        .route(
-            "/execute/{session_id}",
-            web::post().to(agent::execute::handler),
         )
         .route(
             "/events/{session_id}",

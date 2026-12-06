@@ -1,51 +1,61 @@
 use super::*;
+use actix_web::http::StatusCode;
 
 #[actix_web::test]
-async fn test_chat_endpoint_exists() {
-    let state = crate::e2e::common::create_test_app().await;
+async fn chat_accepts_execution_options_and_returns_a_turn_receipt() {
+    let (_data, state) = chat_state().await;
+    let app = test::init_service(App::new().app_data(state).configure(agent_routes)).await;
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let req = test::TestRequest::post()
+        .peer_addr("127.0.0.1:5700".parse().unwrap())
+        .uri("/api/v1/chat")
+        .set_json(json!({
+            "message": "Hello", "message_id": "first-message", "session_id": session_id,
+            "model":"seed-model", "execution":{"no_human_approver":true}
+        }))
+        .to_request();
+    let receipt: serde_json::Value = test::call_and_read_body_json(&app, req).await;
+    assert_eq!(receipt["session_id"], session_id, "{receipt}");
+    assert_eq!(receipt["status"], "started", "{receipt}");
+    assert_eq!(receipt["message_id"], "first-message");
+    assert!(receipt["run_id"].is_string());
+    assert!(receipt["stream_url"].is_string());
+}
 
-    let app = test::init_service(
-        App::new()
-            .app_data(state)
-            .route("/api/v1/chat", web::post().to(handlers::chat::handler)),
-    )
-    .await;
-
+#[actix_web::test]
+async fn chat_rejects_empty_or_ambiguous_submissions() {
+    let (_data, state) = chat_state().await;
+    let app = test::init_service(App::new().app_data(state).configure(agent_routes)).await;
+    let req = test::TestRequest::post().uri("/api/v1/chat").to_request();
+    assert!(test::call_service(&app, req)
+        .await
+        .status()
+        .is_client_error());
     let req = test::TestRequest::post()
         .uri("/api/v1/chat")
         .set_json(json!({
-            "message": "Hello",
-            "session_id": uuid::Uuid::new_v4().to_string()
+            "action":"resume","session_id":"one","message":"a new turn"
         }))
         .to_request();
-
-    // This will fail because we don't have a real LLM provider
-    // but we're testing that the endpoint exists and accepts requests
-    let resp = test::call_service(&app, req).await;
-
-    // The endpoint should at least respond (even if with an error)
-    assert!(
-        resp.status().is_client_error()
-            || resp.status().is_server_error()
-            || resp.status().is_success()
+    assert_eq!(
+        test::call_service(&app, req).await.status(),
+        StatusCode::BAD_REQUEST
     );
 }
 
 #[actix_web::test]
-async fn test_chat_requires_json_body() {
-    let state = crate::e2e::common::create_test_app().await;
-
-    let app = test::init_service(
-        App::new()
-            .app_data(state)
-            .route("/api/v1/chat", web::post().to(handlers::chat::handler)),
-    )
-    .await;
-
-    let req = test::TestRequest::post().uri("/api/v1/chat").to_request();
-
-    let resp = test::call_service(&app, req).await;
-
-    // Should reject requests without proper JSON body
-    assert!(resp.status().is_client_error());
+async fn retired_execute_post_paths_are_absent_from_the_host() {
+    let (_data, state) = chat_state().await;
+    let app = test::init_service(App::new().app_data(state).configure(agent_routes)).await;
+    for path in ["/api/v1/execute/one", "/api/v1/sessions/one/execute"] {
+        let req = test::TestRequest::post()
+            .uri(path)
+            .set_json(json!({}))
+            .to_request();
+        assert_eq!(
+            test::call_service(&app, req).await.status(),
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
 }

@@ -92,8 +92,8 @@ async fn planned_update_parks_concurrent_live_roots_after_their_real_tool_calls(
         let response = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{id}"))
-                .set_json(serde_json::json!({"model": MODEL}))
+                .uri("/api/v1/chat")
+                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model": MODEL}}))
                 .to_request(),
         )
         .await;
@@ -345,8 +345,8 @@ async fn fixture_streaming_root(
     let response = test::call_service(
         &app,
         test::TestRequest::post()
-            .uri(&format!("/api/v1/execute/{}", session.id))
-            .set_json(serde_json::json!({"model":MODEL}))
+            .uri("/api/v1/chat")
+            .set_json(serde_json::json!({"action":"resume","session_id":session.id,"execution":{"model":MODEL}}))
             .to_request(),
     )
     .await;

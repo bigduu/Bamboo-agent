@@ -25,13 +25,6 @@ async fn actual_one_human_multi_intent_commits_groups_dispatches_and_replays_aft
     post(&f.client, &f.base, "/tickets/update", &ask).await;
     let human = json!({"session_id":DEFAULT_SUPERVISOR_SESSION_ID,"message_id":"multi-human","thread_id":"ticket-resolution-e2e", "message":"TICKET_SUPERVISOR_E2E TICKET_MULTI_E2E；A使用绿色；B改为英文；新建并开始C；取消D", "model":"ticket-model","provider":"openai","model_ref":{"provider":"openai","model":"ticket-model"}});
     let admitted = post(&f.client, &f.base, "/chat", &human).await;
-    post(
-        &f.client,
-        &f.base,
-        &format!("/execute/{DEFAULT_SUPERVISOR_SESSION_ID}"),
-        &json!({}),
-    )
-    .await;
     let store = SessionStoreV2::new(f.data.clone()).await.unwrap();
     tokio::time::timeout(Duration::from_secs(40), async {
         loop {

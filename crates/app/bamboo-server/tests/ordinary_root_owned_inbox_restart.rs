@@ -222,8 +222,36 @@ impl Drop for Host {
 
 #[actix_web::test]
 async fn first_chat_exact_receipt_survives_host_process_loss() {
+    use wiremock::{matchers, Mock, MockServer, ResponseTemplate};
+
     let home = tempfile::tempdir().unwrap();
-    let client = reqwest::Client::builder().timeout(WAIT).build().unwrap();
+    let provider = MockServer::start().await;
+    let chunk = json!({"id":"first-chat","choices":[{"index":0,"delta":{"content":"first input saved"},"finish_reason":"stop"}]});
+    Mock::given(matchers::method("POST"))
+        .and(matchers::path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+            "text/event-stream",
+        ))
+        .mount(&provider)
+        .await;
+    let config = json!({
+        "provider":"openai",
+        "providers":{"openai":{"api_key":"fixture","base_url":format!("{}/v1", provider.uri()),
+            "model":"chat-model","fast_model":"auxiliary-model"}},
+        "defaults":{"chat":{"provider":"openai","model":"chat-model"},
+            "fast":{"provider":"openai","model":"auxiliary-model"}}
+    });
+    std::fs::write(
+        home.path().join("config.json"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(WAIT)
+        .build()
+        .unwrap();
     let payloads = [
         (
             "first-chat-native",
@@ -255,13 +283,45 @@ async fn first_chat_exact_receipt_survives_host_process_loss() {
     let mut receipts = Vec::new();
     for (key, payload) in &payloads {
         let response = post(&first.base, key, payload).await.unwrap();
-        assert_eq!(response.status(), reqwest::StatusCode::CREATED, "{key}");
+        assert_eq!(response.status(), reqwest::StatusCode::ACCEPTED, "{key}");
         let receipt = response.json::<Value>().await.unwrap();
+        assert_eq!(receipt["status"], "started", "{key}: {receipt}");
+        assert!(receipt["run_id"].is_string());
         assert!(receipt["message_id"].as_str().is_some());
         assert_eq!(receipt["ingress_seq"], 1);
         receipts.push(receipt);
     }
     assert_eq!(receipts[2]["message_id"], "first-chat-caller-input");
+    // Let the first Host return each reply before process loss. Replaying the
+    // input on the new Host must only recover its durable receipt.
+    for receipt in &receipts {
+        let session = receipt["session_id"].as_str().unwrap();
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let history: Value = client
+                    .get(format!("{}/sessions/{session}/history", first.base))
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                if history["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m["role"] == "assistant" && m["content"] == "first input saved")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("first Host persisted the reply");
+    }
     let delayed_key = "first-chat-late-original";
     let delayed = json!({"message":"recovery wins before this request","model":"chat-model"});
     let negative = client
@@ -297,15 +357,42 @@ async fn first_chat_exact_receipt_survives_host_process_loss() {
         .unwrap();
         let id = receipt["session_id"].as_str().unwrap();
         for replay in [a, b] {
-            assert_eq!(replay.status(), reqwest::StatusCode::CREATED, "{key}");
-            assert_eq!(replay.json::<Value>().await.unwrap(), receipt);
+            assert_eq!(replay.status(), reqwest::StatusCode::OK, "{key}");
+            let recovered = replay.json::<Value>().await.unwrap();
+            assert_eq!(recovered["status"], "accepted");
+            assert!(recovered.get("run_id").is_none());
+            for field in ["session_id", "message_id", "ingress_seq", "stream_url"] {
+                assert_eq!(recovered[field], receipt[field], "{key} {field}");
+            }
         }
-        assert!(storage.load_session(id).await.unwrap().is_some());
-        assert_eq!(inbox.inspect(id).await.unwrap().pending, 1);
+        let session = storage.load_session(id).await.unwrap().unwrap();
+        let input = receipt["message_id"].as_str().unwrap();
+        assert_eq!(session.messages.iter().filter(|m| m.id == input).count(), 1);
+        assert!(inbox
+            .was_admitted(id, &SessionMessageId::parse(input).unwrap())
+            .await
+            .unwrap());
+        assert_eq!(inbox.inspect(id).await.unwrap().pending, 0);
     }
     restarted.stop().await;
     let reopened = SessionStoreV2::new(home.path().into()).await.unwrap();
     assert_eq!(reopened.list_index_entries().await.len(), index_size);
+    let primary_calls = provider
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|request| {
+            request
+                .body_json::<Value>()
+                .is_ok_and(|body| body["model"] == "chat-model")
+        })
+        .count();
+    assert_eq!(
+        primary_calls,
+        payloads.len(),
+        "one model turn per accepted input across restart"
+    );
 }
 
 fn recovery_diagnostics(home: &Path, host: &mut Host, provider_calls: usize) -> String {
