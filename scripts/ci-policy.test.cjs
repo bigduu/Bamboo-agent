@@ -363,6 +363,7 @@ function ciStep(source, name) {
 function assertObserverRuntime(source) {
   const observer = job("observer-e2e", source)
   assert.match(observer, /needs\.validation-source\.outputs\.observer_e2e == 'true'/u)
+  assert.match(observer, /CARGO_BUILD_JOBS: '2'/u)
   assert.match(observer, /BAMBOO_FRONTEND_BUILD_MODE: api-only/u)
   assert.match(observer, /ref: \$\{\{ github\.sha \}\}/u)
   assert.match(observer, /test "\$actual" = "\$EXPECTED_SOURCE_SHA"/u)
@@ -396,7 +397,7 @@ test("CI runs both original Observer configurations and executes shared serde on
 test("CI owns the scoped Observer API-only Clippy check once", () => {
   const tests = job("targeted-tests")
   const lint = ciStep(tests, "Run the shared five-library API-only Clippy policy")
-  assert.match(tests, /CARGO_BUILD_JOBS: '1'/u)
+  assert.match(tests, /CARGO_BUILD_JOBS:.*matrix\.check == 'planner-lint' && '2' \|\| '1'/u)
   assert.match(tests, /BAMBOO_FRONTEND_BUILD_MODE:.*matrix\.check == 'observer-lint'.*'api-only'/u)
   assert.match(tests, /ref: \$\{\{ github\.sha \}\}/u)
   assert.match(tests, /save-if: false/u)

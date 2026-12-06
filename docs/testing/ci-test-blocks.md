@@ -16,6 +16,12 @@ selections and the SSH fixture stay with their package. Dependencies may be comp
 workflow does not run a separate workspace build or repeat a test selection.
 Root and docs Markdown-only PRs run Quick Checks without product compilation.
 
+The browser shard also owns the Server additive context and lists the full
+default Server library catalog from its compiled binary. The Settings shard
+runs the server Child tool cases alongside its own cases. Cargo evidence
+records elapsed milliseconds for each command so later adjustments can
+distinguish compilation from test execution.
+
 The default infrastructure context must compile and execute the telemetry
 feature-unavailable regression. Tickets retain the direct production publication
 branches. Standalone storage retains its own default dependency configuration.

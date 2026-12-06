@@ -58,18 +58,25 @@ test("feature shards partition package targets and additive owners exactly once"
     .some(context => context.targets.some(target => target.name === "native_work_token_budget")),
   "Budget owner HTTP cases use their default integration owner without additive repetition");
   assert.equal(packageShard("bamboo-tickets"), "packages-0");
+  assert.equal(packageShard("bamboo-mcp"), "packages-2");
+  assert.deepEqual(SERVER_LIB_SHARDS.filter(shard =>
+    selectShard(packages, FEATURE_CONTEXTS, shard).featureContexts.some(context => context.package === server.name)),
+    ["server-browser"], "The feature context must stay with one default Server library catalog");
   const sideChatCase = "handlers::agent::side_chat::tests::side_chat_runs_with_the_main_turn_retries_and_follows_its_source_lifecycle";
-  for (const name of ["browser::one", "handlers::agent::chat::browser::two", "handlers::agent::execute::x",
+  const childToolCase = "tools::sub_agent_tests::new_child";
+  for (const name of ["browser::one", "handlers::agent::chat::browser::two", "handlers::agent::execute::x", childToolCase,
     "handlers::settings::x", "app_state::x", "handlers::other", "misc::other", sideChatCase,
     "handlers::agent::tickets::token_budget::tests::verified_worker_credentials_cannot_read_or_configure_owner_budget",
     "handlers::agent::tickets::ready_policy::tests::verified_worker_credentials_cannot_observe_or_install_owner_policy"]) {
     const matches = SERVER_LIB_SHARDS.filter((shard, index) => {
-      const positive = index >= SERVER_FILTERS.length || name.includes(SERVER_FILTERS[index]);
-      return positive && !SERVER_FILTERS.slice(0, index).some(filter => name.includes(filter));
+      const positives = SERVER_FILTERS[index];
+      return (!positives.length || positives.some(filter => name.includes(filter))) &&
+        !SERVER_FILTERS.slice(0, index).flat().some(filter => name.includes(filter));
     });
     assert.equal(matches.length, 1, `${name} must belong to exactly one server library shard`);
     assert.ok(defaultShardArguments(server, matches[0]).includes("--lib"));
     if (name === sideChatCase) assert.deepEqual(matches, ["server-handlers"]);
+    if (name === childToolCase) assert.deepEqual(matches, ["server-settings"]);
   }
   assert.throws(() => selectShard(packages, FEATURE_CONTEXTS, "unknown"));
 });
@@ -88,26 +95,37 @@ test("actual Cargo runs split agent and server targets, doctests and examples on
   fs.writeFileSync(path.join(root, "examples/demo.rs"), 'fn main(){}\n');
   const targets = ["ticket_runtime_files", "ticket_runtime_publication", ...Array.from({ length: 20 }, (_, i) => `target_${i}`)];
   for (const name of targets) fs.writeFileSync(path.join(root, "tests", name + ".rs"), `#[test]fn check(){${record(name)}}\n`);
-  const serverGroups = ["browser", "chat", "execute", "settings", "app-state", "handlers", "other"];
+  const serverGroups = ["browser", "chat", "execute", "settings", "app-state", "handlers", "other", "child-tool"];
   fs.writeFileSync(path.join(root, "server/src/lib.rs"), '/// ```\n/// assert_eq!(bamboo_server::answer(), 42);\n/// ```\npub fn answer()->u8{42}\n' +
     'mod browser { #[test] fn check(){' + record("srv-browser") + '} }\n' +
     'mod handlers { mod agent { mod chat { #[test] fn check(){' + record("srv-chat") + '} } mod execute { #[test] fn check(){' + record("srv-execute") + '} } }' +
     ' mod settings { #[test] fn check(){' + record("srv-settings") + '} } #[test] fn other(){' + record("srv-handlers") + '} }\n' +
-    'mod app_state { #[test] fn check(){' + record("srv-app-state") + '} }\n#[test] fn other(){' + record("srv-other") + '}\n');
+    'mod app_state { #[test] fn check(){' + record("srv-app-state") + '} }\n' +
+'mod tools { mod sub_agent_tests { #[test] fn check(){' + record("srv-child-tool") + '} } }\n' +
+'#[test] fn other(){' + record("srv-other") + '}\n' +
+'#[cfg(feature="test-utils")] #[test] fn additive(){' + record("server-additive") + '}\n');
   fs.writeFileSync(path.join(root, "server/examples/demo.rs"), 'fn main(){}\n');
   const serverTargets = Array.from({ length: 12 }, (_, i) => `srv_target_${i}`);
   for (const name of serverTargets) fs.writeFileSync(path.join(root, "server/tests", name + ".rs"), `#[test]fn check(){${record(name)}}\n`);
-  fs.writeFileSync(path.join(root, "server/tests/env_cache_isolation.rs"), '#[test]fn gated(){panic!("default shards must not run gated targets")}\n');
+  fs.writeFileSync(path.join(root, "server/tests/env_cache_isolation.rs"), '#[test]fn gated(){' + record("server-gated") + '}\n');
   const baseEnv = { ...process.env, RUNNER_TEMP: root, TEST_EVIDENCE: path.join(root, "evidence"), CARGO_INCREMENTAL: "0" };
   assert.equal(spawnSync("cargo", ["generate-lockfile", "--offline"], { cwd: root, env: baseEnv }).status, 0);
   const metadata = JSON.parse(spawnSync("cargo", ["metadata", "--locked", "--format-version", "1", "--no-deps"],
     { cwd: root, env: baseEnv, encoding: "utf8" }).stdout);
   const sourceCatalogSha = sourceFeatureHash(selectedPackages(metadata), root);
   const { SERVER_LIB_SHARDS } = require("./run-feature-tests.cjs");
+  const featureContexts = [{
+    package: "bamboo-server", features: ["test-utils"], targets: [
+      { name: "bamboo_server", kind: "lib", added: ["additive"] },
+      { name: "env_cache_isolation", kind: "test", added: ["gated"] },
+    ],
+  }];
   for (const shard of ["agent-core", "agent-tests-0", "agent-tests-1", "agent-tests-2", "agent-tests-3", ...SERVER_LIB_SHARDS, "server-tests-0", "server-tests-1"]) {
     const environment = { ...baseEnv, BAMBOO_FEATURE_SHARD: shard, CARGO_TARGET_DIR: path.join(root, "target", shard) };
-    const result = runFeatureTests({ root, environment, sourceCatalogSha, featureContexts: [], echoLog: false });
+    const result = runFeatureTests({ root, environment, sourceCatalogSha, featureContexts, echoLog: false });
     assert.equal(result.status, 0, JSON.stringify(result.contexts));
+    assert.ok(result.contexts.every(context => Number.isInteger(context.durationMs) && context.durationMs >= 0));
+    assert.equal(result.contexts.some(context => context.label === "feature-build-bamboo-server"), shard === "server-browser");
     if (shard === "agent-core" || shard === "server-tests-0") {
       const name = shard === "agent-core" ? "bamboo-agent" : "bamboo-server";
       assert.ok(result.contexts.some(item => item.label === `default-doc-${name}` && item.status === 0));
@@ -116,7 +134,7 @@ test("actual Cargo runs split agent and server targets, doctests and examples on
     }
   }
   assert.deepEqual(fs.readFileSync(baseEnv.TEST_EVIDENCE, "utf8").trim().split("\n").sort(),
-    ["binary", "unit", ...targets, ...serverTargets, ...serverGroups.map(name => "srv-" + name)].sort());
+    ["binary", "unit", "server-additive", "server-gated", ...targets, ...serverTargets, ...serverGroups.map(name => "srv-" + name)].sort());
 });
 
 function packageMetadata(name, targets = []) { return { id: name, name, targets, features: {} }; }
