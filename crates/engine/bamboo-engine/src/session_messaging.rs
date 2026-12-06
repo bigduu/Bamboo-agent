@@ -802,6 +802,74 @@ impl SessionMessenger {
         intent: Option<SessionMessageDeliveryIntent>,
         original_caller: Option<&SessionCallerReference>,
     ) -> Result<SessionPeerDeliveryReceipt, SessionMessengerError> {
+        let (envelope, caller, target) = self
+            .prepare_peer_send(
+                caller_session_id,
+                target_session_id,
+                operation_id,
+                message,
+                original_caller,
+            )
+            .await?;
+        self.send_peer_envelope(envelope, &caller, &target, None, intent, original_caller)
+            .await
+    }
+
+    pub(crate) async fn send_remote_peer_to_parent(
+        &self,
+        caller: &SessionCallerReference,
+        fence: &bamboo_domain::ActorActivationFence,
+        placement: &bamboo_domain::ActorPlacementRef,
+        target_session_id: &str,
+        operation_id: &str,
+        message: &str,
+    ) -> Result<SessionPeerDeliveryReceipt, SessionMessengerError> {
+        if caller.parent_session_id.as_deref() != Some(target_session_id) {
+            return Err(SessionMessengerError::Unauthorized {
+                source_session_id: caller.session_id.clone(),
+                target: target_session_id.into(),
+            });
+        }
+        let (envelope, source, parent) = self
+            .prepare_peer_send(
+                &caller.session_id,
+                target_session_id,
+                operation_id,
+                message,
+                Some(caller),
+            )
+            .await?;
+        let started = Instant::now();
+        let source = ActorSession::from_session(&source)
+            .map_err(|error| SessionMessengerError::InvalidEnvelope(error.to_string()))?;
+        let parent = ActorSession::from_session(&parent)
+            .map_err(|error| SessionMessengerError::InvalidEnvelope(error.to_string()))?;
+        let delivery = self
+            .inbox
+            .deliver_remote_peer_to_parent(caller, &envelope, &source, &parent, fence, placement)
+            .await
+            .map_err(|error| {
+                let error = SessionMessengerError::Inbox(error);
+                self.record_rejection(&error);
+                error
+            })?;
+        self.finish_peer_delivery(
+            envelope,
+            delivery,
+            started,
+            Some(SessionMessageDeliveryIntent::QueueOnly),
+        )
+        .await
+    }
+
+    async fn prepare_peer_send(
+        &self,
+        caller_session_id: &str,
+        target_session_id: &str,
+        operation_id: &str,
+        message: &str,
+        original_caller: Option<&SessionCallerReference>,
+    ) -> Result<(SessionMessageEnvelope, Session, Session), SessionMessengerError> {
         Self::validate_peer_input(operation_id, message)?;
         let (caller, target) = self.peer_pair(caller_session_id, target_session_id).await?;
         if original_caller.is_some_and(|original| !original.matches_session(&caller)) {
@@ -820,8 +888,7 @@ impl SessionMessenger {
             id.to_string(),
             None,
         );
-        self.send_peer_envelope(envelope, &caller, &target, None, intent, original_caller)
-            .await
+        Ok((envelope, caller, target))
     }
 
     /// Reply only to a canonical received peer envelope in the caller's saved

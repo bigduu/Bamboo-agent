@@ -120,6 +120,7 @@ async fn host_run(
         execution_epoch: epoch,
         forwarded_idle_drafts: false,
         session_peer_discovery: false,
+        session_peer_send: false,
         initial_session_messages: envelope
             .into_iter()
             .map(|envelope| SessionMessageDelivery {
@@ -170,7 +171,9 @@ async fn dispatch(endpoint: &str, run: RunSpec, expect_success: bool) {
                 ChildFrame::ApprovalRequest { .. } => {
                     panic!("identity test cannot request new authority")
                 }
-                ChildFrame::OwnedTreeRequest { .. } | ChildFrame::PeerTargetsRequest { .. } => {
+                ChildFrame::OwnedTreeRequest { .. }
+                | ChildFrame::PeerTargetsRequest { .. }
+                | ChildFrame::PeerMessageRequest { .. } => {
                     panic!("identity test cannot request a Host tree")
                 }
                 ChildFrame::SubAgentRequest { .. } => {

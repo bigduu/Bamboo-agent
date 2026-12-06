@@ -1736,6 +1736,7 @@ done
                     execution_epoch: 0,
                     forwarded_idle_drafts: false,
                     session_peer_discovery: false,
+                    session_peer_send: false,
                     initial_session_messages: Vec::new(),
                     secrets: RunSecrets::default(),
                 },
@@ -2062,6 +2063,7 @@ exit 2
                     execution_epoch: 0,
                     forwarded_idle_drafts: false,
                     session_peer_discovery: false,
+                    session_peer_send: false,
                     initial_session_messages: Vec::new(),
                     secrets: RunSecrets::default(),
                 },
@@ -2142,6 +2144,7 @@ exit 2
             execution_epoch: 0,
             forwarded_idle_drafts: false,
             session_peer_discovery: false,
+            session_peer_send: false,
             initial_session_messages: Vec::new(),
             secrets: RunSecrets {
                 codex_provider_token: Some(SecretValue::new("bcx1_app_server_secret")),
