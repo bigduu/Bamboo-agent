@@ -176,6 +176,16 @@ impl Store {
     /// return text from a deleted or replaced chat. Short literal queries also
     /// consider the most recent 2048 rows of indexed text.
     pub fn search_messages(&self, query: &str, limit: usize) -> io::Result<Vec<MessageSearchHit>> {
+        self.search_messages_scoped(query, None, limit)
+    }
+
+    /// Apply an exact chat scope before selecting ranked or literal candidates.
+    pub fn search_messages_scoped(
+        &self,
+        query: &str,
+        session_id: Option<&str>,
+        limit: usize,
+    ) -> io::Result<Vec<MessageSearchHit>> {
         let query = query.trim();
         if query.chars().take(MAX_QUERY_CHARS + 1).count() > MAX_QUERY_CHARS {
             return Err(io::Error::new(
@@ -195,10 +205,14 @@ impl Store {
         let mut statement = db
             .prepare(
                 "WITH ranked AS MATERIALIZED (
-                     SELECT rowid FROM chat_search_fts WHERE ?1 IS NOT NULL AND chat_search_fts MATCH ?1
+                     SELECT chat_search_fts.rowid FROM chat_search_fts
+                     JOIN chat_search_source s ON s.rowid = chat_search_fts.rowid
+                     WHERE ?1 IS NOT NULL AND chat_search_fts MATCH ?1
+                       AND (?6 IS NULL OR s.chat_id = ?6)
                      ORDER BY chat_search_fts.rank LIMIT ?2
                  ), recent AS MATERIALIZED (
-                     SELECT rowid FROM chat_search_source WHERE ?3 ORDER BY rowid DESC LIMIT ?4
+                     SELECT rowid FROM chat_search_source WHERE ?3 AND (?6 IS NULL OR chat_id = ?6)
+                     ORDER BY rowid DESC LIMIT ?4
                  ), literal AS MATERIALIZED (
                      SELECT recent.rowid FROM recent JOIN chat_search_fts f ON f.rowid = recent.rowid
                      WHERE bamboo_session_match_class(f.content, ?5) > 0
@@ -218,6 +232,7 @@ impl Store {
                 needs_literal_fallback,
                 LITERAL_SEARCH_WINDOW,
                 query,
+                session_id,
             ])
             .map_err(db_error)?;
         let mut matches = Vec::new();

@@ -1,9 +1,11 @@
 //! Session management endpoints (V2 index-backed).
 
+pub(crate) mod content_search;
 mod handlers;
 mod types;
 
 pub(crate) const PROJECT_CATEGORY_LIST_FEATURE: &str = "sessions.project_category_list.v1";
+pub(crate) const CONTENT_SEARCH_FEATURE: &str = "sessions.content_search.v1";
 
 pub(crate) use handlers::spawn_automatic_session_archive;
 pub use handlers::{
