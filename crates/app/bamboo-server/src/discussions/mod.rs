@@ -23,6 +23,7 @@ mod tool;
 
 pub(crate) use tool::DiscussionTool;
 pub(crate) const FEATURE: &str = "agent_discussions_v1";
+pub(crate) const MULTIPLE_MENTIONS_FEATURE: &str = "agent_discussion_multi_mentions_v1";
 const MAX_GROUPS: usize = 16;
 const MAX_MEMBERS: usize = 24;
 const MAX_MESSAGES: usize = 1_000;
@@ -171,6 +172,8 @@ pub(super) struct Post {
     pub operation_id: Uuid,
     pub text: String,
     pub mention: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<Uuid>,
 }
 
 impl Post {
@@ -179,7 +182,29 @@ impl Post {
             &self.text,
             MAX_BODY,
             "Enter a message of up to 4,096 UTF-8 bytes",
-        )
+        )?;
+        if self.mentions.len() > MAX_MEMBERS
+            || (self.mention.is_some() && !self.mentions.is_empty())
+        {
+            return Err(invalid(
+                "Use mention or mentions to select discussion recipients",
+            ));
+        }
+        if self
+            .mentions
+            .iter()
+            .enumerate()
+            .any(|(index, id)| self.mentions[..index].contains(id))
+        {
+            return Err(invalid("Select each discussion recipient once"));
+        }
+        Ok(())
+    }
+
+    fn recipients(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.mention
+            .into_iter()
+            .chain(self.mentions.iter().copied())
     }
 }
 
@@ -194,6 +219,21 @@ pub(super) struct Message {
     mention_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mention_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    mention_members: Vec<Member>,
+}
+
+impl Message {
+    fn recipient_role(&self, id: Uuid) -> Option<&str> {
+        if self.post.mention == Some(id) {
+            self.mention_role.as_deref()
+        } else {
+            self.mention_members
+                .iter()
+                .find(|member| member.id == id)
+                .map(|member| member.role.as_str())
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -256,8 +296,8 @@ impl store::State {
                 "An operation ID is already bound to a different message",
             ));
         }
-        let recipient = post
-            .mention
+        let mut recipients = post
+            .recipients()
             .map(|id| {
                 self.group_members(room, group)
                     .find(|member| {
@@ -266,7 +306,12 @@ impl store::State {
                     .cloned()
                     .ok_or_else(|| invalid("Select a recipient in this discussion"))
             })
-            .transpose()?;
+            .collect::<Result<Vec<_>>>()?;
+        let single = if post.mention.is_some() {
+            recipients.pop()
+        } else {
+            None
+        };
         let group = self.groups.get_mut(&room).ok_or_else(binding_unavailable)?;
         if group.messages.len() >= MAX_MESSAGES {
             return Err(invalid("This discussion has reached its message limit"));
@@ -277,8 +322,9 @@ impl store::State {
             author,
             kind,
             post: post.clone(),
-            mention_name: recipient.as_ref().map(|member| member.name.clone()),
-            mention_role: recipient.map(|member| member.role),
+            mention_name: single.as_ref().map(|member| member.name.clone()),
+            mention_role: single.map(|member| member.role),
+            mention_members: recipients,
         };
         group.messages.push(message.clone());
         Ok(message)
