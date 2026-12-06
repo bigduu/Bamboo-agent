@@ -546,7 +546,7 @@ function selectShard(packages, featureContexts, shard) {
   const names = new Set(selected.map((owner) => owner.name));
   return { packages: selected, featureContexts: featureContexts.filter((context) => names.has(context.package) &&
     (context.package !== "bamboo-agent" || shard === "agent-tests-0") &&
-    (context.package !== "bamboo-server" || shard === "server-other")) };
+    (context.package !== "bamboo-server" || shard === "server-settings")) };
 }
 
 function selectedPackages(metadata) {

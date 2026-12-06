@@ -47,6 +47,10 @@ Only these additive feature owners run extra cases:
 | Server | test-utils | 1 credential Unit case, 1 env-cache integration case |
 | Agent | ticket-runtime-fixtures | 3 publication, 1 file reconciliation case |
 
+The `server-settings` shard owns Server `test-utils` so its feature build runs
+alongside the longer `server-other` block. The full default Server library
+catalog remains available from the executable used for the settings cases.
+
 Each owner first compiles its selected targets and compares their actual test
 catalog with the independently tested default catalog. Added/removed names must
 match the explicit map. Cargo then runs only the new names with exact filters;
@@ -105,6 +109,18 @@ commands, features/profile/fresh receipts, toolchain, before/after disk and fina
 target size. Standard [Ubuntu runners](https://docs.github.com/en/actions/how-tos/write-workflows/choose-where-workflows-run/choose-the-runner-for-a-job)
 advertise 14 GB SSD storage. A full cold hosted run must establish that the
 suite fits; a tiny executor fixture or cache hit does not prove capacity.
+
+Cargo cache writes prioritize the longer merge-gate jobs. The Ticket, Server
+settings, packages-0, Windows ARM64 and MSRV jobs save dependency outputs. The
+Linux Shell shard can save its separate Ubuntu 22.04 cache when selected. The
+other jobs can restore compatible dependencies. Cargo still compiles and
+validates workspace crates from the exact event source.
+
+Same-repository feature PRs can warm these caches for their own retries.
+To seed shared caches for later PRs, dispatch CI on the current exact `dev`
+SHA with `warm_feature_caches=true`. That dispatch includes the Linux Shell
+probes and keeps the optional Windows x64 and macOS diagnostics controlled by
+`native_diagnostics`. A PR continues to run its own required checks.
 
 Ordinary Linux orchestration, scoped-context and recorder cases already belong
 to these shards. All agents use the same ownership path. Policy rejects new

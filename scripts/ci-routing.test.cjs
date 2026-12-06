@@ -169,6 +169,16 @@ test("a single shell dispatch or process owner change selects Linux sandbox veri
     assert.equal(result.status, 0, result.stderr);
     assert.ok(fs.readFileSync(output, "utf8").includes(`shell_sandbox=${!changed.endsWith("/read.rs")}\n`), changed);
   }
+  for (const warm of [false, true]) {
+    fs.writeFileSync(output, "");
+    const result = spawnSync("bash", ["-c", script(scope)], {
+      cwd: directory, encoding: "utf8",
+      env: { ...process.env, GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_OUTPUT: output,
+        NATIVE_DIAGNOSTICS: "false", WARM_FEATURE_CACHES: String(warm) },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(fs.readFileSync(output, "utf8"), `docs_only=false\nshell_sandbox=${warm}\n`);
+  }
 });
 
 test("browser matrix executes a complete disjoint file selection and preserves child isolation", () => {
