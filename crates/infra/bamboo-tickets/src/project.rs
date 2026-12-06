@@ -1,8 +1,8 @@
 //! Explicit scope-local Project membership and bounded, immutable execution context.
 //! These references grant no filesystem, tool, or network authority.
-use std::collections::BTreeMap;
+use std::{cmp::Reverse, collections::BTreeMap};
 
-use bamboo_domain::{ProjectId, WorkspaceBinding};
+use bamboo_domain::{ProjectId, TaskPriority, WorkspaceBinding};
 use serde::{Deserialize, Serialize};
 
 use crate::*;
@@ -337,6 +337,15 @@ pub struct ProjectBoard {
     pub counts: ProjectBoardCounts,
     pub rows: Vec<ProjectBoardRow>,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectBoardOrder {
+    Updated,
+    Priority,
+    ExpectedCompletion,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectBoardRequest {
@@ -350,9 +359,42 @@ pub struct ProjectBoardRequest {
     /// Owner deadline filter evaluated at an explicit instant, never the Host clock.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overdue_as_of: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<ProjectBoardOrder>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<TaskPriority>,
     pub limit: usize,
     pub cursor: Option<ReadCursor>,
     pub fixed_commit: Option<String>,
+}
+
+fn order_board_rows(rows: &mut Vec<ProjectBoardRow>, order: ProjectBoardOrder) -> Result<()> {
+    // The snapshot's Ticket ID order is preserved for equal keys by stable sorting.
+    match order {
+        ProjectBoardOrder::Updated => rows.sort_by_key(|row| Reverse(row.ticket.updated_seq)),
+        ProjectBoardOrder::Priority => rows.sort_by_key(|row| {
+            Reverse(match row.ticket.priority {
+                TaskPriority::Low => 0,
+                TaskPriority::Medium => 1,
+                TaskPriority::High => 2,
+                TaskPriority::Critical => 3,
+            })
+        }),
+        ProjectBoardOrder::ExpectedCompletion => {
+            let mut dated = rows
+                .drain(..)
+                .map(|row| {
+                    let deadline = crate::planning::expected_completion_instant(
+                        row.ticket.expected_completion_at.as_deref(),
+                    )?;
+                    Ok((deadline, row))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            dated.sort_by_key(|(deadline, _)| (deadline.is_none(), *deadline));
+            rows.extend(dated.into_iter().map(|(_, row)| row));
+        }
+    }
+    Ok(())
 }
 
 impl TicketService {
@@ -373,12 +415,21 @@ impl TicketService {
             .map(crate::planning::overdue_instant)
             .transpose()?;
         let base_hash = crate::sprint_query::board_query_hash(request)?;
-        let hash = match request.overdue_as_of.as_deref() {
+        let overdue_hash = match request.overdue_as_of.as_deref() {
             None => base_hash,
             Some(as_of) => content_hash(&canonical_bytes(&(
                 "project-board-overdue-v1",
                 &base_hash,
                 as_of,
+            ))?),
+        };
+        let hash = match (request.order, request.priority.as_ref()) {
+            (None, None) => overdue_hash,
+            (order, priority) => content_hash(&canonical_bytes(&(
+                "project-board-planning-v1",
+                &overdue_hash,
+                order,
+                priority,
             ))?),
         };
         let (commit, snapshot) = self.query_snapshot(
@@ -412,6 +463,10 @@ impl TicketService {
                 && sprint_members
                     .as_ref()
                     .is_none_or(|ids| ids.contains(&t.id))
+                && request
+                    .priority
+                    .as_ref()
+                    .is_none_or(|priority| &t.priority == priority)
         }) {
             let matches_deadline = match &overdue_as_of {
                 Some(as_of) => crate::planning::is_overdue_at(ticket, as_of)?,
@@ -478,6 +533,9 @@ impl TicketService {
                     .and_then(|h| snapshot.project.contexts.get(h))
                     .cloned(),
             });
+        }
+        if let Some(order) = request.order {
+            order_board_rows(&mut rows, order)?;
         }
         let page = crate::query::page(
             commit,
