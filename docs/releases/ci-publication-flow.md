@@ -7,8 +7,8 @@
 ## Feature: test before dev
 
 ```sh
-gh workflow run ticket-platform-adapter.yml -R bigduu/Bamboo-agent \
-  --ref "$candidate_branch" -f windows_project_sha="$candidate_sha"
+gh workflow run ci.yml -R bigduu/Bamboo-agent --ref dev \
+  -f "snapshot_sha=$dev_sha" -f native_diagnostics=true
 ```
 
 Feature CI checks the embedded frontend package, build scripts and server
@@ -18,14 +18,17 @@ The Linux and Windows ARM64 embedded frontend jobs upload their Cargo output and
 bounded Host failure diagnostics on failure. The `arm64-embedded-frontend` artifact
 name includes the target, workflow run and attempt.
 
-The shared `observer-api-lint.yml` owns the five-library API-only Clippy check.
-`trusted-observer.yml` runs both Observer runtime selections in one feature job,
-reusing compatible compiled output and running the shared serde case once.
+CI routes Jiandu identity, strict Clippy and release Cargo isolation to
+Test. E2E Tests includes both Observer API-only runtime selections on the
+tested merge snapshot, with the shared serde case executed once.
+
+Native CI diagnostics include the Windows Ticket and read-only Project cases.
+Set the optional Windows Ticket probe input for a single diagnostic probe,
+or select the Linux Native Work budget input for its API-only checks.
 
 The canonical feature driver runs the nine retained Planner artifact and
-recovery cases serially from its compiled default engine test binary. Retained
-Planner Analysis runs the two original API-only Clippy configurations. The
-CLI cases that invoked the retired `Plan` tool remain historical evidence.
+recovery cases serially from its compiled default engine test binary.
+Test runs the two original API-only Clippy configurations for relevant changes.
 
 ## Release: build the final artifacts
 

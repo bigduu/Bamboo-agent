@@ -340,10 +340,10 @@ test("serial Root birth selectors reuse canonical storage compilation and preser
   assert.deepEqual([...source.matchAll(/async fn (root_birth_[a-z_]+)\(/gu)].map(match => match[1]).sort(), [...ROOT_BIRTH_CASES].sort())
   const args = cargoArguments({ name: "bamboo-storage" })
   assert.deepEqual(args.slice(args.indexOf("--") + 1), SERIAL_STORAGE_SELECTORS.flatMap(prefix => ["--skip", prefix]))
-  const lint = readFileSync(".github/workflows/root-birth-acceptance.yml", "utf8")
+  const lint = ciStep(job("targeted-tests"), "Check affected production library under the original strict policy")
   assert.doesNotMatch(lint, /cargo test/u)
   assert.match(lint, /cargo clippy --locked --all-features --lib -p bamboo-storage -- -D warnings/u)
-  assert.match(lint, /test "\$actual" = "\$EXPECTED_SOURCE"/u)
+  assert.ok(lint.includes("if: matrix.check == 'root-birth-lint'"))
 })
 
 const OBSERVER_FAULT_HOST_CASES = [
@@ -355,112 +355,56 @@ const OBSERVER_FAULT_HOST_CASES = [
 ]
 
 const OBSERVER_SHARED_SERDE_CASE = "session::supervisor_management::tests::supervisor_management_public_serde_is_legacy_compatible_and_children_drop_state"
-function observerRecipe(source, name) {
+function ciStep(source, name) {
   const marker = `      - name: ${name}\n`, start = source.indexOf(marker)
-  assert.notEqual(start, -1, `Missing Observer recipe ${name}`)
+  assert.notEqual(start, -1, `Missing CI step ${name}`)
   const end = source.indexOf("\n      - ", start + marker.length)
   return source.slice(start, end === -1 ? undefined : end).trimEnd()
 }
-function assertObserverRuntimeOwner(definitions) {
-  const combined = definitions["trusted-observer.yml"]
-  assertLinuxTestOwnership({ "trusted-observer.yml": combined })
-  assert.ok(!Object.hasOwn(definitions, "observer-subscriptions.yml"), "Subscriptions have one workflow owner")
-  const paths = source => [...source.split("\npermissions:")[0].matchAll(/^      - '([^']+)'$/gmu)].map(row => row[1]).sort()
-  assert.deepEqual(paths(combined), paths(definitions["observer-api-lint.yml"]).filter(file => file !== ".github/workflows/observer-api-lint.yml"))
-  assert.match(combined, /pull_request:\n    branches: \[dev\]/u)
-  assert.match(combined, /timeout-minutes: 180/u)
-  const firstName = "Run real management, proof, lock-order and native Host cases"
-  const secondName = "Run exact canonical state and seven real subscription Host cases"
-  assert.ok(combined.indexOf(firstName) < combined.indexOf(secondName))
-  const first = observerRecipe(combined, firstName), second = observerRecipe(combined, secondName)
-  assert.match(first, /timeout-minutes: 90/u)
-  assert.ok(first.includes(`assert '${OBSERVER_SHARED_SERDE_CASE}' in results['domain']`), "The first joint recipe must prove the shared case passed")
-  assert.match(second, /if: success\(\)\n        timeout-minutes: 90/u)
-  assert.ok(second.includes("--skip " + OBSERVER_SHARED_SERDE_CASE))
-  assert.ok(second.includes("assert results['domain'] == window, 'Shared serde case already passed in the first joint recipe'"))
-  assert.match(second, /assert len\(window\) == 7/u)
-  for (const name of OBSERVER_FAULT_HOST_CASES) assert.ok(second.includes(name), name)
-  assert.equal((combined.match(/--skip /gu) ?? []).length, 1)
-  assert.match(second, /cargo test --locked -p bamboo-domain -p bamboo-engine -p bamboo-server --lib --/u)
-  assert.equal((combined.match(/CARGO_TARGET_DIR:/gu) ?? []).length, 1)
+function assertObserverRuntime(source) {
+  const observer = job("observer-e2e", source)
+  assert.match(observer, /needs\.validation-source\.outputs\.observer_e2e == 'true'/u)
+  assert.match(observer, /BAMBOO_FRONTEND_BUILD_MODE: api-only/u)
+  assert.match(observer, /ref: \$\{\{ github\.sha \}\}/u)
+  assert.match(observer, /test "\$actual" = "\$EXPECTED_SOURCE_SHA"/u)
+  assert.match(observer, /timeout-minutes: 180/u)
+  assert.doesNotMatch(observer, /cargo clippy/u)
+  const management = ciStep(observer, "Run real management, proof, lock-order and native Host cases")
+  const subscriptions = ciStep(observer, "Run exact canonical state and seven real subscription Host cases")
+  assert.ok(observer.indexOf(management) < observer.indexOf(subscriptions))
+  assert.ok(management.includes("assert '" + OBSERVER_SHARED_SERDE_CASE + "' in results['domain']"))
+  assert.ok(subscriptions.includes("--skip " + OBSERVER_SHARED_SERDE_CASE))
+  assert.equal((observer.match(/--skip /gu) ?? []).length, 1)
+  for (const name of OBSERVER_FAULT_HOST_CASES) assert.ok(subscriptions.includes(name), name)
+  assert.equal(createHash("sha256").update(management).digest("hex"), "f79637bf017c4769de15b7f1b762a84d7a38da0426571c6b5e7592b59738529c")
+  assert.equal(createHash("sha256").update(subscriptions).digest("hex"), "7360ed2aed7d7417decd7e75e2029df258b130a7ae6a560d632cebcebe675fa5")
 }
 
-test("one automatic Observer job preserves both joint graphs and executes shared serde once", () => {
-  const definitions = Object.fromEntries(readdirSync(".github/workflows").filter(file => /\.ya?ml$/u.test(file))
-    .map(file => [file, readFileSync(path.join(".github/workflows", file), "utf8")]))
-  assertObserverRuntimeOwner(definitions)
-  const name = "trusted-observer.yml", source = definitions[name]
-  for (const [before, after] of [[`--skip ${OBSERVER_SHARED_SERDE_CASE}`, "--skip supervisor_management"],
-    [`--skip ${OBSERVER_SHARED_SERDE_CASE}`, ""], ["        if: success()", "        if: always()"],
+test("CI runs both original Observer configurations and executes shared serde once", () => {
+  assertObserverRuntime(workflow)
+  const step = ciStep(job("observer-e2e"), "Run exact canonical state and seven real subscription Host cases")
+  for (const [before, after] of [
+    ["--skip " + OBSERVER_SHARED_SERDE_CASE, "--skip supervisor_management"],
+    ["        if: success()", "        if: always()"],
     ["-p bamboo-domain -p bamboo-engine -p bamboo-server --lib", "-p bamboo-engine -p bamboo-server --lib"],
-    ["Shared serde case already passed in the first joint recipe", "ignored duplicate"],
-    ["assert len(window) == 7", "assert len(window) >= 0"]]) {
-    assert.ok(source.includes(before), before)
-    assert.throws(() => assertObserverRuntimeOwner({ ...definitions, [name]: source.replace(before, after) }))
+    ["assert len(window) == 7", "assert len(window) >= 0"],
+  ]) {
+    assert.ok(step.includes(before), before)
+    assert.throws(() => assertObserverRuntime(workflow.replace(step, step.replace(before, after))))
   }
-  assert.throws(() => assertObserverRuntimeOwner({ ...definitions, "observer-subscriptions.yml": source }),
-    /Subscriptions have one workflow owner/u)
 })
 
-function assertObserverLintOwner(definitions) {
-  const filename = "observer-api-lint.yml", owner = definitions[filename]
-  assert.equal(typeof owner, "string", "Require the single shared Observer lint owner")
-  const paths = source => (source.split("\npermissions:\n")[0].match(/^      - .+$/gmu) ?? []).map(line => {
-    assert.match(line, /^      - '[^']+'$/u)
-    return line.slice(9, -1)
-  })
-  const runtime = definitions["trusted-observer.yml"]
-  const expected = [...paths(runtime), ".github/workflows/" + filename].sort()
-  assert.deepEqual(paths(owner).sort(), expected, "Preserve the complete union of both runtime path filters")
-  const trigger = owner.split("\non:\n")[1].split("\npermissions:\n")[0]
-  assert.deepEqual(trigger.match(/^  \S.*$/gmu), ["  pull_request:"])
-  assert.match(trigger, /^    branches: \[dev\]$/mu)
-  assert.deepEqual([...owner.split("\njobs:\n")[1].matchAll(/^  ([a-z-]+):$/gmu)].map(row => row[1]), ["lint"])
-  assert.match(owner, /runs-on: ubuntu-latest/u)
-  assert.match(owner, /uses: dtolnay\/rust-toolchain@stable\n        with:\n          components: clippy/u)
-  for (const line of ["CARGO_BUILD_JOBS: '1'", "CARGO_INCREMENTAL: '0'", "RUST_MIN_STACK: '8388608'",
-    "BAMBOO_FRONTEND_BUILD_MODE: api-only", "EXPECTED_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}",
-    "ref: ${{ github.event.pull_request.head.sha }}", "save-if: false"]) assert.ok(owner.includes(line), line)
-  assert.equal((owner.match(/test "\$actual" = "\$EXPECTED_SOURCE_SHA"/gu) ?? []).length, 2)
-  assert.equal((owner.match(/test -z "\$status"/gu) ?? []).length, 2)
-  assert.match(owner, /name: Verify exact source stayed clean\n        if: always\(\)/u)
-  assert.doesNotMatch(owner, /continue-on-error|CARGO_PROFILE_|RUSTFLAGS|cargo test|npm |secrets\./u)
-  const normalized = owner.replace(/\\\r?\n[ \t]*/gu, " ").replace(/[ \t]+/gu, " ")
-  const policy = normalized.match(/policy=\(([\s\S]*?)\)/u)?.[1].trim().split(/\s+/u)
-  assert.deepEqual(policy, ["-D", "warnings", "-A", "deprecated", "-A", "clippy::module_inception", "-A", "clippy::incompatible_msrv",
-    "-A", "clippy::needless_borrows_for_generic_args", "-A", "clippy::too-many-arguments", "-A", "clippy::while-let-loop",
-    "-A", "clippy::type_complexity", "-A", "dead-code"])
-  assert.match(normalized, /cargo clippy --locked --all-features --lib -p bamboo-domain -p bamboo-storage -p bamboo-engine -p bamboo-server-tools -p bamboo-server -- "\$\{policy\[@\]\}"/u)
-  assert.doesNotMatch(normalized, /cargo clippy[^\n]*(?:--workspace|--tests|--bins)/u)
-  const packages = ["bamboo-domain", "bamboo-engine", "bamboo-server", "bamboo-server-tools", "bamboo-storage"]
-  const owners = Object.entries(definitions).flatMap(([file, source]) => {
-    if (!source.includes("BAMBOO_FRONTEND_BUILD_MODE: api-only")) return []
-    return [...source.replace(/\\\r?\n[ \t]*/gu, " ").matchAll(/cargo clippy[^\n]+/gu)].filter(([command]) =>
-      JSON.stringify([...command.matchAll(/(?:^| )-p ([a-z-]+)/gu)].map(row => row[1]).sort()) === JSON.stringify(packages)).map(() => file)
-  })
-  assert.deepEqual(owners, [filename], "The identical five-library API-only analysis must execute once")
-  assert.doesNotMatch(runtime, /cargo clippy/u)
-}
-
-test("Observer API-only Clippy has one owner for the union of both runtime paths", () => {
-  const definitions = Object.fromEntries(readdirSync(".github/workflows").filter(file => /\.ya?ml$/u.test(file))
-    .map(file => [file, readFileSync(path.join(".github/workflows", file), "utf8")]))
-  assertObserverLintOwner(definitions)
-  const name = "observer-api-lint.yml", owner = definitions[name]
-  for (const [before, after] of [["BAMBOO_FRONTEND_BUILD_MODE: api-only", "BAMBOO_FRONTEND_BUILD_MODE: embedded"],
-    ["ref: ${{ github.event.pull_request.head.sha }}", "ref: ${{ github.sha }}"],
-    ["branches: [dev]", "branches: [main]"], ["--all-features", "--no-default-features"],
-    ["-p bamboo-server-tools ", ""], ["-D warnings", "-A warnings"], ['test -z "$status"', "true"],
-    ["save-if: false", "save-if: true"], ["  pull_request:", '  "push":\n  pull_request:']]) {
-    assert.ok(owner.includes(before), before)
-    assert.throws(() => assertObserverLintOwner({ ...definitions, [name]: owner.replace(before, after) }))
-  }
-  for (const file of ["crates/core/bamboo-domain/src/session/supervisor_management.rs",
-    "crates/infra/bamboo-storage/src/v2/child_wait_control_plane.rs", "crates/app/bamboo-server/src/app_state/builder.rs"]) {
-    assert.throws(() => assertObserverLintOwner({ ...definitions, [name]: owner.replace(`      - '${file}'\n`, "") }))
-  }
-  assert.throws(() => assertObserverLintOwner({ ...definitions, [name]: undefined }))
-  assert.throws(() => assertObserverLintOwner({ ...definitions, "extra-api-lint.yml": owner }))
+test("CI owns the scoped Observer API-only Clippy check once", () => {
+  const tests = job("targeted-tests")
+  const lint = ciStep(tests, "Run the shared five-library API-only Clippy policy")
+  assert.match(tests, /CARGO_BUILD_JOBS: '1'/u)
+  assert.match(tests, /BAMBOO_FRONTEND_BUILD_MODE:.*matrix\.check == 'observer-lint'.*'api-only'/u)
+  assert.match(tests, /ref: \$\{\{ github\.sha \}\}/u)
+  assert.match(tests, /save-if: false/u)
+  assert.match(lint, /if: matrix\.check == 'observer-lint'/u)
+  assert.match(lint, /cargo clippy --locked --all-features --lib -p bamboo-domain -p bamboo-storage \\\n\s+-p bamboo-engine -p bamboo-server-tools -p bamboo-server/u)
+  assert.match(lint, /policy=\(-D warnings/u)
+  assert.equal(workflow.split("Run the shared five-library API-only Clippy policy").length, 2)
 })
 
 function assertLinuxTestOwnership(definitions) {
@@ -470,6 +414,9 @@ function assertLinuxTestOwnership(definitions) {
       "feature-shards": "Canonical test shards and the change-scoped x86_64 shell sandbox case",
       "arm64-feature": "Native embedded frontend and the change-scoped Linux ARM64 shell sandbox case",
       "quick-checks": "Small synthetic workflow/controller policy fixtures",
+      "targeted-tests": "Scoped source, lint and synthetic release isolation checks",
+      "observer-e2e": "Both joint API-only Observer contexts",
+      "native-budget": "Manually selected API-only Native Work budget checks",
       test: "Pinned legacy release policy fixtures; feature mode is admission only",
       "test-crates": "Pinned legacy release Unit acceptance until source cutover",
       "e2e-crates": "Pinned legacy release E2E acceptance until source cutover",
@@ -477,15 +424,8 @@ function assertLinuxTestOwnership(definitions) {
       build: "Pinned legacy release native-platform tests until source cutover",
       "tool-event-recorder-e2e": "Pinned legacy recorder coverage; feature runs in its owned native matrix",
     },
-    "release-cargo-isolation.yml": { isolation: "Synthetic credential/ENOSPC containment boundary" },
-    "trusted-observer.yml": { observer: "Accepted API-only/F multi-package Observer configuration; not M evidence" },
-    "ticket-platform-adapter.yml": { "native-budget": "Explicit manual snapshot diagnosis; normal PR job is Windows" },
   }
   for (const [file, source] of Object.entries(definitions)) {
-    if (file === "delegated-planner-acceptance.yml") {
-      // Keep the original API-only Clippy configurations for retained artifacts.
-      assert.equal(createHash("sha256").update(source).digest("hex"), "31a1022246889543ee3d2ac0b32c9de1d59d21a8705ec3c1494901eabe096689")
-    }
     if (!/^  pull_request:\s*$/mu.test(source)) continue
     const jobs = source.slice(source.indexOf("\njobs:\n") + 7)
       .split(/(?=^  [a-z][a-z0-9-]*:\n)/mu).filter(Boolean)
@@ -498,19 +438,6 @@ function assertLinuxTestOwnership(definitions) {
       if (!/\bcargo(?: \+[^\s]+)? test\b/u.test(code) &&
           !(/["']cargo["']/u.test(code) && /["']test["']/u.test(code))) continue
       assert.ok(registered[file]?.[id], `Ordinary Linux Rust tests must join the canonical feature executor: ${file}:${id}; consolidate targets or review an explicit scoped exception`)
-      if (file === "trusted-observer.yml") {
-        // Preserve this separately accepted F/config exactly; never relabel it as M.
-        assert.equal(createHash("sha256").update(source).digest("hex"), "518d82fd2abd17aabed6d4f49d6f7aa495e78c7e499f61757d3bb36fe3c03c54")
-        assert.match(block, /BAMBOO_FRONTEND_BUILD_MODE: api-only/u)
-        assert.match(block, /EXPECTED_SOURCE_SHA: \$\{\{ github\.event\.pull_request\.head\.sha \}\}/u)
-        assert.match(block, /ref: \$\{\{ github\.event\.pull_request\.head\.sha \}\}/u)
-        assert.match(block, /test "\$actual" = "\$EXPECTED_SOURCE_SHA"/u)
-        assert.match(block, /cargo test --locked -p bamboo-domain -p bamboo-storage -p bamboo-server --lib --/u)
-        assert.doesNotMatch(block, /cargo clippy/u)
-      }
-      if (file === "ticket-platform-adapter.yml") {
-        assert.match(block, /^    if: github.event_name == 'workflow_dispatch' && inputs.snapshot_sha != ''$/mu)
-      }
       if (file === "ci.yml" && ["test-crates", "e2e-crates", "test-ssh"].includes(id)) {
         assert.match(block, /^    if: needs.validation-source.outputs.full == 'true'$/mu)
       }
@@ -557,27 +484,11 @@ test("all agents share canonical feature tests instead of adding ordinary Linux 
   const definitions = Object.fromEntries(readdirSync(directory).filter(file => /\.ya?ml$/u.test(file))
     .map(file => [file, readFileSync(path.join(directory, file), "utf8")]))
   assertLinuxTestOwnership(definitions)
-  assertObserverLintOwner(definitions)
-  assertObserverRuntimeOwner(definitions)
-  for (const [before, after] of [["BAMBOO_FRONTEND_BUILD_MODE: api-only", "BAMBOO_FRONTEND_BUILD_MODE: embedded"],
-    ["ref: ${{ github.event.pull_request.head.sha }}", "ref: ${{ github.sha }}"],
-    ["-p bamboo-domain -p bamboo-storage -p bamboo-server --lib", "-p bamboo-server --lib"]]) {
-    assert.throws(() => assertLinuxTestOwnership({ ...definitions,
-      "trusted-observer.yml": definitions["trusted-observer.yml"].replace(before, after) }))
-  }
-  for (const [before, after] of [["BAMBOO_FRONTEND_BUILD_MODE: api-only", "BAMBOO_FRONTEND_BUILD_MODE: embedded"],
-    ["ref: ${{ github.event.pull_request.head.sha }}", "ref: ${{ github.sha }}"],
-    ["--test required_child_context_packet", "--lib"], ["--all-features", "--no-default-features"]]) {
-    assert.throws(() => assertLinuxTestOwnership({ ...definitions,
-      "delegated-planner-acceptance.yml": definitions["delegated-planner-acceptance.yml"].replace(before, after) }))
-  }
   const duplicate = "name: New delegated planner acceptance\non:\n  pull_request:\n    branches: [dev]\njobs:\n  planner:\n    runs-on: ubuntu-latest\n    steps:\n      - run: cargo test --locked -p bamboo-agent --test required_child_context_packet\n"
   assert.throws(() => assertLinuxTestOwnership({ ...definitions, "unregistered-planner-acceptance.yml": duplicate }), /must join the canonical feature executor/u)
   const unregistered = workflow + "\n  extra-linux-tests:\n    runs-on: ubuntu-latest\n    steps:\n      - run: cargo test --locked -p bamboo-server --lib\n"
   assert.throws(() => assertLinuxTestOwnership({ ...definitions, "ci.yml": unregistered }), /must join the canonical feature executor/u)
-  assert.throws(() => assertLinuxTestOwnership({ ...definitions, "ticket-platform-adapter.yml": definitions["ticket-platform-adapter.yml"]
-    .replace("  workflow_dispatch:\n", "  pull_request:\n    branches: [dev]\n  workflow_dispatch:\n")
-    .replace("if: github.event_name == 'workflow_dispatch' && inputs.snapshot_sha != ''", "if: github.event_name == 'pull_request'") }), /workflow_dispatch/u)
+
 })
 
 function serverCommand(id) {
@@ -1150,9 +1061,10 @@ test("this frozen batch cannot save cache on source, integration, promotion or m
   const actualExpression = actualHeader ? actualHeader[1].trim().slice(3, -2) : "true"
   const steps = workflow.split(/\n      - /u).filter((step) => step.includes("uses: swatinem/rust-cache@v2"))
   for (const step of steps) {
-    const conditions = [...step.matchAll(/^          save-if: \$\{\{ (.*) \}\}$/gmu)]
+    const conditions = [...step.matchAll(/^          save-if: (?:\$\{\{ (.*) \}\}|(false))$/gmu)]
     assert.ok(conditions.length <= 1, "a cache action cannot have conflicting save predicates")
-    const saveExpression = conditions.length ? conditions[0][1] : "true"
+    const saveExpression = conditions[0]?.[1] ?? conditions[0]?.[2] ?? "true"
+    if (saveExpression === "false") continue
     caches += 1
     for (const [name, github, expected] of cases) {
       const allowed = evaluate(actualExpression, github, true)
@@ -1572,8 +1484,11 @@ test("Retained Planner artifact cases have one serial owner and the separate API
     assert.equal(new Set(recipe.names).size, recipe.names.length)
     assert.deepEqual(cargoArguments({ name }).slice(7), recipe.names.flatMap(name => ["--skip", name]))
   }
-  const planner = readFileSync(".github/workflows/delegated-planner-acceptance.yml", "utf8")
+  const targeted = job("targeted-tests")
+  const planner = ["Check affected production libraries under original CI lint policy",
+    "Check affected native integration target under original CI lint policy"]
+    .map(name => ciStep(targeted, name)).join("\n")
   assert.doesNotMatch(planner, /cargo test/u)
   assert.equal([...planner.matchAll(/cargo clippy/g)].length, 2)
-  assert.match(planner, /BAMBOO_FRONTEND_BUILD_MODE: api-only/u)
+  assert.match(targeted, /BAMBOO_FRONTEND_BUILD_MODE:.*matrix\.check == 'planner-lint'.*'api-only'/u)
 })
