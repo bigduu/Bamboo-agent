@@ -515,7 +515,7 @@ async fn host(data: &Path, config: &Value, mode: &str) -> (Process, String) {
     let bind: std::net::SocketAddr = address().parse().unwrap();
     let base = format!("http://{bind}/api/v1");
     let mut c = command(data);
-    c.args(["serve", "--bind"])
+    c.args(["serve", "--workers", crate::HOST_HTTP_WORKERS, "--bind"])
         .arg(bind.ip().to_string())
         .arg("--port")
         .arg(bind.port().to_string())

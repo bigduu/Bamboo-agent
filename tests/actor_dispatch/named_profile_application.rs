@@ -288,6 +288,8 @@ fn start(data: &Path, port: u16) -> Host {
         Command::new(env!("CARGO_BIN_EXE_bamboo"))
             .args([
                 "serve",
+                "--workers",
+                crate::HOST_HTTP_WORKERS,
                 "--bind",
                 "127.0.0.1",
                 "--port",

@@ -190,6 +190,8 @@ impl Host {
         command
             .args([
                 "serve",
+                "--workers",
+                crate::HOST_HTTP_WORKERS,
                 "--bind",
                 "127.0.0.1",
                 "--port",

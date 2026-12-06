@@ -337,6 +337,8 @@ impl Host {
         let child = Command::new(env!("CARGO_BIN_EXE_bamboo"))
             .args([
                 "serve",
+                "--workers",
+                crate::HOST_HTTP_WORKERS,
                 "--bind",
                 "127.0.0.1",
                 "--port",
@@ -721,6 +723,8 @@ async fn replacement_fixture(delayed_release: bool) {
     std::fs::write(data.join("config.json"),serde_json::to_vec(&json!({"provider":"openai","features":{"provider_model_ref":true},"providers":{"openai":{"api_key":"fixture","base_url":url,"model":"replacement-root","fast_model":"replacement-auxiliary","runtime_models":["replacement-root","replacement-child","replacement-auxiliary"]}},"defaults":{"chat":{"provider":"openai","model":"replacement-root"},"fast":{"provider":"openai","model":"replacement-auxiliary"}},"subagents":{"runtime":"actor","executor":"bamboo_runtime","worker_bin":env!("CARGO_BIN_EXE_bamboo"),"worker_args":["subagent-worker"],"max_concurrent":1,"fabric_dir":data.join("subagents")},"stream_timeout":{"transport_idle_timeout_secs":120,"first_semantic_timeout_secs":120,"semantic_idle_timeout_secs":120}})).unwrap()).unwrap();
     let client = reqwest::Client::builder()
         .no_proxy()
+        // Surviving and replacement Hosts can close connections during lease waits.
+        .pool_max_idle_per_host(0)
         .timeout(Duration::from_secs(150))
         .build()
         .unwrap();

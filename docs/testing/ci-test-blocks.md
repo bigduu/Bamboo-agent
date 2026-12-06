@@ -21,8 +21,9 @@ with a test-name filter, for example
 | agent-tests-2 | `actor_dispatch` | Compact facade, named profiles, remote broker activation |
 | agent-tests-3 | `local_actor` | Zero-tool Actor, native tool ceiling, Supervisor inspection |
 
-Each case retains its own data and provider. Real lease waits overlap with
-independent cases in the same harness. The Ticket fixture's startup-log
+Each case uses its own data and provider. Real lease waits overlap with
+independent cases in the same harness. The recovery and dispatch fixtures
+bound each Host to two HTTP workers so cases can share the runner. The Ticket fixture's startup-log
 regression runs once in `ticket_runtime`. This harness reuses the same
 fixture for nine synthetic Ticket modules and runs on `agent-tests-0`.
 
