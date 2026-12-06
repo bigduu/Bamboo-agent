@@ -57,6 +57,8 @@ pub const SESSION_INBOX_ADMITTED_CAPACITY: usize = 4096;
 
 /// One peer instruction is bounded text, not a transcript or attachment export.
 pub const MAX_SESSION_PEER_MESSAGE_BYTES: usize = 16 * 1024;
+/// Maximum serialized response for a logical Session peer listing.
+pub const MAX_SESSION_PEER_TARGET_RESULT_BYTES: usize = 32 * 1024;
 
 /// Globally unique idempotency key supplied by the sender.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
