@@ -13,6 +13,26 @@ on:
         required: false
         type: boolean
         default: false
+      native_work_budget:
+        description: Run the Linux API-only Native Work budget checks
+        type: boolean
+        default: false
+      windows_ticket_probe:
+        description: Optional Ticket probe within Windows native diagnostics
+        type: choice
+        default: none
+        options:
+          - none
+          - directory-flush
+          - writer-lock
+          - publication
+          - publication-process-exit
+          - scope-identity
+          - rust-writer
+          - rust-immutable
+          - rust-head
+          - rust-graph
+          - rust-graph-process-exit
   pull_request:
     branches: [ dev, main ]
 
@@ -53,11 +73,15 @@ jobs:
       feature: ${{ steps.source.outputs.feature }}
       docs_only: ${{ steps.scope.outputs.docs_only }}
       shell_sandbox: ${{ steps.scope.outputs.shell_sandbox }}
+      observer_e2e: ${{ steps.scope.outputs.observer_e2e }}
+      targeted_tests: ${{ steps.scope.outputs.targeted_tests }}
     steps:
       - name: Select the event source
         id: source
         env:
           EXPECTED_SNAPSHOT_SHA: ${{ inputs.snapshot_sha }}
+          WINDOWS_TICKET_PROBE: ${{ inputs.windows_ticket_probe || 'none' }}
+          NATIVE_DIAGNOSTICS: ${{ inputs.native_diagnostics }}
         shell: bash
         run: |
           set -euo pipefail
@@ -68,6 +92,7 @@ jobs:
               test "$GITHUB_REF" = refs/heads/dev
               [[ "$EXPECTED_SNAPSHOT_SHA" =~ ^[0-9a-f]{40}$ ]]
               test "$EXPECTED_SNAPSHOT_SHA" = "$GITHUB_SHA"
+              if [[ "$WINDOWS_TICKET_PROBE" != none ]]; then test "$NATIVE_DIAGNOSTICS" = true; fi
               feature=true ;;
             pull_request)
               case "$GITHUB_BASE_REF" in
@@ -80,7 +105,6 @@ jobs:
           printf 'full=false\nfeature=%s\n' "$feature" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v7
-        if: github.event_name == 'pull_request'
         with:
           fetch-depth: 2
           persist-credentials: false
@@ -100,10 +124,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          docs_only=false
           shell_sandbox=false
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            docs_only="$(node scripts/ci-change-scope.cjs "$BASE_SHA" "$GITHUB_SHA")"
+            node scripts/ci-change-scope.cjs "$BASE_SHA" "$GITHUB_SHA" --github-output >> "$GITHUB_OUTPUT"
             changed="$(git diff --name-only "$BASE_SHA" "$GITHUB_SHA" -- \
               .github/workflows/ci.yml scripts/build-shell-policy.sh scripts/project-shell-sandbox \
               crates/engine/bamboo-engine/src/runtime/runner/tool_execution.rs \
@@ -116,10 +139,12 @@ jobs:
               crates/engine/bamboo-tools/src/tools/write_stdin.rs \
               crates/engine/bamboo-tools/tests/project_shell.rs tests/project_shell_server.rs)"
             if [[ -n "$changed" ]]; then shell_sandbox=true; fi
-          elif [[ "$NATIVE_DIAGNOSTICS" == true ]]; then
-            shell_sandbox=true
+          else
+            printf 'docs_only=false\n' >> "$GITHUB_OUTPUT"
+            node scripts/ci-change-scope.cjs --manual >> "$GITHUB_OUTPUT"
+            if [[ "$NATIVE_DIAGNOSTICS" == true ]]; then shell_sandbox=true; fi
           fi
-          printf 'docs_only=%s\nshell_sandbox=%s\n' "$docs_only" "$shell_sandbox" >> "$GITHUB_OUTPUT"
+          printf 'shell_sandbox=%s\n' "$shell_sandbox" >> "$GITHUB_OUTPUT"
 
   quick-checks:
     name: Quick Checks
@@ -298,7 +323,7 @@ jobs:
 
   test:
     name: Test
-    needs: [validation-source, quick-checks, feature-tests, native-feature-tests, browser-runtime-tests, lint, msrv, docs, security, deny]
+    needs: [validation-source, quick-checks, feature-tests, native-feature-tests, browser-runtime-tests, lint, msrv, docs, security, deny, targeted-tests]
     if: always() && !cancelled() && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.base_ref == 'dev'))
     runs-on: ubuntu-latest
     steps:
@@ -308,6 +333,8 @@ jobs:
           FEATURE_VALIDATION: ${{ needs.validation-source.outputs.feature }}
           DOCS_ONLY: ${{ needs.validation-source.outputs.docs_only }}
           NATIVE_REQUESTED: ${{ inputs.native_diagnostics || 'false' }}
+          TARGETED_TESTS: ${{ needs.validation-source.outputs.targeted_tests }}
+          TARGETED_RESULT: ${{ needs.targeted-tests.result }}
           QUICK_RESULT: ${{ needs.quick-checks.result }}
           FEATURE_RESULT: ${{ needs.feature-tests.result }}
           NATIVE_RESULT: ${{ needs.native-feature-tests.result }}
@@ -324,6 +351,11 @@ jobs:
           case "$GITHUB_EVENT_NAME:${GITHUB_BASE_REF:-}:$FEATURE_VALIDATION" in
             pull_request:dev:true|workflow_dispatch::true)
               test "$QUICK_RESULT" = success
+              case "$TARGETED_TESTS" in
+                '[]') test "$TARGETED_RESULT" = skipped ;;
+                '['*']') test "$TARGETED_RESULT" = success ;;
+                *) exit 1 ;;
+              esac
               if [[ "$DOCS_ONLY" == true ]]; then
                 test "$GITHUB_EVENT_NAME" = pull_request
                 for key in FEATURE_RESULT NATIVE_RESULT BROWSER_RESULT LINT_RESULT MSRV_RESULT DOCS_RESULT SECURITY_RESULT DENY_RESULT; do
@@ -684,6 +716,335 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  observer-e2e:
+    name: E2E Tests (Observer API-only Linux)
+    needs: validation-source
+    if: needs.validation-source.outputs.feature == 'true' && needs.validation-source.outputs.docs_only == 'false' && needs.validation-source.outputs.observer_e2e == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      CARGO_BUILD_JOBS: '1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/grouped-default
+      CARGO_TERM_COLOR: never
+      RUST_MIN_STACK: '8388608'
+      # These native Host tests exercise API/runtime contracts, not frontend
+      # packaging or publication. No frontend bytes are staged or substituted.
+      BAMBOO_FRONTEND_BUILD_MODE: api-only
+      EXPECTED_SOURCE_SHA: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Bind acceptance to the exact clean source and lock
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          actual=$(git rev-parse HEAD)
+          status=$(git status --porcelain --untracked-files=all)
+          test "$actual" = "$EXPECTED_SOURCE_SHA"
+          test -z "$status"
+          git show -s --format='Observer source: %H tree: %T' HEAD | tee "$RUNNER_TEMP/observer-source.log"
+          sha256sum Cargo.lock | tee -a "$RUNNER_TEMP/observer-source.log"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Record actual compiler and build mode
+        run: |
+          set -euo pipefail
+          rustc -vV | tee -a "$RUNNER_TEMP/observer-source.log"
+          cargo -V | tee -a "$RUNNER_TEMP/observer-source.log"
+          printf 'frontend=%s jobs=%s incremental=%s target=%s\n' "$BAMBOO_FRONTEND_BUILD_MODE" "$CARGO_BUILD_JOBS" "$CARGO_INCREMENTAL" "$CARGO_TARGET_DIR" | tee -a "$RUNNER_TEMP/observer-source.log"
+          df -h .
+
+      - name: Restore existing dependencies without saving cache storage
+        uses: swatinem/rust-cache@v2
+        with:
+          shared-key: bamboo-ci-test-${{ runner.os }}
+          workspaces: . -> target/grouped-default
+          save-if: false
+
+      - name: Run real management, proof, lock-order and native Host cases
+        timeout-minutes: 90
+        shell: bash
+        run: |
+          set -euo pipefail
+          # All positional libtest filters after -- are ORed. Keep one Cargo
+          # invocation; this includes the whole storage management family.
+          # Capture passing test output so every per-case `... ok` is unambiguous.
+          cargo test --locked -p bamboo-domain -p bamboo-storage -p bamboo-server --lib -- \
+            supervisor_management supervisor_proof supervisor_observers::tests observer_lock_order \
+            --test-threads=1 --color=never 2>&1 | tee "$RUNNER_TEMP/observer-tests.log"
+          python3 - <<'PY'
+          import os, pathlib, re
+          log = (pathlib.Path(os.environ['RUNNER_TEMP']) / 'observer-tests.log').read_text()
+          runs = list(re.finditer(r'^\s*Running unittests [^\n]*\(([^()\n]+)\)\s*$', log, re.M))
+          assert len(runs) == 3, [r.group(1) for r in runs]
+          results = {}
+          for index, run in enumerate(runs):
+              binary = pathlib.Path(run.group(1)).name
+              package = re.fullmatch(r'bamboo_(domain|storage|server)-[0-9a-f]+', binary)
+              assert package, binary
+              package = package.group(1)
+              assert package not in results, package
+              section = log[run.end():runs[index + 1].start() if index + 1 < len(runs) else len(log)]
+              summaries = re.findall(r'test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored;', section)
+              assert len(summaries) == 1, (package, summaries)
+              passed, failed, ignored = map(int, summaries[0])
+              assert passed > 0 and failed == ignored == 0, (package, summaries)
+              names = set(re.findall(r'^test ([\w:]+) \.\.\. ok$', section, re.M))
+              assert len(names) == passed, (package, passed, names)
+              results[package] = names
+              print(f'{package}: {passed} real tests passed')
+          assert set(results) == {'domain', 'storage', 'server'}, results
+          assert any(n.startswith('session::supervisor_management::tests::') for n in results['domain'])
+          assert 'session::supervisor_management::tests::supervisor_management_public_serde_is_legacy_compatible_and_children_drop_state' in results['domain']
+          for family in ('supervisor_management_tests', 'supervisor_management_lifetime_tests', 'supervisor_proof_tests', 'supervisor_management::observer_lock_order_tests'):
+              assert any(n.startswith(f'v2::{family}::') for n in results['storage']), family
+          fixtures = {
+              'native_observer_reads_two_projects_and_never_holds_idle_parent',
+              'native_observer_result_preserves_live_work_wait_and_user_input',
+              'failed_observer_reports_without_wait_and_restart_never_replays_it',
+              'active_observer_cancel_drains_its_owner_without_cancelling_work',
+              'observer_grants_are_explicit_fresh_and_durably_revoked',
+              'native_observer_cannot_read_files_mutate_send_or_delegate',
+          }
+          expected = {f'app_state::supervisor_observers::tests::{name}' for name in fixtures}
+          assert results['server'] == expected, results['server'] ^ expected
+          print('All six actual Creator/provider/ChildCompletion/FileInbox Host fixtures passed')
+          PY
+
+      - name: Verify exact source stayed clean
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          actual=$(git rev-parse HEAD)
+          status=$(git status --porcelain --untracked-files=all)
+          test "$actual" = "$EXPECTED_SOURCE_SHA"
+          test -z "$status"
+          git show -s --format='Final Observer source: %H tree: %T' HEAD | tee -a "$RUNNER_TEMP/observer-source.log"
+          sha256sum Cargo.lock | tee -a "$RUNNER_TEMP/observer-source.log"
+
+      - name: Run exact canonical state and seven real subscription Host cases
+        if: success()
+        timeout-minutes: 90
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p bamboo-domain -p bamboo-engine -p bamboo-server --lib -- \
+            observer_subscription session::supervisor_management::tests:: \
+            state_bridge::tests::inbox_checkpoint_failure_rolls_back_memory_and_leaves_claim_recoverable \
+            state_bridge::tests::non_typed_transcript_id_collision_never_acks_the_typed_claim \
+            state_bridge::tests::concurrent_durable_id_collision_after_claim_never_acks \
+            state_bridge::tests::concurrent_durable_typed_body_mismatch_after_claim_never_acks \
+            state_bridge::tests::permanent_receipt_without_typed_transcript_proof_leaves_cur_recoverable \
+            --skip session::supervisor_management::tests::supervisor_management_public_serde_is_legacy_compatible_and_children_drop_state \
+            --test-threads=1 --color=never \
+            2>&1 | tee "$RUNNER_TEMP/subscription-tests.log"
+          python3 - <<'PY'
+          import os, pathlib, re
+          log = (pathlib.Path(os.environ['RUNNER_TEMP']) / 'subscription-tests.log').read_text()
+          runs = list(re.finditer(r'^\s*Running unittests [^\n]*\(([^()\n]+)\)\s*$', log, re.M))
+          assert len(runs) == 3, [r.group(1) for r in runs]
+          results = {}
+          for index, run in enumerate(runs):
+              binary = pathlib.Path(run.group(1)).name
+              package = re.fullmatch(r'bamboo_(domain|engine|server)-[0-9a-f]+', binary)
+              assert package, binary
+              package = package.group(1)
+              assert package not in results, package
+              section = log[run.end():runs[index + 1].start() if index + 1 < len(runs) else len(log)]
+              summaries = re.findall(r'test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored;', section)
+              assert len(summaries) == 1, (package, summaries)
+              passed, failed, ignored = map(int, summaries[0])
+              assert passed > 0 and failed == ignored == 0, (package, summaries)
+              names = set(re.findall(r'^test ([\w:]+) \.\.\. ok$', section, re.M))
+              assert len(names) == passed, (package, passed, names)
+              results[package] = names
+          assert set(results) == {'domain', 'engine', 'server'}, results
+          boundary = {
+              'inbox_checkpoint_failure_rolls_back_memory_and_leaves_claim_recoverable',
+              'non_typed_transcript_id_collision_never_acks_the_typed_claim',
+              'concurrent_durable_id_collision_after_claim_never_acks',
+              'concurrent_durable_typed_body_mismatch_after_claim_never_acks',
+              'permanent_receipt_without_typed_transcript_proof_leaves_cur_recoverable',
+          }
+          assert results['engine'] == {f'runtime::runner::state_bridge::tests::{name}' for name in boundary}, results['engine']
+          window = {n for n in results['domain'] if n.startswith('observer_subscription::tests::')}
+          assert len(window) == 7
+          assert results['domain'] == window, 'Shared serde case already passed in the first joint recipe'
+          fixtures = {
+              'subscription_real_inbox_crash_retry_reopens_and_preserves_frozen_pending',
+              'subscription_failed_publication_is_visible_bounded_and_never_enqueues',
+              'subscription_rotates_derived_shards_has_gap_and_revocation_is_final',
+              'subscription_native_two_projects_changes_and_restart_do_not_clear_original_work_wait',
+              'subscription_owned_and_active_backpressure_coalesces_until_real_consumption',
+              'subscription_status_filter_ignores_question_and_task_noise_but_tracks_run_identity',
+              'subscription_unavailable_observer_retries_are_bounded_without_borrowing_authority',
+              'historical_pending_requires_supervisor_receipt_before_observer_cursor',
+          }
+          expected = {f'app_state::observer_subscriptions::tests::{name}' for name in fixtures}
+          faults = {
+              'fault_cap_from_actual_publication_failure_notifies_idle_parent_once',
+              'fault_preserves_live_work_wait_and_original_user_input',
+              'fault_parent_inbox_before_checkpoint_reopens_and_never_replays_provider',
+              'fault_missing_source_can_report_but_revoked_registration_cannot',
+              'fault_delivery_failure_is_bounded_durable_and_preserves_original_payload',
+          }
+          expected |= {f'app_state::observer_subscriptions::tests::fault::{name}' for name in faults}
+          assert results['server'] == expected, results['server'] ^ expected
+          print('Seven canonical windows, shared serde already covered, five fail-closed Inbox regressions, eight subscription and five fault Host fixtures passed')
+          PY
+
+      - name: Verify exact source stayed clean after subscriptions
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          actual=$(git rev-parse HEAD)
+          status=$(git status --porcelain --untracked-files=all)
+          test "$actual" = "$EXPECTED_SOURCE_SHA"
+          test -z "$status"
+          git show -s --format='Final Subscription source: %H tree: %T' HEAD | tee -a "$RUNNER_TEMP/subscription-source.log"
+          sha256sum Cargo.lock | tee -a "$RUNNER_TEMP/subscription-source.log"
+
+  native-budget:
+    name: E2E Tests (Linux Native Work budget)
+    needs: validation-source
+    if: needs.validation-source.outputs.feature == 'true' && github.event_name == 'workflow_dispatch' && inputs.native_work_budget
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: '1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/grouped-default
+      RUST_MIN_STACK: '8388608'
+      BAMBOO_FRONTEND_BUILD_MODE: api-only
+      EXPECTED_SNAPSHOT_SHA: ${{ inputs.snapshot_sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Bind acceptance to the exact clean source
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_SNAPSHOT_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$EXPECTED_SNAPSHOT_SHA" = "$GITHUB_SHA"
+          actual=$(git rev-parse HEAD)
+          status=$(git status --porcelain --untracked-files=all)
+          test "$actual" = "$EXPECTED_SNAPSHOT_SHA"
+          test -z "$status"
+          git show -s --format='Acceptance source: %H tree: %T' HEAD
+          sha256sum Cargo.lock
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Record compiler and available disk
+        run: |
+          rustc -vV
+          cargo -V
+          df -h .
+
+      - name: Restore existing dependencies without writing cache storage
+        uses: swatinem/rust-cache@v2
+        with:
+          shared-key: bamboo-ci-test-${{ runner.os }}
+          workspaces: . -> target/grouped-default
+          save-if: false
+
+      - name: Verify the actual Native Host and Ready assembly
+        run: >-
+          cargo test --locked -p bamboo-server
+          --test native_work_token_budget --test native_work_acceptance
+          --test native_work_project_isolation --test patrol_ready_assembly
+          -- --test-threads=1 --nocapture
+
+      - name: Verify metering, auxiliary consumers and the bounded lint regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          filters=(
+            ticket_runtime::tests::token_budget llm_summarizer::
+            runtime::runner::image_fallback::tests::
+            execute_external_child_rejects_direct_remote_worker
+            owned_glob_collector_requires_actual_ordered_tool_trace_and_typed_tail
+            resolve_disabled_filters_ queue_capacity_revalidation
+            scoped_native_root_tail_io_failure_preserves_real_stop_and_never_acks_or_admits_tail
+            bash_gate_arranges_self_resume_hook_on_suspend bash_gate_no_suspend_when_all_shells_finished
+            suspension_contract_tests managed_interaction_runner_tests managed_running_terminal_tests
+            all_session_roles_keep_jiandu_memory_out_of_round_context
+            round_context_clears_when_ledger_is_disabled_or_empty
+            retrieval_window_capped_trigger_stays_above_capped_target
+            context_pressure_notification_refires_only_on_level_transition
+            live_disabled_resolver_filters_tools_on_the_next_round
+            exact_legacy_denials_constrain_a_canonical_only_catalog
+            hook_ask_hides_focused_browser_resource_and_fails_closed_on_check_error
+            browser_download_hook_ask namespaced_browser_select_hook_ask
+            observation_progress_failures_mutations_and_polling_reset_streak
+            progress_hint_tests runtime::runner::tool_execution::task::tests
+            session_repository::tests topology_preserves_unexpanded_map_prefix_without_fabricating_item_zero
+          )
+          log=$(mktemp)
+          printf 'Selected regression groups: %s\n' "${filters[*]}"
+          # libtest accepts multiple filters after -- and runs their union.
+          # One Cargo invocation avoids repeating the same engine compilation.
+          timeout --kill-after=30s 20m cargo test --locked -p bamboo-engine --lib -- \
+            "${filters[@]}" --test-threads=1 --format=pretty --color=never --show-output | tee "$log"
+          python3 - "$log" "${filters[@]}" <<'PY'
+          import pathlib, re, sys
+          log = pathlib.Path(sys.argv[1]).read_text()
+          result = re.findall(r'test result: ok\. (\d+) passed; (\d+) failed;', log)
+          assert result and sum(int(passed) for passed, _ in result) > 0, 'Selected regression must execute tests'
+          assert all(int(failed) == 0 for _, failed in result)
+          progress = log.split('\nsuccesses:\n', 1)[0]
+          passed = set(re.findall(r'^test (\S+) \.\.\. ok$', progress, re.MULTILINE))
+          coverage = {name: sum(name in test for test in passed) for name in sys.argv[2:]}
+          assert all(coverage.values()), f'Selected group did not pass tests: {coverage}'
+          print(f'Passed group coverage: {coverage}')
+          PY
+          rm "$log"
+
+      - name: Check affected libraries and test targets under the existing CI lint policy
+        shell: bash
+        run: |
+          set -euo pipefail
+          policy=(-D warnings -A deprecated -A clippy::module_inception
+            -A clippy::incompatible_msrv -A clippy::needless_borrows_for_generic_args
+            -A clippy::too-many-arguments -A clippy::while-let-loop
+            -A clippy::type_complexity -A dead-code)
+          cargo clippy --locked --all-features --lib \
+            -p bamboo-tickets -p bamboo-orchestration -p bamboo-llm \
+            -p bamboo-engine -p bamboo-server -- "${policy[@]}"
+          cargo clippy --locked --all-features -p bamboo-server \
+            --test native_work_token_budget --test native_work_acceptance \
+            --test native_work_project_isolation --test patrol_ready_assembly -- "${policy[@]}"
+          cargo clippy --locked --all-features -p bamboo-tickets \
+            --test execution_budget -- "${policy[@]}"
+          cargo clippy --locked --all-features -p bamboo-engine \
+            --lib --tests -- "${policy[@]}"
+
+      - name: Verify the source stayed exact and clean
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          actual=$(git rev-parse HEAD)
+          status=$(git status --porcelain --untracked-files=all)
+          test "$actual" = "$EXPECTED_SNAPSHOT_SHA"
+          test -z "$status"
+
   native-feature-tests:
     name: Native Feature (${{ matrix.os }})
     needs: validation-source
@@ -727,8 +1088,56 @@ jobs:
           test -z "$(git status --porcelain --untracked-files=all)"
           node scripts/frontend-package.cjs verify
           openssl version
+      - name: Run the selected Windows Ticket probe
+        if: runner.os == 'Windows' && inputs.windows_ticket_probe != 'none'
+        env:
+          PROBE_CASE: ${{ inputs.windows_ticket_probe }}
+          RUSTUP_TOOLCHAIN: stable
+        shell: pwsh
+        run: ./scripts/run-windows-ticket-directory-flush-probe.ps1 -ProbeCase $env:PROBE_CASE
+
+      - name: Verify unsupported file operations fail closed
+        if: runner.os == 'Windows'
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: cargo test --locked -p bamboo-tickets --lib workspace_files::physical::tests::unsupported_platform_file_operations_fail_closed_without_mutation -- --exact
+
+      - name: Verify the native read-only Project proof
+        if: runner.os == 'Windows'
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ARCH" = X64
+          compiler=$(rustc -vV | tr -d '\r')
+          printf '%s\n' "$compiler"
+          grep -Fxq 'host: x86_64-pc-windows-msvc' <<< "$compiler"
+          cargo -V
+          log="$RUNNER_TEMP/windows-project-proof.log"
+          cargo test --locked -p bamboo-projects --lib read_only::windows::tests:: -- --test-threads=1 --color never \
+            | tr -d '\r' | tee "$log"
+          cases=(
+            current_project_proof_preserves_all_bytes
+            project_proof_respects_writer_lock_without_creating_it
+            project_proof_rejects_ancestor_junction
+            project_proof_rejects_replaced_or_hardlinked_primary
+            project_proof_rejects_missing_or_stale_floor
+          )
+          for name in "${cases[@]}"; do
+            test "$(grep -Fxc "test read_only::windows::tests::$name ... ok" "$log")" = 1
+          done
+
       - name: Run fixed native ownership and record real compiled cases
         run: node scripts/native-test-owner.cjs
+      - name: Verify native CI source stayed clean
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain --untracked-files=all)"
+
       - name: Preserve native ownership evidence including failures
         if: always()
         uses: actions/upload-artifact@v7
@@ -768,7 +1177,7 @@ jobs:
 
   e2e-test:
     name: E2E Tests
-    needs: [validation-source, feature-tests, native-feature-tests, browser-runtime-tests]
+    needs: [validation-source, feature-tests, native-feature-tests, browser-runtime-tests, observer-e2e, native-budget]
     if: always() && !cancelled() && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.base_ref == 'dev'))
     runs-on: ubuntu-latest
     steps:
@@ -777,12 +1186,26 @@ jobs:
           SOURCE_RESULT: ${{ needs.validation-source.result }}
           DOCS_ONLY: ${{ needs.validation-source.outputs.docs_only }}
           NATIVE_REQUESTED: ${{ inputs.native_diagnostics || 'false' }}
+          OBSERVER_REQUESTED: ${{ needs.validation-source.outputs.observer_e2e }}
+          OBSERVER_RESULT: ${{ needs.observer-e2e.result }}
+          BUDGET_REQUESTED: ${{ inputs.native_work_budget || 'false' }}
+          BUDGET_RESULT: ${{ needs.native-budget.result }}
           FEATURE_RESULT: ${{ needs.feature-tests.result }}
           NATIVE_RESULT: ${{ needs.native-feature-tests.result }}
           BROWSER_RESULT: ${{ needs.browser-runtime-tests.result }}
         run: |
           set -euo pipefail
           test "$SOURCE_RESULT" = success
+          case "$OBSERVER_REQUESTED" in
+            true) test "$OBSERVER_RESULT" = success ;;
+            false) test "$OBSERVER_RESULT" = skipped ;;
+            *) exit 1 ;;
+          esac
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$BUDGET_REQUESTED" == true ]]; then
+            test "$BUDGET_RESULT" = success
+          else
+            test "$BUDGET_RESULT" = skipped
+          fi
           if [[ "$DOCS_ONLY" == true ]]; then
             test "$GITHUB_EVENT_NAME" = pull_request
             test "$FEATURE_RESULT" = skipped
@@ -798,6 +1221,144 @@ jobs:
               test "$NATIVE_RESULT" = skipped
             fi
           fi
+
+  targeted-tests:
+    name: Test (${{ matrix.check }})
+    needs: validation-source
+    if: needs.validation-source.outputs.feature == 'true' && needs.validation-source.outputs.docs_only == 'false' && needs.validation-source.outputs.targeted_tests != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ matrix.check == 'release-cargo-isolation' && 20 || matrix.check == 'observer-lint' && 90 || 60 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        check: ${{ fromJSON(needs.validation-source.outputs.targeted_tests) }}
+    env:
+      CARGO_BUILD_JOBS: '1'
+      CARGO_TARGET_DIR: ${{ github.workspace }}/${{ matrix.check == 'release-cargo-isolation' && 'target' || 'target/grouped-default' }}
+      BAMBOO_FRONTEND_BUILD_MODE: ${{ (matrix.check == 'observer-lint' || matrix.check == 'planner-lint') && 'api-only' || 'embedded' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Verify the exact clean CI source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          git show -s --format='Acceptance source: %H tree: %T' HEAD
+          sha256sum Cargo.lock
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: actions/setup-node@v7
+        if: matrix.check == 'release-cargo-isolation'
+        with:
+          node-version: lts/*
+          package-manager-cache: false
+
+      - uses: swatinem/rust-cache@v2
+        if: matrix.check != 'release-cargo-isolation'
+        with:
+          shared-key: bamboo-ci-test-${{ runner.os }}
+          workspaces: . -> target/grouped-default
+          save-if: false
+
+      - name: Verify the actual locked registry dependency
+        if: matrix.check == 'jiandu-registry'
+        run: |
+          rustc -vV
+          cargo -V
+          cargo metadata --locked --all-features --format-version 1 > "$RUNNER_TEMP/jiandu-metadata.json"
+          python3 - <<'PY'
+          import json, os, pathlib, tomllib
+          metadata = json.loads((pathlib.Path(os.environ['RUNNER_TEMP']) / 'jiandu-metadata.json').read_text())
+          packages = [p for p in metadata['packages'] if p['name'] == 'jiandu-memory']
+          locked = [p for p in tomllib.loads(pathlib.Path('Cargo.lock').read_text())['package'] if p['name'] == 'jiandu-memory']
+          assert len(packages) == len(locked) == 1
+          package, lock = packages[0], locked[0]
+          assert package['source'] == lock['source'] == 'registry+https://github.com/rust-lang/crates.io-index'
+          assert package['version'] == lock['version'] == '0.5.1'
+          assert lock['checksum'] == 'a93436ad4892a2da45035aed0749c5ace761592dc90f0136e972edcd722faae9'
+          vcs = json.loads(pathlib.Path(package['manifest_path']).with_name('.cargo_vcs_info.json').read_text())
+          assert vcs['git']['sha1'] == '2dde2f7e1e71fe95b7a0d9d28cb8084990a8fa9f'
+          assert not vcs['git'].get('dirty', False)
+          print(json.dumps({'registry_package': lock, 'vcs': vcs}, sort_keys=True))
+          PY
+
+      - name: Check affected production library under the original strict policy
+        if: matrix.check == 'root-birth-lint'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo clippy --locked --all-features --lib -p bamboo-storage -- -D warnings -A deprecated -A clippy::module_inception -A clippy::incompatible_msrv -A clippy::needless_borrows_for_generic_args -A clippy::too-many-arguments -A clippy::while-let-loop -A clippy::type_complexity -A dead-code
+
+      - name: Check affected production libraries under original CI lint policy
+        if: matrix.check == 'planner-lint'
+        run: >-
+          cargo clippy --locked --all-features
+          -p bamboo-engine -p bamboo-server-tools -p bamboo-server --lib --
+          -D warnings -A deprecated -A clippy::module_inception
+          -A clippy::incompatible_msrv -A clippy::needless_borrows_for_generic_args
+          -A clippy::too-many-arguments -A clippy::while-let-loop
+          -A clippy::type_complexity -A dead-code
+
+      - name: Check affected native integration target under original CI lint policy
+        if: matrix.check == 'planner-lint'
+        run: >-
+          cargo clippy --locked --all-features -p bamboo-agent
+          --test required_child_context_packet --
+          -D warnings -A deprecated -A clippy::module_inception
+          -A clippy::incompatible_msrv -A clippy::needless_borrows_for_generic_args
+          -A clippy::too-many-arguments -A clippy::while-let-loop
+          -A clippy::type_complexity -A dead-code
+
+      - name: Run the shared five-library API-only Clippy policy
+        if: matrix.check == 'observer-lint'
+        shell: bash
+        run: |
+          set -euo pipefail
+          policy=(-D warnings -A deprecated -A clippy::module_inception
+            -A clippy::incompatible_msrv -A clippy::needless_borrows_for_generic_args
+            -A clippy::too-many-arguments -A clippy::while-let-loop
+            -A clippy::type_complexity -A dead-code)
+          cargo clippy --locked --all-features --lib -p bamboo-domain -p bamboo-storage \
+            -p bamboo-engine -p bamboo-server-tools -p bamboo-server -- "${policy[@]}" \
+            2>&1 | tee "$RUNNER_TEMP/observer-api-clippy.log"
+
+      - name: Verify real Linux Cargo boundary with dummy credentials only
+        if: matrix.check == 'release-cargo-isolation'
+        env:
+          BAMBOO_CARGO_INTEGRATION: "1"
+        run: node --test scripts/release-cargo-sandbox.test.cjs scripts/release-cargo-upload.test.cjs
+
+      - name: Recover real Cargo ENOSPC on a bounded fixture filesystem
+        if: matrix.check == 'release-cargo-isolation'
+        env:
+          BAMBOO_CARGO_DISK_INTEGRATION: "1"
+        run: node --test scripts/release-cargo-sandbox-disk.integration.cjs
+
+      - name: Install isolated Cargo for actual workspace compatibility
+        if: matrix.check == 'release-cargo-isolation'
+        run: node scripts/release-cargo-sandbox.cjs install
+
+      - name: Check locked workspace graph and verify an actual source package
+        if: matrix.check == 'release-cargo-isolation'
+        run: |
+          cargo metadata --locked --all-features --format-version 1 > "$RUNNER_TEMP/release-metadata.json"
+          cargo package --allow-dirty --locked -p bamboo-domain
+          tar -xOf target/package/bamboo-domain-0.0.0.crate bamboo-domain-0.0.0/.cargo_vcs_info.json > "$RUNNER_TEMP/release-vcs.json"
+          node -e 'const fs=require("node:fs"),assert=require("node:assert/strict"); assert.equal(JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP+"/release-vcs.json")).git.sha1,process.env.GITHUB_SHA)'
+
+      - name: Verify CI source stayed clean
+        if: always()
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain --untracked-files=all)"
 
   lint:
     name: Lint
