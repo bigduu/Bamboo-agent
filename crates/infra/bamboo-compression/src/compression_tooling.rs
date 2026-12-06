@@ -498,6 +498,8 @@ pub fn build_forced_compression_candidate_plan_with_input_costs(
     let mut source_tokens = 0u32;
     let mut selected_messages = Vec::new();
     let mut selected_segment_count = 0usize;
+    let mut recovery = PostCompactionRecovery::default();
+    let mut recovery_tokens = 0;
     let ratio = normalized_summary_target_ratio(summary_target_ratio);
     let summary_envelope_tokens = counter.count_messages(&[compression_summary_message("")]);
     let mut projected_tokens = system_tokens
@@ -526,14 +528,17 @@ pub fn build_forced_compression_candidate_plan_with_input_costs(
         remaining_tokens = remaining_tokens.saturating_sub(segment_tokens);
         remaining_input_tokens = remaining_input_tokens
             .saturating_sub(retained_input_tokens(&segment.messages, input_costs));
+        if recovery.extend(&segment.messages) || selected_messages.is_empty() {
+            recovery_tokens = render_post_compaction_recovery_message(&recovery, session)
+                .as_ref()
+                .map_or(0, |message| counter.count_message(message));
+        }
         selected_messages.extend(segment.messages);
         selected_segment_count += 1;
 
         let (desired, previous_represented) =
             target_summary_content_tokens(session, &counter, source_tokens, ratio);
         previous_represented_source_tokens = previous_represented;
-        let recovery_tokens =
-            post_compaction_recovery_tokens(&selected_messages, session, &counter);
         let required_tokens = system_tokens
             .saturating_add(protected_tokens)
             .saturating_add(remaining_input_tokens)
@@ -1327,42 +1332,49 @@ fn build_compression_plan_with_summary_internal(
     })
 }
 
-/// Apply a previously computed compression plan to the session.
+const RECOVERY_FILE_LIMIT: usize = 10;
+const RECOVERY_DECISION_LIMIT: usize = 5;
+
 /// Extract recently modified files from tool calls in the given messages.
 pub(super) fn extract_recently_modified_files(messages: &[Message]) -> Vec<(String, String)> {
     let mut files = Vec::new();
-    for message in messages {
-        if let Some(ref tool_calls) = message.tool_calls {
-            for call in tool_calls {
-                let tool_name = call.function.name.as_str();
-                if !matches!(tool_name, "Write" | "Edit" | "Bash") {
-                    continue;
-                }
-                let args = &call.function.arguments;
-                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(args) {
-                    if let Some(path) = parsed.get("file_path").and_then(|v| v.as_str()) {
-                        files.push((path.to_string(), tool_name.to_string()));
-                    } else if let Some(cmd) = parsed.get("command").and_then(|v| v.as_str()) {
-                        // Extract file paths from shell commands heuristically
-                        for part in cmd.split_whitespace() {
-                            if part.contains('/')
-                                && (part.ends_with(".rs")
-                                    || part.ends_with(".ts")
-                                    || part.ends_with(".js")
-                                    || part.ends_with(".toml")
-                                    || part.ends_with(".json")
-                                    || part.ends_with(".md"))
-                            {
-                                files.push((part.to_string(), "Bash".to_string()));
-                            }
-                        }
-                    }
-                }
-            }
+    append_recently_modified_files(&mut files, messages);
+    files
+}
+
+fn append_recently_modified_files(files: &mut Vec<(String, String)>, messages: &[Message]) {
+    let mut calls = messages
+        .iter()
+        .flat_map(|message| message.tool_calls.iter().flatten());
+    while files.len() < RECOVERY_FILE_LIMIT {
+        let Some(call) = calls.next() else {
+            break;
+        };
+        let tool_name = call.function.name.as_str();
+        if !matches!(tool_name, "Write" | "Edit" | "Bash") {
+            continue;
+        }
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&call.function.arguments) else {
+            continue;
+        };
+        if let Some(path) = parsed.get("file_path").and_then(|value| value.as_str()) {
+            files.push((path.to_owned(), tool_name.to_owned()));
+        } else if let Some(command) = parsed.get("command").and_then(|value| value.as_str()) {
+            let remaining = RECOVERY_FILE_LIMIT - files.len();
+            files.extend(
+                command
+                    .split_whitespace()
+                    .filter(|part| {
+                        part.contains('/')
+                            && [".rs", ".ts", ".js", ".toml", ".json", ".md"]
+                                .iter()
+                                .any(|suffix| part.ends_with(suffix))
+                    })
+                    .take(remaining)
+                    .map(|part| (part.to_owned(), "Bash".to_owned())),
+            );
         }
     }
-    files.truncate(10);
-    files
 }
 
 fn starts_decision_operand(ch: char) -> bool {
@@ -1593,24 +1605,36 @@ pub(super) fn extract_key_decisions(messages: &[Message], limit: usize) -> Vec<S
         .collect()
 }
 
-/// Build a post-compaction recovery message that preserves critical context
-/// from the compressed messages so the LLM can continue work without losing
-/// track of active files, tasks, and decisions.
-fn build_post_compaction_recovery_message(
-    compressed_messages: &[Message],
+#[derive(Default)]
+struct PostCompactionRecovery {
+    files: Vec<(String, String)>,
+    decisions: Vec<String>,
+}
+
+impl PostCompactionRecovery {
+    // Archive candidates are appended in order. Only the first bounded set of
+    // files and decisions can affect the recovery message or its token count.
+    fn extend(&mut self, messages: &[Message]) -> bool {
+        let old_counts = (self.files.len(), self.decisions.len());
+        append_recently_modified_files(&mut self.files, messages);
+        self.decisions.extend(extract_key_decisions(
+            messages,
+            RECOVERY_DECISION_LIMIT - old_counts.1,
+        ));
+        old_counts != (self.files.len(), self.decisions.len())
+    }
+}
+
+fn render_post_compaction_recovery_message(
+    recovery: &PostCompactionRecovery,
     session: &Session,
 ) -> Option<Message> {
-    if compressed_messages.is_empty() {
-        return None;
-    }
-
     let mut sections = Vec::new();
 
     // 1. Recently modified files
-    let files = extract_recently_modified_files(compressed_messages);
-    if !files.is_empty() {
+    if !recovery.files.is_empty() {
         let mut section = String::from("## Recently Modified Files\n");
-        for (path, tool) in &files {
+        for (path, tool) in &recovery.files {
             section.push_str(&format!("- {} ({})\n", path, tool));
         }
         sections.push(section);
@@ -1633,10 +1657,9 @@ fn build_post_compaction_recovery_message(
     }
 
     // 3. Key decisions
-    let decisions = extract_key_decisions(compressed_messages, 5);
-    if !decisions.is_empty() {
+    if !recovery.decisions.is_empty() {
         let mut section = String::from("## Key Decisions\n");
-        for decision in &decisions {
+        for decision in &recovery.decisions {
             section.push_str(&format!("- {}\n", decision));
         }
         sections.push(section);
@@ -1652,6 +1675,21 @@ fn build_post_compaction_recovery_message(
     let mut message = Message::assistant(content, None);
     message.never_compress = true;
     Some(message)
+}
+
+/// Build a post-compaction recovery message that preserves critical context
+/// from the compressed messages so the LLM can continue work without losing
+/// track of active files, tasks, and decisions.
+fn build_post_compaction_recovery_message(
+    compressed_messages: &[Message],
+    session: &Session,
+) -> Option<Message> {
+    if compressed_messages.is_empty() {
+        return None;
+    }
+    let mut recovery = PostCompactionRecovery::default();
+    recovery.extend(compressed_messages);
+    render_post_compaction_recovery_message(&recovery, session)
 }
 
 struct SummaryQualityMetrics {
@@ -2818,6 +2856,67 @@ mod tests {
         assert!(recovery.content.contains("Add tests"));
         // Completed tasks should NOT appear in active tasks
         assert!(!recovery.content.contains("Done task"));
+    }
+
+    #[test]
+    fn recovery_context_keeps_the_first_files_and_decisions_across_segments() {
+        let mut session = Session::new("incremental-recovery", "model");
+        session.set_task_list(TaskList {
+            session_id: session.id.clone(),
+            title: "Tasks".into(),
+            items: vec![TaskItem {
+                id: "active".into(),
+                description: "Check archive result".into(),
+                status: TaskItemStatus::InProgress,
+                ..TaskItem::default()
+            }],
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        });
+        let mut history = vec![Message::user("Review the build.")];
+        let mut recovery = PostCompactionRecovery::default();
+        assert!(!recovery.extend(&history));
+        assert!(render_post_compaction_recovery_message(&recovery, &session)
+            .unwrap()
+            .content
+            .contains("Check archive result"));
+
+        for index in 0..6 {
+            let command = if index == 0 {
+                "cat /workspace/repeated.rs /workspace/repeated.rs".into()
+            } else {
+                format!("cat /workspace/first-{index}.rs /workspace/second-{index}.rs")
+            };
+            let message = Message::assistant(
+                format!("Decided to record fixture {index}."),
+                Some(vec![ToolCall {
+                    id: format!("fixture-{index}"),
+                    tool_type: "function".into(),
+                    function: FunctionCall {
+                        name: "Bash".into(),
+                        arguments: serde_json::json!({ "command": command }).to_string(),
+                    },
+                }]),
+            );
+            assert_eq!(recovery.extend(std::slice::from_ref(&message)), index < 5);
+            history.push(message);
+            assert_eq!(
+                render_post_compaction_recovery_message(&recovery, &session)
+                    .unwrap()
+                    .content,
+                build_post_compaction_recovery_message(&history, &session)
+                    .unwrap()
+                    .content,
+            );
+        }
+        let rendered = render_post_compaction_recovery_message(&recovery, &session)
+            .unwrap()
+            .content;
+        assert_eq!(rendered.matches("/workspace/repeated.rs (Bash)").count(), 2);
+        assert!(rendered.contains("/workspace/second-4.rs (Bash)"));
+        assert!(rendered.contains("Decided to record fixture 4."));
+        assert!(!rendered.contains("/workspace/first-5.rs"));
+        assert!(!rendered.contains("Decided to record fixture 5."));
     }
 
     #[test]
