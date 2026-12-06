@@ -237,6 +237,7 @@ pub async fn list_sessions(
                 "session_compaction_status",
                 crate::handlers::agent::side_chat::FEATURE,
                 crate::discussions::FEATURE,
+                crate::discussions::MULTIPLE_MENTIONS_FEATURE,
                 crate::discussions::guests::FEATURE,
                 "work_session_binding",
                 PROJECT_CATEGORY_LIST_FEATURE,

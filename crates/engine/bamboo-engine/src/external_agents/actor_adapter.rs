@@ -3879,6 +3879,22 @@ impl ExternalChildRunner for ActorChildRunner {
                 forwarded_idle_drafts: canonical_subagent_tool.is_some()
                     && matches!(self.executor, ExecutorSpec::BambooRuntime)
                     && session.authority_identity.is_ordinary(),
+                session_peer_discovery: strict_remote.is_some_and(|route| {
+                    route
+                        .requirements
+                        .required_tools
+                        .contains("session_message")
+                }) && session.authority_identity.is_ordinary()
+                    && !spec.capabilities.read_only_enforced()
+                    && spec.capabilities.native_tool_ceiling.is_none()
+                    && !crate::session_app::child_session::named_profile::has_named_profile(
+                        session,
+                    )
+                    && spec.disabled_tools.as_ref().is_none_or(|tools| {
+                        !tools
+                            .iter()
+                            .any(|tool| tool.eq_ignore_ascii_case("session_message"))
+                    }),
                 initial_session_messages,
                 secrets: run_secrets.clone(),
             };
@@ -4070,6 +4086,7 @@ impl ExternalChildRunner for ActorChildRunner {
                 // on a fixed remote endpoint).
                 plain_actor: plain_activation.is_some(),
                 remote_environment_lease: strict_remote.is_some(),
+                session_peer_discovery: run_spec.session_peer_discovery,
                 readonly_output: if readonly_actor {
                     Some(&mut readonly_messages)
                 } else {
@@ -6698,6 +6715,7 @@ struct ActorDriveContext<'a> {
     initial_inflight_claims: VecDeque<SessionInboxClaim>,
     plain_actor: bool,
     remote_environment_lease: bool,
+    session_peer_discovery: bool,
     readonly_output: Option<&'a mut Vec<bamboo_agent_core::Message>>,
     local_history_tools: Option<&'a [String]>,
     local_history_read_only: bool,
@@ -7066,6 +7084,48 @@ async fn load_active_subagent_caller(
         return None;
     }
     Some(current)
+}
+
+async fn inspect_active_peer_targets(
+    store: &bamboo_storage::SessionStoreV2,
+    binding: &SessionInboxRuntimeBinding,
+    fence: &ActorActivationFence,
+    placement: &bamboo_domain::ActorPlacementRef,
+    logical_session: &Session,
+    creation: &bamboo_subagent::proto::ChildCreationIdentity,
+) -> Option<serde_json::Value> {
+    let parent_id = logical_session.parent_session_id.as_deref()?;
+    let current_caller = || async {
+        let caller = load_active_subagent_caller(
+            store,
+            binding,
+            &fence.run_id,
+            &logical_session.id,
+            parent_id,
+            logical_session,
+            creation,
+            None,
+        )
+        .await?;
+        let entry = validate_directory_actor_event(store, fence, &caller, Some(&fence.run_id))
+            .await
+            .ok()?;
+        if !caller.authority_identity.is_ordinary()
+            || entry.activation.as_ref()?.placement_ref.as_ref() != Some(placement)
+        {
+            return None;
+        }
+        Some(caller)
+    };
+    let caller = current_caller().await?;
+    let messenger = crate::SessionMessenger::new(
+        binding.storage.clone(),
+        binding.inbox.clone(),
+        binding.router.clone(),
+    );
+    let listing = messenger.list_peer_targets(&caller.id).await.ok()?;
+    current_caller().await?;
+    serde_json::to_value(listing).ok()
 }
 
 async fn invoke_active_subagent(
@@ -8015,6 +8075,7 @@ async fn drive(context: ActorDriveContext<'_>) -> crate::runtime::runner::Result
         first_frame_timeout,
         plain_actor,
         remote_environment_lease,
+        session_peer_discovery,
         mut readonly_output,
         local_history_tools,
         local_history_read_only,
@@ -8430,6 +8491,36 @@ async fn drive(context: ActorDriveContext<'_>) -> crate::runtime::runner::Result
                         }
                         client.send(ParentFrame::OwnedTreeReply { id, page }).await
                             .map_err(|_| AgentError::LLM("owned tree reply transport closed".into()))?;
+                    }
+                    Ok(Some(ChildFrame::PeerTargetsRequest { id })) => {
+                        owned_tree_requests += 1;
+                        if owned_tree_requests > 16 {
+                            return Err(AgentError::LLM("tree inspection request limit exceeded".into()));
+                        }
+                        let listing = if session_peer_discovery
+                            && !id.is_empty() && id.len() <= 128
+                            && !cancel_token.is_cancelled()
+                            && !permission_handshake.is_awaiting()
+                        {
+                            match (remote_claim_fence, canonical_placement_ref,
+                                session_inbox_runtime, expected_creation) {
+                                (Some((store, fence)), Some(placement), Some(binding), Some(creation)) => {
+                                    tokio::time::timeout(
+                                        Duration::from_secs(5),
+                                        inspect_active_peer_targets(
+                                            store, binding, fence, placement, logical_session, creation,
+                                        ),
+                                    ).await.ok().flatten()
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        if !cancel_token.is_cancelled() {
+                            client.send(ParentFrame::PeerTargetsReply { id, listing }).await
+                                .map_err(|_| AgentError::LLM("peer listing reply transport closed".into()))?;
+                        }
                     }
                     Ok(Some(ChildFrame::SubAgentRequest { id, tool_call_id, args, assistant_message_id })) => {
                         canonical_subagent_requests += 1;
@@ -9820,6 +9911,7 @@ mod tests {
             activation_run_id: Some(claim.run_id.clone()),
             execution_epoch: 1,
             forwarded_idle_drafts: false,
+            session_peer_discovery: false,
             initial_session_messages: Vec::new(),
             secrets: Default::default(),
         };
@@ -10834,6 +10926,7 @@ mod tests {
                 initial_inflight_claims: VecDeque::new(),
                 plain_actor: true,
                 remote_environment_lease: false,
+                session_peer_discovery: false,
                 readonly_output: None,
                 local_history_tools: None,
                 local_history_read_only: false,
@@ -11794,6 +11887,7 @@ mod tests {
                 initial_inflight_claims: vec![].into(),
                 plain_actor: false,
                 remote_environment_lease: false,
+                session_peer_discovery: false,
                 readonly_output: None,
                 local_history_tools: Some(&tools),
                 local_history_read_only: true,
@@ -12193,6 +12287,7 @@ mod tests {
                 initial_inflight_claims: claims,
                 plain_actor: false,
                 remote_environment_lease: false,
+                session_peer_discovery: false,
                 readonly_output: None,
                 local_history_tools: Some(&tools),
                 local_history_read_only: case != "not_read_only",
@@ -12478,6 +12573,7 @@ mod tests {
                 initial_inflight_claims: vec![].into(),
                 plain_actor: false,
                 remote_environment_lease: false,
+                session_peer_discovery: false,
                 readonly_output: None,
                 local_history_tools: (case != "ordinary_lossy").then_some(&tools),
                 local_history_read_only: true,
@@ -14060,6 +14156,7 @@ mod tests {
                 activation_run_id: Some("replacement-run".into()),
                 execution_epoch: 2,
                 forwarded_idle_drafts: false,
+                session_peer_discovery: false,
                 initial_session_messages: vec![delivery.clone()],
                 secrets: Default::default(),
             };
@@ -14415,6 +14512,7 @@ mod tests {
             activation_run_id: Some("release-host-run".into()),
             execution_epoch: 9,
             forwarded_idle_drafts: false,
+            session_peer_discovery: false,
             initial_session_messages: vec![delivery.clone()],
             secrets: Default::default(),
         };
@@ -14913,6 +15011,7 @@ mod tests {
                 activation_run_id: Some(run_id.into()),
                 execution_epoch: 1,
                 forwarded_idle_drafts: false,
+                session_peer_discovery: false,
                 initial_session_messages: vec![],
                 secrets: Default::default(),
             };
@@ -15421,6 +15520,7 @@ mod tests {
             initial_inflight_claims: VecDeque::new(),
             plain_actor: false,
             remote_environment_lease: false,
+            session_peer_discovery: false,
             readonly_output: None,
             local_history_tools: None,
             local_history_read_only: false,
@@ -15535,6 +15635,7 @@ mod tests {
                 initial_inflight_claims: VecDeque::new(),
                 plain_actor: false,
                 remote_environment_lease: true,
+                session_peer_discovery: false,
                 readonly_output: None,
                 local_history_tools: None,
                 local_history_read_only: false,
@@ -15646,6 +15747,7 @@ mod tests {
                 initial_inflight_claims: VecDeque::new(),
                 plain_actor: false,
                 remote_environment_lease: true,
+                session_peer_discovery: false,
                 readonly_output: None,
                 local_history_tools: None,
                 local_history_read_only: false,
@@ -16851,6 +16953,7 @@ mod tests {
             initial_inflight_claims: claims,
             plain_actor: false,
             remote_environment_lease: false,
+            session_peer_discovery: false,
             readonly_output: None,
             local_history_tools: None,
             local_history_read_only: false,
@@ -17874,6 +17977,7 @@ mod tests {
                 initial_inflight_claims: VecDeque::new(),
                 plain_actor: false,
                 remote_environment_lease: false,
+                session_peer_discovery: false,
                 readonly_output: None,
                 local_history_tools: None,
                 local_history_read_only: false,
@@ -17953,6 +18057,7 @@ mod tests {
                 initial_inflight_claims: VecDeque::new(),
                 plain_actor: false,
                 remote_environment_lease: false,
+                session_peer_discovery: false,
                 readonly_output: None,
                 local_history_tools: None,
                 local_history_read_only: false,
@@ -18030,6 +18135,7 @@ mod tests {
             initial_inflight_claims: VecDeque::new(),
             plain_actor: false,
             remote_environment_lease: false,
+            session_peer_discovery: false,
             readonly_output: None,
             local_history_tools: None,
             local_history_read_only: false,
@@ -18084,6 +18190,7 @@ mod tests {
             initial_inflight_claims: VecDeque::new(),
             plain_actor: false,
             remote_environment_lease: false,
+            session_peer_discovery: false,
             readonly_output: None,
             local_history_tools: None,
             local_history_read_only: false,

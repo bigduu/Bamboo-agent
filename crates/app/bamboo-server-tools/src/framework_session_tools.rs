@@ -151,6 +151,26 @@ pub fn assemble_framework_session_tools_with_messaging(
     Arc::new(ProvenSessionTools { inner, proofs })
 }
 
+/// Bind the installed read-only Worker instance to the existing Child catalog
+/// and permission chain. The remote Host validates every query for this Run.
+pub fn assemble_remote_peer_discovery(
+    base: Arc<dyn ToolExecutor>,
+    tool: Arc<crate::session_message::SessionPeerDiscoveryTool>,
+) -> Arc<dyn ToolExecutor> {
+    let inner: Arc<dyn ToolExecutor> = Arc::new(OverlayToolExecutor::new(base, tool.clone()));
+    let proof = HostFrameworkSessionTool::from_host_instance(
+        Kind::Message,
+        tool.clone(),
+        inner.clone(),
+        tool,
+    )
+    .expect("Worker assembly owns its just-constructed peer discovery tool");
+    Arc::new(ProvenSessionTools {
+        inner,
+        proofs: [(Kind::Message, proof)].into_iter().collect(),
+    })
+}
+
 struct LiveConfigurationGuard {
     config: Arc<RwLock<bamboo_llm::Config>>,
     installed: Arc<dyn ToolExecutor>,

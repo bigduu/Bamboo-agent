@@ -213,6 +213,87 @@ async fn response_json(request: reqwest::RequestBuilder) -> Value {
 }
 
 #[test]
+fn one_post_delivers_distinct_role_snapshots_to_all_mentioned_roots() {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| actix_web::rt::System::new().block_on(exercise_multiple_mentions()))
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn exercise_multiple_mentions() {
+    let group = Uuid::new_v4();
+    let host = Host::start(
+        group,
+        &[
+            ("implementer", "Private implementation"),
+            ("reviewer", "Private review"),
+        ],
+    )
+    .await;
+    let client = Client::new();
+    let created = response_json(client.post(host.owner_url("")).json(&json!({
+        "operation_id":group, "title":"Joint review",
+        "settings":{"session_id":"implementer","name":"Implementer","role":"Implement the change"}
+    })))
+    .await;
+    let members_url = host.owner_url(&format!("/{group}/members"));
+    let added = response_json(client.post(&members_url).json(&json!({
+        "session_id":"reviewer","name":"Reviewer","role":"Check compatibility"
+    })))
+    .await;
+    let implementer = &created["member"]["id"];
+    let reviewer = &added["local_members"][1]["member_id"];
+    let post_url = host.owner_url(&format!("/{group}/messages"));
+    let send = |mentions: Value| {
+        client.post(&post_url).json(&json!({
+            "operation_id":Uuid::new_v4(),"text":"Verify the shared result.","mentions":mentions
+        }))
+    };
+    expect_status(
+        send(json!([implementer, implementer])),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    expect_status(
+        send(json!([implementer, Uuid::new_v4()])),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    let operation = json!({
+        "operation_id":Uuid::new_v4(),"text":"Verify the shared result.","mentions":[reviewer, implementer]
+    });
+    let post = response_json(client.post(&post_url).json(&operation)).await;
+    assert_eq!(post["sequence"], 1);
+    assert_eq!(post["mention_members"][0]["name"], "Reviewer");
+    assert_eq!(post["mention_members"][1]["name"], "Implementer");
+    assert_eq!(
+        post,
+        response_json(client.post(&post_url).json(&operation)).await
+    );
+    response_json(
+        client
+            .patch(format!("{members_url}/{}", reviewer.as_str().unwrap()))
+            .json(&json!({"role":"Updated role"})),
+    )
+    .await;
+    host.state.discussions.poll().await.unwrap();
+    host.state.discussions.poll().await.unwrap();
+    for (session, role) in [
+        ("implementer", "Implement the change"),
+        ("reviewer", "Check compatibility"),
+    ] {
+        let queue = host.state.session_inbox.claim(session, 8).await.unwrap();
+        assert_eq!(queue.len(), 1, "one entry in the private Inbox");
+        let content = queue[0].envelope.to_provider_message().unwrap().content;
+        assert!(content.contains(&format!("\"recipient_role\":\"{role}\"")));
+        assert!(!content.contains("Updated role"));
+    }
+    host.server.stop(true).await;
+}
+
+#[test]
 fn local_agents_have_independent_context_and_can_mention_either_session() {
     std::thread::Builder::new()
         .stack_size(8 * 1024 * 1024)
@@ -689,13 +770,29 @@ async fn exercise_guest_discussion() {
             .patch(host.owner_url(&format!("/{group}/guests/{id}")))
             .header("cookie", &cookie)
     };
+    let owner_id = host
+        .state
+        .discussions
+        .binding(group)
+        .await
+        .unwrap()
+        .member
+        .id;
+    let directed = json!({
+        "operation_id":Uuid::new_v4(), "text":"Agent follow-up", "mentions":[member_id, owner_id]
+    });
+    response_json(update(agent_id).json(&json!({"role":"Reviewer",
+        "permissions":{"read":false,"post":true,"invite":false}})))
+    .await;
+    expect_status(send(agent_token).json(&directed), StatusCode::FORBIDDEN).await;
     response_json(update(agent_id).json(&json!({"role":"Reviewer", "permissions":read_post})))
         .await;
-    let sent = response_json(send(agent_token).json(&post)).await;
+    let sent = response_json(send(agent_token).json(&directed)).await;
     assert_eq!(sent["author"]["id"], agent_id);
     assert_eq!(sent["author"]["role"], "Reviewer");
     assert_eq!(sent["kind"], "agent");
-    assert_eq!(sent, response_json(send(agent_token).json(&post)).await);
+    assert_eq!(sent["post"]["mentions"], directed["mentions"]);
+    assert_eq!(sent, response_json(send(agent_token).json(&directed)).await);
 
     response_json(update(member_id).json(&json!({"role":"", "permissions":read_only}))).await;
     expect_status(redeem(&pending), StatusCode::NOT_FOUND).await;
