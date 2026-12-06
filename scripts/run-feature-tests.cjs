@@ -435,7 +435,7 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // Ticket fixtures use the local full-suite runner scratch directory.
 // Agent shard zero owns the default and additive Ticket fixture selections.
 // #3702 updates context pressure in the default Engine and Storage owners.
-const FEATURE_SOURCE_SHA256 = "42c9200e87738c6e0ac3162e44ec0e1049ab336a0e1d4a389d6bad8450506e77";
+const FEATURE_SOURCE_SHA256 = "647b72833ccb22169623d8a90588cb8f0d7f7e2cde5b225450b9a3d026f324be";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
@@ -460,10 +460,6 @@ const FEATURE_CONTEXTS = [
       "changed_file_stale_plan_and_one_of_two_effects_never_release_unresolved_claims",
       "metadata_failure_replays_frozen_observation_receipt_and_schema_three_remains_quarantined",
       "offline_observation_uncertain_head_keeps_readonly_until_verified_reopen"] }] },
-  { package: "bamboo-server", features: ["test-utils"], targets: [
-    { name: "bamboo_server", kind: "lib", added: [
-      "handlers::settings::bamboo_config::credentials::tests::generic_mutations_reject_env_refs_without_changing_any_layer"] },
-    { name: "env_cache_isolation", kind: "test", added: ["scoped_env_cache_survives_parallel_global_publication_and_restores_nested_state"] }] },
   { package: "bamboo-agent", features: ["ticket-runtime-fixtures"], targets: [
     { name: "ticket_runtime_publication", kind: "test", added: [
       "actual_intent_exit_before_or_after_head_never_launches_unpublished_or_unknown_work",
@@ -496,11 +492,11 @@ const AGENT_INTEGRATION_OVERRIDES = new Map([
   // The additive Ticket owner needs both default catalogs in the same job.
   ["ticket_runtime_publication", 0],
   ["ticket_runtime_files", 0],
-  ["ticket_runtime", 2],
-  // Keep each consolidated Actor harness on the original shard for its cases.
+  ["ticket_runtime", 3],
   ["actor_recovery", 1],
+  // Run the long Actor harnesses in parallel with native Shell verification.
+  ["local_actor", 1],
   ["actor_dispatch", 2],
-  ["local_actor", 3],
 ]);
 function packageShard(name) {
   if (name === "bamboo-agent") return "agent";

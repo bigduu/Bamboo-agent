@@ -46,7 +46,7 @@ Do not copy `target` or race another writer of that target.
 
 | Profile | Existing input preserved | Limits |
 | --- | --- | --- |
-| `default` | `cargo test --locked --no-run`, default-members and default features | Does not produce doctest artifacts or enable server `env_cache_isolation` |
+| `default` | `cargo test --locked --no-run`, default-members and default features | Includes Server `env_cache_isolation`. Doctest artifacts require a separate invocation. |
 | `all-features` | `cargo test --locked --all-features --lib --tests --no-run` | Separate E2E feature selection, includes required `test-utils` targets |
 | `storage-standalone` | `cargo test --locked -p bamboo-storage --lib --no-run` | Retains standalone features; server-unified `storage/test-utils` is different evidence |
 | `macos-server-dev` | `cargo test --locked --profile dev -p bamboo-server --all-features --lib --no-run` | macOS only; rejects `__eh_frame section too large` in compilation diagnostics |

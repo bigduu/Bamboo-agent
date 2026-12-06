@@ -217,10 +217,8 @@ native-tls = { version = "0.2", features = ["alpn"] }
 tokio-native-tls = "0.3"
 bamboo-infrastructure = { path = "../../infra/bamboo-infrastructure", features = ["test-utils"] }
 bamboo-llm = { path = "../../infra/bamboo-llm" }
-# Existing server unit tests use bamboo-config's encryption and transaction
-# fixtures under the default `cargo test` path. This dev-only edge keeps those
-# tests available; the package feature above separately selects integration
-# tests that must opt in to the scoped env-cache fixture.
+# Server unit and integration tests use bamboo-config's scoped env-cache,
+# encryption and transaction fixtures under the default `cargo test` path.
 bamboo-config = { path = "../../infra/bamboo-config", features = ["test-utils"] }
 bamboo-storage = { path = "../../infra/bamboo-storage", features = ["test-utils"] }
 # Cross-crate race tests reuse the engine's canonical terminal seal.
@@ -241,8 +239,3 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_IO",
     "Win32_System_Threading",
 ] }
-
-[[test]]
-name = "env_cache_isolation"
-path = "tests/env_cache_isolation.rs"
-required-features = ["test-utils"]

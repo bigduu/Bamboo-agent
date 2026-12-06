@@ -41,7 +41,12 @@ function assertRouting(source) {
     assert.match(block, /if: always\(\) && !cancelled\(\) && \(github.event_name == 'workflow_dispatch' \|\| \(github.event_name == 'pull_request' && github.base_ref == 'dev'\)\)/);
     assert.doesNotMatch(block.split('    steps:')[0], /outputs\.feature/, 'a failed source gate must fail the real summary instead of skipping it');
     assert.doesNotMatch(block, /uses:|cargo |node |continue-on-error:/);
-    assert.match(block, /test "\$FEATURE_RESULT" = success|FEATURE_RESULT NATIVE_RESULT/);
+    const needs = block.match(/^    needs: \[([^\]]+)\]$/m)?.[1].split(", ");
+    assert.ok(needs?.includes("feature-shards"));
+    assert.ok(needs.includes("arm64-feature"));
+    assert.ok(!needs.includes("feature-tests"), `${id} can report results without a second summary round`);
+    assert.match(block, /SHARDS_RESULT: \$\{\{ needs\.feature-shards\.result \}\}/);
+    assert.match(block, /ARM64_RESULT: \$\{\{ needs\.arm64-feature\.result \}\}/);
   }
   assert.equal((source.match(/run: cargo fmt --all -- --check/g) || []).length, 1);
   assert.equal((source.match(/run: node scripts\/run-feature-tests.cjs/g) || []).length, 1);
@@ -62,7 +67,10 @@ function assertRouting(source) {
   assert.match(arm64, /architecture: arm64/);
   assert.match(arm64, /test "\$RUNNER_ARCH" = ARM64/);
   assert.match(arm64, /assert.equal\(nativeTarget\(\), target/);
-  assert.match(arm64, /cargo test --locked --target "\$BAMBOO_TEST_TARGET" --test frontend_packaging -- --exact/);
+  assert.match(arm64, /args=\(test --locked --target "\$BAMBOO_TEST_TARGET" --test frontend_packaging\)/);
+  assert.match(arm64, /cargo "\$\{args\[@\]\}" -- --exact/);
+  assert.match(arm64, /if \[\[ "\$\{RUNNER_OS:-\}" == Windows \]\]; then\n[\s\S]*?rust-lld\.exe/);
+  assert.match(arm64, /args\+=\(--config "target\.\$BAMBOO_TEST_TARGET\.linker='\$linker'"\)/);
   assert.match(arm64, /grep -Fx "test \$case_name \.\.\. ok"/);
   assert.match(arm64, /binaryArchitecture\(path.join/);
   const arm64Evidence = arm64.split("      - name: Preserve failed ARM64 frontend evidence\n")[1];
@@ -111,11 +119,35 @@ test("ARM64 frontend failure retains both output streams and fails the job", t =
   ].join("\n");
   const result = spawnSync("bash", ["-c", `${fakeCargo}\n${script(step)}`], {
     encoding: "utf8",
-    env: { ...process.env, RUNNER_TEMP: directory, BAMBOO_TEST_TARGET: "aarch64-unknown-linux-gnu" },
+    env: { ...process.env, RUNNER_OS: "Linux", RUNNER_TEMP: directory, BAMBOO_TEST_TARGET: "aarch64-unknown-linux-gnu" },
   });
   assert.equal(result.status, 17, result.stderr);
   assert.equal(fs.readFileSync(path.join(directory, "bamboo-arm64-frontend.log"), "utf8"),
     "frontend test output\nbounded Host failure evidence\n");
+});
+
+test("Windows ARM64 passes the bundled linker only to the native frontend test", t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "bamboo-arm64-linker-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const target = "aarch64-pc-windows-msvc";
+  const linker = path.join(directory, "lib", "rustlib", target, "bin", "rust-lld.exe");
+  fs.mkdirSync(path.dirname(linker), { recursive: true });
+  fs.writeFileSync(linker, "#!/bin/bash\nprintf '%s\\n' \"$@\"\n", { mode: 0o755 });
+  const step = job(ci, "arm64-feature").split("      - name: Run the real Bamboo embedded frontend on ARM64\n")[1];
+  const fixture = [
+    "rustc() { printf '%s\\n' \"$RUNNER_TEMP\"; }",
+    "cygpath() { printf '%s\\n' \"$2\"; }",
+    "cargo() { printf '%s\\n' \"$@\"; return 17; }",
+  ].join("\n");
+  const result = spawnSync("bash", ["-c", `${fixture}\n${script(step)}`], {
+    encoding: "utf8",
+    env: { ...process.env, RUNNER_OS: "Windows", RUNNER_TEMP: directory, BAMBOO_TEST_TARGET: target },
+  });
+  assert.equal(result.status, 17, result.stderr);
+  assert.match(result.stdout, /-flavor\nlink\n--version\n/);
+  assert.deepEqual(fs.readFileSync(path.join(directory, "bamboo-arm64-frontend.log"), "utf8").trim().split("\n"),
+    ["test", "--locked", "--target", target, "--test", "frontend_packaging",
+      "--config", `target.${target}.linker='${linker}'`, "--", "--exact", "real_bamboo_binary_serves_the_required_embedded_frontend"]);
 });
 
 test("Linux project shell verification reuses the two required feature jobs", () => {
@@ -167,6 +199,19 @@ test("a single shell dispatch or process owner change selects Linux sandbox veri
     });
     assert.equal(result.status, 0, result.stderr);
     assert.ok(fs.readFileSync(output, "utf8").includes(`shell_sandbox=${!changed.endsWith("/read.rs")}\n`), changed);
+  }
+  for (const warm of [false, true]) {
+    fs.writeFileSync(output, "");
+    const result = spawnSync("bash", ["-c", script(scope)], {
+      cwd: directory, encoding: "utf8",
+      env: { ...process.env, GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_OUTPUT: output,
+        NATIVE_DIAGNOSTICS: "false", WARM_FEATURE_CACHES: String(warm) },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const scopeOutputs = fs.readFileSync(output, "utf8");
+    assert.match(scopeOutputs, /^docs_only=false$/m);
+    assert.match(scopeOutputs, /^observer_e2e=true$/m);
+    assert.match(scopeOutputs, new RegExp(`^shell_sandbox=${warm}$`, "m"));
   }
 });
 
@@ -301,7 +346,7 @@ test("documentation routing uses the actual merge and never skips embedded Markd
 
 test("required feature summaries reject every unsuccessful selected owner", () => {
   const defaults = { SOURCE_RESULT: "success", FEATURE_VALIDATION: "true", DOCS_ONLY: "false", NATIVE_REQUESTED: "false", GITHUB_EVENT_NAME: "pull_request", GITHUB_BASE_REF: "dev" };
-  const fields = ["QUICK_RESULT", "FEATURE_RESULT", "NATIVE_RESULT", "BROWSER_RESULT", "LINT_RESULT", "MSRV_RESULT", "DOCS_RESULT", "SECURITY_RESULT", "DENY_RESULT"];
+  const fields = ["QUICK_RESULT", "SHARDS_RESULT", "ARM64_RESULT", "NATIVE_RESULT", "BROWSER_RESULT", "LINT_RESULT", "MSRV_RESULT", "DOCS_RESULT", "SECURITY_RESULT", "DENY_RESULT"];
   for (const field of fields) defaults[field] = "success";
   Object.assign(defaults, {
     NATIVE_RESULT: "skipped", TARGETED_TESTS: "[]", TARGETED_RESULT: "skipped",
@@ -320,10 +365,22 @@ test("required feature summaries reject every unsuccessful selected owner", () =
   const documentation = Object.fromEntries(fields.filter(field => field !== "QUICK_RESULT").map(field => [field, "skipped"]));
   assert.equal(run("test", { ...documentation, DOCS_ONLY: "true" }).status, 0);
   assert.equal(run("e2e-test", { ...documentation, DOCS_ONLY: "true" }).status, 0);
-  assert.notEqual(run("test", { ...documentation, DOCS_ONLY: "true", FEATURE_RESULT: "failure" }).status, 0);
+  for (const id of ["test", "e2e-test"]) {
+    for (const field of ["SHARDS_RESULT", "ARM64_RESULT"]) {
+      assert.notEqual(run(id, { ...documentation, DOCS_ONLY: "true", [field]: "failure" }).status, 0);
+    }
+  }
   assert.notEqual(run("test", { ...documentation, DOCS_ONLY: "true", GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_BASE_REF: "" }).status, 0);
   for (const overrides of [{ FEATURE_VALIDATION: "false" }, { GITHUB_BASE_REF: "main" }, { GITHUB_EVENT_NAME: "push" }]) assert.notEqual(run("test", overrides).status, 0);
   assert.equal(run("e2e-test").status, 0);
+  assert.equal(run("feature-tests").status, 0);
+  for (const field of ["SOURCE_RESULT", "SHARDS_RESULT", "ARM64_RESULT"]) {
+    for (const value of ["failure", "cancelled", "skipped", "", "unknown"]) {
+      assert.notEqual(run("feature-tests", { [field]: value }).status, 0, `${field}:${value}`);
+      assert.notEqual(run("e2e-test", { [field]: value }).status, 0, `${field}:${value}`);
+    }
+  }
+  for (const value of ["failure", "cancelled", "skipped", "", "unknown"]) assert.notEqual(run("e2e-test", { BROWSER_RESULT: value }).status, 0);
   const scopes = [
     ["test", "TARGETED_TESTS", '["jiandu-registry"]', "TARGETED_RESULT", {}],
     ["e2e-test", "OBSERVER_REQUESTED", "true", "OBSERVER_RESULT", {}],
@@ -336,12 +393,6 @@ test("required feature summaries reject every unsuccessful selected owner", () =
       assert.notEqual(run(id, { ...env, [selection]: selected, [result]: value }).status, 0, selection + ":" + value);
     }
   }
-  const shards = { SOURCE_RESULT: "success", SHARDS_RESULT: "success", ARM64_RESULT: "success" };
-  const runFeature = (arm64) => spawnSync("bash", ["-c", script(job(ci, "feature-tests"))],
-    { env: { ...process.env, ...shards, ARM64_RESULT: arm64 } });
-  assert.equal(runFeature("success").status, 0);
-  for (const value of ["failure", "cancelled", "skipped", "", "unknown"]) assert.notEqual(runFeature(value).status, 0);
-  for (const field of ["FEATURE_RESULT", "BROWSER_RESULT"]) for (const value of ["failure", "cancelled", "skipped", "", "unknown"]) assert.notEqual(run("e2e-test", { [field]: value }).status, 0);
   for (const value of ["failure", "cancelled", "success", "", "unknown"]) assert.notEqual(run("e2e-test", { NATIVE_RESULT: value }).status, 0);
 });
 
