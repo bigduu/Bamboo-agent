@@ -39,8 +39,8 @@ test("feature shards partition package targets and additive owners exactly once"
   const agentShards = [
     ["ticket_runtime_files", "ticket_runtime_publication"],
     ["actor_recovery", "local_actor"],
-    ["actor_dispatch", "ticket_runtime"],
-    ["project_shell_server"],
+    ["actor_dispatch"],
+    ["project_shell_server", "ticket_runtime"],
   ];
   agentShards.forEach((names, index) => {
     const targets = integrationTargets(agent, "agent-tests-" + index);

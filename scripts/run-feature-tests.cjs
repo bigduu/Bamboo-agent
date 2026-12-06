@@ -492,7 +492,7 @@ const AGENT_INTEGRATION_OVERRIDES = new Map([
   // The additive Ticket owner needs both default catalogs in the same job.
   ["ticket_runtime_publication", 0],
   ["ticket_runtime_files", 0],
-  ["ticket_runtime", 2],
+  ["ticket_runtime", 3],
   ["actor_recovery", 1],
   // Run the long Actor harnesses in parallel with native Shell verification.
   ["local_actor", 1],
