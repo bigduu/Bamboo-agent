@@ -365,6 +365,7 @@ async fn completed_plain_batch_release_preserves_order_exact_retry_and_partial_a
                 first_frame_timeout: Some(Duration::from_secs(1)),
                 plain_actor: true,
                 remote_environment_lease: false,
+                session_peer_discovery: false,
                 readonly_output: None,
                 local_history_tools: None,
                 local_history_read_only: false,

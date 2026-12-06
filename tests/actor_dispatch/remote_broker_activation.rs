@@ -1350,11 +1350,15 @@ async fn fixture(forwarded_idle_draft: bool) {
     .await
     .unwrap();
     drop(observer); // Fixed parent identity cannot have concurrent subscribers.
-    let config = json!({"provider":"openai","features":{"provider_model_ref":true},"providers":{"openai":{"api_key":"fixture-key","base_url":provider,"model":"remote-root"}},
+    let mut config = json!({"provider":"openai","features":{"provider_model_ref":true},"providers":{"openai":{"api_key":"fixture-key","base_url":provider,"model":"remote-root"}},
         "defaults":{"chat":{"provider":"openai","model":"remote-root"},"subagent_models":{"worker":{"provider":"openai","model":"remote-child"}}},
         "subagents":{"runtime":"actor","executor":"bamboo_runtime","max_concurrent":2,"max_admitted_per_root":1,"remote_placements":[{"role":ROLE,"endpoint":url,
             "token_env":"BAMBOO_REMOTE_HOST_TOKEN","ca_cert_file":cert,"broker_peer":{"parent_mailbox":"remote-parent","parent_role":"host","worker_mailbox":"remote-worker","worker_role":"worker"},
-            "placement_requirements":{"trust_zone":"trusted","workspace_label":"clean-git","network_zone":"internal","require_network_isolation":true,"required_tools":worker_tools}}]}});
+            "placement_requirements":{"trust_zone":"trusted","workspace_label":"clean-git","network_zone":"internal","require_network_isolation":true}}]}});
+    if forwarded_idle_draft {
+        config["subagents"]["remote_placements"][0]["placement_requirements"]["required_tools"] =
+            json!(worker_tools);
+    }
     // Initialize provider/defaults once; restarts update only the selected route.
     {
         let mut candidate =
