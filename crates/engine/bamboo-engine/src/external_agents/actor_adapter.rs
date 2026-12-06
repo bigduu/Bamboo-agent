@@ -3895,9 +3895,18 @@ impl ExternalChildRunner for ActorChildRunner {
                             .iter()
                             .any(|tool| tool.eq_ignore_ascii_case("session_message"))
                     }),
+                session_peer_send: false,
                 initial_session_messages,
                 secrets: run_secrets.clone(),
             };
+            run_spec.session_peer_send = run_spec.session_peer_discovery
+                && run_spec.permission_policy.is_some()
+                && strict_remote.is_some_and(|route| {
+                    route
+                        .requirements
+                        .required_tools
+                        .contains("session_message.send")
+                });
             let mut active_lease = if remote {
                 let reserve = ActivePlacementLease::reserve(
                     scoped_registry
@@ -4087,6 +4096,10 @@ impl ExternalChildRunner for ActorChildRunner {
                 plain_actor: plain_activation.is_some(),
                 remote_environment_lease: strict_remote.is_some(),
                 session_peer_discovery: run_spec.session_peer_discovery,
+                peer_send_permission: self
+                    .permission_config
+                    .as_deref()
+                    .filter(|_| run_spec.session_peer_send),
                 readonly_output: if readonly_actor {
                     Some(&mut readonly_messages)
                 } else {
@@ -6716,6 +6729,7 @@ struct ActorDriveContext<'a> {
     plain_actor: bool,
     remote_environment_lease: bool,
     session_peer_discovery: bool,
+    peer_send_permission: Option<&'a bamboo_tools::permission::PermissionConfig>,
     readonly_output: Option<&'a mut Vec<bamboo_agent_core::Message>>,
     local_history_tools: Option<&'a [String]>,
     local_history_read_only: bool,
@@ -7086,6 +7100,37 @@ async fn load_active_subagent_caller(
     Some(current)
 }
 
+async fn load_current_remote_peer_caller(
+    store: &bamboo_storage::SessionStoreV2,
+    binding: &SessionInboxRuntimeBinding,
+    fence: &ActorActivationFence,
+    placement: &bamboo_domain::ActorPlacementRef,
+    logical_session: &Session,
+    creation: &bamboo_subagent::proto::ChildCreationIdentity,
+) -> Option<Session> {
+    let parent_id = logical_session.parent_session_id.as_deref()?;
+    let caller = load_active_subagent_caller(
+        store,
+        binding,
+        &fence.run_id,
+        &logical_session.id,
+        parent_id,
+        logical_session,
+        creation,
+        None,
+    )
+    .await?;
+    let entry = validate_directory_actor_event(store, fence, &caller, Some(&fence.run_id))
+        .await
+        .ok()?;
+    if !caller.authority_identity.is_ordinary()
+        || entry.activation.as_ref()?.placement_ref.as_ref() != Some(placement)
+    {
+        return None;
+    }
+    Some(caller)
+}
+
 async fn inspect_active_peer_targets(
     store: &bamboo_storage::SessionStoreV2,
     binding: &SessionInboxRuntimeBinding,
@@ -7094,28 +7139,8 @@ async fn inspect_active_peer_targets(
     logical_session: &Session,
     creation: &bamboo_subagent::proto::ChildCreationIdentity,
 ) -> Option<serde_json::Value> {
-    let parent_id = logical_session.parent_session_id.as_deref()?;
-    let current_caller = || async {
-        let caller = load_active_subagent_caller(
-            store,
-            binding,
-            &fence.run_id,
-            &logical_session.id,
-            parent_id,
-            logical_session,
-            creation,
-            None,
-        )
-        .await?;
-        let entry = validate_directory_actor_event(store, fence, &caller, Some(&fence.run_id))
-            .await
-            .ok()?;
-        if !caller.authority_identity.is_ordinary()
-            || entry.activation.as_ref()?.placement_ref.as_ref() != Some(placement)
-        {
-            return None;
-        }
-        Some(caller)
+    let current_caller = || {
+        load_current_remote_peer_caller(store, binding, fence, placement, logical_session, creation)
     };
     let caller = current_caller().await?;
     let messenger = crate::SessionMessenger::new(
@@ -7126,6 +7151,61 @@ async fn inspect_active_peer_targets(
     let listing = messenger.list_peer_targets(&caller.id).await.ok()?;
     current_caller().await?;
     serde_json::to_value(listing).ok()
+}
+
+fn remote_peer_send_allowed(
+    permission: &bamboo_tools::permission::PermissionConfig,
+    posture: &ExpectedPermissionPosture,
+    caller: &Session,
+    id: &str,
+    request: &bamboo_subagent::proto::RemotePeerSendRequest,
+) -> bool {
+    use bamboo_tools::permission::{PermissionEvaluation, PermissionOutcome};
+    if permission.policy_revision() != posture.policy_revision
+        || ensure_no_active_scoped_session_denies(permission, &caller.id).is_err()
+        || caller.parent_session_id.as_deref() != Some(request.target_session_id.as_str())
+        || caller
+            .agent_runtime_state
+            .as_ref()
+            .is_some_and(|state| state.plan_mode.is_some())
+    {
+        return false;
+    }
+    let args = request.tool_arguments();
+    let Ok(Some(contexts)) =
+        bamboo_tools::permission::tool_permissions::check_permissions("session_message", &args)
+    else {
+        return false;
+    };
+    // A resident Worker uses the admitted persistent policy. An approval
+    // receipt or a temporary grant held by the Host cannot transfer to it.
+    let policy =
+        bamboo_tools::permission::PermissionConfig::from_serializable(permission.to_serializable());
+    policy.set_mode(posture.resolution.effective);
+    let allowed = !contexts.is_empty()
+        && contexts.into_iter().all(|context| {
+            let risk_level = context.risk_level();
+            matches!(
+                policy.evaluate_framework_scoped_session_send(PermissionEvaluation {
+                    request_id: id.into(),
+                    session_id: caller.id.clone(),
+                    workspace_path: permission.session_workspace(&caller.id),
+                    tool_name: "session_message".into(),
+                    tool_args: args.clone(),
+                    permission_type: context.permission_type,
+                    resource: context.resource,
+                    operation_summary: context.operation_description,
+                    risk_level,
+                    bypass_requested: posture.resolution.bypass_permissions(),
+                    auto_approve_requested: posture.resolution.suppress_approval_prompts(),
+                    platform_hard_deny: None,
+                    consume_once: false,
+                    supported_decisions: Vec::new(),
+                }),
+                PermissionOutcome::Allow { .. }
+            )
+        });
+    allowed && permission.policy_revision() == posture.policy_revision
 }
 
 async fn invoke_active_subagent(
@@ -8076,6 +8156,7 @@ async fn drive(context: ActorDriveContext<'_>) -> crate::runtime::runner::Result
         plain_actor,
         remote_environment_lease,
         session_peer_discovery,
+        peer_send_permission,
         mut readonly_output,
         local_history_tools,
         local_history_read_only,
@@ -8520,6 +8601,55 @@ async fn drive(context: ActorDriveContext<'_>) -> crate::runtime::runner::Result
                         if !cancel_token.is_cancelled() {
                             client.send(ParentFrame::PeerTargetsReply { id, listing }).await
                                 .map_err(|_| AgentError::LLM("peer listing reply transport closed".into()))?;
+                        }
+                    }
+                    Ok(Some(ChildFrame::PeerMessageRequest { id, request })) => {
+                        canonical_subagent_requests += 1;
+                        if canonical_subagent_requests > 64 {
+                            return Err(AgentError::LLM("canonical Worker request limit exceeded".into()));
+                        }
+                        let receipt = if permission_handshake.posture_was_confirmed()
+                            && !id.is_empty() && id.len() <= 128 && request.validate().is_ok()
+                            && !cancel_token.is_cancelled()
+                        {
+                            match (remote_claim_fence, canonical_placement_ref,
+                                session_inbox_runtime, expected_creation,
+                                peer_send_permission.zip(expected_permission_posture.as_ref()))
+                            {
+                                (Some((store, fence)), Some(placement), Some(binding), Some(creation), Some((permission, posture))) => {
+                                    tokio::time::timeout(Duration::from_secs(8), async {
+                                        let original = bamboo_domain::SessionCallerReference::from(&*logical_session);
+                                        let caller = load_current_remote_peer_caller(
+                                            store, binding, fence, placement, logical_session, creation,
+                                        ).await?;
+                                        if cancel_token.is_cancelled()
+                                            || !original.matches_session(&caller)
+                                            || !remote_peer_send_allowed(permission, posture, &caller, &id, &request)
+                                        {
+                                            return None;
+                                        }
+                                        let messenger = crate::SessionMessenger::new(
+                                            binding.storage.clone(), binding.inbox.clone(), binding.router.clone(),
+                                        );
+                                        let receipt = messenger.send_remote_peer_to_parent(
+                                            &original, fence, placement, &request.target_session_id,
+                                            &request.operation_id, &request.message,
+                                        ).await.ok()?;
+                                        Some(bamboo_subagent::proto::RemotePeerSendReceipt {
+                                            message_id: receipt.delivery.id,
+                                            inbox_generation: receipt.delivery.generation,
+                                            active_delivery_notified: receipt.active_delivery_notified,
+                                        })
+                                    }).await.ok().flatten()
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        if !cancel_token.is_cancelled() {
+                            client.send(ParentFrame::PeerMessageReply { id, receipt }).await
+                                .map_err(|_| AgentError::LLM("peer send reply transport closed".into()))?;
                         }
                     }
                     Ok(Some(ChildFrame::SubAgentRequest { id, tool_call_id, args, assistant_message_id })) => {
@@ -9912,6 +10042,7 @@ mod tests {
             execution_epoch: 1,
             forwarded_idle_drafts: false,
             session_peer_discovery: false,
+            session_peer_send: false,
             initial_session_messages: Vec::new(),
             secrets: Default::default(),
         };
@@ -10927,6 +11058,7 @@ mod tests {
                 plain_actor: true,
                 remote_environment_lease: false,
                 session_peer_discovery: false,
+                peer_send_permission: None,
                 readonly_output: None,
                 local_history_tools: None,
                 local_history_read_only: false,
@@ -11888,6 +12020,7 @@ mod tests {
                 plain_actor: false,
                 remote_environment_lease: false,
                 session_peer_discovery: false,
+                peer_send_permission: None,
                 readonly_output: None,
                 local_history_tools: Some(&tools),
                 local_history_read_only: true,
@@ -12288,6 +12421,7 @@ mod tests {
                 plain_actor: false,
                 remote_environment_lease: false,
                 session_peer_discovery: false,
+                peer_send_permission: None,
                 readonly_output: None,
                 local_history_tools: Some(&tools),
                 local_history_read_only: case != "not_read_only",
@@ -12574,6 +12708,7 @@ mod tests {
                 plain_actor: false,
                 remote_environment_lease: false,
                 session_peer_discovery: false,
+                peer_send_permission: None,
                 readonly_output: None,
                 local_history_tools: (case != "ordinary_lossy").then_some(&tools),
                 local_history_read_only: true,
@@ -14157,6 +14292,7 @@ mod tests {
                 execution_epoch: 2,
                 forwarded_idle_drafts: false,
                 session_peer_discovery: false,
+                session_peer_send: false,
                 initial_session_messages: vec![delivery.clone()],
                 secrets: Default::default(),
             };
@@ -14513,6 +14649,7 @@ mod tests {
             execution_epoch: 9,
             forwarded_idle_drafts: false,
             session_peer_discovery: false,
+            session_peer_send: false,
             initial_session_messages: vec![delivery.clone()],
             secrets: Default::default(),
         };
@@ -15012,6 +15149,7 @@ mod tests {
                 execution_epoch: 1,
                 forwarded_idle_drafts: false,
                 session_peer_discovery: false,
+                session_peer_send: false,
                 initial_session_messages: vec![],
                 secrets: Default::default(),
             };
@@ -15238,6 +15376,54 @@ mod tests {
             expected_audit_revision: None,
             executor_mapping: "test_actor:permission_mode=default".to_string(),
         }
+    }
+
+    #[test]
+    fn remote_parent_send_requires_the_admitted_policy_and_honors_explicit_deny() {
+        use bamboo_tools::permission::{PermissionConfig, PermissionRule, PermissionType};
+
+        let parent = Session::new("parent", "model");
+        let child = Session::new_child_of("child", &parent, "model", "short");
+        let request = bamboo_subagent::proto::RemotePeerSendRequest {
+            target_session_id: parent.id.clone(),
+            operation_id: "peer-send".into(),
+            message: "Review result".into(),
+        };
+        let permission = PermissionConfig::new();
+        permission.set_enabled(true);
+        permission.add_rule(PermissionRule::new(
+            PermissionType::ExecuteCommand,
+            "session_message send",
+            true,
+        ));
+        let posture = expected_default_permission_posture(permission.policy_revision());
+        assert!(remote_peer_send_allowed(
+            &permission,
+            &posture,
+            &child,
+            "request",
+            &request
+        ));
+        let unmatched = expected_default_permission_posture(permission.policy_revision() + 1);
+        assert!(!remote_peer_send_allowed(
+            &permission,
+            &unmatched,
+            &child,
+            "request",
+            &request
+        ));
+        permission.add_rule(PermissionRule::new(
+            PermissionType::ExecuteCommand,
+            "session_message send",
+            false,
+        ));
+        assert!(!remote_peer_send_allowed(
+            &permission,
+            &posture,
+            &child,
+            "request",
+            &request
+        ));
     }
 
     fn permission_posture_frame(session_id: &str, policy_revision: u64) -> ChildFrame {
@@ -15521,6 +15707,7 @@ mod tests {
             plain_actor: false,
             remote_environment_lease: false,
             session_peer_discovery: false,
+            peer_send_permission: None,
             readonly_output: None,
             local_history_tools: None,
             local_history_read_only: false,
@@ -15636,6 +15823,7 @@ mod tests {
                 plain_actor: false,
                 remote_environment_lease: true,
                 session_peer_discovery: false,
+                peer_send_permission: None,
                 readonly_output: None,
                 local_history_tools: None,
                 local_history_read_only: false,
@@ -15748,6 +15936,7 @@ mod tests {
                 plain_actor: false,
                 remote_environment_lease: true,
                 session_peer_discovery: false,
+                peer_send_permission: None,
                 readonly_output: None,
                 local_history_tools: None,
                 local_history_read_only: false,
@@ -16954,6 +17143,7 @@ mod tests {
             plain_actor: false,
             remote_environment_lease: false,
             session_peer_discovery: false,
+            peer_send_permission: None,
             readonly_output: None,
             local_history_tools: None,
             local_history_read_only: false,
@@ -17978,6 +18168,7 @@ mod tests {
                 plain_actor: false,
                 remote_environment_lease: false,
                 session_peer_discovery: false,
+                peer_send_permission: None,
                 readonly_output: None,
                 local_history_tools: None,
                 local_history_read_only: false,
@@ -18058,6 +18249,7 @@ mod tests {
                 plain_actor: false,
                 remote_environment_lease: false,
                 session_peer_discovery: false,
+                peer_send_permission: None,
                 readonly_output: None,
                 local_history_tools: None,
                 local_history_read_only: false,
@@ -18136,6 +18328,7 @@ mod tests {
             plain_actor: false,
             remote_environment_lease: false,
             session_peer_discovery: false,
+            peer_send_permission: None,
             readonly_output: None,
             local_history_tools: None,
             local_history_read_only: false,
@@ -18191,6 +18384,7 @@ mod tests {
             plain_actor: false,
             remote_environment_lease: false,
             session_peer_discovery: false,
+            peer_send_permission: None,
             readonly_output: None,
             local_history_tools: None,
             local_history_read_only: false,

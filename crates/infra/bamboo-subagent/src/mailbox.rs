@@ -112,6 +112,10 @@ pub enum InboxKind {
     PeerTargetsRequest,
     /// Return the bounded logical peer listing for the correlated Run.
     PeerTargetsReply,
+    /// Queue one logical peer message for the remote Child's canonical parent.
+    PeerMessageRequest,
+    /// Confirm the canonical Inbox receipt for the correlated remote Run.
+    PeerMessageReply,
     /// Worker→Host logical SubAgent invocation for the fenced active Run.
     SubAgentRequest,
     /// Host→Worker result or fail-closed denial for that invocation.

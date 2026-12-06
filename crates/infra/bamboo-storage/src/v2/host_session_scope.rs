@@ -253,6 +253,44 @@ impl SessionStoreV2 {
         })
     }
 
+    pub(crate) async fn lock_remote_peer_to_parent(
+        &self,
+        caller: &SessionCallerReference,
+        source: &bamboo_domain::ActorSession,
+        parent: &bamboo_domain::ActorSession,
+        fence: &bamboo_domain::ActorActivationFence,
+        placement: &bamboo_domain::ActorPlacementRef,
+    ) -> io::Result<(LegacySessionDeliveryGuards, bamboo_domain::AdmissionGate)> {
+        if source.parent_actor_id.as_deref() != Some(parent.actor_id.as_str())
+            || caller
+                .parent_created_at
+                .is_some_and(|birth| birth != parent.session_created_at)
+        {
+            return Err(denied("remote peer target must be the canonical parent"));
+        }
+        let authority = self
+            .lock_unscoped_peer_delivery(caller, source, parent)
+            .await?;
+        let current = self
+            .peer_delivery_control_session(&source.actor_id, &source.root_actor_id)
+            .await?;
+        if current
+            .agent_runtime_state
+            .as_ref()
+            .is_some_and(|state| state.plan_mode.is_some())
+        {
+            return Err(denied("remote peer send is unavailable in Plan mode"));
+        }
+        let deadline = self
+            .remote_peer_commit_deadline(&current, fence, placement)
+            .await
+            .map_err(|error| denied(error.to_string()))?;
+        Ok((
+            authority,
+            bamboo_domain::AdmissionGate::with_deadline(deadline),
+        ))
+    }
+
     pub(crate) async fn lock_unscoped_supervisor_delivery(
         &self,
         caller: &SessionCallerReference,

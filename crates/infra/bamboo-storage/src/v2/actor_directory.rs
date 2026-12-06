@@ -13,7 +13,8 @@ use bamboo_domain::{
     is_root_planned_update_attempt, root_planned_update_prior_projection_sha256, ActorActivation,
     ActorActivationClaim, ActorActivationFence, ActorActivationFinish, ActorActivationStatus,
     ActorAncestorObservation, ActorControlPlaneBinding, ActorDirectoryEntry, ActorDirectoryError,
-    ActorDirectoryPort, ActorLogicalState, ActorSession, ProjectId, Session,
+    ActorDirectoryPort, ActorLogicalState, ActorPlacementClass, ActorPlacementRef, ActorSession,
+    ProjectId, Session,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -153,6 +154,15 @@ pub(super) fn validate_census_witnesses(
     session: &Session,
     project: Option<&ProjectId>,
 ) -> io::Result<()> {
+    read_initialized_actor_record(record, marker, session, project).map(|_| ())
+}
+
+fn read_initialized_actor_record(
+    record: &[u8],
+    marker: &[u8],
+    session: &Session,
+    project: Option<&ProjectId>,
+) -> io::Result<ActorDirectoryEntry> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid census Actor witness");
     let record: ActorDirectoryEntry = serde_json::from_slice(record).map_err(|_| invalid())?;
     let marker: ActorInitializedMarker = serde_json::from_slice(marker).map_err(|_| invalid())?;
@@ -165,7 +175,55 @@ pub(super) fn validate_census_witnesses(
     {
         return Err(invalid());
     }
-    Ok(())
+    Ok(record)
+}
+
+impl SessionStoreV2 {
+    /// The caller retains the canonical source Session and Actor tree locks
+    /// through the Inbox commit. Read the existing authority under those locks.
+    pub(super) async fn remote_peer_commit_deadline(
+        &self,
+        source: &Session,
+        fence: &ActorActivationFence,
+        placement: &ActorPlacementRef,
+    ) -> Result<std::time::Instant, ActorDirectoryError> {
+        if fence.actor_id != source.id
+            || source.kind != bamboo_domain::SessionKind::Child
+            || placement.class != bamboo_domain::ActorPlacementClass::Remote
+        {
+            return Err(ActorDirectoryError::InvalidIdentity);
+        }
+        let dir =
+            self.abs_path_from_rel(&Self::child_rel_path(&source.root_session_id, &source.id));
+        let path = dir.join(ACTOR_AUTHORITY_FILE);
+        let marker = dir.join(ACTOR_INITIALIZED_FILE);
+        if !Self::regular_actor_file(&path).await? || !Self::regular_actor_file(&marker).await? {
+            return Err(ActorDirectoryError::StaleFence);
+        }
+        let record = fs::read(&path).await.map_err(storage)?;
+        let marker = fs::read(&marker).await.map_err(storage)?;
+        let project = source
+            .project_id_meta()
+            .map(|id| id.parse())
+            .transpose()
+            .map_err(|_| ActorDirectoryError::InvalidIdentity)?;
+        let entry = read_initialized_actor_record(&record, &marker, source, project.as_ref())
+            .map_err(|_| ActorDirectoryError::Corrupt)?;
+        let monotonic = std::time::Instant::now();
+        let now = Utc::now();
+        let active = current_live(&entry, fence, now)?;
+        if active.status != ActorActivationStatus::Running
+            || active.placement_ref.as_ref() != Some(placement)
+        {
+            return Err(ActorDirectoryError::StaleFence);
+        }
+        let remaining = (active.lease_expires_at - now)
+            .to_std()
+            .map_err(|_| ActorDirectoryError::StaleFence)?;
+        monotonic
+            .checked_add(remaining)
+            .ok_or(ActorDirectoryError::StaleFence)
+    }
 }
 
 fn storage(error: io::Error) -> ActorDirectoryError {

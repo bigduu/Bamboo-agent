@@ -5,10 +5,11 @@ use bamboo_broker::{client_config_trusting_cert, BrokerClient};
 use bamboo_domain::{
     ActorActivation, ActorActivationClaim, ActorActivationFinish, ActorActivationStatus,
     ActorDirectoryEntry, ActorDirectoryError, ActorDirectoryPort, HostRegistryError, Session,
-    WorkerSlotLease,
+    SessionInboxLimits, SessionInboxPort, SessionMessageEnvelope, SessionMessageKind,
+    SessionMessageSource, WorkerSlotLease,
 };
 use bamboo_storage::v2::{BrokerTerminalReceipt, FileHostRegistry};
-use bamboo_storage::{RootChildBudget, SessionStoreV2};
+use bamboo_storage::{FileSessionInbox, RootChildBudget, SessionStoreV2};
 use bamboo_subagent::{
     provision::{ChildIdentity, ExecutorSpec, ModelRefSpec, ScopedCredential},
     AgentRef, BusEndpoint, InboxKind, ProvisionSpec,
@@ -133,6 +134,8 @@ struct Probe {
     nested_draft: AtomicBool,
     nested_draft_id: Mutex<Option<String>>,
     peer_probe_result: Mutex<Option<String>>,
+    peer_send_ready: AtomicBool,
+    peer_send_results: Mutex<Option<(String, String)>>,
     operation: AtomicUsize,
     turn: AtomicUsize,
     step: AtomicUsize,
@@ -145,6 +148,15 @@ impl Drop for HeldResponse {
     }
 }
 const STALE_OUTPUT: &str = "CANCELLED_OWNER_MUST_NOT_REACH_SUCCESSOR";
+const PEER_TEXT: &str = "Queued peer observation from the remote Worker";
+
+fn completion_response(delta: Value, finish: &str) -> HttpResponse {
+    let event = json!({"id":"remote-native","object":"chat.completion.chunk","choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
+    HttpResponse::Ok()
+        .content_type("text/event-stream")
+        .body(format!("data: {event}\n\ndata: [DONE]\n\n"))
+}
+
 async fn response(body: web::Json<Value>, p: web::Data<Probe>) -> HttpResponse {
     let body = body.into_inner();
     assert!(!body.to_string().contains(STALE_OUTPUT));
@@ -206,6 +218,33 @@ async fn response(body: web::Json<Value>, p: web::Data<Probe>) -> HttpResponse {
                 });
                 if let Some(result) = result {
                     *p.peer_probe_result.lock().unwrap() = Some(result);
+                    if let (Some(first), Some(retry)) = (
+                        tool_result("worker-peer-send"),
+                        tool_result("worker-peer-send-retry"),
+                    ) {
+                        *p.peer_send_results.lock().unwrap() =
+                            Some((first.to_owned(), retry.to_owned()));
+                    } else if tool_result("worker-peer-list").is_some() {
+                        tokio::time::timeout(Duration::from_secs(45), async {
+                            while !p.peer_send_ready.load(Ordering::SeqCst) {
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                            }
+                        })
+                        .await
+                        .expect("canonical Root finished its original turn");
+                        let id = if tool_result("worker-peer-send").is_some() {
+                            "worker-peer-send-retry"
+                        } else {
+                            "worker-peer-send"
+                        };
+                        let args = json!({"action":"send","target_session_id":"remote-root",
+                            "delivery_intent":"queue_only","operation_id":"worker-parent-observation","message":PEER_TEXT});
+                        return completion_response(
+                            json!({"tool_calls":[{"index":0,"id":id,"type":"function",
+                                "function":{"name":"session_message","arguments":args.to_string()}}]}),
+                            "tool_calls",
+                        );
+                    }
                     return HttpResponse::Ok()
                         .content_type("text/event-stream")
                         .streaming(async_stream::stream! {
@@ -250,6 +289,26 @@ async fn response(body: web::Json<Value>, p: web::Data<Probe>) -> HttpResponse {
         } else {
             (json!({"content":"REMOTE_NATIVE_REPLY"}), "stop")
         }
+    } else if body["model"] == "remote-root" && p.operation.load(Ordering::SeqCst) == 5 {
+        let count = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| {
+                message["role"] == "user"
+                    && message["content"]
+                        .as_str()
+                        .is_some_and(|content| content.contains(PEER_TEXT))
+            })
+            .count();
+        assert_eq!(
+            count, 1,
+            "the parent provider receives the queued peer text once"
+        );
+        (
+            json!({"content":format!("REMOTE_ROOT_DONE_{}",p.turn.load(Ordering::SeqCst))}),
+            "stop",
+        )
     } else if body["model"] == "remote-root" && body["tools"].to_string().contains("SubAgent") {
         let id = format!("remote-op-{}", p.turn.load(Ordering::SeqCst));
         if p.step.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -301,10 +360,7 @@ async fn response(body: web::Json<Value>, p: web::Data<Probe>) -> HttpResponse {
     } else {
         (json!({"content":"bounded auxiliary response"}), "stop")
     };
-    let event = json!({"id":"remote-native","object":"chat.completion.chunk","choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
-    HttpResponse::Ok()
-        .content_type("text/event-stream")
-        .body(format!("data: {event}\n\ndata: [DONE]\n\n"))
+    completion_response(delta, finish)
 }
 async fn cold(data: &Path, id: &str) -> Session {
     SessionStoreV2::new(data.to_path_buf())
@@ -1154,11 +1210,19 @@ async fn fixture(forwarded_idle_draft: bool) {
         InboxKind::ApprovalRequest,
     ];
     if forwarded_idle_draft {
-        host_kinds.extend([InboxKind::SubAgentReply, InboxKind::PeerTargetsReply]);
-        worker_kinds.extend([InboxKind::SubAgentRequest, InboxKind::PeerTargetsRequest]);
+        host_kinds.extend([
+            InboxKind::SubAgentReply,
+            InboxKind::PeerTargetsReply,
+            InboxKind::PeerMessageReply,
+        ]);
+        worker_kinds.extend([
+            InboxKind::SubAgentRequest,
+            InboxKind::PeerTargetsRequest,
+            InboxKind::PeerMessageRequest,
+        ]);
     }
     let worker_tools = if forwarded_idle_draft {
-        vec!["session_message"]
+        vec!["session_message", "session_message.send"]
     } else {
         Vec::new()
     };
@@ -1192,6 +1256,8 @@ async fn fixture(forwarded_idle_draft: bool) {
         nested_draft: AtomicBool::new(false),
         nested_draft_id: Mutex::new(None),
         peer_probe_result: Mutex::new(None),
+        peer_send_ready: AtomicBool::new(false),
+        peer_send_results: Mutex::new(None),
         operation: AtomicUsize::new(0),
         turn: AtomicUsize::new(0),
         step: AtomicUsize::new(0),
@@ -1371,6 +1437,19 @@ async fn fixture(forwarded_idle_draft: bool) {
         .unwrap();
         candidate.save_to_dir(data.clone()).unwrap();
     }
+    if forwarded_idle_draft {
+        use bamboo_tools::permission::{
+            storage::PermissionStorage, PermissionConfig, PermissionRule, PermissionType,
+        };
+        let policy = PermissionConfig::new();
+        policy.set_enabled(true);
+        policy.add_rule(PermissionRule::new(
+            PermissionType::ExecuteCommand,
+            "session_message send",
+            true,
+        ));
+        PermissionStorage::new(&data).save(&policy).await.unwrap();
+    }
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(15))
@@ -1379,8 +1458,10 @@ async fn fixture(forwarded_idle_draft: bool) {
     if forwarded_idle_draft {
         let (mut h, base) = host(&data, &config, "draft").await;
         p.nested_draft.store(true, Ordering::SeqCst);
-        submit_turn(&client, &base, &p, 0, 0).await;
+        turn(&client, &base, &p, 0, 0).await;
         assert_forwarded_idle_draft(&data, &p).await;
+        p.peer_send_ready.store(true, Ordering::SeqCst);
+        assert_remote_peer_send(&client, &base, &data, &p).await;
         let result = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if let Some(result) = p.peer_probe_result.lock().unwrap().take() {
@@ -1726,4 +1807,66 @@ async fn assert_forwarded_idle_draft(data: &Path, p: &Probe) {
         "the Host must publish a forwarded idle draft with its exact receipt"
     );
     assert_eq!(draft.id, expected.child_id());
+}
+
+async fn assert_remote_peer_send(client: &reqwest::Client, base: &str, data: &Path, p: &Probe) {
+    let (first, retry) = tokio::time::timeout(Duration::from_secs(35), async {
+        loop {
+            if let Some(receipts) = p.peer_send_results.lock().unwrap().take() {
+                break receipts;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("remote Worker receives the canonical peer receipt and its exact retry");
+    let parse = |text: &str| {
+        serde_json::from_str::<Value>(text).unwrap_or_else(|error| {
+            panic!(
+                "remote peer send did not return a receipt: {error}; {}",
+                diagnostic_text(text)
+            );
+        })
+    };
+    let first = parse(&first);
+    let retry = parse(&retry);
+    assert_eq!(first["accepted"], true, "first send: {first}");
+    assert_eq!(retry["accepted"], true, "exact retry: {retry}");
+    assert_eq!(first["activation"], "not_requested");
+    assert_eq!(first["message_id"], retry["message_id"]);
+    assert_eq!(first["inbox_generation"], retry["inbox_generation"]);
+    let store = Arc::new(SessionStoreV2::new(data.to_path_buf()).await.unwrap());
+    let inbox = FileSessionInbox::new(store.clone(), SessionInboxLimits::default());
+    let root = store.inspect_actor("remote-root").await.unwrap();
+    assert!(root
+        .activation
+        .is_some_and(|activation| !activation.status.is_live()));
+    let backlog = inbox.inspect("remote-root").await.unwrap();
+    assert_eq!(backlog.pending, 1);
+    assert!(!backlog.activation_pending());
+    assert!(!backlog.interrupt_pending());
+    turn(client, base, p, 5, 0).await;
+    let root = cold(data, "remote-root").await;
+    let admitted: Vec<SessionMessageEnvelope> = root
+        .messages
+        .iter()
+        .filter_map(|message| {
+            let envelope: SessionMessageEnvelope =
+                serde_json::from_value(message.metadata.as_ref()?.get("session_message")?.clone())
+                    .ok()?;
+            (envelope.kind == SessionMessageKind::PeerMessage).then_some(envelope)
+        })
+        .collect();
+    assert_eq!(admitted.len(), 1);
+    let envelope = &admitted[0];
+    assert_eq!(envelope.id.as_str(), first["message_id"].as_str().unwrap());
+    assert_eq!(envelope.thread_id.as_deref(), Some(envelope.id.as_str()));
+    assert_eq!(envelope.target_session_id, "remote-root");
+    assert_eq!(
+        envelope.source,
+        SessionMessageSource::Session {
+            session_id: p.ids.lock().unwrap()[0].clone()
+        }
+    );
+    assert_eq!(inbox.inspect("remote-root").await.unwrap().pending, 0);
 }
