@@ -9,6 +9,8 @@ use dashmap::DashMap;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 
+use crate::events::journal::last_complete_line_end;
+
 #[async_trait]
 pub trait WorkflowRunRepository: Send + Sync {
     async fn create(
@@ -347,19 +349,26 @@ async fn atomic_replace(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 async fn repair_journal_tail(path: &Path) -> io::Result<()> {
-    let bytes = match tokio::fs::read(path).await {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    let committed_len = bytes
-        .iter()
-        .rposition(|byte| *byte == b'\n')
-        .map_or(0, |index| index + 1);
-    if committed_len < bytes.len() {
-        let file = tokio::fs::OpenOptions::new().write(true).open(path).await?;
-        file.set_len(committed_len as u64).await?;
-        file.sync_all().await?;
+    // The per-run lock covers recovery. The blocking probe is read-only so a
+    // cancelled recovery cannot leave a background tail scan that truncates
+    // the journal after the lock is released.
+    let journal_path = path.to_path_buf();
+    let truncate_to = tokio::task::spawn_blocking(move || {
+        let mut reader = match std::fs::File::open(journal_path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let len = reader.metadata()?.len();
+        let committed_len = last_complete_line_end(&mut reader, len)?;
+        Ok((committed_len < len).then_some(committed_len))
+    })
+    .await
+    .map_err(io::Error::other)??;
+    if let Some(committed_len) = truncate_to {
+        let writer = tokio::fs::OpenOptions::new().write(true).open(path).await?;
+        writer.set_len(committed_len).await?;
+        writer.sync_all().await?;
     }
     Ok(())
 }
