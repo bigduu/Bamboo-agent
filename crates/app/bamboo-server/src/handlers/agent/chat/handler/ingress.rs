@@ -15,6 +15,7 @@ use bamboo_engine::ticket_worker_plan::tickets::{
     HumanIngressRecord, Principal, VerifiedUserIngress,
 };
 use bamboo_engine::{SessionMessengerAdmission, SessionMessengerError};
+use chrono::{DateTime, Utc};
 
 fn error(status: StatusCode, reason: impl ToString) -> HttpResponse {
     crate::error::json_error(status, reason.to_string())
@@ -427,14 +428,16 @@ pub(crate) struct ExecuteAdmission {
 
 pub(crate) enum HttpExecuteAdmission {
     Checked(Box<ExecuteAdmission>),
-    RootReservationChanged,
+    RootReservationChanged { session_created_at: DateTime<Utc> },
 }
 
 // Selection is not admission: only the HTTP owner can retain a newly acquired
 // reservation through Ready or awaited non-spawn cleanup.
 enum ExecuteAdmissionCheck {
     Checked(Box<ExecuteAdmission>),
-    NeedsRootReservation,
+    NeedsRootReservation {
+        session_created_at: DateTime<Utc>,
+    },
     RootChatModeConflict {
         session_id: String,
         receipt: SessionInboxReceipt,
@@ -445,7 +448,7 @@ impl ExecuteAdmissionCheck {
     fn into_admission(self) -> ResponseResult<Box<ExecuteAdmission>> {
         match self {
             Self::Checked(admission) => Ok(admission),
-            Self::NeedsRootReservation => Err(error(
+            Self::NeedsRootReservation { .. } => Err(error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Root admission requires an execution reservation; retry execute",
             )
@@ -571,14 +574,14 @@ impl AppState {
             protect_failed_user,
         ))
         .await?;
-        if matches!(checked, ExecuteAdmissionCheck::NeedsRootReservation) {
+        if let ExecuteAdmissionCheck::NeedsRootReservation { session_created_at } = checked {
             #[cfg(test)]
             self.before_http_root_reservation_retry_for_test(id).await;
             // Reuse the existing reserve/bind protocol exactly once, retaining
             // the acquired owner even if the second validation fails.
             *reservation = self.reserve_root_chat_for_execute(id).await?;
             if reservation.is_none() {
-                return Ok(HttpExecuteAdmission::RootReservationChanged);
+                return Ok(HttpExecuteAdmission::RootReservationChanged { session_created_at });
             }
             checked = Box::pin(self.check_chat_for_execute_inner(
                 id,
@@ -636,7 +639,9 @@ impl AppState {
                 )
                 .await?
             {
-                return Ok(ExecuteAdmissionCheck::NeedsRootReservation);
+                return Ok(ExecuteAdmissionCheck::NeedsRootReservation {
+                    session_created_at: session.created_at,
+                });
             }
         }
         let runners = self.agent_runners.read().await;
@@ -693,7 +698,9 @@ impl AppState {
             && reservation.is_none()
             && crate::skill_runtime::registered_main(&session)
         {
-            return Ok(ExecuteAdmissionCheck::NeedsRootReservation);
+            return Ok(ExecuteAdmissionCheck::NeedsRootReservation {
+                session_created_at: session.created_at,
+            });
         }
 
         if reservation.is_some() {

@@ -349,6 +349,80 @@ impl SessionStoreV2 {
         Ok(())
     }
 
+    async fn read_root_main_for_terminal(
+        &self,
+        rel: &str,
+    ) -> Result<(PathBuf, Session), ActorDirectoryError> {
+        let directory = self.abs_path_from_rel(rel);
+        let path = directory.join("session.json");
+        if !Self::regular_actor_file(&path).await? {
+            return Err(ActorDirectoryError::Corrupt);
+        }
+        let bytes = super::super::cold_main::read(&path)
+            .await
+            .map_err(storage)?;
+        super::super::compact_main::validate_full_main(&bytes).map_err(storage)?;
+        let main: Session =
+            serde_json::from_slice(&bytes).map_err(|_| ActorDirectoryError::Corrupt)?;
+        super::super::reject_incompatible_session_write(&main).map_err(storage)?;
+        Ok((path, main))
+    }
+
+    /// Confirm a terminal ordinary Root Main checkpoint for this exact run.
+    /// Observe the existing Actor and Main under their physical locks.
+    pub async fn has_root_terminal_checkpoint_for_run(
+        &self,
+        expected: &Session,
+        run_id: &str,
+    ) -> io::Result<bool> {
+        let status = expected.last_run_status();
+        if !matches!(
+            status.as_deref(),
+            Some("completed" | "cancelled" | "error" | "failed" | "timeout" | "skipped")
+        ) || expected.has_runtime_wait()
+        {
+            return Ok(false);
+        }
+        let (rel, actor_path, guards) = self
+            .lock_actor_runtime(&expected.id)
+            .await
+            .map_err(io::Error::other)?;
+        let (main_path, mut main) = self
+            .read_root_main_for_terminal(&rel)
+            .await
+            .map_err(io::Error::other)?;
+        if main.id != expected.id
+            || main.created_at != expected.created_at
+            || main.last_run_status() != status
+            || main.has_runtime_wait()
+        {
+            return Ok(false);
+        }
+        expected
+            .check_conversation_generation(&main)
+            .map_err(io::Error::other)?;
+        let Some(entry) = self
+            .observed_runtime_actor(&actor_path, expected)
+            .await
+            .map_err(io::Error::other)?
+        else {
+            return Ok(false);
+        };
+        let Some(activation) = entry.activation.as_ref().filter(|run| run.run_id == run_id) else {
+            return Ok(false);
+        };
+        let fence = activation.fence();
+        if !matches_observation(&main, &fence)? || !matches_observation(expected, &fence)? {
+            return Ok(false);
+        }
+        session_metadata::overlay(&self.abs_path_from_rel(&rel), &mut main).await?;
+        validate_projection_identity(&entry, &main).map_err(io::Error::other)?;
+        self.confirm_actor_file_durable(&main_path, &guards)
+            .await
+            .map_err(io::Error::other)?;
+        Ok(true)
+    }
+
     async fn confirmed_root_main_outcome(
         &self,
         entry: &ActorDirectoryEntry,
@@ -364,18 +438,8 @@ impl SessionStoreV2 {
         if entry.actor.parent_actor_id.is_some() {
             return Err(ActorDirectoryError::StaleFence);
         }
+        let (path, mut main) = self.read_root_main_for_terminal(rel).await?;
         let directory = self.abs_path_from_rel(rel);
-        let path = directory.join("session.json");
-        if !Self::regular_actor_file(&path).await? {
-            return Err(ActorDirectoryError::Corrupt);
-        }
-        let bytes = super::super::cold_main::read(&path)
-            .await
-            .map_err(storage)?;
-        super::super::compact_main::validate_full_main(&bytes).map_err(storage)?;
-        let mut main: Session =
-            serde_json::from_slice(&bytes).map_err(|_| ActorDirectoryError::Corrupt)?;
-        super::super::reject_incompatible_session_write(&main).map_err(storage)?;
         let mut outcome = main
             .runtime_metadata
             .as_ref()
