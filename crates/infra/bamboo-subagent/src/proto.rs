@@ -69,6 +69,9 @@ pub struct RunSpec {
     /// this Worker. An older Host omits the capability during rolling upgrades.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub forwarded_idle_drafts: bool,
+    /// This remote Run can query its canonical same-tree peer listing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub session_peer_discovery: bool,
     /// Canonical logical-session deliveries that caused this idle actor
     /// activation. The worker durably enqueues these before entering its first
     /// provider boundary, then confirms admission over the child frame stream.
@@ -940,6 +943,11 @@ pub enum ParentFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         page: Option<serde_json::Value>,
     },
+    /// Bounded logical peer listing for the currently fenced remote Run.
+    PeerTargetsReply {
+        id: String,
+        listing: Option<serde_json::Value>,
+    },
     /// Canonical Host result for a logical SubAgent operation in this Run.
     SubAgentReply {
         id: String,
@@ -969,6 +977,8 @@ pub enum ChildFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cursor: Option<String>,
     },
+    /// The caller and tree scope come from the current Host-owned Run.
+    PeerTargetsRequest { id: String },
     /// The Worker supplies logical arguments and transcript identity.
     /// Caller identity is bound to the active Host drive, not this frame.
     SubAgentRequest {
@@ -1281,6 +1291,7 @@ mod tests {
                 activation_run_id: None,
                 execution_epoch: 0,
                 forwarded_idle_drafts: false,
+                session_peer_discovery: false,
                 initial_session_messages: Vec::new(),
                 secrets: Default::default(),
             }),
@@ -1396,6 +1407,7 @@ mod tests {
             activation_run_id: None,
             execution_epoch: 0,
             forwarded_idle_drafts: false,
+            session_peer_discovery: false,
             initial_session_messages: Vec::new(),
             secrets: Default::default(),
         });
@@ -1427,6 +1439,7 @@ mod tests {
             activation_run_id: None,
             execution_epoch: 0,
             forwarded_idle_drafts: false,
+            session_peer_discovery: false,
             initial_session_messages: Vec::new(),
             secrets: RunSecrets {
                 codex_provider_token: Some(secret),
@@ -1460,6 +1473,7 @@ mod tests {
             activation_run_id: None,
             execution_epoch: 0,
             forwarded_idle_drafts: false,
+            session_peer_discovery: false,
             initial_session_messages: Vec::new(),
             secrets: Default::default(),
         });
@@ -1547,6 +1561,7 @@ mod tests {
             activation_run_id: None,
             execution_epoch: 0,
             forwarded_idle_drafts: false,
+            session_peer_discovery: false,
             initial_session_messages: Vec::new(),
             secrets: Default::default(),
         });
@@ -1581,6 +1596,7 @@ mod tests {
             activation_run_id: Some("activation-1".into()),
             execution_epoch: 4,
             forwarded_idle_drafts: false,
+            session_peer_discovery: false,
             initial_session_messages: Vec::new(),
             secrets: Default::default(),
         };

@@ -70,6 +70,14 @@ surfaces. Ultra Root authority includes this orchestration capability. The
 existing `SubAgent.send_message` compatibility facade keeps its direct-child
 authorization and uses the same delivery plane.
 
+Scoped remote Bamboo Runtime Workers can expose `session_message list_targets`
+for an ordinary Child activation. Add `session_message` to the placement's
+`required_tools` and the broker policy's advertised Worker tools. Allow
+`peer_targets_request` from the Worker to its Host and `peer_targets_reply` on
+the reverse route. The Host resolves the live logical tree under the current
+Actor lease. Workers receive the same bounded member metadata as a local
+listing. Send, reply, and steer require a runtime that owns peer delivery.
+
 SDK callers enable the delivery plane with
 `AgentBuilder::session_delivery(router)` and
 `with_defaults_for_data_dir(data_dir)`. The default tool set then includes
