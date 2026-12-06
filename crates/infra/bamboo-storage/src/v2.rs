@@ -1306,6 +1306,14 @@ pub struct SessionIndexEntry {
 }
 
 impl SessionIndexEntry {
+    fn direct_parent(&self) -> Option<&str> {
+        if self.kind == SessionKind::Child {
+            self.parent_session_id.as_deref()
+        } else {
+            None
+        }
+    }
+
     fn recovery_status(&self) -> Option<&'static str> {
         self.last_run_status
             .as_deref()
@@ -1478,6 +1486,33 @@ impl ActiveRunStatusIndex {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct DirectChildrenIndex {
+    by_parent: HashMap<String, BTreeSet<String>>,
+}
+
+impl DirectChildrenIndex {
+    fn replace(&mut self, child: &str, previous_parent: Option<&str>, next_parent: Option<&str>) {
+        if previous_parent == next_parent {
+            return;
+        }
+        if let Some(parent) = previous_parent {
+            if let Some(children) = self.by_parent.get_mut(parent) {
+                children.remove(child);
+                if children.is_empty() {
+                    self.by_parent.remove(parent);
+                }
+            }
+        }
+        if let Some(parent) = next_parent {
+            self.by_parent
+                .entry(parent.to_owned())
+                .or_default()
+                .insert(child.to_owned());
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionsIndex {
     pub version: u32,
@@ -1492,6 +1527,8 @@ pub struct SessionsIndex {
     project_activity: ProjectActivityIndex,
     #[serde(skip)]
     active_runs: ActiveRunStatusIndex,
+    #[serde(skip)]
+    direct_children: DirectChildrenIndex,
     /// Durable crash-resume marker for an old/corrupt index rebuild. It lets a
     /// second constructor join an in-progress rebuild without clearing entries
     /// already recovered (or concurrently published by live session saves).
@@ -1509,6 +1546,7 @@ impl SessionsIndex {
             project_categories: ProjectCategoryCounts::default(),
             project_activity: ProjectActivityIndex::default(),
             active_runs: ActiveRunStatusIndex::default(),
+            direct_children: DirectChildrenIndex::default(),
             rebuild_in_progress: false,
         }
     }
@@ -1530,6 +1568,7 @@ impl SessionsIndex {
         let mut categories = ProjectCategoryCounts::default();
         let mut activity = ProjectActivityIndex::default();
         let mut active_runs = ActiveRunStatusIndex::default();
+        let mut direct_children = DirectChildrenIndex::default();
         for (id, entry) in &self.sessions {
             if let Some((project, category)) = entry.root_project_category() {
                 categories.increment(project, category);
@@ -1538,10 +1577,12 @@ impl SessionsIndex {
                 activity.increment(project, timestamp);
             }
             active_runs.replace(id, None, entry.recovery_status());
+            direct_children.replace(id, None, entry.direct_parent());
         }
         self.project_categories = categories;
         self.project_activity = activity;
         self.active_runs = active_runs;
+        self.direct_children = direct_children;
     }
 
     fn replace_cached_snapshot(&mut self, mut snapshot: Self) {
@@ -10921,12 +10962,12 @@ impl Storage for SessionStoreV2 {
     ) -> io::Result<Vec<(String, Option<String>)>> {
         let index = self.index.read().await;
         Ok(index
-            .sessions
-            .values()
-            .filter(|entry| {
-                entry.kind == SessionKind::Child
-                    && entry.parent_session_id.as_deref() == Some(parent_session_id)
-            })
+            .direct_children
+            .by_parent
+            .get(parent_session_id)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| index.sessions.get(id))
             .map(|entry| (entry.id.clone(), entry.last_run_status.clone()))
             .collect())
     }
@@ -10945,9 +10986,7 @@ impl Storage for SessionStoreV2 {
                         .sessions
                         .get(id)
                         .filter(|entry| {
-                            entry.id == *id
-                                && entry.kind == SessionKind::Child
-                                && entry.parent_session_id.as_deref() == Some(parent_session_id)
+                            entry.id == *id && entry.direct_parent() == Some(parent_session_id)
                         })
                         .map(|entry| {
                             (
@@ -14148,7 +14187,9 @@ mod tests {
         let reader = SessionStoreV2::new(home.path().to_path_buf()).await?;
         let direct = Session::new_child_of("count-direct", &root, "test-model", "direct");
         let idle = Session::new_child_of("count-idle", &root, "test-model", "idle");
-        let grandchild = Session::new_child_of("count-grandchild", &direct, "test-model", "nested");
+        let mut grandchild =
+            Session::new_child_of("count-grandchild", &direct, "test-model", "nested");
+        grandchild.set_last_run_status("running");
         let other_root = Session::new("other-count-root", "test-model");
         let other = Session::new_child_of("other-count-child", &other_root, "test-model", "other");
         let running = HashSet::from([
@@ -14177,6 +14218,16 @@ mod tests {
             reader.session_child_counts(&other_root.id, &running).await,
             (1, 1)
         );
+        let mut children = reader.list_child_run_statuses(&root.id).await?;
+        children.sort_unstable();
+        assert_eq!(
+            children,
+            vec![(direct.id.clone(), None), (idle.id.clone(), None)]
+        );
+        assert_eq!(
+            reader.list_child_run_statuses(&direct.id).await?,
+            vec![(grandchild.id.clone(), Some("running".into()))]
+        );
 
         assert!(writer.delete_session(&grandchild.id).await?);
         assert_eq!(
@@ -14187,6 +14238,7 @@ mod tests {
             reader.session_child_counts(&direct.id, &running).await,
             (0, 0)
         );
+        assert!(reader.list_child_run_statuses(&direct.id).await?.is_empty());
         Ok(())
     }
 
