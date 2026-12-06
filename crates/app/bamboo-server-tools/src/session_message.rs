@@ -72,6 +72,64 @@ impl SessionMessageTool {
     }
 }
 
+/// The read-only Session message surface of a scoped remote Worker Run.
+pub struct SessionPeerDiscoveryTool {
+    host: bamboo_subagent::executor::HostBridge,
+    session_id: String,
+}
+
+impl SessionPeerDiscoveryTool {
+    pub fn new(host: bamboo_subagent::executor::HostBridge, session_id: String) -> Self {
+        Self { host, session_id }
+    }
+}
+
+#[async_trait]
+impl Tool for SessionPeerDiscoveryTool {
+    fn name(&self) -> &str {
+        "session_message"
+    }
+
+    fn description(&self) -> &str {
+        "List authorized logical Session peers in the current task tree. The listing contains their logical IDs and bounded status metadata."
+    }
+
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": { "action": { "type": "string", "enum": ["list_targets"] } },
+            "required": ["action"]
+        })
+    }
+
+    fn classify(&self, _args: &Value) -> ToolClass {
+        ToolClass::READONLY_PARALLEL
+    }
+
+    async fn invoke(&self, args: Value, ctx: ToolCtx) -> Result<ToolOutcome, ToolError> {
+        if ctx.session_id() != Some(self.session_id.as_str()) {
+            return Err(ToolError::Execution(
+                "session_message requires the active Worker Session".into(),
+            ));
+        }
+        if args != json!({"action":"list_targets"}) {
+            return Err(ToolError::InvalidArguments(
+                "expected session_message list_targets".into(),
+            ));
+        }
+        let peers = self
+            .host
+            .list_peer_targets()
+            .await
+            .map_err(ToolError::Execution)?;
+        Ok(ToolOutcome::Completed(ToolResult::text(
+            true,
+            peers.to_string(),
+        )))
+    }
+}
+
 #[async_trait]
 impl Tool for SessionMessageTool {
     fn name(&self) -> &str {
@@ -680,6 +738,37 @@ mod tests {
             panic!("peer messaging returns an asynchronous admission receipt")
         };
         serde_json::from_str(&result.result).unwrap()
+    }
+
+    #[tokio::test]
+    async fn remote_peer_listing_uses_the_run_bridge_with_read_only_arguments() {
+        use bamboo_subagent::executor::{HostBridge, HostRequestKind};
+
+        let (bridge, mut requests) = HostBridge::channel();
+        let tool = SessionPeerDiscoveryTool::new(bridge, "worker".into());
+        let mut context = ToolCtx::none("peer-list");
+        context.session_id = Some(Arc::from("worker"));
+        let list = json!({"action":"list_targets"});
+        assert!(matches!(
+            tool.invoke(list.clone(), ToolCtx::none("unbound")).await,
+            Err(ToolError::Execution(_))
+        ));
+        assert!(matches!(
+            tool.invoke(json!({"action":"send"}), context.clone()).await,
+            Err(ToolError::InvalidArguments(_))
+        ));
+        assert!(matches!(
+            requests.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        let listing = json!({"targets":[{"session_id":"root"}],"truncated":false});
+        let (outcome, ()) = tokio::join!(tool.invoke(list, context), async {
+            let request = requests.recv().await.unwrap();
+            assert_eq!(request.kind, HostRequestKind::PeerTargets);
+            assert!(request.body.is_null());
+            request.reply.send(json!({"listing":listing})).unwrap();
+        });
+        assert_eq!(result_json(outcome.unwrap()), listing);
     }
 
     #[tokio::test]

@@ -173,7 +173,8 @@ async fn response(body: web::Json<Value>, p: web::Data<Probe>) -> HttpResponse {
                 });
         }
         if p.nested_draft.load(Ordering::SeqCst) {
-            if let Some(result) = body["messages"].as_array().unwrap().iter().find(|message| {
+            let messages = body["messages"].as_array().unwrap();
+            if let Some(result) = messages.iter().find(|message| {
                 message["role"] == "tool" && message["tool_call_id"] == "worker-idle-draft"
             }) {
                 let content = result["content"].as_str().unwrap();
@@ -183,25 +184,31 @@ async fn response(body: web::Json<Value>, p: web::Data<Probe>) -> HttpResponse {
                 assert_eq!(created["status"], "created");
                 *p.nested_draft_id.lock().unwrap() =
                     Some(created["child_session_id"].as_str().unwrap().to_owned());
-                return HttpResponse::Ok()
-                    .content_type("text/event-stream")
-                    .streaming(async_stream::stream! {
-                        while p.nested_draft.load(Ordering::SeqCst) {
-                            yield Ok::<_, std::io::Error>(web::Bytes::from_static(b": held\n\n"));
-                            tokio::time::sleep(Duration::from_millis(20)).await;
-                        }
-                    });
-            } else if let Some(probe) =
-                body["messages"].as_array().unwrap().iter().find(|message| {
+                if let Some(probe) = messages.iter().find(|message| {
                     message["role"] == "tool" && message["tool_call_id"] == "worker-peer-list"
-                })
-            {
+                }) {
+                    *p.peer_probe_result.lock().unwrap() =
+                        probe["content"].as_str().map(str::to_owned);
+                    return HttpResponse::Ok()
+                        .content_type("text/event-stream")
+                        .streaming(async_stream::stream! {
+                            while p.nested_draft.load(Ordering::SeqCst) {
+                                yield Ok::<_, std::io::Error>(web::Bytes::from_static(b": held\n\n"));
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                            }
+                        });
+                }
+                (
+                    json!({"tool_calls":[{"index":0,"id":"worker-peer-list","type":"function",
+                        "function":{"name":"session_message","arguments":"{\"action\":\"list_targets\"}"}}]}),
+                    "tool_calls",
+                )
+            } else {
                 assert!(body["tools"]
                     .as_array()
                     .unwrap()
                     .iter()
                     .any(|tool| { tool["function"]["name"] == "SubAgent" }));
-                *p.peer_probe_result.lock().unwrap() = probe["content"].as_str().map(str::to_owned);
                 let args = json!({
                     "action":"create", "title":"Forwarded idle draft",
                     "responsibility":"Keep this draft idle",
@@ -210,12 +217,6 @@ async fn response(body: web::Json<Value>, p: web::Data<Probe>) -> HttpResponse {
                 (
                     json!({"tool_calls":[{"index":0,"id":"worker-idle-draft","type":"function",
                         "function":{"name":"SubAgent","arguments":args.to_string()}}]}),
-                    "tool_calls",
-                )
-            } else {
-                (
-                    json!({"tool_calls":[{"index":0,"id":"worker-peer-list","type":"function",
-                        "function":{"name":"session_message","arguments":"{\"action\":\"list_targets\"}"}}]}),
                     "tool_calls",
                 )
             }
@@ -1126,9 +1127,14 @@ async fn fixture(forwarded_idle_draft: bool) {
         InboxKind::ApprovalRequest,
     ];
     if forwarded_idle_draft {
-        host_kinds.push(InboxKind::SubAgentReply);
-        worker_kinds.push(InboxKind::SubAgentRequest);
+        host_kinds.extend([InboxKind::SubAgentReply, InboxKind::PeerTargetsReply]);
+        worker_kinds.extend([InboxKind::SubAgentRequest, InboxKind::PeerTargetsRequest]);
     }
+    let worker_tools = if forwarded_idle_draft {
+        vec!["session_message"]
+    } else {
+        Vec::new()
+    };
     let policy = json!({"peers":[{"credential":HOST,"mailbox":"remote-parent","role":"host","host":"host-node","expires_at":expiry,
         "destinations":[{"mailbox":"remote-worker","kinds":host_kinds}],"cancel":["remote-worker"],"presence":["worker"]},
         {"credential":WORKER,"mailbox":"remote-worker","role":"worker","host":"worker-node","expires_at":expiry,
@@ -1136,7 +1142,7 @@ async fn fixture(forwarded_idle_draft: bool) {
         "max_slots":1,
         "host_capabilities":{"placement_class":"remote","project_ids":[],"allow_unscoped_project":true,
             "trust_zone":"trusted","workspace_labels":["clean-git"],"executors":["bamboo-runtime"],
-            "tools":[],"network_zones":["internal"],"network_isolation":true}},
+            "tools":worker_tools,"network_zones":["internal"],"network_isolation":true}},
         {"credential":OBSERVER,"mailbox":"remote-observer","role":"observer","host":"observer-node","expires_at":expiry,
         "destinations":[],"presence":["worker"]}]});
     let mut c = command(&data);
@@ -1321,7 +1327,7 @@ async fn fixture(forwarded_idle_draft: bool) {
         "defaults":{"chat":{"provider":"openai","model":"remote-root"},"subagent_models":{"worker":{"provider":"openai","model":"remote-child"}}},
         "subagents":{"runtime":"actor","executor":"bamboo_runtime","max_concurrent":2,"max_admitted_per_root":1,"remote_placements":[{"role":ROLE,"endpoint":url,
             "token_env":"BAMBOO_REMOTE_HOST_TOKEN","ca_cert_file":cert,"broker_peer":{"parent_mailbox":"remote-parent","parent_role":"host","worker_mailbox":"remote-worker","worker_role":"worker"},
-            "placement_requirements":{"trust_zone":"trusted","workspace_label":"clean-git","network_zone":"internal","require_network_isolation":true}}]}});
+            "placement_requirements":{"trust_zone":"trusted","workspace_label":"clean-git","network_zone":"internal","require_network_isolation":true,"required_tools":worker_tools}}]}});
     // Initialize provider/defaults once; restarts update only the selected route.
     {
         let mut candidate =
@@ -1344,33 +1350,51 @@ async fn fixture(forwarded_idle_draft: bool) {
         p.nested_draft.store(true, Ordering::SeqCst);
         submit_turn(&client, &base, &p, 0, 0).await;
         assert_forwarded_idle_draft(&data, &p).await;
+        let result = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Some(result) = p.peer_probe_result.lock().unwrap().take() {
+                    break result;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
         p.nested_draft.store(false, Ordering::SeqCst);
         h.stop();
         resident.stop();
         handle.stop(false).await;
         drop(_broker);
         std::fs::remove_dir_all(&data).unwrap();
-        let result = p
-            .peer_probe_result
-            .lock()
-            .unwrap()
-            .take()
-            .expect("remote Worker must report a result for session_message list_targets");
+        let result =
+            result.expect("remote Worker must report a result for session_message list_targets");
         let targets = serde_json::from_str::<Value>(&result).unwrap_or_else(|error| {
             panic!(
                 "remote Worker did not return logical peer targets: {error}; {}",
                 diagnostic_text(&result)
             )
         });
-        assert!(
-            targets["targets"].as_array().is_some_and(|targets| {
-                targets
-                    .iter()
-                    .any(|target| target["session_id"] == "remote-root")
-            }),
-            "remote Worker could not discover its canonical Root: {}",
-            diagnostic_text(&result)
+        let target_ids: std::collections::BTreeSet<_> = targets["targets"]
+            .as_array()
+            .expect("canonical peer listing contains targets")
+            .iter()
+            .map(|target| target["session_id"].as_str().unwrap())
+            .collect();
+        let draft = p.nested_draft_id.lock().unwrap();
+        assert_eq!(
+            target_ids,
+            std::collections::BTreeSet::from(["remote-root", draft.as_deref().unwrap(),])
         );
+        assert_eq!(targets["truncated"], false);
+        for private in [
+            HOST,
+            WORKER,
+            OBSERVER,
+            url.as_str(),
+            "remote-parent",
+            "remote-worker",
+        ] {
+            assert!(!result.contains(private));
+        }
         return;
     }
     let mut child_id = String::new();

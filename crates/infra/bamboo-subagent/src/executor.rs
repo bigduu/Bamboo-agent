@@ -30,6 +30,8 @@ pub enum HostRequestKind {
     Approval,
     /// Read the active logical Child's owned tree from its canonical Host.
     OwnedTree,
+    /// Read the active remote Child's same-tree peers from its canonical Host.
+    PeerTargets,
     /// Invoke the canonical Host's logical SubAgent tool for this active Run.
     SubAgent,
 }
@@ -114,6 +116,34 @@ impl HostBridge {
             return Err("owned tree observation exceeds its limit".into());
         }
         Ok(page.clone())
+    }
+
+    /// Request a bounded canonical listing using only the current Run's identity.
+    pub async fn list_peer_targets(&self) -> Result<serde_json::Value, String> {
+        const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
+        let _permit = tokio::time::timeout(TIMEOUT, self.tree_permits.acquire())
+            .await
+            .map_err(|_| "peer listing timed out")?
+            .map_err(|_| "peer listing unavailable")?;
+        if self.tree_calls.fetch_add(1, Ordering::AcqRel) >= 16 {
+            return Err("tree inspection request limit reached".into());
+        }
+        let reply = tokio::time::timeout(
+            TIMEOUT,
+            self.call(HostRequestKind::PeerTargets, serde_json::Value::Null),
+        )
+        .await
+        .map_err(|_| "peer listing timed out")??;
+        let listing = reply
+            .get("listing")
+            .filter(|listing| !listing.is_null())
+            .ok_or_else(|| "canonical peer listing unavailable".to_owned())?;
+        if serde_json::to_vec(listing).map_or(true, |bytes| {
+            bytes.len() > bamboo_domain::MAX_SESSION_PEER_TARGET_RESULT_BYTES
+        }) {
+            return Err("peer listing exceeds its limit".into());
+        }
+        Ok(listing.clone())
     }
 
     /// Route a nested Child's logical operation to its canonical Host. The
@@ -783,6 +813,7 @@ mod tests {
                     activation_run_id: None,
                     execution_epoch: 0,
                     forwarded_idle_drafts: false,
+                    session_peer_discovery: false,
                     initial_session_messages: Vec::new(),
                     secrets: Default::default(),
                 },
@@ -820,6 +851,7 @@ mod tests {
                     activation_run_id: None,
                     execution_epoch: 0,
                     forwarded_idle_drafts: false,
+                    session_peer_discovery: false,
                     initial_session_messages: Vec::new(),
                     secrets: Default::default(),
                 },
