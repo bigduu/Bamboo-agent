@@ -19,7 +19,10 @@ with a test-name filter, for example
 | --- | --- | --- |
 | agent-tests-1 | `actor_recovery` | Child owner replacement, Root writer, Root inbox |
 | agent-tests-2 | `actor_dispatch` | Compact facade, named profiles, remote broker activation |
-| agent-tests-3 | `local_actor` | Zero-tool Actor, native tool ceiling, Supervisor inspection |
+| agent-tests-2 | `local_actor` | Zero-tool Actor, native tool ceiling, Supervisor inspection |
+
+The `agent-tests-3` shard runs the native Linux Shell probe when selected by
+the PR's changes or an exact-`dev` seed dispatch.
 
 Each case uses its own data and provider. Real lease waits overlap with
 independent cases in the same harness. The recovery and dispatch fixtures

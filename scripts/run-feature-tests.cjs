@@ -434,7 +434,7 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // V2 cleanup coverage also protects the Actor lineage. Additive cases are unchanged.
 // Ticket fixtures use the local full-suite runner scratch directory.
 // Agent shard zero owns the default and additive Ticket fixture selections.
-const FEATURE_SOURCE_SHA256 = "50ecb155f2c4bb01baadaac3a205c405e4997040a1589d2a955bcb45746abe95";
+const FEATURE_SOURCE_SHA256 = "9c6d15094a75b102f1944d53bd2890682a1c92f98a7be446e6a9bbf38b783d55";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
@@ -485,10 +485,10 @@ const AGENT_INTEGRATION_OVERRIDES = new Map([
   ["ticket_runtime_publication", 0],
   ["ticket_runtime", 0],
   ["ticket_runtime_files", 0],
-  // Keep each consolidated Actor harness on the original shard for its cases.
   ["actor_recovery", 1],
   ["actor_dispatch", 2],
-  ["local_actor", 3],
+  // Run local Actor coverage alongside the shard that owns native Shell verification.
+  ["local_actor", 2],
 ]);
 function packageShard(name) {
   if (name === "bamboo-agent") return "agent";
