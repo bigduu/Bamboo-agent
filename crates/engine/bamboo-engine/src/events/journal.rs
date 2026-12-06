@@ -91,15 +91,14 @@ fn recover_max_seq(dir: &Path) -> io::Result<u64> {
     recover_last_complete_event_seq(path)
 }
 
-fn last_complete_line_end(path: &Path) -> io::Result<u64> {
+/// Find the byte boundary after the last complete JSONL record.
+pub(crate) fn last_complete_line_end(file: &mut File, len: u64) -> io::Result<u64> {
     const TAIL_CHUNK: usize = 8 * 1024;
 
-    let mut file = File::open(path)?;
-    let len = file.metadata()?.len();
     if len == 0 {
         return Ok(0);
     }
-    file.seek(SeekFrom::End(-1))?;
+    file.seek(SeekFrom::Start(len - 1))?;
     let mut last = [0u8; 1];
     file.read_exact(&mut last)?;
     if last[0] == b'\n' {
@@ -123,11 +122,12 @@ fn last_complete_line_end(path: &Path) -> io::Result<u64> {
 fn recover_last_complete_event_seq(path: &Path) -> io::Result<u64> {
     const INITIAL_TAIL_WINDOW: u64 = 8 * 1024;
 
-    let complete_end = last_complete_line_end(path)?;
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    let complete_end = last_complete_line_end(&mut file, len)?;
     if complete_end == 0 {
         return Ok(0);
     }
-    let mut file = File::open(path)?;
     let mut window = INITIAL_TAIL_WINDOW.min(complete_end);
     loop {
         let start = complete_end - window;
@@ -200,8 +200,10 @@ impl EventJournal {
         let mut current = None;
         let mut bytes_written = 0;
         if let Some((_, path)) = files.last() {
-            let file_len = std::fs::metadata(path)?.len();
-            let complete_len = last_complete_line_end(path)?;
+            let mut reader = File::open(path)?;
+            let file_len = reader.metadata()?.len();
+            let complete_len = last_complete_line_end(&mut reader, file_len)?;
+            drop(reader);
             if complete_len != file_len {
                 let file = OpenOptions::new().write(true).open(path)?;
                 file.set_len(complete_len)?;
