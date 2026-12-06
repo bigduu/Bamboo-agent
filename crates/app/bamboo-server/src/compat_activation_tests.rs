@@ -322,6 +322,7 @@ async fn compat_activation_native_shared_idempotency_cancel_and_retained_prefix(
         .is_cancelled());
     provider.release.notify_one();
     assert!(matches!(done(&state, id).await, AgentStatus::Cancelled));
+    wait_for_output_finalization(&state, id).await;
     let (status, visible) = output(&state, id, run, selected["session_created_at"].as_str()).await;
     assert_eq!(status, StatusCode::OK, "{visible}");
     assert_eq!(visible["runner_status"], "cancelled");
@@ -331,8 +332,7 @@ async fn compat_activation_native_shared_idempotency_cancel_and_retained_prefix(
     assert!(!visible.to_string().contains("PRIVATE_REASONING_NOT_OUTPUT"));
     assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
     assert_eq!(state.session_inbox.inspect(id).await.unwrap().pending, 1);
-    // The only cached operation is the original Native execute. A cached202
-    // does not retain its finite output or create a fresh run after eviction.
+    // The cached activation and retained output both identify the original run.
     state.agent_runners.write().await.remove(id);
     let (status, retry, _) = request_headers(
         &state,
@@ -344,10 +344,8 @@ async fn compat_activation_native_shared_idempotency_cancel_and_retained_prefix(
     assert_eq!(status, StatusCode::ACCEPTED);
     assert_eq!(retry, receipt);
     assert_eq!(
-        output(&state, id, run, selected["session_created_at"].as_str())
-            .await
-            .0,
-        StatusCode::GONE
+        output(&state, id, run, selected["session_created_at"].as_str()).await,
+        (StatusCode::OK, visible)
     );
     assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
 }
@@ -374,7 +372,7 @@ async fn compat_activation_real_coordinator_wins_receipt_race_without_adoption_o
     provider.release.notify_one();
     assert!(matches!(done(&state, id).await, AgentStatus::Completed));
     let birth = first["session_created_at"].as_str().unwrap();
-    committed_output(&state, id, old_run, birth).await;
+    let retained = committed_output(&state, id, old_run, birth).await;
     // Actual default ChildCompletionCoordinator remains installed. Chat may
     // wake and admit its new input before any explicit compatibility request.
     let automatic = chat(&state, id, "COORDINATOR_OWNS_THIS_INPUT").await;
@@ -405,8 +403,8 @@ async fn compat_activation_real_coordinator_wins_receipt_race_without_adoption_o
         StatusCode::GONE
     );
     assert_eq!(
-        output(&state, id, old_run, Some(birth)).await.0,
-        StatusCode::GONE
+        output(&state, id, old_run, Some(birth)).await,
+        (StatusCode::OK, retained)
     );
     let (status, cached, _) = request_headers(
         &state,

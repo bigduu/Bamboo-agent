@@ -367,9 +367,11 @@ impl SessionExecutionReservation {
 
     /// Opt only a selected, actual Root execution into finite visible output
     /// replay. No public request data can supply its writer or runner identity.
-    pub async fn retain_selected_run_output(&self) -> std::io::Result<bool> {
+    pub async fn retain_selected_run_output(
+        &self,
+    ) -> std::io::Result<Option<Arc<super::visible_messages::VisibleMessageStream>>> {
         if !self.selected_input {
-            return Ok(false);
+            return Ok(None);
         }
         let owner = self
             .root_actor_writer()
@@ -396,7 +398,7 @@ impl SessionExecutionReservation {
         runner
             .visible_messages
             .retain_selected_output(&owner, receipt)?;
-        Ok(true)
+        Ok(Some(Arc::clone(&runner.visible_messages)))
     }
 
     pub fn root_actor_writer(&self) -> Option<bamboo_domain::RootActorRuntimeWrite> {

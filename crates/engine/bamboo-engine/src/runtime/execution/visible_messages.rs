@@ -8,12 +8,14 @@
 use std::sync::{Mutex, MutexGuard};
 
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+use super::runner_state::AgentStatus;
+
 /// One visible assistant message retained until durable history is confirmed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VisibleAssistantMessage {
     pub id: String,
     pub content: String,
@@ -25,7 +27,7 @@ pub struct VisibleAssistantMessage {
 }
 
 /// Atomic point-in-time replay for a message-only subscriber.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VisibleMessageSnapshot {
     pub version: u64,
     pub messages: Vec<VisibleAssistantMessage>,
@@ -35,19 +37,31 @@ pub struct VisibleMessageSnapshot {
 
 /// Host-captured identity for one receipt-bound execution's visible output.
 /// This is read data, never an execution capability or a transcript proof.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SelectedRunOutputIdentity {
     pub session_id: String,
     pub run_id: String,
     pub session_created_at: DateTime<Utc>,
-    pub receipt: bamboo_domain::SessionInboxReceipt,
+    pub conversation_ledger_sha256: Option<String>,
+    pub message_id: bamboo_domain::SessionMessageId,
+    pub ingress_seq: u64,
 }
 
-/// A replacement snapshot of visible text, not a full event/completion replay.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectedRunFinalStatus {
+    Completed,
+    Cancelled,
+    Error,
+}
+
+/// A bounded replacement snapshot of one run's visible output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SelectedRunOutputSnapshot {
     pub identity: SelectedRunOutputIdentity,
     pub output: VisibleMessageSnapshot,
+    pub truncated: bool,
+    pub final_status: Option<SelectedRunFinalStatus>,
 }
 
 /// Safe realtime event emitted by [`VisibleMessageStream`].
@@ -87,6 +101,7 @@ struct VisibleMessageReplay {
     terminal: Option<String>,
     history_committed: bool,
     selected_output: Option<SelectedRunOutputIdentity>,
+    selected_final_status: Option<SelectedRunFinalStatus>,
 }
 
 /// Per-run message-only replay and broadcast state.
@@ -208,7 +223,12 @@ impl VisibleMessageStream {
             session_id: owner.fence.actor_id.clone(),
             run_id: owner.fence.run_id.clone(),
             session_created_at: owner.created_at,
-            receipt,
+            conversation_ledger_sha256: owner
+                .conversation_generation
+                .ledger_sha256()
+                .map_err(std::io::Error::other)?,
+            message_id: receipt.id,
+            ingress_seq: receipt.generation,
         };
         let mut state = self.lock();
         if let Some(current) = &state.selected_output {
@@ -220,7 +240,7 @@ impl VisibleMessageStream {
                 ))
             };
         }
-        if state.version != 0 || identity.receipt.generation == 0 {
+        if state.version != 0 || identity.ingress_seq == 0 {
             return Err(std::io::Error::other(
                 "Selected output must bind before publication",
             ));
@@ -229,25 +249,59 @@ impl VisibleMessageStream {
         Ok(())
     }
 
-    /// Read the same visible-message buffer atomically, including text already
-    /// acknowledged by history. Ordinary WS snapshots still hide that prefix.
-    /// Only the owning runner's lifetime retains these bytes; no new store/TTL.
+    /// Capture up to 64 KiB of visible text and 64 messages for exact readback.
+    /// Committed text is included, while ordinary WS snapshots hide that prefix.
     pub fn selected_output_snapshot(&self) -> Option<SelectedRunOutputSnapshot> {
         let state = self.lock();
+        let identity = state.selected_output.clone()?;
+        let mut messages = Vec::new();
+        let mut remaining_bytes = 64 * 1024;
+        let mut truncated = false;
+        for message in state.messages.iter().filter(|m| !m.content.is_empty()) {
+            let content_end = message
+                .content
+                .floor_char_boundary(message.content.len().min(remaining_bytes));
+            if content_end == 0 || messages.len() == 64 {
+                truncated = true;
+                break;
+            }
+            remaining_bytes -= content_end;
+            messages.push(VisibleAssistantMessage {
+                id: message.id.clone(),
+                content: message.content[..content_end].to_owned(),
+                created_at: message.created_at,
+                round_count: message.round_count,
+                committed: message.committed,
+            });
+            if content_end < message.content.len() {
+                truncated = true;
+                break;
+            }
+        }
         Some(SelectedRunOutputSnapshot {
-            identity: state.selected_output.clone()?,
+            identity,
             output: VisibleMessageSnapshot {
                 version: state.version,
-                messages: state
-                    .messages
-                    .iter()
-                    .filter(|m| !m.content.is_empty())
-                    .cloned()
-                    .collect(),
+                messages,
                 terminal: state.terminal.clone(),
                 history_committed: state.history_committed,
             },
+            truncated,
+            final_status: state.selected_final_status,
         })
+    }
+
+    pub(super) fn finalize_selected_output(&self, status: &AgentStatus) {
+        let mut state = self.lock();
+        if state.selected_output.is_none() {
+            return;
+        }
+        state.selected_final_status = match status {
+            AgentStatus::Completed => Some(SelectedRunFinalStatus::Completed),
+            AgentStatus::Cancelled => Some(SelectedRunFinalStatus::Cancelled),
+            AgentStatus::Error(_) => Some(SelectedRunFinalStatus::Error),
+            AgentStatus::Pending | AgentStatus::Running => None,
+        };
     }
 
     pub fn begin_round(&self, round_count: u32) {
@@ -565,7 +619,8 @@ mod tests {
         assert_eq!(replay.identity.session_id, owner.fence.actor_id);
         assert_eq!(replay.identity.run_id, owner.fence.run_id);
         assert_eq!(replay.identity.session_created_at, owner.created_at);
-        assert_eq!(replay.identity.receipt, selected_receipt());
+        assert_eq!(replay.identity.message_id, selected_receipt().id);
+        assert_eq!(replay.identity.ingress_seq, selected_receipt().generation);
         assert_eq!(
             serde_json::to_value(&replay.output.messages).unwrap(),
             serde_json::to_value(&before.output.messages).unwrap()
@@ -610,6 +665,38 @@ mod tests {
             .retain_selected_output(&owner, selected_receipt())
             .is_err());
         assert!(late.selected_output_snapshot().is_none());
+    }
+
+    #[test]
+    fn run_output_checkpoint_bounds_preserve_utf8_and_leave_ws_replay_intact() {
+        let stream = VisibleMessageStream::new();
+        stream
+            .retain_selected_output(&selected_owner(), selected_receipt())
+            .unwrap();
+        let prefix = "X".repeat(64 * 1024 - 2);
+        let full_text = format!("{prefix}界tail");
+        stream.append(full_text.clone());
+        let snapshot = stream.selected_output_snapshot().unwrap();
+        assert!(snapshot.truncated);
+        assert_eq!(snapshot.output.messages[0].content, prefix);
+        assert_eq!(
+            stream.subscribe_with_snapshot().1.messages[0].content,
+            full_text
+        );
+
+        let stream = VisibleMessageStream::new();
+        stream
+            .retain_selected_output(&selected_owner(), selected_receipt())
+            .unwrap();
+        for index in 0..65 {
+            stream.start(index.to_string(), Utc::now());
+            stream.append("visible".into());
+        }
+        let snapshot = stream.selected_output_snapshot().unwrap();
+        assert!(snapshot.truncated);
+        assert_eq!(snapshot.output.messages.len(), 64);
+        assert_eq!(snapshot.output.messages.last().unwrap().id, "63");
+        assert_eq!(stream.subscribe_with_snapshot().1.messages.len(), 65);
     }
 
     #[test]

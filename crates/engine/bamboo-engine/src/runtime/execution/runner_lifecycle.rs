@@ -244,6 +244,9 @@ pub(super) async fn finalize_runner_exact_with_usage(
     }
     runner.status = status_from_execution_result(result);
     runner.completed_at = Some(Utc::now());
+    runner
+        .visible_messages
+        .finalize_selected_output(&runner.status);
     runner.execution_finalized.cancel();
     true
 }

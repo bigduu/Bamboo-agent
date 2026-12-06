@@ -220,7 +220,7 @@ async fn responses_activation_real_skills_eof_then_action_uses_server_owned_prov
 }
 
 #[actix_web::test]
-async fn responses_activation_four_entry_idempotency_cancel_prefix_410_and_proxy_cannot_replay() {
+async fn responses_activation_four_entry_idempotency_retains_cancel_prefix_after_eviction() {
     use bamboo_engine::external_agents::actor_adapter::CodexRunTokenAuthority as _;
     let _proof = HTTP_PROOF.lock().await;
     let home = tempfile::tempdir().unwrap();
@@ -295,6 +295,7 @@ async fn responses_activation_four_entry_idempotency_cancel_prefix_410_and_proxy
     assert_eq!(status, StatusCode::OK, "{stopped}");
     provider.release.notify_one();
     assert!(matches!(done(&state, id).await, AgentStatus::Cancelled));
+    wait_for_output_finalization(&state, id).await;
     let (status, cancelled) =
         output(&state, id, run, selected["session_created_at"].as_str()).await;
     assert_eq!(status, StatusCode::OK, "{cancelled}");
@@ -312,10 +313,8 @@ async fn responses_activation_four_entry_idempotency_cancel_prefix_410_and_proxy
     assert_eq!(status, StatusCode::ACCEPTED);
     assert_eq!(replay, receipt);
     assert_eq!(
-        output(&state, id, run, selected["session_created_at"].as_str())
-            .await
-            .0,
-        StatusCode::GONE
+        output(&state, id, run, selected["session_created_at"].as_str()).await,
+        (StatusCode::OK, cancelled)
     );
     assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
 }
@@ -342,7 +341,7 @@ async fn responses_activation_real_coordinator_409_background_410_and_stale_canc
     provider.release.notify_one();
     assert!(matches!(done(&state, id).await, AgentStatus::Completed));
     let birth = first["session_created_at"].as_str().unwrap();
-    committed_output(&state, id, old, birth).await;
+    let retained = committed_output(&state, id, old, birth).await;
     let automatic = chat(&state, id, "RESPONSES_AUTOMATIC_OWNER").await;
     tokio::time::timeout(
         std::time::Duration::from_secs(30),
@@ -371,8 +370,8 @@ async fn responses_activation_real_coordinator_409_background_410_and_stale_canc
         StatusCode::GONE
     );
     assert_eq!(
-        output(&state, id, old, Some(birth)).await.0,
-        StatusCode::GONE
+        output(&state, id, old, Some(birth)).await,
+        (StatusCode::OK, retained)
     );
     let (status, replay, _) = request_headers(
         &state,

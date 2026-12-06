@@ -27,6 +27,11 @@ impl ConversationGenerationObservation {
         }
         Ok(())
     }
+
+    /// Bounded read evidence for the original ledger captured by this writer.
+    pub fn ledger_sha256(&self) -> Result<Option<String>, ConversationGenerationError> {
+        conversation_ledger_sha256(self.0.as_ref())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -103,16 +108,21 @@ impl Session {
     /// state stays authoritative; a hash alone is not a replacement ledger.
     pub fn conversation_reset_sha256(&self) -> Result<Option<String>, ConversationGenerationError> {
         self.validate_conversation_state()?;
-        let Some(state) = self.conversation_reset.as_ref() else {
-            return Ok(None);
-        };
-        let bytes =
-            serde_json::to_vec(state).map_err(|_| ConversationGenerationError::InvalidState)?;
-        let mut digest = Sha256::new();
-        digest.update(b"bamboo.conversation-reset.ledger.v1\0");
-        digest.update(bytes);
-        Ok(Some(hex::encode(digest.finalize())))
+        conversation_ledger_sha256(self.conversation_reset.as_ref())
     }
+}
+
+fn conversation_ledger_sha256(
+    state: Option<&ConversationResetState>,
+) -> Result<Option<String>, ConversationGenerationError> {
+    let Some(state) = state else {
+        return Ok(None);
+    };
+    let bytes = serde_json::to_vec(state).map_err(|_| ConversationGenerationError::InvalidState)?;
+    let mut digest = Sha256::new();
+    digest.update(b"bamboo.conversation-reset.ledger.v1\0");
+    digest.update(bytes);
+    Ok(Some(hex::encode(digest.finalize())))
 }
 
 #[cfg(test)]
