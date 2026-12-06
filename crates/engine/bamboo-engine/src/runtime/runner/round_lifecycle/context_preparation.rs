@@ -555,6 +555,40 @@ fn observe_compaction(
     Some(attempt)
 }
 
+async fn publish_compaction_pressure(
+    session: &Session,
+    event_tx: Option<&mpsc::Sender<AgentEvent>>,
+    budget: &TokenBudget,
+    estimated_input_tokens: u32,
+    usage_percent: f64,
+) {
+    let (Some(tx), Some(mut pressure)) =
+        (event_tx, budget.context_pressure(estimated_input_tokens))
+    else {
+        return;
+    };
+    pressure.usage_percent = usage_percent;
+    // Report the decision before potentially slow maintenance. Leave the
+    // previous model-call counters intact for the compression estimator.
+    let mut usage = session.token_usage.clone().unwrap_or_default();
+    usage.context_pressure = Some(pressure);
+    let _ = tx.send(AgentEvent::TokenBudgetUpdated { usage }).await;
+}
+
+async fn publish_applied_compaction_usage(session: &Session, tx: &mpsc::Sender<AgentEvent>) {
+    if let Some(usage) = session
+        .token_usage
+        .as_ref()
+        .filter(|usage| usage.context_pressure.is_some())
+    {
+        let _ = tx
+            .send(AgentEvent::TokenBudgetUpdated {
+                usage: usage.clone(),
+            })
+            .await;
+    }
+}
+
 fn context_compression_status(phase_label: &str, status: &str) -> AgentEvent {
     AgentEvent::ContextCompressionStatus {
         phase: phase_label.to_owned(),
@@ -1687,6 +1721,9 @@ async fn maybe_prepare_retrieval_window_context(
             )));
         }
 
+        if let Some(usage) = staged.token_usage.as_mut() {
+            usage.context_pressure = budget.context_pressure(projected_input_tokens);
+        }
         if stage_only {
             // The user-command adapter owns the exact idle Session writer.
             // Publish neither a checkpoint nor an event until it commits.
@@ -1762,6 +1799,7 @@ async fn maybe_prepare_retrieval_window_context(
                     reset_reason,
                 })
                 .await;
+            publish_applied_compaction_usage(session, tx).await;
         }
 
         tracing::info!(
@@ -1985,6 +2023,7 @@ fn set_compaction_usage(
         thinking_tokens: 0,
         cache_read_input_tokens: 0,
         provider_prompt_usage: None,
+        context_pressure: budget.context_pressure(total_tokens),
     });
 }
 
@@ -2300,6 +2339,14 @@ async fn maybe_apply_summary_context_compression_with_budget(
     if !host_auto_requested && !critical_fallback_requested && !manual_requested {
         return Ok(false);
     }
+    publish_compaction_pressure(
+        session,
+        event_tx,
+        budget,
+        preflight.active_tokens,
+        usage_percent,
+    )
+    .await;
 
     let legacy_vision_images = config
         .image_fallback
@@ -2733,6 +2780,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
         }
         plan.active_usage_after_percent =
             bamboo_compression::context_window_usage_percent(projected_tokens, compression_window);
+        plan.context_pressure_after = budget.context_pressure(projected_tokens);
         plan.active_usage_before_percent = usage_percent;
         if let Some(interruption) = summary_interruption(cancel_token, deadline) {
             return finish_interrupted_summary(event_tx, phase_label, None, interruption);
@@ -2769,6 +2817,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
                         trigger_type: trigger_label.to_string(),
                     })
                     .await;
+                publish_applied_compaction_usage(session, tx).await;
             }
             if let Some(collector) = config.metrics_collector.as_ref() {
                 collector.context_compressed(
@@ -3265,6 +3314,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
     }
     plan.active_usage_after_percent =
         bamboo_compression::context_window_usage_percent(projected_tokens, compression_window);
+    plan.context_pressure_after = budget.context_pressure(projected_tokens);
     plan.active_usage_before_percent = usage_percent;
     plan.summary_budget_clamped |= summary_report.budget_clamped;
     plan.summary_budget_clamp_reason = summary_report
@@ -3385,6 +3435,7 @@ async fn maybe_apply_summary_context_compression_with_budget(
                 trigger_type: trigger_label.to_string(),
             })
             .await;
+        publish_applied_compaction_usage(session, tx).await;
     }
 
     // Emit metrics event for observability.
