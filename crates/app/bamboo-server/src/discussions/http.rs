@@ -24,10 +24,7 @@ pub(crate) fn local_scope() -> impl HttpServiceFactory {
         .route("", web::post().to(create))
         .route("/{id}", web::get().to(read))
         .route("/{id}/members", web::post().to(add_member))
-        .route(
-            "/{id}/members/{member_id}",
-            web::patch().to(update_member_role),
-        )
+        .route("/{id}/members/{member_id}", web::patch().to(update_member))
         .route("/{id}/members/{member_id}", web::delete().to(remove_member))
         .route("/{id}/messages", web::post().to(post))
         .route("/{id}/guest-invites", web::post().to(create_invite))
@@ -62,8 +59,9 @@ struct Create {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RoleUpdate {
+struct MemberUpdate {
     role: String,
+    auto_participate: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -102,15 +100,16 @@ async fn add_member(
     Ok(private_json(summary))
 }
 
-async fn update_member_role(
+async fn update_member(
     state: web::Data<AppState>,
     path: web::Path<(Uuid, Uuid)>,
-    request: web::Json<RoleUpdate>,
+    request: web::Json<MemberUpdate>,
 ) -> Result<HttpResponse> {
     let (id, member_id) = path.into_inner();
+    let request = request.into_inner();
     let summary = state
         .discussions
-        .update_member_role(id, member_id, request.into_inner().role)
+        .update_member(id, member_id, request.role, request.auto_participate)
         .await?;
     Ok(private_json(summary))
 }
