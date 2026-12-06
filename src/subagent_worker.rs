@@ -2293,15 +2293,16 @@ impl ChildExecutor for BambooRuntimeExecutor {
         {
             if let (Some(host), Some(identity)) = (&tree_host, &logical_identity) {
                 let tool =
-                    bamboo_server::server_tools::session_message::SessionPeerDiscoveryTool::new(
+                    bamboo_server::server_tools::session_message::RemoteSessionMessageTool::new(
                         host.clone(),
                         identity.session_id.clone(),
+                        run.session_peer_send,
                     );
                 let base = run_tools
                     .take()
                     .unwrap_or_else(|| self.agent.default_tools().clone());
                 run_tools = Some(
-                    bamboo_server::server_tools::framework_session_tools::assemble_remote_peer_discovery(
+                    bamboo_server::server_tools::framework_session_tools::assemble_remote_session_message(
                         base,
                         Arc::new(tool),
                     ),
@@ -3379,6 +3380,7 @@ mod tests {
             execution_epoch: 1,
             forwarded_idle_drafts: false,
             session_peer_discovery: false,
+            session_peer_send: false,
             initial_session_messages: deliveries,
             secrets: RunSecrets::default(),
         }

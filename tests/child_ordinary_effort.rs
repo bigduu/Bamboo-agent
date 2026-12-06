@@ -352,6 +352,7 @@ async fn verify_reused_worker(home: &std::path::Path, base_url: &str, probe: &Pr
                 execution_epoch: index as u64 + 1,
                 forwarded_idle_drafts: false,
                 session_peer_discovery: false,
+                session_peer_send: false,
                 initial_session_messages: vec![],
                 secrets: Default::default(),
             }))
@@ -370,7 +371,9 @@ async fn verify_reused_worker(home: &std::path::Path, base_url: &str, probe: &Pr
                     ChildFrame::ApprovalRequest { .. } => {
                         panic!("ordinary effort cannot request authority")
                     }
-                    ChildFrame::OwnedTreeRequest { .. } | ChildFrame::PeerTargetsRequest { .. } => {
+                    ChildFrame::OwnedTreeRequest { .. }
+                    | ChildFrame::PeerTargetsRequest { .. }
+                    | ChildFrame::PeerMessageRequest { .. } => {
                         panic!("ordinary effort cannot request a Host tree")
                     }
                     ChildFrame::SubAgentRequest { .. } => {

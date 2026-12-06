@@ -13,7 +13,8 @@ use tokio::sync::{mpsc, oneshot, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use crate::proto::{
-    RunSpec, SessionMessageAdmissionConfirmation, SessionMessageDelivery, TerminalStatus,
+    RemotePeerSendReceipt, RemotePeerSendRequest, RunSpec, SessionMessageAdmissionConfirmation,
+    SessionMessageDelivery, TerminalStatus,
 };
 
 /// Non-AgentEvent signals an executor sends to its transport.
@@ -32,6 +33,8 @@ pub enum HostRequestKind {
     OwnedTree,
     /// Read the active remote Child's same-tree peers from its canonical Host.
     PeerTargets,
+    /// Queue bounded peer text to the canonical parent of the active remote Child.
+    PeerSend,
     /// Invoke the canonical Host's logical SubAgent tool for this active Run.
     SubAgent,
 }
@@ -144,6 +147,30 @@ impl HostBridge {
             return Err("peer listing exceeds its limit".into());
         }
         Ok(listing.clone())
+    }
+
+    pub async fn queue_peer_message(
+        &self,
+        request: RemotePeerSendRequest,
+    ) -> Result<RemotePeerSendReceipt, String> {
+        const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+        request.validate()?;
+        let _permit = tokio::time::timeout(TIMEOUT, self.subagent_permits.acquire())
+            .await
+            .map_err(|_| "peer send timed out")?
+            .map_err(|_| "peer send unavailable")?;
+        if self.subagent_calls.fetch_add(1, Ordering::AcqRel) >= 64 {
+            return Err("canonical Worker request limit reached".into());
+        }
+        let body = serde_json::to_value(request).map_err(|_| "invalid remote peer message")?;
+        let reply = tokio::time::timeout(TIMEOUT, self.call(HostRequestKind::PeerSend, body))
+            .await
+            .map_err(|_| "peer send timed out")??;
+        let receipt = reply
+            .get("receipt")
+            .cloned()
+            .ok_or("canonical peer send rejected")?;
+        serde_json::from_value(receipt).map_err(|_| "canonical peer send rejected".into())
     }
 
     /// Route a nested Child's logical operation to its canonical Host. The
@@ -814,6 +841,7 @@ mod tests {
                     execution_epoch: 0,
                     forwarded_idle_drafts: false,
                     session_peer_discovery: false,
+                    session_peer_send: false,
                     initial_session_messages: Vec::new(),
                     secrets: Default::default(),
                 },
@@ -852,6 +880,7 @@ mod tests {
                     execution_epoch: 0,
                     forwarded_idle_drafts: false,
                     session_peer_discovery: false,
+                    session_peer_send: false,
                     initial_session_messages: Vec::new(),
                     secrets: Default::default(),
                 },
