@@ -129,6 +129,7 @@ pub(super) struct Admission {
     chat: ChatResponse,
     replay: bool,
     admitted_birth: Option<DateTime<Utc>>,
+    owner: Option<bamboo_engine::execution::SessionExecutionReservation>,
 }
 
 impl Admission {
@@ -137,12 +138,31 @@ impl Admission {
         replay: bool,
         admitted_birth: Option<DateTime<Utc>>,
     ) -> HttpResponse {
-        let mut response = HttpResponse::Created().finish();
-        response.extensions_mut().insert(Self {
+        Self {
             chat,
             replay,
             admitted_birth,
-        });
+            owner: None,
+        }
+        .into_response()
+    }
+
+    pub(super) fn ready_owned(
+        chat: ChatResponse,
+        owner: bamboo_engine::execution::SessionExecutionReservation,
+    ) -> HttpResponse {
+        Self {
+            chat,
+            replay: false,
+            admitted_birth: None,
+            owner: Some(owner),
+        }
+        .into_response()
+    }
+
+    fn into_response(self) -> HttpResponse {
+        let mut response = HttpResponse::Created().finish();
+        response.extensions_mut().insert(self);
         response
     }
 }
@@ -165,19 +185,31 @@ impl Delivery {
             mut chat,
             replay,
             admitted_birth,
+            owner,
         }) = admission
         else {
             return response;
         };
         let Self::Start { execution, birth } = self else {
+            if let Some(owner) = owner {
+                owner.abandon().await;
+            }
             return HttpResponse::build(response.status()).json(chat);
         };
         if let Some(goal) = chat.goal_command.as_mut() {
             goal.should_execute = false;
         }
         let execution = execution.map(|options| *options).unwrap_or_default();
-        let result =
-            execute::start_chat_turn(state, &chat, execution, replay, birth, admitted_birth).await;
+        let result = execute::start_chat_turn(
+            state,
+            &chat,
+            execution,
+            replay,
+            birth,
+            admitted_birth,
+            owner,
+        )
+        .await;
         if result.status().is_success() {
             return result;
         }
