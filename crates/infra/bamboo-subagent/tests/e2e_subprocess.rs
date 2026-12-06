@@ -84,6 +84,7 @@ async fn spawn_discover_run_stream_terminal() {
             activation_run_id: None,
             execution_epoch: 0,
             forwarded_idle_drafts: false,
+            session_peer_discovery: false,
             initial_session_messages: Vec::new(),
             secrets: Default::default(),
         }))
@@ -99,6 +100,7 @@ async fn spawn_discover_run_stream_terminal() {
             ChildFrame::EventBatch { batch } => events.extend(batch.events),
             ChildFrame::ApprovalRequest { .. }
             | ChildFrame::OwnedTreeRequest { .. }
+            | ChildFrame::PeerTargetsRequest { .. }
             | ChildFrame::SubAgentRequest { .. } => {}
             ChildFrame::SessionMessageAdmitted { confirmation } => {
                 panic!("echo run emitted unexpected SessionInbox confirmation: {confirmation:?}")
@@ -166,6 +168,7 @@ async fn reusable_worker_serves_two_sequential_assignments_same_process() {
                 activation_run_id: None,
                 execution_epoch: 0,
                 forwarded_idle_drafts: false,
+                session_peer_discovery: false,
                 initial_session_messages: Vec::new(),
                 secrets: Default::default(),
             }))
