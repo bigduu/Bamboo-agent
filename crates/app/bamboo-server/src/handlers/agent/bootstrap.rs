@@ -12,7 +12,7 @@ use serde::Serialize;
 use crate::app_state::AppState;
 use crate::handlers::{
     agent::{
-        sessions::PROJECT_CATEGORY_LIST_FEATURE,
+        sessions::{CONTENT_SEARCH_FEATURE, PROJECT_CATEGORY_LIST_FEATURE},
         ws_v2::{SUBPROTOCOL_JSON, SUBPROTOCOL_MSGPACK},
     },
     settings::{bootstrap_access_snapshot, BootstrapAccessSnapshot},
@@ -50,6 +50,7 @@ const CAPABILITIES: &[&str] = &[
     "sessions.manual_categories.v1",
     "sessions.create_category.v1",
     PROJECT_CATEGORY_LIST_FEATURE,
+    CONTENT_SEARCH_FEATURE,
     "projects.session_category_suggestion.v1",
 ];
 
@@ -211,6 +212,7 @@ mod tests {
                     "sessions.manual_categories.v1",
                     "sessions.create_category.v1",
                     "sessions.project_category_list.v1",
+                    "sessions.content_search.v1",
                     "projects.session_category_suggestion.v1",
                 ],
                 "auth": {

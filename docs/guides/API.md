@@ -530,6 +530,38 @@ Category filters require `project_id`. Passing both `category` and
 The server computes `total`, `offset` and `next_offset` over the matching list
 in its existing newest-first order.
 
+#### Search Session Content
+
+Hosts that advertise `sessions.content_search.v1` in `GET /api/v1/bootstrap`
+support message search under the usual Host access policy.
+
+```http
+POST /api/v1/sessions/content/search
+Content-Type: application/json
+
+{"query":"release checklist","project_id":"project-id","limit":20}
+```
+
+`query` must contain 1–256 characters after trimming. `limit` defaults to 20
+and accepts 1–50. The optional `project_id` and `session_id` filters intersect.
+Project searches include sessions with that Project ID. Ordinary local text
+chats are included in an unscoped search or by their exact Session ID. An exact
+Session outside the requested scope or absent from the Host returns HTTP 404.
+
+The response contains `limit` and a `matches` array. Each result has
+`session_id`, `root_session_id`, `parent_session_id`, `session_kind`,
+`session_title`, `project_id`, `message_id`, `role`, `created_at`, and
+`content_preview`. Use the Session and message IDs to open the hit in normal
+history. The Host selects indexed matches from each storage backend and returns
+the combined results in descending message timestamp order. An empty result is
+returned as `"matches":[]`.
+
+Only indexed, committed user and assistant messages from visible Sessions can
+match. Actor search uses the existing recent-Session index window and checks
+candidate messages in their current transcripts before returning excerpts. Index
+maintenance is asynchronous, so recent additions can take time to appear. Very
+short literal searches may cover only the latest indexed messages in scope.
+
 #### Manual Session Categories
 
 `GET /api/v1/bootstrap` advertises `sessions.manual_categories.v1`.

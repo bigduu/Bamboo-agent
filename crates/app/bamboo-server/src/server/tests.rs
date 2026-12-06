@@ -32,6 +32,7 @@ use bamboo_domain::ledger::{LedgerRecordChange, LedgerRecordChangeKind};
 use bamboo_engine::events::change_feed::ChangeEvent;
 
 mod local_chat_delegation;
+mod session_content_search;
 mod single_chat;
 
 async fn serve_chat_host(
