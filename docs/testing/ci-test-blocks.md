@@ -25,12 +25,18 @@ Each case uses its own data and provider. Real lease waits overlap with
 independent cases in the same harness. The recovery and dispatch fixtures
 bound each Host to two HTTP workers so cases can share the runner. The Ticket fixture's startup-log
 regression runs once in `ticket_runtime`. This harness reuses the same
-fixture for nine synthetic Ticket modules and runs on `agent-tests-0`.
+fixture for nine synthetic Ticket modules and runs on `agent-tests-2`.
 
 Each additive owner shares a shard with its relevant default catalog; serial
 selections and the SSH fixture stay with their package. Dependencies may be compiled in more than one isolated runner; the
 workflow does not run a separate workspace build or repeat a test selection.
 Root and docs Markdown-only PRs run Quick Checks without product compilation.
+
+The browser shard also owns the Server additive context and lists the full
+default Server library catalog from its compiled binary. The Settings shard
+runs the server Child tool cases alongside its own cases. Cargo evidence
+records elapsed milliseconds for each command so later adjustments can
+distinguish compilation from test execution.
 
 The default infrastructure context must compile and execute the telemetry
 feature-unavailable regression. Tickets retain the direct production publication

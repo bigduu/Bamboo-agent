@@ -411,8 +411,9 @@ test('the full suite runs each default-member selection and runs doctests after 
   const packages = [];
   const records = [];
   const caseLists = new Map();
+  const serverCases = [...regularCases, 'tools::sub_agent_tests::moved_child_case'];
   for (const [name, targets] of [
-    ['bamboo-server', [['bamboo_server', 'lib', regularCases], ['ordinary_root_owned_inbox_restart', 'test', ['http_case']],
+    ['bamboo-server', [['bamboo_server', 'lib', serverCases], ['ordinary_root_owned_inbox_restart', 'test', ['http_case']],
       ['accept_stop_guard_http', 'test', ['shared_http_case']]]],
     ['bamboo-agent', [['bamboo_agent', 'lib', ['agent_case']], ['actor_dispatch', 'test', ['actor_case']],
       ['tailscale_access', 'test', ['tailscale_case']]]],
@@ -454,7 +455,7 @@ test('the full suite runs each default-member selection and runs doctests after 
       return response([...records, { reason: 'build-finished', success: true }].map(item => JSON.stringify(item)).join('\n'));
     }
     if (args.includes('--doc')) {
-      assert.equal(executedCases.length, 22);
+      assert.equal(executedCases.length, 23);
       assert.ok(!hostActive);
       return response('Doc-tests completed');
     }
@@ -463,12 +464,13 @@ test('the full suite runs each default-member selection and runs doctests after 
     assert.ok(all, 'the executable came from a Cargo artifact');
     assert.equal(options.env.BAMBOO_TICKET_FIXTURE_TMPDIR, os.tmpdir());
     const excluded = [];
-    let include = '';
+    const include = [];
     for (let index = 0; index < args.length; index++) {
       if (args[index] === '--skip') excluded.push(args[++index]);
-      else if (args[index] !== '--list' && args[index] !== '--exact') include = args[index];
+      else if (args[index] !== '--list' && args[index] !== '--exact') include.push(args[index]);
     }
-    const matchesFilter = name => args.includes('--exact') ? name === include : name.includes(include);
+    const matchesFilter = name => !include.length || include.some(filter =>
+      args.includes('--exact') ? name === filter : name.includes(filter));
     const cases = all.filter(name => matchesFilter(name) && !excluded.some(filter => name.includes(filter)));
     if (args.includes('--list')) {
       return response(cases.map(name => name + ': test').concat(`${cases.length} tests, 0 benchmarks`).join('\n'));
@@ -496,7 +498,7 @@ test('the full suite runs each default-member selection and runs doctests after 
   const summary = await testFull(root, path.join(root, 'evidence'), execute);
   assert.equal(summary.passed, false);
   assert.equal(summary.artifacts, 12);
-  assert.deepEqual(executedCases.sort(), [...regularCases, ...isolatedCases.filter(name => !regularCases.includes(name)), 'http_case', 'shared_http_case', 'agent_case', 'other_case'].sort());
+  assert.deepEqual(executedCases.sort(), [...serverCases, ...isolatedCases.filter(name => !serverCases.includes(name)), 'http_case', 'shared_http_case', 'agent_case', 'other_case'].sort());
   assert.equal(summary.results.filter(record => record.error).length, 1);
   assert.equal(log.filter(args => args.includes('--no-run')).length, 1);
   assert.deepEqual(log.at(-1), ['cargo', 'test', '--locked', '--doc', '--no-fail-fast']);
