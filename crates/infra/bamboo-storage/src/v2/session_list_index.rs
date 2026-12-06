@@ -70,7 +70,7 @@ enum Change {
 enum Export {
     Clean,
     Busy,
-    Snapshot(i64, SessionsIndex),
+    Snapshot(i64, Box<SessionsIndex>),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -483,7 +483,7 @@ impl Database {
                 }
                 let mut index = load_snapshot(&tx, &current)?;
                 index.retain_projections(&cache.blocking_read());
-                Ok(Export::Snapshot(current.generation, index))
+                Ok(Export::Snapshot(current.generation, Box::new(index)))
             })
             .await?;
         let (generation, index) = match export {
