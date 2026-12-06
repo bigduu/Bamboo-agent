@@ -191,6 +191,7 @@ fn load_snapshot(connection: &Connection, header: &Header) -> io::Result<Session
         project_categories: Default::default(),
         project_activity: Default::default(),
         active_runs: Default::default(),
+        direct_children: Default::default(),
     })
 }
 
@@ -695,6 +696,7 @@ impl SessionListIndex {
         let previous_project = entry.project_id.clone();
         let previous_activity = entry.last_activity_at;
         let previous_status = entry.recovery_status();
+        let previous_parent = entry.direct_parent().map(str::to_owned);
         let previous_category = entry
             .root_project_category()
             .map(|(_, category)| category.to_owned());
@@ -714,6 +716,9 @@ impl SessionListIndex {
         cache
             .active_runs
             .replace(id, previous_status, entry.recovery_status());
+        cache
+            .direct_children
+            .replace(id, previous_parent.as_deref(), entry.direct_parent());
         // A partial edit can race a directory notification for another
         // field. Reject old in-flight reads and let the next refresh hydrate
         // the entire row, regardless of the notification's mtime.
@@ -902,6 +907,14 @@ impl SessionListIndex {
                                 .as_deref()
                                 .and_then(SessionIndexEntry::recovery_status),
                         );
+                        index.direct_children.replace(
+                            &id,
+                            index
+                                .sessions
+                                .get(&id)
+                                .and_then(SessionIndexEntry::direct_parent),
+                            entry.as_deref().and_then(SessionIndexEntry::direct_parent),
+                        );
                         if let Some(entry) = entry {
                             index
                                 .projected_at
@@ -966,6 +979,72 @@ mod tests {
             .database
             .run(|state| Ok(header(&state.connection)?.generation))
             .await
+    }
+
+    #[tokio::test]
+    #[ignore = "release benchmark for a parent's direct child status list"]
+    async fn benchmark_direct_child_run_statuses() -> io::Result<()> {
+        const SAMPLES: usize = 200;
+        const PARENT: &str = "session-4";
+        let expected: Vec<_> = (0..4)
+            .map(|number| {
+                (
+                    format!("session-{number}"),
+                    (number % 2 == 0).then(|| "completed".to_owned()),
+                )
+            })
+            .collect();
+        for size in [1_000, 20_000, 100_000] {
+            let home = tempfile::tempdir()?;
+            let store = SessionStoreV2::new(home.path().to_path_buf()).await?;
+            store
+                .update_index(move |index| {
+                    index.sessions.reserve(size);
+                    for number in 0..size {
+                        let id = format!("session-{number}");
+                        let parent = if number < 4 {
+                            Some(PARENT.to_owned())
+                        } else if number >= 10 && number % 5 == 0 {
+                            Some(format!("session-{}", number - 1))
+                        } else {
+                            None
+                        };
+                        let mut entry = SessionIndexEntry {
+                            rel_path: format!("sessions/{id}"),
+                            root_session_id: id.clone(),
+                            id: id.clone(),
+                            ..SessionIndexEntry::default()
+                        };
+                        if let Some(parent) = parent {
+                            entry.rel_path = format!("sessions/{parent}/children/{id}");
+                            entry.root_session_id = parent.clone();
+                            entry.parent_session_id = Some(parent);
+                            entry.kind = SessionKind::Child;
+                            entry.spawn_depth = 1;
+                            entry.last_run_status = (number % 2 == 0).then(|| "completed".into());
+                        }
+                        index.sessions.insert(id, entry);
+                    }
+                    Ok(())
+                })
+                .await?;
+
+            let mut samples = Vec::with_capacity(SAMPLES);
+            for _ in 0..SAMPLES {
+                let start = Instant::now();
+                let mut statuses = store.list_child_run_statuses(PARENT).await?;
+                samples.push(start.elapsed());
+                statuses.sort_unstable();
+                assert_eq!(statuses, expected);
+            }
+            samples.sort_unstable();
+            eprintln!(
+                "BENCH direct-children sessions={size} p50_ns={} p95_ns={}",
+                samples[(SAMPLES - 1) / 2].as_nanos(),
+                samples[(SAMPLES * 95).div_ceil(100) - 1].as_nanos()
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]
