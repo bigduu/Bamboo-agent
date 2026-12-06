@@ -32,6 +32,12 @@ const frozenCacheWriteHeader = [
 const cacheSaveIf = (predicate) =>
   `save-if: \${{ (${predicate}) && env.BAMBOO_RELEASE_CACHE_WRITE_ALLOWED == 'true' }}`
 
+function cacheSaveExpression(step) {
+  const conditions = [...step.matchAll(/^          save-if: (false|\$\{\{ (.*) \}\})$/gmu)]
+  assert.equal(conditions.length, 1, "each cache action must have one explicit save predicate")
+  return conditions[0][2] ?? conditions[0][1]
+}
+
 const job = (id, source = workflow) => {
   const marker = `\n  ${id}:\n`
   const start = source.indexOf(marker)
@@ -266,7 +272,7 @@ legacyTest("legacy release matrices retain their original crate and server cover
 })
 
 test("feature shards preserve default configurations and complete explicit additive case ownership", () => {
-  const { selectedPackages, sourceFeatureHash, FEATURE_SOURCE_SHA256, FEATURE_CONTEXTS, cargoArguments } = require('./run-feature-tests.cjs')
+  const { selectedPackages, sourceFeatureHash, FEATURE_SOURCE_SHA256, FEATURE_CONTEXTS, cargoArguments, integrationTargets } = require('./run-feature-tests.cjs')
   const result = spawnSync('cargo', ['metadata', '--locked', '--format-version', '1', '--no-deps'], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 })
   assert.equal(result.status, 0, result.stderr)
   const metadata = JSON.parse(result.stdout), packages = selectedPackages(metadata)
@@ -286,11 +292,17 @@ test("feature shards preserve default configurations and complete explicit addit
   }
   assert.equal(sourceFeatureHash(packages, require('node:fs').realpathSync('.')), FEATURE_SOURCE_SHA256,
     'New feature-sensitive source requires a reviewed ownership update')
-  assert.equal(FEATURE_CONTEXTS.flatMap(context => context.targets.flatMap(target => target.added)).length, 22)
+  assert.equal(FEATURE_CONTEXTS.flatMap(context => context.targets.flatMap(target => target.added)).length, 20)
   assert.deepEqual(FEATURE_CONTEXTS.map(context => [context.package, context.features]), [
     ['bamboo-infrastructure', ['otel-otlp', 'test-utils']], ['bamboo-tickets', ['test-utils']],
-    ['bamboo-server', ['test-utils']], ['bamboo-agent', ['ticket-runtime-fixtures']],
+    ['bamboo-agent', ['ticket-runtime-fixtures']],
     ['bamboo-litellm-llms-types', ['schema']]])
+  const server = packages.find(owner => owner.name === "bamboo-server")
+  const envCacheOwners = ["server-tests-0", "server-tests-1"]
+    .filter(shard => integrationTargets(server, shard).includes("env_cache_isolation"))
+  assert.equal(envCacheOwners.length, 1)
+  assert.ok(server.dependencies.some(dep =>
+    dep.name === "bamboo-config" && dep.kind === "dev" && dep.features.includes("test-utils")))
   for (const context of FEATURE_CONTEXTS) {
     assert.ok(packages.some(owner => owner.name === context.package))
     assert.ok(!cargoArguments({ name: context.package }, context, true).includes('--all-features'))
@@ -769,7 +781,7 @@ legacyTest("server Cargo target layout keeps the unfiltered integration tail com
   assert.deepEqual(manifest.bin ?? [], [])
   assert.deepEqual(manifest.example ?? [], [])
   assert.deepEqual(manifest.bench ?? [], [])
-  assert.deepEqual(manifest.test, [{ name: "env_cache_isolation", path: "tests/env_cache_isolation.rs", "required-features": ["test-utils"] }])
+  assert.deepEqual(manifest.test ?? [], [])
   assert.deepEqual(manifest.features.default ?? [], [])
   assert.ok(manifest.features["test-utils"])
   assert.equal(existsSync(path.join(root, "src/main.rs")), false)
@@ -1287,16 +1299,15 @@ test("this frozen batch cannot save cache on source, integration, promotion or m
     const actualExpression = actualHeader ? actualHeader[1].trim().slice(3, -2) : "true"
     const steps = source.split(/\n      - /u).filter((step) => step.includes("uses: swatinem/rust-cache@v2"))
     for (const step of steps) {
-      const conditions = [...step.matchAll(/^          save-if: \$\{\{ (.*) \}\}$/gmu)]
-      assert.ok(conditions.length <= 1, "a cache action cannot have conflicting save predicates")
-      const saveExpression = conditions.length ? conditions[0][1] : "true"
+      const saveExpression = cacheSaveExpression(step)
       caches += 1
       for (const [name, github, expected] of cases) {
         const allowed = evaluate(actualExpression, github, true)
         if (!expected) assert.equal(evaluate(saveExpression, github, allowed), false, `${name} must not save cache`)
       }
-      assert.equal(conditions.length, 1, "each cache action must have an explicit save predicate")
-      assert.ok(saveExpression.includes("env.BAMBOO_RELEASE_CACHE_WRITE_ALLOWED == 'true'"))
+      if (saveExpression !== "false") {
+        assert.ok(saveExpression.includes("env.BAMBOO_RELEASE_CACHE_WRITE_ALLOWED == 'true'"))
+      }
     }
     assert.equal(source.split(header).length, 2, "one shared batch predicate must govern each workflow")
     for (const [name, github, expected] of cases) assert.equal(evaluate(expression, github, true), expected, name)
@@ -1310,6 +1321,41 @@ test("this frozen batch cannot save cache on source, integration, promotion or m
   assert.match(nativePublisher, /save-if: \$\{\{ steps\.cache_policy\.outputs\.save == 'true' \}\}/u)
   assert.doesNotMatch(publisher.replace(nativePublisher, ''), /(?:[Ss]watinem\/rust-cache|actions\/cache)@|\bcache-to:/u)
 })
+
+test("feature cache writes use trusted dev sources and one writer per critical graph", () => {
+  const rule = workflow.match(/^  BAMBOO_FEATURE_CACHE_WRITE_ALLOWED: >-\n    \$\{\{ ([\s\S]+?) \}\}$/mu)[1]
+  const repository = "owner/bamboo"
+  const pullRequest = {
+    event_name: "pull_request", base_ref: "dev", repository,
+    event: { pull_request: { head: { repo: { full_name: repository } } } },
+  }
+  const dispatch = { event_name: "workflow_dispatch", ref: "refs/heads/dev" }
+  const mayWrite = (github, warm_feature_caches = false) =>
+    runInNewContext(rule, { github, inputs: { warm_feature_caches } })
+  assert.equal(mayWrite(pullRequest), true)
+  assert.equal(mayWrite({ ...pullRequest, base_ref: "main" }), false)
+  assert.equal(mayWrite({ ...pullRequest, repository: "owner/upstream" }), false)
+  assert.equal(mayWrite(dispatch), false)
+  assert.equal(mayWrite(dispatch, true), true)
+  assert.equal(mayWrite({ ...dispatch, ref: "refs/heads/other" }, true), false)
+  assert.equal(mayWrite({ event_name: "push", ref: "refs/heads/dev" }, true), false)
+
+  const env = { BAMBOO_RELEASE_CACHE_WRITE_ALLOWED: "true", BAMBOO_FEATURE_CACHE_WRITE_ALLOWED: "true" }
+  const maySave = (id, context = {}) => runInNewContext(cacheSaveExpression(job(id)), { env, ...context })
+  const { FEATURE_SHARDS } = require("./run-feature-tests.cjs")
+  for (const shell of [false, true]) {
+    const needs = { "validation-source": { outputs: { shell_sandbox: String(shell) } } }
+    const rule = cacheSaveExpression(job("feature-shards")).replaceAll("needs.validation-source", 'needs["validation-source"]')
+    const writers = FEATURE_SHARDS.filter(shard => runInNewContext(rule, { env, needs, matrix: { shard } }))
+    assert.deepEqual(writers, ["agent-tests-0", ...(shell ? ["agent-tests-3"] : []), "server-settings", "packages-0"])
+  }
+  assert.equal(maySave("arm64-feature", { matrix: { target: "aarch64-pc-windows-msvc" } }), true)
+  assert.equal(maySave("arm64-feature", { matrix: { target: "aarch64-unknown-linux-gnu" } }), false)
+  assert.equal(maySave("msrv"), true)
+  assert.equal(maySave("msrv", { env: { ...env, BAMBOO_FEATURE_CACHE_WRITE_ALLOWED: "false" } }), false)
+  for (const id of ["native-feature-tests", "lint", "docs", "security"]) assert.equal(maySave(id), false, id)
+})
+
 const frontendHead = "${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}"
 const frontendAcceptanceTargets = [
   "-p bamboo-agent --test frontend_packaging",

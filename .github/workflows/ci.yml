@@ -13,6 +13,11 @@ on:
         required: false
         type: boolean
         default: false
+      warm_feature_caches:
+        description: Save shared Cargo dependency caches for this exact dev snapshot
+        required: false
+        type: boolean
+        default: false
   pull_request:
     branches: [ dev, main ]
 
@@ -30,6 +35,11 @@ env:
   PYTHONDONTWRITEBYTECODE: "1"
   RUST_MIN_STACK: "8388608"
   CARGO_INCREMENTAL: "0"
+  BAMBOO_FEATURE_CACHE_WRITE_ALLOWED: >-
+    ${{ (github.event_name == 'pull_request' && github.base_ref == 'dev' &&
+         github.event.pull_request.head.repo.full_name == github.repository) ||
+        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev' &&
+         inputs.warm_feature_caches) }}
   # This frozen batch restores existing caches without adding paid storage.
   # The main anchor also covers its first normal promotion push.
   BAMBOO_RELEASE_CACHE_WRITE_ALLOWED: >-
@@ -97,6 +107,7 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           NATIVE_DIAGNOSTICS: ${{ inputs.native_diagnostics }}
+          WARM_FEATURE_CACHES: ${{ inputs.warm_feature_caches }}
         shell: bash
         run: |
           set -euo pipefail
@@ -116,7 +127,7 @@ jobs:
               crates/engine/bamboo-tools/src/tools/write_stdin.rs \
               crates/engine/bamboo-tools/tests/project_shell.rs tests/project_shell_server.rs)"
             if [[ -n "$changed" ]]; then shell_sandbox=true; fi
-          elif [[ "$NATIVE_DIAGNOSTICS" == true ]]; then
+          elif [[ "$NATIVE_DIAGNOSTICS" == true || "${WARM_FEATURE_CACHES:-false}" == true ]]; then
             shell_sandbox=true
           fi
           printf 'docs_only=%s\nshell_sandbox=%s\n' "$docs_only" "$shell_sandbox" >> "$GITHUB_OUTPUT"
@@ -408,7 +419,9 @@ jobs:
         with:
           shared-key: bamboo-feature-configurations-${{ runner.os }}-${{ startsWith(matrix.shard, 'agent-') && 'agent' || startsWith(matrix.shard, 'server-') && 'server' || matrix.shard }}${{ matrix.shard == 'agent-tests-3' && needs.validation-source.outputs.shell_sandbox == 'true' && '-jammy' || '' }}
           workspaces: . -> target/feature-tests
-          save-if: ${{ (github.event_name == 'pull_request' && github.base_ref == 'dev') && env.BAMBOO_RELEASE_CACHE_WRITE_ALLOWED == 'true' }}
+          cache-workspace-crates: false
+          # One writer per shared graph. The Shell probe has its own runner image and key.
+          save-if: ${{ env.BAMBOO_RELEASE_CACHE_WRITE_ALLOWED == 'true' && env.BAMBOO_FEATURE_CACHE_WRITE_ALLOWED == 'true' && (matrix.shard == 'agent-tests-0' || matrix.shard == 'server-settings' || matrix.shard == 'packages-0' || (matrix.shard == 'agent-tests-3' && needs.validation-source.outputs.shell_sandbox == 'true')) }}
       - name: Require exact feature source and committed frontend
         shell: bash
         run: |
@@ -532,7 +545,7 @@ jobs:
           shared-key: bamboo-arm64-frontend-${{ matrix.target }}
           workspaces: . -> target/arm64-feature
           cache-workspace-crates: false
-          save-if: ${{ (github.event_name == 'pull_request' && github.base_ref == 'dev') && env.BAMBOO_RELEASE_CACHE_WRITE_ALLOWED == 'true' }}
+          save-if: ${{ env.BAMBOO_RELEASE_CACHE_WRITE_ALLOWED == 'true' && env.BAMBOO_FEATURE_CACHE_WRITE_ALLOWED == 'true' && matrix.target == 'aarch64-pc-windows-msvc' }}
       - name: Verify native ARM64 host and exact feature source
         shell: bash
         run: |
@@ -555,7 +568,15 @@ jobs:
         run: |
           set -euo pipefail
           case_name=real_bamboo_binary_serves_the_required_embedded_frontend
-          cargo test --locked --target "$BAMBOO_TEST_TARGET" --test frontend_packaging -- --exact "$case_name" 2>&1 \
+          args=(test --locked --target "$BAMBOO_TEST_TARGET" --test frontend_packaging)
+          if [[ "${RUNNER_OS:-}" == Windows ]]; then
+            sysroot="$(rustc --print sysroot | tr -d '\r')"
+            linker="$(cygpath -m "$sysroot/lib/rustlib/$BAMBOO_TEST_TARGET/bin/rust-lld.exe")"
+            test -f "$linker"
+            "$linker" -flavor link --version
+            args+=(--config "target.$BAMBOO_TEST_TARGET.linker='$linker'")
+          fi
+          cargo "${args[@]}" -- --exact "$case_name" 2>&1 \
             | tee "$RUNNER_TEMP/bamboo-arm64-frontend.log"
           tr -d '\r' < "$RUNNER_TEMP/bamboo-arm64-frontend.log" | grep -Fx "test $case_name ... ok"
           node - <<'NODE'
@@ -718,7 +739,7 @@ jobs:
           workspaces: . -> target/native-feature
           shared-key: bamboo-native-feature-${{ runner.os }}
           cache-workspace-crates: false
-          save-if: ${{ (github.event_name == 'pull_request' && github.base_ref == 'dev') && env.BAMBOO_RELEASE_CACHE_WRITE_ALLOWED == 'true' }}
+          save-if: false
       - name: Require the committed native inputs
         shell: bash
         run: |
@@ -755,7 +776,8 @@ jobs:
         uses: swatinem/rust-cache@v2
         with:
           shared-key: bamboo-ci-msrv-1.97-${{ runner.os }}
-          save-if: ${{ (github.event_name == 'pull_request' && github.base_ref == 'dev') && env.BAMBOO_RELEASE_CACHE_WRITE_ALLOWED == 'true' }}
+          cache-workspace-crates: false
+          save-if: ${{ env.BAMBOO_RELEASE_CACHE_WRITE_ALLOWED == 'true' && env.BAMBOO_FEATURE_CACHE_WRITE_ALLOWED == 'true' }}
 
       - name: Test MSRV graph audit
         run: python3 -m unittest discover -s scripts/tests -p 'test_*.py'
@@ -816,7 +838,7 @@ jobs:
         uses: swatinem/rust-cache@v2
         with:
           shared-key: bamboo-ci-lint-${{ runner.os }}
-          save-if: ${{ (github.event_name == 'pull_request' && github.base_ref == 'dev') && env.BAMBOO_RELEASE_CACHE_WRITE_ALLOWED == 'true' }}
+          save-if: false
 
       - name: Run clippy
         run: |
@@ -846,7 +868,7 @@ jobs:
         uses: swatinem/rust-cache@v2
         with:
           shared-key: bamboo-ci-docs-${{ runner.os }}
-          save-if: ${{ (github.event_name == 'pull_request' && github.base_ref == 'dev') && env.BAMBOO_RELEASE_CACHE_WRITE_ALLOWED == 'true' }}
+          save-if: false
 
       - name: Build documentation
         run: cargo doc --no-deps --all-features --document-private-items
@@ -891,7 +913,7 @@ jobs:
         uses: swatinem/rust-cache@v2
         with:
           shared-key: bamboo-ci-security-${{ runner.os }}
-          save-if: ${{ (github.event_name == 'pull_request' && github.base_ref == 'dev') && env.BAMBOO_RELEASE_CACHE_WRITE_ALLOWED == 'true' }}
+          save-if: false
 
       - name: Install cargo-audit
         # Pinned + --locked for reproducible, non-drifting CI runs (was

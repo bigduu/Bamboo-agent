@@ -434,7 +434,7 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // V2 cleanup coverage also protects the Actor lineage. Additive cases are unchanged.
 // Ticket fixtures use the local full-suite runner scratch directory.
 // Agent shard zero owns the default and additive Ticket fixture selections.
-const FEATURE_SOURCE_SHA256 = "46c54527cdc6df9aef0afdc5ac96d8e4f5be04acca49adffa1e5ad6dfd7fd429";
+const FEATURE_SOURCE_SHA256 = "702ba13f0209cbc6ece45aa307cd1ed7ba39414754842ce93431ab86277de981";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
@@ -459,10 +459,6 @@ const FEATURE_CONTEXTS = [
       "changed_file_stale_plan_and_one_of_two_effects_never_release_unresolved_claims",
       "metadata_failure_replays_frozen_observation_receipt_and_schema_three_remains_quarantined",
       "offline_observation_uncertain_head_keeps_readonly_until_verified_reopen"] }] },
-  { package: "bamboo-server", features: ["test-utils"], targets: [
-    { name: "bamboo_server", kind: "lib", added: [
-      "handlers::settings::bamboo_config::credentials::tests::generic_mutations_reject_env_refs_without_changing_any_layer"] },
-    { name: "env_cache_isolation", kind: "test", added: ["scoped_env_cache_survives_parallel_global_publication_and_restores_nested_state"] }] },
   { package: "bamboo-agent", features: ["ticket-runtime-fixtures"], targets: [
     { name: "ticket_runtime_publication", kind: "test", added: [
       "actual_intent_exit_before_or_after_head_never_launches_unpublished_or_unknown_work",
@@ -489,10 +485,10 @@ const AGENT_INTEGRATION_OVERRIDES = new Map([
   ["ticket_runtime_publication", 0],
   ["ticket_runtime", 0],
   ["ticket_runtime_files", 0],
-  // Keep each consolidated Actor harness on the original shard for its cases.
   ["actor_recovery", 1],
+  // Run the long Actor harnesses in parallel with native Shell verification.
+  ["local_actor", 1],
   ["actor_dispatch", 2],
-  ["local_actor", 3],
 ]);
 function packageShard(name) {
   if (name === "bamboo-agent") return "agent";
@@ -545,8 +541,7 @@ function selectShard(packages, featureContexts, shard) {
   assert.ok(selected.length, "Feature shard must contain at least one package: " + shard);
   const names = new Set(selected.map((owner) => owner.name));
   return { packages: selected, featureContexts: featureContexts.filter((context) => names.has(context.package) &&
-    (context.package !== "bamboo-agent" || shard === "agent-tests-0") &&
-    (context.package !== "bamboo-server" || shard === "server-other")) };
+    (context.package !== "bamboo-agent" || shard === "agent-tests-0")) };
 }
 
 function selectedPackages(metadata) {
