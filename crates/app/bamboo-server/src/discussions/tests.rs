@@ -212,8 +212,17 @@ async fn response_json(request: reqwest::RequestBuilder) -> Value {
     body
 }
 
-#[actix_web::test]
-async fn one_post_delivers_distinct_role_snapshots_to_all_mentioned_roots() {
+#[test]
+fn one_post_delivers_distinct_role_snapshots_to_all_mentioned_roots() {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| actix_web::rt::System::new().block_on(exercise_multiple_mentions()))
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn exercise_multiple_mentions() {
     let group = Uuid::new_v4();
     let host = Host::start(
         group,
@@ -761,13 +770,29 @@ async fn exercise_guest_discussion() {
             .patch(host.owner_url(&format!("/{group}/guests/{id}")))
             .header("cookie", &cookie)
     };
+    let owner_id = host
+        .state
+        .discussions
+        .binding(group)
+        .await
+        .unwrap()
+        .member
+        .id;
+    let directed = json!({
+        "operation_id":Uuid::new_v4(), "text":"Agent follow-up", "mentions":[member_id, owner_id]
+    });
+    response_json(update(agent_id).json(&json!({"role":"Reviewer",
+        "permissions":{"read":false,"post":true,"invite":false}})))
+    .await;
+    expect_status(send(agent_token).json(&directed), StatusCode::FORBIDDEN).await;
     response_json(update(agent_id).json(&json!({"role":"Reviewer", "permissions":read_post})))
         .await;
-    let sent = response_json(send(agent_token).json(&post)).await;
+    let sent = response_json(send(agent_token).json(&directed)).await;
     assert_eq!(sent["author"]["id"], agent_id);
     assert_eq!(sent["author"]["role"], "Reviewer");
     assert_eq!(sent["kind"], "agent");
-    assert_eq!(sent, response_json(send(agent_token).json(&post)).await);
+    assert_eq!(sent["post"]["mentions"], directed["mentions"]);
+    assert_eq!(sent, response_json(send(agent_token).json(&directed)).await);
 
     response_json(update(member_id).json(&json!({"role":"", "permissions":read_only}))).await;
     expect_status(redeem(&pending), StatusCode::NOT_FOUND).await;
