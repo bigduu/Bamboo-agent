@@ -44,12 +44,12 @@ Only these additive feature owners run extra cases:
 | --- | --- | --- |
 | Infrastructure | otel-otlp, test-utils | 5 OTLP, 1 shutdown, 1 public test-API |
 | Tickets | test-utils | 5 file publication/reconciliation fault cases |
-| Server | test-utils | 1 credential Unit case, 1 env-cache integration case |
 | Agent | ticket-runtime-fixtures | 3 publication, 1 file reconciliation case |
 
-The `server-settings` shard owns Server `test-utils` so its feature build runs
-alongside the longer `server-other` block. The full default Server library
-catalog remains available from the executable used for the settings cases.
+The credential regression runs in the default `server-settings` library
+shard. The env-cache regression runs in its own default Server integration
+executable because it tests a process-global publisher. Server's dev dependency
+on `bamboo-config` provides both tests with the scoped cache fixture.
 
 Each owner first compiles its selected targets and compares their actual test
 catalog with the independently tested default catalog. Added/removed names must
@@ -121,6 +121,10 @@ To seed shared caches for later PRs, dispatch CI on the current exact `dev`
 SHA with `warm_feature_caches=true`. That dispatch includes the Linux Shell
 probes and keeps the optional Windows x64 and macOS diagnostics controlled by
 `native_diagnostics`. A PR continues to run its own required checks.
+
+The Windows ARM64 frontend check uses the bundled LLVM linker with the native
+MSVC target. It verifies the CLI's PE architecture and launches the executable
+to exercise the committed embedded frontend.
 
 Ordinary Linux orchestration, scoped-context and recorder cases already belong
 to these shards. All agents use the same ownership path. Policy rejects new

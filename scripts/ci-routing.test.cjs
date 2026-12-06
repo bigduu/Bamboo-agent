@@ -63,7 +63,10 @@ function assertRouting(source) {
   assert.match(arm64, /architecture: arm64/);
   assert.match(arm64, /test "\$RUNNER_ARCH" = ARM64/);
   assert.match(arm64, /assert.equal\(nativeTarget\(\), target/);
-  assert.match(arm64, /cargo test --locked --target "\$BAMBOO_TEST_TARGET" --test frontend_packaging -- --exact/);
+  assert.match(arm64, /args=\(test --locked --target "\$BAMBOO_TEST_TARGET" --test frontend_packaging\)/);
+  assert.match(arm64, /cargo "\$\{args\[@\]\}" -- --exact/);
+  assert.match(arm64, /if \[\[ "\$\{RUNNER_OS:-\}" == Windows \]\]; then\n[\s\S]*?rust-lld\.exe/);
+  assert.match(arm64, /args\+=\(--config "target\.\$BAMBOO_TEST_TARGET\.linker='\$linker'"\)/);
   assert.match(arm64, /grep -Fx "test \$case_name \.\.\. ok"/);
   assert.match(arm64, /binaryArchitecture\(path.join/);
   const arm64Evidence = arm64.split("      - name: Preserve failed ARM64 frontend evidence\n")[1];
@@ -112,11 +115,35 @@ test("ARM64 frontend failure retains both output streams and fails the job", t =
   ].join("\n");
   const result = spawnSync("bash", ["-c", `${fakeCargo}\n${script(step)}`], {
     encoding: "utf8",
-    env: { ...process.env, RUNNER_TEMP: directory, BAMBOO_TEST_TARGET: "aarch64-unknown-linux-gnu" },
+    env: { ...process.env, RUNNER_OS: "Linux", RUNNER_TEMP: directory, BAMBOO_TEST_TARGET: "aarch64-unknown-linux-gnu" },
   });
   assert.equal(result.status, 17, result.stderr);
   assert.equal(fs.readFileSync(path.join(directory, "bamboo-arm64-frontend.log"), "utf8"),
     "frontend test output\nbounded Host failure evidence\n");
+});
+
+test("Windows ARM64 passes the bundled linker only to the native frontend test", t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "bamboo-arm64-linker-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const target = "aarch64-pc-windows-msvc";
+  const linker = path.join(directory, "lib", "rustlib", target, "bin", "rust-lld.exe");
+  fs.mkdirSync(path.dirname(linker), { recursive: true });
+  fs.writeFileSync(linker, "#!/bin/bash\nprintf '%s\\n' \"$@\"\n", { mode: 0o755 });
+  const step = job(ci, "arm64-feature").split("      - name: Run the real Bamboo embedded frontend on ARM64\n")[1];
+  const fixture = [
+    "rustc() { printf '%s\\n' \"$RUNNER_TEMP\"; }",
+    "cygpath() { printf '%s\\n' \"$2\"; }",
+    "cargo() { printf '%s\\n' \"$@\"; return 17; }",
+  ].join("\n");
+  const result = spawnSync("bash", ["-c", `${fixture}\n${script(step)}`], {
+    encoding: "utf8",
+    env: { ...process.env, RUNNER_OS: "Windows", RUNNER_TEMP: directory, BAMBOO_TEST_TARGET: target },
+  });
+  assert.equal(result.status, 17, result.stderr);
+  assert.match(result.stdout, /-flavor\nlink\n--version\n/);
+  assert.deepEqual(fs.readFileSync(path.join(directory, "bamboo-arm64-frontend.log"), "utf8").trim().split("\n"),
+    ["test", "--locked", "--target", target, "--test", "frontend_packaging",
+      "--config", `target.${target}.linker='${linker}'`, "--", "--exact", "real_bamboo_binary_serves_the_required_embedded_frontend"]);
 });
 
 test("Linux project shell verification reuses the two required feature jobs", () => {

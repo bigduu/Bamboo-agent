@@ -79,7 +79,7 @@ test("actual Cargo runs split agent and server targets, doctests and examples on
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   for (const dir of ["src", "tests", "examples", "server/src", "server/tests", "server/examples", "recorder/src"]) fs.mkdirSync(path.join(root, dir), { recursive: true });
   fs.writeFileSync(path.join(root, "Cargo.toml"), '[package]\nname="bamboo-agent"\nversion="0.0.0"\nedition="2021"\n[workspace]\nmembers=[".","server","recorder"]\ndefault-members=[".","server"]\n');
-  fs.writeFileSync(path.join(root, "server/Cargo.toml"), '[package]\nname="bamboo-server"\nversion="0.0.0"\nedition="2021"\n[features]\ntest-utils=[]\n[[test]]\nname="env_cache_isolation"\nrequired-features=["test-utils"]\n');
+  fs.writeFileSync(path.join(root, "server/Cargo.toml"), '[package]\nname="bamboo-server"\nversion="0.0.0"\nedition="2021"\n');
   fs.writeFileSync(path.join(root, "recorder/Cargo.toml"), '[package]\nname="bamboo-tool-event-recorder-example"\nversion="0.0.0"\nedition="2021"\n');
   fs.writeFileSync(path.join(root, "recorder/src/lib.rs"), 'pub fn recorder() {}\n');
   const record = name => `use std::io::Write;writeln!(std::fs::OpenOptions::new().create(true).append(true).open(std::env::var("TEST_EVIDENCE").unwrap()).unwrap(),"${name}").unwrap();`;
@@ -92,18 +92,11 @@ test("actual Cargo runs split agent and server targets, doctests and examples on
   fs.writeFileSync(path.join(root, "server/src/lib.rs"), '/// ```\n/// assert_eq!(bamboo_server::answer(), 42);\n/// ```\npub fn answer()->u8{42}\n' +
     'mod browser { #[test] fn check(){' + record("srv-browser") + '} }\n' +
     'mod handlers { mod agent { mod chat { #[test] fn check(){' + record("srv-chat") + '} } mod execute { #[test] fn check(){' + record("srv-execute") + '} } }' +
-    ' mod settings { #[test] fn check(){' + record("srv-settings") + '}\n' +
-    '#[cfg(feature = "test-utils")] #[test] fn additive(){' + record("srv-feature-lib") + '} }\n' +
-    '#[test] fn other(){' + record("srv-handlers") + '} }\n' +
+    ' mod settings { #[test] fn check(){' + record("srv-settings") + '} } #[test] fn other(){' + record("srv-handlers") + '} }\n' +
     'mod app_state { #[test] fn check(){' + record("srv-app-state") + '} }\n#[test] fn other(){' + record("srv-other") + '}\n');
   fs.writeFileSync(path.join(root, "server/examples/demo.rs"), 'fn main(){}\n');
-  const serverTargets = Array.from({ length: 12 }, (_, i) => `srv_target_${i}`);
+  const serverTargets = ["env_cache_isolation", ...Array.from({ length: 12 }, (_, i) => `srv_target_${i}`)];
   for (const name of serverTargets) fs.writeFileSync(path.join(root, "server/tests", name + ".rs"), `#[test]fn check(){${record(name)}}\n`);
-  fs.writeFileSync(path.join(root, "server/tests/env_cache_isolation.rs"), '#[test]fn gated(){' + record("srv-feature-integration") + '}\n');
-  const featureContexts = [{ package: "bamboo-server", features: ["test-utils"], targets: [
-    { name: "bamboo_server", kind: "lib", added: ["handlers::settings::additive"] },
-    { name: "env_cache_isolation", kind: "test", added: ["gated"] },
-  ] }];
   const baseEnv = { ...process.env, RUNNER_TEMP: root, TEST_EVIDENCE: path.join(root, "evidence"), CARGO_INCREMENTAL: "0" };
   assert.equal(spawnSync("cargo", ["generate-lockfile", "--offline"], { cwd: root, env: baseEnv }).status, 0);
   const metadata = JSON.parse(spawnSync("cargo", ["metadata", "--locked", "--format-version", "1", "--no-deps"],
@@ -112,9 +105,8 @@ test("actual Cargo runs split agent and server targets, doctests and examples on
   const { SERVER_LIB_SHARDS } = require("./run-feature-tests.cjs");
   for (const shard of ["agent-core", "agent-tests-0", "agent-tests-1", "agent-tests-2", "agent-tests-3", ...SERVER_LIB_SHARDS, "server-tests-0", "server-tests-1"]) {
     const environment = { ...baseEnv, BAMBOO_FEATURE_SHARD: shard, CARGO_TARGET_DIR: path.join(root, "target", shard) };
-    const result = runFeatureTests({ root, environment, sourceCatalogSha, featureContexts, echoLog: false });
+    const result = runFeatureTests({ root, environment, sourceCatalogSha, featureContexts: [], echoLog: false });
     assert.equal(result.status, 0, JSON.stringify(result.contexts));
-    assert.equal(result.contexts.some(item => item.label === "feature-build-bamboo-server"), shard === "server-settings");
     if (shard === "agent-core" || shard === "server-tests-0") {
       const name = shard === "agent-core" ? "bamboo-agent" : "bamboo-server";
       assert.ok(result.contexts.some(item => item.label === `default-doc-${name}` && item.status === 0));
@@ -123,8 +115,7 @@ test("actual Cargo runs split agent and server targets, doctests and examples on
     }
   }
   assert.deepEqual(fs.readFileSync(baseEnv.TEST_EVIDENCE, "utf8").trim().split("\n").sort(),
-    ["binary", "unit", "srv-feature-lib", "srv-feature-integration",
-      ...targets, ...serverTargets, ...serverGroups.map(name => "srv-" + name)].sort());
+    ["binary", "unit", ...targets, ...serverTargets, ...serverGroups.map(name => "srv-" + name)].sort());
 });
 
 function packageMetadata(name, targets = []) { return { id: name, name, targets, features: {} }; }
@@ -154,7 +145,7 @@ test("ordinary owners preserve isolated defaults and feature owners select only 
       assert.deepEqual(args.slice(args.indexOf("--") + 1), SERIAL_STORAGE_SELECTORS.flatMap((name) => ["--skip", name]));
     } else assert.ok(!args.includes("--"));
   }
-  assert.equal(FEATURE_CONTEXTS.flatMap((context) => context.targets.flatMap((target) => target.added)).length, 22);
+  assert.equal(FEATURE_CONTEXTS.flatMap((context) => context.targets.flatMap((target) => target.added)).length, 20);
   assert.ok(FEATURE_CONTEXTS.find((context) => context.package === "bamboo-infrastructure")
     .targets.find((target) => target.name === "bamboo_infrastructure").added
     .includes("telemetry::config::tests::zero_export_sampling_keeps_local_spans_without_sending_them"));

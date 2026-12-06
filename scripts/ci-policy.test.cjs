@@ -272,7 +272,7 @@ legacyTest("legacy release matrices retain their original crate and server cover
 })
 
 test("feature shards preserve default configurations and complete explicit additive case ownership", () => {
-  const { selectedPackages, sourceFeatureHash, FEATURE_SOURCE_SHA256, FEATURE_CONTEXTS, cargoArguments } = require('./run-feature-tests.cjs')
+  const { selectedPackages, sourceFeatureHash, FEATURE_SOURCE_SHA256, FEATURE_CONTEXTS, cargoArguments, integrationTargets } = require('./run-feature-tests.cjs')
   const result = spawnSync('cargo', ['metadata', '--locked', '--format-version', '1', '--no-deps'], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 })
   assert.equal(result.status, 0, result.stderr)
   const metadata = JSON.parse(result.stdout), packages = selectedPackages(metadata)
@@ -292,11 +292,17 @@ test("feature shards preserve default configurations and complete explicit addit
   }
   assert.equal(sourceFeatureHash(packages, require('node:fs').realpathSync('.')), FEATURE_SOURCE_SHA256,
     'New feature-sensitive source requires a reviewed ownership update')
-  assert.equal(FEATURE_CONTEXTS.flatMap(context => context.targets.flatMap(target => target.added)).length, 22)
+  assert.equal(FEATURE_CONTEXTS.flatMap(context => context.targets.flatMap(target => target.added)).length, 20)
   assert.deepEqual(FEATURE_CONTEXTS.map(context => [context.package, context.features]), [
     ['bamboo-infrastructure', ['otel-otlp', 'test-utils']], ['bamboo-tickets', ['test-utils']],
-    ['bamboo-server', ['test-utils']], ['bamboo-agent', ['ticket-runtime-fixtures']],
+    ['bamboo-agent', ['ticket-runtime-fixtures']],
     ['bamboo-litellm-llms-types', ['schema']]])
+  const server = packages.find(owner => owner.name === "bamboo-server")
+  const envCacheOwners = ["server-tests-0", "server-tests-1"]
+    .filter(shard => integrationTargets(server, shard).includes("env_cache_isolation"))
+  assert.equal(envCacheOwners.length, 1)
+  assert.ok(server.dependencies.some(dep =>
+    dep.name === "bamboo-config" && dep.kind === "dev" && dep.features.includes("test-utils")))
   for (const context of FEATURE_CONTEXTS) {
     assert.ok(packages.some(owner => owner.name === context.package))
     assert.ok(!cargoArguments({ name: context.package }, context, true).includes('--all-features'))
@@ -775,7 +781,7 @@ legacyTest("server Cargo target layout keeps the unfiltered integration tail com
   assert.deepEqual(manifest.bin ?? [], [])
   assert.deepEqual(manifest.example ?? [], [])
   assert.deepEqual(manifest.bench ?? [], [])
-  assert.deepEqual(manifest.test, [{ name: "env_cache_isolation", path: "tests/env_cache_isolation.rs", "required-features": ["test-utils"] }])
+  assert.deepEqual(manifest.test ?? [], [])
   assert.deepEqual(manifest.features.default ?? [], [])
   assert.ok(manifest.features["test-utils"])
   assert.equal(existsSync(path.join(root, "src/main.rs")), false)

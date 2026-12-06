@@ -568,7 +568,15 @@ jobs:
         run: |
           set -euo pipefail
           case_name=real_bamboo_binary_serves_the_required_embedded_frontend
-          cargo test --locked --target "$BAMBOO_TEST_TARGET" --test frontend_packaging -- --exact "$case_name" 2>&1 \
+          args=(test --locked --target "$BAMBOO_TEST_TARGET" --test frontend_packaging)
+          if [[ "${RUNNER_OS:-}" == Windows ]]; then
+            sysroot="$(rustc --print sysroot | tr -d '\r')"
+            linker="$(cygpath -m "$sysroot/lib/rustlib/$BAMBOO_TEST_TARGET/bin/rust-lld.exe")"
+            test -f "$linker"
+            "$linker" -flavor link --version
+            args+=(--config "target.$BAMBOO_TEST_TARGET.linker='$linker'")
+          fi
+          cargo "${args[@]}" -- --exact "$case_name" 2>&1 \
             | tee "$RUNNER_TEMP/bamboo-arm64-frontend.log"
           tr -d '\r' < "$RUNNER_TEMP/bamboo-arm64-frontend.log" | grep -Fx "test $case_name ... ok"
           node - <<'NODE'
