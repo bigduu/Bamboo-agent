@@ -1,13 +1,18 @@
 //! Real CLI Host and current_exe Bamboo worker; only the remote model is fake.
 //! No fixture submits a resolved ceiling. Config and actual Project are inputs.
+#[path = "../support/listener_discovery.rs"]
+mod listener_discovery;
+
 use actix_web::{web, App, HttpResponse, HttpServer};
 use bamboo_agent_core::storage::Storage;
 use bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME;
 use bamboo_storage::SessionStoreV2;
 use futures::{stream, StreamExt};
+use listener_discovery::ListenerDiscovery;
 use serde_json::{json, Value};
 use std::{
     collections::BTreeSet,
+    net::TcpListener,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -282,9 +287,12 @@ impl Drop for Host {
         let _ = self.0.wait();
     }
 }
-fn start(data: &Path, port: u16) -> Host {
-    let log = std::fs::File::create(data.join("host.log")).unwrap();
-    Host(
+async fn start_ready_host(data: &Path, client: &reqwest::Client) -> (Host, String) {
+    // Keep another listener bound until this Host has reported and served its address.
+    let competitor = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let log_path = data.join("host.log");
+    let log = std::fs::File::create(&log_path).unwrap();
+    let mut host = Host(
         Command::new(env!("CARGO_BIN_EXE_bamboo"))
             .args([
                 "serve",
@@ -293,19 +301,59 @@ fn start(data: &Path, port: u16) -> Host {
                 "--bind",
                 "127.0.0.1",
                 "--port",
-                &port.to_string(),
+                "0",
                 "--data-dir",
             ])
             .arg(data)
             .current_dir(data)
             .env("HOME", data.join("home"))
             .env("BAMBOO_JIANDU_DATA_DIR", data.join("jiandu"))
-            .env("RUST_LOG", "warn")
+            .env("RUST_LOG", "warn,bamboo_server::server::entrypoints=info")
             .stdout(Stdio::from(log.try_clone().unwrap()))
             .stderr(Stdio::from(log))
             .spawn()
             .unwrap(),
-    )
+    );
+
+    let mut listener = ListenerDiscovery::new(0);
+    let address = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            assert!(
+                host.0.try_wait().unwrap().is_none(),
+                "actual Host exited: {}",
+                std::fs::read_to_string(&log_path).unwrap()
+            );
+            if let Some(address) = listener
+                .read(&log_path)
+                .expect("read current Host listener")
+            {
+                if client
+                    .get(format!("http://{address}/api/v1/health"))
+                    .send()
+                    .await
+                    .is_ok_and(|response| response.status().is_success())
+                {
+                    break address;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "Host must announce its listener and become healthy: {}",
+            std::fs::read_to_string(&log_path).unwrap()
+        )
+    });
+    assert_ne!(address, competitor.local_addr().unwrap());
+    assert_eq!(
+        TcpListener::bind(address)
+            .expect_err("Host still owns its listener")
+            .kind(),
+        std::io::ErrorKind::AddrInUse
+    );
+    (host, format!("http://{address}/api/v1"))
 }
 async fn fixture(case: Case) {
     eprintln!("actual named profile case {case:?}");
@@ -427,38 +475,12 @@ async fn fixture(case: Case) {
         serde_json::to_vec(&config).unwrap(),
     )
     .unwrap();
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let mut host = start(&data, port);
-    let base = format!("http://127.0.0.1:{port}/api/v1");
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(15))
         .build()
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            assert!(
-                host.0.try_wait().unwrap().is_none(),
-                "actual Host exited: {}",
-                std::fs::read_to_string(data.join("host.log")).unwrap()
-            );
-            if client
-                .get(format!("{base}/health"))
-                .send()
-                .await
-                .is_ok_and(|r| r.status().is_success())
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .unwrap();
+    let (mut host, base) = start_ready_host(&data, &client).await;
     let created = client.post(format!("{base}/chat")).json(&json!({"session_id":"native-root","message":"Delegate the authorized implementation","model":"native-root","provider":"openai","model_ref":{"provider":"openai","model":"native-root"},"thinking_mode":"ultra","permission_mode":"bypass","workspace_path":workspace,"project_id":project.id.clone()})).send().await.unwrap();
     assert!(
         created.status().is_success(),
@@ -1256,37 +1278,12 @@ async fn actual_implementer_reviewer_bounded_handoff_and_correction() {
         serde_json::to_vec(&config).unwrap(),
     )
     .unwrap();
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let mut host = start(&data, port);
-    let base = format!("http://127.0.0.1:{port}/api/v1");
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(15))
         .build()
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            assert!(
-                host.0.try_wait().unwrap().is_none(),
-                "actual Host exited during startup"
-            );
-            if client
-                .get(format!("{base}/health"))
-                .send()
-                .await
-                .is_ok_and(|r| r.status().is_success())
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .unwrap();
+    let (mut host, base) = start_ready_host(&data, &client).await;
     let created=client.post(format!("{base}/chat")).json(&json!({"session_id":HANDOFF_ROOT,
         "message":"Implement answer.txt, independently review concrete evidence, and issue a narrow correction if the claim is wrong.",
         "model":"handoff-root","provider":"openai","model_ref":{"provider":"openai","model":"handoff-root"},
