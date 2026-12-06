@@ -1879,7 +1879,9 @@ test('hover and straight drag change the shared page and reject stale coordinate
     }
     if (['/navigate-on-drop', '/navigate-on-down', '/navigate-on-move', '/navigate-on-slow-drop', '/navigate-on-chain-drop', '/navigate-on-popup-drop'].includes(request.url)) {
       const onDown = request.url === '/navigate-on-down' ? 'onmousedown="location.href=\'/after-down\'"' : '';
-      const onMove = request.url === '/navigate-on-move' ? 'onpointermove="if(event.buttons)location.href=\'/after-move\'"' : '';
+      // This leg checks navigation triggered by a button-held pointer move.
+      const navigatesOnMove = request.url === '/navigate-on-move';
+      const onMove = navigatesOnMove ? 'onpointermove="if(event.buttons)location.href=\'/after-move\'"' : '';
       const onDrop = request.url === '/navigate-on-drop' ? 'location.href=\'/after-drop\'' :
         request.url === '/navigate-on-slow-drop' ? 'location.href=\'/slow-drop\'' :
           request.url === '/navigate-on-chain-drop' ? 'location.href=\'/chain-first\'' :
@@ -1888,7 +1890,7 @@ test('hover and straight drag change the shared page and reject stale coordinate
         body { margin: 0; }
         #source { position: absolute; left: 20px; top: 80px; width: 80px; height: 80px; background: blue; }
         #drop { position: absolute; left: 220px; top: 80px; width: 100px; height: 80px; background: green; }
-      </style><div id="source" draggable="true" ${onDown} ${onMove} ondragstart="event.dataTransfer.setData('text/plain','source')">Drag</div>
+      </style><div id="source" draggable="${!navigatesOnMove}" ${onDown} ${onMove} ondragstart="event.dataTransfer.setData('text/plain','source')">Drag</div>
       <div id="drop" ondragover="event.preventDefault()" ondrop="event.preventDefault();${onDrop}">Drop</div>`);
       return;
     }
