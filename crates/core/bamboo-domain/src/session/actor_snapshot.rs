@@ -152,6 +152,8 @@ pub struct PublicLocalTaskObservation {
 
 /// Separate opt-in wire shape: adding diagnostics must not alter v1 bodies or
 /// identities. Only whitelisted observations appear here, never private proof.
+/// A current native Child binding can also supply `placement_class = local`
+/// in this view. It describes the Bamboo runtime that admitted the execution.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct PublicActorSnapshotNodeV2 {
     #[serde(flatten)]
