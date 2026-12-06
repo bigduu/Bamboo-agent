@@ -13,8 +13,7 @@ use bamboo_domain::{
     is_root_planned_update_attempt, root_planned_update_prior_projection_sha256, ActorActivation,
     ActorActivationClaim, ActorActivationFence, ActorActivationFinish, ActorActivationStatus,
     ActorAncestorObservation, ActorControlPlaneBinding, ActorDirectoryEntry, ActorDirectoryError,
-    ActorDirectoryPort, ActorLogicalState, ActorPlacementClass, ActorPlacementRef, ActorSession,
-    ProjectId, Session,
+    ActorDirectoryPort, ActorLogicalState, ActorPlacementRef, ActorSession, ProjectId, Session,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
