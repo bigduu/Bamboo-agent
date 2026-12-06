@@ -99,6 +99,8 @@ cargo test test_bamboo_config_default
 Feature GitHub CI runs [one shared Unit/E2E executor](docs/testing/ci-test-blocks.md).
 Native-platform and retained historical release jobs can be rerun independently.
 
+Use `node scripts/test-full.cjs` to run the default suite with bounded parallelism.
+
 For opt-in local groups, compile once per explicit input profile and retain
 independent group evidence with the [grouped test controller](docs/testing/test-groups.md).
 Its lightweight fixtures need only Node; it changes no CI or release gate.

@@ -1,8 +1,5 @@
 //! Actual Host/native processes with a controlled provider; no semantic PASS.
-#![cfg(unix)]
-#[path = "support/ticket_runtime.rs"]
-mod fixture;
-use fixture::{command, post, Fixture};
+use crate::fixture::{command, post, Fixture};
 use serde_json::{json, Value};
 use std::{sync::atomic::Ordering, time::Duration};
 

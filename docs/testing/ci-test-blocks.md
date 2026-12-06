@@ -11,6 +11,21 @@ binary, integration and doctest cases each run once. Do not combine the selected
 workspace feature unification can enable test utilities in production-default
 dependencies. Unit/E2E are logical target groups, not separate build jobs.
 
+The Unix Actor integration cases share three harnesses. Run a single module
+with a test-name filter, for example
+`cargo test --locked -p bamboo-agent --test actor_recovery child_owner_replacement::`.
+
+| Shard | Harness | Cases |
+| --- | --- | --- |
+| agent-tests-1 | `actor_recovery` | Child owner replacement, Root writer, Root inbox |
+| agent-tests-2 | `actor_dispatch` | Compact facade, named profiles, remote broker activation |
+| agent-tests-3 | `local_actor` | Zero-tool Actor, native tool ceiling, Supervisor inspection |
+
+Each case retains its own data and provider. Real lease waits overlap with
+independent cases in the same harness. The Ticket fixture's startup-log
+regression runs once in `ticket_runtime`. This harness reuses the same
+fixture for nine synthetic Ticket modules and runs on `agent-tests-0`.
+
 Each additive owner shares a shard with its relevant default catalog; serial
 selections and the SSH fixture stay with their package. Dependencies may be compiled in more than one isolated runner; the
 workflow does not run a separate workspace build or repeat a test selection.
@@ -29,7 +44,7 @@ Only these additive feature owners run extra cases:
 | Infrastructure | otel-otlp, test-utils | 5 OTLP, 1 shutdown, 1 public test-API |
 | Tickets | test-utils | 5 file publication/reconciliation fault cases |
 | Server | test-utils | 1 credential Unit case, 1 env-cache integration case |
-| Agent | ticket-runtime-fixtures | 3 publication, 1 file reconciliation cases |
+| Agent | ticket-runtime-fixtures | 3 publication, 1 file reconciliation case |
 
 Each owner first compiles its selected targets and compares their actual test
 catalog with the independently tested default catalog. Added/removed names must

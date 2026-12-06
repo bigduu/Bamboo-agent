@@ -1,6 +1,5 @@
 //! Real CLI Host and current_exe Bamboo worker; only the remote model is fake.
 //! No fixture submits a resolved ceiling. Config and actual Project are inputs.
-#![cfg(unix)]
 use actix_web::{web, App, HttpResponse, HttpServer};
 use bamboo_agent::server::{
     app_state::AppState,
@@ -12,6 +11,7 @@ use bamboo_domain::{
     ChildContextPacket, Role, Session, SessionKind, DISCOVERY_CONTROL_FALLBACK_TOOL_NAME,
 };
 use bamboo_storage::SessionStoreV2;
+use futures::{stream, StreamExt};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeSet,
@@ -783,19 +783,19 @@ async fn fixture(case: Case) {
             "Child caller must be rejected: {denied}"
         );
     }
-    handle.stop(true).await;
+    handle.stop(false).await;
 }
 #[actix_web::test]
 async fn actual_host_and_fresh_worker_native_ceiling_cases() {
-    for case in [
+    stream::iter([
         Case::Write,
         Case::Narrow,
         Case::Unassigned,
         Case::Legacy,
         Case::Archived,
-    ] {
-        Box::pin(fixture(case)).await;
-    }
+    ])
+    .for_each_concurrent(2, |case| Box::pin(fixture(case)))
+    .await;
 }
 
 #[tokio::test]
@@ -833,6 +833,6 @@ async fn old_worker_capability_report_cannot_admit_native_ceiling() {
 #[actix_web::test]
 async fn actual_child_forced_request_is_durable_before_parent_review() {
     for case in [Case::ForcedApproval, Case::ForcedApprove] {
-        Box::pin(fixture(case)).await;
+        fixture(case).await;
     }
 }

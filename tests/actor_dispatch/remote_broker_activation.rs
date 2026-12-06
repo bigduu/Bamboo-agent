@@ -1,5 +1,4 @@
 //! Actual Host/SubAgent → pinned strict WSS → same-source resident BambooRuntime.
-#![cfg(unix)]
 use actix_web::{web, App, HttpResponse, HttpServer};
 use bamboo_agent_core::storage::Storage;
 use bamboo_broker::{client_config_trusting_cert, BrokerClient};
@@ -1335,7 +1334,7 @@ async fn fixture(forwarded_idle_draft: bool) {
         p.nested_draft.store(false, Ordering::SeqCst);
         h.stop();
         resident.stop();
-        handle.stop(true).await;
+        handle.stop(false).await;
         drop(_broker);
         std::fs::remove_dir_all(&data).unwrap();
         return;
@@ -1582,7 +1581,7 @@ async fn fixture(forwarded_idle_draft: bool) {
             .any(|m| m.content == "REMOTE_NATIVE_REPLY"));
     }
     assert_eq!(p.calls.load(Ordering::SeqCst), 6);
-    handle.stop(true).await;
+    handle.stop(false).await;
     drop(_broker);
     std::fs::remove_dir_all(&data).unwrap();
 }

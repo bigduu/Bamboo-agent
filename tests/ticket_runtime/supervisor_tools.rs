@@ -1,10 +1,7 @@
 //! Real Host model-tool dispatch using a controlled provider, not semantics.
-#![cfg(unix)]
-#[path = "support/ticket_runtime.rs"]
-mod fixture;
+use crate::fixture::{post, Fixture};
 use bamboo_domain::{Storage, DEFAULT_SUPERVISOR_SESSION_ID};
 use bamboo_storage::SessionStoreV2;
-use fixture::{post, Fixture};
 use serde_json::json;
 use std::{sync::atomic::Ordering, time::Duration};
 

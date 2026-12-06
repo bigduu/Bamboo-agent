@@ -286,7 +286,7 @@ test("feature shards preserve default configurations and complete explicit addit
   }
   assert.equal(sourceFeatureHash(packages, require('node:fs').realpathSync('.')), FEATURE_SOURCE_SHA256,
     'New feature-sensitive source requires a reviewed ownership update')
-  assert.equal(FEATURE_CONTEXTS.flatMap(context => context.targets.flatMap(target => target.added)).length, 23)
+  assert.equal(FEATURE_CONTEXTS.flatMap(context => context.targets.flatMap(target => target.added)).length, 22)
   assert.deepEqual(FEATURE_CONTEXTS.map(context => [context.package, context.features]), [
     ['bamboo-infrastructure', ['otel-otlp', 'test-utils']], ['bamboo-tickets', ['test-utils']],
     ['bamboo-server', ['test-utils']], ['bamboo-agent', ['ticket-runtime-fixtures']],
@@ -1529,7 +1529,7 @@ test("frontend acceptance preserves the locked build, focused tests and actual-h
     ["run: cargo build --locked", "run: true"],
     ["cargo test --locked --no-run -p bamboo-agent --test frontend_packaging\n", "cargo test --locked --no-run\n"],
     ["cargo test --locked --no-fail-fast -p bamboo-agent --test frontend_packaging\n", "cargo test --locked --no-fail-fast\n"],
-    ["--test frontend_packaging", "--test ordinary_root_actor_writer"],
+    ["--test frontend_packaging", "--test actor_recovery"],
     ["--test frontend_build_contract", "--tests"],
     ["--lib services::frontend_package::tests", "--lib"],
     ["cargo test --locked --no-fail-fast -p bamboo-server --test frontend_build_contract", "cargo test --locked --no-fail-fast -p bamboo-server --test frontend_build_contract -- --skip slow"],

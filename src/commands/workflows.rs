@@ -48,12 +48,17 @@ mod tests {
 
     #[tokio::test]
     async fn save_workflow_rejects_unsafe_names() {
-        for bad in ["test/workflow", "test\\workflow", "..workflow", "", "wf@#$"] {
+        for bad in [
+            "../unsafe",
+            "test/workflow",
+            "test\\workflow",
+            "..workflow",
+            "",
+            "wf@#$",
+        ] {
             let result = save_workflow(bad.to_string(), "content".to_string()).await;
             assert!(
-                result
-                    .as_ref()
-                    .is_err_and(|e| e.contains("Invalid workflow name")),
+                result.as_ref().is_err_and(|e| e == "Invalid workflow name"),
                 "save_workflow must reject {bad:?}, got {result:?}"
             );
         }
@@ -61,12 +66,17 @@ mod tests {
 
     #[tokio::test]
     async fn delete_workflow_rejects_unsafe_names() {
-        for bad in ["test/workflow", "test\\workflow", "..workflow", "", "wf@#$"] {
+        for bad in [
+            "../unsafe",
+            "test/workflow",
+            "test\\workflow",
+            "..workflow",
+            "",
+            "wf@#$",
+        ] {
             let result = delete_workflow(bad.to_string()).await;
             assert!(
-                result
-                    .as_ref()
-                    .is_err_and(|e| e.contains("Invalid workflow name")),
+                result.as_ref().is_err_and(|e| e == "Invalid workflow name"),
                 "delete_workflow must reject {bad:?}, got {result:?}"
             );
         }

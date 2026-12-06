@@ -1,9 +1,8 @@
 //! Real ordinary Root execution authority, independent Hosts, and a surviving
 //! old provider stream. Only the provider and fixture-owned process scheduling
 //! are controlled. The fixture never creates an Actor claim for either Host.
-#![cfg(unix)]
 
-#[path = "support/root_probe_evidence.rs"]
+#[path = "../support/root_probe_evidence.rs"]
 mod root_probe_evidence;
 
 use actix_web::{web, App, HttpResponse, HttpServer};
@@ -937,7 +936,7 @@ async fn planned_update_commits_real_predecessor_and_resumes_roots_in_a_successo
         .iter()
         .all(|calls| calls.load(Ordering::SeqCst) == 2));
     probe.release_successor[crash_index].send_replace(true);
-    gateway_handle.stop(true).await;
+    gateway_handle.stop(false).await;
     gateway_task.await.unwrap().unwrap();
 }
 
@@ -1395,7 +1394,7 @@ async fn ordinary_root_execution_claims_and_finishes_its_production_actor() {
     })
     .await
     .expect("a legitimate owner finishes its own activation");
-    fixture.provider.stop(true).await;
+    fixture.provider.stop(false).await;
 }
 
 #[actix_web::test]
@@ -1674,5 +1673,5 @@ async fn surviving_root_writer_rejects_old_output_after_real_host_lease_reclaim(
     assert!(history.to_string().contains(NEW_REPLY));
     assert!(!history.to_string().contains(OLD_REPLY));
     assert_eq!(fixture.probe.calls.load(Ordering::SeqCst), 2);
-    fixture.provider.stop(true).await;
+    fixture.provider.stop(false).await;
 }

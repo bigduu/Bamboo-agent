@@ -1,11 +1,8 @@
 //! Actual Host/Inbox/model-tool/Runtime evidence with a controlled provider.
 //! Real-model semantic evaluation lives in ticket_model_semantics separately.
-#![cfg(unix)]
-#[path = "support/ticket_runtime.rs"]
-mod fixture;
+use crate::fixture::{command, get, post, Fixture};
 use bamboo_domain::{Storage, DEFAULT_SUPERVISOR_SESSION_ID};
 use bamboo_storage::SessionStoreV2;
-use fixture::{command, get, post, Fixture};
 use serde_json::{json, Value};
 use std::{sync::atomic::Ordering, time::Duration};
 

@@ -1,10 +1,10 @@
 //! Real CLI Host and current_exe Bamboo worker; only the remote model is fake.
 //! No fixture submits a resolved ceiling. Config and actual Project are inputs.
-#![cfg(unix)]
 use actix_web::{web, App, HttpResponse, HttpServer};
 use bamboo_agent_core::storage::Storage;
 use bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME;
 use bamboo_storage::SessionStoreV2;
+use futures::{stream, StreamExt};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeSet,
@@ -540,7 +540,7 @@ async fn fixture(case: Case) {
                 .any(|message| message.content.contains("named_profile_")));
             drop(requests);
             drop(host);
-            handle.stop(true).await;
+            handle.stop(false).await;
             return;
         }
         assert!(child.len() >= 7);
@@ -665,11 +665,11 @@ async fn fixture(case: Case) {
             .is_none_or(|state| state.waiting_for_children.is_none()));
     }
     drop(host);
-    handle.stop(true).await;
+    handle.stop(false).await;
 }
 #[actix_web::test]
 async fn actual_named_profiles_reach_provider_and_native_dispatch() {
-    for case in [
+    stream::iter([
         Case::Implementer,
         Case::Explorer,
         Case::Reviewer,
@@ -680,20 +680,20 @@ async fn actual_named_profiles_reach_provider_and_native_dispatch() {
         Case::ExplicitModel,
         Case::Duplicate,
         Case::Invalid,
-    ] {
-        Box::pin(fixture(case)).await;
-    }
+    ])
+    .for_each_concurrent(2, |case| Box::pin(fixture(case)))
+    .await;
 }
 
 #[actix_web::test]
 async fn actual_builtin_roles_reach_provider_and_native_dispatch() {
-    for case in [
+    stream::iter([
         Case::BuiltinImplementer,
         Case::BuiltinExplorer,
         Case::BuiltinReviewer,
-    ] {
-        Box::pin(fixture(case)).await;
-    }
+    ])
+    .for_each_concurrent(2, |case| Box::pin(fixture(case)))
+    .await;
 }
 // Deterministic provider script, not a claim of autonomous bug discovery.
 const HANDOFF_ROOT: &str = "handoff-root";
@@ -1493,5 +1493,5 @@ async fn actual_implementer_reviewer_bounded_handoff_and_correction() {
             assert!(names.contains(tool), "Root {tool} missing from {names:?}");
         }
     }
-    handle.stop(true).await;
+    handle.stop(false).await;
 }

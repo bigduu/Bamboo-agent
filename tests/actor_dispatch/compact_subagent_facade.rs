@@ -1,6 +1,5 @@
 //! Real CLI Host → default current_exe worker. Only the model endpoint is fake.
-#![cfg(unix)]
-#[path = "support/listener_discovery.rs"]
+#[path = "../support/listener_discovery.rs"]
 mod listener_discovery;
 
 use actix_web::{web, App, HttpResponse, HttpServer};
@@ -780,5 +779,5 @@ async fn fixture(role: Option<&'static str>, fast_grandchild: bool) {
         }
     }
     drop(host);
-    provider_handle.stop(true).await;
+    provider_handle.stop(false).await;
 }

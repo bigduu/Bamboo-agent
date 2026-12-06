@@ -1,7 +1,6 @@
 //! Independent same-machine Hosts replace expired zero-tool legacy Worker owners.
 //! The fixture explicitly selects the retained process backend.
 //! Fixtures pause an initial owner or delay its real pre-ACK release requests.
-#![cfg(unix)]
 use actix_web::{web, App, HttpResponse, HttpServer};
 use bamboo_agent_core::storage::Storage;
 use bamboo_domain::{ActorActivationStatus, ActorDirectoryPort, Role, SessionInboxPort};
@@ -18,7 +17,7 @@ use std::{
     time::Duration,
 };
 
-#[path = "support/delayed_initial_release.rs"]
+#[path = "../support/delayed_initial_release.rs"]
 mod delayed_initial_release;
 use delayed_initial_release::ReleaseProxy;
 
@@ -1114,7 +1113,7 @@ async fn replacement_fixture(delayed_release: bool) {
     drop(events);
     drop(b);
     drop(a);
-    provider_handle.stop(true).await;
+    provider_handle.stop(false).await;
 }
 
 #[actix_web::test]

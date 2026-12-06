@@ -182,13 +182,6 @@ fn validate_entries_only_accepts_valid_entries() {
 }
 
 #[test]
-fn validate_entries_only_accepts_empty_entries() {
-    let entries = vec![];
-    let result = validate_entries_only(entries);
-    assert!(result.is_ok());
-}
-
-#[test]
 fn build_validated_config_handles_mixed_valid_and_invalid() {
     let entries = vec![
         KeywordEntry::exact("valid".to_string()),

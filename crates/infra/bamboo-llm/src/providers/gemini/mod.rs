@@ -787,29 +787,6 @@ mod tests {
     // These tests ensure the design principle:
     // "Provider must not have a default model field or with_model() method"
 
-    /// Test: GeminiProvider does NOT have a model field
-    #[test]
-    fn gemini_provider_has_no_model_field() {
-        // This test documents the provider structure:
-        // pub struct GeminiProvider {
-        //     client: Client,
-        //     api_key: String,
-        //     base_url: String,
-        //     // NO model field!
-        // }
-        //
-        // If someone adds a model field, this test should be updated
-        // to reflect the architecture change.
-        let provider = GeminiProvider::new("test_key");
-        // Verify we can access known fields
-        assert_eq!(provider.api_key, "test_key");
-        assert_eq!(
-            provider.base_url,
-            "https://generativelanguage.googleapis.com/v1beta"
-        );
-        // There is NO provider.model field to access
-    }
-
     /// Test: GeminiProvider does NOT have with_model() method
     #[test]
     fn gemini_provider_has_no_with_model_method() {

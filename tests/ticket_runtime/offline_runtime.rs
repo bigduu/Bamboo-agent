@@ -1,14 +1,12 @@
 //! Actual Host/native processes; synthetic provider, no production data.
-#![cfg(unix)]
-#[path = "support/ticket_runtime.rs"]
-mod fixture;
+use crate::fixture;
+use crate::fixture::{command, get, post, Fixture};
 use bamboo_agent::ticket_cli;
 use bamboo_domain::{
     ActorActivationStatus, ActorDirectoryEntry, ActorLogicalState, Role, Storage, TaskList,
 };
 use bamboo_engine::{ticket_runtime, ticket_worker_plan::tickets::*};
 use bamboo_storage::SessionStoreV2;
-use fixture::{command, get, post, Fixture};
 use serde_json::{json, Value};
 use std::{process::Command, sync::atomic::Ordering, time::Duration};
 
