@@ -87,7 +87,12 @@ pub async fn get(client: &reqwest::Client, base: &str, path: &str) -> Value {
     serde_json::from_str(&body).unwrap()
 }
 
-pub async fn post(client: &reqwest::Client, base: &str, path: &str, request: &Value) -> Value {
+async fn post_response(
+    client: &reqwest::Client,
+    base: &str,
+    path: &str,
+    request: &Value,
+) -> (reqwest::StatusCode, String) {
     let response = client
         .post(format!("{base}{path}"))
         .json(request)
@@ -96,8 +101,40 @@ pub async fn post(client: &reqwest::Client, base: &str, path: &str, request: &Va
         .unwrap_or_else(|error| panic!("POST {path} transport failed before response: {error:?}"));
     let status = response.status();
     let body = response.text().await.unwrap();
+    (status, body)
+}
+
+pub async fn post(client: &reqwest::Client, base: &str, path: &str, request: &Value) -> Value {
+    let (status, body) = post_response(client, base, path, request).await;
     assert!(status.is_success(), "POST {path}: {status} {body}");
     serde_json::from_str(&body).unwrap()
+}
+
+pub async fn dispatch_with_settings_retry(
+    client: &reqwest::Client,
+    base: &str,
+    request: &Value,
+) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (status, body) = post_response(client, base, "/tickets/dispatch", request).await;
+        if status.is_success() {
+            return serde_json::from_str(&body).unwrap();
+        }
+        let settings_locked = status == reqwest::StatusCode::LOCKED
+            && serde_json::from_str::<Value>(&body).is_ok_and(|response| {
+                response["error"]["message"]
+                    == "resource_blocked: Retry the dispatch after Work settings finish updating."
+            });
+        assert!(
+            settings_locked && tokio::time::Instant::now() < deadline,
+            "POST /tickets/dispatch for {}: {status} {body}",
+            request["operation_id"]
+        );
+        // This refusal precedes publication. Keep the exact prepared command
+        // and retry it once the settings writer releases the lock.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 pub async fn command(client: &reqwest::Client, base: &str, id: &str, operations: Value) -> Value {
