@@ -55,3 +55,6 @@ pub(crate) mod scheduled_startup_test_hooks {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use tests::{checked_selection_probe, selection_probe};
