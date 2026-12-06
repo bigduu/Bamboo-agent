@@ -415,6 +415,10 @@ pub trait ChildSessionPort: Send + Sync {
     ) -> Result<Session, ChildSessionError> {
         self.load_child_for_parent(caller_id, child_id).await
     }
+    /// Inspect the current physical stop observation for an authorized Child.
+    async fn is_child_stop_unconfirmed(&self, _child: &Session) -> bool {
+        false
+    }
     /// Read bounded operational evidence for an already authorized direct child.
     /// Implementations without a durable diagnostic source must say so.
     async fn inspect_child_diagnostics(
