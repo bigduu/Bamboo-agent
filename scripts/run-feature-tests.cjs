@@ -434,7 +434,7 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // V2 cleanup coverage also protects the Actor lineage. Additive cases are unchanged.
 // Ticket fixtures use the local full-suite runner scratch directory.
 // Agent shard zero owns the default and additive Ticket fixture selections.
-const FEATURE_SOURCE_SHA256 = "e73d07f758e8f687317e24ed259e170d8a636de868ccdb230fa45c38bd0f1907";
+const FEATURE_SOURCE_SHA256 = "ca6eed4163fbdc1aeaf2c0bd26d499053cad6e218a11926df3ba64ed197d0914";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
