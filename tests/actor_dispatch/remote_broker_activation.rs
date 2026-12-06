@@ -174,21 +174,38 @@ async fn response(body: web::Json<Value>, p: web::Data<Probe>) -> HttpResponse {
         }
         if p.nested_draft.load(Ordering::SeqCst) {
             let messages = body["messages"].as_array().unwrap();
-            if let Some(result) = messages.iter().find(|message| {
-                message["role"] == "tool" && message["tool_call_id"] == "worker-idle-draft"
-            }) {
-                let content = result["content"].as_str().unwrap();
+            let tool_result = |id: &str| {
+                messages
+                    .iter()
+                    .find(|message| message["role"] == "tool" && message["tool_call_id"] == id)
+                    .and_then(|message| message["content"].as_str())
+            };
+            let declares = |name: &str| {
+                body["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tool| tool["function"]["name"] == name)
+            };
+            if let Some(content) = tool_result("worker-idle-draft") {
                 let created: Value = serde_json::from_str(content).unwrap_or_else(|error| {
                     panic!("forwarded draft did not return a result: {error}; {content}")
                 });
                 assert_eq!(created["status"], "created");
                 *p.nested_draft_id.lock().unwrap() =
                     Some(created["child_session_id"].as_str().unwrap().to_owned());
-                if let Some(probe) = messages.iter().find(|message| {
-                    message["role"] == "tool" && message["tool_call_id"] == "worker-peer-list"
-                }) {
-                    *p.peer_probe_result.lock().unwrap() =
-                        probe["content"].as_str().map(str::to_owned);
+                let declared = declares("session_message");
+                let result = tool_result("worker-peer-list").map(str::to_owned).or_else(|| {
+                    if declared {
+                        None
+                    } else {
+                        tool_result("worker-peer-discover").map(|result| {
+                            format!("Worker capability discovery did not expose session_message: {result}")
+                        })
+                    }
+                });
+                if let Some(result) = result {
+                    *p.peer_probe_result.lock().unwrap() = Some(result);
                     return HttpResponse::Ok()
                         .content_type("text/event-stream")
                         .streaming(async_stream::stream! {
@@ -198,17 +215,27 @@ async fn response(body: web::Json<Value>, p: web::Data<Probe>) -> HttpResponse {
                             }
                         });
                 }
+                let (id, name, args) = if declared {
+                    (
+                        "worker-peer-list",
+                        "session_message",
+                        json!({"action":"list_targets"}),
+                    )
+                } else {
+                    assert!(declares("discover_capabilities"));
+                    (
+                        "worker-peer-discover",
+                        "discover_capabilities",
+                        json!({"query":"session_message","limit":1}),
+                    )
+                };
                 (
-                    json!({"tool_calls":[{"index":0,"id":"worker-peer-list","type":"function",
-                        "function":{"name":"session_message","arguments":"{\"action\":\"list_targets\"}"}}]}),
+                    json!({"tool_calls":[{"index":0,"id":id,"type":"function",
+                        "function":{"name":name,"arguments":args.to_string()}}]}),
                     "tool_calls",
                 )
             } else {
-                assert!(body["tools"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|tool| { tool["function"]["name"] == "SubAgent" }));
+                assert!(declares("SubAgent"));
                 let args = json!({
                     "action":"create", "title":"Forwarded idle draft",
                     "responsibility":"Keep this draft idle",

@@ -3,7 +3,10 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use bamboo_agent_core::tools::{Tool, ToolClass, ToolCtx, ToolError, ToolOutcome, ToolResult};
+use bamboo_agent_core::tools::{
+    FrameworkSessionToolGuard, FrameworkSessionToolKind, Tool, ToolCall, ToolClass, ToolCtx,
+    ToolError, ToolOutcome, ToolResult,
+};
 use bamboo_domain::{SessionInboxError, SessionMessageDeliveryIntent};
 use bamboo_engine::{SessionMessenger, SessionMessengerError, SessionPeerDeliveryReceipt};
 use serde::Deserialize;
@@ -82,6 +85,33 @@ impl SessionPeerDiscoveryTool {
     pub fn new(host: bamboo_subagent::executor::HostBridge, session_id: String) -> Self {
         Self { host, session_id }
     }
+
+    fn validate_request(&self, args: &Value, ctx: &ToolCtx) -> Result<(), ToolError> {
+        if ctx.session_id() != Some(self.session_id.as_str()) {
+            return Err(ToolError::Execution(
+                "session_message requires the active Worker Session".into(),
+            ));
+        }
+        if args != &json!({"action":"list_targets"}) {
+            return Err(ToolError::InvalidArguments(
+                "expected session_message list_targets".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl FrameworkSessionToolGuard for SessionPeerDiscoveryTool {
+    async fn check(
+        &self,
+        _: FrameworkSessionToolKind,
+        _: &ToolCall,
+        args: &Value,
+        ctx: &ToolCtx,
+    ) -> Result<(), ToolError> {
+        self.validate_request(args, ctx)
+    }
 }
 
 #[async_trait]
@@ -108,16 +138,7 @@ impl Tool for SessionPeerDiscoveryTool {
     }
 
     async fn invoke(&self, args: Value, ctx: ToolCtx) -> Result<ToolOutcome, ToolError> {
-        if ctx.session_id() != Some(self.session_id.as_str()) {
-            return Err(ToolError::Execution(
-                "session_message requires the active Worker Session".into(),
-            ));
-        }
-        if args != json!({"action":"list_targets"}) {
-            return Err(ToolError::InvalidArguments(
-                "expected session_message list_targets".into(),
-            ));
-        }
+        self.validate_request(&args, &ctx)?;
         let peers = self
             .host
             .list_peer_targets()
@@ -745,7 +766,19 @@ mod tests {
         use bamboo_subagent::executor::{HostBridge, HostRequestKind};
 
         let (bridge, mut requests) = HostBridge::channel();
-        let tool = SessionPeerDiscoveryTool::new(bridge, "worker".into());
+        let tool = Arc::new(SessionPeerDiscoveryTool::new(bridge, "worker".into()));
+        let tools = crate::framework_session_tools::assemble_remote_peer_discovery(
+            Arc::new(bamboo_tools::BuiltinToolExecutor::new()),
+            tool.clone(),
+        );
+        let proof = tools
+            .framework_session_tool_for_exact("session_message")
+            .unwrap();
+        assert_eq!(proof.kind(), FrameworkSessionToolKind::Message);
+        assert_eq!(
+            proof.schema().function.parameters["properties"]["action"]["enum"],
+            json!(["list_targets"])
+        );
         let mut context = ToolCtx::none("peer-list");
         context.session_id = Some(Arc::from("worker"));
         let list = json!({"action":"list_targets"});

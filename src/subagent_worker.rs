@@ -2300,10 +2300,12 @@ impl ChildExecutor for BambooRuntimeExecutor {
                 let base = run_tools
                     .take()
                     .unwrap_or_else(|| self.agent.default_tools().clone());
-                run_tools = Some(Arc::new(bamboo_server::tools::OverlayToolExecutor::new(
-                    base,
-                    Arc::new(tool),
-                )));
+                run_tools = Some(
+                    bamboo_server::server_tools::framework_session_tools::assemble_remote_peer_discovery(
+                        base,
+                        Arc::new(tool),
+                    ),
+                );
             }
         }
         if let Some(tools) = run_tools {
