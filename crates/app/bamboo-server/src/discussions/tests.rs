@@ -395,6 +395,60 @@ async fn exercise_proactive_participation() {
         "peer progress and later opt-out messages generate no additional activation"
     );
     assert!(!page.to_string().contains("PRIVATE"));
+
+    let mention = response_json(client.post(&post_url).json(&json!({
+        "operation_id":Uuid::new_v4(), "text":"Queue a directed review request.",
+        "mention":reviewer,
+    })))
+    .await;
+    let mention_sequence = mention["sequence"].as_u64().unwrap();
+    host.state.discussions.poll().await.unwrap();
+    let queued = host.state.session_inbox.claim("reviewer", 8).await.unwrap();
+    assert_eq!(queued.len(), 1);
+    host.state
+        .session_inbox
+        .ack("reviewer", &queued[0])
+        .await
+        .unwrap();
+
+    // Simulate an Inbox receipt surviving its cursor checkpoint across a setting change.
+    response_json(client.patch(format!("{add_url}/{reviewer}")).json(&json!({
+        "role":"Review boundary cases","auto_participate":true
+    })))
+    .await;
+    let reviewer_id = Uuid::parse_str(reviewer).unwrap();
+    host.state
+        .discussions
+        .store
+        .update(move |state| {
+            let binding = state
+                .group_bindings_mut(group)
+                .find(|binding| binding.member.id == reviewer_id)
+                .unwrap();
+            binding.delivery_cursor = mention_sequence - 1;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let fresh = response_json(client.post(&post_url).json(&json!({
+        "operation_id":Uuid::new_v4(), "text":"Continue the shared review."
+    })))
+    .await;
+    host.state.discussions.poll().await.unwrap();
+    let cursor = host
+        .state
+        .discussions
+        .store
+        .read(move |state| {
+            Ok(state
+                .group_bindings(group)
+                .find(|binding| binding.member.id == reviewer_id)
+                .unwrap()
+                .delivery_cursor)
+        })
+        .await
+        .unwrap();
+    assert!(cursor >= fresh["sequence"].as_u64().unwrap());
     host.server.stop(true).await;
 }
 
