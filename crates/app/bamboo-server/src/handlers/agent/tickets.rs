@@ -479,17 +479,16 @@ mod tests {
         let app = test::init_service(
             App::new()
                 .app_data(state.clone())
+                .route(
+                    "/__test/chat/admit",
+                    web::post().to(crate::handlers::agent::chat::handler),
+                )
                 .configure(crate::routes::configure_routes),
         )
         .await;
         for execute in [false, true] {
-            let uri = if execute {
-                format!("/api/v1/execute/{supervisor}")
-            } else {
-                "/api/v1/chat".into()
-            };
             let body = if execute {
-                serde_json::json!({})
+                serde_json::json!({"action":"resume","session_id":supervisor})
             } else {
                 serde_json::json!({
                     "session_id":supervisor, "message":"read private Ticket evidence", "model":"fixture-model"
@@ -498,7 +497,7 @@ mod tests {
             let response = test::call_service(
                 &app,
                 test::TestRequest::post()
-                    .uri(&uri)
+                    .uri("/api/v1/chat")
                     .peer_addr("203.0.113.17:5700".parse().unwrap())
                     .insert_header(("Idempotency-Key", "rollback-unauthenticated"))
                     .set_json(body)
@@ -528,7 +527,7 @@ mod tests {
             (supervisor, "127.0.0.1:5700"),
             ("ordinary-rollback", "203.0.113.17:5700"),
         ] {
-            let response = test::call_service(&app, test::TestRequest::post().uri("/api/v1/chat")
+            let response = test::call_service(&app, test::TestRequest::post().uri("/__test/chat/admit")
                 .peer_addr(peer.parse().unwrap()).insert_header(("Idempotency-Key", format!("owner-{session_id}"))).set_json(serde_json::json!({
                     "session_id":session_id, "message":"ordinary owner input", "model":"fixture-model"
                 })).to_request()).await;
@@ -539,7 +538,7 @@ mod tests {
         let response = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri("/api/v1/chat")
+                .uri("/__test/chat/admit")
                 .peer_addr("203.0.113.17:5700".parse().unwrap())
                 .insert_header(("Idempotency-Key", format!("owner-{supervisor}")))
                 .set_json(serde_json::json!({"session_id":supervisor,

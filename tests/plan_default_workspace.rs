@@ -189,7 +189,10 @@ async fn run_workspace_fixture() {
             }),
         )
         .await;
-    assert_eq!(response.status().as_u16(), 201);
+    let status = response.status();
+    let receipt: Value = response.json().await.unwrap();
+    assert_eq!(status, reqwest::StatusCode::ACCEPTED, "{receipt}");
+    assert_eq!(receipt["status"], "started", "{receipt}");
     let initial = host.session(root_id).await;
     assert!(
         initial.workspace.is_none(),
@@ -199,8 +202,6 @@ async fn run_workspace_fixture() {
         initial.workspace_path_meta().as_deref(),
         workspace_path.to_str()
     );
-    let response = host.post(&format!("execute/{root_id}"), json!({})).await;
-    assert!(response.status().is_success(), "execute must start");
     let (waiting_root, child_id) = tokio::time::timeout(Duration::from_secs(45), async {
         loop {
             let root = host.session(root_id).await;

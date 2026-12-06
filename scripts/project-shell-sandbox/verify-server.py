@@ -139,7 +139,6 @@ def run(binary, helper, expect_unavailable):
                     api("chat", {"session_id": session, "message": message,
                             "model_ref": {"provider": "openai", "model": "fixture"}, "provider": "openai",
                             "model": "fixture", "permission_mode": "bypass", "workspace_path": str(workspace)})
-                    api("execute/" + session, {})
                     deadline = time.monotonic() + 60
                     while time.monotonic() < deadline:
                         messages = api("sessions/" + session + "/history")["messages"]

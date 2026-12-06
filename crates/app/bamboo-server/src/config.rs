@@ -1291,7 +1291,7 @@ mod tests {
             );
 
             for (path, requested_headers) in [
-                (format!("/api/v1/sessions/{session_id}/execute"),
+                ("/api/v1/chat".to_string(),
                  "content-type, idempotency-key, bamboo-input-id, bamboo-ingress-seq, bamboo-session-created-at"),
                 (format!("/api/v1/sessions/{session_id}/stop"), "bamboo-run-id"),
             ] {

@@ -82,6 +82,9 @@ pub struct HistoryQuery {
     /// found (e.g. the client is far behind, or the message was edited away).
     #[serde(default)]
     pub since_message_id: Option<String>,
+    /// Return an empty observation while the requested input is absent.
+    #[serde(default)]
+    pub require_cursor: bool,
     /// Maximum recent page size before extending left to keep a tool group.
     #[serde(default)]
     pub limit: Option<usize>,
@@ -157,6 +160,9 @@ impl HistoryPageError {
 
 impl HistoryQuery {
     fn page(&self) -> Result<Option<HistoryPageRequest<'_>>, HistoryPageError> {
+        if self.require_cursor && self.since_message_id.as_deref().is_none_or(str::is_empty) {
+            return Err(HistoryPageError::InvalidQuery);
+        }
         if self.limit.is_none() && self.before_message_id.is_none() {
             return Ok(None);
         }
@@ -272,7 +278,14 @@ pub async fn handler(
                         let mut session =
                             Session::new(session_id.clone(), first.input.model_ref.model.clone());
                         session.created_at = created_at;
-                        session.messages = log.messages().cloned().collect();
+                        session.messages = match query.since_message_id.as_deref() {
+                            Some(cursor) if query.require_cursor => log
+                                .visible_messages()
+                                .skip_while(|message| message.id != cursor)
+                                .cloned()
+                                .collect(),
+                            _ => log.messages().cloned().collect(),
+                        };
                         Ok(LocalHistory::Legacy(Box::new(session)))
                     }
                 });
@@ -543,6 +556,40 @@ async fn read_history_page(
     }
 }
 
+/// A reply observer can discard the prefix as it scans. A history reader
+/// retains it so a stale synchronization cursor can still reload the page.
+fn select_after_cursor<T>(
+    mut source: impl Iterator<Item = T>,
+    query: &HistoryQuery,
+    id: impl Fn(&T) -> &str,
+) -> Option<(Vec<T>, bool)> {
+    let Some(cursor) = query.since_message_id.as_deref().filter(|s| !s.is_empty()) else {
+        return Some((source.collect(), false));
+    };
+    if query.require_cursor {
+        return source
+            .any(|message| id(&message) == cursor)
+            .then(|| (source.collect(), true));
+    }
+    let mut messages: Vec<_> = source.collect();
+    if let Some(index) = messages.iter().position(|message| id(message) == cursor) {
+        messages.drain(..=index);
+        return Some((messages, true));
+    }
+    Some((messages, false))
+}
+
+fn missing_cursor(session_id: &str, query: &HistoryQuery) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "session_id": session_id, "messages": [], "is_delta": false,
+        "truncated": false, "total_message_count": 0, "cursor_found": false,
+    });
+    if query.projection.is_some() {
+        body["projection"] = serde_json::json!("messages");
+    }
+    body
+}
+
 /// Render a selected immutable Session after the caller has checked its authority.
 pub(super) fn render_history(
     session_id: &str,
@@ -551,23 +598,14 @@ pub(super) fn render_history(
 ) -> Result<serde_json::Value, HistoryPageError> {
     let page = query.page()?;
     if query.projection == Some(HistoryProjection::Messages) {
-        let mut messages: Vec<_> = session
+        let visible = session
             .messages
             .into_iter()
             .filter(|message| !is_hidden_from_ui(message))
-            .filter_map(project_message)
-            .collect();
-
-        // The cursor is defined over projected message ids. A cursor absent from
-        // this safe view (including a tool/system id) falls back to a complete
-        // projected history, matching the generic endpoint's recovery behavior.
-        let mut is_delta = false;
-        if let Some(cursor) = query.since_message_id.as_deref().filter(|c| !c.is_empty()) {
-            if let Some(idx) = messages.iter().position(|message| message.id == cursor) {
-                messages.drain(..=idx);
-                is_delta = true;
-            }
-        }
+            .filter_map(project_message);
+        let Some((mut messages, is_delta)) = select_after_cursor(visible, query, |m| &m.id) else {
+            return Ok(missing_cursor(session_id, query));
+        };
 
         let total_message_count = messages.len();
         // A selected child can still have a very long transcript. Bound both
@@ -590,11 +628,13 @@ pub(super) fn render_history(
     }
 
     let scope = HistoryScope::from(&session);
-    let mut messages: Vec<_> = session
+    let visible = session
         .messages
         .into_iter()
-        .filter(|message| !is_hidden_from_ui(message))
-        .collect();
+        .filter(|message| !is_hidden_from_ui(message));
+    let Some((mut messages, is_delta)) = select_after_cursor(visible, query, |m| &m.id) else {
+        return Ok(missing_cursor(session_id, query));
+    };
 
     if let Some(page) = page {
         let total_message_count = messages.len();
@@ -612,19 +652,6 @@ pub(super) fn render_history(
             metadata: session.metadata,
         };
         return Ok(serde_json::to_value(render_history_page(session_id, window, start)).unwrap());
-    }
-
-    // Delta mode: if the client supplied a cursor and we can locate it, return
-    // only the messages after it. This naturally includes assistant and tool
-    // messages (which carry no `MessageAppended` feed event), so it stays
-    // correct even though the feed only pings user-message appends. An unknown
-    // cursor falls back to the full list (`is_delta = false`).
-    let mut is_delta = false;
-    if let Some(cursor) = query.since_message_id.as_deref().filter(|c| !c.is_empty()) {
-        if let Some(idx) = messages.iter().position(|m| m.id == cursor) {
-            messages.drain(..=idx);
-            is_delta = true;
-        }
     }
 
     // Bound a cold fetch: a session that never used the delta cursor would
@@ -1729,6 +1756,45 @@ mod tests {
         let body: Value = test::read_body_json(resp).await;
         assert_eq!(body["is_delta"], false);
         assert_eq!(seqs(&body["messages"]), vec!["a", "b"]);
+    }
+
+    #[actix_web::test]
+    async fn single_chat_required_cursor_observes_only_the_requested_delta() {
+        let user = Message::user("current");
+        let cursor = user.id.clone();
+        let (state, id) = app_state_with_session(vec![
+            Message::user("unrelated history"),
+            user,
+            Message::assistant("the reply", None),
+        ])
+        .await;
+        let app = test::init_service(App::new().app_data(state).configure(configure_routes)).await;
+        for projection in ["", "&projection=messages"] {
+            let url = format!("/api/v1/sessions/{id}/history?require_cursor=true{projection}");
+            let missing: Value = test::call_and_read_body_json(
+                &app,
+                test::TestRequest::get()
+                    .uri(&format!("{url}&since_message_id=pending"))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(missing["cursor_found"], false);
+            assert_eq!(missing["is_delta"], false);
+            assert_eq!(missing["messages"], serde_json::json!([]));
+            assert_eq!(missing["total_message_count"], 0);
+            let found: Value = test::call_and_read_body_json(
+                &app,
+                test::TestRequest::get()
+                    .uri(&format!("{url}&since_message_id={cursor}"))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(found["is_delta"], true);
+            assert_eq!(seqs(&found["messages"]), vec!["the reply"]);
+            let invalid =
+                test::call_service(&app, test::TestRequest::get().uri(&url).to_request()).await;
+            assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        }
     }
 
     /// `GET /api/v1/history/{id}` on an unknown session must use the

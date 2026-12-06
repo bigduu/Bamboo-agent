@@ -1565,14 +1565,6 @@ async fn fixture_with_followups(
         "chat: {}",
         response.text().await.unwrap()
     );
-    assert!(client
-        .post(format!("{base}/execute/plain-root"))
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap()
-        .status()
-        .is_success());
     if two.is_some() {
         let created = root_tool_result(&probe, &client, &base, "subagent-create").await;
         assert_eq!(created["status"], "running_in_background");
@@ -2815,17 +2807,6 @@ async fn root_catalog_turn(
         chat.text().await.unwrap()
     );
     let store = SessionStoreV2::new(data.to_path_buf()).await.unwrap();
-    let execute = client
-        .post(format!("{base}/execute/{session_id}"))
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap();
-    assert!(
-        execute.status().is_success(),
-        "catalog execute: {}",
-        execute.text().await.unwrap()
-    );
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             assert!(host.0.try_wait().unwrap().is_none(), "actual Host exited");
@@ -3729,14 +3710,6 @@ async fn message_only_fixture(
         "chat: {}",
         chat.text().await.unwrap()
     );
-    assert!(client
-        .post(format!("{base}/execute/plain-root"))
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap()
-        .status()
-        .is_success());
     let store = SessionStoreV2::new(data.clone()).await.unwrap();
     let parent = tokio::time::timeout(Duration::from_secs(30), async {
         loop {

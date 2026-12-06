@@ -414,7 +414,7 @@ async function runCase(c, fixtureId, request, signal, injectedProvider = 'no_aut
   const settled = s => s && !s.is_running && ['completed', 'error', 'failed', 'cancelled'].includes(s.last_run_status);
   const bootstrap = await get('/bootstrap');
   requireFact(bootstrap.server?.product === 'bamboo' && bootstrap.api?.name === 'bamboo.agent'
-    && bootstrap.capabilities?.includes('http.native_receipt_run.v1'), 'native_receipt_capability_required');
+    && bootstrap.capabilities?.includes('http.single_chat_turn.v1'), 'native_receipt_capability_required');
   const initialList = await list(), sup = session(await get('/sessions/' + SUPERVISOR), SUPERVISOR, c.supervisor_created_at);
   const ordinary = session(await get('/sessions/' + c.ordinary_session_id), c.ordinary_session_id, c.ordinary_created_at);
   requireFact(sup.thinking_mode === c.mode && ordinary.thinking_mode === 'ultra'
@@ -444,9 +444,11 @@ async function runCase(c, fixtureId, request, signal, injectedProvider = 'no_aut
   try {
     const submit = async (id, message) => {
       const r = await api('/chat', { session_id: id, message });
-      requireFact(r.status === 201 || r.status === 200, 'chat_admission_failed');
-      const run = await api('/sessions/' + encodeURIComponent(id) + '/execute', {});
-      requireFact(run.status === 202 || run.status === 200, 'execute_admission_failed'); return true;
+      requireFact((r.status === 202 || r.status === 200) && r.body.session_id === id, 'chat_admission_failed');
+      const running = ['started', 'already_running'].includes(r.body.status) && r.body.run_id;
+      const queued = ['queued', 'already_running'].includes(r.body.status) && r.body.message_id && r.body.ingress_seq > 0;
+      requireFact(running || queued, 'chat_start_failed');
+      return true;
     };
     if (c.mode === 'standard') {
       const refusal = await api('/chat', { session_id: SUPERVISOR,
@@ -471,7 +473,7 @@ async function runCase(c, fixtureId, request, signal, injectedProvider = 'no_aut
         && flow.requests === 0, 'standard_refusal_had_side_effects');
     }
     await submit(SUPERVISOR, flow.markers.supervisor);
-    const finalSupervisor = await waitFor(async () => { const s = await detail(SUPERVISOR); return settled(s) && s; });
+    const finalSupervisor = await waitFor(async () => { const s = await detail(SUPERVISOR); return flow.rootId && settled(s) && s; });
     requireFact(finalSupervisor.last_run_status === 'completed' && flow.rootId, 'supervisor_did_not_complete');
     const root = await detail(flow.rootId), children = (await list()).filter(s => s.parent_session_id === root.id);
     requireFact(children.length === 1, 'exactly_one_canonical_child_required');

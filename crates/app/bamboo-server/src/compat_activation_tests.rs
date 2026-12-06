@@ -182,7 +182,7 @@ async fn compat_activation_real_skills_reader_pages_then_action_preserves_curren
     let id = "compat-skills-reader";
     seed(&state, id).await;
     let sibling = chat(&state, id, "NEVER_READ_THIS_SIBLING").await;
-    let (status,mut selected)=http(&state,"/api/v1/chat",json!({"session_id":id,"message":"Read the proof and perform the action","workspace_path":home.path(),"workflow_selection":selection(&state,"native-proof").await})).await;
+    let (status,mut selected)=http(&state,"/__test/chat/admit",json!({"session_id":id,"message":"Read the proof and perform the action","workspace_path":home.path(),"workflow_selection":selection(&state,"native-proof").await})).await;
     assert_eq!(status, StatusCode::CREATED, "{selected}");
     selected["session_created_at"] = json!(
         state
@@ -281,8 +281,8 @@ async fn compat_activation_native_shared_idempotency_cancel_and_retained_prefix(
     let headers = receipt_headers(&selected, "compat-native-key");
     let (status, native, _) = request_headers(
         &state,
-        &format!("/api/v1/execute/{id}"),
-        json!({}),
+        "/api/v1/chat",
+        serde_json::json!({"action":"resume","session_id":id,"execution":{}}),
         &headers,
     )
     .await;

@@ -30,7 +30,7 @@ pub struct EventsQuery {
 /// Subscribe to real-time agent execution events via Server-Sent Events (SSE).
 ///
 /// This endpoint opens a persistent SSE connection that streams agent events
-/// in real-time. Call this after starting execution with `POST /api/v1/execute/{session_id}`.
+/// in real-time. Use the stream URL returned by `POST /api/v1/chat`.
 ///
 /// # HTTP Method
 ///

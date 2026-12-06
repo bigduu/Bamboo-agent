@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "frontend_name": "lotus-next",
-  "frontend_version": "2026.11.41",
-  "bundle_hash": "sha256:872186f94c61fe4c88a0fe3cfaac4df9e8f4f1c032c6b7a8c18f00ddcc8a9639",
-  "built_at": "2026-11-30T06:03:30.773Z",
+  "frontend_version": "2026.12.4",
+  "bundle_hash": "sha256:10ff8404d5f7e5d0ddd505cc1412cde572c56adac1b4801cd88e60a48182dba3",
+  "built_at": "2026-12-06T00:34:31.408Z",
   "entry": "index.html"
 }

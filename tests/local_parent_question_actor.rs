@@ -311,14 +311,6 @@ async fn parent_question_round_trip(complete_child_before_parent_reply: bool) {
         "chat: {}",
         chat.text().await.unwrap()
     );
-    assert!(client
-        .post(format!("{base}/execute/{ROOT_ID}"))
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap()
-        .status()
-        .is_success());
     let store = SessionStoreV2::new(data.clone()).await.unwrap();
     let first_cut = tokio::time::timeout(Duration::from_secs(25), async {
         loop {

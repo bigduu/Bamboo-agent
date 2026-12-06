@@ -1367,8 +1367,10 @@ mod tests {
         let execute = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{}", source.id))
-                .set_json(json!({}))
+                .uri("/api/v1/chat")
+                .set_json(
+                    serde_json::json!({"action":"resume","session_id":source.id,"execution":{}}),
+                )
                 .to_request(),
         )
         .await;

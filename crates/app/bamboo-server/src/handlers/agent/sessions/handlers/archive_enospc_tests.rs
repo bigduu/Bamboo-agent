@@ -30,7 +30,6 @@ const PREVIEW: &str = "/api/v1/session-storage/archive-preview";
 const ARCHIVE: &str = "/api/v1/sessions/archive-enospc-root/storage-archive";
 const RESTORE: &str = "/api/v1/sessions/archive-enospc-root/storage-archive/restore";
 const HISTORY: &str = "/api/v1/sessions/archive-enospc-root/history";
-const EXECUTE: &str = "/api/v1/sessions/archive-enospc-root/execute";
 
 struct ScratchVolume {
     scratch: Option<tempfile::TempDir>,
@@ -422,7 +421,10 @@ async fn exercise_archive_recovery(mount: &Path) {
             "/api/v1/chat",
             json!({"session_id":ID,"provider":PROVIDER,"model":MODEL,"message":NEW_INPUT}),
         ),
-        (EXECUTE, json!({"provider":PROVIDER,"model":MODEL})),
+        (
+            "/api/v1/chat",
+            json!({"action":"resume","session_id":ID,"execution":{"provider":PROVIDER,"model":MODEL}}),
+        ),
     ] {
         let response =
             test::call_service(&app, request(Method::POST, uri).set_json(body).to_request()).await;

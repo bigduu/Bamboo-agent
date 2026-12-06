@@ -383,13 +383,6 @@ impl LiveWork {
             "model_ref":{"provider":"openai","model":self.bridge.model}});
         self.save(&format!("{id}-request"), &request);
         let admitted = post(&self.client, &self.base, "/chat", &request).await;
-        let execution = post(
-            &self.client,
-            &self.base,
-            &format!("/execute/{DEFAULT_SUPERVISOR_SESSION_ID}"),
-            &json!({}),
-        )
-        .await;
         let store = SessionStoreV2::new(self.data.clone()).await.unwrap();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(240);
         loop {
@@ -405,7 +398,7 @@ impl LiveWork {
                 || root.last_run_status().as_deref() == Some("error")
                 || tokio::time::Instant::now() >= deadline
             {
-                let run = json!({"admitted":admitted,"execution":execution,"status":root.last_run_status(),
+                let run = json!({"admitted":admitted,"status":root.last_run_status(),
                     "current_turn_finished":completed,"messages":messages,"requests":self.bridge.requests()});
                 self.save(&format!("{id}-first-attempt"), &run);
                 assert!(

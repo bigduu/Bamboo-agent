@@ -208,7 +208,7 @@ async fn assert_adaptive_loop_uses_model_delay_and_fallback(ultra: bool) {
         ultra,
     )
     .await;
-    fixture.human_turn(CONTEXT, true).await;
+    fixture.human_turn(CONTEXT).await;
     fixture.settled(1).await;
     fixture
         .state
@@ -392,7 +392,7 @@ impl Fixture {
         .expect("real Root execution did not settle after calling the provider")
     }
 
-    async fn human_turn(&self, message: &str, needs_execute: bool) {
+    async fn human_turn(&self, message: &str) {
         let app = test::init_service(
             App::new()
                 .app_data(self.state.clone())
@@ -410,34 +410,10 @@ impl Fixture {
             .to_request();
         let chat: Value = test::call_and_read_body_json(&app, chat).await;
         assert_eq!(chat["session_id"], SESSION_ID, "{chat}");
-        let input_id = chat["message_id"].as_str().unwrap();
-        if !needs_execute {
-            // An already activated Root resumes from its newly admitted Inbox
-            // input. The first cold turn needs the explicit Execute handoff.
-            return;
-        }
-        let execute = test::TestRequest::post()
-            .peer_addr("127.0.0.1:5700".parse().unwrap())
-            .uri(&format!("/api/v1/sessions/{SESSION_ID}/execute"))
-            .insert_header(("Bamboo-Input-Id", input_id))
-            .insert_header((
-                "Bamboo-Ingress-Seq",
-                chat["ingress_seq"].as_u64().unwrap().to_string(),
-            ))
-            .insert_header((
-                "Bamboo-Session-Created-At",
-                self.session().await.created_at.to_rfc3339(),
-            ))
-            .insert_header(("Idempotency-Key", format!("execute-{input_id}")))
-            .set_json(json!({}))
-            .to_request();
-        let response = test::call_service(&app, execute).await;
-        let status = response.status();
-        let body = test::read_body(response).await;
+        assert!(chat["message_id"].is_string(), "{chat}");
         assert!(
-            status.is_success(),
-            "{status} {}",
-            String::from_utf8_lossy(&body)
+            matches!(chat["status"].as_str(), Some("started" | "already_running")),
+            "{chat}"
         );
     }
 }
@@ -458,7 +434,7 @@ async fn assert_loop_accepts_only_the_current_natural_language_turn(ultra: bool)
         ultra,
     )
     .await;
-    fixture.human_turn(ASK_START, true).await;
+    fixture.human_turn(ASK_START).await;
     let started = fixture.settled(2).await;
     assert_eq!(started.root_orchestration_only_enabled(), ultra);
     let state = PacedLoopState::read(&started).unwrap().unwrap();
@@ -477,7 +453,7 @@ async fn assert_loop_accepts_only_the_current_natural_language_turn(ultra: bool)
 
     fixture.state.paced_loops.tick(state.next_fire_at).await;
     fixture.settled(3).await;
-    fixture.human_turn(ASK_UNGROUNDED_STOP, false).await;
+    fixture.human_turn(ASK_UNGROUNDED_STOP).await;
     let ungrounded = fixture.settled(5).await;
     assert_eq!(
         result(&ungrounded, "ungrounded-stop").tool_success,
@@ -485,10 +461,10 @@ async fn assert_loop_accepts_only_the_current_natural_language_turn(ultra: bool)
     );
     assert!(!PacedLoopState::read(&ungrounded).unwrap().unwrap().stopped);
 
-    fixture.human_turn(ASK_STATUS, false).await;
+    fixture.human_turn(ASK_STATUS).await;
     let status = fixture.settled(7).await;
     assert_eq!(result(&status, "natural-status").tool_success, Some(true));
-    fixture.human_turn(ASK_STOP, false).await;
+    fixture.human_turn(ASK_STOP).await;
     let stopped = fixture.settled(9).await;
     assert_eq!(result(&stopped, "natural-stop").tool_success, Some(true));
     assert!(PacedLoopState::read(&stopped).unwrap().unwrap().stopped);
@@ -499,7 +475,7 @@ async fn host_paced_loop_retries_next_due_after_failure_and_scopes_system_guidan
     let fixture = Fixture::new().await;
     // Seed an ordinary conversation through its real ingress and prompt
     // checkpoint. A hand-built transcript skips that Root context setup.
-    fixture.human_turn(CONTEXT, true).await;
+    fixture.human_turn(CONTEXT).await;
     fixture.settled(1).await;
     fixture.probe.requests.lock().unwrap().clear();
 
@@ -593,7 +569,7 @@ async fn host_paced_loop_retries_next_due_after_failure_and_scopes_system_guidan
         .iter()
         .any(|message| message.content.contains(SYSTEM_GUIDANCE)));
 
-    fixture.human_turn(HUMAN, false).await;
+    fixture.human_turn(HUMAN).await;
     let after_human = fixture.settled(3).await;
     assert_eq!(saved_outcome(&after_human), completed_outcome);
     let requests = fixture.probe.requests.lock().unwrap();
@@ -663,7 +639,7 @@ async fn host_paced_loop_rejects_stopped_generations_and_expired_due_occurrences
 #[actix_web::test]
 async fn host_paced_loop_recovers_after_final_save_and_actor_closure_fail() {
     let fixture = Fixture::new().await;
-    fixture.human_turn(CONTEXT, true).await;
+    fixture.human_turn(CONTEXT).await;
     fixture.settled(1).await;
     fixture.probe.requests.lock().unwrap().clear();
 

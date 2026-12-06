@@ -156,7 +156,7 @@ async fn gemini_activation_real_skills_eof_then_action_uses_server_owned_provide
     let id = "gemini-skills";
     seed(&state, id).await;
     let sibling = chat(&state, id, "GEMINI_SKILL_SIBLING").await;
-    let (status,mut input)=http(&state,"/api/v1/chat",json!({"session_id":id,"message":"Read the proof and perform the action","workspace_path":home.path(),"workflow_selection":selection(&state,"native-proof").await})).await;
+    let (status,mut input)=http(&state,"/__test/chat/admit",json!({"session_id":id,"message":"Read the proof and perform the action","workspace_path":home.path(),"workflow_selection":selection(&state,"native-proof").await})).await;
     assert_eq!(status, StatusCode::CREATED, "{input}");
     input["session_created_at"] = json!(
         state
@@ -245,8 +245,8 @@ async fn gemini_activation_five_entry_idempotency_cancel_prefix_410_and_proxy_ca
     let headers = activation_headers(&selected, "five-entry-operation", id);
     let (status, native, _) = request_headers(
         &state,
-        &format!("/api/v1/execute/{id}"),
-        json!({}),
+        "/api/v1/chat",
+        serde_json::json!({"action":"resume","session_id":id,"execution":{}}),
         &receipt_headers(&selected, "five-entry-operation"),
     )
     .await;

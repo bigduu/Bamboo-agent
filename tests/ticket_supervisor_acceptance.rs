@@ -337,13 +337,6 @@ async fn run_round(f: &Fixture, round: u64, message: String) -> (Value, Value) {
         "message":message,"model":"ticket-model","provider":"openai",
         "model_ref":{"provider":"openai","model":"ticket-model"}});
     let admitted = post(&f.client, &f.base, "/chat", &human).await;
-    post(
-        &f.client,
-        &f.base,
-        &format!("/execute/{DEFAULT_SUPERVISOR_SESSION_ID}"),
-        &json!({}),
-    )
-    .await;
     let store = SessionStoreV2::new(f.data.clone()).await.unwrap();
     let marker = [
         "DISPATCHED:",
@@ -559,14 +552,24 @@ async fn actual_supervisor_rejects_reworks_verifies_and_waits_for_exact_user_acc
 // same canonical Supervisor role. Admission alone must not execute a Worker.
 #[actix_web::test]
 async fn standard_supervisor_keeps_plain_chat_separate_and_replays_explicit_work_ingress() {
-    let f = Fixture::new().await;
+    let mut f = Fixture::new().await;
     select_mode(&f, "standard").await;
     let store = SessionStoreV2::new(f.data.clone()).await.unwrap();
-    let before = store
+    let mut before = store
         .load_session(DEFAULT_SUPERVISOR_SESSION_ID)
         .await
         .unwrap()
         .unwrap();
+    // This fixture isolates durable admission from execution. A Root parked
+    // for a managed update still accepts Inbox deliveries, but no Host may
+    // take its activation before the planned resume.
+    drop(f.host.take());
+    before.metadata.insert(
+        "runtime.suspend_reason".into(),
+        bamboo_domain::session::PLANNED_UPDATE_SUSPEND_REASON.into(),
+    );
+    store.save_session(&before).await.unwrap();
+    f.restart().await;
     assert!(!before.root_orchestration_only_enabled());
     assert_eq!(before.supervisor_orchestration_revision(), Some(1));
     let head = f
@@ -589,6 +592,11 @@ async fn standard_supervisor_keeps_plain_chat_separate_and_replays_explicit_work
         }),
     )
     .await;
+    assert_eq!(plain["status"], "start_failed", "{plain}");
+    assert_eq!(
+        plain["start_error"]["code"],
+        "planned_update_resume_pending"
+    );
     assert_eq!(plain["message_id"], "standard-plain-human");
     assert!(plain["ingress_seq"].is_u64());
     assert_eq!(
@@ -603,6 +611,11 @@ async fn standard_supervisor_keeps_plain_chat_separate_and_replays_explicit_work
         "message":format!("Create and start {TITLE}"),"model":"ticket-model","provider":"openai"
     });
     let admitted = post(&f.client, &f.base, "/chat", &request).await;
+    assert_eq!(admitted["status"], "start_failed", "{admitted}");
+    assert_eq!(
+        admitted["start_error"]["code"],
+        "planned_update_resume_pending"
+    );
     assert_eq!(admitted["message_id"], "standard-formal-human");
     assert!(admitted["ingress_seq"].is_u64());
     let published_formal = std::fs::read(&head).unwrap();

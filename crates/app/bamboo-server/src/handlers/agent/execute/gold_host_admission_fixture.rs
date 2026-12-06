@@ -147,8 +147,8 @@ async fn host_execute_explicit_gold_rechecks_managed_session_target() {
         let response = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{id}"))
-                .set_json(json!({"model":"test-model"}))
+                .uri("/api/v1/chat")
+                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model"}}))
                 .to_request(),
         )
         .await;
@@ -277,24 +277,13 @@ async fn host_goal_continues_past_optional_clarification_and_waits_for_required_
         )
         .await;
 
+        let mut events = state.get_session_event_sender(id).await.subscribe();
         let response = test::call_service(&app, test::TestRequest::post().uri("/api/v1/chat")
             .set_json(json!({"session_id":id,"model":"test-model","message":"/goal Verify the fixture"})).to_request()).await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let chat: serde_json::Value = test::read_body_json(response).await;
-        assert_eq!(chat["goal_command"]["should_execute"], true);
-
-        let mut events = state.get_session_event_sender(id).await.subscribe();
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{id}"))
-                .set_json(json!({"model":"test-model"}))
-                .to_request(),
-        )
-        .await;
         let status = response.status();
         let execute: serde_json::Value = test::read_body_json(response).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{execute}");
+        assert_eq!(execute["goal_command"]["should_execute"], false);
         wait_for_owned_terminal(&state, id, execute["run_id"].as_str().unwrap(), &mut events).await;
 
         let reloaded = state.storage.load_session(id).await.unwrap().unwrap();
@@ -453,28 +442,17 @@ async fn assert_host_goal_collects_all_evidence(intermediate_decision: &'static 
             .configure(crate::routes::configure_routes),
     )
     .await;
+    let mut events = state.get_session_event_sender(id).await.subscribe();
     let response = test::call_service(
         &app,
         test::TestRequest::post()
             .uri("/api/v1/chat")
             .set_json(json!({
-                "session_id": id,
-                "model": "test-model",
-                "message": "Check the evidence.",
+                "session_id": id, "model": "test-model", "message": "Check the evidence.",
+                "execution": {"run_budget": {"max_rounds": 15}}
             }))
             .to_request(),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::CREATED);
-    let mut events = state.get_session_event_sender(id).await.subscribe();
-    let response = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri(&format!("/api/v1/execute/{id}"))
-            .set_json(json!({"model": "test-model", "run_budget": {"max_rounds": 15}}))
-            .to_request(),
-    )
-    .await;
+    ).await;
     let status = response.status();
     let execute: serde_json::Value = test::read_body_json(response).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{execute}");

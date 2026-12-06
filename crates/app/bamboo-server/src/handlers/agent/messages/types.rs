@@ -11,7 +11,7 @@ pub enum TruncateRequest {
     /// Truncate all messages *after* the last user message.
     ///
     /// This is useful for "retry/regenerate" flows: keep the last user message
-    /// but drop any assistant/tool tail so `POST /execute/{session_id}` can run again.
+    /// but drop any assistant/tool tail so `POST /chat` with `action=resume` can run it again.
     AfterLastUser,
     /// Preserve message history and mark the session for error retry.
     ///
