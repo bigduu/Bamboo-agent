@@ -639,7 +639,7 @@ impl SessionStoreV2 {
         .await?;
         // Keep the original complete precheck, then bind the exact normalized
         // checkpoint which the owned writer will actually persist.
-        let checkpoint = self
+        let (checkpoint, _) = self
             .normalize_terminal_runtime_write(session, &Self::root_rel_path(&session.id), &guards)
             .await?;
         let expected = crate::session_merge::bounded_live_bootstrap_value(&checkpoint)?;

@@ -2,11 +2,10 @@ use dashmap::DashMap;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
-use tokio::io::AsyncReadExt;
 use tokio::sync::Mutex;
 #[cfg(test)]
 use tokio::sync::Notify;
@@ -175,20 +174,48 @@ fn snapshot_from_bytes(metadata: &std::fs::Metadata, bytes: &[u8]) -> FileSnapsh
     }
 }
 
-async fn read_bounded(path: &str, max_bytes: u64) -> io::Result<Vec<u8>> {
-    let file = tokio::fs::File::open(path).await?;
+fn tracked_size_error(max_bytes: u64) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("file exceeds maximum tracked size of {max_bytes} bytes"),
+    )
+}
+
+fn read_bounded(path: &str, expected_size: usize) -> io::Result<Vec<u8>> {
+    let max_bytes = MAX_TRACKED_FILE_SIZE;
+    let file = std::fs::File::open(path)?;
     let mut reader = file.take(max_bytes.saturating_add(1));
-    let mut bytes = Vec::new();
-    reader.read_to_end(&mut bytes).await?;
+    let mut bytes = Vec::with_capacity(expected_size);
+    reader.read_to_end(&mut bytes)?;
 
     if bytes.len() as u64 > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("file exceeds maximum tracked size of {max_bytes} bytes"),
-        ));
+        return Err(tracked_size_error(max_bytes));
     }
 
     Ok(bytes)
+}
+
+fn matches_bounded(path: &str, expected: &[u8], max_bytes: u64) -> io::Result<bool> {
+    let mut reader = std::fs::File::open(path)?.take(max_bytes.saturating_add(1));
+    let mut buffer = [0; 64 * 1024];
+    let mut offset = 0;
+    let mut matches = true;
+    loop {
+        let read = match reader.read(&mut buffer) {
+            Ok(0) => return Ok(matches && offset == expected.len()),
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        let end = offset + read;
+        if end as u64 > max_bytes {
+            return Err(tracked_size_error(max_bytes));
+        }
+        // Finish the bounded read so later I/O errors and oversized files
+        // surface even after a content mismatch.
+        matches &= expected.get(offset..end) == Some(&buffer[..read]);
+        offset = end;
+    }
 }
 
 /// Read one coherent version of a path.
@@ -200,8 +227,15 @@ async fn read_bounded(path: &str, max_bytes: u64) -> io::Result<Vec<u8>> {
 /// returns; that is safe because the next validation compares both metadata and
 /// the digest and rejects the now-stale baseline.
 pub(crate) async fn stable_read(path: &str) -> io::Result<StableFileRead> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || capture_stable_file(&path))
+        .await
+        .map_err(io::Error::other)?
+}
+
+fn capture_stable_file(path: &str) -> io::Result<StableFileRead> {
     for _ in 0..STABLE_READ_ATTEMPTS {
-        let before = tokio::fs::metadata(path).await?;
+        let before = std::fs::metadata(path)?;
         if !before.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -218,21 +252,18 @@ pub(crate) async fn stable_read(path: &str) -> io::Result<StableFileRead> {
             ));
         }
 
-        let first = read_bounded(path, MAX_TRACKED_FILE_SIZE).await?;
-        let middle = tokio::fs::metadata(path).await?;
+        let first = read_bounded(path, before.len() as usize)?;
+        let middle = std::fs::metadata(path)?;
         if !metadata_matches(&before, &middle) || first.len() as u64 != middle.len() {
             continue;
         }
 
-        let second = read_bounded(path, MAX_TRACKED_FILE_SIZE).await?;
-        let after = tokio::fs::metadata(path).await?;
-        if metadata_matches(&middle, &after)
-            && second.len() as u64 == after.len()
-            && first == second
-        {
+        let matches = matches_bounded(path, &first, MAX_TRACKED_FILE_SIZE)?;
+        let after = std::fs::metadata(path)?;
+        if matches && metadata_matches(&middle, &after) {
             return Ok(StableFileRead {
-                snapshot: snapshot_from_bytes(&after, &second),
-                bytes: second,
+                snapshot: snapshot_from_bytes(&after, &first),
+                bytes: first,
             });
         }
     }
@@ -498,6 +529,26 @@ mod tests {
 
     fn session_id(label: &str) -> String {
         format!("read-tracker-{label}-{}", uuid::Uuid::new_v4())
+    }
+
+    #[test]
+    fn bounded_comparison_checks_later_chunks_and_size() -> io::Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let mut expected = vec![b'a'; 128 * 1024 + 1];
+        std::fs::write(file.path(), &expected)?;
+        let path = file.path().to_str().unwrap();
+        let size = expected.len() as u64;
+        assert!(matches_bounded(path, &expected, size)?);
+        expected[128 * 1024] = b'b';
+        assert!(!matches_bounded(path, &expected, size)?);
+        assert!(!matches_bounded(path, &expected[..128 * 1024], size)?);
+        assert_eq!(
+            matches_bounded(path, &expected, size - 1)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        Ok(())
     }
 
     #[tokio::test]
