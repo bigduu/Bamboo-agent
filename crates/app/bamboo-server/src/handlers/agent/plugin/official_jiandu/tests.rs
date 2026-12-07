@@ -130,6 +130,13 @@ async fn compatibility_uses_process_abi_and_runtime_glibc() {
 async fn passive_http_metadata_and_official_action_reject_caller_sources() {
     let dir = tempfile::tempdir().unwrap();
     let state = isolated_state(dir.path().join("bamboo"), dir.path().join("memory")).await;
+    let host = Host::detect();
+    state
+        .memory_store
+        .write_session_topic("passive-setup", "retained", "keep existing memory")
+        .await
+        .unwrap();
+    let config_before = serde_json::to_value(&*state.config.read().await).unwrap();
     let app = test::init_service(
         App::new()
             .app_data(state.clone())
@@ -148,6 +155,7 @@ async fn passive_http_metadata_and_official_action_reject_caller_sources() {
     assert_eq!(report["plugin_id"], "jiandu");
     assert_eq!(report["host"]["os"], std::env::consts::OS);
     assert_eq!(report["host"]["arch"], std::env::consts::ARCH);
+    assert_eq!(report["host"]["supported"], host.supported);
     assert_eq!(report["installed"]["state"], "missing");
     assert_eq!(report["release"]["version"], "0.5.0");
     assert!(report["external_client"].is_null());
@@ -167,13 +175,18 @@ async fn passive_http_metadata_and_official_action_reject_caller_sources() {
         .await;
         assert_eq!(response.status(), actix_web::http::StatusCode::BAD_REQUEST);
     }
-    // Removing publisher trust blocks the official action even in generic manual Off mode.
-    {
+    assert_eq!(
+        serde_json::to_value(&*state.config.read().await).unwrap(),
+        config_before
+    );
+    // On a supported host, removing publisher trust blocks the official action even in manual Off mode.
+    let manual_config_before_install = {
         let mut config = state.config.write().await;
         config.plugin_trust.publisher_mode = bamboo_config::PublisherMode::Explicit;
         config.plugin_trust.trusted_keys.clear();
         config.plugin_trust.enforcement = PluginTrustEnforcement::Off;
-    }
+        serde_json::to_value(&*config).unwrap()
+    };
     let response = test::call_service(
         &app,
         test::TestRequest::post()
@@ -184,8 +197,25 @@ async fn passive_http_metadata_and_official_action_reject_caller_sources() {
     .await;
     assert_eq!(response.status(), actix_web::http::StatusCode::CONFLICT);
     let body: serde_json::Value = test::read_body_json(response).await;
-    assert_eq!(body["error"]["reason"], "publisher_not_trusted");
+    assert_eq!(
+        body["error"]["reason"],
+        host.reason.unwrap_or("publisher_not_trusted")
+    );
     assert!(!state.app_data_dir.join("plugins/installed.json").exists());
+    assert!(!state.app_data_dir.join("plugins/jiandu").exists());
+    assert_eq!(
+        state
+            .memory_store
+            .read_session_topic("passive-setup", "retained")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("keep existing memory")
+    );
+    assert_eq!(
+        serde_json::to_value(&*state.config.read().await).unwrap(),
+        manual_config_before_install
+    );
 }
 
 #[actix_web::test]
@@ -368,6 +398,8 @@ async fn symlinked_directory_and_executable_are_refused_even_with_matching_bytes
 
 #[actix_web::test]
 async fn equal_or_nested_memory_root_blocks_setup_and_official_install_without_mutation() {
+    let host = Host::detect();
+    let install_reason = host.reason.unwrap_or("memory_root_overlaps_plugin");
     for suffix in ["", "canonical-store"] {
         let dir = tempfile::tempdir().unwrap();
         let data_dir = dir.path().join("bamboo");
@@ -387,7 +419,7 @@ async fn equal_or_nested_memory_root_blocks_setup_and_official_install_without_m
             entries
         };
         let before_entries = directory_entries();
-        let mcp_before = serde_json::to_value(&state.config.read().await.mcp).unwrap();
+        let config_before = serde_json::to_value(&*state.config.read().await).unwrap();
         let app = test::init_service(
             App::new()
                 .app_data(state.clone())
@@ -403,8 +435,9 @@ async fn equal_or_nested_memory_root_blocks_setup_and_official_install_without_m
         .await;
         assert_eq!(response.status(), actix_web::http::StatusCode::OK);
         let report: serde_json::Value = test::read_body_json(response).await;
+        assert_eq!(report["host"]["supported"], host.supported);
         assert_eq!(report["install"]["available"], false);
-        assert_eq!(report["install"]["reason"], "memory_root_overlaps_plugin");
+        assert_eq!(report["install"]["reason"], install_reason);
         assert_eq!(report["installed"]["reason"], "memory_root_overlaps_plugin");
         assert!(report["external_client"].is_null());
         let response = test::call_service(
@@ -417,7 +450,7 @@ async fn equal_or_nested_memory_root_blocks_setup_and_official_install_without_m
         .await;
         assert_eq!(response.status(), actix_web::http::StatusCode::CONFLICT);
         let body: serde_json::Value = test::read_body_json(response).await;
-        assert_eq!(body["error"]["reason"], "memory_root_overlaps_plugin");
+        assert_eq!(body["error"]["reason"], install_reason);
         assert_eq!(directory_entries(), before_entries);
         assert_eq!(
             state
@@ -430,8 +463,8 @@ async fn equal_or_nested_memory_root_blocks_setup_and_official_install_without_m
         );
         assert!(!state.app_data_dir.join("plugins/installed.json").exists());
         assert_eq!(
-            serde_json::to_value(&state.config.read().await.mcp).unwrap(),
-            mcp_before
+            serde_json::to_value(&*state.config.read().await).unwrap(),
+            config_before
         );
     }
 }
