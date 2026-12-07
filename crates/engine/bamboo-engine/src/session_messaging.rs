@@ -1742,16 +1742,33 @@ impl SessionMessenger {
             .await
     }
 
-    async fn admit_with_delivery_intent(
+    /// Admit a background follow-up and report whether it replayed an exact
+    /// delivery first published by the older immediate Child send.
+    pub async fn admit_background_child_chat(
         &self,
         envelope: SessionMessageEnvelope,
         gate: Option<&bamboo_domain::AdmissionGate>,
-        policy: Option<SessionActivationPolicy>,
-        mode: Option<&bamboo_domain::RootChatModePrecondition>,
-    ) -> Result<SessionMessengerAdmission, SessionMessengerError> {
+    ) -> Result<(SessionMessengerAdmission, bool), SessionMessengerError> {
         let started = Instant::now();
-        if let Err(error) = self.validate_relationship(&envelope).await {
-            if mode.is_some() && matches!(error, SessionMessengerError::TargetNotFound(_)) {
+        self.validate_admission(&envelope, false).await?;
+        let receipt = self
+            .inbox
+            .deliver_background_child_chat(&envelope, gate)
+            .await
+            .map_err(|error| self.reject_inbox_admission(error))?;
+        Ok((
+            self.record_admission(envelope, receipt.delivery, started),
+            receipt.replayed_legacy_delivery,
+        ))
+    }
+
+    async fn validate_admission(
+        &self,
+        envelope: &SessionMessageEnvelope,
+        require_root_chat_mode: bool,
+    ) -> Result<(), SessionMessengerError> {
+        if let Err(error) = self.validate_relationship(envelope).await {
+            if require_root_chat_mode && matches!(error, SessionMessengerError::TargetNotFound(_)) {
                 return Err(SessionInboxError::RootChatModeConflict.into());
             }
             self.record_rejection(&error);
@@ -1763,7 +1780,24 @@ impl SessionMessenger {
             );
             return Err(error);
         }
+        Ok(())
+    }
 
+    fn reject_inbox_admission(&self, error: SessionInboxError) -> SessionMessengerError {
+        let error = SessionMessengerError::Inbox(error);
+        self.record_rejection(&error);
+        error
+    }
+
+    async fn admit_with_delivery_intent(
+        &self,
+        envelope: SessionMessageEnvelope,
+        gate: Option<&bamboo_domain::AdmissionGate>,
+        policy: Option<SessionActivationPolicy>,
+        mode: Option<&bamboo_domain::RootChatModePrecondition>,
+    ) -> Result<SessionMessengerAdmission, SessionMessengerError> {
+        let started = Instant::now();
+        self.validate_admission(&envelope, mode.is_some()).await?;
         let delivery = match (policy, gate, mode) {
             (Some(policy), _, Some(mode)) => {
                 self.inbox
@@ -1779,14 +1813,7 @@ impl SessionMessenger {
             (None, None, None) => self.inbox.deliver(&envelope).await,
             (None, _, Some(_)) => unreachable!("Root chat mode requires activation policy"),
         };
-        let delivery = match delivery {
-            Ok(receipt) => receipt,
-            Err(error) => {
-                let error = SessionMessengerError::Inbox(error);
-                self.record_rejection(&error);
-                return Err(error);
-            }
-        };
+        let delivery = delivery.map_err(|error| self.reject_inbox_admission(error))?;
         Ok(self.record_admission(envelope, delivery, started))
     }
 

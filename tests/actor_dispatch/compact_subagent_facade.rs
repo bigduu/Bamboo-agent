@@ -3,7 +3,7 @@
 mod listener_discovery;
 
 use actix_web::{web, App, HttpResponse, HttpServer};
-use bamboo_agent_core::storage::Storage;
+use bamboo_agent_core::{storage::Storage, AgentEvent};
 use bamboo_domain::{
     Role, Session, SessionInboxLimits, SessionInboxPort, DISCOVERY_CONTROL_FALLBACK_TOOL_NAME,
 };
@@ -15,8 +15,8 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        atomic::{AtomicUsize, Ordering},
-        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Mutex, OnceLock,
     },
     time::Duration,
 };
@@ -30,9 +30,48 @@ struct Probe {
     fast_grandchild: bool,
     root_calls: AtomicUsize,
     child_calls: AtomicUsize,
+    followup_in_flight: AtomicBool,
+    parent_observed_independent_result: AtomicBool,
+    release_followup: tokio::sync::watch::Sender<bool>,
+    host_api: OnceLock<(reqwest::Client, String)>,
     grandchild_parent: Mutex<Option<String>>,
     requests: Mutex<Vec<Value>>,
 }
+// The Host publishes SubAgentCompleted after releasing the previous Router
+// owner. A terminal Session checkpoint can be visible before that release.
+async fn await_child_completion(probe: &Probe, target: &str) {
+    let (client, base) = probe.host_api.get().unwrap();
+    let mut stream = client
+        .get(format!("{base}/sessions/compact-root/events"))
+        .timeout(Duration::from_secs(60))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let mut pending = Vec::new();
+    while let Some(chunk) = stream.chunk().await.expect("read the Host's Child event") {
+        pending.extend_from_slice(&chunk);
+        while let Some(end) = pending.iter().position(|&byte| byte == b'\n') {
+            let line: Vec<_> = pending.drain(..=end).collect();
+            let Some(data) = line.strip_prefix(b"data: ") else {
+                continue;
+            };
+            if let Ok(AgentEvent::SubAgentCompleted {
+                child_session_id,
+                status,
+                ..
+            }) = serde_json::from_slice(data)
+            {
+                if child_session_id == target && status == "completed" {
+                    return;
+                }
+            }
+        }
+    }
+    panic!("Host event stream ended before Child {target} completed");
+}
+
 fn call(id: &str, name: &str, args: Value) -> (Value, &'static str) {
     (
         json!({"tool_calls":[{"index":0,"id":id,"type":"function","function":{
@@ -321,6 +360,9 @@ async fn response(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
             }
             _ => {
                 assert!(body.to_string().contains(CORRECTION));
+                let mut release = probe.release_followup.subscribe();
+                probe.followup_in_flight.store(true, Ordering::SeqCst);
+                release.wait_for(|released| *released).await.unwrap();
                 (json!({"content":"COMPACT_CORRECTION_DONE"}), "stop")
             }
         }
@@ -347,18 +389,7 @@ async fn response(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
             }
             1 => {
                 let child_id = logical_child(&body);
-                tokio::time::timeout(Duration::from_secs(60), async {
-                    loop {
-                        let disk = SessionStoreV2::new(probe.data.clone()).await.unwrap();
-                        let child = disk.load_session(&child_id).await.unwrap().unwrap();
-                        if child.last_run_status().as_deref() == Some("completed") {
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    }
-                })
-                .await
-                .unwrap();
+                await_child_completion(&probe, &child_id).await;
                 call(
                     "compact-result",
                     "SubAgent",
@@ -411,7 +442,39 @@ async fn response(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
                     json!({"target":logical_child(&body),"message":CORRECTION}),
                 )
             }
-            3 => call(
+            3 => {
+                let receipt: Value = serde_json::from_str(&tool_content(&body, "compact-correct"))
+                    .expect("the idle Child follow-up returns a delivery receipt");
+                assert_eq!(receipt["actor_id"], logical_child(&body));
+                assert_eq!(receipt["observed_status"], "queued");
+                assert!(receipt["delivery_message_id"].as_str().is_some());
+                call(
+                    "compact-parent-models",
+                    "SubAgent",
+                    json!({"intent":"inspect","message":"models"}),
+                )
+            }
+            4 => {
+                let result: Value =
+                    serde_json::from_str(&tool_content(&body, "compact-parent-models")).unwrap();
+                assert!(result["providers"].is_array());
+                probe
+                    .parent_observed_independent_result
+                    .store(true, Ordering::SeqCst);
+                tokio::time::timeout(Duration::from_secs(25), async {
+                    while !probe.followup_in_flight.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                })
+                .await
+                .expect("the Child accepts the follow-up before the explicit wait");
+                call(
+                    "compact-followup-wait",
+                    "SubAgent",
+                    json!({"intent":"wait","target":logical_child(&body)}),
+                )
+            }
+            5 => call(
                 "compact-foreign",
                 "SubAgent",
                 json!({"intent":"inspect","target":"foreign-child"}),
@@ -502,6 +565,7 @@ async fn fixture(role: Option<&'static str>, fast_grandchild: bool) {
     let foreign_child =
         Session::new_child("foreign-child", foreign.id, "compact-child", "Not owned");
     disk.save_session(&foreign_child).await.unwrap();
+    let (release_followup, _) = tokio::sync::watch::channel(false);
     let probe = web::Data::new(Probe {
         data: data.clone(),
         workspace: workspace.clone(),
@@ -509,6 +573,10 @@ async fn fixture(role: Option<&'static str>, fast_grandchild: bool) {
         fast_grandchild,
         root_calls: AtomicUsize::new(0),
         child_calls: AtomicUsize::new(0),
+        followup_in_flight: AtomicBool::new(false),
+        parent_observed_independent_result: AtomicBool::new(false),
+        release_followup,
+        host_api: OnceLock::new(),
         grandchild_parent: Mutex::new(None),
         requests: Mutex::new(vec![]),
     });
@@ -590,6 +658,7 @@ async fn fixture(role: Option<&'static str>, fast_grandchild: bool) {
     );
     drop(competitor);
     let base = format!("http://{address}/api/v1");
+    assert!(probe.host_api.set((client.clone(), base.clone())).is_ok());
     let created = client.post(format!("{base}/chat")).json(&json!({"session_id":"compact-root",
         "message":"Delegate the complete task and correct the same child", "model":"compact-root", "provider":"openai",
         "model_ref":{"provider":"openai","model":"compact-root"},"thinking_mode":"ultra",
@@ -599,6 +668,42 @@ async fn fixture(role: Option<&'static str>, fast_grandchild: bool) {
         "{}",
         created.text().await.unwrap()
     );
+    tokio::time::timeout(Duration::from_secs(90), async {
+        loop {
+            let disk = SessionStoreV2::new(data.clone()).await.unwrap();
+            let parent = disk.load_session("compact-root").await.unwrap();
+            if let Some(wait) = parent
+                .and_then(|session| session.agent_runtime_state)
+                .and_then(|state| state.waiting_for_children)
+            {
+                assert_ne!(
+                    wait.registered_by_tool_call_id.as_deref(),
+                    Some("compact-correct"),
+                    "chat to an idle Child armed an implicit wait for a held provider response"
+                );
+                if wait.registered_by_tool_call_id.as_deref() == Some("compact-followup-wait")
+                    && probe.followup_in_flight.load(Ordering::SeqCst)
+                {
+                    assert!(probe
+                        .parent_observed_independent_result
+                        .load(Ordering::SeqCst));
+                    assert_eq!(wait.child_session_ids.len(), 1);
+                    let child_id = &wait.child_session_ids[0];
+                    let child = disk.load_session(child_id).await.unwrap().unwrap();
+                    assert_eq!(child.parent_session_id.as_deref(), Some("compact-root"));
+                    assert!(!child.messages.iter().any(|message| {
+                        message.role == Role::Assistant
+                            && message.content == "COMPACT_CORRECTION_DONE"
+                    }));
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("parent should finish independent work, then explicitly wait for the held Child");
+    probe.release_followup.send_replace(true);
     let parent = tokio::time::timeout(Duration::from_secs(90), async {
         loop {
             assert!(

@@ -2373,16 +2373,30 @@ impl SubAgentTool {
                 interrupt_running,
             } => {
                 let should_auto_run = auto_run.unwrap_or(true);
+                let gate = launch_gate.as_deref().map(|gate| &gate.0);
+                if compact {
+                    let receipt = child_session::send_background_chat_to_child(
+                        self.sessions.as_ref(),
+                        &parent,
+                        child_session_id,
+                        message,
+                        ctx.tool_call_id.as_ref(),
+                        gate,
+                    )
+                    .await
+                    .map_err(tool_error_from_child_session)?;
+                    return tool_result(receipt).map(ToolOutcome::Completed);
+                }
                 let result = child_session::send_message_to_child_action_with_gate(
                     self.sessions.as_ref(),
                     &parent,
-                    child_session_id.clone(),
+                    child_session_id,
                     message,
                     auto_run,
                     interrupt_running,
                     Some(ctx.tool_call_id.as_ref()),
                     should_auto_run,
-                    launch_gate.as_deref().map(|gate| &gate.0),
+                    gate,
                 )
                 .await
                 .map_err(tool_error_from_child_session)?;
