@@ -439,7 +439,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // existing default Server and Engine owners.
 // #3737 covers Project Dream in default Config/packages-4, Engine/packages-3,
 // and Storage/packages-0.
-const FEATURE_SOURCE_SHA256 = "7e84a20bfd1ecc68fd5bf90e4b9273b7f310635a812f81c7d0820a6bce582079";
+// #3755 adds native Tasks interoperability to default MCP (packages-2).
+// Config fixtures take the new field's empty default. Additive cases stay unchanged.
+const FEATURE_SOURCE_SHA256 = "8ba3ddd226590862e78e22dd9072533c93c0498a55c2f1d0ceb066376a3adc73";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
