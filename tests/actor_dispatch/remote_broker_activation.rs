@@ -136,6 +136,7 @@ struct Probe {
     peer_probe_result: Mutex<Option<String>>,
     peer_send: bool,
     peer_send_results: Mutex<Option<(String, String)>>,
+    peer_provider_requests: Mutex<Vec<(usize, usize)>>,
     operation: AtomicUsize,
     turn: AtomicUsize,
     step: AtomicUsize,
@@ -149,6 +150,33 @@ impl Drop for HeldResponse {
 }
 const STALE_OUTPUT: &str = "CANCELLED_OWNER_MUST_NOT_REACH_SUCCESSOR";
 const PEER_TEXT: &str = "Queued peer observation from the remote Worker";
+const REMOTE_TURN_PREFIX: &str = "Perform remote operation ";
+const PEER_DELIVERY_OPERATION: usize = 5;
+
+fn peer_provider_observation(body: &Value) -> Option<(usize, usize)> {
+    let user_messages = body["messages"]
+        .as_array()?
+        .iter()
+        .filter(|message| message["role"] == "user");
+    let turn = user_messages.clone().rev().find_map(|message| {
+        message["content"]
+            .as_str()?
+            .strip_prefix(REMOTE_TURN_PREFIX)?
+            .parse()
+            .ok()
+    })?;
+    let peer_count = user_messages
+        .map(|message| message["content"].to_string().matches(PEER_TEXT).count())
+        .sum();
+    Some((turn, peer_count))
+}
+
+fn observed_peer_delivery_once(requests: &[(usize, usize)], delivery_turn: usize) -> bool {
+    let mut counts_for_delivery = requests
+        .iter()
+        .filter_map(|&(turn, count)| (turn == delivery_turn).then_some(count));
+    counts_for_delivery.next() == Some(1) && counts_for_delivery.all(|count| count == 1)
+}
 
 fn completion_response(delta: Value, finish: &str) -> HttpResponse {
     let event = json!({"id":"remote-native","object":"chat.completion.chunk","choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
@@ -293,21 +321,20 @@ async fn response(body: web::Json<Value>, p: web::Data<Probe>) -> HttpResponse {
         } else {
             (json!({"content":"REMOTE_NATIVE_REPLY"}), "stop")
         }
-    } else if body["model"] == "remote-root" && p.operation.load(Ordering::SeqCst) == 5 {
-        let count = body["messages"]
-            .as_array()
+    } else if body["model"] == "remote-root"
+        && p.operation.load(Ordering::SeqCst) == PEER_DELIVERY_OPERATION
+    {
+        // Auxiliary and earlier Root requests can arrive during this Chat.
+        // Bind the observation and completion to the user turn in this request.
+        let Some((turn, peer_count)) = peer_provider_observation(&body) else {
+            return completion_response(json!({"content":"bounded auxiliary response"}), "stop");
+        };
+        p.peer_provider_requests
+            .lock()
             .unwrap()
-            .iter()
-            .filter(|message| {
-                message["role"] == "user" && message["content"].to_string().contains(PEER_TEXT)
-            })
-            .count();
-        assert_eq!(
-            count, 1,
-            "the parent provider receives the queued peer text once"
-        );
+            .push((turn, peer_count));
         (
-            json!({"content":format!("REMOTE_ROOT_DONE_{}",p.turn.load(Ordering::SeqCst))}),
+            json!({"content":format!("REMOTE_ROOT_DONE_{turn}")}),
             "stop",
         )
     } else if body["model"] == "remote-root" && body["tools"].to_string().contains("SubAgent") {
@@ -431,7 +458,7 @@ async fn submit_turn(
     p.operation.store(op, Ordering::SeqCst);
     p.target.store(target, Ordering::SeqCst);
     p.step.store(0, Ordering::SeqCst);
-    let reply=client.post(format!("{base}/chat")).json(&json!({"session_id":"remote-root","message":format!("Perform remote operation {number}"),
+    let reply=client.post(format!("{base}/chat")).json(&json!({"session_id":"remote-root","message":format!("{REMOTE_TURN_PREFIX}{number}"),
         "model":"remote-root","provider":"openai","model_ref":{"provider":"openai","model":"remote-root"},
         "permission_mode":"bypass","workspace_path":p.data.join("host-workspace")})).send().await.unwrap_or_else(|error| {
             panic!(
@@ -446,7 +473,7 @@ async fn submit_turn(
     );
     number
 }
-async fn turn(client: &reqwest::Client, base: &str, p: &Probe, op: usize, target: usize) {
+async fn turn(client: &reqwest::Client, base: &str, p: &Probe, op: usize, target: usize) -> usize {
     let existing_wait = if op == 0 && p.hold.load(Ordering::SeqCst) {
         let reader = SessionStoreV2::new(p.data.clone()).await.unwrap();
         reader
@@ -594,6 +621,7 @@ async fn turn(client: &reqwest::Client, base: &str, p: &Probe, op: usize, target
     })
     .await
     .expect("successful Root owner is durably finished before this fixture replaces its Host");
+    number
 }
 async fn wait_calls(p: &Probe, count: usize) {
     tokio::time::timeout(Duration::from_secs(30), async {
@@ -1127,6 +1155,37 @@ async fn actual_remote_worker_queues_one_peer_message_to_its_parent_over_wss() {
     Box::pin(fixture(Scenario::PeerSend)).await;
 }
 
+#[test]
+fn peer_provider_verdict_requires_one_message_in_the_delivery_turn() {
+    let body = |turn, peer_count| {
+        let mut messages = vec![
+            json!({"role":"user","content":format!("{REMOTE_TURN_PREFIX}1")}),
+            json!({"role":"tool","content":PEER_TEXT}),
+        ];
+        if turn == 2 {
+            messages.push(json!({"role":"user","content":format!("{REMOTE_TURN_PREFIX}2")}));
+        }
+        messages.extend((0..peer_count).map(|_| json!({"role":"user","content":PEER_TEXT})));
+        json!({"messages": messages})
+    };
+    let earlier = peer_provider_observation(&body(1, 0)).unwrap();
+    let correct = peer_provider_observation(&body(2, 1)).unwrap();
+    let wrong_turn = peer_provider_observation(&body(1, 1)).unwrap();
+    let auxiliary = json!({"messages":[{"role":"user","content":"Summarize the session"}]});
+    assert_eq!(peer_provider_observation(&auxiliary), None);
+    assert_eq!(earlier, (1, 0));
+    assert_eq!(correct, (2, 1));
+    assert!(observed_peer_delivery_once(&[earlier, correct], 2));
+    assert!(!observed_peer_delivery_once(&[wrong_turn], 2));
+    for peer_count in [0, 2] {
+        let invalid = peer_provider_observation(&body(2, peer_count)).unwrap();
+        assert!(!observed_peer_delivery_once(
+            &[earlier, correct, invalid],
+            2
+        ));
+    }
+}
+
 enum Scenario {
     Replacement,
     ForwardedDraft,
@@ -1272,6 +1331,7 @@ async fn fixture(scenario: Scenario) {
         peer_probe_result: Mutex::new(None),
         peer_send,
         peer_send_results: Mutex::new(None),
+        peer_provider_requests: Mutex::new(vec![]),
         operation: AtomicUsize::new(0),
         turn: AtomicUsize::new(0),
         step: AtomicUsize::new(0),
@@ -1862,7 +1922,17 @@ async fn assert_remote_peer_send(client: &reqwest::Client, base: &str, data: &Pa
     wait_child(data, &child_id, "completed").await;
     let store = Arc::new(SessionStoreV2::new(data.to_path_buf()).await.unwrap());
     let inbox = FileSessionInbox::new(store.clone(), SessionInboxLimits::default());
-    turn(client, base, p, 5, 0).await;
+    let delivery_turn = turn(client, base, p, PEER_DELIVERY_OPERATION, 0).await;
+    {
+        let requests = p.peer_provider_requests.lock().unwrap();
+        assert!(
+            observed_peer_delivery_once(&requests, delivery_turn),
+            "the parent provider must receive the queued peer text once for Chat turn {delivery_turn}; observed {requests:?}"
+        );
+        eprintln!(
+            "remote peer provider proof: delivery_turn={delivery_turn} requests={requests:?}"
+        );
+    }
     let root = cold(data, "remote-root").await;
     let admitted: Vec<SessionMessageEnvelope> = root
         .messages
