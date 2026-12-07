@@ -1,6 +1,9 @@
 //! Actual Responses receipt activation using the unchanged neutral Native port.
 use super::*;
 
+#[path = "selected_responses_completion_tests.rs"]
+mod selected_responses_completion_tests;
+
 const RESPONSES: &str = "/openai/v1/responses";
 fn responses_body() -> Value {
     json!({"model":"bamboo-agent","input":[]})

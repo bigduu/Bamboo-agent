@@ -1,14 +1,18 @@
 mod non_stream;
 mod output;
 mod prepare;
+mod selected;
 mod stream;
 mod usage;
 
 use actix_web::{http::StatusCode, web, FromRequest, HttpMessage, HttpRequest, HttpResponse};
 
+use crate::handlers::llm_compat::{activation, selected_output::MODEL};
 use crate::{app_state::AppState, error::AppError};
 
 use super::types::{ResponsesCreateRequest, ResponsesToolParam};
+
+pub(crate) use selected::selected_responses_access_errors;
 
 pub(super) struct PreparedResponsesRequest {
     pub(super) resolved_model: String,
@@ -23,16 +27,19 @@ pub(super) struct PreparedResponsesRequest {
     pub(super) request_session_id: Option<String>,
 }
 
-/// Only explicit receipt selectors choose the strict extension schema.
+/// Only explicit activation selectors choose the strict extension schema.
 /// Ordinary Responses retain the original DTO, JSON limits and auth context.
 pub enum ResponsesHttpRequest {
-    Activation(ResponsesReceiptActivationBody),
+    Activation {
+        body: ResponsesActivationBody,
+        completion: bool,
+    },
     Forward(ResponsesCreateRequest),
 }
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ResponsesReceiptActivationBody {
+pub struct ResponsesActivationBody {
     model: String,
     input: Vec<serde_json::Value>,
     #[serde(default)]
@@ -45,20 +52,29 @@ impl FromRequest for ResponsesHttpRequest {
     type Error = actix_web::Error;
     type Future = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Self, Self::Error>>>>;
     fn from_request(http: &HttpRequest, payload: &mut actix_web::dev::Payload) -> Self::Future {
-        if crate::handlers::llm_compat::activation::requested(http) {
-            let parsed = web::Json::<ResponsesReceiptActivationBody>::from_request(http, payload);
+        if activation::requested(http) {
+            let completion = activation::completion_requested(http);
+            let parsed = web::Json::<ResponsesActivationBody>::from_request(http, payload);
             Box::pin(async move {
                 let body = parsed.await.map_err(|error| {
                     if error.as_response_error().status_code() != StatusCode::BAD_REQUEST {
                         return error;
                     }
-                    actix_web::error::InternalError::from_response(error,
-                        crate::handlers::llm_compat::activation::error(StatusCode::BAD_REQUEST,
+                    let response = if completion {
+                        selected::invalid_body()
+                    } else {
+                        activation::error(
+                            StatusCode::BAD_REQUEST,
                             "unsupported_bamboo_activation_body",
-                            "Receipt activation allows only model=bamboo-agent, empty input/tools and optional stream:false; null and other fields are rejected"))
-                        .into()
+                            "Receipt activation allows only model=bamboo-agent, empty input/tools and optional stream:false; null and other fields are rejected",
+                        )
+                    };
+                    actix_web::error::InternalError::from_response(error, response).into()
                 })?;
-                Ok(Self::Activation(body.into_inner()))
+                Ok(Self::Activation {
+                    body: body.into_inner(),
+                    completion,
+                })
             })
         } else {
             let parsed = web::Json::<ResponsesCreateRequest>::from_request(http, payload);
@@ -73,21 +89,28 @@ pub async fn responses_create(
     req: ResponsesHttpRequest,
 ) -> Result<HttpResponse, AppError> {
     let request = match req {
-        ResponsesHttpRequest::Activation(body) => {
-            if body.model != "bamboo-agent"
+        ResponsesHttpRequest::Activation { body, completion } => {
+            if body.model != MODEL
                 || !body.input.is_empty()
-                || body.stream
+                || (!completion && body.stream)
                 || !body.tools.is_empty()
             {
-                return Ok(crate::handlers::llm_compat::activation::error(StatusCode::BAD_REQUEST,
-                    "unsupported_bamboo_activation_body",
-                    "Receipt activation requires model=bamboo-agent, empty input/tools and optional stream:false"));
+                return Ok(if completion {
+                    selected::invalid_body()
+                } else {
+                    activation::error(
+                        StatusCode::BAD_REQUEST,
+                        "unsupported_bamboo_activation_body",
+                        "Receipt activation requires model=bamboo-agent, empty input/tools and optional stream:false",
+                    )
+                });
+            }
+            if completion {
+                return Ok(selected::complete(app_state, http_request, body.stream).await);
             }
             // Keep the original HTTP extensions: a Responses model-proxy
             // credential must still fail the neutral verified User gate.
-            return Ok(
-                crate::handlers::llm_compat::activation::activate(app_state, http_request).await,
-            );
+            return Ok(activation::activate(app_state, http_request).await);
         }
         ResponsesHttpRequest::Forward(request) => request,
     };

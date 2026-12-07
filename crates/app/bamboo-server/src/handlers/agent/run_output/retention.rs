@@ -232,6 +232,7 @@ mod tests {
             suspended: false,
             run_created_at: None,
             provider_usage: None,
+            provider_usage_details: None,
         }
     }
 
