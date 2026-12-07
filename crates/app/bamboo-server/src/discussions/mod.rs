@@ -16,6 +16,7 @@ mod delivery;
 pub(crate) mod guests;
 mod guide;
 pub(crate) mod http;
+mod mentions;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -255,6 +256,11 @@ pub(super) struct Message {
 }
 
 impl Message {
+    fn mentions(&self, id: Uuid) -> bool {
+        self.post.recipients().any(|recipient| recipient == id)
+            || self.mention_members.iter().any(|member| member.id == id)
+    }
+
     fn recipient_role(&self, id: Uuid) -> Option<&str> {
         if self.post.mention == Some(id) {
             self.mention_role.as_deref()
@@ -315,12 +321,14 @@ impl store::State {
         author: Member,
         kind: AuthorKind,
         post: &Post,
+        can_read: bool,
     ) -> Result<Message> {
         let group = self.groups.get(&room).ok_or_else(binding_unavailable)?;
         if let Some(message) = group.messages.iter().find(|message| {
             message.author.id == author.id && message.post.operation_id == post.operation_id
         }) {
             if &message.post == post && message.kind == kind {
+                guests::require(can_read || message.mention_members.is_empty())?;
                 return Ok(message.clone());
             }
             return Err(invalid(
@@ -338,6 +346,10 @@ impl store::State {
                     .ok_or_else(|| invalid("Select a recipient in this discussion"))
             })
             .collect::<Result<Vec<_>>>()?;
+        if recipients.is_empty() && kind == AuthorKind::Agent && can_read {
+            let members: Vec<_> = self.group_members(room, group).collect();
+            recipients = mentions::resolve(&post.text, &members, author.id);
+        }
         let single = if post.mention.is_some() {
             recipients.pop()
         } else {
@@ -594,7 +606,7 @@ impl Discussions {
                     .find(|binding| binding.member.id == member_id)
                     .map(|binding| binding.member.clone())
                     .ok_or_else(binding_unavailable)?;
-                state.publish(group_id, author, kind, &post)
+                state.publish(group_id, author, kind, &post, true)
             })
             .await
     }

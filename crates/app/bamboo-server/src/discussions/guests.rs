@@ -127,7 +127,7 @@ fn random_secret() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
 
-fn require(allowed: bool) -> Result<()> {
+pub(super) fn require(allowed: bool) -> Result<()> {
     if allowed {
         Ok(())
     } else {
@@ -310,7 +310,8 @@ impl Discussions {
                 )?;
                 let author = guest.member.clone();
                 let kind = author.guest_kind.ok_or_else(unauthorized)?;
-                state.publish(room, author, kind, &post)
+                let can_read = guest.permissions.read;
+                state.publish(room, author, kind, &post, can_read)
             })
             .await
     }
