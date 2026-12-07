@@ -1311,10 +1311,10 @@ jobs:
           assert len(packages) == len(locked) == 1
           package, lock = packages[0], locked[0]
           assert package['source'] == lock['source'] == 'registry+https://github.com/rust-lang/crates.io-index'
-          assert package['version'] == lock['version'] == '0.5.1'
-          assert lock['checksum'] == 'a93436ad4892a2da45035aed0749c5ace761592dc90f0136e972edcd722faae9'
+          assert package['version'] == lock['version'] == '0.5.2'
+          assert lock['checksum'] == '1d183475c4b8d512bcfee482c3a459c0c6c534c616cdc9746d9b7c811e6425f5'
           vcs = json.loads(pathlib.Path(package['manifest_path']).with_name('.cargo_vcs_info.json').read_text())
-          assert vcs['git']['sha1'] == '2dde2f7e1e71fe95b7a0d9d28cb8084990a8fa9f'
+          assert vcs['git']['sha1'] == 'dc77d6087318af279a7550f511f679165bddf10b'
           assert not vcs['git'].get('dirty', False)
           print(json.dumps({'registry_package': lock, 'vcs': vcs}, sort_keys=True))
           PY
