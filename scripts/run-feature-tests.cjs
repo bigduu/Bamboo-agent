@@ -435,7 +435,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // Ticket fixtures use the local full-suite runner scratch directory.
 // Agent shard zero owns the default and additive Ticket fixture selections.
 // #3702 updates context pressure in the default Engine and Storage owners.
-const FEATURE_SOURCE_SHA256 = "647b72833ccb22169623d8a90588cb8f0d7f7e2cde5b225450b9a3d026f324be";
+// #3737 covers Project Dream in default Config/packages-4, Engine/packages-3,
+// and Storage/packages-0.
+const FEATURE_SOURCE_SHA256 = "8d482b68526534083b96b1168d496e6ff2059c8ed8f1ed0d21a08e5f282421d1";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
