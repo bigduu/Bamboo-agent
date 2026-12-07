@@ -76,7 +76,7 @@ use crate::catalog::{
     WorkflowKind, WorkflowStatus,
 };
 use crate::progressive::source::{
-    CandidateKey, CapturedSkill, CapturedSources, SourceBinding, SourcePool,
+    CandidateKey, CapturedSkill, CapturedSources, SourceBinding, SourceBudgetExhausted, SourcePool,
 };
 use crate::store::builtin::{archive_exact_legacy_materialization, load_builtin_skill_bundles};
 use crate::store::parser::render_skill_markdown;
@@ -184,7 +184,7 @@ impl PreparedSkillInputStore {
         let skill_catalog = store.skill_catalog.read().await;
         let catalog = &skill_catalog.snapshot;
         let definitions = store.skills.read().await;
-        let bindings = store.instruction_sources.read().await;
+        let sources = store.instruction_sources.read().await;
         let resources = store.skill_resources.read().await;
         // Validate restriction syntax even for an ordinary input with no selection.
         crate::progressive::eligible_metadata(&[], access)?;
@@ -223,7 +223,7 @@ impl PreparedSkillInputStore {
                     "selected Skill publication does not match".into(),
                 ));
             }
-            let binding = bindings.get(&selection.id).ok_or_else(|| {
+            let binding = sources.get(&selection.id).ok_or_else(|| {
                 SkillError::Validation("selected Skill has no current Source".into())
             })?;
             locators.push(binding.main_locator());
@@ -259,7 +259,7 @@ impl PreparedSkillInputStore {
                 .get(id)
                 .ok_or_else(|| SkillError::Validation("Skill resources are unavailable".into()))?;
             for (path, bytes) in auxiliary.iter() {
-                let (identity, _) = bindings[id]
+                let (identity, _) = sources.bindings[id]
                     .selected(
                         &store.retained_budget.sources,
                         Path::new(path),
@@ -275,7 +275,7 @@ impl PreparedSkillInputStore {
         let publication = CurrentSkillInputPublication {
             inputs,
             store,
-            bindings: &bindings,
+            bindings: &sources.bindings,
             resources: &resources,
             auxiliary_identities,
         };
@@ -773,6 +773,22 @@ struct SkillCatalogPublication {
     /// Other scoped publications reuse a revision only while its exact
     /// captured source and content have a live publication owner.
     _instruction_revisions: Vec<Arc<u64>>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct InstructionSourcePublication {
+    bindings: HashMap<SkillId, SourceBinding>,
+    available: bool,
+}
+
+impl InstructionSourcePublication {
+    fn get(&self, id: &str) -> Option<&SourceBinding> {
+        if self.available {
+            self.bindings.get(id)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -1461,8 +1477,8 @@ pub struct SkillStore {
     skill_resources: RwLock<HashMap<SkillId, SkillResourceSnapshot>>,
     /// Policy metadata for prompt/explicit Skill activation only.
     skill_catalog: RwLock<SkillCatalogPublication>,
-    /// Current valid Instruction source bindings, committed with the catalog.
-    instruction_sources: RwLock<HashMap<SkillId, SourceBinding>>,
+    /// Instruction source bindings and availability, committed with the catalog.
+    instruction_sources: RwLock<InstructionSourcePublication>,
     #[cfg(test)]
     projection_hook: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
     #[cfg(test)]
@@ -1748,7 +1764,7 @@ impl SkillStore {
             skill_roots: RwLock::new(HashMap::new()),
             skill_resources: RwLock::new(HashMap::new()),
             skill_catalog: RwLock::new(SkillCatalogPublication::default()),
-            instruction_sources: RwLock::new(HashMap::new()),
+            instruction_sources: RwLock::new(InstructionSourcePublication::default()),
             #[cfg(test)]
             projection_hook: Arc::new(Mutex::new(None)),
             #[cfg(test)]
@@ -1947,9 +1963,21 @@ impl SkillStore {
                         count: *count,
                     });
             }
-        } else if result.is_err() {
+        } else if let Err(error) = &result {
             let _guard = self.snapshot_publish_lock.write().await;
-            self.instruction_sources.write().await.clear();
+            let mut sources = self.instruction_sources.write().await;
+            sources.available = false;
+            // Keep old anchors through temporary-handle contention so an
+            // unchanged, fully revalidated retry preserves its revision.
+            // Release publisher-owned roots when retained capacity is needed.
+            if !matches!(
+                error,
+                SkillError::Io(error)
+                    if SourceBudgetExhausted::from_io(error)
+                        == Some(SourceBudgetExhausted::TemporaryHandles)
+            ) {
+                sources.bindings.clear();
+            }
         }
         self.retained_budget.sources.prune();
         result
@@ -2156,6 +2184,9 @@ impl SkillStore {
                 Ok(()) => {
                     resolved_sources.insert(entry.id.clone(), captured.binding.clone());
                 }
+                Err(error) if SourceBudgetExhausted::from_io(&error).is_some() => {
+                    return Err(error.into());
+                }
                 Err(error) => {
                     tracing::debug!(%error, "Skill source publication rejected");
                     let public_error = "SKILL.md: source changed during publication";
@@ -2242,7 +2273,7 @@ impl SkillStore {
                 previous_skills.get(*id) != Some(*skill)
                     || previous_roots.get(*id) != resolved_roots.get(*id)
                     || previous_resources.get(*id) != resolved_resources.get(*id)
-                    || previous_sources.get(*id) != resolved_sources.get(*id)
+                    || previous_sources.bindings.get(*id) != resolved_sources.get(*id)
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -2295,12 +2326,16 @@ impl SkillStore {
             && resolved_resources == previous_resources
             && next_skill_catalog == comparable_previous_skill_catalog
             && legacy_resource_fallbacks == previous_skill_catalog.legacy_resource_fallbacks
-            && resolved_sources == previous_sources
+            && resolved_sources == previous_sources.bindings
             && resolved_workflows == previous_workflows
             && resolved_workflow_roots == previous_workflow_roots
             && resolved_workflow_resources == previous_workflow_resources
             && next_catalog == comparable_previous
         {
+            if !previous_sources.available {
+                let _guard = self.snapshot_publish_lock.write().await;
+                self.instruction_sources.write().await.available = true;
+            }
             return Ok(Some(count));
         }
         let skill_quality = next_skill_catalog
@@ -2398,7 +2433,10 @@ impl SkillStore {
             legacy_resource_fallbacks,
             _instruction_revisions: instruction_revisions,
         };
-        *sources_guard = resolved_sources;
+        *sources_guard = InstructionSourcePublication {
+            bindings: resolved_sources,
+            available: true,
+        };
         *workflows_guard = resolved_workflows;
         *workflow_roots_guard = resolved_workflow_roots;
         *workflow_resources_guard = resolved_workflow_resources;
@@ -3043,7 +3081,12 @@ impl SkillStore {
     #[cfg(test)]
     pub(crate) async fn source_bindings(&self) -> HashMap<SkillId, SourceBinding> {
         let _guard = self.snapshot_publish_lock.read().await;
-        self.instruction_sources.read().await.clone()
+        let sources = self.instruction_sources.read().await;
+        if sources.available {
+            sources.bindings.clone()
+        } else {
+            HashMap::new()
+        }
     }
 
     #[cfg(test)]

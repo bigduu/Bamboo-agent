@@ -96,6 +96,20 @@ impl Default for SourceLimits {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum SourceBudgetExhausted {
+    #[error("source temporary handle budget exhausted")]
+    TemporaryHandles,
+    #[error("source retained root/index budget exhausted")]
+    RetainedRootsOrIndex,
+}
+
+impl SourceBudgetExhausted {
+    pub(crate) fn from_io(error: &io::Error) -> Option<Self> {
+        error.get_ref()?.downcast_ref::<Self>().copied()
+    }
+}
+
 #[derive(Debug, Default)]
 struct PoolState {
     retained: usize,
@@ -157,7 +171,7 @@ impl SourcePool {
     fn temporary(&self) -> io::Result<Lease> {
         let mut state = self.state.lock().expect("source budget");
         if state.temporary >= self.limits.temporary {
-            return Err(io::Error::other("source temporary handle budget exhausted"));
+            return Err(io::Error::other(SourceBudgetExhausted::TemporaryHandles));
         }
         state.temporary += 1;
         Ok(Lease {
@@ -235,7 +249,7 @@ impl SourcePool {
         }
         if state.retained >= self.limits.roots || state.roots.len() >= self.limits.index {
             return Err(io::Error::other(
-                "source retained root/index budget exhausted",
+                SourceBudgetExhausted::RetainedRootsOrIndex,
             ));
         }
         state.next_anchor = state
@@ -495,6 +509,13 @@ impl SourcePool {
     pub(crate) fn counts(&self) -> (usize, usize, usize) {
         let state = self.state.lock().unwrap();
         (state.retained, state.temporary, state.roots.len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn occupy_temporary_handles(&self) -> impl Send + 'static {
+        (0..self.limits.temporary)
+            .map(|_| self.temporary().unwrap())
+            .collect::<Vec<_>>()
     }
 
     #[cfg(all(windows, test))]

@@ -499,7 +499,7 @@ pub(crate) async fn load_publication_records(
     crate::progressive::source::CapturedSources,
     AuthoredHeaders,
 )> {
-    use crate::progressive::source::CandidateKey;
+    use crate::progressive::source::{CandidateKey, SourceBudgetExhausted};
     let mut report = SkillLoadReport::default();
     let mut captures = crate::progressive::source::CapturedSources::new();
     let mut authored_headers = AuthoredHeaders::new();
@@ -616,6 +616,10 @@ pub(crate) async fn load_publication_records(
                             })
                         {
                             None
+                        } else if SourceBudgetExhausted::from_io(&error).is_some() {
+                            // This capture could not run to completion. Defer the
+                            // publication with its previous catalog still intact.
+                            return Err(error.into());
                         } else {
                             report.failed.push(FailedSkillRecord {
                                 skill_id: skill_root

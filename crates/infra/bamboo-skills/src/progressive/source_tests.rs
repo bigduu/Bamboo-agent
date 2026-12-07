@@ -1,8 +1,9 @@
 use super::source::{SourceLimits, SourcePool};
 use crate::store::storage::SkillDirectorySource;
-use crate::{SkillStore, SkillStoreConfig, WorkflowStatus};
+use crate::{SkillStore, SkillStoreConfig, WorkflowCatalogEventKind, WorkflowStatus};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use tokio::sync::broadcast::error::TryRecvError;
 
 const MAIN: &str = "---\nname: source-fixture\ndescription: source fixture\n---\nBody\n";
 
@@ -775,37 +776,148 @@ async fn actual_builtin_materialization_uses_the_same_source_boundary() {
 }
 
 #[tokio::test]
-async fn exhausted_root_capacity_does_not_evict_an_old_publication_consumer() {
+async fn exhausted_root_or_index_budget_defers_publication_without_evicting_old_consumer() {
+    for (roots, index) in [(1, 2), (2, 1)] {
+        let temp = Fixture::new();
+        let base = temp.path().join("skills");
+        bundle(&base);
+        let store = SkillStore::new_with_source_limits(
+            SkillStoreConfig {
+                skills_dir: base.clone(),
+                ..Default::default()
+            },
+            SourceLimits {
+                roots,
+                temporary: 8,
+                index,
+            },
+        );
+        store.reload().await.unwrap();
+        let before = store.command_catalog_snapshots().await;
+        let mut events = store.subscribe_workflow_catalog();
+        let old = store
+            .source_bindings()
+            .await
+            .remove("source-fixture")
+            .unwrap();
+        std::fs::rename(&base, temp.path().join("old")).unwrap();
+        bundle(&base);
+
+        let result = store.reload().await;
+        assert_eq!(row(&store).await.status, WorkflowStatus::Valid);
+        assert_eq!(store.command_catalog_snapshots().await, before);
+        assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
+        let error = result.expect_err("reload must report source pool pressure");
+        assert!(error
+            .to_string()
+            .contains("source retained root/index budget exhausted"));
+        assert!(store.source_bindings().await.is_empty());
+        assert_eq!(store.source_pool().counts().0, 1);
+
+        drop(old);
+        store.reload().await.unwrap();
+        assert_eq!(row(&store).await.status, WorkflowStatus::Valid);
+        assert!(store.source_bindings().await.contains_key("source-fixture"));
+        let event = events.try_recv().unwrap();
+        assert_eq!(event.workflow_id, "source-fixture");
+        assert_eq!(event.kind, WorkflowCatalogEventKind::Changed);
+        assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
+    }
+}
+
+#[tokio::test]
+async fn exhausted_temporary_handles_at_capture_or_validation_do_not_change_catalog() {
+    for after_capture in [false, true] {
+        let temp = Fixture::new();
+        bundle(temp.path());
+        let store = Arc::new(store(temp.path()));
+        store.reload().await.unwrap();
+        let before = store.command_catalog_snapshots().await;
+        let entry = row(&store).await;
+        let selection = crate::WorkflowSelection {
+            id: entry.id,
+            source: entry.source,
+            revision: entry.revision,
+            args: serde_json::json!({}),
+        };
+        let access = crate::progressive::SkillCatalogEligibility {
+            ceiling: None,
+            explicit: [selection.id.clone()].into(),
+            disabled: Default::default(),
+            deny_all: false,
+        };
+        let prepared = store.prepare_current_input_store(None).await.unwrap();
+        let mut events = store.subscribe_workflow_catalog();
+        let pool = store.source_pool();
+        let held = Arc::new(Mutex::new(None));
+        if after_capture {
+            let held = held.clone();
+            store.set_source_snapshot_hook(move || {
+                *held.lock().unwrap() = Some(pool.occupy_temporary_handles());
+            });
+        } else {
+            *held.lock().unwrap() = Some(pool.occupy_temporary_handles());
+        }
+
+        let result = store.reload().await;
+        assert_eq!(store.command_catalog_snapshots().await, before);
+        assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
+        let error = result.expect_err("reload must report source pool pressure");
+        assert!(error
+            .to_string()
+            .contains("source temporary handle budget exhausted"));
+        drop(
+            held.lock()
+                .unwrap()
+                .take()
+                .expect("held temporary capacity"),
+        );
+
+        let selections = [selection];
+        let result: crate::SkillResult<()> = prepared
+            .with_current_inputs(&access, &selections, |_| {
+                panic!("failed refresh granted an Instruction source")
+            })
+            .await;
+        assert!(matches!(result, Err(crate::SkillError::Validation(_))));
+        store.reload().await.unwrap();
+        assert_eq!(store.command_catalog_snapshots().await, before);
+        assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
+        prepared
+            .with_current_inputs(&access, &selections, |publication| {
+                assert_eq!(publication.inputs().len(), 1);
+                Box::pin(async { Ok(()) })
+            })
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn malformed_skill_and_repair_still_publish_invalid_and_recovered() {
     let temp = Fixture::new();
-    let base = temp.path().join("skills");
-    bundle(&base);
-    let store = SkillStore::new_with_source_limits(
-        SkillStoreConfig {
-            skills_dir: base.clone(),
-            ..Default::default()
-        },
-        SourceLimits {
-            roots: 1,
-            temporary: 8,
-            index: 1,
-        },
-    );
+    let main = bundle(temp.path()).join("SKILL.md");
+    let store = store(temp.path());
     store.reload().await.unwrap();
-    let old = store
-        .source_bindings()
-        .await
-        .remove("source-fixture")
-        .unwrap();
-    std::fs::rename(&base, temp.path().join("old")).unwrap();
-    bundle(&base);
+    let mut events = store.subscribe_workflow_catalog();
+
+    std::fs::write(&main, [0xff]).unwrap();
     store.reload().await.unwrap();
     assert_eq!(row(&store).await.status, WorkflowStatus::Invalid);
     assert!(store.source_bindings().await.is_empty());
-    assert_eq!(store.source_pool().counts().0, 1);
-    drop(old);
+    let invalid = events.try_recv().unwrap();
+    assert_eq!(invalid.workflow_id, "source-fixture");
+    assert_eq!(invalid.kind, WorkflowCatalogEventKind::Invalid);
+    assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
+
+    std::fs::write(main, MAIN).unwrap();
     store.reload().await.unwrap();
     assert_eq!(row(&store).await.status, WorkflowStatus::Valid);
     assert!(store.source_bindings().await.contains_key("source-fixture"));
+    let recovered = events.try_recv().unwrap();
+    assert_eq!(recovered.workflow_id, "source-fixture");
+    assert_eq!(recovered.kind, WorkflowCatalogEventKind::Recovered);
+    assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
 }
 
 #[tokio::test]

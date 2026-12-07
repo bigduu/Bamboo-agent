@@ -447,7 +447,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // agent actor-dispatch and server-tools owners. Additive cases are unchanged.
 // #3766 exercises discussion text mention parsing, owned Inbox delivery and
 // guest roster permissions in the existing default Server server-other owner.
-const FEATURE_SOURCE_SHA256 = "d53d1ea194de5cd3d717867c12ec0ec791a8440d27783a37134e7bc0d86be447";
+// #3768 runs source pressure and recovery cases in the default Skills
+// packages-1 owner. Its existing test-utils gate and additive cases are unchanged.
+const FEATURE_SOURCE_SHA256 = "71196a9b9363a5e3dd2ae2ce6c989266ce224124b5d1eec65b3baa3154011391";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
