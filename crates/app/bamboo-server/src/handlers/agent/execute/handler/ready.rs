@@ -500,22 +500,28 @@ pub(super) async fn handle_execute_ready(context: ExecuteReadyContext<'_>) -> Ht
     // Finish cancellable output binding before any auxiliary title task.
     // Title generation and forwarder/spawn then share one uninterrupted Ready
     // handoff. Ordinary reservations remain a synchronous no-op here.
-    if let Err(error) = execution_reservation.retain_selected_run_output().await {
-        execution_reservation
-            .fail_child_host_startup(&error.to_string())
+    match execution_reservation.retain_selected_run_output().await {
+        Ok(Some(stream)) => {
+            crate::handlers::agent::run_output::start_retention(state, session_id, &run_id, stream);
+        }
+        Ok(None) => {}
+        Err(error) => {
+            execution_reservation
+                .fail_child_host_startup(&error.to_string())
+                .await;
+            execution_reservation.abandon().await;
+            rollback_startup(
+                state,
+                session_id,
+                &startup_expected,
+                &run_id,
+                ready.startup_turn_id.as_deref(),
+                &error.to_string(),
+                ready.startup_guard,
+            )
             .await;
-        execution_reservation.abandon().await;
-        rollback_startup(
-            state,
-            session_id,
-            &startup_expected,
-            &run_id,
-            ready.startup_turn_id.as_deref(),
-            &error.to_string(),
-            ready.startup_guard,
-        )
-        .await;
-        return internal_server_error_response("Selected run output binding rejected");
+            return internal_server_error_response("Selected run output binding rejected");
+        }
     }
 
     if ready.generate_title && !session.title_generated {

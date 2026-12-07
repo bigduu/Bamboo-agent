@@ -349,6 +349,26 @@ consumer checkpoints and acknowledges the input, it becomes visible in history.
 Subscribe to `stream_url` after submission. A fast reply that completed before
 subscription can be read from session history. [HTTP quickstart](./GETTING_STARTED.md#b-http-server--curl)
 
+#### Read Output for a Selected Root Run
+
+`GET /api/v1/sessions/{session_id}/runs/{run_id}/output` returns a replacement
+snapshot of the visible assistant output for the selected run. Send its
+original `Bamboo-Session-Created-At` header. On reconnect, use the latest
+`output.version` as `?min_version=N`. The response preserves that version or
+advances it. If an available snapshot is older than the requested version,
+the endpoint returns HTTP 409.
+
+The Host keeps up to 64 KiB of visible text from the start of the run, with a
+limit of 64 messages. `output_truncated` reports omissions. Up to 64 run
+checkpoints can be read after runner eviction or Host restart, for five minutes
+after the latest checkpoint or until capacity eviction. Unavailable or expired
+checkpoints return HTTP 410 without the original runner. A read from the
+original runner can establish a new checkpoint after expiry. A changed Root
+lifetime or conversation generation returns HTTP 409. On a restored partial
+snapshot, `runner_status` is `"unknown"`. `output.terminal` and
+`output.history_committed` report the
+termination and history evidence captured by the original run.
+
 
 ---
 

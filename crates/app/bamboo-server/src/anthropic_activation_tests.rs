@@ -306,6 +306,7 @@ async fn anthropic_activation_shares_native_chat_idempotency_exact_cancel_and_ou
     assert_eq!(status, StatusCode::OK, "{stopped}");
     provider.release.notify_one();
     assert!(matches!(done(&state, id).await, AgentStatus::Cancelled));
+    wait_for_output_finalization(&state, id).await;
     let (status, cancelled) =
         output(&state, id, run, selected["session_created_at"].as_str()).await;
     assert_eq!(status, StatusCode::OK, "{cancelled}");
@@ -327,10 +328,8 @@ async fn anthropic_activation_shares_native_chat_idempotency_exact_cancel_and_ou
     assert_eq!(status, StatusCode::ACCEPTED);
     assert_eq!(replay, receipt);
     assert_eq!(
-        output(&state, id, run, selected["session_created_at"].as_str())
-            .await
-            .0,
-        StatusCode::GONE
+        output(&state, id, run, selected["session_created_at"].as_str()).await,
+        (StatusCode::OK, cancelled)
     );
     assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
 }
@@ -357,7 +356,7 @@ async fn anthropic_activation_real_coordinator_409_output_410_and_stale_cancel_n
     provider.release.notify_one();
     assert!(matches!(done(&state, id).await, AgentStatus::Completed));
     let birth = first["session_created_at"].as_str().unwrap();
-    committed_output(&state, id, old, birth).await;
+    let retained = committed_output(&state, id, old, birth).await;
     // No activation spawner replacement: the actual default coordinator wins.
     let automatic = chat(&state, id, "ANTHROPIC_AUTOMATIC_OWNER").await;
     tokio::time::timeout(
@@ -387,8 +386,8 @@ async fn anthropic_activation_real_coordinator_409_output_410_and_stale_cancel_n
         StatusCode::GONE
     );
     assert_eq!(
-        output(&state, id, old, Some(birth)).await.0,
-        StatusCode::GONE
+        output(&state, id, old, Some(birth)).await,
+        (StatusCode::OK, retained)
     );
     let (status, cached, _) = request_headers(
         &state,
