@@ -1,89 +1,60 @@
-use std::sync::LazyLock;
-
-use regex::Regex;
+use markdown::{mdast::Node, to_mdast, ParseOptions};
 use uuid::Uuid;
 
 use super::Member;
 
-// Agent posts can include copyable code and links. Keep their examples out of
-// the implicit recipient lookup.
-static NON_PROSE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"(?m)(?P<fence>^[ ]{0,3}(?:`{3,}|~{3,}))(?P<tail>[^\r\n]*)",
-        r"|(?P<inline>`+)|^[ \t]{0,3}>[^\n]*|\[[^\n\]]*\]\([^\n)]*\)",
-        r"|(?i:https?://|mailto:)[^\s<>()]+",
-    ))
-    .expect("valid discussion prose exclusions")
-});
-
-enum CodeDelimiter {
-    Fence { symbol: char, width: usize },
-    Inline(usize),
-}
-
 pub(super) fn resolve(text: &str, members: &[&Member], author: Uuid) -> Vec<Member> {
+    let Ok(tree) = to_mdast(text, &ParseOptions::gfm()) else {
+        return Vec::new();
+    };
     let mut recipients = Vec::new();
-    let mut offset = 0;
-    let mut code = None;
-    for pattern in NON_PROSE.captures_iter(text) {
-        let exclusion = pattern.get(0).expect("matched exclusion");
-        let fence = pattern
-            .name("fence")
-            .map(|marker| marker.as_str().trim_start());
-        let inline = pattern.name("inline").map(|marker| marker.len());
-        if let Some(open) = &code {
-            let closed = match *open {
-                CodeDelimiter::Fence { symbol, width } => {
-                    fence.is_some_and(|marker| marker.starts_with(symbol) && marker.len() >= width)
-                        && pattern["tail"].trim().is_empty()
-                }
-                CodeDelimiter::Inline(width) => inline == Some(width),
-            };
-            if closed {
-                code = None;
-                offset = exclusion.end();
-            }
-            continue;
-        }
-        resolve_prose(
-            &text[offset..exclusion.start()],
-            members,
-            author,
-            &mut recipients,
-        );
-        offset = exclusion.end();
-        code = if let Some(marker) = fence {
-            Some(CodeDelimiter::Fence {
-                symbol: marker.as_bytes()[0] as char,
-                width: marker.len(),
-            })
-        } else {
-            inline.map(CodeDelimiter::Inline)
-        };
-    }
-    if code.is_none() {
-        resolve_prose(&text[offset..], members, author, &mut recipients);
-    }
+    resolve_node(&tree, text, members, author, &mut recipients);
     recipients
 }
 
-fn resolve_prose(text: &str, members: &[&Member], author: Uuid, recipients: &mut Vec<Member>) {
-    for (offset, marker) in text.match_indices(['@', '＠']) {
-        if text[..offset].chars().next_back().is_some_and(|before| {
-            before.is_ascii_alphanumeric()
-                || matches!(
-                    before,
-                    '.' | '_' | '%' | '+' | '@' | '＠' | '-' | '/' | '\\'
-                )
-        }) {
-            continue;
+fn resolve_node(
+    node: &Node,
+    text: &str,
+    members: &[&Member],
+    author: Uuid,
+    recipients: &mut Vec<Member>,
+) {
+    match node {
+        Node::Text(prose) => {
+            let Some(position) = &prose.position else {
+                return;
+            };
+            // Use the original bytes so a Markdown-escaped @ stays literal.
+            let Some(passage) = text.get(position.start.offset..position.end.offset) else {
+                return;
+            };
+            for (offset, marker) in passage.match_indices(['@', '＠']) {
+                let before = &text[..position.start.offset + offset];
+                if before.chars().next_back().is_some_and(|previous| {
+                    previous.is_ascii_alphanumeric()
+                        || matches!(
+                            previous,
+                            '.' | '_' | '%' | '+' | '@' | '＠' | '-' | '/' | '\\'
+                        )
+                }) {
+                    continue;
+                }
+                let name = &passage[offset + marker.len()..];
+                let Some(member) = longest_unique_match(name, members, author) else {
+                    continue;
+                };
+                if !recipients.iter().any(|saved| saved.id == member.id) {
+                    recipients.push(member.clone());
+                }
+            }
         }
-        let name = &text[offset + marker.len()..];
-        let Some(member) = longest_unique_match(name, members, author) else {
-            continue;
-        };
-        if !recipients.iter().any(|saved| saved.id == member.id) {
-            recipients.push(member.clone());
+        Node::Blockquote(_) | Node::Link(_) | Node::LinkReference(_) => {}
+        node => {
+            if let Some(children) = node.children() {
+                for child in children {
+                    resolve_node(child, text, members, author, recipients);
+                }
+            }
         }
     }
 }
@@ -160,6 +131,15 @@ mod tests {
 
         let examples = "x@Review.example @ReviewExtension https://fixture.local/@Implement \\@Implement [@Review](https://fixture.local/example)\n\n> @Review\n\n`@Review`\n\n```text\n@Implement\n```\n\n~~~\n@Review\n~~~";
         assert!(resolve(examples, &candidates, author.id).is_empty());
+        let indented = "Code example:\n\n    @Implement Please check.";
+        assert!(resolve(indented, &candidates, author.id).is_empty());
+        let reference = "[Example @Review][docs]\n\n[docs]: https://fixture.local/docs";
+        assert!(resolve(reference, &candidates, author.id).is_empty());
+        let unmatched_backtick = "Use a literal ` here. @Implement Please check.";
+        assert_eq!(
+            resolve(unmatched_backtick, &candidates, author.id)[0].id,
+            build.id
+        );
         let nested_code = "````markdown\n```\n@Implement\n```\n~~~\n@Review\n````\n\n``example ` @Implement ` example``";
         assert!(resolve(nested_code, &candidates, author.id).is_empty());
         let after_code = format!("{nested_code}\n\n@Implement Please check.");
