@@ -147,8 +147,9 @@ pub use suspension::{
     with_suspension_disabled_observed, SuspensionRestriction, ToolSuspensionObservation,
 };
 pub use tool_runtime::{
-    AsyncToolCompletionInfo, AsyncToolCompletionSink, AsyncWaitKind, RunningCompletion,
-    RunningHandle, ToolClass, ToolCtx, ToolOutcome, ToolResultFuture,
+    mcp_task_handoff_enabled, with_mcp_task_handoff, AsyncToolCompletionInfo,
+    AsyncToolCompletionSink, AsyncWaitKind, RunningCompletion, RunningHandle, ToolClass, ToolCtx,
+    ToolOutcome, ToolResultFuture,
 };
 pub use types::{FunctionCall, FunctionSchema, ToolCall, ToolResult, ToolResultImage, ToolSchema};
 

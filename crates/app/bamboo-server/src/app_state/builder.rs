@@ -470,11 +470,16 @@ impl AppState {
         } else {
             bamboo_engine::SessionActivationRouter::new()
         };
-        let session_messenger = Arc::new(bamboo_engine::SessionMessenger::new(
-            storage.clone(),
-            session_inbox.clone(),
-            session_activation_router.clone(),
-        ));
+        let mcp_proxy_shutdown = tokio_util::sync::CancellationToken::new();
+        let shutdown_on_drop = mcp_proxy_shutdown.clone().drop_guard();
+        let session_messenger = Arc::new(
+            bamboo_engine::SessionMessenger::new(
+                storage.clone(),
+                session_inbox.clone(),
+                session_activation_router.clone(),
+            )
+            .with_mcp_task_host_shutdown(mcp_proxy_shutdown.clone()),
+        );
 
         // In-memory session cache (shared across handlers and background jobs).
         let sessions: bamboo_engine::SessionCache = Arc::default();
@@ -966,8 +971,6 @@ impl AppState {
 
         // Initialize sub-session spawn scheduler (async background jobs).
         let config_snapshot = config.read().await.clone();
-        let mcp_proxy_shutdown = tokio_util::sync::CancellationToken::new();
-        let shutdown_on_drop = mcp_proxy_shutdown.clone().drop_guard();
         let memory_maintenance_admission =
             bamboo_engine::auto_dream::MemoryMaintenanceAdmission::for_host(&mcp_proxy_shutdown);
         let managed_update_runtime = managed_lifecycle_hooks.map(|lifecycle_hooks| {

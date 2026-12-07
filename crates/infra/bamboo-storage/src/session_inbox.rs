@@ -4161,6 +4161,7 @@ impl FileSessionInbox {
                                     }
                                 }
                                 if envelope.is_child_wait_expiry_notice()
+                                    || envelope.mcp_task_completion().is_some()
                                     || bamboo_domain::is_scoped_loop_control(&envelope)
                                         != scoped_only
                                     || active_run_id.is_some_and(|run_id| {
@@ -4988,6 +4989,39 @@ impl SessionInboxPort for FileSessionInbox {
             Some(SessionInboxActivationIntent::with_delivery(
                 SessionMessageDeliveryIntent::TriggerTurn,
             )),
+        )
+        .await
+    }
+
+    fn supports_mcp_task_completion(&self) -> bool {
+        true
+    }
+
+    async fn deliver_mcp_task_completion(
+        &self,
+        envelope: &SessionMessageEnvelope,
+        intent: SessionMessageDeliveryIntent,
+        gate: &bamboo_domain::AdmissionGate,
+    ) -> Result<SessionInboxReceipt, SessionInboxError> {
+        let completion = envelope
+            .mcp_task_completion()
+            .ok_or_else(|| SessionInboxError::InvalidClaim("invalid MCP task completion".into()))?;
+        let lifecycle = self.lock_lifecycle().await?;
+        if !self
+            .sessions
+            .mcp_task_conversation_is_current(&envelope.target_session_id, &completion.conversation)
+            .await
+            .map_err(|error| SessionInboxError::Storage(error.to_string()))?
+        {
+            return Err(SessionInboxError::InvalidClaim(
+                "MCP task completion target conversation changed".into(),
+            ));
+        }
+        self.deliver_with_lifecycle_held(
+            envelope,
+            InboxAuthority::Lifecycle { _guard: lifecycle },
+            Some(gate),
+            Some(SessionInboxActivationIntent::with_delivery(intent)),
         )
         .await
     }
@@ -6116,6 +6150,69 @@ mod tests {
             )
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn mcp_task_completion_requires_the_original_conversation_and_reuses_its_receipt() {
+        let (_temp, sessions, inbox) = fixture(SessionInboxLimits::default()).await;
+        let session = sessions.load_session("session-1").await.unwrap().unwrap();
+        let from_session = |origin: &Session| {
+            bamboo_domain::SessionMcpTaskCompletion {
+                conversation: bamboo_domain::SessionConversationFence::capture(origin).unwrap(),
+                run_id: "original-run".into(),
+                tool_call_id: "original-call".into(),
+            }
+            .into_envelope(
+                SessionMessageId::new(),
+                origin.id.clone(),
+                bamboo_domain::SessionMessageContent::text("MCP result"),
+            )
+        };
+        let intent = SessionMessageDeliveryIntent::TriggerTurn;
+        let gate = bamboo_domain::AdmissionGate::default();
+        let mut older = session.clone();
+        older.created_at -= chrono::Duration::seconds(1);
+        assert!(matches!(
+            inbox
+                .deliver_mcp_task_completion(&from_session(&older), intent, &gate)
+                .await,
+            Err(SessionInboxError::InvalidClaim(_))
+        ));
+        assert_eq!(inbox.inspect(&session.id).await.unwrap().pending, 0);
+        let completion = from_session(&session);
+        let receipt = inbox
+            .deliver_mcp_task_completion(&completion, intent, &gate)
+            .await
+            .unwrap();
+        assert_eq!(
+            inbox
+                .deliver_mcp_task_completion(&completion, intent, &gate)
+                .await
+                .unwrap(),
+            receipt
+        );
+        assert_eq!(inbox.inspect(&session.id).await.unwrap().pending, 1);
+        let startup = inbox
+            .inspect_runtime_startup(&session.id, receipt.generation)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(startup.receipt, receipt);
+        assert_eq!(startup.target_created_at, session.created_at);
+
+        assert!(sessions.clear_session(&session.id).await.unwrap());
+        assert!(matches!(
+            inbox
+                .deliver_mcp_task_completion(&from_session(&session), intent, &gate)
+                .await,
+            Err(SessionInboxError::InvalidClaim(_))
+        ));
+        assert!(inbox
+            .inspect_wake_readiness(&session.id, Utc::now())
+            .await
+            .unwrap()
+            .ready
+            .is_none());
     }
 
     #[test]

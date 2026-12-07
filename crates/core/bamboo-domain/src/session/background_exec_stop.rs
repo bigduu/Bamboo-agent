@@ -1,12 +1,9 @@
-use std::{borrow::Cow, io};
+use std::borrow::Cow;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::{
-    AgentRuntimeState, HumanInputMark, Role, Session, WaitingForBashState,
-    SIDE_CHAT_CLEAR_EPOCH_KEY,
-};
+use super::{AgentRuntimeState, HumanInputMark, Role, Session, WaitingForBashState};
 
 /// Per-command receipts written by the Host's background Stop transaction.
 pub const BACKGROUND_EXEC_STOP_RECEIPT_PREFIX: &str = "runtime.background_exec_stop.";
@@ -160,32 +157,7 @@ pub struct BackgroundExecTerminalOutput {
     pub confirmed_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BackgroundExecConversation {
-    session_created_at: DateTime<Utc>,
-    conversation_reset_sha256: Option<String>,
-    legacy_clear_epoch: Option<String>,
-}
-
-impl BackgroundExecConversation {
-    pub fn capture(session: &Session) -> io::Result<Self> {
-        Ok(Self {
-            session_created_at: session.created_at,
-            conversation_reset_sha256: session
-                .conversation_reset_sha256()
-                .map_err(io::Error::other)?,
-            legacy_clear_epoch: session.metadata.get(SIDE_CHAT_CLEAR_EPOCH_KEY).cloned(),
-        })
-    }
-
-    pub fn matches(&self, session: &Session) -> bool {
-        session.created_at == self.session_created_at
-            && session.metadata.get(SIDE_CHAT_CLEAR_EPOCH_KEY) == self.legacy_clear_epoch.as_ref()
-            && session
-                .conversation_reset_sha256()
-                .is_ok_and(|reset| reset == self.conversation_reset_sha256)
-    }
-}
+pub type BackgroundExecConversation = super::SessionConversationFence;
 
 impl BackgroundExecStopReceipt {
     /// Read the physical Stop confirmation for one original managed Run.
@@ -330,7 +302,7 @@ mod tests {
 
         session
             .metadata
-            .insert(SIDE_CHAT_CLEAR_EPOCH_KEY.into(), "new-clear".into());
+            .insert(crate::SIDE_CHAT_CLEAR_EPOCH_KEY.into(), "new-clear".into());
         assert!(!BackgroundExecStopReceipt::confirms_run(
             &session,
             "original-run",

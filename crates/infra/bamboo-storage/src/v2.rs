@@ -4860,6 +4860,29 @@ impl SessionStoreV2 {
         )
     }
 
+    pub(crate) async fn mcp_task_conversation_is_current(
+        &self,
+        session_id: &str,
+        conversation: &bamboo_domain::SessionConversationFence,
+    ) -> io::Result<bool> {
+        validate_session_id(session_id)?;
+        // Inbox admission and claim hold the Session lifecycle guard. Main
+        // owns the conversation ledger and the legacy clear epoch.
+        let path = self.sessions_dir.join(session_id).join("session.json");
+        let bytes = match control_main::read(&path).await {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let main = serde_json::from_slice::<SessionControlPlane>(&bytes)
+            .map_err(io::Error::other)?
+            .session;
+        Ok(main.id == session_id
+            && main.kind == SessionKind::Root
+            && main.authority_identity.is_ordinary()
+            && conversation.matches(&main))
+    }
+
     async fn load_runtime_control_plane_unchecked(
         &self,
         session_id: &str,

@@ -18,6 +18,9 @@ use bamboo_domain::{
     SessionMessageSource, SupervisorReference,
 };
 
+#[path = "session_messaging/mcp_tasks.rs"]
+pub(crate) mod mcp_tasks;
+
 /// A followup is one bounded peer instruction, not a context export or file transfer.
 pub const MAX_SUPERVISOR_FOLLOWUP_BYTES: usize = 16 * 1024;
 
@@ -221,6 +224,7 @@ pub struct SessionMessenger {
     inbox: Arc<dyn SessionInboxPort>,
     activation: Arc<dyn SessionActivationPort>,
     metrics: Arc<SessionMessagingMetrics>,
+    mcp_tasks: mcp_tasks::McpTaskRegistry,
 }
 
 impl SessionMessenger {
@@ -234,7 +238,16 @@ impl SessionMessenger {
             inbox,
             activation,
             metrics: Arc::new(SessionMessagingMetrics::default()),
+            mcp_tasks: mcp_tasks::McpTaskRegistry::default(),
         }
+    }
+
+    pub fn with_mcp_task_host_shutdown(
+        mut self,
+        shutdown: tokio_util::sync::CancellationToken,
+    ) -> Self {
+        self.mcp_tasks.shutdown = Some(shutdown);
+        self
     }
 
     pub fn inbox(&self) -> &Arc<dyn SessionInboxPort> {

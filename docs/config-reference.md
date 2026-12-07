@@ -758,9 +758,17 @@ For SDK integration, see the [MCP client example](../examples/mcp_client.rs).
 
 Set `task_tools` on a server to list the exact original names of non-interactive
 tools that can use the [MCP Tasks extension](https://tasks.extensions.modelcontextprotocol.io/specification/2026-07-28/tasks).
-The list defaults to empty and the normal tool filters still apply. When a
-server advertises Tasks and returns a task ID, Bamboo waits for that task's
-result within `request_timeout_ms`.
+The list defaults to empty and the normal tool filters still apply. A compatible
+server can return the tool result immediately or acknowledge a pending task.
+In an eligible Native Root turn containing one tool call, Bamboo records a
+paired running receipt with a unique task handle and delivers the result to
+the same conversation. If the Inbox is full, the live Host retains the
+result and retries delivery. Tool batches and calls with a post-tool hook
+wait inline. The original `request_timeout_ms` applies throughout polling.
+An exact Stop can request cancellation after the calling run has finished.
+Bamboo reports an unconfirmed outcome if it cannot establish the peer's
+terminal result. Polling belongs to the live Host. Bamboo never automatically
+replays the original call.
 
 ## Notifications
 

@@ -441,7 +441,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // and Storage/packages-0.
 // #3755 adds native Tasks interoperability to default MCP (packages-2).
 // Config fixtures take the new field's empty default. Additive cases stay unchanged.
-const FEATURE_SOURCE_SHA256 = "b0cd35557289532b2e321c07c01396021d78c377c98621c2327bb59fb78f26af";
+// #3576 covers Native Root MCP handoff in server-other, checkpoint cancellation
+// and retry in Engine (packages-3), and Inbox admission in Storage (packages-0).
+const FEATURE_SOURCE_SHA256 = "b29b93d2a1a16b4f111426649867ba77d927582b77803f660ebefd1114b62997";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

@@ -359,8 +359,18 @@ impl McpServerManager {
         resolved: &ResolvedMcpCall,
         args: serde_json::Value,
     ) -> Result<crate::types::McpCallResult> {
+        self.call_resolved_tool_with_task_start(resolved, args, None)
+            .await
+    }
+
+    pub(crate) async fn call_resolved_tool_with_task_start(
+        &self,
+        resolved: &ResolvedMcpCall,
+        args: serde_json::Value,
+        task_started: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> Result<crate::types::McpCallResult> {
         let admitted = admit_resolved(&self.authority, resolved)?;
-        self.call_admitted_tool(admitted, args).await
+        self.call_admitted_tool(admitted, args, task_started).await
     }
 
     /// Execute one already-admitted exact lease without any live name lookup.
@@ -368,6 +378,7 @@ impl McpServerManager {
         &self,
         admitted: AdmittedMcpCall,
         args: serde_json::Value,
+        task_started: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> Result<crate::types::McpCallResult> {
         if !admitted.resolved.belongs_to(&self.authority) {
             return Err(McpError::ForeignRuntimeAuthority);
@@ -385,7 +396,13 @@ impl McpServerManager {
         let allow_tasks = config.task_tools.contains(&tool_name);
         let result = admitted
             .client()
-            .call_tool_with_task_support(&tool_name, args, config.request_timeout_ms, allow_tasks)
+            .call_tool_with_task_support(
+                &tool_name,
+                args,
+                config.request_timeout_ms,
+                allow_tasks,
+                task_started,
+            )
             .await;
 
         let result = match result {
