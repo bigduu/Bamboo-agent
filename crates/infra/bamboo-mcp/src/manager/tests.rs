@@ -38,6 +38,7 @@ fn test_config(id: &str) -> McpServerConfig {
         },
         allowed_tools: Vec::new(),
         denied_tools: Vec::new(),
+        task_tools: Vec::new(),
     }
 }
 
@@ -566,6 +567,7 @@ async fn streamable_http_transport_respects_proxy_settings_when_available() {
         },
         allowed_tools: Vec::new(),
         denied_tools: Vec::new(),
+        task_tools: Vec::new(),
     };
 
     match manager.start_server(server).await.unwrap_err() {

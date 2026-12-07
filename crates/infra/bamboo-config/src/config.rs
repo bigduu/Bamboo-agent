@@ -10055,6 +10055,7 @@ mod tests {
                 reconnect: bamboo_domain::mcp_config::ReconnectConfig::default(),
                 allowed_tools: vec![],
                 denied_tools: vec![],
+                task_tools: Vec::new(),
             },
             bamboo_domain::mcp_config::McpServerConfig {
                 id: "http-secret".to_string(),
@@ -10077,6 +10078,7 @@ mod tests {
                 reconnect: bamboo_domain::mcp_config::ReconnectConfig::default(),
                 allowed_tools: vec![],
                 denied_tools: vec![],
+                task_tools: Vec::new(),
             },
         ];
 

@@ -756,6 +756,12 @@ the server's advertised tools are actually exposed (empty `allowed_tools` =
 all allowed). Run `bamboo mcp --help` for the management commands.
 For SDK integration, see the [MCP client example](../examples/mcp_client.rs).
 
+Set `task_tools` on a server to list the exact original names of non-interactive
+tools that can use the [MCP Tasks extension](https://tasks.extensions.modelcontextprotocol.io/specification/2026-07-28/tasks).
+The list defaults to empty and the normal tool filters still apply. When a
+server advertises Tasks and returns a task ID, Bamboo waits for that task's
+result within `request_timeout_ms`.
+
 ## Notifications
 
 Key `notifications` (`NotificationsConfig`):

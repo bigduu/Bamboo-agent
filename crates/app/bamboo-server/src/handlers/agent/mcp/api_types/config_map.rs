@@ -47,5 +47,6 @@ pub(super) fn to_api_config(server: &bamboo_mcp::McpServerConfig) -> McpServerCo
         reconnect: server.reconnect.clone(),
         allowed_tools: server.allowed_tools.clone(),
         denied_tools: server.denied_tools.clone(),
+        task_tools: server.task_tools.clone(),
     }
 }

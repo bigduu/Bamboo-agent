@@ -221,6 +221,7 @@ fn config(id: &str) -> McpServerConfig {
         },
         allowed_tools: Vec::new(),
         denied_tools: Vec::new(),
+        task_tools: Vec::new(),
     }
 }
 

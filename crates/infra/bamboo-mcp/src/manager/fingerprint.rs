@@ -33,6 +33,7 @@ pub(super) struct EffectiveServerConfig {
     reconnect: crate::ReconnectConfig,
     allowed_tools: Vec<String>,
     denied_tools: Vec<String>,
+    task_tools: Vec<String>,
 }
 
 pub(super) fn effective_server_config(config: &McpServerConfig) -> EffectiveServerConfig {
@@ -69,6 +70,7 @@ pub(super) fn effective_server_config(config: &McpServerConfig) -> EffectiveServ
         reconnect: config.reconnect.clone(),
         allowed_tools: config.allowed_tools.clone(),
         denied_tools: config.denied_tools.clone(),
+        task_tools: config.task_tools.clone(),
     }
 }
 

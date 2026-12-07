@@ -56,6 +56,7 @@ async fn main() -> anyhow::Result<()> {
         // subset with e.g. `vec!["echo".to_string()]`.
         allowed_tools: Vec::new(),
         denied_tools: Vec::new(),
+        task_tools: Vec::new(),
     };
 
     let agent = Agent::builder()

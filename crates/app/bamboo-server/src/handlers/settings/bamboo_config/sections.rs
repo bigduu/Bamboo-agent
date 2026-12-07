@@ -1941,6 +1941,7 @@ mod tests {
             reconnect: ReconnectConfig::default(),
             allowed_tools: vec!["read".to_string()],
             denied_tools: vec!["delete".to_string()],
+            task_tools: Vec::new(),
         }
     }
 

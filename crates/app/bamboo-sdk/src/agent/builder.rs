@@ -383,6 +383,7 @@ impl AgentBuilder {
     ///         reconnect: Default::default(),
     ///         allowed_tools: Vec::new(),
     ///         denied_tools: Vec::new(),
+    ///         task_tools: Vec::new(),
     ///     })
     ///     .with_defaults_for_data_dir(data_dir).await?
     ///     .build()?;
