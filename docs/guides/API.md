@@ -390,6 +390,29 @@ route requires its complete text, whether it comes from the live runner or
 from the checkpoint.
 
 
+#### Anthropic Messages for a Selected Root Run
+
+Send `POST /anthropic/v1/messages` with `Bamboo-Activation: completion` and
+the same five receipt and idempotency headers as the selected Chat Completion
+endpoint. Use `{"model":"bamboo-agent","messages":[],"max_tokens":1024}`.
+`max_tokens` is a positive integer in the Messages request shape. The Root
+run uses its server-owned budget and tool configuration. `Bamboo-Run-Id`
+identifies the run.
+
+Set `stream: true` for named Messages SSE events. `message_start` begins the
+response, followed by text block events for visible assistant text. An
+`end_turn` delta and `message_stop` mark success. Bamboo executes the Root's
+tools inside the Host. The Messages response contains the Root's visible text
+blocks, and a run waiting for user approval yields an error. Cancellation or a
+runtime failure also ends the response with an error.
+
+The JSON result and final SSE delta carry cumulative input and output token
+counts when the provider reported both counts for every observed call.
+`message_start` starts with null counts, and a result with unavailable usage
+keeps them null. Replay uses the original receipt and idempotency key while
+the exact run's complete output remains available.
+
+
 ---
 
 #### Select or Recover an Existing Root Mode
