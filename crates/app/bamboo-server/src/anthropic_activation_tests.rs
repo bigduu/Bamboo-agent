@@ -1,5 +1,8 @@
-//! Actual Anthropic Messages receipt activation; no OpenAI request conversion.
+//! Actual Anthropic Messages activation through the Native receipt path.
 use super::*;
+
+#[path = "selected_anthropic_messages_tests.rs"]
+mod selected_anthropic_messages_tests;
 
 const MESSAGES: &str = "/anthropic/v1/messages";
 fn anthropic_body() -> Value {

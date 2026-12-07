@@ -32,6 +32,9 @@ pub fn anthropic_routes(cfg: &mut web::ServiceConfig) {
             .wrap(actix_web::middleware::from_fn(
                 settings::enforce_access_password_middleware,
             ))
+            .wrap(actix_web::middleware::from_fn(
+                anthropic::selected_access_errors,
+            ))
             .route("/messages", web::post().to(anthropic::messages))
             .route("/complete", web::post().to(anthropic::complete))
             .route("/models", web::get().to(anthropic::get_models)),
