@@ -1212,6 +1212,7 @@ fn reclaim_idle_store<K: Eq + Hash>(
 const SKILL_WATCH_CHANNEL_CAPACITY: usize = 256;
 const SKILL_WATCH_QUIET_PERIOD: std::time::Duration = std::time::Duration::from_millis(120);
 const SKILL_WATCH_MAX_BATCH: std::time::Duration = std::time::Duration::from_secs(1);
+const SKILL_WATCH_MAX_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Access events (and access-time metadata updates) cannot change a catalog.
 /// Reject them in the native callback so a Linux reload's own file reads do
@@ -4371,18 +4372,30 @@ impl SkillStore {
         self.watcher_started.store(false, Ordering::SeqCst);
     }
 
-    fn report_watcher_reload(&self, result: SkillResult<usize>) {
+    fn report_watcher_reload(&self, result: SkillResult<usize>) -> bool {
         match result {
             Ok(_) => {
                 self.watcher_counters
                     .reloads
                     .fetch_add(1, Ordering::Relaxed);
+                false
             }
             Err(error) => {
                 self.watcher_counters
                     .reload_failures
                     .fetch_add(1, Ordering::Relaxed);
-                tracing::warn!("Live skill catalog reload failed: {error}");
+                let deferred = matches!(
+                    &error,
+                    SkillError::Io(source)
+                        if SourceBudgetExhausted::from_io(source)
+                            == Some(SourceBudgetExhausted::TemporaryHandles)
+                );
+                if deferred {
+                    tracing::debug!(%error, "Live skill catalog reload deferred");
+                } else {
+                    tracing::warn!("Live skill catalog reload failed: {error}");
+                }
+                deferred
             }
         }
     }
@@ -4392,21 +4405,22 @@ impl SkillStore {
         admission: &RwLock<()>,
         exclusive: bool,
         conditional: bool,
-    ) {
+    ) -> bool {
         // An idle scope must remain reclaimable while a watcher waits for
         // admission. Registration catch-up also excludes concurrent budget
         // reclamation while it holds a scoped store.
         let reload = async {
-            if let Some(store) = store.upgrade() {
-                store.report_watcher_reload(store.reload_with_admission(conditional).await);
-            }
+            let Some(store) = store.upgrade() else {
+                return false;
+            };
+            store.report_watcher_reload(store.reload_with_admission(conditional).await)
         };
         if exclusive {
             let _admission = admission.write().await;
-            reload.await;
+            reload.await
         } else {
             let _admission = admission.read().await;
-            reload.await;
+            reload.await
         }
     }
 
@@ -4490,9 +4504,17 @@ impl SkillStore {
                 #[cfg(test)]
                 watcher_test_state
                     .send_modify(|state| state.phase = SkillWatcherTestPhase::Reconciling);
+                let (request_retry, mut retry_requests) = tokio::sync::watch::channel(());
+                let reload = async |exclusive, conditional| {
+                    if Self::reload_from_catalog_watch(&weak, &admission, exclusive, conditional)
+                        .await
+                    {
+                        request_retry.send_replace(());
+                    }
+                };
                 // Reconcile edits since the startup snapshot, including changes
                 // made while the OS was still registering the watch.
-                Self::reload_from_catalog_watch(&weak, &admission, scoped, false).await;
+                reload(scoped, false).await;
                 #[cfg(test)]
                 if weak.strong_count() != 0 {
                     publish_watcher_test_state(
@@ -4512,7 +4534,7 @@ impl SkillStore {
                         // Existing roots can publish edits independently of this
                         // reply. Catch up any changes in newly attached roots.
                         if readiness.changed {
-                            Self::reload_from_catalog_watch(&weak, &admission, scoped, false).await;
+                            reload(scoped, false).await;
                         }
                         #[cfg(test)]
                         publish_watcher_test_state(
@@ -4590,7 +4612,7 @@ impl SkillStore {
 
                         if relevant {
                             request_rebind.send_replace(());
-                            Self::reload_from_catalog_watch(&weak, &admission, false, !force).await;
+                            reload(false, !force).await;
                         }
                         #[cfg(test)]
                         let _ = processed_watcher_batches.send(processed_batch);
@@ -4611,9 +4633,27 @@ impl SkillStore {
                         );
                     }
                 };
+                let apply_deferred_reloads = async {
+                    while retry_requests.changed().await.is_ok() {
+                        let mut delay = SKILL_WATCH_QUIET_PERIOD;
+                        loop {
+                            // Keep one pending reconciliation while admission is
+                            // released and the watcher continues collecting events.
+                            tokio::time::sleep(delay).await;
+                            drop(retry_requests.borrow_and_update());
+                            if !Self::reload_from_catalog_watch(&weak, &admission, scoped, false)
+                                .await
+                            {
+                                break;
+                            }
+                            delay = (delay * 2).min(SKILL_WATCH_MAX_RETRY_DELAY);
+                        }
+                    }
+                };
                 tokio::select! {
                     () = apply_events => Ok(()),
                     outcome = apply_registrations => outcome,
+                    () = apply_deferred_reloads => Ok(()),
                 }
             };
             let outcome = tokio::select! {
@@ -5567,6 +5607,65 @@ mod tests {
                 &observed_batches
             )
         );
+    }
+
+    #[tokio::test]
+    async fn watcher_publishes_an_edit_after_temporary_source_pressure_clears() {
+        let temp = tempfile::tempdir().unwrap();
+        let skills_root = temp.path().join("skills");
+        let bundle = write_skill(&skills_root, "watched", "Managed skill", "Before")
+            .await
+            .unwrap();
+        let store = Arc::new(SkillStore::new_with_source_limits(
+            SkillStoreConfig {
+                skills_dir: skills_root,
+                ..Default::default()
+            },
+            crate::progressive::source::SourceLimits {
+                temporary: 8,
+                ..Default::default()
+            },
+        ));
+        store.reload().await.unwrap();
+        store.start_live_reload();
+        store.wait_for_initial_catalog_watch().await;
+        let before = store.skill_catalog_snapshot().await;
+        let mut changes = store.subscribe_workflow_catalog();
+        let mut batches = store.subscribe_processed_watcher_batches();
+        let prior_failures = store.watcher_activity().reload_failures;
+        let pool = store.source_pool();
+        let used_slots = pool.occupy_temporary_handles();
+        let main = bundle.join("SKILL.md");
+        fs::write(
+            &main,
+            "---\nname: watched\ndescription: Managed skill\n---\nAfter\n",
+        )
+        .await
+        .unwrap();
+
+        let (batch, _) = wait_for_processed_watcher_path(
+            &store,
+            &mut batches,
+            &main,
+            WatcherPathMatch::Touching,
+            "editing a Skill under temporary source pressure",
+        )
+        .await;
+        assert!(batch.relevant);
+        assert!(store.watcher_activity().reload_failures > prior_failures);
+        assert_eq!(store.skill_catalog_snapshot().await, before);
+        assert!(matches!(
+            changes.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+
+        drop(used_slots);
+        let event = tokio::time::timeout(std::time::Duration::from_secs(10), changes.recv())
+            .await
+            .expect("the watcher publishes the pending edit after capacity returns")
+            .unwrap();
+        assert_eq!(event.kind, WorkflowCatalogEventKind::Changed);
+        assert_eq!(store.get_skill("watched").await.unwrap().prompt, "After");
     }
 
     #[test]
