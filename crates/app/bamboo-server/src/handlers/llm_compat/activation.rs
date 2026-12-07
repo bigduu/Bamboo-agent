@@ -118,7 +118,7 @@ fn session_id(http: &HttpRequest, mode: ActivationMode) -> Option<String> {
 pub(crate) async fn activate(state: web::Data<AppState>, http: HttpRequest) -> HttpResponse {
     let run = match activate_exact(state, http, ActivationMode::Receipt).await {
         Ok(run) => run,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let id = &run.session_id;
     let run_id = &run.run_id;
@@ -133,7 +133,7 @@ pub(crate) async fn activate(state: web::Data<AppState>, http: HttpRequest) -> H
 pub(crate) async fn activate_completion(
     state: web::Data<AppState>,
     http: HttpRequest,
-) -> Result<ActivatedRun, HttpResponse> {
+) -> Result<ActivatedRun, Box<HttpResponse>> {
     activate_exact(state, http, ActivationMode::Completion).await
 }
 
@@ -141,24 +141,24 @@ async fn activate_exact(
     state: web::Data<AppState>,
     http: HttpRequest,
     mode: ActivationMode,
-) -> Result<ActivatedRun, HttpResponse> {
+) -> Result<ActivatedRun, Box<HttpResponse>> {
     let Some(id) = session_id(&http, mode) else {
         let message = match mode {
             ActivationMode::Receipt => "Receipt activation requires single mode=receipt, URL-safe session id, input id, positive ingress seq, expected Root birth and idempotency key headers",
             ActivationMode::Completion => "Completion activation requires single mode=completion, URL-safe session id, input id, positive ingress seq, expected Root birth and idempotency key headers",
         };
-        return Err(error(
+        return Err(Box::new(error(
             StatusCode::BAD_REQUEST,
             "invalid_bamboo_activation",
             message,
-        ));
+        )));
     };
     // A provider/Worker-scoped credential must never become a User execution
     // capability merely by reaching its allowed model-proxy endpoint.
     if let Err(reason) = tickets::user(&state, &http).await {
-        return Err(no_store(
+        return Err(Box::new(no_store(
             tickets::TicketHttpError::from(reason).error_response(),
-        ));
+        )));
     }
     let request = execute::ExecuteRequest {
         model: None,
@@ -192,22 +192,22 @@ async fn activate_exact(
         }
     };
     if response.status() != StatusCode::ACCEPTED {
-        return Err(no_store(response));
+        return Err(Box::new(no_store(response)));
     }
     let (head, body) = response.into_parts();
     let Ok(bytes) = to_bytes(body).await else {
-        return Err(error(
+        return Err(Box::new(error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "invalid_native_activation_response",
             "Native activation response could not be read",
-        ));
+        )));
     };
     let Ok(native) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return Err(error(
+        return Err(Box::new(error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "invalid_native_activation_response",
             "Native activation response could not be decoded",
-        ));
+        )));
     };
     let Some(run) = native["run_id"].as_str().filter(|run| {
         !run.is_empty()
@@ -216,11 +216,11 @@ async fn activate_exact(
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     }) else {
-        return Err(error(
+        return Err(Box::new(error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "invalid_native_activation_response",
             "Native activation response has no exact run identity",
-        ));
+        )));
     };
     let input = head
         .headers()
@@ -237,18 +237,18 @@ async fn activate_exact(
         .get(SELECTORS[2])
         .and_then(|v| v.to_str().ok());
     let (Some(input), Some(generation), Some(birth)) = (input, generation, birth) else {
-        return Err(error(
+        return Err(Box::new(error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "invalid_native_activation_response",
             "Native activation response has no bound input receipt",
-        ));
+        )));
     };
     if native["session_id"] != id || native["status"] != "started" {
-        return Err(error(
+        return Err(Box::new(error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "invalid_native_activation_response",
             "Native activation response target or disposition differs",
-        ));
+        )));
     }
     Ok(ActivatedRun {
         session_id: id,

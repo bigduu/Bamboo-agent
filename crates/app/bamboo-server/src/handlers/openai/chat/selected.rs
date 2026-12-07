@@ -392,7 +392,7 @@ pub(super) async fn complete(
 ) -> HttpResponse {
     let run = match activation::activate_completion(state.clone(), http).await {
         Ok(run) => run,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let observation = match Observation::open(state, &run).await {
         Ok(observation) => observation,
