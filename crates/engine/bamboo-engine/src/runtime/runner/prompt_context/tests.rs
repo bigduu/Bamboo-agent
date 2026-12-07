@@ -240,10 +240,15 @@ async fn all_session_roles_keep_jiandu_memory_out_of_round_context() {
             .metadata
             .insert(legacy_key.into(), "Legacy rendered memory marker".into());
         assert!(super::render_external_memory_section(&session).is_none());
-        let observation =
-            super::refresh_external_memory_context(&mut session, flags, None, Some(&bamboo_root))
-                .await
-                .observation("on-demand-round", &session.id, chrono::Utc::now());
+        let observation = super::refresh_external_memory_context(
+            &mut session,
+            flags,
+            None,
+            Some(&bamboo_root),
+            None,
+        )
+        .await
+        .observation("on-demand-round", &session.id, chrono::Utc::now());
         let rendered = super::render_external_memory_section(&session).expect("render agenda");
         assert!(rendered.contains("[OVERDUE] `rec_global`"));
         assert_eq!(
@@ -292,7 +297,8 @@ async fn round_context_clears_when_ledger_is_disabled_or_empty() {
         ledger_agenda_injection: true,
         ..Default::default()
     });
-    super::refresh_external_memory_context(&mut session, enabled, None, Some(temp.path())).await;
+    super::refresh_external_memory_context(&mut session, enabled, None, Some(temp.path()), None)
+        .await;
     assert!(super::render_external_memory_section(&session).is_none());
 
     ledger
@@ -303,15 +309,94 @@ async fn round_context_clears_when_ledger_is_disabled_or_empty() {
         .await
         .expect("save agenda item");
     let default_flags = PromptMemoryFlags::default();
-    super::refresh_external_memory_context(&mut session, default_flags, None, Some(temp.path()))
-        .await;
+    super::refresh_external_memory_context(
+        &mut session,
+        default_flags,
+        None,
+        Some(temp.path()),
+        None,
+    )
+    .await;
     assert!(super::render_external_memory_section(&session).is_none());
 
-    super::refresh_external_memory_context(&mut session, enabled, None, Some(temp.path())).await;
+    super::refresh_external_memory_context(&mut session, enabled, None, Some(temp.path()), None)
+        .await;
     let context = super::render_external_memory_section(&session).expect("agenda");
     assert!(context.contains("[OPEN] `rec_open`"));
 
-    super::refresh_external_memory_context(&mut session, default_flags, None, Some(temp.path()))
-        .await;
+    super::refresh_external_memory_context(
+        &mut session,
+        default_flags,
+        None,
+        Some(temp.path()),
+        None,
+    )
+    .await;
     assert!(super::render_external_memory_section(&session).is_none());
+}
+
+#[tokio::test]
+async fn project_dream_orientation_requires_a_current_project_snapshot() {
+    use crate::runtime::config::PromptMemoryFlags;
+    use bamboo_agent_core::{PromptMemoryObservability, Session};
+    use bamboo_domain::ProjectId;
+    use bamboo_memory::memory_store::{DurableMemoryType, MemoryScope, MemoryStore};
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = MemoryStore::new(temp.path());
+    let project = ProjectId::parse("project-ember").unwrap();
+    let other_project = ProjectId::parse("project-birch").unwrap();
+    let project_store = store.for_project(&project);
+    publish_project_dream(
+        &store.for_project(&other_project),
+        other_project.as_str(),
+        "Only Birch can see this",
+    )
+    .await;
+    let mut session = Session::new("project-orientation", "test-model");
+    session.set_project_id_meta(project.to_string());
+    let flags = PromptMemoryFlags::default();
+    let status = |session: &Session| {
+        serde_json::from_str::<PromptMemoryObservability>(
+            &session.metadata[super::PROMPT_MEMORY_OBSERVABILITY_KEY],
+        )
+        .unwrap()
+        .project_dream_status
+    };
+
+    super::refresh_external_memory_context(&mut session, flags, None, None, Some(&store)).await;
+    assert_eq!(status(&session), "missing");
+    assert!(session.project_dream_context.is_none());
+
+    let text = "Current Ember release orientation";
+    publish_project_dream(&project_store, project.as_str(), text).await;
+    super::refresh_external_memory_context(&mut session, flags, None, None, Some(&store)).await;
+    assert_eq!(status(&session), "loaded");
+    assert_eq!(session.clone().project_dream_context.as_deref(), Some(text));
+    assert!(!serde_json::to_string(&session).unwrap().contains(text));
+
+    super::refresh_external_memory_context(&mut session, flags, None, None, None).await;
+    assert_eq!(status(&session), "disabled");
+    assert!(session.project_dream_context.is_none());
+    super::refresh_external_memory_context(&mut session, flags, None, None, Some(&store)).await;
+    assert_eq!(status(&session), "loaded");
+
+    project_store
+        .write_memory(
+            MemoryScope::Project,
+            Some(project.as_str()),
+            DurableMemoryType::Project,
+            "Current release gate",
+            "The canonically recorded release gate changed.",
+            &[],
+            None,
+            "test-model",
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    super::refresh_external_memory_context(&mut session, flags, None, None, Some(&store)).await;
+    assert_eq!(status(&session), "stale");
+    assert!(session.project_dream_context.is_none());
 }

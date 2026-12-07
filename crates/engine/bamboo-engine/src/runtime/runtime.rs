@@ -1350,6 +1350,11 @@ impl AgentRuntime {
                 .as_ref()
                 .map(PromptMemoryFlags::from)
                 .unwrap_or_default(),
+            project_dream_store: config
+                .memory()
+                .as_ref()
+                .is_none_or(|memory| memory.project_dream_on_start)
+                .then(|| self.memory_store.clone()),
             features_dynamic_model_routing: config.features.dynamic_model_routing,
             features_final_evidence_check: config.features.final_evidence_check,
             permission_mode: Some(if active_plan_gate {

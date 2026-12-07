@@ -474,6 +474,9 @@ pub struct MemoryConfig {
     /// Deprecated compatibility input for automatic Dream prompt injection. Ignored.
     #[serde(default, alias = "memory_project_first_dream")]
     pub project_first_dream: bool,
+    /// Offer a current Project Dream as orientation in the model request.
+    #[serde(default = "default_true")]
+    pub project_dream_on_start: bool,
     /// Opt in to including open ledger records in the main prompt.
     #[serde(default, alias = "memory_ledger_agenda_injection")]
     pub ledger_agenda_injection: bool,
@@ -576,6 +579,7 @@ impl Default for MemoryConfig {
             relevant_recall: false,
             relevant_recall_rerank: false,
             project_first_dream: false,
+            project_dream_on_start: true,
             ledger_agenda_injection: false,
             ledger_gardener_enabled: default_true_ledger_gardener_enabled(),
             ledger_gardener_interval_secs: default_ledger_gardener_interval_secs(),
@@ -9143,6 +9147,13 @@ mod tests {
     }
 
     #[test]
+    fn project_dream_orientation_defaults_on_for_existing_memory_config() {
+        let legacy: MemoryConfig =
+            serde_json::from_value(serde_json::json!({ "project_first_dream": false })).unwrap();
+        assert!(legacy.project_dream_on_start);
+    }
+
+    #[test]
     fn memory_config_preserves_auto_dream_dream_refine_and_prompt_flags() {
         let legacy = serde_json::json!({
             "memory": MemoryConfig {
@@ -9155,6 +9166,7 @@ mod tests {
                 relevant_recall: true,
                 relevant_recall_rerank: true,
                 project_first_dream: true,
+                project_dream_on_start: false,
                 ledger_agenda_injection: false,
                 ledger_gardener_enabled: false,
                 ledger_gardener_interval_secs: 7_200,
@@ -9191,6 +9203,7 @@ mod tests {
         assert!(memory.relevant_recall);
         assert!(memory.relevant_recall_rerank);
         assert!(memory.project_first_dream);
+        assert!(!memory.project_dream_on_start);
         assert!(memory.dream_refine_mode);
         assert!(memory.gardener_enabled);
         assert_eq!(memory.gardener_interval_secs, 3_600);
