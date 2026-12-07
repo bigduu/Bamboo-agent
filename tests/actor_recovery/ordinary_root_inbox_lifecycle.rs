@@ -35,6 +35,8 @@ const SUCCESSOR_REPLY: &str = "ROOT_SUCCESSOR_COMMITTED";
 const WRITE_CALL: &str = "root-write-after-permission-tightening";
 const RETRY_WRITE_CALL: &str = "root-write-with-current-permission";
 const RESTART_WAIT: &str = "ROOT_RESTART_WAIT: hold this provider boundary without delegating.";
+const ORPHAN_FAILURE: &str = "activation lease expired without a confirmed Host completion";
+const HANDLED_ORPHAN: &str = "ROOT_HANDLED_ORPHANED_CHILD";
 
 #[derive(Clone, Copy)]
 enum Case {
@@ -42,6 +44,7 @@ enum Case {
     Cancel,
     Permission,
     PendingRestart,
+    OrphanedChild,
 }
 
 struct Probe {
@@ -149,6 +152,9 @@ async fn provider(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
                 "SubAgent",
                 json!({"role":"worker","message":format!("Return this exact v1 child report; use no tools: {}", child_report())}),
             )
+        } else if matches!(probe.case, Case::OrphanedChild) && has_user(&body, ORPHAN_FAILURE) {
+            probe.input_calls.fetch_add(1, Ordering::SeqCst);
+            (json!({"content":HANDLED_ORPHAN}), "stop")
         } else if has_user(&body, SUCCESSOR) {
             (json!({"content":SUCCESSOR_REPLY}), "stop")
         } else if body["messages"].as_array().unwrap().iter().any(|message| {
@@ -655,7 +661,17 @@ impl Fixture {
     }
 
     async fn wait(&mut self, reason: &str, predicate: impl Fn(&Session) -> bool) -> Session {
-        let result = tokio::time::timeout(self.recovery_budget(), async {
+        self.wait_with_budget(self.recovery_budget(), reason, predicate)
+            .await
+    }
+
+    async fn wait_with_budget(
+        &mut self,
+        budget: Duration,
+        reason: &str,
+        predicate: impl Fn(&Session) -> bool,
+    ) -> Session {
+        let result = tokio::time::timeout(budget, async {
             loop {
                 assert!(
                     self.host.as_mut().unwrap().0.try_wait().unwrap().is_none(),
@@ -909,6 +925,78 @@ async fn waiting_ordinary_root_handles_durable_input_retains_child_result_and_re
     assert_eq!(&outcomes(&replayed)[0], result);
     assert_eq!(fixture.probe.child_calls.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.probe.input_calls.load(Ordering::SeqCst), calls);
+    fixture.finish().await;
+}
+
+#[actix_web::test]
+async fn child_lost_in_host_restart_resumes_the_ordinary_root_once() {
+    use bamboo_domain::{ActorActivationStatus, ActorDirectoryPort};
+
+    let mut fixture = Fixture::new(Case::OrphanedChild).await;
+    let child_id = fixture.held_child().await;
+    let waiting = fixture.canonical().await;
+    let wait = waiting
+        .agent_runtime_state
+        .unwrap()
+        .waiting_for_children
+        .unwrap();
+    let store = SessionStoreV2::new(fixture.data.clone()).await.unwrap();
+    let child = store.load_session(&child_id).await.unwrap().unwrap();
+    let activation = store
+        .inspect_actor(&child_id)
+        .await
+        .unwrap()
+        .activation
+        .unwrap();
+    assert_eq!(activation.status, ActorActivationStatus::Running);
+    assert_eq!(child.host_run_id(), Some(activation.run_id.as_str()));
+    assert!(!child
+        .metadata
+        .contains_key("runtime.child_completion_source_v1"));
+    let recovery_budget = (activation.lease_expires_at - chrono::Utc::now())
+        .to_std()
+        .unwrap()
+        + Duration::from_secs(75);
+
+    fixture.restart().await;
+    let completed = fixture
+        .wait_with_budget(
+            recovery_budget,
+            "Root receives the orphaned Child failure",
+            |session| {
+                session.last_run_status().as_deref() == Some("completed")
+                    && has_reply(session, HANDLED_ORPHAN)
+            },
+        )
+        .await;
+    assert!(chrono::Utc::now() < wait.timeout_at.unwrap());
+    assert!(completed
+        .agent_runtime_state
+        .unwrap()
+        .waiting_for_children
+        .is_none());
+    let outcomes_after_restart = outcomes(&fixture.canonical().await);
+    assert_eq!(outcomes_after_restart.len(), 1);
+    let outcome = &outcomes_after_restart[0];
+    assert_eq!(outcome.child_session_id, child_id);
+    assert_eq!(outcome.status, "error");
+    assert!(outcome.error.as_ref().unwrap().contains(ORPHAN_FAILURE));
+    assert!(outcome.result.is_none());
+    assert_eq!(
+        store
+            .inspect_actor(&child_id)
+            .await
+            .unwrap()
+            .activation
+            .unwrap()
+            .status,
+        ActorActivationStatus::Failed
+    );
+
+    fixture.restart().await;
+    assert_eq!(outcomes(&fixture.canonical().await), outcomes_after_restart);
+    assert_eq!(fixture.probe.child_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.probe.input_calls.load(Ordering::SeqCst), 1);
     fixture.finish().await;
 }
 

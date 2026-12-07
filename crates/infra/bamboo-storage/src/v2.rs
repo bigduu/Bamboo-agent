@@ -9866,6 +9866,13 @@ impl Storage for SessionStoreV2 {
         }
     }
 
+    async fn confirmed_reconciled_child_failure(
+        &self,
+        expected: &Session,
+    ) -> io::Result<Option<DateTime<Utc>>> {
+        self.observe_reconciled_child_failure(expected).await
+    }
+
     async fn find_host_session_scope(
         &self,
         caller: &bamboo_domain::SessionCallerReference,

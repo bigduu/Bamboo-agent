@@ -775,6 +775,77 @@ impl SessionStoreV2 {
         Ok(Some(after))
     }
 
+    pub(crate) async fn observe_reconciled_child_failure(
+        &self,
+        expected: &Session,
+    ) -> io::Result<Option<DateTime<Utc>>> {
+        if expected.kind != SessionKind::Child
+            || expected.has_runtime_wait()
+            || expected.last_run_status().as_deref() != Some("error")
+            || !expected.host_run_matches_launch()
+            || expected
+                .metadata
+                .contains_key("runtime.child_completion_source_v1")
+            || expected
+                .metadata
+                .get("runtime.reconciled_terminal_generation")
+                .and_then(|generation| generation.parse().ok())
+                != Some(expected.child_launch_generation())
+        {
+            return Ok(None);
+        }
+        let Some(fence) = expected
+            .metadata
+            .get("runtime.reconciled_activation_fence")
+            .and_then(|raw| serde_json::from_str::<ActorActivationFence>(raw).ok())
+            .filter(|fence| expected.host_run_id() == Some(fence.run_id.as_str()))
+        else {
+            return Ok(None);
+        };
+        let (rel, path, guards) = self
+            .lock_actor_runtime(&expected.id)
+            .await
+            .map_err(io::Error::other)?;
+        let Some(latest) = self.projection_target(&expected.id, &rel).await? else {
+            return Ok(None);
+        };
+        if serde_json::to_value(&latest)? != serde_json::to_value(expected)? {
+            return Ok(None);
+        }
+        let Some(activation) = self
+            .observed_runtime_actor(&path, &latest)
+            .await
+            .map_err(io::Error::other)?
+            .and_then(|entry| entry.activation)
+            .filter(|activation| {
+                activation.status == ActorActivationStatus::Failed
+                    && activation.started_at.is_some()
+                    && activation.matches_fence(&fence)
+            })
+        else {
+            return Ok(None);
+        };
+        // A normal finish requires a live lease. A failure recorded after its
+        // expiry is recoverable even if the preceding Host died before it
+        // could persist the Runtime repair.
+        let Some(failed_at) = activation
+            .finished_at
+            .filter(|finished| *finished >= activation.lease_expires_at)
+        else {
+            return Ok(None);
+        };
+        self.confirm_actor_file_durable(&path, &guards)
+            .await
+            .map_err(io::Error::other)?;
+        self.confirm_actor_file_durable(
+            &path.with_file_name(super::super::RUNTIME_SIDECAR_FILE),
+            &guards,
+        )
+        .await
+        .map_err(io::Error::other)?;
+        Ok(Some(failed_at))
+    }
+
     /// Return the normalized candidate and the effective sidecar read under
     /// the physical Session writer locks, for reuse by the same writer.
     pub(in crate::v2) async fn normalize_terminal_runtime_write(
