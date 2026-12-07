@@ -338,9 +338,15 @@ async fn response(body: web::Json<Value>, p: web::Data<Probe>) -> HttpResponse {
             "stop",
         )
     } else if body["model"] == "remote-root" && body["tools"].to_string().contains("SubAgent") {
-        let id = format!("remote-op-{}", p.turn.load(Ordering::SeqCst));
-        if p.step.fetch_add(1, Ordering::SeqCst) == 0 {
-            let op = p.operation.load(Ordering::SeqCst);
+        let turn = p.turn.load(Ordering::SeqCst);
+        let id = format!("remote-op-{turn}");
+        let wait_id = format!("remote-wait-{turn}");
+        let op = p.operation.load(Ordering::SeqCst);
+        let step = p.step.fetch_add(1, Ordering::SeqCst);
+        // Follow-ups used to inspect or replace the Child need its outcome.
+        // The held follow-up deliberately leaves the Child in flight.
+        let wait_for_followup = op == 4 && !p.hold.load(Ordering::SeqCst);
+        if step == 0 {
             let target = p
                 .ids
                 .lock()
@@ -361,29 +367,45 @@ async fn response(body: web::Json<Value>, p: web::Data<Probe>) -> HttpResponse {
                 "tool_calls",
             )
         } else {
+            let completed_call = if wait_for_followup && step > 1 {
+                &wait_id
+            } else {
+                &id
+            };
             let content = body["messages"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .rev()
-                .find(|m| m["role"] == "tool" && m["tool_call_id"] == id)
+                .find(|m| m["role"] == "tool" && m["tool_call_id"] == completed_call.as_str())
                 .unwrap()["content"]
                 .as_str()
                 .unwrap();
-            if p.operation.load(Ordering::SeqCst) == 3 {
+            if op == 3 {
                 assert!(
                     content.contains("REMOTE_NATIVE_REPLY"),
                     "{}",
                     content.chars().take(512).collect::<String>()
                 );
                 assert!(!content.contains("remote-worker") && !content.contains(HOST));
-            } else if p.operation.load(Ordering::SeqCst) != 0 {
+            } else if op != 0 {
                 assert!(!content.contains("SubAgent operation failed"), "{content}");
             }
-            (
-                json!({"content":format!("REMOTE_ROOT_DONE_{}",p.turn.load(Ordering::SeqCst))}),
-                "stop",
-            )
+            if wait_for_followup && step == 1 {
+                let receipt: Value = serde_json::from_str(content).unwrap();
+                assert!(receipt["delivery_message_id"].is_string());
+                let target = receipt["actor_id"].as_str().unwrap();
+                tool_call_response(
+                    &wait_id,
+                    "SubAgent",
+                    json!({"intent":"wait","target":target}),
+                )
+            } else {
+                (
+                    json!({"content":format!("REMOTE_ROOT_DONE_{turn}")}),
+                    "stop",
+                )
+            }
         }
     } else {
         (json!({"content":"bounded auxiliary response"}), "stop")

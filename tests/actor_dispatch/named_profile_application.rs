@@ -1091,13 +1091,22 @@ async fn handoff_response(body: web::Json<Value>, probe: web::Data<HandoffProbe>
                     let result = handoff_result(&body, "correct-implementer");
                     let state = probe.state.lock().unwrap();
                     assert_eq!(result["actor_id"], state.implementer);
+                    assert!(result["delivery_message_id"].is_string());
+                    handoff_call(
+                        "wait-for-correction",
+                        "SubAgent",
+                        json!({"intent":"wait","target":state.implementer}),
+                    )
+                }
+                10 => {
+                    let state = probe.state.lock().unwrap();
                     handoff_call(
                         "corrected-report",
                         "SubAgent",
                         handoff_get(&state.implementer, &state.implementer_binding),
                     )
                 }
-                10 => {
+                11 => {
                     let value = handoff_result(&body, "corrected-report");
                     assert_eq!(value["available"], true);
                     assert_eq!(
@@ -1112,17 +1121,26 @@ async fn handoff_response(body: web::Json<Value>, probe: web::Data<HandoffProbe>
                         json!({"intent":"chat","target":state.reviewer,"message":"Recheck only answer.txt using Read and Glob against answer=42 newline after the parent correction; do not change files. Return the version-1 JSON report."}),
                     )
                 }
-                11 => {
+                12 => {
                     let result = handoff_result(&body, "recheck-reviewer");
                     let state = probe.state.lock().unwrap();
                     assert_eq!(result["actor_id"], state.reviewer);
+                    assert!(result["delivery_message_id"].is_string());
+                    handoff_call(
+                        "wait-for-review",
+                        "SubAgent",
+                        json!({"intent":"wait","target":state.reviewer}),
+                    )
+                }
+                13 => {
+                    let state = probe.state.lock().unwrap();
                     handoff_call(
                         "final-review",
                         "SubAgent",
                         handoff_get(&state.reviewer, &state.reviewer_binding),
                     )
                 }
-                12 => {
+                14 => {
                     let value = handoff_result(&body, "final-review");
                     assert_eq!(value["available"], true);
                     assert_eq!(
@@ -1342,7 +1360,7 @@ async fn actual_implementer_reviewer_bounded_handoff_and_correction() {
             .last_run_error()
             .map(|s| s.chars().take(512).collect::<String>())
     );
-    assert_eq!(probe.root.load(Ordering::SeqCst), 13);
+    assert_eq!(probe.root.load(Ordering::SeqCst), 15);
     assert_eq!(probe.implementer.load(Ordering::SeqCst), 5);
     assert_eq!(probe.reviewer.load(Ordering::SeqCst), 8);
     assert_eq!(

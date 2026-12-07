@@ -443,7 +443,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // Config fixtures take the new field's empty default. Additive cases stay unchanged.
 // #3576 covers Native Root MCP handoff in server-other, checkpoint cancellation
 // and retry in Engine (packages-3), and Inbox admission in Storage (packages-0).
-const FEATURE_SOURCE_SHA256 = "3aeb2130f2cdb9d515e55161f520ee28321364e8a6130a83e49fa586410808b5";
+// #3759 runs compact Child follow-up and replay in the existing default
+// agent actor-dispatch and server-tools owners. Additive cases are unchanged.
+const FEATURE_SOURCE_SHA256 = "d53d1ea194de5cd3d717867c12ec0ec791a8440d27783a37134e7bc0d86be447";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
