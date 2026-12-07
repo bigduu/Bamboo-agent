@@ -1107,6 +1107,8 @@ pub struct AgentLoopConfig {
     pub(crate) message_digests: super::runner::round_lifecycle::MessageDigests,
     /// Feature flags controlling prompt-time memory injection behavior.
     pub(crate) prompt_memory_flags: PromptMemoryFlags,
+    /// The Host's Jiandu store when Project Dream orientation is enabled.
+    pub(crate) project_dream_store: Option<bamboo_memory::memory_store::MemoryStore>,
     /// Maximum tool calls allowed per round (default: 80).
     pub(crate) max_tool_calls_per_round: usize,
     /// Maximum consecutive failures per tool before circuit breaker (default: 3).
@@ -1277,6 +1279,7 @@ impl Default for AgentLoopConfig {
             vision_description_reuse: Default::default(),
             message_digests: Default::default(),
             prompt_memory_flags: PromptMemoryFlags::default(),
+            project_dream_store: None,
             max_tool_calls_per_round: 80,
             max_consecutive_failures_per_tool: 3,
             per_tool_timeout_secs: 120,

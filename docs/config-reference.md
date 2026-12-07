@@ -625,6 +625,13 @@ Use `session_read` when the task needs continuity notes from the current Session
 `project_first_dream` are deprecated compatibility fields. They default to
 `false`, and the runtime ignores saved values and legacy aliases.
 
+`memory.project_dream_on_start` defaults to `true`. The Host checks the assigned
+Project's Dream before model requests and includes a bounded excerpt when its
+source generation is current. The Agent uses `memory` for details the snapshot
+does not cover and for facts that need verification. Missing or stale snapshots
+keep the regular on-demand lookup path. Set `project_dream_on_start` to `false`
+to opt out of Project Dream orientation.
+
 `auto_dream_enabled`/`gardener_enabled` intentionally consume model tokens
 when on; turn them off (`{"memory": {"auto_dream_enabled": false}}`) for a
 minimal-cost deployment.

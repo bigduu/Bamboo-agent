@@ -437,7 +437,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #3702 updates context pressure in the default Engine and Storage owners.
 // #3594 adds selected-run Chat completion delivery and usage coverage in the
 // existing default Server and Engine owners.
-const FEATURE_SOURCE_SHA256 = "829350d35005fa8f6215745df5832e1885719ab8f62d33e38962f43d1d070b1d";
+// #3737 covers Project Dream in default Config/packages-4, Engine/packages-3,
+// and Storage/packages-0.
+const FEATURE_SOURCE_SHA256 = "7e84a20bfd1ecc68fd5bf90e4b9273b7f310635a812f81c7d0820a6bce582079";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
