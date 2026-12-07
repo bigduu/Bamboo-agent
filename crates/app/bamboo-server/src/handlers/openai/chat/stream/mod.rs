@@ -10,7 +10,7 @@ use bamboo_llm::LLMRequestOptions;
 use sse::wrap_sse_data;
 use worker::{spawn_stream_worker, StreamWorkerArgs};
 
-mod sse;
+pub(super) mod sse;
 #[cfg(test)]
 mod tests;
 mod worker;

@@ -1,7 +1,7 @@
 //! Finite, exact-run visible output with Host-local reconnect checkpoints.
 mod retention;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use crate::app_state::{AgentStatus, AppState};
@@ -9,11 +9,71 @@ use actix_web::{http::StatusCode, web, HttpRequest, HttpResponse, ResponseError}
 use bamboo_engine::runtime::execution::visible_messages::{
     SelectedRunFinalStatus, SelectedRunOutputSnapshot, VisibleMessageStream,
 };
+use chrono::{DateTime, Utc};
 use retention::RetainedOutput;
+
+tokio::task_local! {
+    /// Carries only the output buffer from this request's Native Ready handoff.
+    pub(crate) static SELECTED_OUTPUT_ON_ADMISSION: Arc<OnceLock<Arc<VisibleMessageStream>>>;
+}
 
 #[derive(serde::Deserialize)]
 struct OutputQuery {
     min_version: Option<u64>,
+}
+
+/// Verify the durable Root while the caller holds its persistence lock.
+pub(crate) async fn selected_root_generation(
+    state: &AppState,
+    session_id: &str,
+    expected: DateTime<Utc>,
+) -> Result<Option<String>, (StatusCode, &'static str)> {
+    let session = state
+        .storage
+        .load_session(session_id)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Root lifetime could not be verified",
+            )
+        })?
+        .ok_or((
+            StatusCode::GONE,
+            "Selected run output is no longer available",
+        ))?;
+    if session.created_at != expected || !crate::skill_runtime::registered_main(&session) {
+        return Err((
+            StatusCode::CONFLICT,
+            "Selected output Root lifetime or kind differs",
+        ));
+    }
+    session.conversation_reset_sha256().map_err(|_| {
+        (
+            StatusCode::CONFLICT,
+            "Selected output Root conversation generation could not be verified",
+        )
+    })
+}
+
+pub(crate) async fn read_checkpoint(
+    state: &AppState,
+    session_id: &str,
+    run_id: &str,
+    birth: DateTime<Utc>,
+) -> std::io::Result<Option<SelectedRunOutputSnapshot>> {
+    RetainedOutput::new(&state.app_data_dir)
+        .read(session_id, run_id, birth)
+        .await
+}
+
+pub(crate) async fn retain_checkpoint(
+    state: &AppState,
+    snapshot: SelectedRunOutputSnapshot,
+) -> std::io::Result<SelectedRunOutputSnapshot> {
+    RetainedOutput::new(&state.app_data_dir)
+        .retain(snapshot)
+        .await
 }
 
 /// Checkpoint output even when there is no connected reader. The captured
@@ -24,6 +84,7 @@ pub(super) fn start_retention(
     run_id: &str,
     stream: Arc<VisibleMessageStream>,
 ) {
+    let _ = SELECTED_OUTPUT_ON_ADMISSION.try_with(|capture| capture.set(Arc::clone(&stream)));
     let store = RetainedOutput::new(&state.app_data_dir);
     let runners = Arc::downgrade(&state.agent_runners);
     let session_id = session_id.to_owned();
@@ -136,34 +197,10 @@ pub async fn handler(
     let Ok(query) = web::Query::<OutputQuery>::from_query(http.query_string()) else {
         return error(StatusCode::BAD_REQUEST, "Invalid selected output version");
     };
-    let session = match state.storage.load_session(&id).await {
-        Ok(Some(session)) => session,
-        Ok(None) => {
-            return error(
-                StatusCode::GONE,
-                "Selected run output is no longer available",
-            )
-        }
-        Err(_) => {
-            return error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Root lifetime could not be verified",
-            )
-        }
+    let conversation_ledger = match selected_root_generation(&state, &id, expected).await {
+        Ok(observed) => observed,
+        Err((status, message)) => return error(status, message),
     };
-    if session.created_at != expected || !crate::skill_runtime::registered_main(&session) {
-        return error(
-            StatusCode::CONFLICT,
-            "Selected output Root lifetime or kind differs",
-        );
-    }
-    let Ok(conversation_ledger) = session.conversation_reset_sha256() else {
-        return error(
-            StatusCode::CONFLICT,
-            "Selected output Root conversation generation could not be verified",
-        );
-    };
-    let store = RetainedOutput::new(&state.app_data_dir);
     let live = {
         let runners = state.agent_runners.read().await;
         runners
@@ -197,9 +234,12 @@ pub async fn handler(
             }
             // Publish only versions that survived a durable checkpoint. A
             // detached reader can then request its last received version.
-            (status, store.retain(snapshot).await.map(Some))
+            (status, retain_checkpoint(&state, snapshot).await.map(Some))
         }
-        None => ("unknown", store.read(&id, &run_id, expected).await),
+        None => (
+            "unknown",
+            read_checkpoint(&state, &id, &run_id, expected).await,
+        ),
     };
     let Ok(retained) = retained else {
         return error(

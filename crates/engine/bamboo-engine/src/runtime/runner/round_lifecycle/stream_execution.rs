@@ -97,6 +97,7 @@ const LOADED_BROWSER_ACKNOWLEDGEMENT: &str =
 
 struct ModelUsageGuard<'a> {
     runner: Arc<crate::runtime::hooks::HookRunner>,
+    selected_output: Option<Arc<crate::runtime::execution::visible_messages::VisibleMessageStream>>,
     snapshot: Option<bamboo_domain::ModelCallUsage>,
     session_birth: chrono::DateTime<chrono::Utc>,
     root_session_id: Option<String>,
@@ -112,6 +113,9 @@ impl ModelUsageGuard<'_> {
         usage: Option<crate::runtime::stream::handler::ProviderUsageSnapshot>,
     ) -> Option<bamboo_domain::ModelCallUsage> {
         let usage = reported_token_usage(usage);
+        if let Some(output) = self.selected_output.take() {
+            output.record_selected_model_usage(usage.as_ref());
+        }
         if let (
             Some(metrics),
             Some(bamboo_domain::ModelTokenUsage {
@@ -2567,6 +2571,9 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     let trace_ids = observation.trace_ids();
     let mut usage_guard = ModelUsageGuard {
         runner: config.hook_runner.clone(),
+        selected_output: crate::runtime::execution::visible_messages::SELECTED_MODEL_USAGE_OUTPUT
+            .try_with(Arc::clone)
+            .ok(),
         metrics: config.metrics_collector.as_ref(),
         metrics_session_id: session_id,
         call_id: &call_id,

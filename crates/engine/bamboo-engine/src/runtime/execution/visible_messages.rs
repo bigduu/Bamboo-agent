@@ -5,14 +5,19 @@
 //! controls. Ordinary replay clears at the durable history barrier; a selected
 //! execution can retain the same buffer for its finite runner lifetime.
 
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
+use bamboo_domain::{ModelTokenUsage, TokenUsage};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use super::runner_state::AgentStatus;
+
+tokio::task_local! {
+    pub(crate) static SELECTED_MODEL_USAGE_OUTPUT: Arc<VisibleMessageStream>;
+}
 
 /// One visible assistant message retained until durable history is confirmed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +67,12 @@ pub struct SelectedRunOutputSnapshot {
     pub output: VisibleMessageSnapshot,
     pub truncated: bool,
     pub final_status: Option<SelectedRunFinalStatus>,
+    #[serde(default)]
+    pub suspended: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_created_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_usage: Option<TokenUsage>,
 }
 
 /// Safe realtime event emitted by [`VisibleMessageStream`].
@@ -102,6 +113,16 @@ struct VisibleMessageReplay {
     history_committed: bool,
     selected_output: Option<SelectedRunOutputIdentity>,
     selected_final_status: Option<SelectedRunFinalStatus>,
+    selected_suspended: bool,
+    selected_usage: SelectedUsage,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+enum SelectedUsage {
+    #[default]
+    Unobserved,
+    Measured(TokenUsage),
+    Incomplete,
 }
 
 /// Per-run message-only replay and broadcast state.
@@ -112,6 +133,7 @@ struct VisibleMessageReplay {
 /// is replaced/evicted. Silently evicting it would make subscribers lose text.
 #[derive(Debug)]
 pub struct VisibleMessageStream {
+    created_at: DateTime<Utc>,
     state: Mutex<VisibleMessageReplay>,
     sender: broadcast::Sender<VisibleMessageEvent>,
 }
@@ -128,6 +150,7 @@ impl VisibleMessageStream {
     pub fn new() -> Self {
         let (sender, _) = broadcast::channel(Self::CHANNEL_CAPACITY);
         Self {
+            created_at: Utc::now(),
             state: Mutex::new(VisibleMessageReplay::default()),
             sender,
         }
@@ -252,16 +275,34 @@ impl VisibleMessageStream {
     /// Capture up to 64 KiB of visible text and 64 messages for exact readback.
     /// Committed text is included, while ordinary WS snapshots hide that prefix.
     pub fn selected_output_snapshot(&self) -> Option<SelectedRunOutputSnapshot> {
+        self.selected_snapshot_with_limits(64 * 1024, 64)
+    }
+
+    /// Read the whole visible output directly from the owning live stream.
+    pub fn selected_live_output(&self) -> Option<SelectedRunOutputSnapshot> {
+        self.selected_snapshot_with_limits(usize::MAX, usize::MAX)
+    }
+
+    /// Detect output and finalization changes without cloning the visible text.
+    pub fn selected_output_position(&self) -> (u64, Option<SelectedRunFinalStatus>) {
+        let state = self.lock();
+        (state.version, state.selected_final_status)
+    }
+
+    fn selected_snapshot_with_limits(
+        &self,
+        mut remaining_bytes: usize,
+        message_limit: usize,
+    ) -> Option<SelectedRunOutputSnapshot> {
         let state = self.lock();
         let identity = state.selected_output.clone()?;
         let mut messages = Vec::new();
-        let mut remaining_bytes = 64 * 1024;
         let mut truncated = false;
         for message in state.messages.iter().filter(|m| !m.content.is_empty()) {
             let content_end = message
                 .content
                 .floor_char_boundary(message.content.len().min(remaining_bytes));
-            if content_end == 0 || messages.len() == 64 {
+            if content_end == 0 || messages.len() == message_limit {
                 truncated = true;
                 break;
             }
@@ -288,14 +329,44 @@ impl VisibleMessageStream {
             },
             truncated,
             final_status: state.selected_final_status,
+            suspended: state.selected_suspended,
+            run_created_at: Some(self.created_at),
+            provider_usage: match (state.selected_usage, state.selected_final_status) {
+                (SelectedUsage::Measured(usage), Some(_)) => Some(usage),
+                _ => None,
+            },
         })
     }
 
-    pub(super) fn finalize_selected_output(&self, status: &AgentStatus) {
+    /// Record one dispatched call at the provider-usage boundary. A missing
+    /// component on any call leaves the activation total unknown.
+    pub(crate) fn record_selected_model_usage(&self, usage: Option<&ModelTokenUsage>) {
+        let mut state = self.lock();
+        let previous = match state.selected_usage {
+            SelectedUsage::Unobserved => TokenUsage::default(),
+            SelectedUsage::Measured(previous) => previous,
+            SelectedUsage::Incomplete => return,
+        };
+        let total = usage.and_then(|usage| {
+            let prompt_tokens = previous.prompt_tokens.checked_add(usage.input_tokens?)?;
+            let completion_tokens = previous
+                .completion_tokens
+                .checked_add(usage.output_tokens?)?;
+            Some(TokenUsage {
+                prompt_tokens,
+                completion_tokens,
+                total_tokens: prompt_tokens.checked_add(completion_tokens)?,
+            })
+        });
+        state.selected_usage = total.map_or(SelectedUsage::Incomplete, SelectedUsage::Measured);
+    }
+
+    pub(super) fn finalize_selected_output(&self, status: &AgentStatus, suspended: bool) {
         let mut state = self.lock();
         if state.selected_output.is_none() {
             return;
         }
+        state.selected_suspended = suspended;
         state.selected_final_status = match status {
             AgentStatus::Completed => Some(SelectedRunFinalStatus::Completed),
             AgentStatus::Cancelled => Some(SelectedRunFinalStatus::Cancelled),
@@ -679,6 +750,9 @@ mod tests {
         let snapshot = stream.selected_output_snapshot().unwrap();
         assert!(snapshot.truncated);
         assert_eq!(snapshot.output.messages[0].content, prefix);
+        let live = stream.selected_live_output().unwrap();
+        assert!(!live.truncated);
+        assert_eq!(live.output.messages[0].content, full_text);
         assert_eq!(
             stream.subscribe_with_snapshot().1.messages[0].content,
             full_text
@@ -697,6 +771,49 @@ mod tests {
         assert_eq!(snapshot.output.messages.len(), 64);
         assert_eq!(snapshot.output.messages.last().unwrap().id, "63");
         assert_eq!(stream.subscribe_with_snapshot().1.messages.len(), 65);
+    }
+
+    #[test]
+    fn selected_model_usage_requires_both_reported_components_from_every_call() {
+        let complete = VisibleMessageStream::new();
+        let incomplete = VisibleMessageStream::new();
+        let usage = ModelTokenUsage {
+            input_tokens: Some(12),
+            output_tokens: Some(0),
+            ..Default::default()
+        };
+        for stream in [&complete, &incomplete] {
+            stream
+                .retain_selected_output(&selected_owner(), selected_receipt())
+                .unwrap();
+            stream.record_selected_model_usage(Some(&usage));
+            assert!(stream
+                .selected_live_output()
+                .unwrap()
+                .provider_usage
+                .is_none());
+        }
+        complete.record_selected_model_usage(Some(&usage));
+        incomplete.record_selected_model_usage(Some(&ModelTokenUsage {
+            input_tokens: Some(12),
+            ..Default::default()
+        }));
+        for stream in [&complete, &incomplete] {
+            stream.finalize_selected_output(&AgentStatus::Completed, false);
+        }
+        assert_eq!(
+            complete.selected_live_output().unwrap().provider_usage,
+            Some(TokenUsage {
+                prompt_tokens: 24,
+                completion_tokens: 0,
+                total_tokens: 24
+            })
+        );
+        assert!(incomplete
+            .selected_live_output()
+            .unwrap()
+            .provider_usage
+            .is_none());
     }
 
     #[test]

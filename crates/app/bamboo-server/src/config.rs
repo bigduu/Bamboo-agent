@@ -787,6 +787,7 @@ pub fn build_cors(bind_addr: &str, port: u16) -> Cors {
         header::HeaderName::from_static("bamboo-ingress-seq"),
         header::HeaderName::from_static("bamboo-session-created-at"),
         header::HeaderName::from_static("bamboo-output-scope"),
+        header::HeaderName::from_static("bamboo-run-id"),
     ])
 }
 
