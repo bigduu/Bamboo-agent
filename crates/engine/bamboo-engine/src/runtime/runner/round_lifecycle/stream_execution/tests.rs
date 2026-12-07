@@ -2472,6 +2472,7 @@ async fn usage_observer_emits_once_per_retry_failure_success_and_cancel() {
     let hooks = Arc::new(hooks);
     let guard = |id: &'static str| super::ModelUsageGuard {
         runner: hooks.clone(),
+        selected_output: None,
         metrics: None,
         metrics_session_id: "usage-session",
         call_id: id,

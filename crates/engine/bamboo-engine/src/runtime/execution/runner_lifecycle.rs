@@ -222,7 +222,7 @@ pub async fn finalize_runner_exact(
     run_id: &str,
     result: &Result<(), AgentError>,
 ) -> bool {
-    finalize_runner_exact_with_usage(runners, session_id, run_id, result, None).await
+    finalize_runner_exact_with_usage(runners, session_id, run_id, result, None, false).await
 }
 
 pub(super) async fn finalize_runner_exact_with_usage(
@@ -231,6 +231,7 @@ pub(super) async fn finalize_runner_exact_with_usage(
     run_id: &str,
     result: &Result<(), AgentError>,
     usage: Option<TokenUsage>,
+    suspended: bool,
 ) -> bool {
     let mut guard = runners.write().await;
     let Some(runner) = guard.get_mut(session_id) else {
@@ -246,7 +247,7 @@ pub(super) async fn finalize_runner_exact_with_usage(
     runner.completed_at = Some(Utc::now());
     runner
         .visible_messages
-        .finalize_selected_output(&runner.status);
+        .finalize_selected_output(&runner.status, suspended);
     runner.execution_finalized.cancel();
     true
 }

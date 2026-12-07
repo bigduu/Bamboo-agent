@@ -10,7 +10,7 @@ pub(super) fn openai_chunk_bytes(chunk: LLMChunk, model: &str) -> Option<Bytes> 
         .map(Bytes::from)
 }
 
-pub(super) fn done_marker_bytes() -> Bytes {
+pub(in crate::handlers::openai::chat) fn done_marker_bytes() -> Bytes {
     Bytes::from_static(b"[DONE]")
 }
 
@@ -25,7 +25,7 @@ pub(super) fn error_chunk_bytes(message: &str) -> Bytes {
     Bytes::from(serde_json::to_string(&payload).unwrap_or_default())
 }
 
-pub(super) fn wrap_sse_data(bytes: Bytes) -> Bytes {
+pub(in crate::handlers::openai::chat) fn wrap_sse_data(bytes: Bytes) -> Bytes {
     let data = format!("data: {}\n\n", String::from_utf8_lossy(&bytes));
     Bytes::from(data)
 }
