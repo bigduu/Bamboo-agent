@@ -5069,23 +5069,11 @@ impl PlainActorActivation {
                 expected_provider_transcript: session.provider_transcript.clone(),
                 expected_admission: session.session_inbox_admission().cloned(),
             };
-            let mut retries = 0;
-            let committed = loop {
-                let result = self.input_inbox.checkpoint_actor_input(request.clone()).await;
-                if matches!(&result, Err(bamboo_storage::ActorInputCheckpointError::PrefixConflict))
-                    && retries < 3
-                {
-                    // A Parent can save ordinary tool/wait state while this
-                    // Child checkpoints. PrefixConflict guarantees no publish;
-                    // retry the SAME Child prefix, claim and fence, with every
-                    // storage authority check repeated. Never adopt a changed
-                    // Child transcript or retry an unconfirmed publication.
-                    tokio::time::sleep(Duration::from_millis(10 << retries)).await;
-                    retries += 1;
-                    continue;
-                }
-                break result;
-            }.map_err(|error| {
+            let committed = retry_actor_input_prefix_conflict(|| {
+                self.input_inbox.checkpoint_actor_input(request.clone())
+            })
+            .await
+            .map_err(|error| {
                 tracing::warn!(%error, "Actor correction checkpoint rejected or unconfirmed; no worker dispatch or ACK");
                 AgentError::LLM("Actor correction checkpoint unconfirmed; durable Inbox and history are preserved".into())
             })?;
@@ -6320,9 +6308,10 @@ async fn checkpoint_and_ack_canonical_claim(
     }
 
     if let Some((store, fence)) = fenced {
-        let committed = store
-            .confirm_actor_claim_context(
-                concrete_file_inbox(binding)?,
+        let inbox = concrete_file_inbox(binding)?;
+        let committed = retry_actor_input_prefix_conflict(|| {
+            store.confirm_actor_claim_context(
+                inbox.clone(),
                 bamboo_storage::ActorClaimContextSeed {
                     fence: fence.clone(),
                     expected_created_at: session.created_at,
@@ -6333,7 +6322,8 @@ async fn checkpoint_and_ack_canonical_claim(
                     claims: vec![claim.clone()],
                 },
             )
-            .await;
+        })
+        .await;
         let committed = match committed {
             Ok(committed) => committed,
             Err(error) => {
@@ -6447,6 +6437,28 @@ async fn checkpoint_and_ack_canonical_claim(
         })
 }
 
+// A Parent can checkpoint its own context while the Child is admitting input.
+// PrefixConflict reports a write that did not publish. Retry the same Child
+// prefix, claim and fence so storage rechecks the current ancestor state.
+async fn retry_actor_input_prefix_conflict<T, Check>(
+    mut checkpoint: impl FnMut() -> Check,
+) -> Result<T, bamboo_storage::ActorInputCheckpointError>
+where
+    Check: std::future::Future<Output = Result<T, bamboo_storage::ActorInputCheckpointError>>,
+{
+    for delay_ms in [10, 20, 40] {
+        let result = checkpoint().await;
+        if !matches!(
+            &result,
+            Err(bamboo_storage::ActorInputCheckpointError::PrefixConflict)
+        ) {
+            return result;
+        }
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+    }
+    checkpoint().await
+}
+
 fn concrete_file_inbox(
     binding: &SessionInboxRuntimeBinding,
 ) -> Result<bamboo_storage::FileSessionInbox, AgentError> {
@@ -6536,9 +6548,10 @@ async fn checkpoint_claim_context_before_dispatch(
     }
     let fenced_seed = fenced.is_some();
     if let Some((store, fence)) = fenced {
-        let committed = store
-            .seed_actor_claim_context(
-                concrete_file_inbox(binding)?,
+        let inbox = concrete_file_inbox(binding)?;
+        let committed = retry_actor_input_prefix_conflict(|| {
+            store.seed_actor_claim_context(
+                inbox.clone(),
                 bamboo_storage::ActorClaimContextSeed {
                     fence: fence.clone(),
                     expected_created_at: session.created_at,
@@ -6549,7 +6562,8 @@ async fn checkpoint_claim_context_before_dispatch(
                     claims: claims.to_vec(),
                 },
             )
-            .await;
+        })
+        .await;
         let committed = match committed {
             Ok(committed) => committed,
             Err(error) => {
@@ -13095,6 +13109,39 @@ mod tests {
             persistence,
             parent_question_lock: None,
         }
+    }
+
+    #[tokio::test]
+    async fn input_checkpoint_retries_prefix_conflicts_and_stops_on_unconfirmed_publication() {
+        use bamboo_storage::ActorInputCheckpointError;
+        use std::future::ready;
+
+        let mut attempts = 0;
+        let committed = retry_actor_input_prefix_conflict(|| {
+            attempts += 1;
+            ready(if attempts == 1 {
+                Err(ActorInputCheckpointError::PrefixConflict)
+            } else {
+                Ok(())
+            })
+        })
+        .await;
+        assert!(committed.is_ok());
+        assert_eq!(attempts, 2);
+
+        let mut attempts = 0;
+        let unconfirmed = retry_actor_input_prefix_conflict(|| {
+            attempts += 1;
+            ready(Err::<(), _>(ActorInputCheckpointError::OutcomeUnconfirmed(
+                std::io::Error::other("injected readback failure"),
+            )))
+        })
+        .await;
+        assert!(matches!(
+            unconfirmed,
+            Err(ActorInputCheckpointError::OutcomeUnconfirmed(_))
+        ));
+        assert_eq!(attempts, 1);
     }
 
     #[tokio::test]
