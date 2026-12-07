@@ -1,7 +1,10 @@
 //! Real local Host/native Worker processes with a controlled HTTP provider.
 //! This is Runtime acceptance; it makes no real-model semantic-quality claim.
 use crate::fixture;
-use crate::fixture::{command, dispatch_with_settings_retry, get, post, Fixture, Probe};
+use crate::fixture::{
+    command, dispatch_response_with_settings_retry, dispatch_with_settings_retry, get, post,
+    Fixture, Probe,
+};
 use bamboo_engine::ticket_worker_plan::tickets::content_hash;
 use serde_json::{json, Value};
 use std::{sync::atomic::Ordering, time::Duration};
@@ -41,13 +44,16 @@ async fn dispatch_retries_the_identical_command_after_a_settings_lock() {
                 |requests: web::Data<Mutex<Vec<Value>>>, body: web::Json<Value>| async move {
                     let mut requests = requests.lock().unwrap();
                     requests.push(body.into_inner());
-                    if requests.len() == 1 {
-                        HttpResponse::Locked().json(json!({"error":{
+                    match requests.len() {
+                        1 | 3 => HttpResponse::Locked().json(json!({"error":{
                             "message":"resource_blocked: Retry the dispatch after Work settings finish updating.",
                             "type":"api_error"
-                        }}))
-                    } else {
-                        HttpResponse::Ok().json(json!({"status":"accepted_for_dispatch"}))
+                        }})),
+                        2 => HttpResponse::Ok().json(json!({"status":"accepted_for_dispatch"})),
+                        _ => HttpResponse::Locked().json(json!({"error":{
+                            "message":"resource_blocked: workspace has an unconfirmed or active owner",
+                            "type":"api_error"
+                        }})),
                     }
                 },
             ),
@@ -70,7 +76,20 @@ async fn dispatch_retries_the_identical_command_after_a_settings_lock() {
 
     let response = dispatch_with_settings_retry(&client, &base, &request).await;
     assert_eq!(response["status"], "accepted_for_dispatch");
-    assert_eq!(*observed.lock().unwrap(), vec![request.clone(), request]);
+
+    let mut blocked = request.clone();
+    blocked["operation_id"] = json!("retry-blocked");
+    let (status, body) = dispatch_response_with_settings_retry(&client, &base, &blocked).await;
+    assert_eq!(status, reqwest::StatusCode::LOCKED);
+    let response: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        response["error"]["message"],
+        "resource_blocked: workspace has an unconfirmed or active owner"
+    );
+    assert_eq!(
+        *observed.lock().unwrap(),
+        vec![request.clone(), request, blocked.clone(), blocked]
+    );
     handle.stop(false).await;
 }
 
