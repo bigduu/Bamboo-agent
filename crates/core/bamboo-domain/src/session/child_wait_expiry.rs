@@ -115,7 +115,9 @@ impl SessionMessageEnvelope {
     }
 
     pub fn is_exact_runtime_startup(&self) -> bool {
-        self.background_exec_completion_handle().is_some() || self.child_wait_expiry().is_some()
+        self.background_exec_completion_handle().is_some()
+            || self.child_wait_expiry().is_some()
+            || self.mcp_task_completion().is_some()
     }
 }
 

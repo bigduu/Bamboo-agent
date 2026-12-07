@@ -13,10 +13,12 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{Message, MessagePart, Role, Session};
+use super::{Message, MessagePart, Role, Session, SessionConversationFence};
 
 pub const PACED_LOOP_SUBSYSTEM: &str = "paced_session_loop";
 pub const PACED_LOOP_INSTRUCTION: &str = "paced_session_loop_iteration_v1";
+const MCP_TASK_SUBSYSTEM: &str = "mcp_tasks";
+const MCP_TASK_RESULT_INSTRUCTION: &str = "mcp_task_result_v1";
 
 /// Serialize JSON with every object key sorted recursively.
 ///
@@ -394,6 +396,44 @@ pub struct SessionRuntimeInstruction {
     pub provider_message: Option<SessionProviderMessage>,
 }
 
+/// Correlates a later Runtime input with one paired MCP running receipt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionMcpTaskCompletion {
+    pub conversation: SessionConversationFence,
+    pub run_id: String,
+    pub tool_call_id: String,
+}
+
+impl SessionMcpTaskCompletion {
+    pub fn into_envelope(
+        self,
+        id: SessionMessageId,
+        target_session_id: String,
+        content: SessionMessageContent,
+    ) -> SessionMessageEnvelope {
+        SessionMessageEnvelope {
+            id,
+            source: SessionMessageSource::Runtime {
+                subsystem: MCP_TASK_SUBSYSTEM.into(),
+            },
+            target_session_id,
+            kind: SessionMessageKind::RuntimeInstruction,
+            body: SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
+                instruction: MCP_TASK_RESULT_INSTRUCTION.into(),
+                content: Some(content),
+                data: Some(serde_json::to_value(self).expect("MCP task correlation serializes")),
+                provider_message: None,
+            }),
+            created_at: Utc::now(),
+            thread_id: None,
+            in_reply_to: None,
+            attempt: None,
+            correlation_id: None,
+        }
+    }
+}
+
 /// Semantic body; delivery metadata is deliberately not embedded here.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -425,6 +465,28 @@ pub struct SessionMessageEnvelope {
 }
 
 impl SessionMessageEnvelope {
+    fn mcp_task_instruction(&self) -> Option<&SessionRuntimeInstruction> {
+        match (&self.source, &self.body) {
+            (
+                SessionMessageSource::Runtime { subsystem },
+                SessionMessageBody::RuntimeInstruction(instruction),
+            ) if subsystem == MCP_TASK_SUBSYSTEM
+                && instruction.instruction == MCP_TASK_RESULT_INSTRUCTION =>
+            {
+                Some(instruction)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn mcp_task_completion(&self) -> Option<SessionMcpTaskCompletion> {
+        let instruction = self.mcp_task_instruction()?;
+        if instruction.provider_message.is_some() || instruction.content.is_none() {
+            return None;
+        }
+        SessionMcpTaskCompletion::deserialize(instruction.data.as_ref()?).ok()
+    }
+
     /// Carry a validated chat prompt through the existing typed instruction
     /// payload. Its User presentation and stable turn identity are retained;
     /// only the owned Root consumer applies the prompt at its checkpoint.
@@ -774,6 +836,9 @@ impl SessionMessageEnvelope {
                 return Err(SessionMessageValidationError::EmptyRuntimeContent)
             }
             _ => {}
+        }
+        if self.mcp_task_instruction().is_some() && self.mcp_task_completion().is_none() {
+            return Err(SessionMessageValidationError::KindSourceBodyMismatch);
         }
         self.validate_skill_requests()?;
         self.root_chat_prompt()?;
@@ -2063,6 +2128,22 @@ pub trait SessionInboxPort: Send + Sync {
     ) -> Result<SessionInboxReceipt, SessionInboxError> {
         Err(SessionInboxError::InvalidClaim(
             "lifetime-bound Runtime wake admission is unsupported".into(),
+        ))
+    }
+
+    /// MCP handoff is opt-in to durable, conversation-bound admission.
+    fn supports_mcp_task_completion(&self) -> bool {
+        false
+    }
+
+    async fn deliver_mcp_task_completion(
+        &self,
+        _envelope: &SessionMessageEnvelope,
+        _intent: SessionMessageDeliveryIntent,
+        _gate: &super::AdmissionGate,
+    ) -> Result<SessionInboxReceipt, SessionInboxError> {
+        Err(SessionInboxError::InvalidClaim(
+            "MCP task completion admission is unsupported".into(),
         ))
     }
 

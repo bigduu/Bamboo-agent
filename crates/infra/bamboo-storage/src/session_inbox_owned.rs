@@ -4,7 +4,8 @@ use bamboo_domain::{
     SessionInboxAdministrationPrincipal, SessionInboxConsumerId, SessionInboxDeadLetterInspection,
     SessionInboxFailureOutcome, SessionInboxFailureReport, SessionInboxLeaseInspection,
     SessionInboxLeaseRequest, SessionInboxLeaseToken, SessionInboxOwnedClaim, SessionInboxReceipt,
-    SessionInboxWakeCandidate, SessionInboxWakeReadiness, SessionMessageId,
+    SessionInboxWakeCandidate, SessionInboxWakeReadiness, SessionMcpTaskCompletion,
+    SessionMessageId,
 };
 use chrono::DateTime;
 use serde::{Deserialize, Serialize};
@@ -1592,6 +1593,16 @@ impl FileSessionInbox {
                     continue;
                 }
             }
+            if let Some(completion) = envelope.mcp_task_completion() {
+                if self.root_owner.is_none()
+                    || self
+                        .mcp_task_target(&dir, &filesystem, &path, target, &completion)
+                        .await?
+                        .is_none()
+                {
+                    continue;
+                }
+            }
             if let Some(lease) = stored.as_ref() {
                 if lease.dead_lettered_at.is_some() && lease.retry_requested_at.is_none() {
                     return Err(invalid("dead-letter marker outside claimed queue"));
@@ -2345,6 +2356,33 @@ impl FileSessionInbox {
         Ok(target)
     }
 
+    async fn mcp_task_target(
+        &self,
+        dir: &Path,
+        filesystem: &OwnedFilesystem,
+        path: &Path,
+        target: &str,
+        completion: &SessionMcpTaskCompletion,
+    ) -> Result<Option<DateTime<Utc>>, SessionInboxError> {
+        if self
+            .sessions
+            .mcp_task_conversation_is_current(target, &completion.conversation)
+            .await
+            .map_err(|error| SessionInboxError::Storage(error.to_string()))?
+        {
+            return Ok(Some(completion.conversation.session_created_at()));
+        }
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| invalid("invalid MCP task completion receipt filename"))?;
+        filesystem
+            .cancel_if_absent(dir, path, name)
+            .await
+            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+        Ok(None)
+    }
+
     /// The caller retains Inbox and lifecycle authority. This is only a
     /// nomination: admission still checks the exact receipt against the Actor.
     async fn runtime_startup_target_birth(
@@ -2418,14 +2456,26 @@ impl FileSessionInbox {
         }
         // Identity is independent of which candidate is ready, lease expiry,
         // and whether a permanent ACK still needs to remove its transport.
-        let target_created_at = self
-            .runtime_startup_target_birth(
+        let target_created_at = if let Some(completion) = envelope.mcp_task_completion() {
+            if original_intent
+                .as_ref()
+                .and_then(|intent| intent.delivery())
+                != Some(SessionMessageDeliveryIntent::TriggerTurn)
+                || Self::admitted_receipt(&dir, &envelope).await?.is_some()
+            {
+                return Ok(None);
+            }
+            self.mcp_task_target(&dir, &filesystem, &path, target, &completion)
+                .await?
+        } else {
+            self.runtime_startup_target_birth(
                 &envelope,
                 generation,
                 original_intent.as_ref(),
                 coordinator_policy,
             )
-            .await?;
+            .await?
+        };
         if target_created_at.is_none() && envelope.is_child_wait_expiry_notice() {
             // This generation belongs to the expiry protocol even if its
             // durable disposition is missing or a newer wait superseded it.
@@ -2539,6 +2589,19 @@ impl FileSessionInbox {
                     continue;
                 }
                 actor.then_some(birth)
+            } else if let Some(completion) = envelope.mcp_task_completion() {
+                if intent.as_ref().and_then(|intent| intent.delivery())
+                    != Some(SessionMessageDeliveryIntent::TriggerTurn)
+                {
+                    continue;
+                }
+                let Some(birth) = self
+                    .mcp_task_target(&dir, &filesystem, &path, target, &completion)
+                    .await?
+                else {
+                    continue;
+                };
+                Some(birth)
             } else if policy == SessionActivationPolicy::RespectSpecificWait {
                 self.runtime_startup_target_birth(
                     &envelope,

@@ -21,7 +21,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, Mutex, RwLock};
+use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 
 const NOTIFICATION_CHANNEL_CAPACITY: usize = 100;
 type ClientService = RunningService<RoleClient, BambooClientHandler>;
@@ -309,7 +309,7 @@ impl McpProtocolClient {
         arguments: Value,
         timeout_ms: u64,
     ) -> Result<McpCallResult> {
-        self.call_tool_with_task_support(name, arguments, timeout_ms, false)
+        self.call_tool_with_task_support(name, arguments, timeout_ms, false, None)
             .await
     }
 
@@ -319,6 +319,7 @@ impl McpProtocolClient {
         arguments: Value,
         timeout_ms: u64,
         allow_tasks: bool,
+        task_started: Option<oneshot::Sender<()>>,
     ) -> Result<McpCallResult> {
         let arguments = arguments
             .as_object()
@@ -337,7 +338,7 @@ impl McpProtocolClient {
             let mut terminal_status = None;
             tokio::time::timeout(
                 Duration::from_millis(timeout_ms),
-                request_task_capable_tool(&peer, call, &mut terminal_status),
+                request_task_capable_tool(&peer, call, &mut terminal_status, task_started),
             )
             .await
             .map_err(|_| {
@@ -443,6 +444,7 @@ async fn request_task_capable_tool(
     peer: &Peer<RoleClient>,
     call: ClientRequest,
     terminal_status: &mut Option<TaskStatus>,
+    task_started: Option<oneshot::Sender<()>>,
 ) -> Result<CallToolResult> {
     match request_with_options(peer, call, tasks_request_options()).await {
         Ok(ServerResult::CallToolResult(result)) => Ok(result),
@@ -458,7 +460,7 @@ async fn request_task_capable_tool(
                 .status
                 .is_terminal()
                 .then_some(result.task.status);
-            await_remote_task(peer, result.task, *terminal_status).await
+            await_remote_task(peer, result.task, *terminal_status, task_started).await
         }
         Ok(_) => Err(McpError::ToolExecution(task_result_unavailable(
             None,
@@ -484,6 +486,7 @@ async fn await_remote_task(
     peer: &Peer<RoleClient>,
     mut task: Task,
     terminal_status: Option<TaskStatus>,
+    task_started: Option<oneshot::Sender<()>>,
 ) -> Result<CallToolResult> {
     let unavailable =
         |reason: &str| McpError::ToolExecution(task_result_unavailable(terminal_status, reason));
@@ -495,6 +498,13 @@ async fn await_remote_task(
         peer,
         task_id: terminal_status.is_none().then(|| task_id.clone()),
     };
+    // Only a confirmed, nonterminal task can be handed off. The cancel guard
+    // already owns the remote ID if the handoff is declined or dropped.
+    if task.status == TaskStatus::Working {
+        if let Some(started) = task_started {
+            let _ = started.send(());
+        }
+    }
     loop {
         match task.status {
             TaskStatus::Working => {

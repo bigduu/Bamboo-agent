@@ -85,6 +85,7 @@ mod clarification;
 mod events;
 mod execution_paths;
 mod loop_state;
+pub(super) mod mcp_tasks;
 #[cfg(test)]
 mod model_progress_feedback_tests;
 mod no_progress;
@@ -478,16 +479,24 @@ async fn execute_and_apply_single_tool_call(
         .unwrap_or(0);
     // Compress tool output before applying
     let task_hint = build_task_compression_hint(task_context);
-    let outcome = output_compressor::maybe_compress(
-        &tool_call.function.name,
-        &tool_call.function.arguments,
-        session_id,
-        outcome,
-        max_tool_tokens,
-        build_context_pressure(session),
-        task_hint.as_ref(),
-    )
-    .await;
+    let outcome = if outcome
+        .result
+        .as_ref()
+        .is_ok_and(|result| mcp_tasks::is_mcp_running_receipt(&tool_call.id, &result.result))
+    {
+        outcome
+    } else {
+        output_compressor::maybe_compress(
+            &tool_call.function.name,
+            &tool_call.function.arguments,
+            session_id,
+            outcome,
+            max_tool_tokens,
+            build_context_pressure(session),
+            task_hint.as_ref(),
+        )
+        .await
+    };
     let should_break = per_call::apply_tool_execution_outcome(
         per_call::ToolExecutionApplyContext {
             policy_guard,

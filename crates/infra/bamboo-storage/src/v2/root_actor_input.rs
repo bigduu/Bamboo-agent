@@ -336,6 +336,13 @@ impl RootActorInputProof {
         let envelope = &self.claim.claim.envelope;
         let intent = self.intent.as_deref();
         let message_policy = self.message_policy;
+        let mcp_completion = envelope.mcp_task_completion();
+        if mcp_completion
+            .as_ref()
+            .is_some_and(|completion| !completion.conversation.matches(durable))
+        {
+            return Err(conflict("MCP task completion target conversation changed"));
+        }
         if envelope.is_child_wait_expiry_notice()
             && (intent.is_some()
                 || message_policy != Some(SessionActivationPolicy::RespectSpecificWait)
@@ -351,9 +358,15 @@ impl RootActorInputProof {
                 "child wait expiry receipt lacks a current committed disposition",
             ));
         }
-        if intent.is_none()
-            && message_policy == Some(SessionActivationPolicy::RespectSpecificWait)
-            && envelope.is_exact_runtime_startup()
+        let exact_startup = if mcp_completion.is_some() {
+            intent.and_then(|intent| intent.delivery())
+                == Some(bamboo_domain::SessionMessageDeliveryIntent::TriggerTurn)
+        } else {
+            intent.is_none()
+                && message_policy == Some(SessionActivationPolicy::RespectSpecificWait)
+                && envelope.is_exact_runtime_startup()
+        };
+        if exact_startup
             && std::iter::once(durable).chain(runtime).any(|source| {
                 source.has_pending_question()
                     || source

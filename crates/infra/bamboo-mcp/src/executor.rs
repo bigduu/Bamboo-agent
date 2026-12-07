@@ -1,17 +1,21 @@
 use async_trait::async_trait;
 use bamboo_agent_core::tools::input_guard::{check_parsed_tool_input, check_raw_tool_input};
+use bamboo_agent_core::tools::{
+    mcp_task_handoff_enabled, suspension_allowed, AsyncWaitKind, RunningCompletion, RunningHandle,
+};
 use bamboo_agent_core::{
     parse_tool_args_best_effort, ToolCall, ToolError, ToolExecutionContext, ToolExecutor,
     ToolOutcome, ToolResult, ToolResultImage, ToolSchema,
 };
-use bamboo_domain::resolve_tool_reference_name;
+use bamboo_domain::{resolve_tool_reference_name, SessionMessageId};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use tokio::sync::oneshot;
 use tracing::{debug, error, warn};
 
 use crate::error::McpError;
 use crate::manager::log_privacy::{diagnostic_id, error_kind, error_text_len};
-use crate::manager::McpServerManager;
+use crate::manager::{McpServerManager, ResolvedMcpCall};
 use crate::tool_index::ToolIndex;
 use crate::types::{McpContentItem, McpContentMetadata, McpStructuredContent};
 
@@ -133,11 +137,10 @@ impl McpToolExecutor {
         text.push_str(&encoded);
         text
     }
-}
-
-#[async_trait]
-impl ToolExecutor for McpToolExecutor {
-    async fn execute(&self, call: &ToolCall) -> std::result::Result<ToolResult, ToolError> {
+    fn prepare_call(
+        &self,
+        call: &ToolCall,
+    ) -> std::result::Result<(ResolvedMcpCall, serde_json::Value), ToolError> {
         let tool_name = &call.function.name;
         if !self.authority_matches {
             return Err(ToolError::NotFound(
@@ -177,8 +180,20 @@ impl ToolExecutor for McpToolExecutor {
         if let Some(tool) = snapshot.tool(resolved.server_id(), resolved.original_name()) {
             crate::arg_coercion::coerce_args_to_schema(&mut args, &tool.parameters);
         }
-        // Execute via manager
-        match self.manager.call_resolved_tool(&resolved, args).await {
+        Ok((resolved, args))
+    }
+
+    async fn execute_prepared(
+        manager: Arc<McpServerManager>,
+        resolved: ResolvedMcpCall,
+        args: serde_json::Value,
+        original_call_id: String,
+        task_started: Option<oneshot::Sender<()>>,
+    ) -> std::result::Result<ToolResult, ToolError> {
+        match manager
+            .call_resolved_tool_with_task_start(&resolved, args, task_started)
+            .await
+        {
             Ok(result) => {
                 let (text, images) = Self::format_result_content(&result.content);
                 let text = Self::append_structured_content(text, &result.structured_content);
@@ -207,6 +222,10 @@ impl ToolExecutor for McpToolExecutor {
                 Err(ToolError::NotFound(format!("Tool '{}' not found", name)))
             }
             Err(e) => {
+                let server_id = diagnostic_id("server", &[resolved.server_id()]);
+                let owner_id =
+                    diagnostic_id("owner", &[resolved.server_id(), resolved.original_name()]);
+                let call_id = diagnostic_id("call", &[&original_call_id]);
                 error!(
                     %server_id, %owner_id, %call_id, phase = "execute",
                     error_kind = error_kind(&e), error_text_len = error_text_len(&e),
@@ -215,6 +234,66 @@ impl ToolExecutor for McpToolExecutor {
                 Err(ToolError::Execution(format!("MCP error: {}", e)))
             }
         }
+    }
+}
+
+#[async_trait]
+impl ToolExecutor for McpToolExecutor {
+    async fn execute(&self, call: &ToolCall) -> std::result::Result<ToolResult, ToolError> {
+        let (resolved, args) = self.prepare_call(call)?;
+        Self::execute_prepared(self.manager.clone(), resolved, args, call.id.clone(), None).await
+    }
+
+    async fn execute_with_context_outcome(
+        &self,
+        call: &ToolCall,
+        ctx: ToolExecutionContext<'_>,
+    ) -> std::result::Result<ToolOutcome, ToolError> {
+        if !mcp_task_handoff_enabled(&call.id)
+            || !suspension_allowed()
+            || ctx.session_id.is_none()
+            || ctx.plan_read_only
+        {
+            return self.execute(call).await.map(ToolOutcome::Completed);
+        }
+
+        let (resolved, args) = self.prepare_call(call)?;
+        let (started, confirmation) = oneshot::channel();
+        let mut execution = Box::pin(Self::execute_prepared(
+            self.manager.clone(),
+            resolved,
+            args,
+            call.id.clone(),
+            Some(started),
+        ));
+        let confirmed = tokio::select! {
+            biased;
+            result = &mut execution => return result.map(ToolOutcome::Completed),
+            confirmation = confirmation => confirmation.is_ok(),
+        };
+        if !confirmed {
+            return execution.await.map(ToolOutcome::Completed);
+        }
+
+        let handle = SessionMessageId::new();
+        Ok(ToolOutcome::Running(RunningHandle {
+            tool_call_id: call.id.clone(),
+            ack: ToolResult::text(
+                true,
+                serde_json::json!({"status":"running","handle":handle}).to_string(),
+            ),
+            completion: RunningCompletion::McpTask {
+                handle,
+                future: Box::pin(async move {
+                    execution
+                        .await
+                        .unwrap_or_else(|error| ToolResult::text(false, error.to_string()))
+                }),
+            },
+            wait_kind: AsyncWaitKind::AsyncTools,
+            // The unspawned completion owns the remote cancellation guard.
+            kill: Box::new(|| {}),
+        }))
     }
 
     fn list_tools(&self) -> Vec<ToolSchema> {

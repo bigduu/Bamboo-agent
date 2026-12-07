@@ -1273,6 +1273,11 @@ impl AgentRuntime {
             } else {
                 self.session_inbox.clone()
             },
+            mcp_task_messenger: if managed_root {
+                None
+            } else {
+                self.session_messenger.clone()
+            },
             live_bootstrap_host: self.live_bootstrap_host.clone(),
             interrupted_resume_context: self.interrupted_resume_context,
             gold_target_resolver: self.gold_target_resolver.clone(),

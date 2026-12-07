@@ -3482,24 +3482,30 @@ async fn handle_tool_calls_path(
     // child is reaped). The per-batch/per-tool `tokio::time::timeout` *inside*
     // `execute_round_tool_calls` is left untouched — cancel is strictly an
     // additional early-exit, the timeout is preserved. (issue #30)
-    let tool_execution = tokio::select! {
-        biased;
-        _ = cancel_token.cancelled() => return Err(AgentError::Cancelled),
-        result = crate::runtime::runner::tool_execution::execute_checkpointed_tool_calls(
-            crate::runtime::runner::tool_execution::RoundToolExecution {
-                tool_calls: &stream_output.tool_calls,
-                frame,
-                session,
-                runtime_state,
-                policy_guard,
-                task_context,
-                compression_model_name: (!output_limit_recovery).then_some(model_name),
-                tool_schemas: &tool_schemas,
-                effective_callable_set: &effective_callable_set,
-            },
-            rejected.iter().map(|call| call.function.arguments.clone()).collect(),
-        ) => result?,
+    use crate::runtime::runner::tool_execution::mcp_tasks::{dispatch_tool_round, McpTaskRound};
+    let mcp_round = if stream_output.tool_calls.len() == 1 {
+        McpTaskRound::for_root(session, frame.config, cancel_token)
+    } else {
+        None
     };
+    let dispatch = crate::runtime::runner::tool_execution::execute_checkpointed_tool_calls(
+        crate::runtime::runner::tool_execution::RoundToolExecution {
+            tool_calls: &stream_output.tool_calls,
+            frame,
+            session,
+            runtime_state,
+            policy_guard,
+            task_context,
+            compression_model_name: (!output_limit_recovery).then_some(model_name),
+            tool_schemas: &tool_schemas,
+            effective_callable_set: &effective_callable_set,
+        },
+        rejected
+            .iter()
+            .map(|call| call.function.arguments.clone())
+            .collect(),
+    );
+    let tool_execution = dispatch_tool_round(mcp_round, cancel_token, dispatch).await?;
 
     // Track round state for metrics
     let mut awaiting_clarification = false;

@@ -836,3 +836,6 @@ mod gemini_activation_tests;
 
 #[path = "selected_chat_completion_tests.rs"]
 mod selected_chat_completion_tests;
+
+#[path = "native_mcp_task_tests.rs"]
+mod native_mcp_task_tests;

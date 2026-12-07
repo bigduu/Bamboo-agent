@@ -15,6 +15,15 @@ pub async fn handler(state: web::Data<AppState>, path: web::Path<String>) -> imp
             success: true,
             message: "Agent execution stopped".to_string(),
         })
+    } else if state
+        .session_messenger
+        .request_mcp_task_cancellation(&session_id, None)
+        .await
+    {
+        HttpResponse::Accepted().json(StopResponse {
+            success: true,
+            message: "Background MCP task cancellation requested".to_string(),
+        })
     } else {
         tracing::warn!("[{}] No active runner or cancel token found", session_id);
         HttpResponse::NotFound().json(StopResponse {
@@ -65,6 +74,14 @@ pub async fn handler_with_run(
     let id = path.into_inner();
     if state.local_chats.cancel(&id, Some(run_id)) || cancel_exact_run(&state, &id, run_id).await {
         HttpResponse::Ok().json(serde_json::json!({"success":true,"session_id":id,"run_id":run_id}))
+    } else if state
+        .session_messenger
+        .request_mcp_task_cancellation(&id, Some(run_id))
+        .await
+    {
+        HttpResponse::Accepted().json(serde_json::json!({
+            "success":true,"session_id":id,"run_id":run_id,"status":"cancellation_requested"
+        }))
     } else {
         crate::error::json_error(
             actix_web::http::StatusCode::CONFLICT,
