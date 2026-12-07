@@ -37,7 +37,8 @@ use bamboo_config::ContextManagementStrategy;
 use bamboo_domain::{
     provider_transcript_boundary_sha256, CapabilityLoadingMode, CompressionEventKind,
     CompressionTriggerType, ModelContextEventKind, ModelContextResetReason, ProviderFamily,
-    ProviderProtocol, ReasoningEffort, DISCOVERY_CONTROL_FALLBACK_TOOL_NAME,
+    ProviderModelCallUsage, ProviderProtocol, ProviderUsageEvidence, ReasoningEffort,
+    RuntimeSessionPersistence, DISCOVERY_CONTROL_FALLBACK_TOOL_NAME,
     MAX_MODEL_CONTEXT_RENDERED_BYTES,
 };
 use bamboo_llm::cache::AnthropicHistoryCache;
@@ -103,11 +104,46 @@ struct ModelUsageGuard<'a> {
     root_session_id: Option<String>,
     metrics: Option<&'a bamboo_metrics::MetricsCollector>,
     metrics_session_id: &'a str,
-    call_id: &'a str,
+    call_id: uuid::Uuid,
+    root_receipt: Option<RootModelUsageWriter<'a>>,
+}
+
+struct RootModelUsageWriter<'a> {
+    persistence: &'a dyn RuntimeSessionPersistence,
+    provider_id: Option<&'a str>,
+    model_id: &'a str,
 }
 
 impl ModelUsageGuard<'_> {
-    fn finish(
+    async fn finish(
+        &mut self,
+        status: bamboo_domain::ModelCallStatus,
+        usage: Option<crate::runtime::stream::handler::ProviderUsageSnapshot>,
+        completion: &CompletionDiagnostics,
+    ) -> Result<Option<bamboo_domain::ModelCallUsage>, AgentError> {
+        if let Some(root) = &self.root_receipt {
+            let receipt_usage = completion.observed_provider_usage().or(usage);
+            let call = ProviderModelCallUsage {
+                call_id: self.call_id,
+                provider_id: root.provider_id.and_then(usage_identifier),
+                model_id: usage_identifier(root.model_id),
+                status: status.clone(),
+                usage: provider_usage_evidence(receipt_usage),
+            };
+            root.persistence
+                .commit_root_model_call_usage(self.metrics_session_id, self.session_birth, call)
+                .await
+                .map_err(|error| {
+                    AgentError::LLMNonRetryable(format!(
+                        "could not commit provider usage for model call {}: {error}",
+                        self.call_id
+                    ))
+                })?;
+        }
+        Ok(self.publish(status, usage))
+    }
+
+    fn publish(
         &mut self,
         status: bamboo_domain::ModelCallStatus,
         usage: Option<crate::runtime::stream::handler::ProviderUsageSnapshot>,
@@ -149,11 +185,25 @@ impl ModelUsageGuard<'_> {
 
 impl Drop for ModelUsageGuard<'_> {
     fn drop(&mut self) {
-        let _ = self.finish(
-            bamboo_infrastructure::telemetry::dropped_model_call_status(),
-            None,
-        );
+        // An abandoned future cannot acknowledge a durable Root call from
+        // Drop. Explicit success, failure and Stop settle before publishing.
+        if self.root_receipt.is_none() {
+            let _ = self.publish(
+                bamboo_infrastructure::telemetry::dropped_model_call_status(),
+                None,
+            );
+        }
     }
+}
+
+fn usage_identifier(value: &str) -> Option<String> {
+    if value.is_empty() {
+        return None;
+    }
+    Some(
+        bamboo_infrastructure::telemetry::safe_identifier(value)
+            .unwrap_or_else(|| format!("~{}", hex::encode(Sha256::digest(value.as_bytes())))),
+    )
 }
 
 fn usage_status(error: &AgentError) -> bamboo_domain::ModelCallStatus {
@@ -166,17 +216,15 @@ fn usage_status(error: &AgentError) -> bamboo_domain::ModelCallStatus {
 
 fn token_usage(
     value: crate::runtime::stream::handler::ProviderUsageSnapshot,
+    normalize: impl Fn(Option<u64>) -> Option<u64>,
 ) -> bamboo_domain::ModelTokenUsage {
-    fn representable(value: Option<u64>) -> Option<u64> {
-        value.filter(|value| i64::try_from(*value).is_ok())
-    }
     bamboo_domain::ModelTokenUsage {
-        input_tokens: representable(value.input_tokens),
-        output_tokens: representable(value.output_tokens),
-        reasoning_tokens: representable(value.reasoning_tokens),
-        cache_read_input_tokens: representable(value.cache_read_input_tokens),
-        cache_creation_input_tokens: representable(value.cache_creation_input_tokens),
-        cache_write_input_tokens: representable(value.cache_write_input_tokens),
+        input_tokens: normalize(value.input_tokens),
+        output_tokens: normalize(value.output_tokens),
+        reasoning_tokens: normalize(value.reasoning_tokens),
+        cache_read_input_tokens: normalize(value.cache_read_input_tokens),
+        cache_creation_input_tokens: normalize(value.cache_creation_input_tokens),
+        cache_write_input_tokens: normalize(value.cache_write_input_tokens),
     }
 }
 
@@ -184,8 +232,27 @@ fn reported_token_usage(
     value: Option<crate::runtime::stream::handler::ProviderUsageSnapshot>,
 ) -> Option<bamboo_domain::ModelTokenUsage> {
     value
-        .map(token_usage)
+        .map(|value| {
+            token_usage(value, |count| {
+                count.filter(|count| i64::try_from(*count).is_ok())
+            })
+        })
         .filter(|usage| usage != &Default::default())
+}
+
+fn provider_usage_evidence(
+    value: Option<crate::runtime::stream::handler::ProviderUsageSnapshot>,
+) -> ProviderUsageEvidence {
+    if let Some(value) = value {
+        let counts = token_usage(value, std::convert::identity);
+        if counts != Default::default() || value.total_tokens.is_some() {
+            return ProviderUsageEvidence::Confirmed {
+                counts,
+                total_tokens: value.total_tokens,
+            };
+        }
+    }
+    ProviderUsageEvidence::Unavailable
 }
 
 fn context_management_telemetry(
@@ -2566,7 +2633,8 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         let cache = bamboo_compression::counter::token_count_cache_stats();
         observation.token_cache_snapshot(cache.hits, cache.misses, cache.entries);
     }
-    let call_id = uuid::Uuid::new_v4().to_string();
+    let call_uuid = uuid::Uuid::new_v4();
+    let call_id = call_uuid.to_string();
     observation.model_call_id(&call_id);
     let trace_ids = observation.trace_ids();
     let mut usage_guard = ModelUsageGuard {
@@ -2576,7 +2644,19 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             .ok(),
         metrics: config.metrics_collector.as_ref(),
         metrics_session_id: session_id,
-        call_id: &call_id,
+        call_id: call_uuid,
+        root_receipt: config
+            .persistence
+            .as_deref()
+            .filter(|persistence| {
+                persistence.records_root_model_call_usage()
+                    && !crate::ticket_runtime::is_managed_work_root(session)
+            })
+            .map(|persistence| RootModelUsageWriter {
+                persistence,
+                provider_id: provider_name.or(provider_type),
+                model_id: model,
+            }),
         session_birth: session.created_at,
         root_session_id: bamboo_infrastructure::telemetry::session_reference(
             &session.root_session_id,
@@ -2747,7 +2827,9 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     let stream = match stream {
         Ok(stream) => stop_repeated_reasoning(stream, completion.clone()),
         Err(error) => {
-            let _ = usage_guard.finish(usage_status(&error), None);
+            // Bootstrap did not return an accepted stream. Notify the
+            // existing dispatch observer without committing a provider receipt.
+            let _ = usage_guard.publish(usage_status(&error), None);
             observation.finish(crate::runtime::runner::telemetry_error_outcome(&error));
             return Err(error);
         }
@@ -2893,10 +2975,12 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                     AgentError::Cancelled => completion.pending_messages_usage().map(Into::into),
                     _ => None,
                 });
+            let _ = usage_guard
+                .finish(usage_status(&failure.error), usage, &completion)
+                .await?;
             if let Some(reported) = reported_token_usage(usage) {
                 observation.model_usage(&reported);
             }
-            let _ = usage_guard.finish(usage_status(&failure.error), usage);
             if update.as_ref().is_some_and(StreamInterruption::committed) {
                 observation.finish(crate::runtime::runner::telemetry_error_outcome(
                     &failure.error,
@@ -2957,9 +3041,6 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         }
     };
 
-    if let Some(usage) = stream_output.provider_usage {
-        observation.model_usage(&token_usage(usage));
-    }
     let finish_reason = completion.finish_reason();
     let incomplete_recovery = recovery.is_some() && !completion.has_recovery_completion();
     let (status, outcome) =
@@ -2974,7 +3055,12 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                 bamboo_infrastructure::telemetry::Outcome::Success,
             )
         };
-    let model_call = usage_guard.finish(status, stream_output.provider_usage);
+    let model_call = usage_guard
+        .finish(status, stream_output.provider_usage, &completion)
+        .await?;
+    if let Some(usage) = reported_token_usage(stream_output.provider_usage) {
+        observation.model_usage(&usage);
+    }
     observation.finish(outcome);
 
     let response_rejected = finish_reason == REASONING_REPETITION_FINISH_REASON

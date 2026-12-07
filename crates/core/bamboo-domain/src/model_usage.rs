@@ -42,3 +42,39 @@ pub struct ModelCallUsage {
     pub span_id: Option<String>,
     pub usage: Option<ModelTokenUsage>,
 }
+
+/// Exact provider evidence. A provider-reported zero is confirmed usage.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProviderUsageEvidence {
+    Confirmed {
+        #[serde(flatten)]
+        counts: ModelTokenUsage,
+        total_tokens: Option<u64>,
+    },
+    Unavailable,
+}
+
+/// Terminal evidence for an accepted provider stream. Transport retries within
+/// one dispatch share the same call ID, which is also the usage event ID.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderModelCallUsage {
+    pub call_id: uuid::Uuid,
+    pub provider_id: Option<String>,
+    pub model_id: Option<String>,
+    pub status: ModelCallStatus,
+    pub usage: ProviderUsageEvidence,
+}
+
+/// A persisted Root receipt. For a native Root, the Actor and Root Session
+/// share the same ID. The writer supplies the run and activation identity.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RootModelCallUsageReceipt {
+    pub schema_version: u8,
+    pub root_session_id: String,
+    pub session_created_at: chrono::DateTime<chrono::Utc>,
+    pub run_id: String,
+    pub activation_attempt: u64,
+    #[serde(flatten)]
+    pub call: ProviderModelCallUsage,
+}

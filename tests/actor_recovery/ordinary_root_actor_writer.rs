@@ -8,8 +8,9 @@ mod root_probe_evidence;
 use actix_web::{web, App, HttpResponse, HttpServer};
 use bamboo_agent_core::{storage::Storage, AgentEvent};
 use bamboo_domain::{
-    ActorActivationStatus, ActorDirectoryEntry, ActorDirectoryError, ActorDirectoryPort, Role,
-    Session, SessionActivationPolicy, SessionInboxLimits, SessionInboxPort, SessionMessageEnvelope,
+    ActorActivationStatus, ActorDirectoryEntry, ActorDirectoryError, ActorDirectoryPort,
+    ModelCallStatus, Role, RootModelCallUsageReceipt, Session, SessionActivationPolicy,
+    SessionInboxLimits, SessionInboxPort, SessionMessageEnvelope,
 };
 use bamboo_storage::{FileSessionInbox, SessionStoreV2};
 use chrono::Utc;
@@ -1235,6 +1236,29 @@ impl Fixture {
         self.store.load_session(&self.root).await.unwrap().unwrap()
     }
 
+    async fn model_usage_receipts(&self) -> Vec<RootModelCallUsageReceipt> {
+        let directory = self.data.join("sessions").join(&self.root);
+        let mut receipts = Vec::new();
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let filename = entry.unwrap().file_name();
+            if let Some(id) = filename
+                .to_str()
+                .and_then(|name| name.strip_prefix("root-model-call-usage-"))
+                .and_then(|name| name.strip_suffix(".json"))
+            {
+                let call_id = uuid::Uuid::parse_str(id).unwrap();
+                receipts.push(
+                    self.store
+                        .load_root_model_call_usage(&self.root, call_id)
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                );
+            }
+        }
+        receipts
+    }
+
     fn account_terminal_history(&self) -> Vec<Value> {
         bamboo_engine::events::journal::read_since(&self.data.join("events"), 0)
             .unwrap()
@@ -1534,6 +1558,11 @@ async fn surviving_root_writer_rejects_old_output_after_real_host_lease_reclaim(
         b_account_frames[1]["event"]["type"],
         "session_history_committed"
     );
+    let b_usage = fixture.model_usage_receipts().await;
+    assert_eq!(b_usage.len(), 1, "only B has completed a provider call");
+    assert_eq!(b_usage[0].run_id, b.run_id);
+    assert_eq!(b_usage[0].activation_attempt, b.attempt);
+    assert_eq!(b_usage[0].call.status, ModelCallStatus::Success);
     // Queue the held answer and DONE before A can resume and close its stream.
     // The flag proves mock SSE enqueue, not that A consumed or published text.
     fixture.probe.release_a.send_replace(true);
@@ -1574,8 +1603,12 @@ async fn surviving_root_writer_rejects_old_output_after_real_host_lease_reclaim(
             };
             let rejected_save = log.lines().any(|line| {
                 let line = line.to_lowercase();
-                line.contains("failed to save session") && (line.contains("fence") || line.contains("actor"))
-                    && (line.contains("stale") || line.contains("expired"))
+                let stale_fence = (line.contains("fence") || line.contains("actor"))
+                    && (line.contains("stale") || line.contains("expired"));
+                let superseded_outcome = line.contains(
+                    "session authority conflict: host outcome conflicts with committed activation"
+                );
+                line.contains("failed to save session") && (stale_fence || superseded_outcome)
             });
             // A guarded runtime event may fence and cancel A before the queued
             // answer becomes a live token. Both paths must reject its final save.
@@ -1652,6 +1685,11 @@ async fn surviving_root_writer_rejects_old_output_after_real_host_lease_reclaim(
         fixture.account_terminal_history(),
         b_account_frames,
         "stale A cannot append any durable terminal/history result"
+    );
+    assert_eq!(
+        fixture.model_usage_receipts().await,
+        b_usage,
+        "stale A cannot append or replace provider usage"
     );
     assert!(
         !account_events.iter().any(|frame| {
