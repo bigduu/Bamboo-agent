@@ -1,21 +1,33 @@
 mod non_stream;
+mod selected;
 mod shared;
 mod stream;
 
+use std::num::NonZeroU32;
+
 use actix_web::{http::StatusCode, web, FromRequest, HttpRequest, HttpResponse};
 
-use crate::{app_state::AppState, error::AppError};
+use crate::{
+    app_state::AppState,
+    error::AppError,
+    handlers::llm_compat::{activation, selected_output::MODEL},
+};
 use bamboo_llm::api::models::StreamOptions;
-use bamboo_llm::providers::anthropic::api_types::AnthropicMessagesRequest;
+use bamboo_llm::providers::anthropic::api_types::{
+    AnthropicMessage, AnthropicMessagesRequest, AnthropicTool,
+};
 
 use super::conversion::convert_messages_request;
 use super::errors::{anthropic_error_response, AnthropicError};
 use super::resolution::resolve_model;
 
-/// Select the original ordinary JSON extractor or the explicit extension's
-/// strict four-field schema. Shared activation never receives a vendor DTO.
+pub(crate) use selected::selected_access_errors;
+
+/// Keep selected requests on the exact Native run and ordinary requests on
+/// the original Messages extractor and provider path.
 pub enum MessagesHttpRequest {
     Activation(ReceiptActivationBody),
+    Completion(CompletionActivationBody),
     Forward(AnthropicMessagesRequest),
 }
 
@@ -23,18 +35,44 @@ pub enum MessagesHttpRequest {
 #[serde(deny_unknown_fields)]
 pub struct ReceiptActivationBody {
     model: String,
-    messages: Vec<bamboo_llm::providers::anthropic::api_types::AnthropicMessage>,
+    messages: Vec<AnthropicMessage>,
     #[serde(default)]
     stream: bool,
     #[serde(default)]
-    tools: Vec<bamboo_llm::providers::anthropic::api_types::AnthropicTool>,
+    tools: Vec<AnthropicTool>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompletionActivationBody {
+    model: String,
+    messages: Vec<AnthropicMessage>,
+    // Required by the Messages request shape. The accepted Root owns its budget.
+    #[serde(rename = "max_tokens")]
+    _max_tokens: NonZeroU32,
+    #[serde(default)]
+    stream: bool,
+    #[serde(default)]
+    tools: Vec<AnthropicTool>,
 }
 
 impl FromRequest for MessagesHttpRequest {
     type Error = actix_web::Error;
     type Future = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Self, Self::Error>>>>;
     fn from_request(http: &HttpRequest, payload: &mut actix_web::dev::Payload) -> Self::Future {
-        if crate::handlers::llm_compat::activation::requested(http) {
+        if activation::completion_requested(http) {
+            let parsed = web::Json::<CompletionActivationBody>::from_request(http, payload);
+            Box::pin(async move {
+                let body = parsed.await.map_err(|error| {
+                    if error.as_response_error().status_code() != StatusCode::BAD_REQUEST {
+                        return error;
+                    }
+                    actix_web::error::InternalError::from_response(error, selected::invalid_body())
+                        .into()
+                })?;
+                Ok(Self::Completion(body.into_inner()))
+            })
+        } else if activation::requested(http) {
             let parsed = web::Json::<ReceiptActivationBody>::from_request(http, payload);
             Box::pin(async move {
                 let body = parsed.await.map_err(|error| {
@@ -42,7 +80,7 @@ impl FromRequest for MessagesHttpRequest {
                         return error;
                     }
                     actix_web::error::InternalError::from_response(error,
-                        crate::handlers::llm_compat::activation::error(StatusCode::BAD_REQUEST,
+                        activation::error(StatusCode::BAD_REQUEST,
                             "unsupported_bamboo_activation_body",
                             "Receipt activation allows only model=bamboo-agent, empty messages/tools and optional stream:false; null and other fields are rejected"))
                         .into()
@@ -63,16 +101,22 @@ pub async fn messages(
 ) -> Result<HttpResponse, AppError> {
     let request = match req {
         MessagesHttpRequest::Activation(body) => {
-            if body.model != "bamboo-agent"
+            if body.model != MODEL
                 || !body.messages.is_empty()
                 || body.stream
                 || !body.tools.is_empty()
             {
-                return Ok(crate::handlers::llm_compat::activation::error(StatusCode::BAD_REQUEST,
+                return Ok(activation::error(StatusCode::BAD_REQUEST,
                     "unsupported_bamboo_activation_body",
                     "Receipt activation requires model=bamboo-agent, empty messages/tools and optional stream:false"));
             }
-            return Ok(crate::handlers::llm_compat::activation::activate(app_state, http).await);
+            return Ok(activation::activate(app_state, http).await);
+        }
+        MessagesHttpRequest::Completion(body) => {
+            if body.model != MODEL || !body.messages.is_empty() || !body.tools.is_empty() {
+                return Ok(selected::invalid_body());
+            }
+            return Ok(selected::complete(app_state, http, body.stream).await);
         }
         MessagesHttpRequest::Forward(request) => request,
     };
