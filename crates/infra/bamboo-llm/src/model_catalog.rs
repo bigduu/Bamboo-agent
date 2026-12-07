@@ -7,8 +7,11 @@ use bamboo_domain::provider_catalog::{
     ModelCapabilities, ModelSource, ProviderCatalog, ProviderDescriptor, ProviderModelDescriptor,
 };
 use bamboo_domain::ProviderModelRef;
+use futures::{stream, StreamExt};
 
 use crate::provider_registry::ProviderRegistry;
+
+const BULK_MODEL_DISCOVERY_CONCURRENCY: usize = 4;
 
 /// Service that aggregates model metadata across all registered providers.
 pub struct ModelCatalogService {
@@ -136,25 +139,30 @@ impl ModelCatalogService {
     /// so callers can see partial results.
     pub async fn fetch_models_for_all_providers(&self) -> Vec<ProviderFetchResult> {
         let names = self.registry.provider_names();
-        let mut results = Vec::with_capacity(names.len());
+        let mut results = stream::iter(names.into_iter().enumerate())
+            .map(|(index, name)| async move {
+                let result = match self.list_models_for_provider(&name).await {
+                    Ok(models) => ProviderFetchResult {
+                        provider: name,
+                        models: Some(models),
+                        error: None,
+                    },
+                    Err(error) => ProviderFetchResult {
+                        provider: name,
+                        models: None,
+                        error: Some(error),
+                    },
+                };
+                (index, result)
+            })
+            .buffer_unordered(BULK_MODEL_DISCOVERY_CONCURRENCY)
+            .collect::<Vec<_>>()
+            .await;
 
-        for name in names {
-            let result = self.list_models_for_provider(&name).await;
-            results.push(match result {
-                Ok(models) => ProviderFetchResult {
-                    provider: name,
-                    models: Some(models),
-                    error: None,
-                },
-                Err(e) => ProviderFetchResult {
-                    provider: name,
-                    models: None,
-                    error: Some(e),
-                },
-            });
-        }
-
-        results
+        // Completed requests can free a slot immediately. Emit the results
+        // in the original provider order for callers of the bulk API.
+        results.sort_unstable_by_key(|(index, _)| *index);
+        results.into_iter().map(|(_, result)| result).collect()
     }
 }
 
@@ -191,6 +199,7 @@ mod tests {
 
     struct MockProvider {
         models: Vec<ProviderModelInfo>,
+        model_info_barrier: Option<Arc<tokio::sync::Barrier>>,
     }
 
     #[async_trait]
@@ -206,6 +215,9 @@ mod tests {
         }
 
         async fn list_model_info(&self) -> Result<Vec<ProviderModelInfo>> {
+            if let Some(barrier) = &self.model_info_barrier {
+                barrier.wait().await;
+            }
             Ok(self.models.clone())
         }
 
@@ -246,7 +258,10 @@ mod tests {
             );
             map.insert(
                 name.to_string(),
-                Arc::new(MockProvider { models }) as Arc<dyn LLMProvider>,
+                Arc::new(MockProvider {
+                    models,
+                    model_info_barrier: None,
+                }) as Arc<dyn LLMProvider>,
             );
         }
         let registry = Arc::new(ProviderRegistry::new(map, default.to_string()));
@@ -395,6 +410,7 @@ mod tests {
             "openai".to_string(),
             Arc::new(MockProvider {
                 models: vec![ProviderModelInfo::from_id("gpt-4o")],
+                model_info_barrier: None,
             }) as Arc<dyn LLMProvider>,
         );
         map.insert(
@@ -493,12 +509,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fetch_all_overlaps_provider_lookups_and_preserves_order() {
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let providers = ["first", "second"]
+            .into_iter()
+            .map(|name| {
+                let provider = MockProvider {
+                    models: vec![ProviderModelInfo::from_id(name)],
+                    model_info_barrier: Some(barrier.clone()),
+                };
+                (name.to_owned(), Arc::new(provider) as Arc<dyn LLMProvider>)
+            })
+            .collect();
+        let registry = Arc::new(ProviderRegistry::new(providers, "first".into()));
+        let order = registry.provider_names();
+        let service = ModelCatalogService::new(registry);
+
+        let results = tokio::time::timeout(
+            Duration::from_secs(2),
+            service.fetch_models_for_all_providers(),
+        )
+        .await
+        .expect("both provider requests must reach the barrier");
+
+        assert_eq!(
+            results
+                .iter()
+                .map(|result| &result.provider)
+                .collect::<Vec<_>>(),
+            order.iter().collect::<Vec<_>>(),
+        );
+        for result in results {
+            assert!(result.error.is_none());
+            assert_eq!(
+                result.models.unwrap()[0].reference.provider,
+                result.provider
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn fetch_all_preserves_individual_failures() {
         let mut map = HashMap::new();
         map.insert(
             "openai".to_string(),
             Arc::new(MockProvider {
                 models: vec![ProviderModelInfo::from_id("gpt-4o")],
+                model_info_barrier: None,
             }) as Arc<dyn LLMProvider>,
         );
         map.insert(
