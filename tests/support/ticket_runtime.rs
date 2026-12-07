@@ -115,19 +115,33 @@ pub async fn dispatch_with_settings_retry(
     base: &str,
     request: &Value,
 ) -> Value {
+    let (status, body) = dispatch_response_with_settings_retry(client, base, request).await;
+    assert!(
+        status.is_success(),
+        "POST /tickets/dispatch for {}: {status} {body}",
+        request["operation_id"]
+    );
+    serde_json::from_str(&body).unwrap()
+}
+
+pub async fn dispatch_response_with_settings_retry(
+    client: &reqwest::Client,
+    base: &str,
+    request: &Value,
+) -> (reqwest::StatusCode, String) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         let (status, body) = post_response(client, base, "/tickets/dispatch", request).await;
-        if status.is_success() {
-            return serde_json::from_str(&body).unwrap();
-        }
         let settings_locked = status == reqwest::StatusCode::LOCKED
             && serde_json::from_str::<Value>(&body).is_ok_and(|response| {
                 response["error"]["message"]
                     == "resource_blocked: Retry the dispatch after Work settings finish updating."
             });
+        if !settings_locked {
+            return (status, body);
+        }
         assert!(
-            settings_locked && tokio::time::Instant::now() < deadline,
+            tokio::time::Instant::now() < deadline,
             "POST /tickets/dispatch for {}: {status} {body}",
             request["operation_id"]
         );
