@@ -1,6 +1,6 @@
 //! Real five Native Workers; controlled routing evidence, not model semantics.
 use crate::fixture;
-use crate::fixture::{command, get, post, Fixture};
+use crate::fixture::{command, dispatch_with_settings_retry, get, post, Fixture};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, sync::atomic::Ordering, time::Duration};
 
@@ -147,13 +147,8 @@ async fn five_native_questions_release_workers_survive_restart_and_answer_e_b_d_
         .collect();
     let ids: Vec<_> = works.values().cloned().collect();
     let starts:Vec<_> = works.iter().map(|(letter,id)|json!({"op":"start","work_id":id,"temp_id":format!("assignment-{letter}"),"workspace":null})).collect();
-    let dispatched = post(
-        &f.client,
-        &f.base,
-        "/tickets/dispatch",
-        &command(&f.client, &f.base, "start-five", json!(starts)).await,
-    )
-    .await;
+    let start_request = command(&f.client, &f.base, "start-five", json!(starts)).await;
+    let dispatched = dispatch_with_settings_retry(&f.client, &f.base, &start_request).await;
     assert_eq!(dispatched["errors"], json!([]), "{dispatched}");
     let pending = await_views(&f, &ids, |v, completed| {
         v["data"]
@@ -253,7 +248,7 @@ async fn five_native_questions_release_workers_survive_restart_and_answer_e_b_d_
             json!([{"op":"start","work_id":works[letter],"temp_id":"fresh","workspace":null}]),
         )
         .await;
-        let resumed = post(&f.client, &f.base, "/tickets/dispatch", &fresh).await;
+        let resumed = dispatch_with_settings_retry(&f.client, &f.base, &fresh).await;
         assert_eq!(resumed["errors"], json!([]), "{resumed}");
         let result = await_views(&f, &[works[letter].clone()], |v, _| {
             v["data"][0]["ticket"]["state"] == "submitted"
