@@ -7685,6 +7685,7 @@ mod live_reload_tests {
                 reconnect: ReconnectConfig::default(),
                 allowed_tools: vec![],
                 denied_tools: vec![],
+                task_tools: Vec::new(),
             }],
         }
     }
@@ -7758,6 +7759,7 @@ for line in sys.stdin:
                 },
                 allowed_tools: vec![],
                 denied_tools: vec![],
+                task_tools: Vec::new(),
             }],
         }
     }
@@ -7892,6 +7894,7 @@ for line in sys.stdin:
                 reconnect: ReconnectConfig::default(),
                 allowed_tools: vec![],
                 denied_tools: vec![],
+                task_tools: Vec::new(),
             }],
         };
         let mut http_candidate = http_current.clone();
@@ -7999,6 +8002,7 @@ for line in sys.stdin:
                 reconnect: ReconnectConfig::default(),
                 allowed_tools: vec![],
                 denied_tools: vec![],
+                task_tools: Vec::new(),
             }],
         };
         let mut delete_all_headers = current_http.clone();
@@ -9737,6 +9741,7 @@ for line in sys.stdin:
                 },
                 allowed_tools: vec![],
                 denied_tools: vec![],
+                task_tools: Vec::new(),
             }],
         };
         let second = {
@@ -10211,6 +10216,7 @@ for line in sys.stdin:
                 reconnect: ReconnectConfig::default(),
                 allowed_tools: vec![],
                 denied_tools: vec![],
+                task_tools: Vec::new(),
             }],
         };
         let error = state
@@ -12506,6 +12512,7 @@ for line in sys.stdin:
                         reconnect: ReconnectConfig::default(),
                         allowed_tools: vec![],
                         denied_tools: vec![],
+                        task_tools: Vec::new(),
                     },
                     McpServerConfig {
                         id: "switch-header".to_string(),
@@ -12528,6 +12535,7 @@ for line in sys.stdin:
                         reconnect: ReconnectConfig::default(),
                         allowed_tools: vec![],
                         denied_tools: vec![],
+                        task_tools: Vec::new(),
                     },
                 ],
             }
@@ -12612,6 +12620,7 @@ for line in sys.stdin:
             reconnect: ReconnectConfig::default(),
             allowed_tools: vec![],
             denied_tools: vec![],
+            task_tools: Vec::new(),
         };
         let initial = McpConfig {
             version: 1,

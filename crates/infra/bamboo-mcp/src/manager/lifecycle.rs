@@ -381,8 +381,12 @@ impl McpServerManager {
             .check_circuit(&server_id, &tool_name)
             .await?;
         let _permit = runtime.runtime.qos.acquire_permit().await?;
-        let timeout = runtime.runtime.config.request_timeout_ms;
-        let result = admitted.client().call_tool(&tool_name, args, timeout).await;
+        let config = &runtime.runtime.config;
+        let allow_tasks = config.task_tools.contains(&tool_name);
+        let result = admitted
+            .client()
+            .call_tool_with_task_support(&tool_name, args, config.request_timeout_ms, allow_tasks)
+            .await;
 
         let result = match result {
             Ok(result) if result.is_error => {

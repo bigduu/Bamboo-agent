@@ -2642,6 +2642,7 @@ mod tests {
             reconnect: Default::default(),
             allowed_tools: vec![],
             denied_tools: vec![],
+            task_tools: Vec::new(),
         });
         config
     }

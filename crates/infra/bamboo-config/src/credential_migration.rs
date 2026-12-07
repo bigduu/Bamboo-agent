@@ -18291,6 +18291,7 @@ mod tests {
                 reconnect: Default::default(),
                 allowed_tools: vec!["read".to_string()],
                 denied_tools: vec!["delete".to_string()],
+                task_tools: Vec::new(),
             });
         let intents = BTreeSet::from([reference.clone()]);
 
@@ -22476,6 +22477,7 @@ mod tests {
                 reconnect: Default::default(),
                 allowed_tools: Vec::new(),
                 denied_tools: Vec::new(),
+                task_tools: Vec::new(),
             });
         current.save_to_dir(dir.path().to_path_buf()).unwrap();
 
