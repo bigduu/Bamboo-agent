@@ -449,7 +449,8 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // guest roster permissions in the existing default Server server-other owner.
 // #3768 runs source pressure and watcher recovery in the default Skills
 // packages-1 owner. Its existing test-utils gate and additive cases are unchanged.
-const FEATURE_SOURCE_SHA256 = "3d6c0f8a53512ede4048610ac4e7e07d136c4721f3888c7267bc4a9a08dfe1c9";
+// #3770 waits for mode watcher readiness in the default Skills ledger test.
+const FEATURE_SOURCE_SHA256 = "e7895ebbabf5f39191af783b57599c4b5317a7a4c3d45b0c5975e27a4b378278";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

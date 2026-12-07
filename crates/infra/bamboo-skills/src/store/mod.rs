@@ -3024,18 +3024,6 @@ impl SkillStore {
     }
 
     #[cfg(test)]
-    pub(crate) async fn selected_mode_budget(
-        &self,
-        mode: &str,
-    ) -> Arc<crate::progressive::read::SelectedBudget> {
-        self.skill_store_for_mode(Some(mode))
-            .await
-            .unwrap()
-            .unwrap()
-            .selected_budget()
-    }
-
-    #[cfg(test)]
     pub(crate) fn new_with_selected_limits(
         config: SkillStoreConfig,
         limits: crate::progressive::read::SelectedLimits,
