@@ -248,6 +248,15 @@
       "type": "usize"
     },
     {
+      "aliases": [],
+      "default": true,
+      "example": false,
+      "key": "memory.project_dream_on_start",
+      "meaning": "Include the assigned Project's Dream in model requests when its source generation is current.",
+      "section": "memory",
+      "type": "bool"
+    },
+    {
       "aliases": [
         "memory.memory_project_first_dream"
       ],
@@ -610,7 +619,7 @@
     },
     {
       "coverage": "typed_fields",
-      "documented_entries": 25,
+      "documented_entries": 26,
       "root": "memory",
       "section": "memory"
     },
