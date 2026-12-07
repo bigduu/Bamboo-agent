@@ -371,13 +371,57 @@ async fn wait(data: &Path, id: &str, predicate: impl Fn(&Session) -> bool) -> Se
         ),
     }
 }
-async fn post(client: &reqwest::Client, url: String, value: Value) {
-    let response = client.post(url).json(&value).send().await.unwrap();
+async fn post(client: &reqwest::Client, case: Case, url: String, value: Value) {
+    let response = client
+        .post(url.as_str())
+        .json(&value)
+        .send()
+        .await
+        .unwrap_or_else(|error| {
+            panic!("{case:?} POST {url} failed before an HTTP response ({error})")
+        });
+    let status = response.status();
     assert!(
-        response.status().is_success(),
-        "{}",
-        response.text().await.unwrap()
+        status.is_success(),
+        "{case:?} POST {url} returned {status} with body {:?}",
+        response
+            .text()
+            .await
+            .unwrap_or_else(|error| format!("<response body could not be read ({error})>"))
     );
+}
+
+#[actix_web::test]
+async fn supervisor_fixture_post_reports_case_route_and_status_for_empty_body() {
+    const ROUTE: &str = "/api/v1/sessions/fixture-supervisor/guidance";
+    let server = HttpServer::new(|| {
+        App::new().route(
+            ROUTE,
+            web::post().to(|| async { HttpResponse::ServiceUnavailable().finish() }),
+        )
+    })
+    .workers(1)
+    .bind(("127.0.0.1", 0))
+    .unwrap();
+    let url = format!("http://{}{ROUTE}", server.addrs()[0]);
+    let server = server.run();
+    let handle = server.handle();
+    actix_web::rt::spawn(server);
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let expected = format!("Question POST {url} returned 503 Service Unavailable with body \"\"");
+    let result =
+        tokio::spawn(async move { post(&client, Case::Question, url, json!({})).await }).await;
+    handle.stop(false).await;
+    let message = result
+        .expect_err("empty HTTP 503 must fail the fixture")
+        .into_panic()
+        .downcast::<String>()
+        .unwrap();
+    assert_eq!(*message, expected);
 }
 
 #[test]
@@ -500,7 +544,7 @@ async fn fixture(case: Case, ultra: bool) {
         "Host startup timed out: {}",
         std::fs::read_to_string(data.join("host.log")).unwrap()
     );
-    post(&client,format!("{base}/chat"),json!({"session_id":WORK,"message":ORIGINAL,"provider":"openai","model":"wait-work",
+    post(&client,case,format!("{base}/chat"),json!({"session_id":WORK,"message":ORIGINAL,"provider":"openai","model":"wait-work",
         "model_ref":{"provider":"openai","model":"wait-work"},"thinking_mode":"standard","permission_mode":"auto","workspace_path":work_workspace,"project_id":work_project.id})).await;
     let original = wait(&data, WORK, |session| {
         session.last_run_status().as_deref() == Some("completed")
@@ -509,7 +553,13 @@ async fn fixture(case: Case, ultra: bool) {
             })
     })
     .await;
-    post(&client, format!("{base}/supervisor/default"), json!({})).await;
+    post(
+        &client,
+        case,
+        format!("{base}/supervisor/default"),
+        json!({}),
+    )
+    .await;
     // Bootstrap creates an existing, unassigned Supervisor. Bind its fixture
     // context through the same CAS endpoint as the UI, never by rewriting chat.
     let detail = client
@@ -543,11 +593,11 @@ async fn fixture(case: Case, ultra: bool) {
         let session = &detail["session"];
         let epoch = session["root_mode_transition_epoch"].as_u64().unwrap();
         let operation = format!("{epoch}:{}", uuid::Uuid::new_v4());
-        post(&client,format!("{base}/sessions/{SUPERVISOR}/root-mode-operations/{operation}"),json!({
+        post(&client,case,format!("{base}/sessions/{SUPERVISOR}/root-mode-operations/{operation}"),json!({
             "birth_token":session["root_mode_birth_token"],"expected_epoch":epoch,"thinking_mode":"ultra"
         })).await;
     }
-    post(&client,format!("{base}/chat"),json!({"session_id":SUPERVISOR,"message":SUPERVISOR_PROMPT,
+    post(&client,case,format!("{base}/chat"),json!({"session_id":SUPERVISOR,"message":SUPERVISOR_PROMPT,
         "provider":"openai","model":"wait-supervisor","model_ref":{"provider":"openai","model":"wait-supervisor"},
         "permission_mode":"default","workspace_path":workspace,"project_id":project.id})).await;
     assert_eq!(
@@ -640,6 +690,7 @@ async fn fixture(case: Case, ultra: bool) {
     }
     post(
         &client,
+        case,
         format!("{base}/sessions/{SUPERVISOR}/guidance"),
         json!({"id":"2451-steering","text":STEER,"mode":"after_round"}),
     )
@@ -658,6 +709,7 @@ async fn fixture(case: Case, ultra: bool) {
     let steered_calls = probe.root_calls.load(Ordering::SeqCst);
     post(
         &client,
+        case,
         format!("{base}/sessions/{SUPERVISOR}/guidance"),
         json!({"id":"2451-steering","text":STEER,"mode":"after_round"}),
     )
@@ -703,6 +755,7 @@ async fn fixture(case: Case, ultra: bool) {
         );
         post(
             &client,
+            case,
             format!("{base}/sessions/{SUPERVISOR}/guidance"),
             json!({"id":"2451-decision","text":DECISION,"mode":"after_round"}),
         )
