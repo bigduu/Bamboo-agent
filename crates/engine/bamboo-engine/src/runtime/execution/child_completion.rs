@@ -7,7 +7,7 @@
 
 use async_trait::async_trait;
 use bamboo_agent_core::{Message, Role, Session, SessionKind};
-use bamboo_domain::{ChildContextBinding, MessagePhase};
+use bamboo_domain::{ChildContextBinding, MessagePhase, WaitingForChildrenState};
 use bamboo_storage::local_chat::DELEGATION_LINEAGE_ORIGIN;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -19,6 +19,8 @@ const TERMINAL_SOURCE_KEY: &str = "runtime.child_completion_source_v1";
 const MAX_PENDING_TERMINAL_SOURCE_BYTES: usize = 8192;
 pub(crate) const CHILD_WAIT_WATCHDOG_SUBSYSTEM: &str = "child_wait_watchdog";
 pub(crate) const CHILD_STOP_UNCONFIRMED_INSTRUCTION: &str = "child_stop_unconfirmed";
+pub(crate) const RECONCILED_CHILD_FAILURE_ERROR: &str =
+    "The Child's activation lease expired without a confirmed Host completion. The Host may have restarted. Verify the outcome before retrying.";
 
 pub const LOCAL_CHAT_DELEGATION_ROLE: &str = "local-chat-text";
 
@@ -30,8 +32,8 @@ pub fn is_local_chat_delegation_parent(session: &Session) -> bool {
             .is_some_and(|origin| origin == DELEGATION_LINEAGE_ORIGIN)
 }
 
-/// A seal stored by the final runtime writer in the existing Session commit.
-/// It is not a second outcome store: later input/output makes it unavailable.
+/// A committed terminal snapshot, or an error-only observation of a repaired
+/// Child run for an exact parent wait.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChildCompletionSource {
@@ -47,6 +49,15 @@ pub struct ChildCompletionSource {
     pub error_sha256: Option<String>,
     pub last_assistant: Option<ChildCompletionMessageSource>,
     pub result_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reconciled_failure: Option<ReconciledChildFailure>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReconciledChildFailure {
+    failed_at: DateTime<Utc>,
+    wait_authority_sha256: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,38 +141,23 @@ impl ChildCompletionSource {
             {
                 return None;
             }
-            // Malformed binding is not the same as a valid legacy absence.
-            let binding = ChildContextBinding::from_session(session).ok()?;
+            let mut source = Self::capture(
+                session,
+                activation_run_id,
+                status,
+                session.last_run_error().as_deref(),
+            )?;
             let assistant = last_assistant(session);
-            let result_message_id = assistant
+            source.result_message_id = assistant
                 .filter(|(index, message)| {
                     !prior_message_ids.contains(&message.id)
                         && current_final(session, *index, message)
                 })
                 .map(|(_, message)| message.id.clone());
-            Some(Self {
-                activation_run_id: activation_run_id.to_string(),
-                child_session_id: session.id.clone(),
-                child_created_at: session.created_at,
-                parent_session_id: session.parent_session_id.clone()?,
-                assignment_sha256: binding.map(|b| b.assignment_sha256),
-                project_id: source_project(session)?,
-                runtime_run_id: crate::runtime::runner::state_bridge::read_runtime_state(session)
-                    .map(|state| state.run_id),
-                input_sha256: digest(
-                    session
-                        .messages
-                        .iter()
-                        .filter(|m| m.role == Role::User)
-                        .collect::<Vec<_>>(),
-                )?,
-                status,
-                error_sha256: session.last_run_error().map(digest).transpose_option()?,
-                last_assistant: assistant
-                    .map(|(_, m)| message_source(m))
-                    .transpose_option()?,
-                result_message_id,
-            })
+            source.last_assistant = assistant
+                .map(|(_, message)| message_source(message))
+                .transpose_option()?;
+            Some(source)
         })();
         if let Some(source) = source
             .and_then(|s| serde_json::to_string(&s).ok())
@@ -171,6 +167,70 @@ impl ChildCompletionSource {
                 .metadata
                 .insert(TERMINAL_SOURCE_KEY.to_string(), source);
         }
+    }
+
+    fn capture(
+        session: &Session,
+        activation_run_id: &str,
+        status: String,
+        error: Option<&str>,
+    ) -> Option<Self> {
+        let binding = ChildContextBinding::from_session(session).ok()?;
+        Some(Self {
+            activation_run_id: activation_run_id.into(),
+            child_session_id: session.id.clone(),
+            child_created_at: session.created_at,
+            parent_session_id: session.parent_session_id.clone()?,
+            assignment_sha256: binding.map(|binding| binding.assignment_sha256),
+            project_id: source_project(session)?,
+            runtime_run_id: crate::runtime::runner::state_bridge::read_runtime_state(session)
+                .map(|state| state.run_id),
+            input_sha256: digest(
+                session
+                    .messages
+                    .iter()
+                    .filter(|message| message.role == Role::User)
+                    .collect::<Vec<_>>(),
+            )?,
+            status,
+            error_sha256: error.map(digest).transpose_option()?,
+            last_assistant: None,
+            result_message_id: None,
+            reconciled_failure: None,
+        })
+    }
+
+    /// Construct an error-only source after Storage confirms the failed Actor.
+    /// The original transcript remains unsealed.
+    pub(crate) fn for_reconciled_failure(
+        child: &Session,
+        parent: &Session,
+        wait: &WaitingForChildrenState,
+        failed_at: DateTime<Utc>,
+    ) -> Option<Self> {
+        let mut source = Self::capture(
+            child,
+            child.host_run_id()?,
+            "error".into(),
+            Some(RECONCILED_CHILD_FAILURE_ERROR),
+        )?;
+        source.reconciled_failure = Some(ReconciledChildFailure {
+            failed_at,
+            wait_authority_sha256: digest((
+                parent.created_at,
+                parent.conversation_reset_sha256().ok()?,
+                wait.registered_at,
+                child.child_launch_generation(),
+                child.metadata.get("runtime.reconciled_activation_fence")?,
+            ))?,
+        });
+        Some(source)
+    }
+
+    pub(crate) fn reconciled_failure_at(&self) -> Option<DateTime<Utc>> {
+        self.reconciled_failure
+            .as_ref()
+            .map(|failure| failure.failed_at)
     }
 
     /// This only observes a successful caller-owned canonical save, or a later
@@ -289,7 +349,8 @@ impl ChildCompletionSource {
         let Some(binding) = ChildContextBinding::from_session(session).ok() else {
             return false;
         };
-        session.kind == SessionKind::Child
+        self.reconciled_failure.is_none()
+            && session.kind == SessionKind::Child
             && session.host_run_matches_launch()
             && session
                 .host_run_id()

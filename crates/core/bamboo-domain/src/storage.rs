@@ -1370,6 +1370,16 @@ pub trait Storage: Send + Sync {
         Ok(None)
     }
 
+    /// Confirm that this exact repaired Child run lost its Actor lease before
+    /// a Host completion was committed. The time describes logical failure,
+    /// not proof that a Worker stopped or that its work had no side effects.
+    async fn confirmed_reconciled_child_failure(
+        &self,
+        _expected: &Session,
+    ) -> std::io::Result<Option<chrono::DateTime<chrono::Utc>>> {
+        Ok(None)
+    }
+
     /// Append one analysis record — a single JSON line — to the session's
     /// dedicated, append-only token-usage log, stored alongside the session's
     /// other files in its per-session directory.
