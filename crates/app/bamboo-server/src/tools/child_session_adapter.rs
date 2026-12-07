@@ -1192,6 +1192,83 @@ impl ChildSessionAdapter {
             })?;
         Ok(count)
     }
+
+    async fn send_child_peer_message(
+        &self,
+        source_session_id: &str,
+        target_session_id: &str,
+        message: &str,
+        idempotency_key: Option<&str>,
+        gate: Option<&bamboo_domain::AdmissionGate>,
+        background_chat: bool,
+    ) -> Result<(ChildSessionMessageDelivery, bool), ChildSessionError> {
+        let child = self
+            .load_child_for_parent(source_session_id, target_session_id)
+            .await?;
+        self.validate_child_model(&child).await?;
+        let messenger = self.session_messenger.as_ref().ok_or_else(|| {
+            ChildSessionError::Execution(
+                "logical SessionMessenger is not configured for this runtime".to_string(),
+            )
+        })?;
+        let id = idempotency_key.map_or_else(bamboo_domain::SessionMessageId::new, |key| {
+            bamboo_domain::SessionMessageId::stable(
+                "subagent_send_message",
+                &serde_json::json!({
+                    "source_session_id": source_session_id,
+                    "target_session_id": target_session_id,
+                    "tool_call_id": key,
+                }),
+            )
+        });
+        let envelope = bamboo_domain::SessionMessageEnvelope {
+            id,
+            source: bamboo_domain::SessionMessageSource::Session {
+                session_id: source_session_id.to_string(),
+            },
+            target_session_id: target_session_id.to_string(),
+            kind: bamboo_domain::SessionMessageKind::PeerMessage,
+            body: bamboo_domain::SessionMessageBody::Content(
+                bamboo_domain::SessionMessageContent::text(message),
+            ),
+            created_at: chrono::Utc::now(),
+            thread_id: None,
+            in_reply_to: None,
+            attempt: None,
+            correlation_id: None,
+        };
+        let (delivery, replayed_legacy_delivery) = if background_chat {
+            let (admission, replayed_legacy_delivery) = messenger
+                .admit_background_child_chat(envelope, gate)
+                .await
+                .map_err(|error| ChildSessionError::Execution(error.to_string()))?;
+            (
+                messenger.activate_prepared(&admission).await,
+                replayed_legacy_delivery,
+            )
+        } else {
+            (messenger.send_with_gate(envelope, gate).await, false)
+        };
+        let delivery = match delivery {
+            Ok(receipt) => ChildSessionMessageDelivery::Activated(receipt),
+            Err(bamboo_engine::SessionMessengerError::Activation {
+                receipt, source, ..
+            }) => ChildSessionMessageDelivery::ActivationPending {
+                delivery: receipt,
+                error: source.to_string(),
+            },
+            Err(bamboo_engine::SessionMessengerError::ActivationEligibility {
+                receipt,
+                source,
+                ..
+            }) => ChildSessionMessageDelivery::ActivationAuthorizationPending {
+                delivery: receipt,
+                error: source.to_string(),
+            },
+            Err(error) => return Err(ChildSessionError::Execution(error.to_string())),
+        };
+        Ok((delivery, replayed_legacy_delivery))
+    }
 }
 
 fn map_index_entry_to_child_entry(entry: &SessionIndexEntry) -> ChildSessionEntry {
@@ -2169,69 +2246,36 @@ impl ChildSessionPort for ChildSessionAdapter {
         message: &str,
         idempotency_key: Option<&str>,
         gate: Option<&bamboo_domain::AdmissionGate>,
-    ) -> Result<
-        bamboo_engine::session_app::child_session::ChildSessionMessageDelivery,
-        ChildSessionError,
-    > {
-        let child = self
-            .load_child_for_parent(source_session_id, target_session_id)
-            .await?;
-        self.validate_child_model(&child).await?;
-        let messenger = self.session_messenger.as_ref().ok_or_else(|| {
-            ChildSessionError::Execution(
-                "logical SessionMessenger is not configured for this runtime".to_string(),
-            )
-        })?;
-        let id = idempotency_key.map_or_else(bamboo_domain::SessionMessageId::new, |key| {
-            bamboo_domain::SessionMessageId::stable(
-                "subagent_send_message",
-                &serde_json::json!({
-                    "source_session_id": source_session_id,
-                    "target_session_id": target_session_id,
-                    "tool_call_id": key,
-                }),
-            )
-        });
-        let envelope = bamboo_domain::SessionMessageEnvelope {
-            id,
-            source: bamboo_domain::SessionMessageSource::Session {
-                session_id: source_session_id.to_string(),
-            },
-            target_session_id: target_session_id.to_string(),
-            kind: bamboo_domain::SessionMessageKind::PeerMessage,
-            body: bamboo_domain::SessionMessageBody::Content(
-                bamboo_domain::SessionMessageContent::text(message),
-            ),
-            created_at: chrono::Utc::now(),
-            thread_id: None,
-            in_reply_to: None,
-            attempt: None,
-            correlation_id: None,
-        };
-        match messenger.send_with_gate(envelope, gate).await {
-            Ok(receipt) => Ok(
-                bamboo_engine::session_app::child_session::ChildSessionMessageDelivery::Activated(
-                    receipt,
-                ),
-            ),
-            Err(bamboo_engine::SessionMessengerError::Activation {
-                receipt, source, ..
-            }) => Ok(
-                bamboo_engine::session_app::child_session::ChildSessionMessageDelivery::ActivationPending {
-                    delivery: receipt,
-                    error: source.to_string(),
-                },
-            ),
-            Err(bamboo_engine::SessionMessengerError::ActivationEligibility {
-                receipt, source, ..
-            }) => Ok(
-                bamboo_engine::session_app::child_session::ChildSessionMessageDelivery::ActivationAuthorizationPending {
-                    delivery: receipt,
-                    error: source.to_string(),
-                },
-            ),
-            Err(error) => Err(ChildSessionError::Execution(error.to_string())),
-        }
+    ) -> Result<ChildSessionMessageDelivery, ChildSessionError> {
+        self.send_child_peer_message(
+            source_session_id,
+            target_session_id,
+            message,
+            idempotency_key,
+            gate,
+            false,
+        )
+        .await
+        .map(|(delivery, _)| delivery)
+    }
+
+    async fn send_background_child_chat(
+        &self,
+        source_session_id: &str,
+        target_session_id: &str,
+        message: &str,
+        idempotency_key: Option<&str>,
+        gate: Option<&bamboo_domain::AdmissionGate>,
+    ) -> Result<(ChildSessionMessageDelivery, bool), ChildSessionError> {
+        self.send_child_peer_message(
+            source_session_id,
+            target_session_id,
+            message,
+            idempotency_key,
+            gate,
+            true,
+        )
+        .await
     }
 
     async fn is_child_running(&self, child_session_id: &str) -> bool {

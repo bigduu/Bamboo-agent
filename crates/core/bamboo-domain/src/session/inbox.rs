@@ -1298,6 +1298,14 @@ pub struct SessionInboxDeliveryReceipt {
     pub pending: bool,
 }
 
+/// Receipt from a background Child chat. Only an exact replay of an older
+/// immediate delivery can be used to reconcile that delivery's provisional wait.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionInboxBackgroundChatReceipt {
+    pub delivery: SessionInboxReceipt,
+    pub replayed_legacy_delivery: bool,
+}
+
 /// New explicit steer admission; accepted does not imply context consumption.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionInboxSteerReceipt {
@@ -1413,6 +1421,15 @@ impl SessionInboxActivationIntent {
         }
     }
 
+    /// v6 retains the first delivery's background origin through Inbox ACK.
+    /// Its scheduling policy is the same as the older immediate Child send.
+    pub fn for_background_child_chat() -> Self {
+        Self {
+            version: 6,
+            ..Self::new(SessionActivationPolicy::InterruptSpecificWait)
+        }
+    }
+
     /// Explicit delivery is versioned separately from legacy steering. Old
     /// readers reject v2 rather than treating QueueOnly as activation authority.
     pub fn with_delivery(delivery: SessionMessageDeliveryIntent) -> Self {
@@ -1525,6 +1542,7 @@ impl SessionInboxActivationIntent {
             ) => valid_session_run_id(run_id),
             (4, _, SessionActivationPolicy::RespectSpecificWait, None, Some(_), None) => true,
             (5, None, _, None, None, Some(mode)) => mode.is_valid(),
+            (6, None, SessionActivationPolicy::InterruptSpecificWait, None, None, None) => true,
             _ => false,
         };
         if !supported {
@@ -2204,6 +2222,27 @@ pub trait SessionInboxPort: Send + Sync {
         Err(SessionInboxError::Storage(
             "immediate SessionInbox activation intent is unsupported".into(),
         ))
+    }
+
+    /// Publish background Child chat with its origin, atomically with the
+    /// delivery. Adapters without first-delivery provenance may deliver with
+    /// the normal policy but cannot prove a replay of an older delivery.
+    async fn deliver_background_child_chat(
+        &self,
+        envelope: &SessionMessageEnvelope,
+        gate: Option<&super::AdmissionGate>,
+    ) -> Result<SessionInboxBackgroundChatReceipt, SessionInboxError> {
+        let delivery = self
+            .deliver_with_activation_intent(
+                envelope,
+                SessionActivationPolicy::InterruptSpecificWait,
+                gate,
+            )
+            .await?;
+        Ok(SessionInboxBackgroundChatReceipt {
+            delivery,
+            replayed_legacy_delivery: false,
+        })
     }
 
     /// Publish one user's chat input while the same physical writer excludes

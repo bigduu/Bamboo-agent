@@ -12,10 +12,10 @@ use std::sync::{Arc, Mutex, Weak};
 
 use async_trait::async_trait;
 use bamboo_domain::{
-    SessionActivationPolicy, SessionInboxActivationIntent, SessionInboxBacklog, SessionInboxClaim,
-    SessionInboxDeliveryReceipt, SessionInboxError, SessionInboxLimits, SessionInboxPort,
-    SessionInboxReceipt, SessionMessageDeliveryIntent, SessionMessageEnvelope, SessionMessageId,
-    SessionMessageSource,
+    SessionActivationPolicy, SessionInboxActivationIntent, SessionInboxBackgroundChatReceipt,
+    SessionInboxBacklog, SessionInboxClaim, SessionInboxDeliveryReceipt, SessionInboxError,
+    SessionInboxLimits, SessionInboxPort, SessionInboxReceipt, SessionMessageDeliveryIntent,
+    SessionMessageEnvelope, SessionMessageId, SessionMessageSource,
 };
 #[cfg(test)]
 use bamboo_subagent::Mailbox;
@@ -488,6 +488,7 @@ impl ExpectedRunAdmission {
 struct StoredDeliveryState {
     receipt: SessionInboxDeliveryReceipt,
     replayed: bool,
+    replayed_legacy_child_chat: bool,
     active_delivery_notified: bool,
 }
 
@@ -2013,7 +2014,7 @@ impl FileSessionInbox {
                     None,
                 )
                 .await?;
-                if receipt.is_none_or(|receipt| receipt.delivery.generation == 0) {
+                if receipt.is_none_or(|(receipt, _)| receipt.delivery.generation == 0) {
                     return Err(SessionInboxError::InvalidClaim(
                         "Observer Root outcome lacks its Supervisor Inbox receipt".into(),
                     ));
@@ -3286,6 +3287,19 @@ impl FileSessionInbox {
             None,
         )
         .await
+        .map(|matched| matched.map(|(receipt, _)| receipt))
+    }
+
+    fn is_legacy_child_chat_retry(
+        stored: &Option<SessionInboxActivationIntent>,
+        requested: &Option<SessionInboxActivationIntent>,
+    ) -> bool {
+        stored.as_ref()
+            == Some(&SessionInboxActivationIntent::new(
+                SessionActivationPolicy::InterruptSpecificWait,
+            ))
+            && requested.as_ref()
+                == Some(&SessionInboxActivationIntent::for_background_child_chat())
     }
 
     // A guarded Supervisor writer may retry a delivery first admitted before
@@ -3297,7 +3311,10 @@ impl FileSessionInbox {
         envelope: &SessionMessageEnvelope,
         authority: Option<&GuardedSupervisorRoot>,
     ) -> bool {
-        if stored == requested {
+        if stored == requested
+            || Self::is_legacy_child_chat_retry(stored, requested)
+            || Self::is_legacy_child_chat_retry(requested, stored)
+        {
             return true;
         }
         let (Some(authority), Some(stored), Some(requested)) =
@@ -3389,7 +3406,7 @@ impl FileSessionInbox {
         filesystem: &OwnedFilesystem,
         mode: ReceiptLookupMode<'_>,
         authority: Option<&GuardedSupervisorRoot>,
-    ) -> Result<Option<SessionInboxDeliveryReceipt>, SessionInboxError> {
+    ) -> Result<Option<(SessionInboxDeliveryReceipt, bool)>, SessionInboxError> {
         if let Some(receipt) =
             Self::admitted_receipt_in_mode_retaining(dir, requested, mode, Some(filesystem)).await?
         {
@@ -3403,10 +3420,13 @@ impl FileSessionInbox {
                     "message id was reused with different activation intent".into(),
                 ));
             }
-            return Ok(Some(SessionInboxDeliveryReceipt {
-                delivery: receipt.delivery,
-                pending: false,
-            }));
+            return Ok(Some((
+                SessionInboxDeliveryReceipt {
+                    delivery: receipt.delivery,
+                    pending: false,
+                },
+                Self::is_legacy_child_chat_retry(&receipt.intent, &requested_intent),
+            )));
         }
         let id = &requested.id;
         for queue in ["new", "cur", "cancelled", "dead"] {
@@ -3482,13 +3502,16 @@ impl FileSessionInbox {
                             id
                         )));
                     }
-                    return Ok(Some(SessionInboxDeliveryReceipt {
-                        delivery: SessionInboxReceipt {
-                            id: id.clone(),
-                            generation,
+                    return Ok(Some((
+                        SessionInboxDeliveryReceipt {
+                            delivery: SessionInboxReceipt {
+                                id: id.clone(),
+                                generation,
+                            },
+                            pending: matches!(queue, "new" | "cur"),
                         },
-                        pending: matches!(queue, "new" | "cur"),
-                    }));
+                        Self::is_legacy_child_chat_retry(&intent, &requested_intent),
+                    )));
                 }
             }
         }
@@ -3735,7 +3758,7 @@ impl FileSessionInbox {
         } else {
             ReceiptLookupMode::Enqueue
         };
-        if let Some(mut receipt) = Self::lookup_receipt(
+        if let Some((mut receipt, replayed_legacy_child_chat)) = Self::lookup_receipt(
             &dir,
             envelope,
             intent.clone(),
@@ -3781,6 +3804,7 @@ impl FileSessionInbox {
             return Ok(StoredDeliveryState {
                 receipt,
                 replayed: true,
+                replayed_legacy_child_chat,
                 active_delivery_notified: false,
             });
         }
@@ -3885,6 +3909,7 @@ impl FileSessionInbox {
                 pending: true,
             },
             replayed: false,
+            replayed_legacy_child_chat: false,
             active_delivery_notified,
         })
     }
@@ -5112,6 +5137,27 @@ impl SessionInboxPort for FileSessionInbox {
             Some(SessionInboxActivationIntent::new(policy)),
         )
         .await
+    }
+
+    async fn deliver_background_child_chat(
+        &self,
+        envelope: &SessionMessageEnvelope,
+        gate: Option<&bamboo_domain::AdmissionGate>,
+    ) -> Result<SessionInboxBackgroundChatReceipt, SessionInboxError> {
+        let lifecycle = self.lock_lifecycle().await?;
+        let state = self
+            .deliver_with_lifecycle_held_run(
+                envelope,
+                InboxAuthority::Lifecycle { _guard: lifecycle },
+                gate,
+                Some(SessionInboxActivationIntent::for_background_child_chat()),
+                None,
+            )
+            .await?;
+        Ok(SessionInboxBackgroundChatReceipt {
+            delivery: state.receipt.delivery,
+            replayed_legacy_delivery: state.replayed_legacy_child_chat,
+        })
     }
 
     async fn deliver_with_root_chat_mode(
