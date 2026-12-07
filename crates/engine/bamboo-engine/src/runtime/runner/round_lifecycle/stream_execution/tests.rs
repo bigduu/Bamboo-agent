@@ -2475,7 +2475,8 @@ async fn usage_observer_emits_once_per_retry_failure_success_and_cancel() {
         selected_output: None,
         metrics: None,
         metrics_session_id: "usage-session",
-        call_id: id,
+        call_id: uuid::Uuid::new_v4(),
+        root_receipt: None,
         session_birth: Utc::now(),
         root_session_id: Some("usage-session".into()),
         snapshot: Some(ModelCallUsage {
@@ -2493,29 +2494,42 @@ async fn usage_observer_emits_once_per_retry_failure_success_and_cancel() {
         }),
     };
     let mut failed = guard("attempt-1");
-    failed.finish(
-        ModelCallStatus::Error,
-        Some(ProviderUsageSnapshot {
-            output_tokens: Some(7),
-            ..Default::default()
-        }),
-    );
-    failed.finish(
-        ModelCallStatus::Success,
-        Some(ProviderUsageSnapshot {
-            output_tokens: Some(999),
-            ..Default::default()
-        }),
-    );
+    let completion = bamboo_llm::provider::CompletionDiagnostics::default();
+    failed
+        .finish(
+            ModelCallStatus::Error,
+            Some(ProviderUsageSnapshot {
+                output_tokens: Some(7),
+                ..Default::default()
+            }),
+            &completion,
+        )
+        .await
+        .unwrap();
+    failed
+        .finish(
+            ModelCallStatus::Success,
+            Some(ProviderUsageSnapshot {
+                output_tokens: Some(999),
+                ..Default::default()
+            }),
+            &completion,
+        )
+        .await
+        .unwrap();
     drop(failed);
     let mut retry = guard("attempt-2");
-    retry.finish(
-        ModelCallStatus::Success,
-        Some(ProviderUsageSnapshot {
-            output_tokens: Some(3),
-            ..Default::default()
-        }),
-    );
+    retry
+        .finish(
+            ModelCallStatus::Success,
+            Some(ProviderUsageSnapshot {
+                output_tokens: Some(3),
+                ..Default::default()
+            }),
+            &completion,
+        )
+        .await
+        .unwrap();
     drop(retry);
     drop(guard("cancelled"));
 

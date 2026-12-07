@@ -393,6 +393,23 @@ pub trait Storage: Send + Sync {
         false
     }
 
+    fn supports_root_model_call_usage(&self) -> bool {
+        false
+    }
+
+    /// Commit one provider receipt under the exact active Root writer.
+    /// A replay with the same contents is idempotent.
+    async fn commit_root_model_call_usage(
+        &self,
+        _owner: &RootActorRuntimeWrite,
+        _call: crate::ProviderModelCallUsage,
+    ) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "storage backend does not support Root model call usage",
+        ))
+    }
+
     /// Publish a synchronous runtime event through the same current-owner
     /// boundary as canonical writes. The callback must be the actual sink,
     /// rather than an async queue that could publish after a replacement.

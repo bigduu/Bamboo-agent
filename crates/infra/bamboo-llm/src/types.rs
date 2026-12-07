@@ -1,5 +1,52 @@
 use bamboo_domain::ToolCall;
 
+/// Numeric evidence reported by a provider. Fields can be absent even when
+/// other counters in the same response are known.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProviderUsageSnapshot {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub total_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    pub cache_creation_input_tokens: Option<u64>,
+    pub cache_read_input_tokens: Option<u64>,
+    pub cache_write_input_tokens: Option<u64>,
+}
+
+impl ProviderUsageSnapshot {
+    /// Merge a cumulative provider update. Omitted values preserve known
+    /// fields, and an explicit zero replaces the previous count.
+    pub fn merge_reported(&mut self, usage: Self) {
+        self.input_tokens = usage.input_tokens.or(self.input_tokens);
+        self.output_tokens = usage.output_tokens.or(self.output_tokens);
+        self.total_tokens = usage.total_tokens.or(self.total_tokens);
+        self.reasoning_tokens = usage.reasoning_tokens.or(self.reasoning_tokens);
+        self.cache_creation_input_tokens = usage
+            .cache_creation_input_tokens
+            .or(self.cache_creation_input_tokens);
+        self.cache_read_input_tokens = usage
+            .cache_read_input_tokens
+            .or(self.cache_read_input_tokens);
+        self.cache_write_input_tokens = usage
+            .cache_write_input_tokens
+            .or(self.cache_write_input_tokens);
+    }
+}
+
+impl From<ProviderUsageReplacement> for ProviderUsageSnapshot {
+    fn from(usage: ProviderUsageReplacement) -> Self {
+        Self {
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            total_tokens: usage.total_tokens,
+            reasoning_tokens: usage.reasoning_tokens,
+            cache_creation_input_tokens: usage.cache_creation_input_tokens,
+            cache_read_input_tokens: usage.cache_read_input_tokens,
+            cache_write_input_tokens: usage.cache_write_input_tokens,
+        }
+    }
+}
+
 /// Fields a provider explicitly reported in an invalid form. Missing fields
 /// are distinct from invalid fields and do not by themselves set these flags.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

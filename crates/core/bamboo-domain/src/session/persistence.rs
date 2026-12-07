@@ -211,6 +211,23 @@ pub trait RuntimeSessionPersistence: Send + Sync {
         None
     }
 
+    /// Whether this execution has a bound Root writer and durable usage storage.
+    fn records_root_model_call_usage(&self) -> bool {
+        false
+    }
+
+    async fn commit_root_model_call_usage(
+        &self,
+        _session_id: &str,
+        _session_birth: chrono::DateTime<chrono::Utc>,
+        _call: crate::ProviderModelCallUsage,
+    ) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "execution does not support Root model call usage",
+        ))
+    }
+
     /// Execution-private input restriction. A selector carries no authority;
     /// only a persister already bound to a real Root writer may install it.
     /// Unsupported hosts fail closed. This introduces no durable state.
@@ -876,6 +893,21 @@ impl<T: RuntimeSessionPersistence + ?Sized> RuntimeSessionPersistence for Arc<T>
 
     fn root_actor_writer(&self) -> Option<crate::RootActorRuntimeWrite> {
         (**self).root_actor_writer()
+    }
+
+    fn records_root_model_call_usage(&self) -> bool {
+        (**self).records_root_model_call_usage()
+    }
+
+    async fn commit_root_model_call_usage(
+        &self,
+        session_id: &str,
+        session_birth: chrono::DateTime<chrono::Utc>,
+        call: crate::ProviderModelCallUsage,
+    ) -> io::Result<()> {
+        (**self)
+            .commit_root_model_call_usage(session_id, session_birth, call)
+            .await
     }
 
     fn bind_root_inbox_receipt(

@@ -133,6 +133,7 @@ mod root_actor_runtime;
 mod root_birth_tests;
 #[cfg(test)]
 mod root_live_bootstrap_tests;
+mod root_model_call_usage;
 mod scoped_loop_control;
 #[cfg(test)]
 mod scoped_loop_control_tests;
@@ -10095,6 +10096,18 @@ impl Storage for SessionStoreV2 {
 
     fn supports_root_actor_runtime_write(&self) -> bool {
         true
+    }
+
+    fn supports_root_model_call_usage(&self) -> bool {
+        true
+    }
+
+    async fn commit_root_model_call_usage(
+        &self,
+        owner: &bamboo_domain::RootActorRuntimeWrite,
+        call: bamboo_domain::ProviderModelCallUsage,
+    ) -> io::Result<()> {
+        self.commit_root_model_call_usage_impl(owner, call).await
     }
 
     async fn publish_root_actor_runtime_event(

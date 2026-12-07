@@ -884,6 +884,27 @@ impl bamboo_domain::RuntimeSessionPersistence for SessionRepository {
             .map(|(_, owner)| (**owner).clone())
     }
 
+    fn records_root_model_call_usage(&self) -> bool {
+        self.root_actor_owner.is_some() && self.storage.supports_root_model_call_usage()
+    }
+
+    async fn commit_root_model_call_usage(
+        &self,
+        session_id: &str,
+        session_birth: chrono::DateTime<chrono::Utc>,
+        call: bamboo_domain::ProviderModelCallUsage,
+    ) -> std::io::Result<()> {
+        let Some((_, owner)) = self.root_actor_owner.as_ref().filter(|(_, owner)| {
+            owner.fence.actor_id == session_id && owner.created_at == session_birth
+        }) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Root model call usage requires the bound session lifetime",
+            ));
+        };
+        self.storage.commit_root_model_call_usage(owner, call).await
+    }
+
     fn bind_root_inbox_receipt(
         &self,
         receipt: bamboo_domain::SessionInboxReceipt,
