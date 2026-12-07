@@ -390,6 +390,34 @@ route requires its complete text, whether it comes from the live runner or
 from the checkpoint.
 
 
+#### OpenAI Responses for a Selected Root Run
+
+Send `POST /openai/v1/responses` with `Bamboo-Activation: completion` and the
+same five receipt and idempotency headers as the selected Chat Completion
+endpoint. Send `{"model":"bamboo-agent","input":[]}`. The accepted Native
+input supplies the prompt. `Bamboo-Run-Id` identifies the run, and the
+Responses object uses the same run ID with a `resp_` prefix.
+
+Set `stream: true` for named Responses SSE events. A successful stream emits
+the response and assistant text lifecycle, ending in `response.completed`.
+A provider failure emits `response.failed`. Cancellation, suspension, or
+unavailable output ends the stream with an `error` event carrying a Bamboo
+code. The JSON entry returns the corresponding HTTP error.
+
+The JSON result and `response.completed` carry standard `usage` when the
+provider reported input, output, cache reads, cache writes, and reasoning
+counts for every call. When the run has measured totals and the breakdown is
+incomplete, the response preserves known measurements as strings in
+`metadata`, using keys such as `bamboo_total_tokens` and
+`bamboo_reasoning_tokens`. Repeat the original receipt and idempotency key
+to read the same completed run. If its exact output expires, the Responses
+completion request returns HTTP 410.
+
+Set the OpenAI SDK's base URL to the Host's `/openai/v1` prefix. Use
+`responses.create` for JSON or `responses.stream` for SSE, and pass the
+Bamboo selectors as extra request headers.
+
+
 #### Anthropic Messages for a Selected Root Run
 
 Send `POST /anthropic/v1/messages` with `Bamboo-Activation: completion` and

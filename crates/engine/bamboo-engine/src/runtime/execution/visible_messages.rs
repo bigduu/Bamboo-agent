@@ -60,6 +60,34 @@ pub enum SelectedRunFinalStatus {
     Error,
 }
 
+/// Measured subdivisions of the normalized totals for a selected run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectedRunUsageDetails {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_read_input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write_input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
+}
+
+impl SelectedRunUsageDetails {
+    fn add(self, other: Self) -> Self {
+        let add = |previous: Option<u64>, current: Option<u64>| previous?.checked_add(current?);
+        Self {
+            cache_read_input_tokens: add(
+                self.cache_read_input_tokens,
+                other.cache_read_input_tokens,
+            ),
+            cache_write_input_tokens: add(
+                self.cache_write_input_tokens,
+                other.cache_write_input_tokens,
+            ),
+            reasoning_tokens: add(self.reasoning_tokens, other.reasoning_tokens),
+        }
+    }
+}
+
 /// A bounded replacement snapshot of one run's visible output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SelectedRunOutputSnapshot {
@@ -73,6 +101,8 @@ pub struct SelectedRunOutputSnapshot {
     pub run_created_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_usage: Option<TokenUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_usage_details: Option<SelectedRunUsageDetails>,
 }
 
 /// Safe realtime event emitted by [`VisibleMessageStream`].
@@ -121,7 +151,7 @@ struct VisibleMessageReplay {
 enum SelectedUsage {
     #[default]
     Unobserved,
-    Measured(TokenUsage),
+    Measured(TokenUsage, SelectedRunUsageDetails),
     Incomplete,
 }
 
@@ -332,7 +362,15 @@ impl VisibleMessageStream {
             suspended: state.selected_suspended,
             run_created_at: Some(self.created_at),
             provider_usage: match (state.selected_usage, state.selected_final_status) {
-                (SelectedUsage::Measured(usage), Some(_)) => Some(usage),
+                (SelectedUsage::Measured(usage, _), Some(_)) => Some(usage),
+                _ => None,
+            },
+            provider_usage_details: match (state.selected_usage, state.selected_final_status) {
+                (SelectedUsage::Measured(_, details), Some(_))
+                    if details != SelectedRunUsageDetails::default() =>
+                {
+                    Some(details)
+                }
                 _ => None,
             },
         })
@@ -342,23 +380,32 @@ impl VisibleMessageStream {
     /// component on any call leaves the activation total unknown.
     pub(crate) fn record_selected_model_usage(&self, usage: Option<&ModelTokenUsage>) {
         let mut state = self.lock();
-        let previous = match state.selected_usage {
-            SelectedUsage::Unobserved => TokenUsage::default(),
-            SelectedUsage::Measured(previous) => previous,
+        let (previous, previous_details) = match state.selected_usage {
+            SelectedUsage::Unobserved => (TokenUsage::default(), None),
+            SelectedUsage::Measured(previous, details) => (previous, Some(details)),
             SelectedUsage::Incomplete => return,
         };
-        let total = usage.and_then(|usage| {
+        let measured = usage.and_then(|usage| {
             let prompt_tokens = previous.prompt_tokens.checked_add(usage.input_tokens?)?;
             let completion_tokens = previous
                 .completion_tokens
                 .checked_add(usage.output_tokens?)?;
-            Some(TokenUsage {
+            let total = TokenUsage {
                 prompt_tokens,
                 completion_tokens,
                 total_tokens: prompt_tokens.checked_add(completion_tokens)?,
-            })
+            };
+            let details = SelectedRunUsageDetails {
+                cache_read_input_tokens: usage.cache_read_input_tokens,
+                cache_write_input_tokens: usage.cache_write_input_tokens,
+                reasoning_tokens: usage.reasoning_tokens,
+            };
+            Some(SelectedUsage::Measured(
+                total,
+                previous_details.map_or(details, |previous| previous.add(details)),
+            ))
         });
-        state.selected_usage = total.map_or(SelectedUsage::Incomplete, SelectedUsage::Measured);
+        state.selected_usage = measured.unwrap_or(SelectedUsage::Incomplete);
     }
 
     pub(super) fn finalize_selected_output(&self, status: &AgentStatus, suspended: bool) {
@@ -814,6 +861,45 @@ mod tests {
             .unwrap()
             .provider_usage
             .is_none());
+    }
+
+    #[test]
+    fn selected_model_usage_details_require_each_call_to_report_the_component() {
+        let stream = VisibleMessageStream::new();
+        stream
+            .retain_selected_output(&selected_owner(), selected_receipt())
+            .unwrap();
+        let usage = ModelTokenUsage {
+            input_tokens: Some(12),
+            output_tokens: Some(4),
+            reasoning_tokens: Some(1),
+            cache_read_input_tokens: Some(2),
+            cache_write_input_tokens: Some(0),
+            ..Default::default()
+        };
+        stream.record_selected_model_usage(Some(&usage));
+        stream.record_selected_model_usage(Some(&ModelTokenUsage {
+            cache_read_input_tokens: None,
+            ..usage.clone()
+        }));
+        stream.record_selected_model_usage(Some(&usage));
+        assert!(stream
+            .selected_live_output()
+            .unwrap()
+            .provider_usage_details
+            .is_none());
+        stream.finalize_selected_output(&AgentStatus::Completed, false);
+        assert_eq!(
+            stream
+                .selected_output_snapshot()
+                .unwrap()
+                .provider_usage_details,
+            Some(SelectedRunUsageDetails {
+                cache_read_input_tokens: None,
+                cache_write_input_tokens: Some(0),
+                reasoning_tokens: Some(3),
+            })
+        );
     }
 
     #[test]

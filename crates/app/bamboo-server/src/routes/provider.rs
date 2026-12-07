@@ -15,6 +15,9 @@ pub fn openai_prefixed_routes(cfg: &mut web::ServiceConfig) {
             .wrap(actix_web::middleware::from_fn(
                 settings::enforce_access_password_middleware,
             ))
+            .wrap(actix_web::middleware::from_fn(
+                openai::selected_responses_access_errors,
+            ))
             .route(
                 "/chat/completions",
                 web::post().to(openai::chat_completions),
