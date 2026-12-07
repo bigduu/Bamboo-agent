@@ -49,6 +49,9 @@ pub fn gemini_routes(cfg: &mut web::ServiceConfig) {
             .wrap(actix_web::middleware::from_fn(
                 settings::enforce_access_password_middleware,
             ))
+            .wrap(actix_web::middleware::from_fn(
+                gemini::selected_access_errors,
+            ))
             .route("/models", web::get().to(gemini::list_models))
             .route(
                 "/models/{model}:generateContent",

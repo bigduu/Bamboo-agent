@@ -413,6 +413,28 @@ keeps them null. Replay uses the original receipt and idempotency key while
 the exact run's complete output remains available.
 
 
+#### Gemini Content for a Selected Root Run
+
+Send `POST /gemini/v1beta/models/bamboo-agent:generateContent` with
+`Bamboo-Activation: completion` and the same five receipt and idempotency
+headers as the selected Chat Completion endpoint. Send `{"contents":[]}`,
+or use `{"contents":[{"role":"user","parts":[]}]}` with an SDK that
+requires a content object. The admitted Root input supplies the prompt.
+The `Bamboo-Run-Id` header and `responseId` identify the run.
+
+Use `POST /gemini/v1beta/models/bamboo-agent:streamGenerateContent?alt=sse`
+with the same selectors for live text deltas. The final successful candidate
+has `finishReason: "STOP"`. A failed, cancelled, or suspended run ends with
+a Gemini error frame. In JSON mode the error is the HTTP response body.
+
+`usageMetadata.totalTokenCount` reports the measured total across the Root's
+provider calls. The run retains normalized input and output counts, so Gemini's
+separate prompt, tool-prompt, candidate, and thinking counts are unavailable.
+The JSON result and successful terminal SSE frame omit usage when the total is
+unknown. Replay uses the original receipt and idempotency key while the exact
+run's complete output remains available.
+
+
 ---
 
 #### Select or Recover an Existing Root Mode

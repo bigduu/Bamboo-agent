@@ -1,5 +1,8 @@
-//! Actual Gemini receipt activation using the unchanged neutral Native port.
+//! Gemini activation through the production compatibility routes.
 use super::*;
+
+#[path = "selected_gemini_completion_tests.rs"]
+mod selected_gemini_completion_tests;
 
 const GEMINI: &str = "/gemini/v1beta/models/bamboo-agent:generateContent";
 fn gemini_body() -> Value {

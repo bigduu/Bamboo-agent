@@ -7,11 +7,14 @@ use crate::{
     handlers::agent::{execute, run_output::SELECTED_OUTPUT_ON_ADMISSION, tickets},
 };
 use actix_web::{
-    body::to_bytes,
+    body::{to_bytes, EitherBody, MessageBody},
+    dev::{ServiceRequest, ServiceResponse},
     http::{header, header::HeaderMap, StatusCode},
-    web, HttpRequest, HttpResponse, HttpResponseBuilder, ResponseError,
+    middleware::Next,
+    web, Error, HttpRequest, HttpResponse, HttpResponseBuilder, ResponseError,
 };
 use bamboo_engine::runtime::execution::visible_messages::VisibleMessageStream;
+use serde_json::Value;
 
 pub(crate) const MODE: &str = "Bamboo-Activation";
 pub(crate) const SESSION: &str = "Bamboo-Session-Id";
@@ -62,6 +65,68 @@ impl ActivatedRun {
         response.insert_header((header::CACHE_CONTROL, "no-store"));
         response
     }
+}
+
+type VendorErrorBody = fn(StatusCode, Option<&str>, &str) -> Value;
+
+pub(crate) async fn format_admission_error(
+    native: HttpResponse,
+    render: VendorErrorBody,
+) -> HttpResponse {
+    let (mut head, body) = native.into_parts();
+    let status = match head.status() {
+        status if status.is_client_error() || status.is_server_error() => status,
+        _ => StatusCode::BAD_GATEWAY,
+    };
+    let details = to_bytes(body)
+        .await
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .unwrap_or_default();
+    let error = &details["error"];
+    let message = if status.is_client_error() {
+        error["message"]
+            .as_str()
+            .or_else(|| error.as_str())
+            .unwrap_or("The selected run was not admitted")
+    } else {
+        "The selected run could not be admitted"
+    };
+    let body = render(status, error["code"].as_str(), message);
+    *head.status_mut() = status;
+    let headers = head.headers_mut();
+    headers.remove(header::CONTENT_LENGTH);
+    headers.remove(header::TRANSFER_ENCODING);
+    headers.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/json"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    head.set_body(body.to_string()).map_into_boxed_body()
+}
+
+/// Project access errors that arrive before a selected vendor handler.
+pub(crate) async fn format_selected_access_errors<B: MessageBody + 'static>(
+    request: ServiceRequest,
+    next: Next<B>,
+    selected: bool,
+    render: VendorErrorBody,
+) -> Result<ServiceResponse<EitherBody<B>>, Error> {
+    let response = next.call(request).await?;
+    if !selected
+        || !matches!(
+            response.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        )
+    {
+        return Ok(response.map_into_left_body());
+    }
+    let (request, response) = response.into_parts();
+    let response = format_admission_error(response.map_into_boxed_body(), render).await;
+    Ok(ServiceResponse::new(request, response).map_into_right_body())
 }
 
 pub(crate) fn requested(http: &HttpRequest) -> bool {

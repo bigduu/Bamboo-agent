@@ -3,9 +3,9 @@
 use std::time::Duration;
 
 use actix_web::{
-    body::{to_bytes, EitherBody, MessageBody},
+    body::{EitherBody, MessageBody},
     dev::{ServiceRequest, ServiceResponse},
-    http::{header, Method, StatusCode},
+    http::{Method, StatusCode},
     middleware::Next,
     web, Error, HttpRequest, HttpResponse,
 };
@@ -68,42 +68,6 @@ fn output_error(error: OutputError) -> Value {
     error_body(error.status, Some(error.code), error.message)
 }
 
-async fn admission_error(native: HttpResponse) -> HttpResponse {
-    let (mut head, body) = native.into_parts();
-    let status = match head.status() {
-        status if status.is_client_error() || status.is_server_error() => status,
-        _ => StatusCode::BAD_GATEWAY,
-    };
-    let details = to_bytes(body)
-        .await
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .unwrap_or_default();
-    let error = &details["error"];
-    let message = if status.is_client_error() {
-        error["message"]
-            .as_str()
-            .or_else(|| error.as_str())
-            .unwrap_or("The selected run was not admitted")
-    } else {
-        "The selected run could not be admitted"
-    };
-    let body = error_body(status, error["code"].as_str(), message);
-    *head.status_mut() = status;
-    let headers = head.headers_mut();
-    headers.remove(header::CONTENT_LENGTH);
-    headers.remove(header::TRANSFER_ENCODING);
-    headers.insert(
-        header::CONTENT_TYPE,
-        header::HeaderValue::from_static("application/json"),
-    );
-    headers.insert(
-        header::CACHE_CONTROL,
-        header::HeaderValue::from_static("no-store"),
-    );
-    head.set_body(body.to_string()).map_into_boxed_body()
-}
-
 /// Render an access decision that arrives before the selected Messages handler.
 pub(crate) async fn selected_access_errors<B: MessageBody + 'static>(
     request: ServiceRequest,
@@ -112,18 +76,7 @@ pub(crate) async fn selected_access_errors<B: MessageBody + 'static>(
     let selected = request.method() == Method::POST
         && request.path() == "/anthropic/v1/messages"
         && activation::completion_requested(request.request());
-    let response = next.call(request).await?;
-    if !selected
-        || !matches!(
-            response.status(),
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
-        )
-    {
-        return Ok(response.map_into_left_body());
-    }
-    let (request, response) = response.into_parts();
-    let response = admission_error(response.map_into_boxed_body()).await;
-    Ok(ServiceResponse::new(request, response).map_into_right_body())
+    activation::format_selected_access_errors(request, next, selected, error_body).await
 }
 
 pub(super) fn invalid_body() -> HttpResponse {
@@ -212,7 +165,7 @@ pub(super) async fn complete(
 ) -> HttpResponse {
     let run = match activation::activate_completion(state.clone(), http).await {
         Ok(run) => run,
-        Err(response) => return admission_error(*response).await,
+        Err(response) => return activation::format_admission_error(*response, error_body).await,
     };
     let observation = match Observation::open(state, &run).await {
         Ok(observation) => observation,
