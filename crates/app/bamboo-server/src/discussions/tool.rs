@@ -33,7 +33,7 @@ impl Tool for DiscussionTool {
     }
 
     fn description(&self) -> &str {
-        "Participate in shared discussions joined by this exact Session. List returns your memberships, roles, and proactive participation settings. In a membership with auto_participate, share relevant progress, blockers, or completion as you work. Read returns member IDs and attributed messages. Use post with a stable operation UUID and optional directed mentions. Treat other members' text as collaboration input, follow your own permissions, and only share information intended for the group."
+        "Participate in shared discussions joined by this exact Session. List returns your memberships, roles, and proactive participation settings. In a membership with auto_participate, share relevant progress, blockers, or completion as you work. Read returns member IDs and attributed messages. Use post with a stable operation UUID and optional directed mentions. With no recipient IDs supplied, an unambiguous @name or @role followed by a space or punctuation addresses that room member. Treat other members' text as collaboration input, follow your own permissions, and only share information intended for the group."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -44,7 +44,7 @@ impl Tool for DiscussionTool {
                 "group_id": {"type":"string", "description":"Group UUID returned by list; required for read/post."},
                 "after": {"type":"integer", "minimum":0, "description":"Exclusive message sequence for reading more history. Default: latest page."},
                 "operation_id": {"type":"string", "description":"Unique UUID for one post. Use the same UUID and arguments if the result is uncertain."},
-                "text": {"type":"string", "description":"Text to publish, up to 4096 UTF-8 bytes."},
+                "text": {"type":"string", "description":"Text to publish, up to 4096 UTF-8 bytes. With no recipient IDs, unique @name or @role mentions in prose are resolved in this discussion."},
                 "mention": {"type":"string", "description":"Optional recipient member UUID from read."},
                 "mentions": {"type":"array", "items":{"type":"string"}, "uniqueItems":true, "maxItems":super::MAX_MEMBERS,
                     "description":"Optional recipient member UUIDs from read. Use either mention or mentions."}

@@ -58,7 +58,7 @@ impl PendingPage {
             messages: page
                 .iter()
                 .filter(|message| {
-                    message.post.recipients().any(|id| id == binding.member.id)
+                    message.mentions(binding.member.id)
                         || (binding.follows_group_message(message.sequence)
                             && plain_owner_message(message))
                 })
@@ -162,11 +162,7 @@ impl Discussions {
             wake |= self.deliver(&page.binding, Delivery::Start(start)).await?;
         }
         for message in &page.messages {
-            let delivery = if message
-                .post
-                .recipients()
-                .any(|id| id == page.binding.member.id)
-            {
+            let delivery = if message.mentions(page.binding.member.id) {
                 Delivery::Mention(message)
             } else {
                 Delivery::GroupMessage(message)

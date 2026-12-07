@@ -132,11 +132,12 @@ impl LLMProvider for Reviewer {
                     .iter()
                     .find(|member| member["name"] == "Implementer")
                     .unwrap();
+                assert_eq!(implementer["role"], "Implement pagination");
                 discussion_call(
                     tool,
                     "discussion-post",
                     json!({"action":"post", "group_id":self.group,
-                    "operation_id":Uuid::new_v4(), "text":"Try the same cursor twice.", "mention":implementer["id"]}),
+                    "operation_id":Uuid::new_v4(), "text":"@Implementer Try the same cursor twice."}),
                 )
             } else {
                 discussion_call(
@@ -145,6 +146,20 @@ impl LLMProvider for Reviewer {
                     json!({"action":"read", "group_id":self.group, "after":0}),
                 )
             }
+        } else if (mention.is_some() || proactive.is_some())
+            && !messages
+                .iter()
+                .any(|message| message.tool_call_id.as_deref() == Some("find-discussion"))
+        {
+            let discovery = tools
+                .iter()
+                .find(|tool| tool.function.name == "discover_capabilities")
+                .expect("the discussion tool is discoverable");
+            discussion_call(
+                discovery,
+                "find-discussion",
+                json!({"query":"discussion","kinds":["tool"],"limit":1}),
+            )
         } else {
             LLMChunk::Token("Ready.".into())
         };
@@ -651,8 +666,14 @@ async fn exercise_discussion() {
                 assert_eq!(messages.len(), 3);
                 assert_eq!(messages[2]["kind"], "agent");
                 assert_eq!(messages[2]["author"]["id"], reviewer_id);
-                assert_eq!(messages[2]["post"]["text"], "Try the same cursor twice.");
-                assert_eq!(messages[2]["post"]["mention"], created["member"]["id"]);
+                assert_eq!(
+                    messages[2]["post"]["text"],
+                    "@Implementer Try the same cursor twice."
+                );
+                assert_eq!(
+                    messages[2]["mention_members"][0]["id"],
+                    created["member"]["id"]
+                );
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1016,6 +1037,10 @@ async fn exercise_guest_discussion() {
         "permissions":{"read":false,"post":true,"invite":false}})))
     .await;
     expect_status(send(agent_token).json(&directed), StatusCode::FORBIDDEN).await;
+    let text_only = json!({"operation_id":Uuid::new_v4(),"text":"@Owner Please check this."});
+    let undirected = response_json(send(agent_token).json(&text_only)).await;
+    assert!(undirected["mention_members"].is_null());
+
     response_json(update(agent_id).json(&json!({"role":"Reviewer", "permissions":read_post})))
         .await;
     let sent = response_json(send(agent_token).json(&directed)).await;
@@ -1024,6 +1049,23 @@ async fn exercise_guest_discussion() {
     assert_eq!(sent["kind"], "agent");
     assert_eq!(sent["post"]["mentions"], directed["mentions"]);
     assert_eq!(sent, response_json(send(agent_token).json(&directed)).await);
+
+    let inferred = json!({"operation_id":Uuid::new_v4(),"text":"@Host Please check this one."});
+    let addressed = response_json(send(agent_token).json(&inferred)).await;
+    assert_eq!(addressed["mention_members"][0]["id"], owner_id.to_string());
+    assert_eq!(addressed["mention_members"][0]["role"], "Host");
+    assert_eq!(
+        addressed,
+        response_json(send(agent_token).json(&inferred)).await
+    );
+    assert_eq!(
+        undirected,
+        response_json(send(agent_token).json(&text_only)).await
+    );
+    response_json(update(agent_id).json(&json!({"role":"Reviewer",
+        "permissions":{"read":false,"post":true,"invite":false}})))
+    .await;
+    expect_status(send(agent_token).json(&inferred), StatusCode::FORBIDDEN).await;
 
     response_json(update(member_id).json(&json!({"role":"", "permissions":read_only}))).await;
     expect_status(redeem(&pending), StatusCode::NOT_FOUND).await;
@@ -1059,7 +1101,7 @@ async fn exercise_guest_discussion() {
     )
     .await;
     let page = response_json(client.get(url(group, "?after=0")).bearer_auth(token)).await;
-    assert_eq!(page["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(page["messages"].as_array().unwrap().len(), 4);
     assert_eq!(page["members"].as_array().unwrap().len(), 2);
     host.server.stop(true).await;
 }

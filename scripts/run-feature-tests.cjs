@@ -443,6 +443,8 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // Config fixtures take the new field's empty default. Additive cases stay unchanged.
 // #3576 covers Native Root MCP handoff in server-other, checkpoint cancellation
 // and retry in Engine (packages-3), and Inbox admission in Storage (packages-0).
+// #3766 exercises discussion text mention parsing, owned Inbox delivery and
+// guest roster permissions in the existing default Server server-other owner.
 const FEATURE_SOURCE_SHA256 = "3aeb2130f2cdb9d515e55161f520ee28321364e8a6130a83e49fa586410808b5";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
