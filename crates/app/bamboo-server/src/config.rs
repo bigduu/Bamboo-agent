@@ -1232,13 +1232,8 @@ mod tests {
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .collect::<Vec<_>>();
-            assert!(
-                exposed
-                    .iter()
-                    .any(|value| value.eq_ignore_ascii_case("etag")),
-                "ETag must be browser-readable for bind {bind_addr}; exposed={exposed:?}"
-            );
-            for name in [
+            let expected = [
+                "etag",
                 "x-frame-seq",
                 "x-tab-id",
                 "x-page-epoch",
@@ -1248,17 +1243,19 @@ mod tests {
                 "bamboo-ingress-seq",
                 "bamboo-session-created-at",
                 "bamboo-output-scope",
-            ] {
+                "bamboo-run-id",
+            ];
+            assert_eq!(
+                exposed.len(),
+                expected.len(),
+                "only the expected response headers are exposed for bind {bind_addr}; exposed={exposed:?}"
+            );
+            for name in expected {
                 assert!(
                     exposed.iter().any(|value| value.eq_ignore_ascii_case(name)),
                     "{name} must be browser-readable for bind {bind_addr}; exposed={exposed:?}"
                 );
             }
-            assert_eq!(
-                exposed.len(),
-                10,
-                "only CAS, browser frame and activation receipt headers are exposed for bind {bind_addr}"
-            );
 
             let preflight = test::call_service(
                 &app,
