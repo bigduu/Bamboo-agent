@@ -324,9 +324,60 @@ async fn native_root_mcp_task_stop_cancels_the_detached_owner_without_replaying(
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{result}");
+    expect_remote_cancellation(&mut fixture, &handle).await;
+}
+
+#[actix_web::test]
+async fn native_root_mcp_task_websocket_stop_cancels_the_detached_owner() {
+    use actix_web::HttpServer;
+    use futures::SinkExt;
+    use tokio_tungstenite::{connect_async, tungstenite::Message as WsMessage};
+
+    let _proof = HTTP_PROOF.lock().await;
+    let mut fixture = HostFixture::new("native-mcp-task-ws-stop", false, 1).await;
+    fixture.activate("native-task-ws-stop").await;
+    let handle = fixture.expect_running_ack().await;
+
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let state = fixture.state.clone();
+    let server = HttpServer::new(move || {
+        App::new()
+            .app_data(state.clone())
+            .configure(crate::configure_routes)
+    })
+    .workers(1)
+    .disable_signals()
+    .listen(listener)
+    .unwrap()
+    .run();
+    let server_handle = server.handle();
+    let server_task = tokio::spawn(server);
+    let (mut client, _) = tokio::time::timeout(
+        Duration::from_secs(10),
+        connect_async(format!("ws://{address}/v2/stream")),
+    )
+    .await
+    .expect("live websocket opened")
+    .unwrap();
+    client
+        .send(WsMessage::Text(
+            json!({"type":"stop","session_id":fixture.session_id})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    expect_remote_cancellation(&mut fixture, &handle).await;
+    drop(client);
+    server_handle.stop(false).await;
+    server_task.await.unwrap().unwrap();
+}
+
+async fn expect_remote_cancellation(fixture: &mut HostFixture, handle: &str) {
     tokio::time::timeout(Duration::from_secs(10), fixture.trace.cancelled.notified())
         .await
-        .expect("exact Host cancellation reaches the same remote task");
+        .expect("Host Stop reaches the same remote task");
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let backlog = fixture
