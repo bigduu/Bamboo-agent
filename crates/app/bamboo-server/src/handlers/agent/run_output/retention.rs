@@ -229,6 +229,9 @@ mod tests {
             },
             truncated: false,
             final_status: None,
+            suspended: false,
+            run_created_at: None,
+            provider_usage: None,
         }
     }
 

@@ -833,3 +833,6 @@ mod responses_activation_tests;
 
 #[path = "gemini_activation_tests.rs"]
 mod gemini_activation_tests;
+
+#[path = "selected_chat_completion_tests.rs"]
+mod selected_chat_completion_tests;

@@ -369,6 +369,26 @@ snapshot, `runner_status` is `"unknown"`. `output.terminal` and
 `output.history_committed` report the
 termination and history evidence captured by the original run.
 
+#### OpenAI Chat Completion for a Selected Root Run
+
+Send `POST /openai/v1/chat/completions` with `Bamboo-Activation: completion`,
+`Bamboo-Session-Id`, `Bamboo-Input-Id`, `Bamboo-Ingress-Seq`,
+`Bamboo-Session-Created-At`, and an `Idempotency-Key` for the selected input.
+Use `{"model":"bamboo-agent","messages":[]}` to receive a
+`chat.completion` after the selected run finishes. The response uses the
+`bamboo-agent` virtual model and identifies its exact run in `Bamboo-Run-Id`.
+
+Set `stream: true` to read `chat.completion.chunk` events while the run produces
+visible text. Successful streams finish with a `stop` choice and `[DONE]`.
+`stream_options: {"include_usage":true}` requests the usage trailer. Usage
+totals are available when the provider reported both token counts for every
+observed call in the run. A failed, cancelled, or suspended run yields an
+error, and a stream that has already sent revised text ends with an error.
+While Native retains the activation receipt, repeat the same operation key
+and input receipt to read that run. Replaying a completed run through this
+route requires its complete text, whether it comes from the live runner or
+from the checkpoint.
+
 
 ---
 
