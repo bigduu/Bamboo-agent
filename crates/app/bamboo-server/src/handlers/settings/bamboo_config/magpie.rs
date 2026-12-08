@@ -133,8 +133,8 @@ fn require_local(req: &HttpRequest, config: &Config) -> Result<(), AppError> {
                     .parse::<std::net::IpAddr>()
                     .is_ok_and(|ip| ip.is_loopback())
         });
-    // No proxy-derived identity or browser cross-origin setup. The usual
-    // settings auth remains required on a password-protected listener.
+    // No proxy-derived identity or browser cross-origin setup. Loopback never
+    // substitutes for a credential on a protected Host.
     let local_origin = req.headers().get(header::ORIGIN).is_none_or(|origin| {
         origin
             .to_str()
@@ -149,7 +149,7 @@ fn require_local(req: &HttpRequest, config: &Config) -> Result<(), AppError> {
         || req.headers().contains_key("x-forwarded-host")
         || req.headers().contains_key("x-forwarded-proto")
         || req.headers().contains_key("x-forwarded-port")
-        || !super::super::request_is_authorized(req, config)
+        || !super::super::access_control::authorize_manual_local_integration(req, config)
     {
         return Err(AppError::Forbidden(
             "Magpie setup requires an authorized direct request to the selected local Bamboo Host"

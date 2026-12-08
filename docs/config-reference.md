@@ -337,11 +337,14 @@ same revision and credential transaction as Bamboo provider settings, but never
 replaces the provider section supplied by another caller.
 
 These settings routes are for a **direct local request to a selected Bamboo
-Host**. They reject forwarded and cross-origin requests. A protected Bamboo
-listener requires its usual settings authentication. A Magpie inference key
-never authenticates a Bamboo settings request. The integration accepts a literal
-loopback Magpie gateway with an explicit port; remote gateways and automatic
-Host discovery are not supported here.
+Host** and are intended for explicit manual changes only. They reject forwarded
+and cross-origin requests. On an open Host, direct loopback is allowed but is
+not a credential or an identity check. On a protected Host, these routes require
+a verified Bamboo access cookie or device token even when ordinary local settings
+access bypasses authentication. A Magpie inference key never authenticates a
+Bamboo settings request. The gateway must be a literal loopback origin with an
+explicit port. Do not use these routes for unattended setup: the origin and
+revision cannot identify a specific Host after a restart or port reuse.
 
 #### Connect
 
