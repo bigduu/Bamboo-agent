@@ -257,6 +257,7 @@ async fn routing_contract_queued_unmanaged_task_and_gold_keep_their_provider_mod
         let (_, current_gold) = selected_providers(&state, &config, &main);
         start_queued_gold_evaluation_if_idle(
             &mut state,
+            &session,
             &tx,
             current_gold,
             &config,

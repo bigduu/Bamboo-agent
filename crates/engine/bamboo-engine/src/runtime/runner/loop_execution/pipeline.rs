@@ -4135,6 +4135,7 @@ async fn run_pipeline_inner(
             );
             start_queued_gold_evaluation_if_idle(
                 state,
+                session,
                 event_tx,
                 gold_provider,
                 config,
@@ -14669,13 +14670,33 @@ mod tests {
         );
     }
 
+    #[derive(Default)]
     struct PartialChildWorkProvider {
         calls: AtomicUsize,
+        gold_calls: AtomicUsize,
         outcome_seen: AtomicBool,
     }
 
     #[async_trait::async_trait]
     impl LLMProvider for PartialChildWorkProvider {
+        async fn chat_stream_with_options(
+            &self,
+            messages: &[Message],
+            tools: &[bamboo_agent_core::tools::ToolSchema],
+            max_output_tokens: Option<u32>,
+            model: &str,
+            options: Option<&bamboo_llm::LLMRequestOptions>,
+        ) -> Result<LLMStream, LLMError> {
+            if options.and_then(|options| options.request_purpose.as_deref())
+                == Some("gold_evaluation")
+            {
+                self.gold_calls.fetch_add(1, Ordering::SeqCst);
+                return Ok(Box::pin(stream::pending()));
+            }
+            self.chat_stream(messages, tools, max_output_tokens, model)
+                .await
+        }
+
         async fn chat_stream(
             &self,
             messages: &[Message],
@@ -14811,6 +14832,11 @@ mod tests {
             config.model_name = Some("model".into());
             config.prompt_memory_flags = delegation_loop_config().prompt_memory_flags;
             config.features_final_evidence_check = buffered;
+            config.gold_config = Some(crate::runtime::config::GoldConfig {
+                enabled: true,
+                goal: Some("finish child work".into()),
+                ..Default::default()
+            });
             let mut session = Session::new(
                 if supervisor {
                     DEFAULT_SUPERVISOR_SESSION_ID
@@ -14839,10 +14865,7 @@ mod tests {
             state.runtime_state.waiting_for_children = Some(wait.clone());
             session.agent_runtime_state = Some(state.runtime_state.clone());
             storage.save_session(&session).await.unwrap();
-            let provider = Arc::new(PartialChildWorkProvider {
-                calls: AtomicUsize::new(0),
-                outcome_seen: AtomicBool::new(false),
-            });
+            let provider = Arc::new(PartialChildWorkProvider::default());
             let tools = Arc::new(PartialChildWorkExecutor::default());
             let (tx, mut rx) = tokio::sync::mpsc::channel(64);
 
@@ -14885,8 +14908,18 @@ mod tests {
                     !matches!(event, AgentEvent::Complete { .. }),
                     "an inherited wait must not publish Complete"
                 );
+                assert!(
+                    !matches!(
+                        event,
+                        AgentEvent::GoldEvaluationStarted { .. }
+                            | AgentEvent::GoldEvaluationCompleted { .. }
+                            | AgentEvent::GoldEvaluationCancelled { .. }
+                    ),
+                    "unexpected Gold evaluation event during an inherited child wait: {event:?}"
+                );
                 events.push(event);
             }
+            assert_eq!(provider.gold_calls.load(Ordering::SeqCst), 0);
             assert_eq!(
                 events
                     .iter()
@@ -14949,10 +14982,7 @@ mod tests {
             assert!(state.runtime_state.waiting_for_children.is_none());
             session.agent_runtime_state = Some(state.runtime_state.clone());
             storage.save_session(&session).await.unwrap();
-            let provider = Arc::new(PartialChildWorkProvider {
-                calls: AtomicUsize::new(0),
-                outcome_seen: AtomicBool::new(false),
-            });
+            let provider = Arc::new(PartialChildWorkProvider::default());
             let (tx, mut rx) = tokio::sync::mpsc::channel(64);
             let sent_complete = super::run_pipeline(
                 &mut session,
@@ -17161,6 +17191,63 @@ mod tests {
             },
             ..AgentLoopConfig::default()
         }
+    }
+
+    #[tokio::test]
+    async fn post_round_gold_defers_new_and_queued_requests_during_bash_wait() {
+        let session = Session::new("gold-bash-wait", "model");
+        let mut state = e2e_loop_state(&session.id);
+        let config = eval_abort_config();
+        let provider: Arc<dyn LLMProvider> = Arc::new(StubProvider);
+        let cancel = CancellationToken::new();
+        let (tx, _rx) = mpsc::channel(16);
+
+        let schedule = |turn, state: &mut _| {
+            super::spawn_gold_evaluation_if_needed(
+                turn,
+                &session,
+                &tx,
+                &config,
+                state,
+                provider.clone(),
+                cancel.clone(),
+            )
+            .unwrap();
+        };
+        let start_queued = |state: &mut _| {
+            super::start_queued_gold_evaluation_if_idle(
+                state,
+                &session,
+                &tx,
+                provider.clone(),
+                &config,
+                cancel.clone(),
+                1,
+            );
+        };
+
+        schedule(0, &mut state);
+        schedule(1, &mut state);
+        let first = state.gold_evaluation.in_flight.take().unwrap();
+        first.join_handle.abort();
+        let _ = first.join_handle.await;
+
+        state.runtime_state.waiting_for_bash = Some(super::WaitingForBashState::for_bash(
+            vec!["running-command".into()],
+            Utc::now(),
+        ));
+        schedule(2, &mut state);
+        start_queued(&mut state);
+        assert!(state.gold_evaluation.in_flight.is_none());
+        let queued = state.gold_evaluation.queued_request.as_ref().unwrap();
+        assert_eq!(queued.request.round_number, 2);
+
+        state.runtime_state.waiting_for_bash = None;
+        start_queued(&mut state);
+        assert!(state.gold_evaluation.queued_request.is_none());
+        let resumed = state.gold_evaluation.in_flight.as_ref().unwrap();
+        assert_eq!(resumed.request.round_number, 2);
+        super::abort_in_flight_evaluations(&mut state, &tx, "run_completed").await;
     }
 
     // The real evaluator runs under a real LocalTaskResources relay. The test
