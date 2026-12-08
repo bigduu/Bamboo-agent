@@ -67,3 +67,17 @@ refine the repository defaults. Without a Git boundary Bamboo reads only the act
 directory. Files above the Git workspace and symlinked instruction files are ignored. A Git
 worktree has its own `.git` boundary and receives the same checked-out repository instructions.
 This context is assembled by the shared runtime prompt path used by both primary and child agents.
+
+## Local Skill installation integrations
+
+On the same machine, send `GET /api/v1/bamboo/skills/local-install-target` to the
+Bamboo Host selected by the user. Version 1 responds with
+`{"schema_version":1,"skills_dir":"<absolute global Skill directory>","linked_bundles":"unsupported"}`.
+The directory comes from the running Host's effective configuration, including
+its selected data directory. Do not infer it from the integration process's
+environment or create a directory from a failed, ambiguous, or remote lookup.
+
+This read-only endpoint uses the usual Bamboo access checks and is for native
+loopback clients, not browser Origins, forwarded requests, or the inference API.
+The response is not cacheable. `unsupported` means the Host does not register
+linked bundles; an integration must not report a symlink installation as usable.
