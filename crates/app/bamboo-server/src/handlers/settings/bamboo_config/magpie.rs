@@ -986,25 +986,12 @@ mod tests {
                 .credential_ref
                 .clone()
                 .expect("the fixture migrated its existing provider key");
-            let revision = state
-                .config_facade
-                .as_ref()
-                .unwrap()
-                .registry()
-                .providers
-                .snapshot()
-                .revision;
             let dir = path.to_path_buf();
             let readable = tokio::task::spawn_blocking(move || {
-                bamboo_config::read_exact_credential_section_snapshot(
-                    dir,
-                    bamboo_config::SectionId::Providers,
-                    Some(revision),
-                )
-                .unwrap()
-                .credential_statuses
-                .iter()
-                .any(|status| status.credential_ref == credential && status.configured)
+                bamboo_config::CredentialStore::open(dir)
+                    .status_with_crypto_validation(&credential)
+                    .unwrap()
+                    .configured
             })
             .await
             .unwrap();
