@@ -346,6 +346,7 @@ struct RetainedResourceBudgetState {
 struct RetainedResourceBudget {
     state: Mutex<RetainedResourceBudgetState>,
     sources: Arc<SourcePool>,
+    linked_library_root: Option<Arc<crate::progressive::source::LinkedLibraryRoot>>,
     selected: Arc<crate::progressive::read::SelectedBudget>,
     // Cold admission may add cached stores. Hot reloads can only reclaim them.
     scoped_admission: Arc<RwLock<()>>,
@@ -882,6 +883,7 @@ async fn snapshot_skill_resources(
     previous: PreviousCatalog<'_>,
     limits: SkillSnapshotLimits,
     captures: &HashMap<SkillId, Arc<CapturedSkill>>,
+    source_pool: &Arc<SourcePool>,
     authored_headers: &storage::AuthoredHeaders,
     reusable_roots: &HashSet<PathBuf>,
 ) -> SkillResult<(HashMap<SkillId, SkillResourceSnapshot>, HashSet<SkillId>)> {
@@ -906,22 +908,77 @@ async fn snapshot_skill_resources(
                 .saturating_add(resources.values().map(|v| v.len()).sum());
             Some(Ok((resources.clone(), bytes)))
         } else if entry.status == WorkflowStatus::Valid {
-            Some(
-                snapshot_bundle_resources(
-                    root,
-                    definition_bytes(definitions.get(&skill_id)),
-                    limits,
-                    captures.get(&skill_id).map(Arc::as_ref),
-                    authored_headers.get(root),
+            let definition_size = definition_bytes(definitions.get(&skill_id));
+            #[cfg(unix)]
+            let linked = if let Some(capture) = captures
+                .get(&skill_id)
+                .filter(|capture| capture.binding.is_linked())
+            {
+                let capture = capture.clone();
+                let pool = source_pool.clone();
+                Some(
+                    tokio::task::spawn_blocking(move || -> SkillResult<_> {
+                        let fixed = definition_size.saturating_add(capture.main_bytes);
+                        if fixed > limits.max_skill_bytes {
+                            return Err(SkillError::Storage(
+                                "linked Skill exceeds per-skill limit".into(),
+                            ));
+                        }
+                        let resources = capture.binding.linked_resources(
+                            &pool,
+                            MAX_WORKFLOW_RESOURCES_PER_SKILL,
+                            MAX_WORKFLOW_RESOURCE_PATH_BYTES,
+                            limits.max_file_bytes,
+                            limits.max_skill_bytes.saturating_sub(fixed),
+                        )?;
+                        let bytes = fixed.saturating_add(resources.values().map(|v| v.len()).sum());
+                        Ok((Arc::new(resources), bytes))
+                    })
+                    .await
+                    .map_err(|error| SkillError::Storage(error.to_string()))?,
                 )
-                .await,
-            )
+            } else {
+                None
+            };
+            #[cfg(not(unix))]
+            let linked = {
+                let _ = source_pool;
+                None
+            };
+            Some(match linked {
+                Some(result) => result,
+                None => {
+                    snapshot_bundle_resources(
+                        root,
+                        definition_size,
+                        limits,
+                        captures.get(&skill_id).map(Arc::as_ref),
+                        authored_headers.get(root),
+                    )
+                    .await
+                }
+            })
         } else {
             None
         };
         let (resources, skill_bytes) = match captured {
             Some(Ok(snapshot)) => snapshot,
+            Some(Err(SkillError::Io(error)))
+                if SourceBudgetExhausted::from_io(&error).is_some() =>
+            {
+                return Err(error.into());
+            }
             rejected => {
+                if captures
+                    .get(&skill_id)
+                    .is_some_and(|capture| capture.binding.is_linked())
+                {
+                    roots.remove(&skill_id);
+                    definitions.remove(&skill_id);
+                    entry.status = WorkflowStatus::Invalid;
+                    entry.last_error = Some("Linked Skill resources could not be captured".into());
+                    continue;
+                }
                 // An invalid winner still shadows lower-priority sources. Only
                 // the same source's complete last-known-good bundle may be reused.
                 let old_bundle = previous.bundle(entry, root);
@@ -1043,6 +1100,14 @@ fn skill_metadata_flag(skill: &SkillDefinition, name: &str) -> bool {
 }
 
 fn loaded_record_is_workflow(record: &LoadedSkillRecord, captures: &CapturedSources) -> bool {
+    if captures
+        .get(&CandidateKey::for_record(record))
+        .is_some_and(|capture| capture.binding.is_linked())
+    {
+        // This source can never enter the ambient legacy Workflow reader,
+        // regardless of metadata supplied in its authored frontmatter.
+        return false;
+    }
     // Explicit user-requested migration materializes a real Skill. The
     // read-only source adapter remains a separate Workflow with the same ID.
     if skill_metadata_flag(&record.skill, "legacy_migration") {
@@ -1726,6 +1791,31 @@ impl SkillStore {
         )
     }
 
+    pub(crate) fn with_linked_library_root(
+        config: SkillStoreConfig,
+        root: &Path,
+    ) -> std::io::Result<Self> {
+        let mut budget = RetainedResourceBudget::default();
+        budget.linked_library_root = Some(Arc::new(budget.sources.approve_linked_library(root)?));
+        Ok(Self::new_with_shared_snapshot_state(
+            config,
+            Arc::new(budget),
+            SkillSnapshotLimits::default(),
+        ))
+    }
+
+    pub fn linked_bundles_enabled(&self) -> bool {
+        self.retained_budget.linked_library_root.is_some()
+    }
+
+    /// Link installation is available only while the same approved directory still exists.
+    pub fn linked_library_available(&self) -> bool {
+        self.retained_budget
+            .linked_library_root
+            .as_ref()
+            .is_some_and(|root| root.is_current(&self.retained_budget.sources))
+    }
+
     fn new_with_shared_snapshot_state(
         config: SkillStoreConfig,
         retained_budget: Arc<RetainedResourceBudget>,
@@ -1881,6 +1971,9 @@ impl SkillStore {
             .map(|s| s.dir)
             .collect::<BTreeSet<_>>();
         roots.insert(Self::plugins_root_dir(&self.config.skills_dir));
+        if let Some(root) = &self.retained_budget.linked_library_root {
+            roots.insert(root.path().to_path_buf());
+        }
         if let Some(parent) = self.config.skills_dir.parent() {
             roots.insert(parent.join("workflows"));
         }
@@ -1901,6 +1994,7 @@ impl SkillStore {
         conditional: bool,
         migrate: bool,
     ) -> SkillResult<usize> {
+        let conditional = conditional && !self.linked_bundles_enabled();
         let previous = self
             .refresh_cache
             .lock()
@@ -1921,11 +2015,15 @@ impl SkillStore {
         if migrate {
             self.migrate_before_reload().await;
         }
-        let observed = refresh::Observation::start(
-            self.input_roots(),
-            Self::plugins_root_dir(&self.config.skills_dir),
-        )
-        .await;
+        let observed = if self.linked_bundles_enabled() {
+            None
+        } else {
+            refresh::Observation::start(
+                self.input_roots(),
+                Self::plugins_root_dir(&self.config.skills_dir),
+            )
+            .await
+        };
         let mut reuse = refresh::Reusable::new();
         if conditional {
             if let Some((old, current)) = previous.as_ref().zip(observed.as_ref()) {
@@ -2005,6 +2103,23 @@ impl SkillStore {
             reuse,
         )
         .await?;
+        #[cfg(unix)]
+        let captures = {
+            let mut captures = captures;
+            if let Some(root) = &self.retained_budget.linked_library_root {
+                storage::add_linked_library_records(
+                    &self.config.skills_dir,
+                    root,
+                    &mut report,
+                    &mut captures,
+                    &self.retained_budget.sources,
+                    self.snapshot_limits.max_file_bytes,
+                    MAX_WORKFLOWS_PER_PUBLICATION,
+                )
+                .await?;
+            }
+            captures
+        };
         let mut legacy_dirs =
             crate::legacy::discover_plugin_legacy_workflow_dirs(&plugins_root).await;
         if let Some(data_dir) = self.config.skills_dir.parent() {
@@ -2088,6 +2203,17 @@ impl SkillStore {
                 Some(&captures),
             )
             .await;
+        for entry in &skill_entries {
+            if entry.status != WorkflowStatus::Valid
+                && previous_sources
+                    .bindings
+                    .get(&entry.id)
+                    .is_some_and(SourceBinding::is_linked)
+            {
+                resolved_roots.remove(&entry.id);
+                resolved_skills.remove(&entry.id);
+            }
+        }
         let (mut resolved_workflows, mut resolved_workflow_roots, mut workflow_entries, _) = self
             .resolve_catalog(
                 workflow_loaded,
@@ -2134,6 +2260,7 @@ impl SkillStore {
             },
             self.snapshot_limits,
             &winner_captures,
+            &self.retained_budget.sources,
             &authored_headers,
             &reusable_roots,
         )
@@ -2151,6 +2278,7 @@ impl SkillStore {
             },
             self.snapshot_limits,
             &HashMap::new(),
+            &self.retained_budget.sources,
             &authored_headers,
             &HashSet::new(),
         )
@@ -2191,7 +2319,8 @@ impl SkillStore {
                 Err(error) => {
                     tracing::debug!(%error, "Skill source publication rejected");
                     let public_error = "SKILL.md: source changed during publication";
-                    if previous_roots.get(&entry.id) == resolved_roots.get(&entry.id)
+                    if !captured.binding.is_linked()
+                        && previous_roots.get(&entry.id) == resolved_roots.get(&entry.id)
                         && previous_skills.contains_key(&entry.id)
                     {
                         resolved_skills
@@ -4259,6 +4388,9 @@ impl SkillStore {
             .into_iter()
             .map(|source| source.dir)
             .collect();
+        if let Some(root) = &self.retained_budget.linked_library_root {
+            raw_roots.insert(root.path().to_path_buf());
+        }
         let plugins_root = Self::plugins_root_dir(&self.config.skills_dir);
         raw_roots.insert(plugins_root);
         if let Some(data_dir) = self.config.skills_dir.parent() {

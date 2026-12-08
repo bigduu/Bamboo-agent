@@ -26,7 +26,21 @@ pub(crate) async fn get_local_install_target(
     }
 
     // Read the live global store, not defaults or the client's environment.
-    let path = std::path::absolute(app.skill_manager.store().skills_dir())?;
+    let store = app.skill_manager.store();
+    let path = std::path::absolute(store.skills_dir())?;
+    let linked_bundles = if store.linked_bundles_enabled() {
+        let manager = app.skill_manager.clone();
+        if tokio::task::spawn_blocking(move || manager.store().linked_library_available())
+            .await
+            .map_err(|error| AppError::InternalError(error.into()))?
+        {
+            "trusted_roots"
+        } else {
+            "unavailable"
+        }
+    } else {
+        "unsupported"
+    };
     let skills_dir = path.to_str().ok_or_else(|| {
         AppError::InternalError(anyhow::anyhow!(
             "Skill install directory is not valid UTF-8"
@@ -37,7 +51,7 @@ pub(crate) async fn get_local_install_target(
         .json(LocalInstallTarget {
             schema_version: 1,
             skills_dir,
-            linked_bundles: "unsupported",
+            linked_bundles,
         }))
 }
 

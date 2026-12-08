@@ -156,11 +156,25 @@ pub async fn init_skill_manager(data_dir: &Path) -> Arc<SkillManager> {
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
 
-    let skill_manager = Arc::new(SkillManager::with_config(SkillStoreConfig {
+    let config = SkillStoreConfig {
         skills_dir: data_dir.join("skills"),
         project_dir,
         active_mode,
-    }));
+    };
+    let linked_root =
+        std::env::var_os("BAMBOO_TRUSTED_LINKED_SKILL_ROOT").filter(|value| !value.is_empty());
+    let skill_manager = Arc::new(match linked_root {
+        Some(root) => {
+            match SkillManager::with_linked_library_root(config.clone(), Path::new(&root)) {
+                Ok(manager) => manager,
+                Err(error) => {
+                    tracing::warn!(%error, "Ignoring the configured trusted Skill Library root");
+                    SkillManager::with_config(config)
+                }
+            }
+        }
+        None => SkillManager::with_config(config),
+    });
     if let Err(error) = skill_manager.initialize().await {
         tracing::warn!("Failed to initialize skill manager: {}", error);
     }
