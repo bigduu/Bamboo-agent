@@ -935,6 +935,17 @@ mod tests {
 
     #[actix_web::test]
     async fn bound_magpie_rejects_same_port_and_revision_after_host_replacement() {
+        fn access_revision(state: &AppState) -> u64 {
+            state
+                .config_facade
+                .as_ref()
+                .unwrap()
+                .registry()
+                .access_control
+                .snapshot()
+                .revision
+        }
+
         async fn fixture_state(
             path: &std::path::Path,
             device: bamboo_config::DeviceCredential,
@@ -949,14 +960,25 @@ mod tests {
             .unwrap();
             let mut state = AppState::new(path.to_path_buf()).await.unwrap();
             state.stop_config_watcher_for_test();
+            // Use the same durable credential transaction as actual pairing.
+            // Using only an in-memory verifier diverges from the on-disk
+            // authority that the provider writer materializes.
             state
-                .config
-                .write()
+                .update_access_control_credentials(
+                    access_revision(&state),
+                    false,
+                    BTreeSet::from([device.device_id.clone()]),
+                    move |config| {
+                        config
+                            .access_control
+                            .get_or_insert_with(Default::default)
+                            .devices
+                            .push(device);
+                        Ok(())
+                    },
+                )
                 .await
-                .access_control
-                .get_or_insert_with(Default::default)
-                .devices
-                .push(device);
+                .unwrap();
             web::Data::new(state)
         }
         fn serve(
@@ -1116,9 +1138,16 @@ mod tests {
         } else {
             (b, a)
         };
-        assert_eq!(confirmed.status(), StatusCode::OK.as_u16());
-        assert_eq!(stale.status(), StatusCode::CONFLICT.as_u16());
-        let receipt: Value = confirmed.json().await.unwrap();
+        let (confirmed_status, stale_status) = (confirmed.status(), stale.status());
+        let (receipt, stale): (Value, Value) =
+            (confirmed.json().await.unwrap(), stale.json().await.unwrap());
+        assert_eq!(
+            confirmed_status,
+            StatusCode::OK.as_u16(),
+            "expected one same-revision winner; responses: {receipt} / {stale}",
+        );
+        assert_eq!(stale_status, StatusCode::CONFLICT.as_u16(), "{stale}");
+        assert_eq!(stale["error"]["code"], "config_revision_conflict");
         assert_eq!(receipt["chat_binding"], "bound");
         let release = json!({
             "expected_revision":receipt["revision"],
@@ -1126,14 +1155,20 @@ mod tests {
         });
         let committed = durable(second_home.path());
         second_state
-            .config
-            .write()
+            .update_access_control_credentials(
+                access_revision(&second_state),
+                false,
+                BTreeSet::new(),
+                |config| {
+                    config.access_control.as_mut().unwrap().devices[0].revoked = true;
+                    Ok(())
+                },
+            )
             .await
-            .access_control
-            .as_mut()
-            .unwrap()
-            .devices[0]
-            .revoked = true;
+            .unwrap();
+        let after_revoke = durable(second_home.path());
+        assert_eq!(after_revoke.0, committed.0);
+
         let rejected = pair(request(reqwest::Method::POST, "/bound/disconnect"))
             .header(HOST_INCARNATION_HEADER, second_nonce)
             .json(&release)
@@ -1141,7 +1176,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rejected.status(), StatusCode::FORBIDDEN.as_u16());
-        assert_eq!(durable(second_home.path()), committed);
+        assert_eq!(durable(second_home.path()), after_revoke);
         let snapshot = second_state.config.read().await;
         assert_eq!(
             snapshot.provider_instances["user-provider"]
@@ -1158,13 +1193,20 @@ mod tests {
             super::super::super::issue_device_token("Rotated synthetic client");
         rotated.device_id = device.device_id.clone();
         second_state
-            .config
-            .write()
+            .update_access_control_credentials(
+                access_revision(&second_state),
+                false,
+                BTreeSet::from([rotated.device_id.clone()]),
+                move |config| {
+                    config.access_control.as_mut().unwrap().devices[0] = rotated;
+                    Ok(())
+                },
+            )
             .await
-            .access_control
-            .as_mut()
-            .unwrap()
-            .devices[0] = rotated;
+            .unwrap();
+        let after_rotation = durable(second_home.path());
+        assert_eq!(after_rotation.0, committed.0);
+
         let rejected = pair(request(reqwest::Method::POST, "/bound/disconnect"))
             .header(HOST_INCARNATION_HEADER, second_nonce)
             .json(&release)
@@ -1172,7 +1214,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rejected.status(), StatusCode::FORBIDDEN.as_u16());
-        assert_eq!(durable(second_home.path()), committed);
+        assert_eq!(durable(second_home.path()), after_rotation);
         let released = request(reqwest::Method::POST, "/bound/disconnect")
             .bearer_auth(&rotated_token)
             .header("x-device-id", &device.device_id)
