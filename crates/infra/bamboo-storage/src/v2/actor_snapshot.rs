@@ -187,6 +187,8 @@ mod supported {
     use std::ffi::OsStr;
     use std::path::Path;
 
+    const PRESENTATION_AND_ACTOR_ROW_CAP: usize = 512 * 1024;
+
     pub(super) fn selector(id: &str) -> Result<(), Error> {
         if id.is_empty()
             || id.trim() != id
@@ -580,7 +582,7 @@ mod supported {
         }
         if let Some(bytes) = directory.read(
             super::super::session_metadata::FILE_NAME,
-            budget.limits.file_bytes,
+            PRESENTATION_AND_ACTOR_ROW_CAP,
             budget,
         )? {
             let metadata = decode::<super::super::session_metadata::Presentation>(&bytes)?;
@@ -603,7 +605,11 @@ mod supported {
         }
         bamboo_domain::ActorSession::from_session(&session)
             .map_err(|_| Error::InconsistentAuthority)?;
-        let row = directory.read("actor-authority.json", budget.limits.file_bytes, budget)?;
+        let row = directory.read(
+            "actor-authority.json",
+            PRESENTATION_AND_ACTOR_ROW_CAP,
+            budget,
+        )?;
         let marker = directory.read("actor-authority.initialized.json", 4096, budget)?;
         let row = match (row, marker) {
             (None, None) => None, // Historical/cold absence stays unknown: never ensure/create.
