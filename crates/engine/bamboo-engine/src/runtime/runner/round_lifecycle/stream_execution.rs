@@ -105,10 +105,10 @@ struct ModelUsageGuard<'a> {
     metrics: Option<&'a bamboo_metrics::MetricsCollector>,
     metrics_session_id: &'a str,
     call_id: uuid::Uuid,
-    root_receipt: Option<RootModelUsageWriter<'a>>,
+    receipt: Option<ModelUsageWriter<'a>>,
 }
 
-struct RootModelUsageWriter<'a> {
+struct ModelUsageWriter<'a> {
     persistence: &'a dyn RuntimeSessionPersistence,
     provider_id: Option<&'a str>,
     model_id: &'a str,
@@ -121,17 +121,18 @@ impl ModelUsageGuard<'_> {
         usage: Option<crate::runtime::stream::handler::ProviderUsageSnapshot>,
         completion: &CompletionDiagnostics,
     ) -> Result<Option<bamboo_domain::ModelCallUsage>, AgentError> {
-        if let Some(root) = &self.root_receipt {
+        if let Some(writer) = &self.receipt {
             let receipt_usage = completion.observed_provider_usage().or(usage);
             let call = ProviderModelCallUsage {
                 call_id: self.call_id,
-                provider_id: root.provider_id.and_then(usage_identifier),
-                model_id: usage_identifier(root.model_id),
+                provider_id: writer.provider_id.and_then(usage_identifier),
+                model_id: usage_identifier(writer.model_id),
                 status: status.clone(),
                 usage: provider_usage_evidence(receipt_usage),
             };
-            root.persistence
-                .commit_root_model_call_usage(self.metrics_session_id, self.session_birth, call)
+            writer
+                .persistence
+                .commit_model_call_usage(self.metrics_session_id, self.session_birth, call)
                 .await
                 .map_err(|error| {
                     AgentError::LLMNonRetryable(format!(
@@ -185,9 +186,9 @@ impl ModelUsageGuard<'_> {
 
 impl Drop for ModelUsageGuard<'_> {
     fn drop(&mut self) {
-        // An abandoned future cannot acknowledge a durable Root call from
+        // An abandoned future cannot acknowledge a durable provider call from
         // Drop. Explicit success, failure and Stop settle before publishing.
-        if self.root_receipt.is_none() {
+        if self.receipt.is_none() {
             let _ = self.publish(
                 bamboo_infrastructure::telemetry::dropped_model_call_status(),
                 None,
@@ -2645,14 +2646,20 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         metrics: config.metrics_collector.as_ref(),
         metrics_session_id: session_id,
         call_id: call_uuid,
-        root_receipt: config
+        receipt: config
             .persistence
             .as_deref()
             .filter(|persistence| {
-                persistence.records_root_model_call_usage()
+                let managed_child = session.kind == bamboo_domain::SessionKind::Child
+                    && (config.ticket_worker_plan.is_some()
+                        || session
+                            .metadata
+                            .contains_key(crate::ticket_runtime::TICKET_DISPATCH_KEY));
+                persistence.records_model_call_usage()
                     && !crate::ticket_runtime::is_managed_work_root(session)
+                    && !managed_child
             })
-            .map(|persistence| RootModelUsageWriter {
+            .map(|persistence| ModelUsageWriter {
                 persistence,
                 provider_id: provider_name.or(provider_type),
                 model_id: model,

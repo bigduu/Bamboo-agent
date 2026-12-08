@@ -124,6 +124,7 @@ pub use provider_transcript_metrics::{
     ProviderTranscriptRetentionMetrics,
 };
 mod history_pages;
+mod model_call_usage;
 mod recent_history;
 mod root_actor_input;
 #[cfg(test)]
@@ -133,7 +134,6 @@ mod root_actor_runtime;
 mod root_birth_tests;
 #[cfg(test)]
 mod root_live_bootstrap_tests;
-mod root_model_call_usage;
 mod scoped_loop_control;
 #[cfg(test)]
 mod scoped_loop_control_tests;
@@ -10044,6 +10044,18 @@ impl Storage for SessionStoreV2 {
     ) -> io::Result<()> {
         self.publish_child_actor_runtime_event_impl(owner, publish)
             .await
+    }
+
+    fn supports_child_model_call_usage(&self) -> bool {
+        true
+    }
+
+    async fn commit_child_model_call_usage(
+        &self,
+        owner: &bamboo_domain::ChildActorRuntimeWrite,
+        call: bamboo_domain::ProviderModelCallUsage,
+    ) -> io::Result<()> {
+        self.commit_child_model_call_usage_impl(owner, call).await
     }
 
     fn bind_root_actor_inbox(

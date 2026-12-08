@@ -1,6 +1,10 @@
 use std::{io, path::Path};
 
-use bamboo_domain::{ProviderModelCallUsage, RootActorRuntimeWrite, RootModelCallUsageReceipt};
+use bamboo_domain::{
+    ChildActorRuntimeWrite, ChildModelCallUsageReceipt, ProviderModelCallUsage,
+    RootActorRuntimeWrite, RootModelCallUsageReceipt,
+};
+use serde::{de::DeserializeOwned, Serialize};
 use uuid::Uuid;
 
 use super::{
@@ -10,11 +14,18 @@ use super::{
 
 const SCHEMA_VERSION: u8 = 1;
 
-fn receipt_filename(call_id: Uuid) -> String {
+fn root_receipt_filename(call_id: Uuid) -> String {
     format!("root-model-call-usage-{call_id}.json")
 }
 
-fn read_receipt(path: &Path) -> io::Result<Option<RootModelCallUsageReceipt>> {
+fn child_receipt_filename(call_id: Uuid) -> String {
+    format!("child-model-call-usage-{call_id}.json")
+}
+
+fn read_receipt<T: DeserializeOwned>(
+    path: &Path,
+    schema_version: impl FnOnce(&T) -> u8,
+) -> io::Result<Option<T>> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() => {}
         Ok(_) => {
@@ -26,14 +37,43 @@ fn read_receipt(path: &Path) -> io::Result<Option<RootModelCallUsageReceipt>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     }
-    let receipt: RootModelCallUsageReceipt = serde_json::from_slice(&std::fs::read(path)?)?;
-    if receipt.schema_version != SCHEMA_VERSION {
+    let receipt = serde_json::from_slice(&std::fs::read(path)?)?;
+    if schema_version(&receipt) != SCHEMA_VERSION {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "unsupported usage receipt schema",
         ));
     }
     Ok(Some(receipt))
+}
+
+/// The calling writer job holds the physical guards through the revalidation,
+/// durable publication, and any failed-write cleanup.
+fn commit_receipt<T: DeserializeOwned + Serialize + PartialEq>(
+    path: &Path,
+    receipt: &T,
+    schema_version: impl FnOnce(&T) -> u8,
+    revalidate: &dyn Fn() -> io::Result<()>,
+) -> io::Result<()> {
+    if let Some(existing) = read_receipt(path, schema_version)? {
+        if &existing != receipt {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "model call ID already has a different usage receipt",
+            ));
+        }
+        revalidate()?;
+        // Finish a retry if the original rename landed before its
+        // directory sync returned.
+        return sync_parent_directory_entry_blocking(path);
+    }
+    let bytes = serde_json::to_vec(receipt)?;
+    durable_atomic_write_blocking(path, &bytes, |phase| {
+        if phase == DurableWritePhase::BeforeReplace {
+            revalidate()?;
+        }
+        Ok(())
+    })
 }
 
 impl SessionStoreV2 {
@@ -46,7 +86,7 @@ impl SessionStoreV2 {
         let path = self
             .sessions_dir
             .join(&owner.fence.actor_id)
-            .join(receipt_filename(call.call_id));
+            .join(root_receipt_filename(call.call_id));
         let receipt = RootModelCallUsageReceipt {
             schema_version: SCHEMA_VERSION,
             root_session_id: owner.fence.actor_id.clone(),
@@ -55,30 +95,10 @@ impl SessionStoreV2 {
             activation_attempt: owner.fence.attempt,
             call,
         };
-        // The existing Root writer job holds the physical locks through the
-        // identity check, durable publication, and any failed-write cleanup.
         self.publish_root_actor_runtime_event_impl(
             owner,
             Box::new(move |revalidate| {
-                if let Some(existing) = read_receipt(&path)? {
-                    if existing != receipt {
-                        return Err(io::Error::new(
-                            io::ErrorKind::AlreadyExists,
-                            "model call ID already has a different usage receipt",
-                        ));
-                    }
-                    revalidate()?;
-                    // Finish a retry if the original rename landed before its
-                    // directory sync returned.
-                    return sync_parent_directory_entry_blocking(&path);
-                }
-                let bytes = serde_json::to_vec(&receipt)?;
-                durable_atomic_write_blocking(&path, &bytes, |phase| {
-                    if phase == DurableWritePhase::BeforeReplace {
-                        revalidate()?;
-                    }
-                    Ok(())
-                })
+                commit_receipt(&path, &receipt, |stored| stored.schema_version, revalidate)
             }),
         )
         .await
@@ -95,11 +115,78 @@ impl SessionStoreV2 {
         let path = self
             .sessions_dir
             .join(&root_session_id)
-            .join(receipt_filename(call_id));
+            .join(root_receipt_filename(call_id));
         tokio::task::spawn_blocking(move || {
-            let receipt = read_receipt(&path)?;
+            let receipt = read_receipt(&path, |stored: &RootModelCallUsageReceipt| {
+                stored.schema_version
+            })?;
             if receipt.as_ref().is_some_and(|receipt| {
                 receipt.root_session_id != root_session_id || receipt.call.call_id != call_id
+            }) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "usage receipt identity mismatch",
+                ));
+            }
+            Ok(receipt)
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
+    pub(super) async fn commit_child_model_call_usage_impl(
+        &self,
+        owner: &ChildActorRuntimeWrite,
+        call: ProviderModelCallUsage,
+    ) -> io::Result<()> {
+        validate_session_id(&owner.root_session_id)?;
+        validate_session_id(&owner.fence.actor_id)?;
+        let path = self
+            .abs_path_from_rel(&Self::child_rel_path(
+                &owner.root_session_id,
+                &owner.fence.actor_id,
+            ))
+            .join(child_receipt_filename(call.call_id));
+        let receipt = ChildModelCallUsageReceipt {
+            schema_version: SCHEMA_VERSION,
+            root_session_id: owner.root_session_id.clone(),
+            child_session_id: owner.fence.actor_id.clone(),
+            session_created_at: owner.created_at,
+            run_id: owner.fence.run_id.clone(),
+            activation_attempt: owner.fence.attempt,
+            call,
+        };
+        self.publish_child_actor_runtime_event_impl(
+            owner,
+            Box::new(move |revalidate| {
+                commit_receipt(&path, &receipt, |stored| stored.schema_version, revalidate)
+            }),
+        )
+        .await
+    }
+
+    /// Look up the immutable receipt for a previously observed Child call ID.
+    pub async fn load_child_model_call_usage(
+        &self,
+        root_session_id: &str,
+        child_session_id: &str,
+        call_id: Uuid,
+    ) -> io::Result<Option<ChildModelCallUsageReceipt>> {
+        validate_session_id(root_session_id)?;
+        validate_session_id(child_session_id)?;
+        let path = self
+            .abs_path_from_rel(&Self::child_rel_path(root_session_id, child_session_id))
+            .join(child_receipt_filename(call_id));
+        let root_session_id = root_session_id.to_owned();
+        let child_session_id = child_session_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let receipt = read_receipt(&path, |stored: &ChildModelCallUsageReceipt| {
+                stored.schema_version
+            })?;
+            if receipt.as_ref().is_some_and(|receipt| {
+                receipt.root_session_id != root_session_id
+                    || receipt.child_session_id != child_session_id
+                    || receipt.call.call_id != call_id
             }) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,

@@ -211,6 +211,21 @@ pub trait RuntimeSessionPersistence: Send + Sync {
         None
     }
 
+    /// Whether this execution owns a durable model call usage writer.
+    fn records_model_call_usage(&self) -> bool {
+        self.records_root_model_call_usage()
+    }
+
+    async fn commit_model_call_usage(
+        &self,
+        session_id: &str,
+        session_birth: chrono::DateTime<chrono::Utc>,
+        call: crate::ProviderModelCallUsage,
+    ) -> io::Result<()> {
+        self.commit_root_model_call_usage(session_id, session_birth, call)
+            .await
+    }
+
     /// Whether this execution has a bound Root writer and durable usage storage.
     fn records_root_model_call_usage(&self) -> bool {
         false
@@ -893,6 +908,21 @@ impl<T: RuntimeSessionPersistence + ?Sized> RuntimeSessionPersistence for Arc<T>
 
     fn root_actor_writer(&self) -> Option<crate::RootActorRuntimeWrite> {
         (**self).root_actor_writer()
+    }
+
+    fn records_model_call_usage(&self) -> bool {
+        (**self).records_model_call_usage()
+    }
+
+    async fn commit_model_call_usage(
+        &self,
+        session_id: &str,
+        session_birth: chrono::DateTime<chrono::Utc>,
+        call: crate::ProviderModelCallUsage,
+    ) -> io::Result<()> {
+        (**self)
+            .commit_model_call_usage(session_id, session_birth, call)
+            .await
     }
 
     fn records_root_model_call_usage(&self) -> bool {

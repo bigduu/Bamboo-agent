@@ -3340,8 +3340,16 @@ async fn message_only_provider(
     } else {
         (json!({"content":"auxiliary"}), "stop")
     };
-    let event = json!({"id":"f2-message-only","object":"chat.completion.chunk",
+    let mut event = json!({"id":"f2-message-only","object":"chat.completion.chunk",
         "choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
+    if body["model"] == "plain-child" {
+        event["usage"] = json!({
+            "prompt_tokens": 41,
+            "completion_tokens": 7,
+            "total_tokens": 48,
+            "prompt_tokens_details": { "cached_tokens": 0 }
+        });
+    }
     HttpResponse::Ok()
         .content_type("text/event-stream")
         .body(format!("data: {event}\n\ndata: [DONE]\n\n"))
@@ -4063,6 +4071,58 @@ async fn message_only_fixture(
             cold.metadata["runtime.child_completion_source_v1"],
             completed.metadata["runtime.child_completion_source_v1"]
         );
+        if browser.is_none() {
+            let prompt_usage = cold
+                .token_usage
+                .as_ref()
+                .and_then(|usage| usage.provider_prompt_usage)
+                .expect("the local Child retained provider-reported prompt usage");
+            assert_eq!(prompt_usage.input_tokens, 41);
+            assert_eq!(prompt_usage.cache_read_input_tokens, 0);
+            let child_dir = data
+                .join("sessions")
+                .join(&cold.root_session_id)
+                .join("children")
+                .join(&id);
+            let call_ids: Vec<_> = std::fs::read_dir(child_dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .filter_map(|name| {
+                    let call_id = name
+                        .to_str()?
+                        .strip_prefix("child-model-call-usage-")?
+                        .strip_suffix(".json")?;
+                    Some(uuid::Uuid::parse_str(call_id).unwrap())
+                })
+                .collect();
+            assert_eq!(call_ids.len(), 1, "one durable receipt per provider call");
+            let receipt = cold_store
+                .load_child_model_call_usage(&cold.root_session_id, &id, call_ids[0])
+                .await
+                .unwrap()
+                .expect("the Child call receipt survives Host shutdown");
+            assert_eq!(receipt.schema_version, 1);
+            assert_eq!(receipt.root_session_id, cold_root.id);
+            assert_eq!(receipt.child_session_id, cold.id);
+            assert_eq!(receipt.session_created_at, cold.created_at);
+            assert_eq!(receipt.run_id, activation.run_id);
+            assert_eq!(receipt.activation_attempt, cold_actor.actor.current_attempt);
+            assert_eq!(receipt.call.call_id, call_ids[0]);
+            assert_eq!(receipt.call.model_id.as_deref(), Some("plain-child"));
+            assert_eq!(receipt.call.status, bamboo_domain::ModelCallStatus::Success);
+            assert_eq!(
+                receipt.call.usage,
+                bamboo_domain::ProviderUsageEvidence::Confirmed {
+                    counts: bamboo_domain::ModelTokenUsage {
+                        input_tokens: Some(41),
+                        output_tokens: Some(7),
+                        cache_read_input_tokens: Some(0),
+                        ..Default::default()
+                    },
+                    total_tokens: Some(48),
+                }
+            );
+        }
     }
     if let Some(browser) = &browser {
         let (mut restarted, _) = start_with_static_dir(&data, port, Some(&browser.static_dir));
