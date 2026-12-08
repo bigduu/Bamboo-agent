@@ -184,6 +184,14 @@ pub(crate) fn bamboo_relative_routes() -> impl HttpServiceFactory {
             web::put().to(settings::put_provider_settings_section),
         )
         .route(
+            "/bamboo/settings/magpie/connect",
+            web::post().to(settings::connect_magpie_provider),
+        )
+        .route(
+            "/bamboo/settings/magpie/disconnect",
+            web::post().to(settings::disconnect_magpie_provider),
+        )
+        .route(
             "/bamboo/config/sections/providers",
             web::get().to(settings::get_provider_section),
         )

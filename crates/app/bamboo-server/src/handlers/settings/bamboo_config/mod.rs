@@ -2,6 +2,7 @@ mod codex;
 mod config_endpoints;
 mod connect;
 mod credentials;
+mod magpie;
 mod notifications;
 mod proxy_auth;
 mod sections;
@@ -22,6 +23,7 @@ pub use credentials::{
     clear_credential, get_credential_status, get_live_config_health, list_credentials,
     replace_credential, reset_credentials,
 };
+pub use magpie::{connect_magpie_provider, disconnect_magpie_provider};
 pub use notifications::{get_notification_config, put_notification_config};
 pub use proxy_auth::{get_proxy_auth_status, set_proxy_auth};
 pub(super) use sections::map_mutation_error;
