@@ -54,6 +54,7 @@ pub struct OpenAIProvider {
     base_url: String,
     responses_only_models: Vec<String>,
     wire_protocol: OpenAiWireProtocol,
+    pinned_inference_client: Option<Client>,
     tool_search_execution: Option<ResponsesToolSearchExecution>,
     default_reasoning_effort: Option<ReasoningEffort>,
     explicit_prompt_cache: bool,
@@ -89,6 +90,7 @@ impl OpenAIProvider {
             base_url: "https://api.openai.com/v1".to_string(),
             responses_only_models: vec![],
             wire_protocol: OpenAiWireProtocol::Legacy,
+            pinned_inference_client: None,
             tool_search_execution: None,
             default_reasoning_effort: None,
             explicit_prompt_cache: true,
@@ -154,10 +156,30 @@ impl OpenAIProvider {
         parser
     }
 
-    /// Pin the upstream wire protocol, or preserve legacy model heuristics.
-    pub fn with_wire_protocol(mut self, protocol: OpenAiWireProtocol) -> Self {
+    /// Pin inference without changing redirect behavior for model discovery.
+    pub(crate) fn with_pinned_inference_protocol(
+        mut self,
+        protocol: OpenAiWireProtocol,
+        client: Client,
+    ) -> Self {
+        debug_assert_ne!(protocol, OpenAiWireProtocol::Legacy);
         self.wire_protocol = protocol;
+        self.pinned_inference_client = Some(client);
         self
+    }
+
+    fn inference_client(&self) -> &Client {
+        self.pinned_inference_client
+            .as_ref()
+            .unwrap_or(&self.client)
+    }
+
+    fn pinned_redirect_error(&self, status: reqwest::StatusCode) -> Option<LLMError> {
+        (self.pinned_inference_client.is_some() && status.is_redirection()).then(|| {
+            LLMError::RequestFailed(format!(
+                "The pinned OpenAI inference endpoint returned HTTP {status}. Redirects are disabled for explicit protocols; configure the final base URL."
+            ))
+        })
     }
 
     /// Configure models that must use Responses API upstream in legacy mode.
@@ -467,7 +489,7 @@ impl OpenAIProvider {
         let responses_url = format!("{}/responses", self.base_url);
         let response =
             crate::retry::send_provider_request(&crate::retry::global(), "OpenAI", || {
-                self.client
+                self.inference_client()
                     .post(&responses_url)
                     .headers(headers.clone())
                     .json(&body)
@@ -476,6 +498,9 @@ impl OpenAIProvider {
 
         if !response.status().is_success() {
             let status = response.status();
+            if let Some(error) = self.pinned_redirect_error(status) {
+                return Err(error);
+            }
             let text = response.text().await?;
 
             // The upstream can no longer resolve the stateful continuation id —
@@ -552,7 +577,7 @@ impl OpenAIProvider {
                 )?;
                 let fallback =
                     crate::retry::send_provider_request(&crate::retry::global(), "OpenAI", || {
-                        self.client
+                        self.inference_client()
                             .post(&responses_url)
                             .headers(fallback_headers.clone())
                             .json(&fallback_body)
@@ -561,6 +586,9 @@ impl OpenAIProvider {
 
                 if !fallback.status().is_success() {
                     let fallback_status = fallback.status();
+                    if let Some(error) = self.pinned_redirect_error(fallback_status) {
+                        return Err(error);
+                    }
                     let fallback_text = fallback.text().await?;
                     return Err(LLMError::Api(format!(
                         "HTTP {}: {}",
@@ -929,7 +957,7 @@ impl LLMProvider for OpenAIProvider {
             &crate::retry::global(),
             "OpenAI",
             |body| {
-                self.client
+                self.inference_client()
                     .post(&chat_url)
                     .headers(headers.clone())
                     .json(body)
@@ -991,6 +1019,9 @@ impl LLMProvider for OpenAIProvider {
                 ));
             }
             ChatCompletionsResponse::Rejected { status, body, .. } => {
+                if let Some(error) = self.pinned_redirect_error(status) {
+                    return Err(error);
+                }
                 return Err(LLMError::Api(format!("HTTP {status}: {body}")));
             }
         };
@@ -2149,6 +2180,62 @@ mod tests {
             if should_fallback {
                 assert_eq!(requests[1].url.path(), "/v1/responses");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_openai_wire_disables_inference_redirects_but_not_catalog_redirects() {
+        for (mode, source, target, status) in [
+            (
+                "chat_completions",
+                "/v1/chat/completions",
+                "/v1/responses",
+                307,
+            ),
+            ("responses", "/v1/responses", "/v1/chat/completions", 308),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path(source))
+                .respond_with(ResponseTemplate::new(status).insert_header("location", target))
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path(target))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(0)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/v1/models"))
+                .respond_with(ResponseTemplate::new(307).insert_header("location", "/catalog"))
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/catalog"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(json!({"data":[{"id":"fixture"}]})),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            let provider =
+                explicit_wire_fixture_provider(format!("{}/v1", server.uri()), Some(mode), vec![])
+                    .await;
+            assert_eq!(
+                provider.list_models().await.unwrap(),
+                vec!["fixture".to_owned()]
+            );
+            let result = provider
+                .chat_stream(&[Message::user("hello")], &[], Some(1024), "fixture")
+                .await;
+            assert!(matches!(result, Err(LLMError::RequestFailed(message))
+                if message.contains("Redirects are disabled") && message.contains("configure the final base URL")));
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(requests.len(), 3);
+            assert_eq!(requests[2].url.path(), source);
         }
     }
 

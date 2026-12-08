@@ -190,7 +190,9 @@ GLM's `/anthropic` endpoint). Existing Bodhi gateway configurations use
 
 OpenAI provider **instances** can set `openai_wire_protocol` to
 `chat_completions` or `responses` to pin the upstream endpoint regardless
-of the model alias. A pinned instance does not switch protocols on rejection.
+of the model alias. A pinned instance does not switch protocols on rejection
+or follow inference redirects. Use the final base URL for hosted endpoints
+that return redirects. Model catalog discovery keeps its prior behavior.
 Omission or `legacy` preserves the existing `responses_only_models`
 matching and Chat-to-Responses compatibility fallback on an unpinned instance.
 Omitting the field from an existing instance settings update preserves its

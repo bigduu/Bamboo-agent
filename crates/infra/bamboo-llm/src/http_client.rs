@@ -43,6 +43,14 @@ pub fn build_http_client(config: &Config) -> Result<Client, LLMError> {
     Ok(client_builder(config)?.build()?)
 }
 
+/// Pin inference to the configured endpoint instead of allowing redirect-driven
+/// replay of the request body on a different path or origin.
+pub(crate) fn build_pinned_inference_client(config: &Config) -> Result<Client, LLMError> {
+    Ok(client_builder(config)?
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?)
+}
+
 pub(crate) fn default_http_client() -> Client {
     provider_client_builder()
         .build()

@@ -154,9 +154,14 @@ pub async fn create_provider_from_instance(
                 return Err(LLMError::Auth("OpenAI API key is required".to_string()));
             }
 
-            let mut provider = OpenAIProvider::new(&instance.api_key)
-                .with_client(http_client.clone())
-                .with_wire_protocol(wire_protocol);
+            let mut provider =
+                OpenAIProvider::new(&instance.api_key).with_client(http_client.clone());
+            if wire_protocol != bamboo_config::OpenAiWireProtocol::Legacy {
+                provider = provider.with_pinned_inference_protocol(
+                    wire_protocol,
+                    crate::http_client::build_pinned_inference_client(config)?,
+                );
+            }
             #[cfg(feature = "litellm-wire-types")]
             if use_litellm_wire_types {
                 provider = provider
