@@ -1,9 +1,12 @@
 //! Non-destructive, idempotent adapters for pre-catalog workflow formats.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+use cap_std::fs::{Dir, OpenOptions};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -832,14 +835,143 @@ fn is_owned_legacy_skill(raw: &str, target: &Path, source: &Path) -> bool {
         })
 }
 
-// A bundle directory selected through a Skill Library link is read-only for
-// Bamboo's legacy adapters. An absent bundle is still a normal create target.
-async fn legacy_bundle_is_link(path: &Path) -> SkillResult<bool> {
-    match tokio::fs::symlink_metadata(path).await {
-        Ok(metadata) => Ok(metadata.file_type().is_symlink()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
+// All bundle mutations are relative to a held ordinary directory. Checking a
+// path and later reopening it would allow the name to become a Library link
+// between validation, staging, publication, or cleanup.
+enum LegacyBundle {
+    Missing,
+    Blocked,
+    Ordinary(Dir),
+}
+
+fn open_legacy_bundle(root: &Path, id: &str, create: bool) -> io::Result<LegacyBundle> {
+    let parent = root
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let root_name = root.file_name().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "missing Skill directory name")
+    })?;
+    if create {
+        std::fs::create_dir_all(parent)?;
     }
+    let parent = match Dir::open_ambient_dir(parent, cap_std::ambient_authority()) {
+        Ok(parent) => parent,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(LegacyBundle::Missing),
+        Err(error) => return Err(error),
+    };
+    let Some(root) = open_legacy_child(&parent, Path::new(root_name), create)? else {
+        return match parent.symlink_metadata(root_name) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(LegacyBundle::Missing),
+            _ => Ok(LegacyBundle::Blocked),
+        };
+    };
+    match root.open_dir_nofollow(id) {
+        Ok(dir) => Ok(LegacyBundle::Ordinary(dir)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !create => {
+            Ok(LegacyBundle::Missing)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            match open_legacy_child(&root, Path::new(id), true)? {
+                Some(dir) => Ok(LegacyBundle::Ordinary(dir)),
+                None => Ok(LegacyBundle::Blocked),
+            }
+        }
+        Err(error) => match root.symlink_metadata(id) {
+            Ok(metadata) if !metadata.is_dir() => Ok(LegacyBundle::Blocked),
+            _ => Err(error),
+        },
+    }
+}
+
+fn open_legacy_child(parent: &Dir, name: &Path, create: bool) -> io::Result<Option<Dir>> {
+    if create {
+        match parent.create_dir(name) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    match parent.open_dir_nofollow(name) {
+        Ok(dir) => Ok(Some(dir)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => match parent.symlink_metadata(name) {
+            Ok(metadata) if !metadata.is_dir() => Ok(None),
+            _ => Err(error),
+        },
+    }
+}
+
+fn legacy_bundle_read(dir: &Dir, name: &str) -> io::Result<String> {
+    let metadata = dir.symlink_metadata(name)?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not an ordinary Skill file",
+        ));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = dir.open_with(name, &options)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not an ordinary Skill file",
+        ));
+    }
+    let mut contents = String::new();
+    file.take(MAX_LEGACY_WORKFLOW_FILE_BYTES as u64 + 1)
+        .read_to_string(&mut contents)?;
+    if contents.len() > MAX_LEGACY_WORKFLOW_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "legacy Skill file too large",
+        ));
+    }
+    Ok(contents)
+}
+
+fn publish_legacy_bundle_file(
+    dir: &Dir,
+    target: &str,
+    content: &[u8],
+    replace: bool,
+) -> io::Result<()> {
+    let (temporary, mut file) = loop {
+        let sequence = STAGING_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let name = format!(".{target}.{}.{}.tmp", std::process::id(), sequence);
+        match dir.open_with(&name, OpenOptions::new().write(true).create_new(true)) {
+            Ok(file) => break (name, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+    let result = (|| {
+        file.write_all(content)?;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+        if replace {
+            dir.rename(&temporary, dir, target)
+        } else {
+            dir.hard_link(&temporary, dir, target)
+        }
+    })();
+    let _ = dir.remove_file(&temporary);
+    result
+}
+
+async fn legacy_io<T: Send + 'static>(
+    work: impl FnOnce() -> SkillResult<T> + Send + 'static,
+) -> SkillResult<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| io::Error::other(error.to_string()))?
 }
 
 /// Synchronize one legacy source into its adapter bundle. Existing non-legacy bundles are never
@@ -853,11 +985,7 @@ pub async fn sync_legacy_markdown_bundle(
     if !is_valid_skill_id(id) {
         return Err(SkillError::InvalidId(id.to_string()));
     }
-    let target_dir = skills_dir.join(id);
-    if legacy_bundle_is_link(&target_dir).await? {
-        return Ok(LegacySyncOutcome::Conflict);
-    }
-    let target = target_dir.join("SKILL.md");
+    let target = skills_dir.join(id).join("SKILL.md");
     let legacy_name = source
         .file_stem()
         .and_then(|value| value.to_str())
@@ -873,51 +1001,38 @@ pub async fn sync_legacy_markdown_bundle(
         }
     }))?;
     let content = format!("---\n{frontmatter}---\n\n{}\n", body.trim_end());
-    let existing = match tokio::fs::read_to_string(&target).await {
-        Ok(existing) => Some(existing),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.into()),
-    };
-    if let Some(existing) = existing {
-        if !is_owned_legacy_skill(&existing, &target, source) {
+    let (source, skills_dir, id) = (source.to_owned(), skills_dir.to_owned(), id.to_owned());
+    legacy_io(move || {
+        let LegacyBundle::Ordinary(dir) = open_legacy_bundle(&skills_dir, &id, true)? else {
             return Ok(LegacySyncOutcome::Conflict);
+        };
+        match legacy_bundle_read(&dir, "SKILL.md") {
+            Ok(existing) => {
+                if !is_owned_legacy_skill(&existing, &target, &source) {
+                    return Ok(LegacySyncOutcome::Conflict);
+                }
+                if existing == content {
+                    return Ok(LegacySyncOutcome::Unchanged);
+                }
+                publish_legacy_bundle_file(&dir, "SKILL.md", content.as_bytes(), true)?;
+                Ok(LegacySyncOutcome::Updated)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                match publish_legacy_bundle_file(&dir, "SKILL.md", content.as_bytes(), false) {
+                    Ok(()) => Ok(LegacySyncOutcome::Imported),
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                        Ok(LegacySyncOutcome::Conflict)
+                    }
+                    Err(error) => Err(error.into()),
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                Ok(LegacySyncOutcome::Conflict)
+            }
+            Err(error) => Err(error.into()),
         }
-        if existing == content {
-            return Ok(LegacySyncOutcome::Unchanged);
-        }
-        let (temporary, mut file) = unique_staging_file(&target_dir, "SKILL.md").await?;
-        if let Err(error) = async {
-            file.write_all(content.as_bytes()).await?;
-            file.flush().await?;
-            file.sync_all().await?;
-            drop(file);
-            atomic_replace_file(&temporary, &target).await
-        }
-        .await
-        {
-            let _ = tokio::fs::remove_file(&temporary).await;
-            return Err(error.into());
-        }
-        return Ok(LegacySyncOutcome::Updated);
-    }
-    tokio::fs::create_dir_all(&target_dir).await?;
-    let (temporary, mut file) = unique_staging_file(&target_dir, "SKILL.md").await?;
-    if let Err(error) = async {
-        file.write_all(content.as_bytes()).await?;
-        file.flush().await?;
-        file.sync_all().await?;
-        tokio::fs::hard_link(&temporary, &target).await
-    }
+    })
     .await
-    {
-        let _ = tokio::fs::remove_file(&temporary).await;
-        if error.kind() == std::io::ErrorKind::AlreadyExists {
-            return Ok(LegacySyncOutcome::Conflict);
-        }
-        return Err(error.into());
-    }
-    let _ = tokio::fs::remove_file(&temporary).await;
-    Ok(LegacySyncOutcome::Imported)
 }
 
 pub async fn legacy_bundle_preflight(
@@ -928,16 +1043,19 @@ pub async fn legacy_bundle_preflight(
     if !is_valid_skill_id(id) {
         return Err(SkillError::InvalidId(id.to_string()));
     }
-    let directory = skills_dir.join(id);
-    if legacy_bundle_is_link(&directory).await? {
-        return Ok(false);
-    }
-    let target = directory.join("SKILL.md");
-    match tokio::fs::read_to_string(&target).await {
-        Ok(raw) => Ok(is_owned_legacy_skill(&raw, &target, source)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
-        Err(error) => Err(error.into()),
-    }
+    let target = skills_dir.join(id).join("SKILL.md");
+    let (source, skills_dir, id) = (source.to_owned(), skills_dir.to_owned(), id.to_owned());
+    legacy_io(move || match open_legacy_bundle(&skills_dir, &id, false)? {
+        LegacyBundle::Missing => Ok(true),
+        LegacyBundle::Blocked => Ok(false),
+        LegacyBundle::Ordinary(dir) => match legacy_bundle_read(&dir, "SKILL.md") {
+            Ok(raw) => Ok(is_owned_legacy_skill(&raw, &target, &source)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => Ok(false),
+            Err(error) => Err(error.into()),
+        },
+    })
+    .await
 }
 
 /// Remove only an adapter bundle owned by this legacy source.
@@ -946,30 +1064,45 @@ pub async fn remove_legacy_markdown_bundle(
     skills_dir: &Path,
     id: &str,
 ) -> SkillResult<bool> {
-    let directory = skills_dir.join(id);
-    if legacy_bundle_is_link(&directory).await? {
-        return Ok(false);
+    if !is_valid_skill_id(id) {
+        return Err(SkillError::InvalidId(id.to_string()));
     }
-    let target = directory.join("SKILL.md");
-    let raw = match tokio::fs::read_to_string(&target).await {
-        Ok(raw) => raw,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error.into()),
-    };
-    if !is_owned_legacy_skill(&raw, &target, source) {
-        return Ok(false);
-    }
-    tokio::fs::remove_file(&target).await?;
-    let dir = target.parent().expect("SKILL.md has parent");
-    if tokio::fs::read_dir(dir)
-        .await?
-        .next_entry()
-        .await?
-        .is_none()
-    {
-        tokio::fs::remove_dir(dir).await?;
-    }
-    Ok(true)
+    let target = skills_dir.join(id).join("SKILL.md");
+    let (source, skills_dir, id) = (source.to_owned(), skills_dir.to_owned(), id.to_owned());
+    legacy_io(move || {
+        let LegacyBundle::Ordinary(dir) = open_legacy_bundle(&skills_dir, &id, false)? else {
+            return Ok(false);
+        };
+        let raw = match legacy_bundle_read(&dir, "SKILL.md") {
+            Ok(raw) => raw,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+                ) =>
+            {
+                return Ok(false)
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if !is_owned_legacy_skill(&raw, &target, &source) {
+            return Ok(false);
+        }
+        dir.remove_file("SKILL.md")?;
+        if dir.entries()?.next().transpose()?.is_none() {
+            match dir.remove_open_dir() {
+                Ok(()) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+                    ) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(true)
+    })
+    .await
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1053,73 +1186,77 @@ pub async fn migrate_legacy_yaml_workflows(
             diagnostic.message = "Workflow id is not a valid skill bundle id".to_string();
             continue;
         }
-        let bundle = skills_dir.join(id);
-        if !matches!(legacy_bundle_is_link(&bundle).await, Ok(false)) {
-            diagnostic.can_map_to_bundle = false;
-            diagnostic.message =
-                "Linked or inaccessible Skill bundle; leaving Library untouched".into();
-            continue;
-        }
-        if !tokio::fs::try_exists(&bundle.join("SKILL.md"))
-            .await
-            .unwrap_or(false)
-        {
-            diagnostic.can_map_to_bundle = false;
-            diagnostic.message =
-                "No matching Skill bundle; refusing to invent instruction semantics".to_string();
-            continue;
-        }
-        let target = bundle.join("workflow.yaml");
-        if tokio::fs::try_exists(&target).await.unwrap_or(false) {
-            let valid = match tokio::fs::read_to_string(&target).await {
-                Ok(raw) => serde_yaml::from_str::<bamboo_domain::WorkflowDefinition>(&raw)
-                    .ok()
-                    .is_some_and(|definition| definition.validate().is_ok()),
-                Err(_) => false,
-            };
-            diagnostic.message = if valid {
-                "workflow.yaml already present; left unchanged".to_string()
-            } else {
-                "invalid workflow.yaml already present; left unchanged for user repair".to_string()
-            };
-            continue;
-        }
-        match tokio::fs::read(&diagnostic.source).await {
-            Ok(bytes) => match unique_staging_file(&bundle, "workflow.yaml").await {
-                Ok((staging, mut file)) => {
-                    let result = async {
-                        file.write_all(&bytes).await?;
-                        file.flush().await?;
-                        file.sync_all().await?;
-                        tokio::fs::hard_link(&staging, &target).await
-                    }
-                    .await;
-                    let _ = tokio::fs::remove_file(&staging).await;
-                    match result {
-                        Ok(()) => {
-                            diagnostic.message =
-                                "Copied to workflow.yaml; source left unchanged".to_string()
-                        }
-                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                            diagnostic.message =
-                                "workflow.yaml already present; left unchanged".to_string()
-                        }
-                        Err(error) => {
-                            diagnostic.can_map_to_bundle = false;
-                            tracing::warn!(%error, "failed to publish legacy workflow.yaml");
-                            diagnostic.message = UNMAPPABLE_YAML_DIAGNOSTIC.to_string();
-                        }
-                    }
-                }
+        let bytes =
+            match read_bounded_file(&diagnostic.source, MAX_LEGACY_WORKFLOW_FILE_BYTES).await {
+                Ok(bytes) => bytes,
                 Err(error) => {
                     diagnostic.can_map_to_bundle = false;
-                    tracing::warn!(%error, "failed to stage legacy workflow.yaml");
+                    tracing::warn!(%error, "failed to read legacy workflow.yaml");
                     diagnostic.message = UNMAPPABLE_YAML_DIAGNOSTIC.to_string();
+                    continue;
                 }
-            },
+            };
+        let (skills_dir, id) = (skills_dir.to_owned(), id.to_owned());
+        match legacy_io(move || {
+            let dir = match open_legacy_bundle(&skills_dir, &id, false)? {
+                LegacyBundle::Ordinary(dir) => dir,
+                LegacyBundle::Missing => {
+                    return Ok((
+                        false,
+                        "No matching Skill bundle; refusing to invent instruction semantics",
+                    ))
+                }
+                LegacyBundle::Blocked => {
+                    return Ok((
+                        false,
+                        "Linked or inaccessible Skill bundle; leaving Library untouched",
+                    ))
+                }
+            };
+            if !matches!(dir.symlink_metadata("SKILL.md"), Ok(metadata) if metadata.is_file()) {
+                return Ok((
+                    false,
+                    "No matching Skill bundle; refusing to invent instruction semantics",
+                ));
+            }
+            match legacy_bundle_read(&dir, "workflow.yaml") {
+                Ok(raw) => {
+                    let valid = serde_yaml::from_str::<bamboo_domain::WorkflowDefinition>(&raw)
+                        .ok()
+                        .is_some_and(|definition| definition.validate().is_ok());
+                    let message = if valid {
+                        "workflow.yaml already present; left unchanged"
+                    } else {
+                        "invalid workflow.yaml already present; left unchanged for user repair"
+                    };
+                    return Ok((true, message));
+                }
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                    return Ok((
+                        true,
+                        "invalid workflow.yaml already present; left unchanged for user repair",
+                    ));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            match publish_legacy_bundle_file(&dir, "workflow.yaml", &bytes, false) {
+                Ok(()) => Ok((true, "Copied to workflow.yaml; source left unchanged")),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    Ok((true, "workflow.yaml already present; left unchanged"))
+                }
+                Err(error) => Err(error.into()),
+            }
+        })
+        .await
+        {
+            Ok((can_map, message)) => {
+                diagnostic.can_map_to_bundle = can_map;
+                diagnostic.message = message.to_string();
+            }
             Err(error) => {
                 diagnostic.can_map_to_bundle = false;
-                tracing::warn!(%error, "failed to read legacy workflow.yaml");
+                tracing::warn!(%error, "failed to publish legacy workflow.yaml");
                 diagnostic.message = UNMAPPABLE_YAML_DIAGNOSTIC.to_string();
             }
         }
@@ -1130,6 +1267,45 @@ pub async fn migrate_legacy_yaml_workflows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn admitted_legacy_writer_stays_with_original_bundle_when_name_becomes_library_link() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let installed = temp.path().join("skills");
+        let alias = installed.join("demo");
+        let original = installed.join("parked");
+        let library = temp.path().join("library/demo");
+        std::fs::create_dir_all(&alias).unwrap();
+        std::fs::create_dir_all(&library).unwrap();
+        std::fs::write(alias.join("SKILL.md"), "ordinary").unwrap();
+        std::fs::write(library.join("SKILL.md"), "library").unwrap();
+        let LegacyBundle::Ordinary(pinned) = open_legacy_bundle(&installed, "demo", false).unwrap()
+        else {
+            panic!("ordinary bundle should be admitted");
+        };
+
+        std::fs::rename(&alias, &original).unwrap();
+        symlink(&library, &alias).unwrap();
+        assert!(matches!(
+            open_legacy_bundle(&installed, "demo", true).unwrap(),
+            LegacyBundle::Blocked
+        ));
+        assert_eq!(legacy_bundle_read(&pinned, "SKILL.md").unwrap(), "ordinary");
+        publish_legacy_bundle_file(&pinned, "SKILL.md", b"updated ordinary", true).unwrap();
+        publish_legacy_bundle_file(&pinned, "workflow.yaml", b"ordinary workflow", false).unwrap();
+        assert_eq!(
+            std::fs::read(original.join("SKILL.md")).unwrap(),
+            b"updated ordinary"
+        );
+        pinned.remove_file("SKILL.md").unwrap();
+
+        assert_eq!(std::fs::read(library.join("SKILL.md")).unwrap(), b"library");
+        assert!(!library.join("workflow.yaml").exists());
+        assert_eq!(std::fs::read_dir(&library).unwrap().count(), 1);
+        assert!(std::fs::symlink_metadata(alias).unwrap().is_symlink());
+    }
 
     #[cfg(unix)]
     #[tokio::test]

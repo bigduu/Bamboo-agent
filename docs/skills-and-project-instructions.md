@@ -95,6 +95,7 @@ whose absolute target is exactly `<approved Library directory>/<id>`. Bamboo kee
 checks for files inside the bundle: `SKILL.md` and referenced files must be ordinary files, and
 linked children are not traversed. Workspace, Project, plugin, shared `~/.agents` and
 mode-specific paths do not gain this permission. Linked workflows are not admitted.
+Bamboo’s legacy workflow adapters never write to linked Library bundles.
 
 A valid opt-in Host reports `linked_bundles: "trusted_roots"` from the local install-target
 endpoint. If that exact Library directory disappears or is replaced, the Host reports
