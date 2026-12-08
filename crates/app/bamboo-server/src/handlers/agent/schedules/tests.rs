@@ -34,7 +34,7 @@ fn validate_interval_trigger_accepts_positive_values() {
 #[actix_web::test]
 async fn schedule_preview_matches_create_without_claiming_disabled_runs() {
     use actix_web::{http::StatusCode, test, web, App};
-    use chrono::{Duration, Utc};
+    use chrono::{Duration, Timelike, Utc};
     use serde_json::{json, Value};
 
     let profile = tempfile::tempdir().unwrap();
@@ -57,13 +57,16 @@ async fn schedule_preview_matches_create_without_claiming_disabled_runs() {
             .to_request()
     };
 
-    let day = (Utc::now() + Duration::days(3)).date_naive();
-    let start_at = day.and_hms_opt(0, 0, 0).unwrap().and_utc();
-    let next_fire_at = start_at + Duration::minutes(90);
+    let next_local = (Utc::now() + Duration::hours(4))
+        .with_timezone(&chrono_tz::Asia::Shanghai)
+        .with_second(0)
+        .unwrap()
+        .with_nanosecond(0)
+        .unwrap();
+    let next_fire_at = next_local.with_timezone(&Utc);
     let timing = json!({
-        "trigger": {"type": "daily", "hour": 9, "minute": 30, "second": 0},
+        "trigger": {"type": "daily", "hour": next_local.hour(), "minute": next_local.minute(), "second": 0},
         "timezone": "Asia/Shanghai",
-        "start_at": start_at,
     });
     let preview: Value =
         test::call_and_read_body_json(&app, post("/api/v1/schedules/preview", &timing)).await;
@@ -73,7 +76,7 @@ async fn schedule_preview_matches_create_without_claiming_disabled_runs() {
     );
 
     let mut no_occurrence = timing.clone();
-    no_occurrence["end_at"] = json!(start_at + Duration::minutes(30));
+    no_occurrence["end_at"] = json!(next_fire_at - Duration::minutes(30));
     let preview: Value =
         test::call_and_read_body_json(&app, post("/api/v1/schedules/preview", &no_occurrence))
             .await;
@@ -88,17 +91,23 @@ async fn schedule_preview_matches_create_without_claiming_disabled_runs() {
     assert_eq!(failure.status(), StatusCode::BAD_REQUEST);
     assert!(state.schedule_store.list_schedules().await.is_empty());
 
+    let opening = next_fire_at + Duration::days(3) + Duration::minutes(15);
     let mut create = timing;
+    create["start_at"] = json!(opening);
+    let preview: Value =
+        test::call_and_read_body_json(&app, post("/api/v1/schedules/preview", &create)).await;
+    assert_eq!(preview["next_fire_at"], json!(opening));
+
     create["name"] = json!("Disabled draft");
     create["enabled"] = json!(false);
     create["run_config"] = json!({"auto_execute": true, "task_message": "Review the report.", "model": "fixture-model"});
     let saved: Value =
         test::call_and_read_body_json(&app, post("/api/v1/schedules", &create)).await;
     assert_eq!(saved["enabled"], false);
-    assert_eq!(saved["state"]["next_fire_at"], json!(next_fire_at));
+    assert_eq!(saved["state"]["next_fire_at"], preview["next_fire_at"]);
     assert!(state
         .schedule_store
-        .claim_due_runs(next_fire_at + Duration::seconds(1))
+        .claim_due_runs(opening + Duration::seconds(1))
         .await
         .unwrap()
         .is_empty());
