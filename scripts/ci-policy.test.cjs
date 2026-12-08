@@ -680,6 +680,114 @@ legacyTest("all-feature E2E crates retain the workspace stack and required summa
   assert.match(job("e2e-test"), /always\(\) && !cancelled\(\)/u)
 })
 
+test("the required Security Audit uses a fresh installer and still denies warnings", () => {
+  const audit = job("security")
+  assert.match(audit, /^    name: Security Audit$/mu)
+  assert.match(audit, /^    runs-on: ubuntu-latest$/mu)
+  assert.doesNotMatch(audit, /uses: .*cache|continue-on-error:/u)
+  assert.match(audit, /run: bash scripts\/install-cargo-audit\.sh\n\n      - name: Run security audit\n/u)
+  assert.match(audit, /^        run: cargo audit --deny warnings$/mu)
+  assert.match(job("test"), /SECURITY_RESULT: \$\{\{ needs\.security\.result \}\}/u)
+  assert.match(job("test"), /for key in [^\n]* SECURITY_RESULT [^\n]*; do\n +test "\$\{!key\}" = success/u)
+})
+
+test("cargo-audit installer verifies the archive and exports only a working pinned tool", {
+  skip: process.platform === "win32" && "the audit installer requires a POSIX shell",
+}, () => {
+  const temporary = mkdtempSync(path.join(os.tmpdir(), "bamboo-audit-installer-"))
+  try {
+    const production = readFileSync("scripts/install-cargo-audit.sh", "utf8")
+    const version = production.match(/^readonly version=(\d+\.\d+\.\d+)$/mu)[1]
+    const digest = production.match(/^readonly archive_sha256=([0-9a-f]{64})$/mu)[1]
+    const asset = `cargo-audit-x86_64-unknown-linux-musl-v${version}`
+    const fixture = path.join(temporary, asset)
+    const bin = path.join(temporary, "bin")
+    mkdirSync(fixture)
+    mkdirSync(bin)
+    const shellCommand = (file, commands) => {
+      writeFileSync(file, `#!/bin/bash\nset -euo pipefail\n${commands}\n`, { mode: 0o700 })
+    }
+
+    shellCommand(path.join(fixture, "cargo-audit"), [
+      'test "$*" = "--version"',
+      'echo prebuilt >> "$AUDIT_TEST_TRACE"',
+      'echo "cargo-audit $AUDIT_TEST_PREBUILT_VERSION"',
+    ].join("\n"))
+    const archive = path.join(temporary, `${asset}.tgz`)
+    const packed = spawnSync("tar", ["-czf", archive, "-C", temporary, asset], { encoding: "utf8" })
+    assert.equal(packed.status, 0, packed.stderr)
+    const fixtureDigest = createHash("sha256").update(readFileSync(archive)).digest("hex")
+    const installer = path.join(temporary, "install.sh")
+
+    shellCommand(path.join(bin, "uname"), 'echo "$AUDIT_TEST_PLATFORM"')
+    shellCommand(path.join(bin, "curl"), [
+      'echo download >> "$AUDIT_TEST_TRACE"',
+      'if [[ "$AUDIT_TEST_DOWNLOAD" == missing ]]; then exit 22; fi',
+      'while [[ "$1" != --output ]]; do shift; done',
+      'cp "$AUDIT_TEST_ARCHIVE" "$2"',
+    ].join("\n"))
+    shellCommand(path.join(bin, "cargo"), [
+      'echo source >> "$AUDIT_TEST_TRACE"',
+      `test "$*" = "install cargo-audit --version ${version} --locked --root $CARGO_HOME"`,
+      'if [[ "$AUDIT_TEST_SOURCE" == failed ]]; then exit 42; fi',
+      'mkdir -p "$CARGO_HOME/bin"',
+      "cat > \"$CARGO_HOME/bin/cargo-audit\" <<'AUDITOR'",
+      "#!/bin/bash",
+      'test "$*" = "--version" || exit 1',
+      'echo source-version >> "$AUDIT_TEST_TRACE"',
+      'echo "cargo-audit $AUDIT_TEST_SOURCE_VERSION"',
+      "AUDITOR",
+      'chmod +x "$CARGO_HOME/bin/cargo-audit"',
+    ].join("\n"))
+
+    const cases = [
+      { name: "verified", trace: "download\nprebuilt\n" },
+      { name: "bad digest", pin: digest, trace: "download\nsource\nsource-version\n" },
+      { name: "wrong version", prebuilt: "0.0.0", trace: "download\nprebuilt\nsource\nsource-version\n" },
+      { name: "unavailable", download: "missing", trace: "download\nsource\nsource-version\n" },
+      { name: "unsupported", platform: "Linux aarch64", trace: "source\nsource-version\n" },
+      { name: "source failed", download: "missing", source: "failed", status: 42, trace: "download\nsource\n" },
+      { name: "wrong source version", download: "missing", sourceVersion: "0.0.0", status: 1, trace: "download\nsource\nsource-version\n" },
+    ]
+    for (const fixtureCase of cases) {
+      const trace = path.join(temporary, "trace")
+      const githubEnv = path.join(temporary, "github-env")
+      writeFileSync(trace, "")
+      writeFileSync(githubEnv, "")
+      // Exercise the real checksum and tar commands against a local archive.
+      writeFileSync(installer, production.replace(digest, fixtureCase.pin ?? fixtureDigest))
+      const run = spawnSync("bash", [installer], {
+        env: {
+          ...process.env,
+          PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+          RUNNER_TEMP: temporary,
+          GITHUB_ENV: githubEnv,
+          AUDIT_TEST_TRACE: trace,
+          AUDIT_TEST_PLATFORM: fixtureCase.platform ?? "Linux x86_64",
+          AUDIT_TEST_ARCHIVE: archive,
+          AUDIT_TEST_DOWNLOAD: fixtureCase.download ?? "available",
+          AUDIT_TEST_SOURCE: fixtureCase.source ?? "successful",
+          AUDIT_TEST_PREBUILT_VERSION: fixtureCase.prebuilt ?? version,
+          AUDIT_TEST_SOURCE_VERSION: fixtureCase.sourceVersion ?? version,
+        },
+        encoding: "utf8",
+      })
+      assert.equal(run.status, fixtureCase.status ?? 0, `${fixtureCase.name}\n${run.stdout}\n${run.stderr}`)
+      assert.equal(readFileSync(trace, "utf8"), fixtureCase.trace, fixtureCase.name)
+      const exported = readFileSync(githubEnv, "utf8")
+      if (fixtureCase.status) {
+        assert.equal(exported, "", fixtureCase.name)
+      } else {
+        const home = exported.match(/^CARGO_HOME=(.+)\n$/u)?.[1]
+        assert.ok(home && path.dirname(home) === temporary, fixtureCase.name)
+        assert.ok(existsSync(path.join(home, "bin", "cargo-audit")), fixtureCase.name)
+      }
+    }
+  } finally {
+    rmSync(temporary, { recursive: true, force: true })
+  }
+})
+
 legacyTest("ordinary PR caches remain reusable and frozen validation restores without saving", (_, workflow, job, contributing) => {
   assert.ok(job("test").includes(cacheSaveIf(
     "github.event_name == 'push' || (github.event_name == 'pull_request' && github.base_ref == 'dev')",
@@ -1077,7 +1185,7 @@ test("this frozen batch cannot save cache on source, integration, promotion or m
   const actualHeader = workflow.match(/^  BAMBOO_RELEASE_CACHE_WRITE_ALLOWED: >-\n((?:    .*\n)+)/mu)
   const actualExpression = actualHeader ? actualHeader[1].trim().slice(3, -2) : "true"
   const steps = workflow.split(/\n      - /u).filter((step) => step.includes("uses: swatinem/rust-cache@v2"))
-  assert.equal(steps.length, 10, "check every Cargo cache action")
+  assert.equal(steps.length, 9, "check every Cargo cache action")
   for (const step of steps) {
     const saveExpression = cacheSaveExpression(step)
     if (saveExpression === "false") continue
@@ -1135,7 +1243,7 @@ test("feature cache writes use trusted dev sources and one writer per critical g
   for (const id of ["feature-shards", "arm64-feature", "msrv", "observer-e2e", "targeted-tests"]) {
     assert.match(job(id), /cache-workspace-crates: false/u)
   }
-  for (const id of ["native-feature-tests", "native-budget", "lint", "docs", "security"]) assert.equal(maySave(id), false, id)
+  for (const id of ["native-feature-tests", "native-budget", "lint", "docs"]) assert.equal(maySave(id), false, id)
 })
 
 const actorWindowsController = readFileSync("scripts/actor-windows-native.ps1", "utf8")
