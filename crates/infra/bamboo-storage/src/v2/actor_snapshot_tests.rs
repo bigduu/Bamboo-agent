@@ -1249,6 +1249,10 @@ async fn every_budget_rejects_the_whole_view_and_counts_non_candidate_entries() 
             ..default
         },
         ActorSnapshotLimits {
+            file_bytes: default.file_bytes + 1,
+            ..default
+        },
+        ActorSnapshotLimits {
             aggregate_read_bytes: 1,
             ..default
         },
@@ -2881,6 +2885,59 @@ async fn snapshot_v2_reads_more_than_eight_mib_with_default_limits() {
         .unwrap_err(),
         Error::BudgetExceeded
     );
+}
+
+#[tokio::test]
+async fn larger_runtime_sidecars_still_count_toward_snapshot_read_budgets() {
+    let f = Fixture::new().await;
+    let child = f.child("large-runtime-child", &f.root).await;
+    let runtime = f.directory(&child.id).join(RUNTIME_SIDECAR_FILE);
+    let mut payload = fs::read(&runtime).await.unwrap();
+    payload.resize(768 * 1024, b' ');
+    fs::write(&runtime, &payload).await.unwrap();
+
+    let default = ActorSnapshotLimits::default();
+    let snapshot = f.snapshot_v2(&f.root.id, default).await.unwrap();
+    assert_eq!(snapshot.nodes.len(), 2);
+    for limits in [
+        ActorSnapshotLimits {
+            file_bytes: payload.len() - 1,
+            ..default
+        },
+        ActorSnapshotLimits {
+            aggregate_read_bytes: payload.len(),
+            ..default
+        },
+    ] {
+        assert_eq!(
+            f.snapshot_v2(&f.root.id, limits).await.unwrap_err(),
+            Error::BudgetExceeded
+        );
+    }
+}
+
+#[tokio::test]
+async fn presentation_and_actor_rows_keep_their_existing_file_caps() {
+    let f = Fixture::new().await;
+    let child = f.child("bounded-evidence-child", &f.root).await;
+    f.store.ensure_actor(&child.id).await.unwrap();
+    let default = ActorSnapshotLimits::default();
+    for file in [session_metadata::FILE_NAME, "actor-authority.json"] {
+        let path = f.directory(&child.id).join(file);
+        let original = fs::read(&path).await.unwrap();
+        let mut payload = original.clone();
+        payload.resize(512 * 1024, b' ');
+        fs::write(&path, &payload).await.unwrap();
+        f.snapshot_v2(&f.root.id, default).await.unwrap();
+        payload.push(b' ');
+        fs::write(&path, &payload).await.unwrap();
+        assert_eq!(
+            f.snapshot_v2(&f.root.id, default).await.unwrap_err(),
+            Error::BudgetExceeded,
+            "{file}"
+        );
+        fs::write(&path, original).await.unwrap();
+    }
 }
 
 #[tokio::test]
