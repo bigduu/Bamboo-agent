@@ -410,6 +410,31 @@ Provider settings other than the integration-owned instance and, when claimed,
 the explicit chat binding are left alone. A model change in Magpie's existing
 npm package does not yet call these endpoints automatically.
 
+#### Authenticated Host-bound automation (v1)
+
+This is a distinct opt-in client contract. Do not upgrade a manual request or
+fall back to the manual routes if a bound request fails. The operator first
+pairs a Bamboo device and selects one literal loopback Host origin and port.
+Use that paired device's Bamboo bearer authorization and `X-Device-Id` on
+every request. A Magpie gateway key, an access cookie alone, or the usual
+localhost convenience access is not a paired-device credential. Browser
+origin and forwarded requests are not accepted.
+
+`GET /api/v1/bamboo/settings/magpie/bound` returns only `version: 1`,
+`host_incarnation` and `provider_revision`, with `Cache-Control: no-store`.
+The opaque incarnation belongs to the running Host and changes when it is
+replaced or restarted. It is not a secret or an authorization credential.
+
+`POST /api/v1/bamboo/settings/magpie/bound/connect` and `/bound/disconnect`
+accept the corresponding manual request body, including `expected_revision`,
+and require `Bamboo-Magpie-Host-Incarnation` from the selected Host's discovery.
+The Host verifies the paired device again before committing. A replaced Host
+returns HTTP 409 with code `magpie_host_changed`; a stale revision is a separate
+conflict. On either conflict, revoked/rotated credentials, or ownership
+conflict, stop and show the result to the operator. Do not silently rediscover,
+retry, change the selected Host, or submit a manual write. Unbinding still
+does not revoke the gateway credential.
+
 ## Server
 
 ```json

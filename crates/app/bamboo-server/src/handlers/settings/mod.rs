@@ -33,10 +33,11 @@ pub use access_control::{
 };
 pub(crate) use bamboo_config::MAGPIE_MANAGEMENT_KEY;
 pub use bamboo_config::{
-    clear_credential, confirm_config_recovery, connect_magpie_provider, detect_codex_cli,
-    disconnect_magpie_provider, get_bamboo_config, get_bamboo_tools, get_config_recovery_status,
-    get_connect_config, get_credential_status, get_live_config_health, get_mcp_section,
-    get_model_limit_defaults, get_notification_config, get_provider_section,
+    clear_credential, confirm_config_recovery, connect_bound_magpie_provider,
+    connect_magpie_provider, detect_codex_cli, disconnect_bound_magpie_provider,
+    disconnect_magpie_provider, get_bamboo_config, get_bamboo_tools, get_bound_magpie_capability,
+    get_config_recovery_status, get_connect_config, get_credential_status, get_live_config_health,
+    get_mcp_section, get_model_limit_defaults, get_notification_config, get_provider_section,
     get_provider_settings_section, get_proxy_auth_status, get_typed_section, list_credentials,
     put_connect_config, put_mcp_section, put_notification_config, put_provider_section,
     put_provider_settings_section, put_typed_section, replace_credential, reset_bamboo_config,

@@ -758,6 +758,7 @@ fn section_id(name: &str) -> Result<bamboo_config::SectionId, AppError> {
 
 pub(crate) fn map_mutation_error(error: ConfigSectionMutationError) -> AppError {
     match error {
+        ConfigSectionMutationError::Forbidden(message) => AppError::Forbidden(message),
         ConfigSectionMutationError::Store(ConfigStoreError::Conflict { expected, actual }) => {
             AppError::ConfigConflict { expected, actual }
         }

@@ -3084,6 +3084,7 @@ fn set_live_health_from_snapshot<T>(
 
 #[derive(Debug)]
 pub(crate) enum ConfigSectionMutationError {
+    Forbidden(String),
     Store(ConfigStoreError),
     Invalid(String),
     Runtime(String),
@@ -5229,6 +5230,7 @@ fn normalize_legacy_mcp_headers(
 fn map_mcp_section_error(error: ConfigSectionMutationError) -> AppError {
     match error {
         ConfigSectionMutationError::Store(error) => map_exact_credential_store_error(error),
+        ConfigSectionMutationError::Forbidden(message) => AppError::Forbidden(message),
         ConfigSectionMutationError::Invalid(message)
         | ConfigSectionMutationError::Runtime(message) => AppError::BadRequest(message),
     }

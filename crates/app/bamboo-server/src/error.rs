@@ -68,6 +68,9 @@ pub enum AppError {
     #[error("Configuration revision conflict: expected {expected}, actual {actual}")]
     ConfigConflict { expected: u64, actual: u64 },
 
+    #[error("The selected Bamboo Host changed; stop and explicitly select a Host again")]
+    MagpieHostChanged,
+
     #[error("Provider instance is still referenced by model defaults")]
     ProviderInstanceInUse { reference_paths: Vec<String> },
 
@@ -170,7 +173,7 @@ impl ResponseError for AppError {
             AppError::NotFound(_) => StatusCode::NOT_FOUND,
             AppError::ProxyAuthRequired => StatusCode::PRECONDITION_REQUIRED,
             AppError::ConfigRecoveryPending(_) => StatusCode::CONFLICT,
-            AppError::ConfigConflict { .. } => StatusCode::CONFLICT,
+            AppError::ConfigConflict { .. } | AppError::MagpieHostChanged => StatusCode::CONFLICT,
             AppError::ProviderInstanceInUse { .. } => StatusCode::CONFLICT,
             AppError::ProviderCreateOperationConflict => StatusCode::CONFLICT,
             AppError::ProviderCreateOperationGone => StatusCode::GONE,
@@ -187,6 +190,7 @@ impl ResponseError for AppError {
             AppError::ProxyAuthRequired => Some("proxy_auth_required"),
             AppError::ConfigRecoveryPending(_) => Some("config_recovery_pending"),
             AppError::ConfigConflict { .. } => Some("config_revision_conflict"),
+            AppError::MagpieHostChanged => Some("magpie_host_changed"),
             AppError::ProviderCreateOperationConflict => Some("provider_create_operation_conflict"),
             AppError::ProviderCreateOperationGone => Some("provider_create_operation_gone"),
             AppError::LegacyCredential(error) => Some(error.code()),
