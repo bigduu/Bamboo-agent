@@ -979,6 +979,39 @@ mod tests {
                 )
                 .await
                 .unwrap();
+            // The real HTTP server and exact credential transaction use
+            // different threads. A thread-local encryption override during
+            // migration would strand the fixture's provider key.
+            let credential = state.config.read().await.provider_instances["user-provider"]
+                .credential_ref
+                .clone()
+                .expect("the fixture migrated its existing provider key");
+            let revision = state
+                .config_facade
+                .as_ref()
+                .unwrap()
+                .registry()
+                .providers
+                .snapshot()
+                .revision;
+            let dir = path.to_path_buf();
+            let readable = tokio::task::spawn_blocking(move || {
+                bamboo_config::read_exact_credential_section_snapshot(
+                    dir,
+                    bamboo_config::SectionId::Providers,
+                    Some(revision),
+                )
+                .unwrap()
+                .credential_statuses
+                .iter()
+                .any(|status| status.credential_ref == credential && status.configured)
+            })
+            .await
+            .unwrap();
+            assert!(
+                readable,
+                "the provider key must be usable on a real worker thread"
+            );
             web::Data::new(state)
         }
         fn serve(
@@ -1020,7 +1053,6 @@ mod tests {
                 std::fs::read(path.join("credentials.json")).unwrap(),
             )
         }
-        let _key = bamboo_config::encryption::set_test_encryption_key([0x52; 32]);
         let (device, token) = super::super::super::issue_device_token("Synthetic paired client");
         let first_home = tempfile::tempdir().unwrap();
         let second_home = tempfile::tempdir().unwrap();
@@ -1154,6 +1186,20 @@ mod tests {
             "provider_instance_id":receipt["provider_instance_id"],
         });
         let committed = durable(second_home.path());
+        assert_ne!(committed.0, second_disk.0);
+        assert_ne!(committed.1, second_disk.1);
+        let confirmed_revision = receipt["revision"].as_u64().unwrap();
+        assert_eq!(
+            confirmed_revision,
+            second_cap["provider_revision"].as_u64().unwrap() + 1
+        );
+        let retry_original = connect_req()
+            .header(HOST_INCARNATION_HEADER, second_nonce)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(retry_original.status(), StatusCode::CONFLICT.as_u16());
+        assert_eq!(durable(second_home.path()), committed);
         second_state
             .update_access_control_credentials(
                 access_revision(&second_state),
