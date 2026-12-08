@@ -501,6 +501,10 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
             web::post().to(agent::schedules::create_schedule),
         )
         .route(
+            "/schedules/preview",
+            web::post().to(agent::schedules::preview_schedule),
+        )
+        .route(
             "/schedules/{schedule_id}",
             web::patch().to(agent::schedules::patch_schedule),
         )

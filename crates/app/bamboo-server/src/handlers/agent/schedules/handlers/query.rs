@@ -1,12 +1,16 @@
 use actix_web::{web, HttpResponse, Result};
+use chrono::Utc;
 use std::collections::HashSet;
 
 use crate::app_state::{AgentStatus, AppState};
+use crate::schedule_app::{store::resolve_initial_schedule_timing, ScheduleWindow};
 
 use super::super::types::{
     ListScheduleRunsResponse, ListScheduleSessionsResponse, ListSchedulesResponse,
-    ScheduleRunRecordView, ScheduleView,
+    PreviewScheduleRequest, SchedulePreviewView, ScheduleRunRecordView, ScheduleView,
 };
+use super::super::validation::validate_trigger_api_fields;
+use super::response::internal_server_error;
 
 /// `GET /api/v1/schedules`
 pub async fn list_schedules(state: web::Data<AppState>) -> Result<HttpResponse> {
@@ -18,6 +22,36 @@ pub async fn list_schedules(state: web::Data<AppState>) -> Result<HttpResponse> 
         .map(ScheduleView::from)
         .collect();
     Ok(HttpResponse::Ok().json(ListSchedulesResponse { schedules: items }))
+}
+
+/// `POST /api/v1/schedules/preview`
+pub async fn preview_schedule(req: web::Json<PreviewScheduleRequest>) -> Result<HttpResponse> {
+    let req = req.into_inner();
+    if let Err(response) = validate_trigger_api_fields(
+        Some(&req.trigger),
+        req.timezone.as_deref(),
+        req.start_at,
+        req.end_at,
+        None,
+        None,
+    ) {
+        return Ok(*response);
+    }
+    let timing = resolve_initial_schedule_timing(
+        req.trigger,
+        req.timezone,
+        &ScheduleWindow {
+            start_at: req.start_at,
+            end_at: req.end_at,
+        },
+        Utc::now(),
+    )
+    .map_err(|error| internal_server_error("preview schedule", error))?;
+
+    Ok(HttpResponse::Ok().json(SchedulePreviewView {
+        next_fire_at: timing.next_fire_at,
+        timezone: timing.effective_timezone().to_owned(),
+    }))
 }
 
 /// `GET /api/v1/schedules/{schedule_id}/sessions`
