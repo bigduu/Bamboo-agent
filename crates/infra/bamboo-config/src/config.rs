@@ -2596,6 +2596,13 @@ pub struct ConfigRecoveryStatus {
     pub confirmed: bool,
 }
 
+/// Receipt written in the same provider transaction as the new instance.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderInstanceCreateReceipt {
+    pub instance_id: String,
+    pub request_fingerprint: String,
+}
+
 /// Container for provider-specific configurations
 ///
 /// Each field is optional, allowing users to configure only the providers they need.
@@ -2620,6 +2627,10 @@ pub struct ProviderConfigs {
     /// The previous default was retired and requires explicit reconfiguration.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub copilot_default_retired: bool,
+
+    /// Durable create receipts also protect against recreating a deleted instance.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub instance_create_receipts: BTreeMap<String, ProviderInstanceCreateReceipt>,
 
     /// Preserve unknown provider keys (forward compatibility).
     #[serde(default, flatten)]

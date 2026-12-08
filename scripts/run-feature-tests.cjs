@@ -458,10 +458,11 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #3803 keeps explicit OpenAI wire and Config Share assertions in the default
 // bamboo-llm and bamboo-config library owners, and settings in server-settings.
 // The transport pin is not feature-gated; additive case selections stay unchanged.
+// Provider create receipt regressions run in server-settings.
 // #3812 retains linked Library admission, watcher and legacy write-authority
 // regressions in default Skills (packages-1), and the registered local endpoint
 // in default server-other. The feature contexts and additive cases do not change.
-const FEATURE_SOURCE_SHA256 = "b836c77710a5184ca119fd0caca30fbf7d6a675f1bbc3700b5c73b4ebbc1e947";
+const FEATURE_SOURCE_SHA256 = "e34446c7433359fce72690120299b992d7b1e0b9db87cd5dfaf7eae52004c2b5";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

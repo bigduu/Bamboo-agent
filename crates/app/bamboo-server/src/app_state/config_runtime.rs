@@ -410,6 +410,7 @@ struct ConfigRuntimeEffectContext {
 enum ProviderConfigUpdate<'a> {
     Credential,
     Metadata,
+    IdempotentCreate,
     DeleteInstance(&'a str),
 }
 
@@ -3661,6 +3662,10 @@ impl AppState {
             let provider_instance_intents = current.provider_instances.keys().cloned().collect();
             let mut defaults = Config::default();
             defaults.preserve_provider_retirement(&current);
+            defaults
+                .providers_mut()
+                .instance_create_receipts
+                .clone_from(&current.providers().instance_create_receipts);
             if defaults
                 .providers()
                 .retired_provider_aliases
@@ -4699,6 +4704,9 @@ fn retain_provider_credentials(current: &ProviderConfigs, candidate: &mut Provid
     candidate.extra = current.extra.clone();
     candidate.retired_provider_aliases = current.retired_provider_aliases.clone();
     candidate.copilot_default_retired = current.copilot_default_retired;
+    candidate
+        .instance_create_receipts
+        .clone_from(&current.instance_create_receipts);
     macro_rules! retain {
         ($field:ident) => {
             if let (Some(current), Some(candidate)) = (&current.$field, &mut candidate.$field) {
@@ -5777,11 +5785,39 @@ impl AppState {
         F: FnOnce(&mut Config) -> Result<(), AppError>,
     {
         self.update_config_with_provider_credentials_inner(
-            update,
+            |config| update(config).map(|()| true),
             provider_intents,
             provider_instance_intents,
             effects,
             ProviderConfigUpdate::Credential,
+        )
+        .await
+    }
+
+    /// Check for a durable replay under the same lock that commits the provider.
+    /// An unchanged result does not write either provider or credential metadata.
+    pub(crate) async fn create_provider_instance_with_credentials<F>(
+        &self,
+        instance_id: String,
+        idempotent: bool,
+        update: F,
+    ) -> Result<Config, AppError>
+    where
+        F: FnOnce(&mut Config) -> Result<bool, AppError>,
+    {
+        self.update_config_with_provider_credentials_inner(
+            update,
+            BTreeSet::new(),
+            BTreeSet::from([instance_id]),
+            ConfigUpdateEffects {
+                reload_provider: bamboo_config::patch::ReloadMode::Strict,
+                reconcile_mcp: bamboo_config::patch::ReloadMode::None,
+            },
+            if idempotent {
+                ProviderConfigUpdate::IdempotentCreate
+            } else {
+                ProviderConfigUpdate::Credential
+            },
         )
         .await
     }
@@ -5798,7 +5834,7 @@ impl AppState {
         F: FnOnce(&mut Config) -> Result<(), AppError>,
     {
         self.update_config_with_provider_credentials_inner(
-            update,
+            |config| update(config).map(|()| true),
             BTreeSet::new(),
             BTreeSet::new(),
             effects,
@@ -5817,7 +5853,7 @@ impl AppState {
         F: FnOnce(&mut Config, &str) -> Result<(), AppError>,
     {
         self.update_config_with_provider_credentials_inner(
-            |config| update(config, &instance_id),
+            |config| update(config, &instance_id).map(|()| true),
             BTreeSet::new(),
             BTreeSet::from([instance_id.clone()]),
             ConfigUpdateEffects {
@@ -5838,15 +5874,19 @@ impl AppState {
         kind: ProviderConfigUpdate<'_>,
     ) -> Result<Config, AppError>
     where
-        F: FnOnce(&mut Config) -> Result<(), AppError>,
+        F: FnOnce(&mut Config) -> Result<bool, AppError>,
     {
-        let exact_provider_metadata =
-            kind == ProviderConfigUpdate::Metadata && self.config_facade.is_some();
+        let exact_provider_revision = matches!(
+            kind,
+            ProviderConfigUpdate::Metadata | ProviderConfigUpdate::IdempotentCreate
+        ) && self.config_facade.is_some();
         if provider_intents.is_empty()
             && provider_instance_intents.is_empty()
-            && !exact_provider_metadata
+            && !exact_provider_revision
         {
-            return self.update_config(update, effects).await;
+            return self
+                .update_config(|config| update(config).map(|_| ()), effects)
+                .await;
         }
         let io = self.config_io_lock.clone().lock_owned().await;
         let config_facade = self.config_facade.clone();
@@ -5880,7 +5920,9 @@ impl AppState {
             if let Some(base) = deletion_base.as_ref() {
                 base.install_into(&mut candidate);
             }
-            update(&mut candidate)?;
+            if !update(&mut candidate)? {
+                return Ok(live_base);
+            }
             bamboo_config::validate_runtime_model_admission(&candidate)
                 .map_err(AppError::BadRequest)?;
             // Provider compatibility updates never own cluster CAS.
@@ -5923,10 +5965,10 @@ impl AppState {
                 })?;
             }
             let newly_off = !was_off && candidate.plugin_trust.enforcement_is_off();
-            let provider_expected_revision = exact_provider_metadata.then(|| {
+            let provider_expected_revision = exact_provider_revision.then(|| {
                 config_facade
                     .as_ref()
-                    .expect("exact provider metadata requires the modular facade")
+                    .expect("exact provider revision requires the modular facade")
                     .registry()
                     .providers
                     .snapshot()

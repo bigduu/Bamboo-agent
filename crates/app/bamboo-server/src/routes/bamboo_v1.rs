@@ -394,7 +394,11 @@ pub(crate) fn bamboo_relative_routes() -> impl HttpServiceFactory {
         )
         .route(
             "/bamboo/settings/provider-instances",
-            web::post().to(settings::create_provider_instance),
+            web::post().to(settings::create_provider_instance_route),
+        )
+        .route(
+            "/bamboo/settings/provider-instances/operations/{operation_id}",
+            web::get().to(settings::get_provider_create_operation),
         )
         .route(
             "/bamboo/settings/provider-instances/{instance_id}",
