@@ -1,8 +1,12 @@
 """Behavior tests for scripts/check-msrv.py."""
 
 import importlib.util
+import io
+import subprocess
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
+from unittest.mock import patch
 
 
 SCRIPT_PATH = Path(__file__).parents[1] / "check-msrv.py"
@@ -83,6 +87,24 @@ class AuditMetadataTests(unittest.TestCase):
                 "but the root package declares Rust 1.95"
             ],
         )
+
+
+class PreflightTests(unittest.TestCase):
+    def test_reports_distinct_failures_and_preserves_cargo_diagnostics(self):
+        for diagnostic, category in (
+            ("error: cannot update the lock file /workspace/Cargo.lock because --locked was passed",
+             "dependency graph rejected"),
+            ("error: failed to download from https://index.crates.io/config.json",
+             "registry or network failure"),
+            ("error: unexpected resolver output", "unclassified Cargo error"),
+        ):
+            with self.subTest(category=category):
+                cargo = subprocess.CompletedProcess([], 101, stderr=diagnostic + "\n")
+                output = io.StringIO()
+                with patch.object(CHECK_MSRV.subprocess, "run", return_value=cargo), redirect_stderr(output):
+                    self.assertEqual(CHECK_MSRV.preflight_locked_graph(), 1)
+                self.assertIn(diagnostic, output.getvalue())
+                self.assertIn(category, output.getvalue())
 
 
 if __name__ == "__main__":

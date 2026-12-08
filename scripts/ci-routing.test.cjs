@@ -29,6 +29,7 @@ function assertRouting(source) {
     const block = job(source, id);
     assert.match(block, /^    needs: validation-source$/m);
     assert.match(block, /^    if: needs.validation-source.outputs.feature == 'true'/m);
+    assert.doesNotMatch(block.split("    steps:")[0], /\b(?:always|cancelled|failure)\s*\(/u);
     if (!["quick-checks", "native-feature-tests", "native-budget"].includes(id)) assert.match(block, /needs.validation-source.outputs.docs_only == 'false'/);
     assert.doesNotMatch(block, /continue-on-error:/);
   }
@@ -331,17 +332,23 @@ test("documentation routing uses the actual merge and never skips embedded Markd
   assert.equal(classify(firstMerge, secondMerge).stdout.trim(), "false");
   assert.notEqual(classify(base, secondMerge).status, 0);
   assert.equal(classify(base, firstMerge, "--github-output").stdout.trim(),
-    "docs_only=true\ntargeted_tests=[]\nobserver_e2e=false");
+    "docs_only=true\ntargeted_tests=[]\nobserver_e2e=false\ncargo_preflight=false");
 
   const cases = [
-    ["Cargo.lock", ["jiandu-registry"]],
-    ["crates/infra/bamboo-storage/src/v2/host_root_create.rs", ["root-birth-lint"]],
-    ["crates/engine/bamboo-engine/src/session_app/child_session/planner_artifact.rs", ["planner-lint"]],
-    ["crates/core/bamboo-domain/src/observer_subscription.rs", ["observer-lint"]],
-    ["scripts/release-cargo-upload.cjs", ["release-cargo-isolation"]],
-    [".github/workflows/ci.yml", ["jiandu-registry", "root-birth-lint", "planner-lint", "observer-lint", "release-cargo-isolation"]],
+    ["Cargo.lock", ["jiandu-registry"], true],
+    ["Cargo.toml", [], true],
+    ["crates/infra/bamboo-storage/Cargo.toml", [], true],
+    [".cargo/config", [], true],
+    [".cargo/config.toml", [], true],
+    ["rust-toolchain.toml", [], true],
+    ["scripts/check-msrv.py", [], true],
+    ["crates/infra/bamboo-storage/src/v2/host_root_create.rs", ["root-birth-lint"], false],
+    ["crates/engine/bamboo-engine/src/session_app/child_session/planner_artifact.rs", ["planner-lint"], false],
+    ["crates/core/bamboo-domain/src/observer_subscription.rs", ["observer-lint"], false],
+    ["scripts/release-cargo-upload.cjs", ["release-cargo-isolation"], false],
+    [".github/workflows/ci.yml", ["jiandu-registry", "root-birth-lint", "planner-lint", "observer-lint", "release-cargo-isolation"], true],
   ];
-  for (const [index, [file, checks]] of cases.entries()) {
+  for (const [index, [file, checks, cargoPreflight]] of cases.entries()) {
     const branch = "scope-" + index;
     const before = git("rev-parse", "HEAD");
     git("checkout", "-qb", branch);
@@ -354,8 +361,49 @@ test("documentation routing uses the actual merge and never skips embedded Markd
     assert.equal(result.status, 0, result.stderr);
     assert.deepEqual(result.stdout.trim().split("\n"), [
       "docs_only=false", "targeted_tests=" + JSON.stringify(checks),
-      "observer_e2e=" + checks.includes("observer-lint"),
+      "observer_e2e=" + checks.includes("observer-lint"), "cargo_preflight=" + cargoPreflight,
     ], file);
+  }
+
+  const manual = classify("--manual");
+  assert.equal(manual.status, 0, manual.stderr);
+  assert.match(manual.stdout, /^cargo_preflight=true$/m);
+});
+
+test("Validation Source preflights only relevant or unknown Cargo graphs and reports failures", t => {
+  const validation = job(ci, "validation-source");
+  assert.match(validation, /- name: Install Rust 1\.97 for dependency preflight\n        if: steps\.scope\.outputs\.cargo_preflight != 'false'\n        uses: dtolnay\/rust-toolchain@stable\n        with:\n          toolchain: 1\.97\.0/u);
+  const step = validation.split("\n      - name: Preflight the locked Cargo dependency graph\n")[1];
+  assert.match(step, /CARGO_PREFLIGHT: \$\{\{ steps\.scope\.outputs\.cargo_preflight \}\}/u);
+  assert.doesNotMatch(step, /continue-on-error|\bif:/u);
+
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "bamboo-ci-graph-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(directory, "cargo"), [
+    "#!/usr/bin/env bash",
+    'test "$*" = "metadata --locked --all-features --format-version 1" || exit 73',
+    'if [[ "$CARGO_FIXTURE_STATUS" == 101 ]]; then',
+    "  echo 'error: failed to select a version for a fixture dependency' >&2",
+    "fi",
+    'exit "$CARGO_FIXTURE_STATUS"',
+  ].join("\n") + "\n", { mode: 0o755 });
+  const run = (scope, cargoStatus) => spawnSync("bash", ["-c", script(step)], {
+    env: {
+      ...process.env, PATH: directory + path.delimiter + process.env.PATH,
+      CARGO_PREFLIGHT: scope, CARGO_FIXTURE_STATUS: String(cargoStatus),
+    },
+    encoding: "utf8",
+  });
+  const unrelated = run("false", 101);
+  assert.equal(unrelated.status, 0, unrelated.stderr);
+  assert.match(unrelated.stdout, /Cargo dependency inputs are unchanged/u);
+  const resolved = run("true", 0);
+  assert.equal(resolved.status, 0, resolved.stderr);
+  assert.match(resolved.stdout, /Resolved the locked workspace dependency graph/u);
+  for (const scope of ["true", ""]) {
+    const rejected = run(scope, 101);
+    assert.equal(rejected.status, 1);
+    assert.match(rejected.stderr, /dependency graph rejected, exit 101/u);
   }
 });
 
