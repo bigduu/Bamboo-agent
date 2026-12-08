@@ -21,7 +21,6 @@ fn fixture() -> Config {
         "api_key_encrypted":"synthetic-ciphertext", "credential_ref":"provider.work.api_key",
         "base_url":"https://example.invalid/v1", "model":"demo-model", "fast_model":"demo-fast",
         "vision_model":"demo-vision", "reasoning_effort":"medium", "responses_only_models":["demo-model"],
-        "openai_wire_protocol":"chat_completions",
         "runtime_models":["demo-model","demo-fast","demo-vision"], "machine_path":"/synthetic/private",
         "request_overrides":{"common":{"headers":{"X-Synthetic-Secret":"never-export"}}}
     })).unwrap());
@@ -72,7 +71,16 @@ fn outer(envelope: serde_json::Value) -> String {
 
 #[test]
 fn defaults_and_selective_roundtrip_exclude_unselected_sensitive_and_host_fields() {
-    let source = fixture();
+    let mut source = fixture();
+    source
+        .provider_instances
+        .get_mut("work")
+        .unwrap()
+        .extra
+        .insert(
+            crate::OPENAI_WIRE_PROTOCOL_CONFIG_KEY.into(),
+            json!("chat_completions"),
+        );
     assert_eq!(source.provider_instances["work"].api_key, FAKE_KEY);
     assert_eq!(
         source.provider_instances["work"]
