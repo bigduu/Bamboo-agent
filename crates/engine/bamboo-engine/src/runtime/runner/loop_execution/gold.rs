@@ -486,15 +486,24 @@ fn spawn_gold_evaluation_request(
     });
 }
 
+fn post_round_evaluation_blocked(session: &Session, state: &LoopRunState) -> bool {
+    // A reasoning turn can run while a child or Bash wait still owns the
+    // session's next wake. The terminal gate restores suspension if it remains.
+    session.metadata.contains_key("runtime.suspend_reason")
+        || state.runtime_state.waiting_for_children.is_some()
+        || state.runtime_state.waiting_for_bash.is_some()
+}
+
 pub(super) fn start_queued_gold_evaluation_if_idle(
     state: &mut LoopRunState,
+    session: &Session,
     event_tx: &mpsc::Sender<AgentEvent>,
     llm: Arc<dyn LLMProvider>,
     config: &AgentLoopConfig,
     cancel_token: CancellationToken,
     configured_limit: usize,
 ) {
-    if state.gold_evaluation.in_flight.is_some() {
+    if state.gold_evaluation.in_flight.is_some() || post_round_evaluation_blocked(session, state) {
         return;
     }
 
@@ -544,7 +553,7 @@ pub(super) fn spawn_gold_evaluation_if_needed(
     let Some(gold_config) = config.gold_config.as_ref() else {
         return Ok(());
     };
-    if !gold_config.enabled {
+    if !gold_config.enabled || post_round_evaluation_blocked(session, state) {
         return Ok(());
     }
 
@@ -844,6 +853,7 @@ mod tests {
         let held = crate::runtime::runner::auxiliary_budget::acquire(&provider, &model, 1).await;
         start_queued_gold_evaluation_if_idle(
             &mut state,
+            &session,
             &tx,
             provider.clone(),
             &config,
@@ -879,7 +889,9 @@ mod tests {
         assert!(state.gold_evaluation.queued_request.is_some());
         let cancelled = CancellationToken::new();
         cancelled.cancel();
-        start_queued_gold_evaluation_if_idle(&mut state, &tx, callable, &config, cancelled, 1);
+        start_queued_gold_evaluation_if_idle(
+            &mut state, &session, &tx, callable, &config, cancelled, 1,
+        );
         assert!(
             state.gold_evaluation.in_flight.is_some(),
             "the valid route reaches the cancellable task"
