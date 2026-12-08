@@ -964,6 +964,10 @@ fn retain_provider_settings_server_owned_fields(
     // Preserve it from the process-owned snapshot just like credential refs.
     candidate.providers_mut().extra = secret_free_provider_extra(&current.providers().extra);
     candidate.preserve_provider_retirement(current);
+    candidate
+        .providers_mut()
+        .instance_create_receipts
+        .clone_from(&current.providers().instance_create_receipts);
     macro_rules! retain_env_provider {
         ($field:ident) => {
             if let (Some(current), Some(candidate)) = (

@@ -71,6 +71,12 @@ pub enum AppError {
     #[error("Provider instance is still referenced by model defaults")]
     ProviderInstanceInUse { reference_paths: Vec<String> },
 
+    #[error("Provider create operation already belongs to a different request")]
+    ProviderCreateOperationConflict,
+
+    #[error("The provider created by this operation has been removed")]
+    ProviderCreateOperationGone,
+
     #[error(transparent)]
     LegacyCredential(#[from] bamboo_config::config_crypto::LegacyCredentialError),
 
@@ -166,6 +172,8 @@ impl ResponseError for AppError {
             AppError::ConfigRecoveryPending(_) => StatusCode::CONFLICT,
             AppError::ConfigConflict { .. } => StatusCode::CONFLICT,
             AppError::ProviderInstanceInUse { .. } => StatusCode::CONFLICT,
+            AppError::ProviderCreateOperationConflict => StatusCode::CONFLICT,
+            AppError::ProviderCreateOperationGone => StatusCode::GONE,
             AppError::LegacyCredential(_) => StatusCode::SERVICE_UNAVAILABLE,
             AppError::InternalError(_) => StatusCode::INTERNAL_SERVER_ERROR,
             AppError::StorageError(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -179,6 +187,8 @@ impl ResponseError for AppError {
             AppError::ProxyAuthRequired => Some("proxy_auth_required"),
             AppError::ConfigRecoveryPending(_) => Some("config_recovery_pending"),
             AppError::ConfigConflict { .. } => Some("config_revision_conflict"),
+            AppError::ProviderCreateOperationConflict => Some("provider_create_operation_conflict"),
+            AppError::ProviderCreateOperationGone => Some("provider_create_operation_gone"),
             AppError::LegacyCredential(error) => Some(error.code()),
             AppError::ProviderInstanceInUse { reference_paths } => {
                 return HttpResponse::Conflict().json(serde_json::json!({
