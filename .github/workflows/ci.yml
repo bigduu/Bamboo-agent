@@ -673,13 +673,14 @@ jobs:
           git show -s --format='Browser runtime source: %H tree: %T' HEAD
           sha256sum browser-runtime/package-lock.json
       - name: Install the locked runtime without package scripts
-        run: npm ci --prefix browser-runtime --ignore-scripts
+        run: |
+          npm ci --prefix browser-runtime --ignore-scripts
+          node -e "require('node:assert/strict').equal(require('./browser-runtime/node_modules/playwright-core/package.json').version, '1.62.1')"
       - name: Install only the matching headless shell
+        if: matrix.shard != 'other'
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/bamboo-browser-runtime-browsers
-        run: |
-          node -e "require('node:assert/strict').equal(require('./browser-runtime/node_modules/playwright-core/package.json').version, '1.62.1')"
-          node browser-runtime/node_modules/playwright-core/cli.js install --with-deps chromium-headless-shell
+        run: node browser-runtime/node_modules/playwright-core/cli.js install --with-deps chromium-headless-shell
       - name: Run every runtime file once without workflow credentials
         shell: bash
         env:
@@ -694,7 +695,8 @@ jobs:
             'GITHUB_REF', 'GITHUB_EVENT_NAME', 'GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT', 'GITHUB_WORKFLOW_SHA']
             .filter(key => process.env[key] !== undefined).map(key => [key, process.env[key]]));
           const assert = require('node:assert/strict');
-          const inventory = require('node:fs').readdirSync('browser-runtime').filter(file => file.endsWith('.test.cjs')).sort();
+          const fs = require('node:fs');
+          const inventory = fs.readdirSync('browser-runtime').filter(file => file.endsWith('.test.cjs')).sort();
           assert.equal(new Set(inventory).size, inventory.length, 'Duplicate runtime file');
           const browserFiles = ['host.test.cjs', 'profile.test.cjs', 'shared-host.test.cjs'];
           const shards = {
@@ -703,11 +705,22 @@ jobs:
           };
           assert.deepEqual(Object.values(shards).flat().sort(), inventory, 'Runtime shards must cover every file exactly once');
           for (const files of Object.values(shards)) assert.ok(files.length > 0, 'Empty runtime shard');
-          const files = shards[process.env.BROWSER_RUNTIME_SHARD];
+          const shard = process.env.BROWSER_RUNTIME_SHARD;
+          const files = shards[shard];
           assert.ok(Array.isArray(files) && files.length > 0, 'Unknown runtime shard');
-          console.log('# Runtime shard: ' + process.env.BROWSER_RUNTIME_SHARD + '; files: ' + files.join(', '));
+          const requireEmptyBrowserPath = () => {
+            if (shard !== 'other') return;
+            const browserPath = environment.PLAYWRIGHT_BROWSERS_PATH;
+            assert.ok(browserPath, 'The other runtime shard requires an isolated Playwright browser path');
+            if (fs.existsSync(browserPath)) {
+              assert.deepEqual(fs.readdirSync(browserPath), [], 'The other runtime shard requires an empty Playwright browser path');
+            }
+          };
+          requireEmptyBrowserPath();
+          console.log('# Runtime shard: ' + shard + '; files: ' + files.join(', '));
           const result = spawnSync(process.execPath, ['--test', '--test-reporter=tap', '--test-concurrency=1', ...files], { cwd: 'browser-runtime', env: environment, stdio: 'inherit' });
           if (result.error) throw result.error;
+          requireEmptyBrowserPath();
           process.exit(result.status ?? 1);
           NODE
           node <<'NODE'

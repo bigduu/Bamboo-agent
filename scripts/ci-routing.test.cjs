@@ -84,8 +84,10 @@ function assertRouting(source) {
   const browser = job(source, "browser-runtime-tests");
   assert.match(browser, /name: Browser Runtime Unit and E2E \(\$\{\{ matrix.shard \}\}\)/);
   assert.match(browser, /strategy:\n      fail-fast: false\n      matrix:\n        shard: \[host, profile, shared, other\]/);
+  assert.match(browser, /- name: Install the locked runtime without package scripts\n        run: \|\n          npm ci --prefix browser-runtime --ignore-scripts\n          node -e .*playwright-core\/package\.json/);
+  assert.match(browser, /- name: Install only the matching headless shell\n        if: matrix\.shard != 'other'/);
   assert.match(browser, /cli.js install --with-deps chromium-headless-shell/);
-  assert.match(browser, /readdirSync\('browser-runtime'\)\.filter\(file => file\.endsWith\('\.test\.cjs'\)\)/);
+  assert.match(browser, /fs\.readdirSync\('browser-runtime'\)\.filter\(file => file\.endsWith\('\.test\.cjs'\)\)/);
   assert.match(browser, /spawnSync\(process.execPath, \['--test', '--test-reporter=tap', '--test-concurrency=1', \.\.\.files\]/);
   assert.match(browser, /for \(const name of \['fail', 'cancelled', 'skipped', 'todo'\]\)/);
   assert.match(browser, /BROWSER_RUNTIME_SHARD: \$\{\{ matrix.shard \}\}/);
@@ -102,6 +104,7 @@ test("feature CI owns tests and quality once; main has only read-only promotion"
     ["run: node scripts/run-feature-tests.cjs", "run: cargo test"],
     ["          - agent-tests-0\n", ""],
     ["shard: [host, profile, shared, other]", "shard: [host, profile, shared]"],
+    ["if: matrix.shard != 'other'", "if: matrix.shard == 'other'"],
     ["run: cargo fmt --all -- --check", "run: true"],
   ]) assert.throws(() => assertRouting(ci.replace(before, after)));
 });
@@ -217,14 +220,24 @@ test("a single shell dispatch or process owner change selects Linux sandbox veri
 
 test("browser matrix executes a complete disjoint file selection and preserves child isolation", () => {
   const inventory = fs.readdirSync("browser-runtime").filter(file => file.endsWith(".test.cjs")).sort();
-  const run = (shard, { source = ci, files = inventory, status = 0 } = {}) => {
+  const run = (shard, { source = ci, files = inventory, status = 0, installedBrowsers = () => [] } = {}) => {
     const block = job(source, "browser-runtime-tests");
     const match = block.match(/node <<'NODE' \| tee[^\n]*\n([\s\S]*?)\n          NODE/);
     assert.ok(match, "missing actual runtime selector");
     const calls = [];
     let exit;
     const fakeRequire = name => {
-      if (name === "node:fs") return { readdirSync(directory) { assert.equal(directory, "browser-runtime"); return [...files]; } };
+      if (name === "node:fs") return {
+        existsSync(directory) {
+          assert.equal(directory, "/synthetic/browser");
+          return true;
+        },
+        readdirSync(directory) {
+          if (directory === "browser-runtime") return [...files];
+          assert.equal(directory, "/synthetic/browser");
+          return installedBrowsers(calls.length > 0);
+        },
+      };
       if (name === "node:child_process") return { spawnSync(executable, args, options) {
         calls.push({ executable, args, options }); return { status };
       } };
@@ -250,6 +263,8 @@ test("browser matrix executes a complete disjoint file selection and preserves c
   }
   assert.deepEqual(selected.sort(), inventory); assert.equal(new Set(selected).size, selected.length);
   assert.equal(run("host", { status: 17 }).exit, 17, "runtime failure must fail its shard");
+  assert.throws(() => run("other", { installedBrowsers: () => ["chromium-headless-shell"] }), /requires an empty Playwright browser path/);
+  assert.throws(() => run("other", { installedBrowsers: ran => ran ? ["chromium-headless-shell"] : [] }), /requires an empty Playwright browser path/);
   assert.throws(() => run("unknown"), /Unknown runtime shard/);
   assert.throws(() => run("host", { files: inventory.filter(file => file !== "profile.test.cjs") }), /cover every file exactly once/);
   assert.throws(() => run("host", { files: [...inventory, inventory[0]] }), /Duplicate runtime file/);
