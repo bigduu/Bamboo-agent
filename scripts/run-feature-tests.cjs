@@ -451,7 +451,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // packages-1 owner. Its existing test-utils gate and additive cases are unchanged.
 // #3770 waits for mode watcher readiness in the default Skills ledger test.
 // #3775 covers the native lease case in agent-tests-0 and dispatch retry in agent-tests-3.
-const FEATURE_SOURCE_SHA256 = "3b846933fe00aa85575fb6109a7d89e2b252425c1ba6065e6eb1c4839d37ef87";
+// #3797 retains the default Tickets owner and adds slot refill coverage to
+// native_work_acceptance in server-tests-1. Additive case selections stay intact.
+const FEATURE_SOURCE_SHA256 = "408ba3415e3c0c63eb9d70ff1102389ee0969371a1095af1c5fee51b0ee9baa7";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
