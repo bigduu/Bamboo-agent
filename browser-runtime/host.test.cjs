@@ -1752,6 +1752,7 @@ test('popup and explicit tabs keep active DOM, frames, and epochs on one page', 
 test('hover and straight drag change the shared page and reject stale coordinates', async () => {
   let wrongPagePointerEvents = 0;
   const noContentWaiters = [];
+  let heldDestination;
   const fixture = http.createServer((request, response) => {
     if (request.url === '/bad-pointer') {
       wrongPagePointerEvents++;
@@ -1779,10 +1780,12 @@ test('hover and straight drag change the shared page and reject stale coordinate
       return;
     }
     if (request.url?.startsWith('/slow-')) {
-      setTimeout(() => {
-        response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-        response.end(`<main>${request.url}</main>`);
-      }, 1_400);
+      if (heldDestination?.path !== request.url || heldDestination.response) {
+        response.writeHead(409).end('Unexpected pointer fixture navigation');
+        return;
+      }
+      heldDestination.response = response;
+      heldDestination.arrived.resolve();
       return;
     }
     response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
@@ -1912,22 +1915,35 @@ test('hover and straight drag change the shared page and reject stale coordinate
     env: process.env,
     stdio: ['pipe', 'pipe', 'inherit'],
   });
-  const pending = new Map();
   const frames = [];
-  let nextId = 1;
-  const lines = readline.createInterface({ input: host.stdout });
-  lines.on('line', line => {
-    const message = JSON.parse(line);
-    if (message.event === 'frame') { frames.push(message); return; }
-    const resolve = pending.get(message.id);
-    if (resolve) { pending.delete(message.id); resolve(message); }
+  const call = createHostRpc(host, 30_000, message => {
+    if (message.event === 'frame') frames.push(message);
   });
-  const call = (action, args = {}) => new Promise((resolve, reject) => {
-    const id = nextId++;
-    const timeout = setTimeout(() => { pending.delete(id); reject(new Error(`${action} timed out`)); }, 30_000);
-    pending.set(id, message => { clearTimeout(timeout); resolve(message); });
-    host.stdin.write(`${JSON.stringify({ id, action, args })}\n`);
-  });
+
+  async function callWithHeldDestination(destination, action, args) {
+    assert.equal(heldDestination, undefined, 'Only one pointer destination may be held');
+    const hold = { path: destination, arrived: Promise.withResolvers(), response: undefined, released: false };
+    heldDestination = hold;
+    try {
+      const gesture = call(action, args).then(reply => {
+        assert.ok(hold.released, `Browser Host replied before ${destination} was released: ${JSON.stringify(reply)}`);
+        return reply;
+      });
+      await Promise.race([hold.arrived.promise, gesture]);
+
+      // Chromium has requested the destination, but its response is still held.
+      const response = hold.response;
+      assert.ok(response && !response.writableEnded && !response.destroyed, `No held response for ${destination}`);
+      response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      response.end(`<main>${destination}</main>`);
+      hold.released = true;
+      return await gesture;
+    } finally {
+      heldDestination = undefined;
+      if (hold.response && !hold.response.writableEnded) hold.response.destroy();
+    }
+  }
+
   const waitForFrame = async (tabId, pageEpoch) => {
     for (let attempt = 0; attempt < 100; attempt++) {
       const frame = frames.find(frame => frame.active_tab_id === tabId && frame.page_epoch === pageEpoch);
@@ -1941,6 +1957,11 @@ test('hover and straight drag change the shared page and reject stale coordinate
     const navigated = await call('navigate', { url, expected_epoch: initial.page_epoch });
     assert.equal(navigated.ok, true);
     const epoch = navigated.result.page_epoch;
+    // A real Host read replies immediately and must fail the ordering check.
+    await assert.rejects(
+      callWithHeldDestination('/slow-unrequested', 'state'),
+      /Browser Host replied before \/slow-unrequested was released/,
+    );
     assert.equal((await call('hover_selector', { selector: '#hover', expected_epoch: epoch })).ok, true);
     assert.match((await call('dom')).result.html, /<output id="hovered">1<\/output>/);
     assert.equal((await call('hover_at', { x: 150, y: 35, expected_epoch: epoch })).ok, true);
@@ -2013,36 +2034,30 @@ test('hover and straight drag change the shared page and reject stale coordinate
     })).code, 'stale_epoch');
 
     const slowReady = await call('navigate', { url: url + 'navigate-on-slow-drop', expected_epoch: moveNav.result.page_epoch });
-    const dragStarted = Date.now();
-    const slowDrop = await call('drag_selector', {
+    const slowDrop = await callWithHeldDestination('/slow-drop', 'drag_selector', {
       source_selector: '#source', target_selector: '#drop', expected_epoch: slowReady.result.page_epoch,
     });
     assert.equal(slowDrop.ok, true);
-    assert.ok(Date.now() - dragStarted >= 1_200);
     assert.match(slowDrop.result.url, /\/slow-drop$/);
     assert.notEqual(slowDrop.result.page_epoch, slowReady.result.page_epoch);
 
     const chainReady = await call('navigate', {
       url: url + 'navigate-on-chain-drop', expected_epoch: slowDrop.result.page_epoch,
     });
-    const chainStarted = Date.now();
-    const chainedDrop = await call('drag_selector', {
+    const chainedDrop = await callWithHeldDestination('/slow-chain-second', 'drag_selector', {
       source_selector: '#source', target_selector: '#drop', expected_epoch: chainReady.result.page_epoch,
     });
     assert.equal(chainedDrop.ok, true);
-    assert.ok(Date.now() - chainStarted >= 1_200);
     assert.match(chainedDrop.result.url, /\/slow-chain-second$/);
     assert.notEqual(chainedDrop.result.page_epoch, chainReady.result.page_epoch);
     assert.match((await call('dom')).result.html, /slow-chain-second/);
 
     for (const action of ['hover_selector', 'hover_at']) {
       const ready = await call('navigate', { url: url + 'hover-navigate', expected_epoch: (await call('state')).result.page_epoch });
-      const hoverStarted = Date.now();
-      const hovered = await call(action, action === 'hover_at'
+      const hovered = await callWithHeldDestination('/slow-hover', action, action === 'hover_at'
         ? { x: 60, y: 35, expected_epoch: ready.result.page_epoch }
         : { selector: '#hover', expected_epoch: ready.result.page_epoch });
       assert.equal(hovered.ok, true, action);
-      assert.ok(Date.now() - hoverStarted >= 1_200, action);
       assert.match(hovered.result.url, /\/slow-hover$/, action);
       assert.notEqual(hovered.result.page_epoch, ready.result.page_epoch, action);
     }
@@ -2068,8 +2083,7 @@ test('hover and straight drag change the shared page and reject stale coordinate
           x: 150, y: 35, expected_epoch: ready.result.page_epoch,
         })).ok, true, action);
       }
-      const started = Date.now();
-      const response = await call(action, action === 'hover_selector'
+      const response = await callWithHeldDestination('/slow-iframe', action, action === 'hover_selector'
         ? { selector: '#hover', expected_epoch: ready.result.page_epoch }
         : action === 'hover_at'
           ? { x: 60, y: 35, expected_epoch: ready.result.page_epoch }
@@ -2077,7 +2091,6 @@ test('hover and straight drag change the shared page and reject stale coordinate
             ? { source_selector: '#source', target_selector: '#drop', expected_epoch: ready.result.page_epoch }
             : { x: 60, y: 120, to_x: 270, to_y: 120, expected_epoch: ready.result.page_epoch });
       assert.equal(response.ok, true, `${action}: ${JSON.stringify(response)}`);
-      assert.ok(Date.now() - started >= 1_200, action);
       assert.notEqual(response.result.page_epoch, ready.result.page_epoch, action);
       const dom = await call('dom');
       assert.equal(dom.result.page_epoch, response.result.page_epoch, action);
@@ -2092,13 +2105,10 @@ test('hover and straight drag change the shared page and reject stale coordinate
     const popupHoverReady = await call('navigate', {
       url: url + 'hover-popup', expected_epoch: (await call('state')).result.page_epoch,
     });
-    const popupHoverStarted = Date.now();
-    const popupHover = await call('hover_selector', {
+    const popupHover = await callWithHeldDestination('/slow-popup-hover', 'hover_selector', {
       selector: '#hover', expected_epoch: popupHoverReady.result.page_epoch,
     });
     assert.equal(popupHover.ok, true);
-    assert.ok(Date.now() - popupHoverStarted >= 1_200,
-      JSON.stringify({ elapsed: Date.now() - popupHoverStarted, state: popupHover.result }));
     assert.match(popupHover.result.url, /\/slow-popup-hover$/);
     assert.notEqual(popupHover.result.active_tab_id, popupHoverReady.result.active_tab_id);
     assert.match((await call('dom')).result.html, /slow-popup-hover/);
@@ -2112,12 +2122,10 @@ test('hover and straight drag change the shared page and reject stale coordinate
     const popupDropReady = await call('navigate', {
       url: url + 'navigate-on-popup-drop', expected_epoch: popupHover.result.page_epoch,
     });
-    const popupDropStarted = Date.now();
-    const popupDrop = await call('drag_selector', {
+    const popupDrop = await callWithHeldDestination('/slow-popup-drop', 'drag_selector', {
       source_selector: '#source', target_selector: '#drop', expected_epoch: popupDropReady.result.page_epoch,
     });
     assert.equal(popupDrop.ok, true);
-    assert.ok(Date.now() - popupDropStarted >= 1_200);
     assert.match(popupDrop.result.url, /\/slow-popup-drop$/);
     assert.notEqual(popupDrop.result.active_tab_id, popupDropReady.result.active_tab_id);
     assert.match((await call('dom')).result.html, /slow-popup-drop/);
@@ -2127,24 +2135,20 @@ test('hover and straight drag change the shared page and reject stale coordinate
     const popupHoverAtReady = await call('navigate', {
       url: url + 'hover-popup', expected_epoch: popupDrop.result.page_epoch,
     });
-    const popupHoverAtStarted = Date.now();
-    const popupHoverAt = await call('hover_at', {
+    const popupHoverAt = await callWithHeldDestination('/slow-popup-hover', 'hover_at', {
       x: 60, y: 35, expected_epoch: popupHoverAtReady.result.page_epoch,
     });
     assert.equal(popupHoverAt.ok, true);
-    assert.ok(Date.now() - popupHoverAtStarted >= 1_200);
     assert.match(popupHoverAt.result.url, /\/slow-popup-hover$/);
     assert.notEqual(popupHoverAt.result.active_tab_id, popupHoverAtReady.result.active_tab_id);
 
     const popupDragAtReady = await call('navigate', {
       url: url + 'navigate-on-popup-drop', expected_epoch: popupHoverAt.result.page_epoch,
     });
-    const popupDragAtStarted = Date.now();
-    const popupDragAt = await call('drag_at', {
+    const popupDragAt = await callWithHeldDestination('/slow-popup-drop', 'drag_at', {
       x: 60, y: 120, to_x: 270, to_y: 120, expected_epoch: popupDragAtReady.result.page_epoch,
     });
     assert.equal(popupDragAt.ok, true);
-    assert.ok(Date.now() - popupDragAtStarted >= 1_200);
     assert.match(popupDragAt.result.url, /\/slow-popup-drop$/);
     assert.notEqual(popupDragAt.result.active_tab_id, popupDragAtReady.result.active_tab_id);
     assert.equal((await waitForFrame(popupDragAt.result.active_tab_id, popupDragAt.result.page_epoch)).page_epoch,
@@ -2153,12 +2157,10 @@ test('hover and straight drag change the shared page and reject stale coordinate
     const dualReady = await call('navigate', {
       url: url + 'hover-popup-and-navigate', expected_epoch: popupDragAt.result.page_epoch,
     });
-    const dualStarted = Date.now();
-    const dual = await call('hover_selector', {
+    const dual = await callWithHeldDestination('/slow-popup-hover', 'hover_selector', {
       selector: '#hover', expected_epoch: dualReady.result.page_epoch,
     });
     assert.equal(dual.ok, true);
-    assert.ok(Date.now() - dualStarted >= 1_200);
     assert.match(dual.result.url, /\/slow-popup-hover$/);
     assert.notEqual(dual.result.active_tab_id, dualReady.result.active_tab_id);
 
@@ -2173,7 +2175,7 @@ test('hover and straight drag change the shared page and reject stale coordinate
       url: url + 'scroll-navigate', expected_epoch: (await call('state')).result.page_epoch,
     });
     await new Promise(resolve => setTimeout(resolve, 150));
-    const hoverScrolled = await call('hover_selector', {
+    const hoverScrolled = await callWithHeldDestination('/slow-scroll-navigation', 'hover_selector', {
       selector: '#hover', expected_epoch: hoverScrollReady.result.page_epoch,
     });
     assert.equal(hoverScrolled.ok, true, JSON.stringify(hoverScrolled));
@@ -2185,7 +2187,7 @@ test('hover and straight drag change the shared page and reject stale coordinate
       url: url + 'scroll-navigate', expected_epoch: (await call('state')).result.page_epoch,
     });
     await new Promise(resolve => setTimeout(resolve, 150));
-    const scrolled = await call('drag_selector', {
+    const scrolled = await callWithHeldDestination('/slow-scroll-navigation', 'drag_selector', {
       source_selector: '#source', target_selector: '#drop', expected_epoch: scrollReady.result.page_epoch,
     });
     assert.equal(scrolled.ok, true, JSON.stringify(scrolled));

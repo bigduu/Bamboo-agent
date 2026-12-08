@@ -396,6 +396,12 @@ fn prepare_import(
                 .responses_only_models
                 .clone_from(&provider.responses_only_models);
         }
+        if let Some(protocol) = provider.openai_wire_protocol {
+            instance.extra.insert(
+                crate::OPENAI_WIRE_PROTOCOL_CONFIG_KEY.into(),
+                serde_json::json!(protocol),
+            );
+        }
         if let Some(models) = &provider.runtime_models {
             instance
                 .extra

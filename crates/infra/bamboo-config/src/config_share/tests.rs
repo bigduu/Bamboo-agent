@@ -71,7 +71,16 @@ fn outer(envelope: serde_json::Value) -> String {
 
 #[test]
 fn defaults_and_selective_roundtrip_exclude_unselected_sensitive_and_host_fields() {
-    let source = fixture();
+    let mut source = fixture();
+    source
+        .provider_instances
+        .get_mut("work")
+        .unwrap()
+        .extra
+        .insert(
+            crate::OPENAI_WIRE_PROTOCOL_CONFIG_KEY.into(),
+            json!("chat_completions"),
+        );
     assert_eq!(source.provider_instances["work"].api_key, FAKE_KEY);
     assert_eq!(
         source.provider_instances["work"]
@@ -92,6 +101,10 @@ fn defaults_and_selective_roundtrip_exclude_unselected_sensitive_and_host_fields
     assert_eq!(selected.subagent_models.len(), 2);
     assert_eq!(selected.providers[0].api_key, None);
     assert_eq!(selected.providers[0].base_url, None);
+    assert_eq!(
+        selected.providers[0].openai_wire_protocol,
+        Some(crate::OpenAiWireProtocol::ChatCompletions)
+    );
     assert_eq!(selected.env[0].value, None);
     let json = serde_json::to_string(&selected).unwrap();
     for excluded in [
