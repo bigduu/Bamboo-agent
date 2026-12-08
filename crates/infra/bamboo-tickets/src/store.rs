@@ -75,6 +75,7 @@ pub struct FileStore {
     _writer_lock: File,
     pub health: Health,
     pub published: Option<(String, Snapshot)>,
+    pub(crate) execution_change_notifier: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(crate) binding_mismatch: bool,
     fault: Option<PublicationFault>,
     pub(crate) offline_original_writable: bool,
@@ -229,6 +230,7 @@ impl FileStore {
             _writer_lock: writer_lock,
             health: Health::Writable,
             published: None,
+            execution_change_notifier: None,
             binding_mismatch: false,
             fault: None,
             offline_original_writable: false,
@@ -492,7 +494,17 @@ impl FileStore {
         })();
         match result {
             Ok(hash) => {
+                let execution_changed = self.published.as_ref().is_none_or(|(_, previous)| {
+                    previous.execution_facts_revision() != snapshot.execution_facts_revision()
+                });
                 self.published = Some((hash.clone(), snapshot));
+                if let Some(notify) = self
+                    .execution_change_notifier
+                    .as_ref()
+                    .filter(|_| execution_changed)
+                {
+                    notify();
+                }
                 Ok(hash)
             }
             Err(error) => {

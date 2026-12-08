@@ -26,6 +26,7 @@ const INSTRUCTION: &str = "project_scan_candidate_v1";
 const INTERVAL: Duration = Duration::seconds(60);
 const START_WINDOW: Duration = Duration::minutes(5);
 const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(40);
+const MAX_SCANS_PER_PASS: usize = 4;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -477,6 +478,15 @@ impl Permit {
     pub(super) fn start_key(&self) -> String {
         SessionMessageId::stable("project-scan-start-v1", &json!(self)).to_string()
     }
+
+    fn start_committed(&self, snapshot: &Snapshot) -> bool {
+        snapshot
+            .receipts
+            .get(&self.start_key())
+            .and_then(|receipt| receipt.ids.get("assignment"))
+            .and_then(|id| snapshot.assignments.get(id))
+            .is_some_and(|assignment| assignment.work_id == self.work_id)
+    }
 }
 
 impl TicketApplication {
@@ -526,6 +536,9 @@ impl TicketApplication {
         };
         let absent = Entry::default();
         let entry = saved.projects.get(project_id).unwrap_or(&absent);
+        if action.is_some() && entry.mode == Mode::Enabled {
+            self.project_scan_wake.notify_one();
+        }
         Ok(json!({
             "project_id": project_id, "model": model, "available": enabled,
             "mode": entry.mode, "last_result": entry.outcome, "next_at": entry.next_at,
@@ -560,14 +573,26 @@ impl TicketApplication {
         tokio::spawn(async move {
             let mut timer = tokio::time::interval(std::time::Duration::from_secs(2));
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut observed = policy::ScanReadiness::default();
+            let mut refresh = true;
             loop {
                 tokio::select! {
                     _ = shutdown.cancelled() => break,
                     _ = timer.tick() => {}
+                    _ = tickets.project_scan_wake.notified() => refresh = true,
                 }
+                let scan = async {
+                    if refresh {
+                        tickets
+                            .refresh_project_scan_schedule(&mut observed, Utc::now())
+                            .await?;
+                        refresh = false;
+                    }
+                    tickets.project_scan_pass().await
+                };
                 tokio::select! {
                     _ = shutdown.cancelled() => break,
-                    result = tickets.project_scan_tick(Utc::now()) => {
+                    result = scan => {
                         if let Err(error) = result {
                             tracing::warn!(%error, "Project scan tick could not complete");
                         }
@@ -575,6 +600,71 @@ impl TicketApplication {
                 }
             }
         });
+    }
+
+    async fn refresh_project_scan_schedule(
+        &self,
+        observed: &mut policy::ScanReadiness,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        if !ScanFile::path(&self.root).try_exists()? {
+            return Ok(());
+        }
+        let Ok(service) = self.service() else {
+            return Ok(());
+        };
+        let limit = self
+            .config
+            .read()
+            .await
+            .features
+            .work_execution
+            .max_parallel;
+        let _guard = self.project_scan_lock.lock().await;
+        let mut file = ScanFile::open(&self.root)?;
+        let enabled: BTreeSet<_> = file
+            .saved
+            .projects
+            .iter()
+            .filter(|(_, entry)| entry.mode == Mode::Enabled)
+            .map(|(id, _)| id.clone())
+            .collect();
+        if enabled.is_empty() {
+            *observed = policy::ScanReadiness::default();
+            return Ok(());
+        }
+
+        let (_, snapshot) = service.published()?;
+        let current = policy::ScanReadiness::observe(&snapshot, &enabled);
+        let capacity = bamboo_orchestration::check_work_dispatch_capacity(&snapshot, limit).is_ok();
+        let mut changed = false;
+        for project in enabled {
+            let entry = file
+                .saved
+                .projects
+                .get_mut(&project)
+                .expect("enabled Project entry");
+            let started = matches!(&entry.handoff, Some(Handoff::Notified { notice, .. })
+                if entry.same_epoch(&notice.permit) && notice.permit.start_committed(&snapshot));
+            if started {
+                // This permit already committed its exact Start. Release the
+                // handoff before issuing another one, even after a Host restart.
+                entry.handoff = None;
+                changed = true;
+            }
+            if capacity
+                && current.should_rescan(observed, &project, started)
+                && entry.next_at.is_none_or(|next| next > now)
+            {
+                entry.next_at = Some(now);
+                changed = true;
+            }
+        }
+        if changed {
+            file.save()?;
+        }
+        *observed = current;
+        Ok(())
     }
 
     async fn take_scan_project(&self, now: DateTime<Utc>) -> Result<Option<(ProjectId, Uuid)>> {
@@ -606,10 +696,17 @@ impl TicketApplication {
         Ok(Some(selected))
     }
 
-    pub(super) async fn project_scan_tick(self: &Arc<Self>, now: DateTime<Utc>) -> Result<()> {
-        let Some((project_id, epoch)) = self.take_scan_project(now).await? else {
-            return Ok(());
-        };
+    async fn project_scan_pass(self: &Arc<Self>) -> Result<()> {
+        for _ in 0..MAX_SCANS_PER_PASS {
+            let Some((project_id, epoch)) = self.take_scan_project(Utc::now()).await? else {
+                break;
+            };
+            self.scan_project(project_id, epoch).await?;
+        }
+        Ok(())
+    }
+
+    async fn scan_project(self: &Arc<Self>, project_id: ProjectId, epoch: Uuid) -> Result<()> {
         if self.deliver_scan_notice(&project_id).await? {
             return Ok(());
         }

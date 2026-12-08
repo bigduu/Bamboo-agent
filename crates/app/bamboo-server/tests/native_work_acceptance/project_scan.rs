@@ -4,6 +4,7 @@ use bamboo_domain::{ProjectId, ProjectSidebar, ProjectSidebarSection, SessionKin
 use bamboo_llm::Config;
 use bamboo_server::AppState;
 use bamboo_tickets::{Authority, DraftBrief, DraftSource, TicketService};
+use tokio::sync::oneshot;
 use wiremock::{
     matchers::{method, path},
     Mock, MockServer, Request, ResponseTemplate,
@@ -27,14 +28,15 @@ const CHECKLIST: &str = concat!(
     "- Eject the image, launch Bodhi, and verify the main window opens.",
 );
 
-fn stream(delta: Value, finish: &str) -> ResponseTemplate {
+fn stream_body(delta: Value, finish: &str) -> String {
     let start = json!({"choices":[{"index":0,"delta":delta,"finish_reason":null}]});
     let stop = json!({"choices":[{"index":0,"delta":{},"finish_reason":finish}]});
     let usage = json!({"choices":[],"usage":{"prompt_tokens":101,"completion_tokens":23,"total_tokens":124}});
-    ResponseTemplate::new(200).set_body_raw(
-        format!("data: {start}\n\ndata: {stop}\n\ndata: {usage}\n\ndata: [DONE]\n\n"),
-        "text/event-stream",
-    )
+    format!("data: {start}\n\ndata: {stop}\n\ndata: {usage}\n\ndata: [DONE]\n\n")
+}
+
+fn stream(delta: Value, finish: &str) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_raw(stream_body(delta, finish), "text/event-stream")
 }
 
 fn tool(id: &str, name: &str, arguments: Value) -> ResponseTemplate {
@@ -72,7 +74,11 @@ fn assistant_text(text: &str) -> ResponseTemplate {
     stream(json!({"content":text}), "stop")
 }
 
-async fn host_for_scan(root: &std::path::Path, endpoint: &str) -> AppState {
+async fn host_for_scan(
+    root: &std::path::Path,
+    endpoint: &str,
+    worker_endpoint: Option<&str>,
+) -> AppState {
     let mut config: Config = serde_json::from_value(json!({
         "provider":"fixture-account",
         "default_provider_instance":"fixture-account",
@@ -86,6 +92,19 @@ async fn host_for_scan(root: &std::path::Path, endpoint: &str) -> AppState {
         "run_budget":{"max_rounds":8}
     }))
     .unwrap();
+    if let Some(endpoint) = worker_endpoint {
+        config.features.work_execution.max_parallel = std::num::NonZeroU32::new(3);
+        config.provider_instances.insert(
+            "gated-worker".into(),
+            serde_json::from_value(json!({
+                "provider_type":"openai", "enabled":true, "api_key":"synthetic-http-fixture",
+                "base_url":endpoint, "model":FAST, "runtime_models":[FAST]
+            }))
+            .unwrap(),
+        );
+        config.defaults.as_mut().unwrap().fast =
+            Some(bamboo_domain::ProviderModelRef::new("gated-worker", FAST));
+    }
     let memory = config.memory_mut().get_or_insert_with(Default::default);
     memory.auto_dream_enabled = false;
     memory.gardener_enabled = false;
@@ -114,6 +133,7 @@ fn create_work(
     title: &str,
     ready: bool,
     input: Option<&str>,
+    depends_on: &[String],
 ) -> String {
     let mut allowed_tools = BTreeSet::from(["Task".into()]);
     if input.is_some() {
@@ -132,7 +152,7 @@ fn create_work(
                 user_acceptance_required: true,
                 allowed_tools,
             },
-            depends_on: BTreeSet::new(),
+            depends_on: depends_on.iter().cloned().collect(),
         },
         Operation::AssociateProject {
             ticket_id: "work".into(),
@@ -192,7 +212,7 @@ async fn status_reads_the_committed_scan_while_another_writer_holds_the_lock() {
     let home = tempfile::tempdir().unwrap();
     let root = home.path().canonicalize().unwrap();
     let server = MockServer::start().await;
-    let state = web::Data::new(Box::pin(host_for_scan(&root, &server.uri())).await);
+    let state = web::Data::new(Box::pin(host_for_scan(&root, &server.uri(), None)).await);
     let project = state.project_store.create("Scan status", None).unwrap();
     let route = format!("/api/v1/projects/{}/scan", project.id);
     let app = test::init_service(
@@ -269,6 +289,330 @@ async fn wait_for_request(server: &MockServer, predicate: impl Fn(&Value) -> boo
     .expect("a model request with the expected context")
 }
 
+type WorkerRequest = (Value, oneshot::Sender<String>);
+
+fn worker_work_id(service: &TicketService, body: &Value) -> String {
+    let assignment = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|message| {
+            let (_, packet) = message["content"].as_str()?.rsplit_once("\n\n")?;
+            serde_json::from_str::<bamboo_tickets::WorkContextPacket>(packet)
+                .ok()
+                .map(|packet| packet.assignment_id)
+        })
+        .expect("a native Worker receives its bound Work packet");
+    service.published().unwrap().1.assignments[&assignment]
+        .work_id
+        .clone()
+}
+
+async fn next_worker(requests: &mut mpsc::UnboundedReceiver<WorkerRequest>) -> WorkerRequest {
+    tokio::time::timeout(WAIT, requests.recv())
+        .await
+        .expect("the next Worker starts before the periodic scan")
+        .expect("the Worker request gate is open")
+}
+
+async fn submit_gated_work(
+    service: &TicketService,
+    requests: &mut mpsc::UnboundedReceiver<WorkerRequest>,
+    work: &str,
+    reply: oneshot::Sender<String>,
+) -> String {
+    let tasks =
+        json!({"tasks":[{"id":"done","content":"Write the checklist","status":"completed"}]});
+    reply.send(stream_body(
+        json!({"tool_calls":[{"index":0,"id":"fixture-refill-task","type":"function","function":{
+            "name":"Task","arguments":tasks.to_string()
+        }}]}),
+        "tool_calls",
+    )).unwrap();
+    let (body, reply) = next_worker(requests).await;
+    assert_eq!(worker_work_id(service, &body), work);
+    reply
+        .send(stream_body(json!({"content":CHECKLIST}), "stop"))
+        .unwrap();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let snapshot = service.published().unwrap().1;
+            let ticket = &snapshot.tickets[work];
+            if ticket.state == WorkState::Submitted {
+                break ticket.current_submission.clone().unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("the stopped Worker publishes its Submission")
+}
+
+#[actix_web::test]
+async fn project_scan_refills_three_slots_before_the_periodic_scan() {
+    use actix_web::{HttpResponse, HttpServer};
+
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init();
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().canonicalize().unwrap();
+    let server = MockServer::start().await;
+    let (send, mut requests) = mpsc::unbounded_channel::<WorkerRequest>();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let worker_url = format!("http://{}", listener.local_addr().unwrap());
+    let workers = HttpServer::new(move || {
+        let send = send.clone();
+        App::new().route(
+            "/chat/completions",
+            web::post().to(move |body: web::Json<Value>| {
+                let send = send.clone();
+                async move {
+                    let body = body.into_inner();
+                    assert_eq!(body["model"], FAST);
+                    let stream = if scan_request(&body) {
+                        stream_body(json!({"content":SUMMARY}), "stop")
+                    } else {
+                        let (reply, receive) = oneshot::channel();
+                        if send.send((body, reply)).is_err() {
+                            return HttpResponse::ServiceUnavailable().finish();
+                        }
+                        let Ok(stream) = receive.await else {
+                            return HttpResponse::ServiceUnavailable().finish();
+                        };
+                        stream
+                    };
+                    HttpResponse::Ok()
+                        .content_type("text/event-stream")
+                        .body(stream)
+                }
+            }),
+        )
+    })
+    .disable_signals()
+    .workers(1)
+    .listen(listener)
+    .unwrap()
+    .run();
+    let worker_server = workers.handle();
+    actix_web::rt::spawn(workers);
+    let state =
+        web::Data::new(Box::pin(host_for_scan(&root, &server.uri(), Some(&worker_url))).await);
+
+    let workspace = execution_workspace(&root);
+    let mut worktree_paths = vec![workspace.worktree];
+    for index in 1..3 {
+        let path = root.join(format!("scan-slot-{index}"));
+        native_work::git(
+            std::path::Path::new(&workspace.repo),
+            &[
+                "worktree",
+                "add",
+                "-b",
+                &format!("scan-slot-{index}"),
+                path.to_str().unwrap(),
+                &workspace.base_commit,
+            ],
+        );
+        worktree_paths.push(path.to_str().unwrap().into());
+    }
+    let project = state
+        .project_store
+        .create_with_project_path(
+            "Scan capacity",
+            None,
+            workspace.repo,
+            worktree_paths
+                .iter()
+                .map(|path| WorkspaceBinding {
+                    path: path.clone(),
+                    label: None,
+                    git_common_dir: None,
+                })
+                .collect(),
+        )
+        .unwrap();
+    let (service, owner) = state
+        .tickets
+        .authority(Principal::User {
+            user_id: "host-owner".into(),
+        })
+        .await
+        .unwrap();
+    let mut worktrees = BTreeMap::new();
+    let mut initial = Vec::new();
+    for (index, path) in worktree_paths.iter().enumerate() {
+        let work = create_work(
+            &service,
+            &owner,
+            &project.id,
+            &format!("Slot {index}"),
+            true,
+            None,
+            &[],
+        );
+        worktrees.insert(work.clone(), path.clone());
+        initial.push(work);
+    }
+    let first = &initial[0];
+    let queued = create_work(
+        &service,
+        &owner,
+        &project.id,
+        "Queued Work",
+        true,
+        None,
+        &[],
+    );
+    let dependent = create_work(
+        &service,
+        &owner,
+        &project.id,
+        "Dependent Work",
+        true,
+        None,
+        std::slice::from_ref(first),
+    );
+    for work in [&queued, &dependent] {
+        worktrees.insert(work.clone(), worktree_paths[0].clone());
+    }
+    let route = format!("/api/v1/projects/{}/scan", project.id);
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .configure(bamboo_server::configure_routes),
+    )
+    .await;
+    let manager_route = format!("/api/v1/projects/{}/manager", project.id);
+    owner_post!(app, &manager_route, &json!({}), StatusCode::OK);
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(move |request: &Request| {
+            let body: Value = request.body_json().unwrap();
+            assert_eq!(body["model"], CHAT);
+            if tool_result(&body, "fixture-refill-start").is_some() {
+                return assistant_text("Recorded the dispatch.");
+            }
+            if body["tools"].as_array().unwrap().iter().any(|item| item["function"]["name"] == "project_manager_work") {
+                let work = body["messages"].as_array().unwrap().iter().rev().find_map(|message| {
+                    let (_, selected) = message["content"].as_str()?.split_once("Project scan selected Work ")?;
+                    selected.split_once(". ").map(|(work, _)| work)
+                }).expect("the current scan includes its selected Work");
+                return tool("fixture-refill-start", "project_manager_work", json!({
+                    "action":"start", "work_id":work, "worktree":worktrees[work], "operation_id":uuid::Uuid::new_v4()
+                }));
+            }
+            tool("fixture-refill-discover", "discover_capabilities", json!({"query":"project_manager_work"}))
+        })
+        .mount(&server)
+        .await;
+    owner_post!(app, &route, &json!({"action":"enable"}), StatusCode::OK);
+    let mut held = BTreeMap::new();
+    let before_tick = tokio::time::timeout(WAIT, async {
+        for _ in 0..3 {
+            let (body, reply) = requests.recv().await.expect("native Worker request");
+            assert!(held
+                .insert(worker_work_id(&service, &body), reply)
+                .is_none());
+        }
+    })
+    .await;
+    let snapshot = service.published().unwrap().1;
+    if before_tick.is_err() {
+        let status = read_scan!(app, route);
+        let received = server.received_requests().await.unwrap();
+        let responses: Vec<_> = received
+            .iter()
+            .filter_map(|request| request.body_json::<Value>().ok())
+            .map(|body| {
+                let tools: Vec<_> = body["tools"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_owned))
+                    .collect();
+                let response = tool_result(&body, "fixture-refill-start").cloned();
+                (tools, response)
+            })
+            .collect();
+        panic!("expected three Workers before the next scan, started {}. Held {} requests. Scan status {status}. Manager requests {responses:?}", snapshot.occupied_dispatch_slots(), held.len());
+    }
+    assert_eq!(snapshot.occupied_dispatch_slots(), 3);
+    assert_eq!(snapshot.assignments.len(), 3);
+    assert!(initial.iter().all(|work| held.contains_key(work)));
+    let original_assignment = snapshot.tickets[first].active_assignment.clone().unwrap();
+    for work in [&queued, &dependent] {
+        assert!(snapshot.tickets[work].active_assignment.is_none());
+    }
+
+    let submission =
+        submit_gated_work(&service, &mut requests, first, held.remove(first).unwrap()).await;
+    let (body, queued_reply) = next_worker(&mut requests).await;
+    assert_eq!(worker_work_id(&service, &body), queued);
+    let snapshot = service.published().unwrap().1;
+    assert_eq!(snapshot.occupied_dispatch_slots(), 3);
+    assert!(snapshot.tickets[&dependent].active_assignment.is_none());
+
+    let reject = service
+        .prepare_command(
+            &owner,
+            "scan-return",
+            vec![Operation::Reject {
+                work_id: first.clone(),
+                submission_id: submission,
+                reason: "Revise this submitted checklist".into(),
+            }],
+        )
+        .unwrap();
+    owner_post!(app, "/api/v1/tickets/update", &reject, StatusCode::OK);
+    let snapshot = service.published().unwrap().1;
+    assert_eq!(snapshot.tickets[first].state, WorkState::Ready);
+    assert!(snapshot.tickets[first].active_assignment.is_none());
+
+    submit_gated_work(&service, &mut requests, &queued, queued_reply).await;
+    let (body, rework_reply) = next_worker(&mut requests).await;
+    assert_eq!(worker_work_id(&service, &body), *first);
+    let snapshot = service.published().unwrap().1;
+    let rework_assignment = snapshot.tickets[first].active_assignment.as_ref().unwrap();
+    assert_ne!(rework_assignment, &original_assignment);
+    assert_eq!(snapshot.occupied_dispatch_slots(), 3);
+
+    let submission = submit_gated_work(&service, &mut requests, first, rework_reply).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), requests.recv())
+            .await
+            .is_err()
+    );
+    let snapshot = service.published().unwrap().1;
+    assert_eq!(snapshot.tickets[first].state, WorkState::Submitted);
+    assert!(snapshot.tickets[&dependent].active_assignment.is_none());
+    let accept = service
+        .prepare_command(
+            &owner,
+            "scan-accept",
+            vec![Operation::Accept {
+                work_id: first.clone(),
+                submission_id: submission,
+                evidence: vec!["Owner reviewed the corrected checklist".into()],
+            }],
+        )
+        .unwrap();
+    owner_post!(app, "/api/v1/tickets/update", &accept, StatusCode::OK);
+    let (body, dependent_reply) = next_worker(&mut requests).await;
+    assert_eq!(worker_work_id(&service, &body), dependent);
+    let finished = service.published().unwrap().1;
+    assert_eq!(finished.tickets[first].state, WorkState::Accepted);
+    assert_eq!(finished.occupied_dispatch_slots(), 3);
+    assert_eq!(finished.assignments.len(), 6);
+    owner_post!(app, &route, &json!({"action":"disable"}), StatusCode::OK);
+    drop(dependent_reply);
+    drop(held);
+    drop(app);
+    state.shutdown().await;
+    worker_server.stop(false).await;
+}
+
 #[actix_web::test]
 async fn background_project_scan_isolated_restartable_and_routes_the_original_card() {
     let _ = tracing_subscriber::fmt()
@@ -280,7 +624,7 @@ async fn background_project_scan_isolated_restartable_and_routes_the_original_ca
     let workspace = execution_workspace(&root);
     let server = MockServer::start().await;
     let (project_id, work, manager_id, other, draft) = {
-        let state = web::Data::new(Box::pin(host_for_scan(&root, &server.uri())).await);
+        let state = web::Data::new(Box::pin(host_for_scan(&root, &server.uri(), None)).await);
         let project = state
             .project_store
             .create_with_project_path(
@@ -333,9 +677,10 @@ async fn background_project_scan_isolated_restartable_and_routes_the_original_ca
             TITLE,
             true,
             Some(SOURCE_FILE),
+            &[],
         );
-        let draft = create_work(&service, &owner, &project.id, DRAFT_CARD, false, None);
-        let other = create_work(&service, &owner, &outside.id, OTHER_CARD, true, None);
+        let draft = create_work(&service, &owner, &project.id, DRAFT_CARD, false, None, &[]);
+        let other = create_work(&service, &owner, &outside.id, OTHER_CARD, true, None, &[]);
         let manager_route = format!("/api/v1/projects/{}/manager", project.id);
         let route = format!("/api/v1/projects/{}/scan", project.id);
         let app = test::init_service(
@@ -478,7 +823,7 @@ async fn background_project_scan_isolated_restartable_and_routes_the_original_ca
         (project.id, work, manager_id, other, draft)
     };
 
-    let state = web::Data::new(Box::pin(host_for_scan(&root, &server.uri())).await);
+    let state = web::Data::new(Box::pin(host_for_scan(&root, &server.uri(), None)).await);
     let app = test::init_service(
         App::new()
             .app_data(state.clone())
