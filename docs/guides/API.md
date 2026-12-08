@@ -1289,6 +1289,21 @@ See `bamboo_config::patch::deep_merge_json`'s doc comment for the full
 semantics table and the precedence rules against masked-placeholder
 resolution.
 
+### Recover a provider create
+
+`GET /v1/bamboo/settings/provider-instances` advertises `provider_create_operation_v1: true`
+when the Host supports durable provider create operations. An owner can supply a UUID in
+`operation_id` when posting to the same endpoint. The initial create returns `201`.
+Replaying the same payload with that UUID returns `200` and the same provider ID. A different payload
+under the same UUID returns `409`. If the provider has since been deleted, the replay returns
+`410`.
+
+An owner can check a lost response with
+`GET /v1/bamboo/settings/provider-instances/operations/{operation_id}`. A committed operation
+returns `{"instance_id":"…","present":true}`. A value of `present: false` indicates the provider
+was removed. A `null` result means the Host has no committed receipt at the time of
+the read. Retry the original payload with the same operation ID if the write is still needed.
+
 ### Work review in Config Share
 
 Add `work_review` to `selection.scenarios` in

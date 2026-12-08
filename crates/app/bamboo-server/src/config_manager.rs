@@ -259,6 +259,10 @@ pub fn build_merged_config(
         }
     }
     new_config.preserve_provider_retirement(current);
+    new_config
+        .providers_mut()
+        .instance_create_receipts
+        .clone_from(&current.providers().instance_create_receipts);
     let saved_default = new_config
         .default_provider_instance
         .as_deref()
