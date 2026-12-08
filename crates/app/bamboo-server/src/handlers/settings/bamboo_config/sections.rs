@@ -141,6 +141,8 @@ pub struct ProviderInstanceSettingsData {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub responses_only_models: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openai_wire_protocol: Option<bamboo_config::OpenAiWireProtocol>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_overrides: Option<RequestOverridesConfig>,
     /// OpenAI-only compatibility switch for Bamboo-generated GPT-5.6+
     /// `prompt_cache_options` and `prompt_cache_breakpoint` fields.
@@ -175,6 +177,7 @@ impl ProviderInstanceSettingsData {
             vision_model: instance.vision_model.clone(),
             reasoning_effort: instance.reasoning_effort,
             responses_only_models: instance.responses_only_models.clone(),
+            openai_wire_protocol: instance.openai_wire_protocol().ok().flatten(),
             request_overrides: instance.request_overrides.clone(),
             explicit_prompt_cache: (instance.provider_type == "openai")
                 .then(|| {
@@ -219,6 +222,12 @@ impl ProviderInstanceSettingsData {
             extra.insert(
                 "thinking_replay_always".to_string(),
                 json!(thinking_replay_always),
+            );
+        }
+        if let Some(protocol) = self.openai_wire_protocol {
+            extra.insert(
+                bamboo_config::OPENAI_WIRE_PROTOCOL_CONFIG_KEY.to_string(),
+                json!(protocol),
             );
         }
         if let Some(explicit_prompt_cache) = self.explicit_prompt_cache {
@@ -1006,6 +1015,8 @@ fn retain_provider_settings_server_owned_fields(
                 })
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect();
+            // Older settings clients may omit the protocol during unrelated edits.
+            // Keep the pin on omission; clients can explicitly select `legacy`.
             instance.extra.extend(editable_extra);
         }
     }
@@ -1175,6 +1186,12 @@ fn validate_provider_instance_shape(
         if instance.max_tokens.is_some() && instance.provider_type != "anthropic" {
             return Err(format!(
                 "max_tokens is only accepted for anthropic provider instance '{id}'"
+            ));
+        }
+        if instance.openai_wire_protocol.is_some() && instance.provider_type != "openai" {
+            return Err(format!(
+                "{} is only accepted for OpenAI provider instance '{id}'",
+                bamboo_config::OPENAI_WIRE_PROTOCOL_CONFIG_KEY
             ));
         }
         if instance.explicit_prompt_cache.is_some() && instance.provider_type != "openai" {
@@ -3637,6 +3654,7 @@ mod tests {
                     "provider_type": "openai",
                     "label": "OpenAI-compatible proxy",
                     "explicit_prompt_cache": false,
+                    "openai_wire_protocol": "chat_completions",
                     "enabled": false
                 }
             },
@@ -3687,6 +3705,10 @@ mod tests {
             false
         );
 
+        assert_eq!(
+            created["data"]["provider_instances"]["openai-proxy"]["openai_wire_protocol"],
+            "chat_completions"
+        );
         let hidden_value = "server-owned-provider-instance-metadata";
         state
             .config
@@ -3713,6 +3735,7 @@ mod tests {
         updated["provider_instances"]["glm-compat"]["thinking_replay_always"] = json!(false);
         updated["provider_instances"]["glm-compat"]["max_tokens"] = json!(4096);
         updated["provider_instances"]["openai-proxy"]["explicit_prompt_cache"] = json!(true);
+        updated["provider_instances"]["openai-proxy"]["openai_wire_protocol"] = json!("responses");
         let updated = test::call_service(
             &app,
             test::TestRequest::put()
@@ -3771,7 +3794,15 @@ mod tests {
             );
         }
 
+        assert_eq!(
+            updated["data"]["provider_instances"]["openai-proxy"]["openai_wire_protocol"],
+            "responses"
+        );
         let mut removed = updated["data"].clone();
+        removed["provider_instances"]["openai-proxy"]
+            .as_object_mut()
+            .unwrap()
+            .remove("openai_wire_protocol");
         removed["provider_instances"]["bodhi-proxy"]
             .as_object_mut()
             .unwrap()
@@ -3799,6 +3830,14 @@ mod tests {
         assert!(removed.status().is_success());
         let removed: Value = test::read_body_json(removed).await;
         assert_eq!(removed["revision"], 4);
+        assert_eq!(
+            removed["data"]["provider_instances"]["openai-proxy"]["openai_wire_protocol"],
+            "responses"
+        );
+        assert_eq!(
+            state.config.read().await.provider_instances["openai-proxy"].openai_wire_protocol(),
+            Ok(Some(bamboo_config::OpenAiWireProtocol::Responses))
+        );
         assert!(removed["data"]["provider_instances"]["bodhi-proxy"]["target_provider"].is_null());
         assert!(
             removed["data"]["provider_instances"]["glm-compat"]["thinking_replay_always"].is_null()
@@ -3836,6 +3875,8 @@ mod tests {
             ("glm-compat", "explicit_prompt_cache", json!(false)),
             ("openai-proxy", "max_tokens", json!(4096)),
             ("openai-proxy", "headless_auth", json!(true)),
+            ("openai-proxy", "openai_wire_protocol", json!("auto")),
+            ("glm-compat", "openai_wire_protocol", json!("responses")),
         ] {
             let mut invalid = removed["data"].clone();
             invalid["provider_instances"][id][field] = value;

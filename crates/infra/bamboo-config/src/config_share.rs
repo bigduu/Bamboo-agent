@@ -110,6 +110,8 @@ pub struct ShareProvider {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub responses_only_models: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openai_wire_protocol: Option<crate::OpenAiWireProtocol>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_models: Option<Vec<String>>,
 }
 
@@ -337,6 +339,11 @@ impl ShareBundle {
                 validate_text(model, 512)?;
             }
             validate_models(&provider.responses_only_models)?;
+            if provider.openai_wire_protocol.is_some()
+                && provider.provider_type != ShareProviderType::Openai
+            {
+                return Err(ShareError::Invalid);
+            }
             if let Some(models) = &provider.runtime_models {
                 validate_models(models)?;
             }

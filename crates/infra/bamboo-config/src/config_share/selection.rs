@@ -98,6 +98,9 @@ pub fn select_bundle(config: &Config, selection: &ShareSelection) -> ShareResult
             vision_model: instance.vision_model.clone(),
             reasoning_effort: instance.reasoning_effort,
             responses_only_models: instance.responses_only_models.clone(),
+            openai_wire_protocol: instance
+                .openai_wire_protocol()
+                .map_err(|_| ShareError::Invalid)?,
             runtime_models,
         });
     }

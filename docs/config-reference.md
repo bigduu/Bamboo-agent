@@ -188,6 +188,18 @@ forward-compat fields. `AnthropicConfig` adds `max_tokens` and
 GLM's `/anthropic` endpoint). Existing Bodhi gateway configurations use
 `target_provider` to select `openai`, `anthropic` or `gemini`.
 
+OpenAI provider **instances** can set `openai_wire_protocol` to
+`chat_completions` or `responses` to pin the upstream endpoint regardless
+of the model alias. A pinned instance does not switch protocols on rejection
+or follow inference redirects. Use the final base URL for hosted endpoints
+that return redirects. Model catalog discovery keeps its prior behavior.
+Omission or `legacy` preserves the existing `responses_only_models`
+matching and Chat-to-Responses compatibility fallback on an unpinned instance.
+Omitting the field from an existing instance settings update preserves its
+pin; set `legacy` explicitly to opt out and reactivate the saved model patterns. To use the same alias on both
+wire protocols, configure two instances and choose the desired instance in
+the Session/model role binding.
+
 The Anthropic, OpenAI and Gemini compatible inference endpoints forward
 end-to-end HTTP headers in both directions for JSON and streaming calls.
 Custom fields such as `Provider-Route` and `X-LiteLLM-Session-ID` work with
@@ -348,9 +360,11 @@ Read the `revision` from `GET /api/v1/bamboo/config/provider-settings`, then
 }
 ```
 
-- The supported settings plans are Responses, Anthropic Messages, and Gemini.
-  Chat Completions fails before staging rather than silently falling back to
-  Responses (Bamboo #3803).
+- The supported settings plans are `chat` (Chat Completions), `responses`,
+  `anthropic` (Messages), and `gemini` (GenerateContent). OpenAI selections
+  pin the upstream wire protocol without model-name patterns, redirects, or
+  cross-protocol fallback. The same alias can be saved as separate Chat and
+  Responses instances.
 - `routing` is either `reported_native` or `allow_gateway_translation`
   according to the user's selection and Magpie's model catalog. It records the
   client's explicit choice, not an independent verification of Magpie's

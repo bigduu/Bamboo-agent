@@ -1,7 +1,10 @@
 //! Scoped, local setup for a Magpie gateway. This deliberately does not use the
 //! round-trip provider-settings DTO, which has separate legacy migration rules.
 use actix_web::{http::header, web, HttpRequest, HttpResponse};
-use bamboo_config::{patch::is_masked_api_key, Config, ProviderInstanceConfig};
+use bamboo_config::{
+    patch::is_masked_api_key, Config, OpenAiWireProtocol, ProviderInstanceConfig,
+    OPENAI_WIRE_PROTOCOL_CONFIG_KEY,
+};
 use bamboo_domain::ProviderModelRef;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -198,20 +201,21 @@ fn plan(req: &ConnectMagpieRequest) -> Result<(String, ProviderInstanceConfig), 
         return Err(invalid("expected an exact safe Magpie model identifier"));
     }
     let mut extra = BTreeMap::new();
-    let (provider_type, suffix, responses_only_models) = match req.protocol {
-        Protocol::Chat => return Err(invalid(
-            "strict Chat Completions setup is unavailable until Bamboo supports Chat without a Responses fallback (#3803)",
-        )),
-        Protocol::Responses => ("openai", "/v1", vec![req.model.clone()]),
+    let (provider_type, suffix, openai_wire_protocol) = match req.protocol {
+        Protocol::Chat => ("openai", "/v1", Some(OpenAiWireProtocol::ChatCompletions)),
+        Protocol::Responses => ("openai", "/v1", Some(OpenAiWireProtocol::Responses)),
         Protocol::Anthropic => {
             let cap = req.max_output_tokens.filter(|n| *n > 0).ok_or_else(|| {
                 invalid("Anthropic Messages requires a known or explicitly configured positive max_output_tokens")
             })?;
             extra.insert("max_tokens".to_owned(), json!(cap));
-            ("anthropic", "/v1", Vec::new())
+            ("anthropic", "/v1", None)
         }
-        Protocol::Gemini => ("gemini", "/v1beta", Vec::new()),
+        Protocol::Gemini => ("gemini", "/v1beta", None),
     };
+    if let Some(protocol) = openai_wire_protocol {
+        extra.insert(OPENAI_WIRE_PROTOCOL_CONFIG_KEY.to_owned(), json!(protocol));
+    }
     if req.protocol != Protocol::Anthropic && req.max_output_tokens.is_some() {
         return Err(invalid(
             "max_output_tokens is currently accepted only for Anthropic Messages",
@@ -237,7 +241,7 @@ fn plan(req: &ConnectMagpieRequest) -> Result<(String, ProviderInstanceConfig), 
         fast_model: None,
         vision_model: None,
         reasoning_effort: None,
-        responses_only_models,
+        responses_only_models: Vec::new(),
         request_overrides: None,
         enabled: true,
         extra,
@@ -562,15 +566,27 @@ mod tests {
     #[actix_web::test]
     async fn explicit_wire_routes_and_security_rejections() {
         let mut req = request(Protocol::Responses);
-        let (_, responses) = plan(&req).unwrap();
+        let (responses_id, responses) = plan(&req).unwrap();
         assert_eq!(responses.provider_type, "openai");
         assert_eq!(
             responses.base_url.as_deref(),
             Some("http://127.0.0.1:3425/v1")
         );
-        assert_eq!(responses.responses_only_models, ["gateway/shared"]);
+        assert!(responses.responses_only_models.is_empty());
+        assert_eq!(
+            responses.openai_wire_protocol(),
+            Ok(Some(OpenAiWireProtocol::Responses))
+        );
         req.protocol = Protocol::Chat;
-        assert!(plan(&req).is_err());
+        let (chat_id, chat) = plan(&req).unwrap();
+        assert_ne!(chat_id, responses_id);
+        assert_eq!(chat.model, responses.model);
+        assert_eq!(chat.base_url, responses.base_url);
+        assert!(chat.responses_only_models.is_empty());
+        assert_eq!(
+            chat.openai_wire_protocol(),
+            Ok(Some(OpenAiWireProtocol::ChatCompletions))
+        );
         req.protocol = Protocol::Anthropic;
         assert!(plan(&req).is_err());
         req.max_output_tokens = Some(4096);
