@@ -10,6 +10,7 @@ description = "Terminal UI client for the Bamboo agent runtime"
 [[bin]]
 name = "bamboo-tui"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 bamboo-client-core = { path = "../../app/bamboo-client-core" }
