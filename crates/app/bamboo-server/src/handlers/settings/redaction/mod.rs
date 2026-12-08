@@ -36,6 +36,7 @@ pub fn redact_config_for_api(mut value: Value, config: &Config) -> Value {
             };
 
             instance_obj.remove("api_key_encrypted");
+            instance_obj.remove(super::MAGPIE_MANAGEMENT_KEY);
 
             let is_configured = config
                 .provider_instances
