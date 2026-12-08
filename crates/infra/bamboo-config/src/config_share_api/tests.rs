@@ -42,6 +42,7 @@ fn provider() -> ShareProvider {
         vision_model: None,
         reasoning_effort: None,
         responses_only_models: Vec::new(),
+        openai_wire_protocol: None,
         runtime_models: None,
     }
 }
@@ -58,6 +59,20 @@ fn choices() -> ShareDecisions {
         providers: BTreeMap::from([("relay".into(), ShareConflictChoice::Replace)]),
         ..Default::default()
     }
+}
+
+#[test]
+fn share_import_retains_explicit_openai_wire_protocol() {
+    let _provider = crate::test_support::override_runtime_env_var("BAMBOO_PROVIDER", None);
+    let original = snapshot();
+    let mut imported = bundle();
+    imported.providers[0].openai_wire_protocol = Some(crate::OpenAiWireProtocol::ChatCompletions);
+    let candidate = prepare_import(&imported, &choices(), &original).unwrap();
+    let providers: serde_json::Value = serde_json::from_slice(&candidate.providers).unwrap();
+    assert_eq!(
+        providers["data"]["provider_instances"]["relay"]["openai_wire_protocol"],
+        "chat_completions"
+    );
 }
 
 #[test]

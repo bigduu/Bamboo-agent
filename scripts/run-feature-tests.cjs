@@ -455,7 +455,10 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // native_work_acceptance in server-tests-1. Additive case selections stay intact.
 // #3805 covers Native Child usage in default Storage (packages-0), Engine
 // (packages-3), and the local Actor harness (agent-tests-1).
-const FEATURE_SOURCE_SHA256 = "c19159cb2d8f377495986acc045e253c8a83c81140a94d9017739fed1ef9d923";
+// #3803 keeps explicit OpenAI wire and Config Share assertions in the default
+// bamboo-llm and bamboo-config library owners, and settings in server-settings.
+// The transport pin is not feature-gated; additive case selections stay unchanged.
+const FEATURE_SOURCE_SHA256 = "f490c23995fed3aebc9a81ccba377488053afbf32ceebe0eff02ee874adb529c";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
