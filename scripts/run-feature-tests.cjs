@@ -453,7 +453,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #3775 covers the native lease case in agent-tests-0 and dispatch retry in agent-tests-3.
 // #3797 retains the default Tickets owner and adds slot refill coverage to
 // native_work_acceptance in server-tests-1. Additive case selections stay intact.
-const FEATURE_SOURCE_SHA256 = "408ba3415e3c0c63eb9d70ff1102389ee0969371a1095af1c5fee51b0ee9baa7";
+// #3805 covers Native Child usage in default Storage (packages-0), Engine
+// (packages-3), and the local Actor harness (agent-tests-1).
+const FEATURE_SOURCE_SHA256 = "c19159cb2d8f377495986acc045e253c8a83c81140a94d9017739fed1ef9d923";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

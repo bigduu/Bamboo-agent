@@ -3221,6 +3221,171 @@ async fn root_receipt_preserves_buffered_usage_on_watchdog_and_stop() {
 }
 
 #[tokio::test]
+async fn child_terminal_receipt_is_visible_to_the_usage_observer() {
+    use bamboo_agent_core::{AgentError, AgentHook};
+    use bamboo_domain::{
+        ActorActivationClaim, ActorDirectoryPort, AgentHookPoint, ChildActorRuntimeWrite,
+        ChildModelCallUsageReceipt, HookPayload, HookResult, ModelCallStatus, ModelTokenUsage,
+        ProviderUsageEvidence, Storage,
+    };
+    use bamboo_storage::{LockedSessionStore, SessionStoreV2};
+    use tokio::net::TcpListener;
+
+    struct Capture {
+        store: Arc<SessionStoreV2>,
+        sender: mpsc::UnboundedSender<ChildModelCallUsageReceipt>,
+    }
+    #[async_trait]
+    impl AgentHook for Capture {
+        fn point(&self) -> AgentHookPoint {
+            AgentHookPoint::AfterModelCallUsage
+        }
+
+        async fn run(
+            &self,
+            _: AgentHookPoint,
+            payload: &HookPayload,
+            session: &Session,
+        ) -> HookResult {
+            if let HookPayload::ModelCallUsage { observation } = payload {
+                let id = uuid::Uuid::parse_str(&observation.call_id).unwrap();
+                let receipt = self
+                    .store
+                    .load_child_model_call_usage(&session.root_session_id, &session.id, id)
+                    .await
+                    .unwrap()
+                    .expect("the Child receipt must already be durable");
+                assert_eq!(receipt.call.status, observation.status);
+                assert_eq!(receipt.call.call_id.to_string(), observation.event_id);
+                self.sender.send(receipt).unwrap();
+            }
+            HookResult::Continue
+        }
+    }
+
+    let data = tempfile::tempdir().unwrap();
+    let store = Arc::new(SessionStoreV2::new(data.path().into()).await.unwrap());
+    let root = Session::new("terminal-usage-root", "synthetic-model");
+    store.save_session(&root).await.unwrap();
+
+    for (case, stop, reported) in [
+        ("watchdog", false, false),
+        ("stop-without-counts", true, false),
+        ("stop-with-partial-counts", true, true),
+    ] {
+        let id = format!("terminal-usage-{case}");
+        let mut child = Session::new_child_of(&id, &root, "synthetic-model", "test Child");
+        store.save_session(&child).await.unwrap();
+        let now = Utc::now();
+        let activation = store
+            .claim_activation(&ActorActivationClaim {
+                actor_id: child.id.clone(),
+                run_id: format!("{case}-run"),
+                lease_owner: "usage-fixture".into(),
+                lease_expires_at: now + chrono::TimeDelta::minutes(1),
+                inbox_generation: 0,
+                placement_ref: None,
+                now,
+            })
+            .await
+            .unwrap();
+        let owner = ChildActorRuntimeWrite::from_session(activation.fence(), &child).unwrap();
+        store
+            .start_activation(&owner.fence, Utc::now())
+            .await
+            .unwrap();
+        let persistence = LockedSessionStore::new(store.clone())
+            .bind_child_actor_writer(owner.clone(), store.clone(), Arc::new(|_| {}))
+            .unwrap();
+        let (capture, mut observed) = mpsc::unbounded_channel();
+        let mut hooks = crate::runtime::hooks::HookRunner::new();
+        hooks.register(Arc::new(Capture {
+            store: store.clone(),
+            sender: capture,
+        }));
+        let config = AgentLoopConfig {
+            hook_runner: Arc::new(hooks),
+            provider_type: Some("anthropic".into()),
+            model_name: Some("synthetic-model".into()),
+            system_prompt: Some("synthetic system".into()),
+            stream_timeout: bamboo_config::StreamTimeoutConfig {
+                semantic_idle_timeout_secs: if stop { 30 } else { 1 },
+                ..Default::default()
+            },
+            guidance_active_run_id: Some(owner.fence.run_id.clone()),
+            persistence: Some(Arc::new(persistence)),
+            ..Default::default()
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider = bamboo_llm::providers::anthropic::AnthropicProvider::new("synthetic-key")
+            .with_max_tokens(8_000)
+            .with_base_url(format!("http://{}/v1", listener.local_addr().unwrap()));
+        let usage = if reported {
+            r#"{"usage":{"input_tokens":10,"cache_read_input_tokens":0}}"#
+        } else {
+            "{}"
+        };
+        let frames = format!(
+            concat!(
+                "event: message_start\ndata: {{\"message\":{usage}}}\n\n",
+                "event: content_block_start\ndata: {{\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n",
+                "event: content_block_delta\ndata: {{\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"ready\"}}}}\n\n",
+            ),
+            usage = usage,
+        );
+        let (events, mut event_rx) = mpsc::channel(128);
+        let cancel = CancellationToken::new();
+        let run = super::run_agent_loop_with_config(
+            &mut child,
+            "synthetic request".into(),
+            events,
+            Arc::new(provider),
+            Arc::new(bamboo_tools::BuiltinToolExecutor::new()),
+            cancel.clone(),
+            config,
+        );
+        let hold = async {
+            let socket = open_usage_fixture_stream(listener, "/v1/messages ", &frames).await;
+            await_usage_fixture_text(&mut event_rx).await;
+            if stop {
+                cancel.cancel();
+            }
+            socket
+        };
+        let (result, _response) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            tokio::join!(run, hold)
+        })
+        .await
+        .unwrap();
+        let status = match result {
+            Err(AgentError::Cancelled) if stop => ModelCallStatus::Cancelled,
+            Err(AgentError::StreamTimeout(_)) if !stop => ModelCallStatus::Error,
+            other => panic!("unexpected terminal result for {case}: {other:?}"),
+        };
+        let receipt = tokio::time::timeout(std::time::Duration::from_secs(2), observed.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let expected = if reported {
+            // Messages reports uncached input. The total needs both cache
+            // components, and this frame supplies only cache reads.
+            ProviderUsageEvidence::Confirmed {
+                counts: ModelTokenUsage {
+                    cache_read_input_tokens: Some(0),
+                    ..Default::default()
+                },
+                total_tokens: None,
+            }
+        } else {
+            ProviderUsageEvidence::Unavailable
+        };
+        assert_eq!(receipt.run_id, owner.fence.run_id);
+        assert_eq!(receipt.call.status, status, "{case}");
+        assert_eq!(receipt.call.usage, expected, "{case}");
+    }
+}
+
+#[tokio::test]
 async fn cancellation_of_open_messages_stream_keeps_observed_usage_in_hook_and_span() {
     use bamboo_domain::{ModelCallStatus, ModelTokenUsage, ProviderUsageEvidence};
     use tokio::net::TcpListener;

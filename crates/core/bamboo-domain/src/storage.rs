@@ -311,6 +311,23 @@ pub trait Storage: Send + Sync {
         ))
     }
 
+    fn supports_child_model_call_usage(&self) -> bool {
+        false
+    }
+
+    /// Commit one provider receipt under the exact active Child writer.
+    /// A replay with the same contents is idempotent.
+    async fn commit_child_model_call_usage(
+        &self,
+        _owner: &ChildActorRuntimeWrite,
+        _call: crate::ProviderModelCallUsage,
+    ) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "storage backend does not support Child model call usage",
+        ))
+    }
+
     /// Bind an Inbox to this exact Root execution before opting into owned
     /// claims. Unsupported/custom queues fail closed, without a legacy claim.
     fn bind_root_actor_inbox(

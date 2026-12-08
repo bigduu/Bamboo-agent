@@ -2476,7 +2476,7 @@ async fn usage_observer_emits_once_per_retry_failure_success_and_cancel() {
         metrics: None,
         metrics_session_id: "usage-session",
         call_id: uuid::Uuid::new_v4(),
-        root_receipt: None,
+        receipt: None,
         session_birth: Utc::now(),
         root_session_id: Some("usage-session".into()),
         snapshot: Some(ModelCallUsage {

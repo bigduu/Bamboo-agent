@@ -3433,6 +3433,29 @@ impl LockedSessionStore {
 /// not define a separate adapter layer for the same behavior.
 #[async_trait::async_trait]
 impl RuntimeSessionPersistence for LockedSessionStore {
+    fn records_model_call_usage(&self) -> bool {
+        self.child_actor_writer.is_some() && self.storage.supports_child_model_call_usage()
+    }
+
+    async fn commit_model_call_usage(
+        &self,
+        session_id: &str,
+        session_birth: chrono::DateTime<chrono::Utc>,
+        call: bamboo_domain::ProviderModelCallUsage,
+    ) -> std::io::Result<()> {
+        let Some((owner, _, _)) = self.child_actor_writer.as_ref().filter(|(owner, _, _)| {
+            owner.fence.actor_id == session_id && owner.created_at == session_birth
+        }) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Child model call usage requires the bound session lifetime",
+            ));
+        };
+        self.storage
+            .commit_child_model_call_usage(owner, call)
+            .await
+    }
+
     async fn claim_scoped_loop_controls(
         &self,
         session: &Session,

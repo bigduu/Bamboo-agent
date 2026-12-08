@@ -78,3 +78,17 @@ pub struct RootModelCallUsageReceipt {
     #[serde(flatten)]
     pub call: ProviderModelCallUsage,
 }
+
+/// A persisted native Child receipt. The writer supplies the Child birth,
+/// ancestry, and exact activation identity.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildModelCallUsageReceipt {
+    pub schema_version: u8,
+    pub root_session_id: String,
+    pub child_session_id: String,
+    pub session_created_at: chrono::DateTime<chrono::Utc>,
+    pub run_id: String,
+    pub activation_attempt: u64,
+    #[serde(flatten)]
+    pub call: ProviderModelCallUsage,
+}
