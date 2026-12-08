@@ -458,7 +458,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #3803 keeps explicit OpenAI wire and Config Share assertions in the default
 // bamboo-llm and bamboo-config library owners, and settings in server-settings.
 // The transport pin is not feature-gated; additive case selections stay unchanged.
-const FEATURE_SOURCE_SHA256 = "f490c23995fed3aebc9a81ccba377488053afbf32ceebe0eff02ee874adb529c";
+// #3814's managed Magpie transport regressions use the default LLM library
+// owner; no feature-dependent cases or shard ownership changes.
+const FEATURE_SOURCE_SHA256 = "e6eecdbc307881c34d977aa2e279c6f7f922ec89f28558b587938c53340d48f6";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

@@ -28,6 +28,7 @@ const SESSION_CATEGORY_SUGGESTION: &str = "session_category_suggestion";
 
 tokio::task_local! {
     static WORK_TEXT: Dispatch;
+    static DIRECT_MAGPIE: ();
 }
 
 pub type Admission = Arc<dyn Fn() -> BoxFuture<'static, crate::provider::Result<()>> + Send + Sync>;
@@ -35,6 +36,7 @@ pub type Admission = Arc<dyn Fn() -> BoxFuture<'static, crate::provider::Result<
 #[derive(Clone)]
 struct Dispatch {
     client: Client,
+    direct_magpie: Client,
     admit: Admission,
     admission_refused: Arc<AtomicBool>,
     physical_send_started: Arc<AtomicBool>,
@@ -42,6 +44,18 @@ struct Dispatch {
 
 pub(crate) fn active() -> bool {
     WORK_TEXT.try_with(|_| ()).is_ok()
+}
+
+/// Carry the concrete provider's policy into the reservation-owned transport.
+pub(crate) async fn scope_direct_magpie<T>(
+    direct: bool,
+    operation: impl std::future::Future<Output = T>,
+) -> T {
+    if direct {
+        DIRECT_MAGPIE.scope((), operation).await
+    } else {
+        operation.await
+    }
 }
 
 pub(crate) async fn send(request: RequestBuilder) -> crate::provider::Result<Response> {
@@ -55,7 +69,12 @@ pub(crate) async fn send(request: RequestBuilder) -> crate::provider::Result<Res
             dispatch
                 .physical_send_started
                 .store(true, Ordering::Release);
-            dispatch.client.execute(request).await?
+            let client = if DIRECT_MAGPIE.try_with(|_| ()).is_ok() {
+                &dispatch.direct_magpie
+            } else {
+                &dispatch.client
+            };
+            client.execute(request).await?
         }
         Err(_) if crate::retry::output_limit_recovery_active() => {
             let body = request
@@ -85,11 +104,17 @@ pub(crate) async fn send(request: RequestBuilder) -> crate::provider::Result<Res
 
 /// A separate HTTP pool for reserved text calls. The configured provider
 /// continues to build the request and parse its native reply.
-pub struct WorkTextClient(Client);
+pub struct WorkTextClient {
+    normal: Client,
+    direct_magpie: Client,
+}
 
 impl WorkTextClient {
     pub fn from_config(config: &crate::Config) -> crate::provider::Result<Self> {
-        Ok(Self(crate::http_client::build_work_text_client(config)?))
+        Ok(Self {
+            normal: crate::http_client::build_work_text_client(config)?,
+            direct_magpie: crate::http_client::build_direct_gateway_client(true)?,
+        })
     }
 }
 
@@ -286,7 +311,8 @@ async fn complete_with_options(
             remaining.min(MAX_REQUEST_TIME),
             WORK_TEXT.scope(
                 Dispatch {
-                    client: client.0.clone(),
+                    client: client.normal.clone(),
+                    direct_magpie: client.direct_magpie.clone(),
                     admit,
                     admission_refused: admission_refused.clone(),
                     physical_send_started: physical_send_started.clone(),

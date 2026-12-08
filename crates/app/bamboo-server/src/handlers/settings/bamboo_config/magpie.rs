@@ -18,7 +18,7 @@ use crate::{
     error::AppError,
 };
 
-pub(crate) const MAGPIE_MANAGEMENT_KEY: &str = "bamboo_magpie_management_v1";
+pub(crate) use bamboo_config::MAGPIE_MANAGEMENT_KEY;
 const PREFIX: &str = "integration-magpie-";
 type MutationError = ConfigSectionMutationError;
 type Intents = (BTreeSet<String>, BTreeSet<String>);

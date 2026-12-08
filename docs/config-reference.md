@@ -343,7 +343,9 @@ not a credential or an identity check. On a protected Host, these routes require
 a verified Bamboo access cookie or device token even when ordinary local settings
 access bypasses authentication. A Magpie inference key never authenticates a
 Bamboo settings request. The gateway must be a literal loopback origin with an
-explicit port. Do not use these routes for unattended setup: the origin and
+explicit port. Owned provider traffic goes directly to that local endpoint,
+without configured/system proxies or HTTP redirects. Do not use these routes
+for unattended setup: the origin and
 revision cannot identify a specific Host after a restart or port reuse.
 
 #### Connect
