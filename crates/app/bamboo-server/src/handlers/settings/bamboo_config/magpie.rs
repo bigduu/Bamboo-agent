@@ -1150,14 +1150,7 @@ mod tests {
             Some("current-chat")
         );
         assert_eq!(
-            snapshot
-                .defaults
-                .as_ref()
-                .unwrap()
-                .chat
-                .as_ref()
-                .unwrap()
-                .provider,
+            snapshot.defaults.as_ref().unwrap().chat.provider,
             receipt["provider_instance_id"].as_str().unwrap()
         );
         drop(snapshot);
