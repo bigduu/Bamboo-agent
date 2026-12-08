@@ -110,6 +110,7 @@ pub(super) async fn write_model_limits(
         .await
         .map_err(|error| match error {
             ConfigSectionMutationError::Store(error) => map_config_store_error(error),
+            ConfigSectionMutationError::Forbidden(message) => AppError::Forbidden(message),
             ConfigSectionMutationError::Invalid(message)
             | ConfigSectionMutationError::Runtime(message) => AppError::BadRequest(message),
         })?;

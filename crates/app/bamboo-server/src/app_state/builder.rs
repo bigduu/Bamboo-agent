@@ -1737,6 +1737,7 @@ impl AppState {
         });
         super::init::start_session_list_refresh(&session_store, mcp_proxy_shutdown.clone());
         Ok(Self {
+            magpie_host_incarnation: uuid::Uuid::new_v4(),
             browser,
             local_chats,
             child_adapter,

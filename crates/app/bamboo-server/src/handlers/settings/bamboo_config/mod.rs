@@ -24,7 +24,10 @@ pub use credentials::{
     replace_credential, reset_credentials,
 };
 pub(crate) use magpie::MAGPIE_MANAGEMENT_KEY;
-pub use magpie::{connect_magpie_provider, disconnect_magpie_provider};
+pub use magpie::{
+    connect_bound_magpie_provider, connect_magpie_provider, disconnect_bound_magpie_provider,
+    disconnect_magpie_provider, get_bound_magpie_capability,
+};
 pub use notifications::{get_notification_config, put_notification_config};
 pub use proxy_auth::{get_proxy_auth_status, set_proxy_auth};
 pub(super) use sections::map_mutation_error;

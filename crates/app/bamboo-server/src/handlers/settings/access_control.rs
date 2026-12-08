@@ -616,7 +616,7 @@ pub(crate) fn presented_bearer_token(req: &HttpRequest) -> Option<&str> {
 }
 
 /// Read the device-scoped bearer and its companion device ID.
-fn presented_device_token(req: &HttpRequest) -> Option<(String, String)> {
+pub(super) fn presented_device_token(req: &HttpRequest) -> Option<(String, String)> {
     let token = presented_bearer_token(req)?;
     if !token.starts_with(DEVICE_TOKEN_PREFIX) {
         return None;

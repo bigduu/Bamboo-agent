@@ -20,6 +20,9 @@ use crate::{
 
 pub(crate) use bamboo_config::MAGPIE_MANAGEMENT_KEY;
 const PREFIX: &str = "integration-magpie-";
+const HOST_INCARNATION_HEADER: &str = "bamboo-magpie-host-incarnation";
+const BOUND_DEVICE_REQUIRED: &str =
+    "A verified paired Bamboo device is required for bound Magpie setup";
 type MutationError = ConfigSectionMutationError;
 type Intents = (BTreeSet<String>, BTreeSet<String>);
 
@@ -157,6 +160,118 @@ fn require_local(req: &HttpRequest, config: &Config) -> Result<(), AppError> {
         ));
     }
     Ok(())
+}
+
+// Keep the bearer private and owned only long enough to recheck it at the mutation
+// boundary. Actix's HttpRequest is intentionally not captured by the detached task.
+struct BoundDevice {
+    id: String,
+    bearer: String,
+}
+
+impl BoundDevice {
+    fn verify(&self, config: &Config) -> Result<(), MutationError> {
+        if super::super::access_control::verify_device_token(config, &self.id, &self.bearer) {
+            Ok(())
+        } else {
+            Err(MutationError::Forbidden(BOUND_DEVICE_REQUIRED.into()))
+        }
+    }
+}
+
+fn require_bound_transport(http: &HttpRequest) -> Result<(), AppError> {
+    let conn = http.connection_info();
+    let selected = conn
+        .host()
+        .parse::<actix_web::http::uri::Authority>()
+        .ok()
+        .is_some_and(|authority| {
+            authority.port_u16().is_some_and(|port| port != 0)
+                && authority
+                    .host()
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        });
+    let browsers_or_proxy = http.headers().keys().any(|name| {
+        matches!(
+            name.as_str(),
+            "origin" | "sec-fetch-site" | "forwarded" | "x-real-ip"
+        ) || name.as_str().starts_with("x-forwarded-")
+    });
+    if !selected
+        || browsers_or_proxy
+        || crate::server::tailscale::is_ingress(http)
+        || !http.peer_addr().is_some_and(|peer| peer.ip().is_loopback())
+    {
+        return Err(AppError::Forbidden("Bound Magpie setup requires a direct literal loopback request without browser or forwarded headers".into()));
+    }
+    Ok(())
+}
+
+fn require_bound_device(http: &HttpRequest, config: &Config) -> Result<BoundDevice, AppError> {
+    if !super::super::request_is_authorized(http, config) {
+        return Err(AppError::Forbidden(BOUND_DEVICE_REQUIRED.into()));
+    }
+    let (id, bearer) = super::super::access_control::presented_device_token(http)
+        .ok_or_else(|| AppError::Forbidden(BOUND_DEVICE_REQUIRED.into()))?;
+    let device = BoundDevice { id, bearer };
+    device.verify(config).map_err(map_mutation_error)?;
+    Ok(device)
+}
+
+fn require_incarnation(http: &HttpRequest, current: uuid::Uuid) -> Result<(), AppError> {
+    let mut values = http.headers().get_all(HOST_INCARNATION_HEADER);
+    let supplied = values
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| uuid::Uuid::parse_str(value).ok());
+    if values.next().is_some() {
+        return Err(AppError::BadRequest(
+            "Expected exactly one Bamboo Host incarnation".into(),
+        ));
+    }
+    match supplied {
+        Some(value) if value == current => Ok(()),
+        Some(_) => Err(AppError::MagpieHostChanged),
+        None => Err(AppError::BadRequest(
+            "A valid Bamboo Host incarnation is required".into(),
+        )),
+    }
+}
+
+pub async fn get_bound_magpie_capability(
+    http: HttpRequest,
+    state: web::Data<AppState>,
+) -> Result<HttpResponse, AppError> {
+    require_bound_transport(&http)?;
+    let _io = state.config_io_lock.lock().await;
+    require_bound_device(&http, &*state.config.read().await)?;
+    let providers = &state
+        .config_facade
+        .as_ref()
+        .ok_or_else(|| AppError::BadRequest("Provider settings are unavailable".into()))?
+        .registry()
+        .providers;
+    let revision = providers.snapshot().revision;
+    Ok(HttpResponse::Ok()
+        .insert_header((header::CACHE_CONTROL, "no-store"))
+        .json(json!({
+            "version": 1,
+            "host_incarnation": state.magpie_host_incarnation,
+            "provider_revision": revision,
+        })))
+}
+
+async fn authorize_bound_mutation(
+    http: &HttpRequest,
+    state: &AppState,
+) -> Result<BoundDevice, AppError> {
+    require_bound_transport(http)?;
+    let device = require_bound_device(http, &*state.config.read().await)?;
+    require_incarnation(http, state.magpie_host_incarnation)?;
+    Ok(device)
 }
 
 fn ownership(instance: &ProviderInstanceConfig) -> Result<Option<Ownership>, MutationError> {
@@ -443,12 +558,31 @@ pub async fn connect_magpie_provider(
     request: web::Json<ConnectMagpieRequest>,
 ) -> Result<HttpResponse, AppError> {
     require_local(&http, &*app_state.config.read().await)?;
-    let request = request.into_inner();
+    connect_magpie_impl(app_state, request.into_inner(), None).await
+}
+
+pub async fn connect_bound_magpie_provider(
+    http: HttpRequest,
+    app_state: web::Data<AppState>,
+    request: web::Json<ConnectMagpieRequest>,
+) -> Result<HttpResponse, AppError> {
+    let device = authorize_bound_mutation(&http, &app_state).await?;
+    connect_magpie_impl(app_state, request.into_inner(), Some(device)).await
+}
+
+async fn connect_magpie_impl(
+    app_state: web::Data<AppState>,
+    request: ConnectMagpieRequest,
+    device: Option<BoundDevice>,
+) -> Result<HttpResponse, AppError> {
     let (id, provider) = plan(&request).map_err(map_mutation_error)?;
     let response_id = id.clone();
     let (tx, rx) = tokio::sync::oneshot::channel();
     let revision = app_state
-        .put_provider_settings(request.expected_revision, move |_current, candidate| {
+        .put_provider_settings(request.expected_revision, move |current, candidate| {
+            if let Some(device) = &device {
+                device.verify(current)?;
+            }
             let (chat, intents) = connect(candidate, &request, &id, provider)?;
             let _ = tx.send(chat);
             Ok(intents)
@@ -471,7 +605,23 @@ pub async fn disconnect_magpie_provider(
     request: web::Json<DisconnectMagpieRequest>,
 ) -> Result<HttpResponse, AppError> {
     require_local(&http, &*app_state.config.read().await)?;
-    let request = request.into_inner();
+    disconnect_magpie_impl(app_state, request.into_inner(), None).await
+}
+
+pub async fn disconnect_bound_magpie_provider(
+    http: HttpRequest,
+    app_state: web::Data<AppState>,
+    request: web::Json<DisconnectMagpieRequest>,
+) -> Result<HttpResponse, AppError> {
+    let device = authorize_bound_mutation(&http, &app_state).await?;
+    disconnect_magpie_impl(app_state, request.into_inner(), Some(device)).await
+}
+
+async fn disconnect_magpie_impl(
+    app_state: web::Data<AppState>,
+    request: DisconnectMagpieRequest,
+    device: Option<BoundDevice>,
+) -> Result<HttpResponse, AppError> {
     if !request
         .provider_instance_id
         .strip_prefix(PREFIX)
@@ -490,7 +640,10 @@ pub async fn disconnect_magpie_provider(
     let response_id = id.clone();
     let (tx, rx) = tokio::sync::oneshot::channel();
     let revision = app_state
-        .put_provider_settings(request.expected_revision, move |_current, candidate| {
+        .put_provider_settings(request.expected_revision, move |current, candidate| {
+            if let Some(device) = &device {
+                device.verify(current)?;
+            }
             let (chat, intents) = disconnect(candidate, &id)?;
             let retained = candidate.provider_instances.get(&id);
             let _ = tx.send((
@@ -778,6 +931,369 @@ mod tests {
             &fixture()
         )
         .is_err());
+    }
+
+    #[actix_web::test]
+    async fn bound_magpie_rejects_same_port_and_revision_after_host_replacement() {
+        fn access_revision(state: &AppState) -> u64 {
+            state
+                .config_facade
+                .as_ref()
+                .unwrap()
+                .registry()
+                .access_control
+                .snapshot()
+                .revision
+        }
+
+        async fn fixture_state(
+            path: &std::path::Path,
+            device: bamboo_config::DeviceCredential,
+        ) -> web::Data<AppState> {
+            let mut saved = serde_json::to_value(fixture()).unwrap();
+            saved["provider_instances"]["user-provider"]["api_key"] =
+                json!("synthetic-existing-key");
+            std::fs::write(
+                path.join("config.json"),
+                serde_json::to_vec(&saved).unwrap(),
+            )
+            .unwrap();
+            let mut state = AppState::new(path.to_path_buf()).await.unwrap();
+            state.stop_config_watcher_for_test();
+            // Use the same durable credential transaction as actual pairing.
+            // Using only an in-memory verifier diverges from the on-disk
+            // authority that the provider writer materializes.
+            state
+                .update_access_control_credentials(
+                    access_revision(&state),
+                    false,
+                    BTreeSet::from([device.device_id.clone()]),
+                    move |config| {
+                        config
+                            .access_control
+                            .get_or_insert_with(Default::default)
+                            .devices
+                            .push(device);
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap();
+            // The real HTTP server and exact credential transaction use
+            // different threads. A thread-local encryption override during
+            // migration would strand the fixture's provider key.
+            let credential = state.config.read().await.provider_instances["user-provider"]
+                .credential_ref
+                .clone()
+                .expect("the fixture migrated its existing provider key");
+            let dir = path.to_path_buf();
+            let readable = tokio::task::spawn_blocking(move || {
+                bamboo_config::CredentialStore::open(dir)
+                    .status_with_crypto_validation(&credential)
+                    .unwrap()
+                    .configured
+            })
+            .await
+            .unwrap();
+            assert!(
+                readable,
+                "the provider key must be usable on a real worker thread"
+            );
+            web::Data::new(state)
+        }
+        fn serve(
+            listener: std::net::TcpListener,
+            state: web::Data<AppState>,
+        ) -> actix_web::dev::Server {
+            actix_web::HttpServer::new(move || {
+                App::new()
+                    .app_data(state.clone())
+                    .route("/bound", web::get().to(get_bound_magpie_capability))
+                    .route(
+                        "/bound/connect",
+                        web::post().to(connect_bound_magpie_provider),
+                    )
+                    .route(
+                        "/bound/disconnect",
+                        web::post().to(disconnect_bound_magpie_provider),
+                    )
+            })
+            .workers(1)
+            .disable_signals()
+            .shutdown_timeout(1)
+            .listen(listener)
+            .unwrap()
+            .run()
+        }
+        fn bind_loopback(port: u16) -> std::net::TcpListener {
+            let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+            let socket =
+                socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+            socket.set_reuse_address(true).unwrap();
+            socket.bind(&address.into()).unwrap();
+            socket.listen(16).unwrap();
+            socket.into()
+        }
+        fn durable(path: &std::path::Path) -> (Vec<u8>, Vec<u8>) {
+            (
+                std::fs::read(path.join("providers.json")).unwrap(),
+                std::fs::read(path.join("credentials.json")).unwrap(),
+            )
+        }
+        let (device, token) = super::super::super::issue_device_token("Synthetic paired client");
+        let first_home = tempfile::tempdir().unwrap();
+        let second_home = tempfile::tempdir().unwrap();
+        let first_state = fixture_state(first_home.path(), device.clone()).await;
+        let second_state = fixture_state(second_home.path(), device.clone()).await;
+        let listener = bind_loopback(0);
+        let address = listener.local_addr().unwrap();
+        let base = format!("http://{address}");
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let request = |method, path| client.request(method, format!("{base}{path}"));
+        let pair = |builder: reqwest::RequestBuilder| {
+            builder
+                .bearer_auth(&token)
+                .header("x-device-id", &device.device_id)
+        };
+        let first = serve(listener, first_state);
+        let first_handle = first.handle();
+        let first_task = actix_web::rt::spawn(first);
+        let first_cap = pair(request(reqwest::Method::GET, "/bound"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(first_cap.status(), StatusCode::OK.as_u16());
+        assert_eq!(
+            first_cap.headers()[reqwest::header::CACHE_CONTROL],
+            "no-store"
+        );
+        let first_cap: Value = first_cap.json().await.unwrap();
+        let first_disk = durable(first_home.path());
+        first_handle.stop(true).await;
+        first_task.await.unwrap().unwrap();
+
+        let second = serve(bind_loopback(address.port()), second_state.clone());
+        let second_handle = second.handle();
+        let second_task = actix_web::rt::spawn(second);
+        let second_disk = durable(second_home.path());
+        let get = || request(reqwest::Method::GET, "/bound");
+        assert_eq!(
+            get().send().await.unwrap().status(),
+            StatusCode::FORBIDDEN.as_u16()
+        );
+        for (header_name, value) in [
+            ("origin", base.as_str()),
+            ("sec-fetch-site", "same-origin"),
+            ("x-forwarded-for", "127.0.0.1"),
+        ] {
+            assert_eq!(
+                pair(get())
+                    .header(header_name, value)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::FORBIDDEN.as_u16()
+            );
+        }
+        let second_cap: Value = pair(get()).send().await.unwrap().json().await.unwrap();
+        let second_nonce = second_cap["host_incarnation"].as_str().unwrap();
+        let first_nonce = first_cap["host_incarnation"].as_str().unwrap();
+        assert_ne!(first_nonce, second_nonce);
+        assert_eq!(
+            first_cap["provider_revision"],
+            second_cap["provider_revision"]
+        );
+        let body = json!({
+            "expected_revision": second_cap["provider_revision"],
+            "gateway_origin":"http://127.0.0.1:3425","model":"synthetic/shared",
+            "protocol":"chat","routing":"reported_native","gateway_key":"synthetic-inference-only",
+            "use_for_chat":true
+        });
+        let connect_req = || pair(request(reqwest::Method::POST, "/bound/connect")).json(&body);
+        let replaced = connect_req()
+            .header(HOST_INCARNATION_HEADER, first_nonce)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replaced.status(), StatusCode::CONFLICT.as_u16());
+        assert_eq!(
+            replaced.json::<Value>().await.unwrap()["error"]["code"],
+            "magpie_host_changed"
+        );
+        let stale_disconnect = pair(request(reqwest::Method::POST, "/bound/disconnect"))
+            .header(HOST_INCARNATION_HEADER, first_nonce)
+            .json(&json!({
+                "expected_revision": second_cap["provider_revision"],
+                "provider_instance_id":"integration-magpie-00000000000000000000000000000000"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stale_disconnect.status(), StatusCode::CONFLICT.as_u16());
+        assert_eq!(
+            connect_req().send().await.unwrap().status(),
+            StatusCode::BAD_REQUEST.as_u16()
+        );
+        assert_eq!(durable(first_home.path()), first_disk);
+        assert_eq!(durable(second_home.path()), second_disk);
+
+        // Two valid bound requests for the same revision cannot both commit.
+        let (a, b) = tokio::join!(
+            connect_req()
+                .header(HOST_INCARNATION_HEADER, second_nonce)
+                .send(),
+            connect_req()
+                .header(HOST_INCARNATION_HEADER, second_nonce)
+                .send(),
+        );
+        let (a, b) = (a.unwrap(), b.unwrap());
+        let (confirmed, stale) = if a.status().is_success() {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let (confirmed_status, stale_status) = (confirmed.status(), stale.status());
+        let (receipt, stale): (Value, Value) =
+            (confirmed.json().await.unwrap(), stale.json().await.unwrap());
+        assert_eq!(
+            confirmed_status,
+            StatusCode::OK.as_u16(),
+            "expected one same-revision winner; responses: {receipt} / {stale}",
+        );
+        assert_eq!(stale_status, StatusCode::CONFLICT.as_u16(), "{stale}");
+        assert_eq!(stale["error"]["code"], "config_revision_conflict");
+        assert_eq!(receipt["chat_binding"], "bound");
+        let release = json!({
+            "expected_revision":receipt["revision"],
+            "provider_instance_id":receipt["provider_instance_id"],
+        });
+        let committed = durable(second_home.path());
+        assert_ne!(committed.0, second_disk.0);
+        assert_ne!(committed.1, second_disk.1);
+        let confirmed_revision = receipt["revision"].as_u64().unwrap();
+        assert_eq!(
+            confirmed_revision,
+            second_cap["provider_revision"].as_u64().unwrap() + 1
+        );
+        let retry_original = connect_req()
+            .header(HOST_INCARNATION_HEADER, second_nonce)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(retry_original.status(), StatusCode::CONFLICT.as_u16());
+        assert_eq!(durable(second_home.path()), committed);
+        second_state
+            .update_access_control_credentials(
+                access_revision(&second_state),
+                false,
+                BTreeSet::new(),
+                |config| {
+                    config.access_control.as_mut().unwrap().devices[0].revoked = true;
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        let after_revoke = durable(second_home.path());
+        assert_eq!(after_revoke.0, committed.0);
+
+        let rejected = pair(request(reqwest::Method::POST, "/bound/disconnect"))
+            .header(HOST_INCARNATION_HEADER, second_nonce)
+            .json(&release)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::FORBIDDEN.as_u16());
+        assert_eq!(durable(second_home.path()), after_revoke);
+        let snapshot = second_state.config.read().await;
+        assert_eq!(
+            snapshot.provider_instances["user-provider"]
+                .model
+                .as_deref(),
+            Some("current-chat")
+        );
+        assert_eq!(
+            snapshot.defaults.as_ref().unwrap().chat.provider,
+            receipt["provider_instance_id"].as_str().unwrap()
+        );
+        drop(snapshot);
+        let (mut rotated, rotated_token) =
+            super::super::super::issue_device_token("Rotated synthetic client");
+        rotated.device_id = device.device_id.clone();
+        second_state
+            .update_access_control_credentials(
+                access_revision(&second_state),
+                false,
+                BTreeSet::from([rotated.device_id.clone()]),
+                move |config| {
+                    config.access_control.as_mut().unwrap().devices[0] = rotated;
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        let after_rotation = durable(second_home.path());
+        assert_eq!(after_rotation.0, committed.0);
+
+        let rejected = pair(request(reqwest::Method::POST, "/bound/disconnect"))
+            .header(HOST_INCARNATION_HEADER, second_nonce)
+            .json(&release)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::FORBIDDEN.as_u16());
+        assert_eq!(durable(second_home.path()), after_rotation);
+        let released = request(reqwest::Method::POST, "/bound/disconnect")
+            .bearer_auth(&rotated_token)
+            .header("x-device-id", &device.device_id)
+            .header(HOST_INCARNATION_HEADER, second_nonce)
+            .json(&release)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(released.status(), StatusCode::OK.as_u16());
+        let released: Value = released.json().await.unwrap();
+        assert_eq!(released["chat_binding"], "restored");
+        assert_eq!(released["credential_action"], "unchanged");
+
+        // The existing provider transaction must check the credential again
+        // after acquiring config_io_lock, not only at the initial HTTP check.
+        let credential = BoundDevice {
+            id: device.device_id,
+            bearer: rotated_token,
+        };
+        let before_race = durable(second_home.path());
+        let gate = second_state.config_io_lock.lock().await;
+        credential
+            .verify(&*second_state.config.read().await)
+            .unwrap();
+        let mut binding = self::request(Protocol::Chat);
+        binding.expected_revision = released["revision"].as_u64().unwrap();
+        binding.use_for_chat = false;
+        let (revoked_while_queued, _) = tokio::join!(
+            connect_magpie_impl(second_state.clone(), binding, Some(credential)),
+            async {
+                second_state
+                    .config
+                    .write()
+                    .await
+                    .access_control
+                    .as_mut()
+                    .unwrap()
+                    .devices[0]
+                    .revoked = true;
+                drop(gate);
+            },
+        );
+        assert!(matches!(revoked_while_queued, Err(AppError::Forbidden(_))));
+        assert_eq!(durable(second_home.path()), before_race);
+        second_handle.stop(true).await;
+        second_task.await.unwrap().unwrap();
     }
 
     #[actix_web::test]
