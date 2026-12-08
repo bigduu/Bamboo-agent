@@ -31,6 +31,7 @@ pub use access_control::{
     pair_device, revoke_device, rotate_device, update_access_password, verify_access_password,
     PairingCodeEntry, PairingCodeGuard, RootPasswordGuard,
 };
+pub(crate) use bamboo_config::MAGPIE_MANAGEMENT_KEY;
 pub use bamboo_config::{
     clear_credential, confirm_config_recovery, connect_magpie_provider, detect_codex_cli,
     disconnect_magpie_provider, get_bamboo_config, get_bamboo_tools, get_config_recovery_status,

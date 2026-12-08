@@ -156,6 +156,7 @@ fn instance_config_to_api(
     bamboo_config::scrub_provider_metadata_credentials(&mut public_extra);
     if let Value::Object(public_extra) = public_extra {
         config.extend(public_extra);
+        config.remove(super::MAGPIE_MANAGEMENT_KEY);
     }
 
     config
@@ -301,12 +302,22 @@ fn config_value_as_object(value: Value) -> Result<Map<String, Value>, AppError> 
     config_manager::assert_json_object(value)
 }
 
+fn reject_magpie_management_override(config: &Map<String, Value>) -> Result<(), AppError> {
+    if config.contains_key(super::MAGPIE_MANAGEMENT_KEY) {
+        return Err(AppError::BadRequest(
+            "Magpie management is server-owned; use the local Magpie settings contract".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn build_instance_from_create(
     payload: &CreateInstanceRequest,
 ) -> Result<ProviderInstanceConfig, AppError> {
     validate_provider_type(&payload.provider_type)?;
 
     let mut obj = config_value_as_object(payload.config.clone())?;
+    reject_magpie_management_override(&obj)?;
     obj.remove("api_key_encrypted");
     obj.remove("credential_ref");
     obj.remove(bamboo_config::PROVIDER_INSTANCE_API_KEY_FROM_ENV_CONFIG_KEY);
@@ -394,6 +405,7 @@ fn apply_instance_update(
 
     if let Some(config_patch) = payload.config.clone() {
         let mut patch_obj = config_value_as_object(config_patch)?;
+        reject_magpie_management_override(&patch_obj)?;
 
         let clear_runtime_env_marker = match patch_obj.get("api_key") {
             Some(Value::Null) => {
@@ -805,6 +817,54 @@ mod tests {
             enabled: None,
             config: serde_json::json!({ "api_key": api_key }),
         }
+    }
+
+    #[actix_web::test]
+    async fn instance_crud_cannot_expose_forge_or_strip_magpie_ownership() {
+        let field = super::super::MAGPIE_MANAGEMENT_KEY;
+        let mut create = create_request("fixture-key");
+        create.config[field] = serde_json::json!({"protocol":"responses"});
+        assert!(build_instance_from_create(&create).is_err());
+        let mut instance = build_instance_from_create(&create_request("fixture-key")).unwrap();
+        let management = serde_json::json!({"protocol":"responses","routing":"reported_native"});
+        instance.extra.insert(field.to_owned(), management.clone());
+        instance.extra.insert(
+            "unrelated_field".to_owned(),
+            serde_json::json!({"keep":true}),
+        );
+
+        for value in [
+            serde_json::Value::Null,
+            serde_json::json!({"protocol":"gemini"}),
+        ] {
+            let patch = UpdateInstanceRequest {
+                label: None,
+                enabled: None,
+                config: Some(serde_json::json!({field:value})),
+            };
+            assert!(apply_instance_update(&instance, &patch).is_err());
+        }
+        let patch = UpdateInstanceRequest {
+            label: Some("New label".to_owned()),
+            enabled: None,
+            config: Some(serde_json::json!({"different_ordinary_field": true})),
+        };
+        let updated = apply_instance_update(&instance, &patch).unwrap();
+        assert_eq!(updated.extra[field], management);
+        assert_eq!(
+            updated.extra["unrelated_field"],
+            serde_json::json!({"keep":true})
+        );
+        assert_eq!(
+            updated.extra["different_ordinary_field"],
+            serde_json::json!(true)
+        );
+        let readback = instance_config_to_api(&updated, true);
+        assert!(!readback.contains_key(field));
+        assert_eq!(
+            readback["unrelated_field"],
+            serde_json::json!({"keep":true})
+        );
     }
 
     async fn provider_delete_state(home: &std::path::Path) -> web::Data<AppState> {

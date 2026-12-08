@@ -15,7 +15,7 @@ use crate::{
     error::AppError,
 };
 
-const MARK: &str = "bamboo_magpie_management_v1";
+pub(crate) const MAGPIE_MANAGEMENT_KEY: &str = "bamboo_magpie_management_v1";
 const PREFIX: &str = "integration-magpie-";
 type MutationError = ConfigSectionMutationError;
 type Intents = (BTreeSet<String>, BTreeSet<String>);
@@ -159,7 +159,7 @@ fn require_local(req: &HttpRequest, config: &Config) -> Result<(), AppError> {
 fn ownership(instance: &ProviderInstanceConfig) -> Result<Option<Ownership>, MutationError> {
     instance
         .extra
-        .get(MARK)
+        .get(MAGPIE_MANAGEMENT_KEY)
         .map(|stored| {
             serde_json::from_value(stored.clone())
                 .map_err(|_| invalid("Magpie provider ownership metadata is invalid"))
@@ -173,7 +173,9 @@ fn save_ownership(
 ) -> Result<(), MutationError> {
     let data = serde_json::to_value(record)
         .map_err(|_| invalid("could not serialize Magpie provider ownership"))?;
-    instance.extra.insert(MARK.to_owned(), data);
+    instance
+        .extra
+        .insert(MAGPIE_MANAGEMENT_KEY.to_owned(), data);
     Ok(())
 }
 
@@ -258,9 +260,9 @@ fn same_plan(instance: &ProviderInstanceConfig, planned: &ProviderInstanceConfig
     actual.api_key.clear();
     actual.api_key_encrypted = None;
     actual.credential_ref = None;
-    actual.extra.remove(MARK);
+    actual.extra.remove(MAGPIE_MANAGEMENT_KEY);
     let mut expected = planned.clone();
-    expected.extra.remove(MARK);
+    expected.extra.remove(MAGPIE_MANAGEMENT_KEY);
     actual == expected
 }
 
@@ -536,7 +538,8 @@ mod tests {
                 "user-provider": {
                     "provider_type": "openai",
                     "base_url": "http://127.0.0.1:39255/v1",
-                    "model": "current-chat"
+                    "model": "current-chat",
+                    "unrelated_feature": {"allow": true}
                 }
             },
             "default_provider_instance": "user-provider",
@@ -691,7 +694,7 @@ mod tests {
         let mut config = fixture();
         let req = request(Protocol::Gemini);
         let (id, mut a) = plan(&req).unwrap();
-        a.extra.remove(MARK);
+        a.extra.remove(MAGPIE_MANAGEMENT_KEY);
         a.api_key = "user-owned-secret".to_owned();
         config.provider_instances.insert(id.clone(), a.clone());
         let (_, proposed) = plan(&req).unwrap();
@@ -702,6 +705,32 @@ mod tests {
             ChatStatus::NotOwned
         ));
         assert_eq!(config.provider_instances[&id], a);
+    }
+
+    #[actix_web::test]
+    async fn legacy_provider_patch_cannot_supply_ownership() {
+        let mut config = fixture();
+        let (id, _, _) = put(&mut config, &request(Protocol::Responses));
+        let mut inbound = serde_json::Map::new();
+        inbound.insert(
+            "provider_instances".to_owned(),
+            json!({id.clone(): {MAGPIE_MANAGEMENT_KEY: null}}),
+        );
+        assert!(crate::config_manager::build_merged_config(&config, inbound).is_err());
+        let mut inbound = serde_json::Map::new();
+        inbound.insert(
+            "provider_instances".to_owned(),
+            json!({id.clone(): {"label":"manual label"}}),
+        );
+        let merged = crate::config_manager::build_merged_config(&config, inbound).unwrap();
+        assert_eq!(
+            merged.provider_instances[&id].label.as_deref(),
+            Some("manual label")
+        );
+        assert_eq!(
+            merged.provider_instances[&id].extra[MAGPIE_MANAGEMENT_KEY],
+            config.provider_instances[&id].extra[MAGPIE_MANAGEMENT_KEY]
+        );
     }
 
     #[actix_web::test]
@@ -749,12 +778,17 @@ mod tests {
         .unwrap();
         let mut state = AppState::new(home.path().to_path_buf()).await.unwrap();
         state.stop_config_watcher_for_test();
+        let state = web::Data::new(state);
         let app = test::init_service(
             App::new()
-                .app_data(web::Data::new(state))
+                .app_data(state.clone())
                 .route(
                     "/settings",
                     web::get().to(super::super::sections::get_provider_settings_section),
+                )
+                .route(
+                    "/settings",
+                    web::put().to(super::super::sections::put_provider_settings_section),
                 )
                 .route("/connect", web::post().to(connect_magpie_provider))
                 .route("/disconnect", web::post().to(disconnect_magpie_provider)),
@@ -798,11 +832,57 @@ mod tests {
             .as_str()
             .unwrap();
         assert!(id.starts_with(PREFIX));
+        assert!(after["data"]["provider_instances"][id]
+            .get(MAGPIE_MANAGEMENT_KEY)
+            .is_none());
+        for attempted in [
+            json!(null),
+            json!({"protocol":"responses","routing":"reported_native"}),
+        ] {
+            let mut body = json!({"expected_revision": after["revision"], "data": after["data"]});
+            body["data"]["provider_instances"][id][MAGPIE_MANAGEMENT_KEY] = attempted;
+            let result = test::call_service(
+                &app,
+                test::TestRequest::put()
+                    .uri("/settings")
+                    .set_json(body)
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(result.status(), StatusCode::BAD_REQUEST);
+        }
+        let mut unrelated = json!({"expected_revision": after["revision"], "data": after["data"]});
+        unrelated["data"]["provider_instances"]["user-provider"]["label"] =
+            json!("User's renamed provider");
+        let changed: Value = test::call_and_read_body_json(
+            &app,
+            test::TestRequest::put()
+                .uri("/settings")
+                .set_json(unrelated)
+                .to_request(),
+        )
+        .await;
+        assert_eq!(
+            changed["data"]["provider_instances"]["user-provider"]["label"],
+            "User's renamed provider"
+        );
+        let snapshot = state.config.read().await;
+        assert_eq!(
+            snapshot.provider_instances["user-provider"].extra["unrelated_feature"],
+            json!({"allow":true})
+        );
+        assert!(ownership(&snapshot.provider_instances[id])
+            .unwrap()
+            .unwrap()
+            .chat
+            .is_some());
+        drop(snapshot);
+
         let stale = json!({"expected_revision":revision,"provider_instance_id":id});
         let result =
             test::call_service(&app, local("/disconnect").set_json(&stale).to_request()).await;
         assert_eq!(result.status(), StatusCode::CONFLICT);
-        let ok = json!({"expected_revision":after["revision"],"provider_instance_id":id});
+        let ok = json!({"expected_revision":changed["revision"],"provider_instance_id":id});
         let receipt: Value =
             test::call_and_read_body_json(&app, local("/disconnect").set_json(&ok).to_request())
                 .await;
