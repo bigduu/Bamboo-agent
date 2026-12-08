@@ -1075,14 +1075,10 @@ pub async fn remove_legacy_markdown_bundle(
         };
         let raw = match legacy_bundle_read(&dir, "SKILL.md") {
             Ok(raw) => raw,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::InvalidData
-                ) =>
-            {
-                return Ok(false)
-            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            // A malformed ordinary adapter is not evidence of absence.
+            // Let the caller abort the authoritative Workflow deletion,
+            // as it would for any other failed ownership check.
             Err(error) => return Err(error.into()),
         };
         if !is_owned_legacy_skill(&raw, &target, &source) {
@@ -1267,6 +1263,25 @@ pub async fn migrate_legacy_yaml_workflows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn legacy_removal_distinguishes_missing_adapter_from_malformed_ordinary_adapter() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("demo.md");
+        let skills = temp.path().join("skills");
+        let instruction = skills.join("demo/SKILL.md");
+        tokio::fs::write(&source, b"workflow source").await.unwrap();
+        assert!(!remove_legacy_markdown_bundle(&source, &skills, "demo")
+            .await
+            .unwrap());
+        tokio::fs::create_dir_all(&instruction).await.unwrap();
+        let result = remove_legacy_markdown_bundle(&source, &skills, "demo").await;
+        assert!(
+            matches!(result, Err(SkillError::Io(error)) if error.kind() == io::ErrorKind::InvalidData)
+        );
+        assert!(instruction.is_dir());
+        assert_eq!(tokio::fs::read(&source).await.unwrap(), b"workflow source");
+    }
 
     #[cfg(unix)]
     #[test]
