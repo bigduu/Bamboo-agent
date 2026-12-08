@@ -188,6 +188,16 @@ forward-compat fields. `AnthropicConfig` adds `max_tokens` and
 GLM's `/anthropic` endpoint). Existing Bodhi gateway configurations use
 `target_provider` to select `openai`, `anthropic` or `gemini`.
 
+OpenAI provider **instances** can set `openai_wire_protocol` to
+`chat_completions` or `responses` to pin the upstream endpoint regardless
+of the model alias. A pinned instance does not switch protocols on rejection.
+Omission or `legacy` preserves the existing `responses_only_models`
+matching and Chat-to-Responses compatibility fallback on an unpinned instance.
+Omitting the field from an existing instance settings update preserves its
+pin; set `legacy` explicitly to opt out and reactivate the saved model patterns. To use the same alias on both
+wire protocols, configure two instances and choose the desired instance in
+the Session/model role binding.
+
 The Anthropic, OpenAI and Gemini compatible inference endpoints forward
 end-to-end HTTP headers in both directions for JSON and streaming calls.
 Custom fields such as `Provider-Route` and `X-LiteLLM-Session-ID` work with

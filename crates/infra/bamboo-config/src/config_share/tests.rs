@@ -21,6 +21,7 @@ fn fixture() -> Config {
         "api_key_encrypted":"synthetic-ciphertext", "credential_ref":"provider.work.api_key",
         "base_url":"https://example.invalid/v1", "model":"demo-model", "fast_model":"demo-fast",
         "vision_model":"demo-vision", "reasoning_effort":"medium", "responses_only_models":["demo-model"],
+        "openai_wire_protocol":"chat_completions",
         "runtime_models":["demo-model","demo-fast","demo-vision"], "machine_path":"/synthetic/private",
         "request_overrides":{"common":{"headers":{"X-Synthetic-Secret":"never-export"}}}
     })).unwrap());
@@ -92,6 +93,10 @@ fn defaults_and_selective_roundtrip_exclude_unselected_sensitive_and_host_fields
     assert_eq!(selected.subagent_models.len(), 2);
     assert_eq!(selected.providers[0].api_key, None);
     assert_eq!(selected.providers[0].base_url, None);
+    assert_eq!(
+        selected.providers[0].openai_wire_protocol,
+        Some(crate::OpenAiWireProtocol::ChatCompletions)
+    );
     assert_eq!(selected.env[0].value, None);
     let json = serde_json::to_string(&selected).unwrap();
     for excluded in [

@@ -3500,6 +3500,39 @@ pub struct ProviderInstanceConfig {
     pub extra: BTreeMap<String, Value>,
 }
 
+/// Upstream wire protocol for an OpenAI provider instance, independent of the
+/// model alias or the API used to call Bamboo.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenAiWireProtocol {
+    #[default]
+    Legacy,
+    ChatCompletions,
+    Responses,
+}
+
+pub const OPENAI_WIRE_PROTOCOL_CONFIG_KEY: &str = "openai_wire_protocol";
+
+impl ProviderInstanceConfig {
+    pub fn openai_wire_protocol(&self) -> Result<Option<OpenAiWireProtocol>, String> {
+        let Some(value) = self.extra.get(OPENAI_WIRE_PROTOCOL_CONFIG_KEY) else {
+            return Ok(None);
+        };
+        if self.provider_type != "openai" {
+            return Err(format!(
+                "{OPENAI_WIRE_PROTOCOL_CONFIG_KEY} is only accepted for OpenAI provider instances"
+            ));
+        }
+        serde_json::from_value(value.clone())
+            .map(Some)
+            .map_err(|_| {
+                format!(
+            "{OPENAI_WIRE_PROTOCOL_CONFIG_KEY} must be legacy, chat_completions, or responses"
+        )
+            })
+    }
+}
+
 fn default_true() -> bool {
     true
 }

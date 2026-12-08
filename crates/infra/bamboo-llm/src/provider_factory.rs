@@ -134,6 +134,10 @@ pub async fn create_provider_from_instance(
         )));
     }
 
+    let wire_protocol = instance
+        .openai_wire_protocol()
+        .map_err(LLMError::Api)?
+        .unwrap_or_default();
     let overrides = bamboo_config::model_vision_overrides(instance).map_err(LLMError::Api)?;
     let masking_config = config.keyword_masking.clone();
     let http_client = build_http_client(config)?;
@@ -150,8 +154,9 @@ pub async fn create_provider_from_instance(
                 return Err(LLMError::Auth("OpenAI API key is required".to_string()));
             }
 
-            let mut provider =
-                OpenAIProvider::new(&instance.api_key).with_client(http_client.clone());
+            let mut provider = OpenAIProvider::new(&instance.api_key)
+                .with_client(http_client.clone())
+                .with_wire_protocol(wire_protocol);
             #[cfg(feature = "litellm-wire-types")]
             if use_litellm_wire_types {
                 provider = provider

@@ -18,7 +18,7 @@ use crate::provider::{
     ResponsesRequestOptions, Result,
 };
 use crate::types::LLMChunk;
-use bamboo_config::{KeywordMaskingConfig, RequestOverridesConfig};
+use bamboo_config::{KeywordMaskingConfig, OpenAiWireProtocol, RequestOverridesConfig};
 use bamboo_domain::{
     CapabilityLoadingMode, ContextBlockType, Message, ReasoningEffort, ToolSchema,
 };
@@ -53,6 +53,7 @@ pub struct OpenAIProvider {
     api_key: String,
     base_url: String,
     responses_only_models: Vec<String>,
+    wire_protocol: OpenAiWireProtocol,
     tool_search_execution: Option<ResponsesToolSearchExecution>,
     default_reasoning_effort: Option<ReasoningEffort>,
     explicit_prompt_cache: bool,
@@ -87,6 +88,7 @@ impl OpenAIProvider {
             api_key: api_key.into(),
             base_url: "https://api.openai.com/v1".to_string(),
             responses_only_models: vec![],
+            wire_protocol: OpenAiWireProtocol::Legacy,
             tool_search_execution: None,
             default_reasoning_effort: None,
             explicit_prompt_cache: true,
@@ -152,7 +154,13 @@ impl OpenAIProvider {
         parser
     }
 
-    /// Configure models that must use Responses API upstream.
+    /// Pin the upstream wire protocol, or preserve legacy model heuristics.
+    pub fn with_wire_protocol(mut self, protocol: OpenAiWireProtocol) -> Self {
+        self.wire_protocol = protocol;
+        self
+    }
+
+    /// Configure models that must use Responses API upstream in legacy mode.
     pub fn with_responses_only_models(mut self, models: Vec<String>) -> Self {
         self.responses_only_models = models;
         self
@@ -310,9 +318,14 @@ impl OpenAIProvider {
     }
 
     fn uses_responses_api(&self, model: &str) -> bool {
-        self.responses_only_models
-            .iter()
-            .any(|p| Self::matches_model_pattern(p, model))
+        match self.wire_protocol {
+            OpenAiWireProtocol::ChatCompletions => false,
+            OpenAiWireProtocol::Responses => true,
+            OpenAiWireProtocol::Legacy => self
+                .responses_only_models
+                .iter()
+                .any(|p| Self::matches_model_pattern(p, model)),
+        }
     }
 
     fn is_official_base_url(&self) -> bool {
@@ -931,7 +944,9 @@ impl LLMProvider for OpenAIProvider {
                 status,
                 body,
                 corrected_disable: false,
-            } if looks_like_responses_only_error(status, &body) => {
+            } if self.wire_protocol == OpenAiWireProtocol::Legacy
+                && looks_like_responses_only_error(status, &body) =>
+            {
                 let chat_choice = self.request_tool_selection(model).await?;
                 let responses_choice = request_overrides::configured_tool_selection(
                     self.request_overrides.as_ref(),
@@ -966,6 +981,14 @@ impl LLMProvider for OpenAIProvider {
                         CapabilityLoadingMode::LegacyFullCatalog,
                     )
                     .await;
+            }
+            ChatCompletionsResponse::Rejected { status, body, .. }
+                if self.wire_protocol == OpenAiWireProtocol::ChatCompletions
+                    && looks_like_responses_only_error(status, &body) =>
+            {
+                return Err(LLMError::RequestFailed(
+                    "The upstream rejected Chat Completions and requested Responses. This provider instance is pinned to chat_completions; select responses explicitly if supported.".into(),
+                ));
             }
             ChatCompletionsResponse::Rejected { status, body, .. } => {
                 return Err(LLMError::Api(format!("HTTP {status}: {body}")));
@@ -1064,6 +1087,8 @@ impl LLMProvider for OpenAIProvider {
             |model| {
                 if self.uses_responses_api(model) {
                     &[request_overrides::ENDPOINT_RESPONSES]
+                } else if self.wire_protocol == OpenAiWireProtocol::ChatCompletions {
+                    &[request_overrides::ENDPOINT_CHAT_COMPLETIONS]
                 } else {
                     &[
                         request_overrides::ENDPOINT_CHAT_COMPLETIONS,
@@ -2002,6 +2027,130 @@ mod tests {
         "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n";
     const SESSION_CACHE_KEY: &str =
         "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    async fn explicit_wire_fixture_provider(
+        base_url: String,
+        mode: Option<&str>,
+        patterns: Vec<&str>,
+    ) -> std::sync::Arc<dyn LLMProvider> {
+        let mut instance = json!({
+            "provider_type": "openai",
+            "base_url": base_url,
+            "api_key": "local-fixture",
+            "responses_only_models": patterns,
+        });
+        if let Some(mode) = mode {
+            instance["openai_wire_protocol"] = json!(mode);
+        }
+        crate::provider_factory::create_provider_from_instance(
+            &bamboo_config::Config::default(),
+            &serde_json::from_value(instance).unwrap(),
+            std::env::temp_dir(),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn explicit_openai_wire_protocol_pins_same_alias_to_distinct_http_endpoints() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(CHAT_SSE_OK),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(RESPONSES_SSE_OK),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let alias = "gateway/same-alias";
+        for (mode, patterns) in [("chat_completions", vec![alias]), ("responses", vec![])] {
+            let provider = explicit_wire_fixture_provider(
+                format!("{}/v1", server.uri()),
+                Some(mode),
+                patterns,
+            )
+            .await;
+            let mut stream = provider
+                .chat_stream(&[Message::user("hello")], &[], Some(1024), alias)
+                .await
+                .unwrap();
+            let mut found = false;
+            while let Some(chunk) = stream.next().await {
+                if matches!(chunk.unwrap(), LLMChunk::Token(text) if text == "hi") {
+                    found = true;
+                }
+            }
+            assert!(found, "mode {mode} should produce fixture text");
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].url.path(), "/v1/chat/completions");
+        assert_eq!(requests[1].url.path(), "/v1/responses");
+        for request in requests {
+            assert_eq!(request.body_json::<Value>().unwrap()["model"], alias);
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_openai_chat_never_retries_responses_but_legacy_still_does() {
+        for mode in [Some("chat_completions"), Some("legacy"), None] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/chat/completions"))
+                .respond_with(ResponseTemplate::new(400).set_body_string("Use the /responses API"))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let should_fallback = mode != Some("chat_completions");
+            Mock::given(method("POST"))
+                .and(path("/v1/responses"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "text/event-stream")
+                        .set_body_string(RESPONSES_SSE_OK),
+                )
+                .expect(u64::from(should_fallback))
+                .mount(&server)
+                .await;
+            let provider =
+                explicit_wire_fixture_provider(format!("{}/v1", server.uri()), mode, vec![]).await;
+            let result = provider
+                .chat_stream(
+                    &[Message::user("hello")],
+                    &[],
+                    Some(1024),
+                    "gateway/same-alias",
+                )
+                .await;
+            if should_fallback {
+                let mut stream = result.unwrap();
+                while let Some(chunk) = stream.next().await {
+                    chunk.unwrap();
+                }
+            } else {
+                assert!(matches!(result, Err(LLMError::RequestFailed(message))
+                    if message.contains("pinned to chat_completions")));
+            }
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(requests.len(), 1 + usize::from(should_fallback));
+            assert_eq!(requests[0].url.path(), "/v1/chat/completions");
+            if should_fallback {
+                assert_eq!(requests[1].url.path(), "/v1/responses");
+            }
+        }
+    }
 
     #[tokio::test]
     async fn chat_to_responses_fallback_preserves_equivalent_tool_choices() {
