@@ -324,6 +324,10 @@ pub(crate) fn bamboo_relative_routes() -> impl HttpServiceFactory {
             web::delete().to(settings::delete_env_var),
         )
         // Skill routes
+        .route(
+            "/bamboo/skills/local-install-target",
+            web::get().to(skill::get_local_install_target),
+        )
         .route("/skills", web::get().to(skill::list_skills))
         .route(
             "/skills/reuse-drafts/candidates",
