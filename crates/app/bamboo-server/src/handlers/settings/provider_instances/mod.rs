@@ -13,9 +13,12 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use bamboo_config::config_crypto::LegacyCredentialError;
-use bamboo_config::{ConfigStoreError, FeatureFlags, ProviderInstanceConfig};
+use bamboo_config::{
+    ConfigStoreError, FeatureFlags, ProviderInstanceConfig, ProviderInstanceCreateReceipt,
+};
 use bamboo_llm::{provider_factory::effective_litellm_wire_types, AVAILABLE_PROVIDERS};
 
+use crate::app_state::session_create_operations::{key_digest, payload_fingerprint};
 use crate::app_state::{AppState, ConfigUpdateEffects};
 use crate::config_manager;
 use crate::error::AppError;
@@ -33,6 +36,7 @@ pub struct ListInstancesResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub defaults: Option<bamboo_config::DefaultsConfig>,
     pub features: FeatureFlags,
+    pub provider_create_operation_v1: bool,
 }
 
 /// Frontend-facing provider instance shape.
@@ -55,7 +59,7 @@ pub struct ProviderInstanceExperiments {
 }
 
 /// Request body for `POST /provider-instances` (create).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct CreateInstanceRequest {
     #[serde(rename = "type")]
     pub provider_type: String,
@@ -64,6 +68,8 @@ pub struct CreateInstanceRequest {
     #[serde(default)]
     pub enabled: Option<bool>,
     pub config: Value,
+    #[serde(default)]
+    pub operation_id: Option<Uuid>,
 }
 
 /// Request body for `PUT /provider-instances/{id}` (update).
@@ -537,65 +543,150 @@ pub async fn list_provider_instances(
         default_provider_instance_id: config.default_provider_instance.clone(),
         defaults: config.defaults.clone(),
         features: config.features.clone(),
+        provider_create_operation_v1: true,
     }))
 }
 
 /// POST /bamboo/settings/provider-instances
+pub async fn create_provider_instance_route(
+    app_state: web::Data<AppState>,
+    request: HttpRequest,
+    payload: web::Json<CreateInstanceRequest>,
+) -> Result<HttpResponse, AppError> {
+    if payload.operation_id.is_some() {
+        require_provider_create_owner(&app_state, &request).await?;
+    }
+    create_provider_instance(app_state, payload).await
+}
+
+async fn require_provider_create_owner(
+    state: &web::Data<AppState>,
+    request: &HttpRequest,
+) -> Result<(), AppError> {
+    if !crate::handlers::agent::actor_snapshot::host_owner_authorized(state, request).await {
+        return Err(AppError::Unauthorized(
+            "Owner access is required for provider create operations".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn provider_create_operation_digest(operation_id: Uuid) -> String {
+    key_digest(&format!("provider-create:v1:{operation_id}"))
+}
+
+/// Read the committed result without issuing another provider mutation.
+pub async fn get_provider_create_operation(
+    app_state: web::Data<AppState>,
+    request: HttpRequest,
+    operation_id: web::Path<Uuid>,
+) -> Result<HttpResponse, AppError> {
+    require_provider_create_owner(&app_state, &request).await?;
+    let digest = provider_create_operation_digest(operation_id.into_inner());
+    let config = app_state.config.read().await;
+    let receipt = config.providers().instance_create_receipts.get(&digest);
+    Ok(HttpResponse::Ok()
+        .insert_header(("Cache-Control", "no-store"))
+        .json(receipt.map(|receipt| {
+            serde_json::json!({
+                "instance_id": receipt.instance_id,
+                "present": config.provider_instances.contains_key(&receipt.instance_id),
+            })
+        })))
+}
+
 pub async fn create_provider_instance(
     app_state: web::Data<AppState>,
     payload: web::Json<CreateInstanceRequest>,
 ) -> Result<HttpResponse, AppError> {
-    let instance_id = Uuid::new_v4().to_string();
-    validate_instance_id(&instance_id)?;
-
-    let instance_config = build_instance_from_create(&payload)?;
-    let instance_id_for_response = instance_id.clone();
-    let instance_id_for_intent = instance_id.clone();
+    let payload = payload.into_inner();
+    let operation = payload
+        .operation_id
+        .map(|operation_id| {
+            // The opaque UUID is included in the fingerprint but is never stored
+            // beside it. The persisted receipt contains no request or credential.
+            let digest = provider_create_operation_digest(operation_id);
+            let fingerprint = payload_fingerprint(&payload).map_err(|_| {
+                AppError::InternalError(anyhow::anyhow!(
+                    "Could not fingerprint provider create request"
+                ))
+            })?;
+            Ok::<_, AppError>((digest, fingerprint))
+        })
+        .transpose()?;
+    let operation_digest = operation.as_ref().map(|(digest, _)| digest.clone());
+    let idempotent = operation_digest.is_some();
+    let new_id = Uuid::new_v4().to_string();
+    let instance_id = new_id.clone();
 
     let new_config = app_state
-        .update_config_with_provider_credentials(
-            move |config| {
-                if config.provider_instances.contains_key(&instance_id) {
-                    return Err(AppError::BadRequest(format!(
-                        "Provider instance '{}' already exists",
-                        instance_id
-                    )));
+        .create_provider_instance_with_credentials(new_id.clone(), idempotent, move |config| {
+            if let Some((digest, fingerprint)) = &operation {
+                if let Some(receipt) = config.providers().instance_create_receipts.get(digest) {
+                    if receipt.request_fingerprint != *fingerprint {
+                        return Err(AppError::ProviderCreateOperationConflict);
+                    }
+                    return Ok(false);
                 }
-                let should_set_default =
-                    config.default_provider_instance.is_none() && instance_config.enabled;
-                config
-                    .provider_instances
-                    .insert(instance_id.clone(), instance_config.clone());
-                if should_set_default {
-                    config.default_provider_instance = Some(instance_id.clone());
-                }
-                // No explicit ciphertext refresh needed here: `update_config`
-                // runs `Config::refresh_encrypted_secrets` on the live config
-                // after this closure (#515/#516), so `api_key_encrypted` is
-                // populated in memory before persist/response.
-                Ok(())
-            },
-            std::collections::BTreeSet::new(),
-            std::collections::BTreeSet::from([instance_id_for_intent]),
-            ConfigUpdateEffects {
-                reload_provider: bamboo_config::patch::ReloadMode::Strict,
-                reconcile_mcp: bamboo_config::patch::ReloadMode::None,
-            },
-        )
+            }
+            let instance_config = build_instance_from_create(&payload)?;
+            if config.provider_instances.contains_key(&instance_id) {
+                return Err(AppError::BadRequest(format!(
+                    "Provider instance '{}' already exists",
+                    instance_id
+                )));
+            }
+            let should_set_default =
+                config.default_provider_instance.is_none() && instance_config.enabled;
+            config
+                .provider_instances
+                .insert(instance_id.clone(), instance_config);
+            if should_set_default {
+                config.default_provider_instance = Some(instance_id.clone());
+            }
+            if let Some((digest, request_fingerprint)) = operation {
+                config.providers_mut().instance_create_receipts.insert(
+                    digest,
+                    ProviderInstanceCreateReceipt {
+                        instance_id,
+                        request_fingerprint,
+                    },
+                );
+            }
+            Ok(true)
+        })
         .await?;
 
+    let resolved_id = match operation_digest {
+        Some(digest) => new_config
+            .providers()
+            .instance_create_receipts
+            .get(&digest)
+            .map(|receipt| receipt.instance_id.as_str())
+            .ok_or_else(|| {
+                AppError::InternalError(anyhow::anyhow!("Missing provider create receipt"))
+            })?,
+        None => &new_id,
+    };
+    let replay = resolved_id != new_id;
     let created = new_config
         .provider_instances
-        .get(&instance_id_for_response)
+        .get(resolved_id)
         .ok_or_else(|| {
-            AppError::InternalError(anyhow::anyhow!(
-                "Created provider instance '{}' missing from config snapshot",
-                instance_id_for_response
-            ))
+            if replay {
+                AppError::ProviderCreateOperationGone
+            } else {
+                AppError::InternalError(anyhow::anyhow!("Missing newly created provider instance"))
+            }
         })?;
 
-    Ok(HttpResponse::Created().json(instance_to_api(
-        &instance_id_for_response,
+    let mut response = if replay {
+        HttpResponse::Ok()
+    } else {
+        HttpResponse::Created()
+    };
+    Ok(response.json(instance_to_api(
+        resolved_id,
         created,
         instance_credential_configured(&app_state, created)?,
     )))
@@ -804,6 +895,7 @@ mod tests {
             label: None,
             enabled: None,
             config: serde_json::json!({ "api_key": api_key }),
+            operation_id: None,
         }
     }
 
@@ -831,6 +923,140 @@ mod tests {
 
     fn provider_and_credential_bytes(home: &std::path::Path) -> [Vec<u8>; 2] {
         ["providers.json", "credentials.json"].map(|name| std::fs::read(home.join(name)).unwrap())
+    }
+
+    #[actix_web::test]
+    async fn provider_create_operation_recovers_the_exact_committed_instance_after_restart() {
+        let home = tempfile::tempdir().unwrap();
+        let operation_id = Uuid::new_v4();
+        let mut request = create_request("synthetic-provider-create-key");
+        request.label = Some("Same label".into());
+        request.operation_id = Some(operation_id);
+
+        {
+            let state = provider_delete_state(home.path()).await;
+            let response = create_provider_instance(state, web::Json(request.clone()))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::CREATED);
+            // The client never receives the response.
+            drop(response);
+        }
+
+        let state = provider_delete_state(home.path()).await;
+        let before_replay = provider_and_credential_bytes(home.path());
+        let response = create_provider_instance(state.clone(), web::Json(request.clone()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(before_replay, provider_and_credential_bytes(home.path()));
+        let body = actix_web::body::to_bytes(response.into_body())
+            .await
+            .unwrap();
+        let replayed: Value = serde_json::from_slice(&body).unwrap();
+        let recovered_id = replayed["id"].as_str().unwrap();
+        assert_eq!(replayed["config"]["api_key"], "****...****");
+        assert!(!String::from_utf8_lossy(&body).contains("synthetic-provider-create-key"));
+        assert_eq!(state.config.read().await.provider_instances.len(), 1);
+
+        let mut changed = request.clone();
+        changed.config["api_key"] = serde_json::json!("synthetic-replacement-key");
+        let conflict = create_provider_instance(state.clone(), web::Json(changed.clone()))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            conflict,
+            AppError::ProviderCreateOperationConflict
+        ));
+        assert_eq!(before_replay, provider_and_credential_bytes(home.path()));
+
+        let app = http_test::init_service(App::new().app_data(state.clone()).route(
+            "/operations/{operation_id}",
+            web::get().to(get_provider_create_operation),
+        ))
+        .await;
+        let response = http_test::call_service(
+            &app,
+            http_test::TestRequest::get()
+                .uri(&format!("/operations/{operation_id}"))
+                .peer_addr("192.0.2.1:50555".parse().unwrap())
+                .to_request(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let lookup = || {
+            http_test::TestRequest::get()
+                .uri(&format!("/operations/{operation_id}"))
+                .peer_addr("127.0.0.1:50555".parse().unwrap())
+                .to_request()
+        };
+        let response = http_test::call_service(&app, lookup()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let recovered = http_test::read_body_json::<Value, _>(response).await;
+        assert_eq!(
+            recovered,
+            serde_json::json!({ "instance_id": recovered_id, "present": true })
+        );
+
+        changed.operation_id = Some(Uuid::new_v4());
+        let new = create_provider_instance(state.clone(), web::Json(changed))
+            .await
+            .unwrap();
+        assert_eq!(new.status(), StatusCode::CREATED);
+        assert_eq!(state.config.read().await.provider_instances.len(), 2);
+
+        delete_provider_instance(state.clone(), web::Path::from(recovered_id.to_owned()))
+            .await
+            .unwrap();
+        let gone = create_provider_instance(state.clone(), web::Json(request))
+            .await
+            .unwrap_err();
+        assert!(matches!(gone, AppError::ProviderCreateOperationGone));
+        assert_eq!(state.config.read().await.provider_instances.len(), 1);
+        let response = http_test::call_service(&app, lookup()).await;
+        let recovered = http_test::read_body_json::<Value, _>(response).await;
+        assert_eq!(
+            recovered,
+            serde_json::json!({ "instance_id": recovered_id, "present": false })
+        );
+    }
+
+    #[actix_web::test]
+    async fn provider_create_operation_keeps_rejections_retryable_and_serializes_duplicates() {
+        let home = tempfile::tempdir().unwrap();
+        let state = provider_delete_state(home.path()).await;
+        let operation_id = Uuid::new_v4();
+        let mut request = create_request("****...****");
+        request.operation_id = Some(operation_id);
+        assert!(matches!(
+            create_provider_instance(state.clone(), web::Json(request)).await,
+            Err(AppError::BadRequest(_))
+        ));
+        assert!(state
+            .config
+            .read()
+            .await
+            .providers()
+            .instance_create_receipts
+            .is_empty());
+
+        let mut request = create_request("synthetic-provider-create-key");
+        request.operation_id = Some(operation_id);
+        let (first, second) = tokio::join!(
+            create_provider_instance(state.clone(), web::Json(request.clone())),
+            create_provider_instance(state.clone(), web::Json(request)),
+        );
+        let first = first.unwrap();
+        let second = second.unwrap();
+        assert!(
+            (first.status() == StatusCode::CREATED && second.status() == StatusCode::OK)
+                || (first.status() == StatusCode::OK && second.status() == StatusCode::CREATED)
+        );
+        assert_eq!(
+            actix_web::body::to_bytes(first.into_body()).await.unwrap(),
+            actix_web::body::to_bytes(second.into_body()).await.unwrap()
+        );
+        assert_eq!(state.config.read().await.provider_instances.len(), 1);
     }
 
     #[actix_web::test]
@@ -1935,6 +2161,7 @@ mod tests {
                 "api_key": "sk-user-owned",
                 "api_key_from_env": true
             }),
+            operation_id: None,
         };
         let instance = build_instance_from_create(&request).unwrap();
         assert!(!bamboo_config::provider_instance_api_key_from_env(
