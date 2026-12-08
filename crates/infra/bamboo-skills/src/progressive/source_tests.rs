@@ -1140,3 +1140,180 @@ fn captured_policy_rejects_a_different_aux_snapshot_without_reparsing_permission
             .is_err());
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn linked_skill_catalog_admits_only_opted_in_direct_links_and_tracks_update_and_uninstall() {
+    use std::os::unix::fs::symlink;
+
+    let temp = Fixture::new();
+    let install = temp.path().join("skills");
+    let approved = temp.path().join("approved");
+    let outside = temp.path().join("outside");
+    std::fs::create_dir_all(&install).unwrap();
+    let target = bundle(&approved);
+    let approved = std::fs::canonicalize(&approved).unwrap();
+    let target = std::fs::canonicalize(target).unwrap();
+    let foreign = bundle(&outside);
+    let reference = target.join("references");
+    std::fs::create_dir(&reference).unwrap();
+    std::fs::write(reference.join("fact.txt"), "before").unwrap();
+    symlink(foreign.join("SKILL.md"), reference.join("escape.txt")).unwrap();
+    symlink(&foreign, install.join("outside")).unwrap();
+    symlink(approved.join("missing"), install.join("missing")).unwrap();
+    symlink(&target, install.join("source-fixture")).unwrap();
+    let ordinary = store(&install);
+    ordinary.reload().await.unwrap();
+    assert!(ordinary.get_skill("source-fixture").await.is_err());
+
+    let configured = Arc::new(
+        SkillStore::with_linked_library_root(
+            SkillStoreConfig {
+                skills_dir: install.clone(),
+                ..Default::default()
+            },
+            &approved,
+        )
+        .unwrap(),
+    );
+    configured.reload().await.unwrap();
+    configured.start_live_reload();
+    configured.wait_for_initial_catalog_watch().await;
+    assert_eq!(row(&configured).await.status, WorkflowStatus::Valid);
+    let ids = vec!["source-fixture".to_string()];
+    configured
+        .pin_current_activation("existing", &ids, None)
+        .await
+        .unwrap();
+    let original = configured.get_skill("source-fixture").await.unwrap();
+    assert!(configured.get_skill("missing").await.is_err());
+    assert!(configured.get_skill("outside").await.is_err());
+
+    let pool = configured.source_pool();
+    let approved = pool.approve_linked_library(&approved).unwrap();
+    let capture = pool
+        .capture_linked(&install, Path::new("source-fixture"), &approved, 4096)
+        .unwrap();
+    let resources = capture
+        .binding
+        .linked_resources(&pool, 16, 1024, 4096, 16384)
+        .unwrap();
+    assert_eq!(resources["references/fact.txt"].as_slice(), b"before");
+    assert!(!resources.contains_key("references/escape.txt"));
+    let (_, selected) = capture
+        .binding
+        .selected(
+            &pool,
+            Path::new("references/fact.txt"),
+            Some(b"before"),
+            4096,
+            &super::read::SelectedBudget::default(),
+            true,
+        )
+        .unwrap();
+    assert!(selected.is_some());
+
+    let mut events = configured.subscribe_workflow_catalog();
+    let next = target.join("SKILL.md.next");
+    std::fs::write(&next, MAIN.replace("source fixture", "linked update")).unwrap();
+    std::fs::rename(&next, target.join("SKILL.md")).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while configured
+            .get_skill("source-fixture")
+            .await
+            .unwrap()
+            .description
+            == original.description
+        {
+            events.recv().await.unwrap();
+        }
+    })
+    .await
+    .expect("watcher observes approved target edit without manual reload");
+
+    std::fs::remove_file(install.join("source-fixture")).unwrap();
+    assert!(capture.binding.validate(&pool, &resources, 4096).is_err());
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while configured.get_skill("source-fixture").await.is_ok() {
+            events.recv().await.unwrap();
+        }
+    })
+    .await
+    .expect("watcher observes link removal without manual reload");
+    assert_eq!(
+        configured
+            .read_pinned_skill_resource(
+                "existing",
+                "source-fixture",
+                Path::new("references/fact.txt")
+            )
+            .await
+            .unwrap(),
+        b"before"
+    );
+
+    let ordinary_replacement = bundle(&install);
+    std::fs::write(
+        ordinary_replacement.join("SKILL.md"),
+        MAIN.replace("source fixture", "user-owned ordinary Skill"),
+    )
+    .unwrap();
+    assert!(symlink(&target, &ordinary_replacement).is_err());
+    configured.reload().await.unwrap();
+    assert_eq!(
+        configured
+            .get_skill("source-fixture")
+            .await
+            .unwrap()
+            .description,
+        "user-owned ordinary Skill"
+    );
+    assert!(target.join("SKILL.md").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_skill_authority_rejects_retargeted_alias_and_symlinked_bundle_children() {
+    use std::os::unix::fs::symlink;
+
+    let temp = Fixture::new();
+    let install = temp.path().join("installed");
+    std::fs::create_dir(&install).unwrap();
+    let approved = temp.path().join("approved");
+    let original = bundle(&approved);
+    let original = std::fs::canonicalize(original).unwrap();
+    let approved = original.parent().unwrap();
+    let outside = bundle(&temp.path().join("outside"));
+    let alias = install.join("source-fixture");
+    symlink(&original, &alias).unwrap();
+    let pool = SourcePool::default();
+    let authority = pool.approve_linked_library(approved).unwrap();
+    let capture = pool
+        .capture_linked(&install, Path::new("source-fixture"), &authority, 4096)
+        .unwrap();
+
+    std::fs::rename(&alias, install.join("old-link")).unwrap();
+    symlink(&outside, &alias).unwrap();
+    assert!(capture
+        .binding
+        .validate(&pool, &capture.policies, 4096)
+        .is_err());
+    assert!(pool
+        .capture_linked(&install, Path::new("source-fixture"), &authority, 4096)
+        .is_err());
+
+    std::fs::remove_file(&alias).unwrap();
+    std::fs::rename(&original, approved.join("old-bundle")).unwrap();
+    symlink(&outside, &original).unwrap();
+    symlink(&original, &alias).unwrap();
+    assert!(pool
+        .capture_linked(&install, Path::new("source-fixture"), &authority, 4096)
+        .is_err());
+
+    std::fs::rename(approved, temp.path().join("old-library")).unwrap();
+    bundle(approved);
+    assert!(!authority.is_current(&pool));
+    assert!(pool
+        .capture_linked(&install, Path::new("source-fixture"), &authority, 4096)
+        .is_err());
+}

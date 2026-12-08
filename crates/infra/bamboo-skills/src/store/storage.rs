@@ -773,6 +773,82 @@ pub(crate) async fn load_publication_records(
     Ok((report, captures, authored_headers))
 }
 
+#[cfg(unix)]
+pub(crate) async fn add_linked_library_records(
+    installed: &Path,
+    approved: &std::sync::Arc<crate::progressive::source::LinkedLibraryRoot>,
+    report: &mut SkillLoadReport,
+    captures: &mut crate::progressive::source::CapturedSources,
+    pool: &std::sync::Arc<crate::progressive::source::SourcePool>,
+    max_bytes: usize,
+    max_candidates: usize,
+) -> SkillResult<()> {
+    use crate::progressive::source::{CandidateKey, SourceBudgetExhausted};
+    let mut entries = match fs::read_dir(installed).await {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut candidates = Vec::new();
+    let remaining =
+        max_candidates.saturating_sub(report.loaded.len().saturating_add(report.failed.len()));
+    while let Some(entry) = entries.next_entry().await? {
+        if entry.file_type().await?.is_symlink() {
+            if candidates.len() >= remaining {
+                return Err(SkillError::Storage(
+                    "linked Skill candidate count exceeds limit".into(),
+                ));
+            }
+            candidates.push(entry.file_name());
+        }
+    }
+    candidates.sort();
+
+    for candidate in candidates {
+        let file = installed.join(&candidate).join("SKILL.md");
+        let install = installed.to_path_buf();
+        let root = approved.clone();
+        let pool = pool.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            pool.capture_linked(&install, Path::new(&candidate), &root, max_bytes)
+        })
+        .await
+        .map_err(|error| SkillError::Storage(error.to_string()))?;
+        let mut capture = match result {
+            Ok(capture) => capture,
+            Err(error) if SourceBudgetExhausted::from_io(&error).is_some() => {
+                return Err(error.into())
+            }
+            Err(error) => {
+                if STATIC_WARNINGS.insert_if_new(&("linked-skill", &file), "link unavailable") {
+                    warn!(path = ?file, %error, "Linked Skill unavailable; install a direct link into the approved Library");
+                }
+                continue;
+            }
+        };
+        let skill = match parse_discovered_instruction_skill(&file, &capture.main) {
+            Ok(skill) => skill,
+            Err(error) => {
+                if STATIC_WARNINGS.insert_if_new(&("linked-skill", &file), "invalid skill header") {
+                    warn!(path = ?file, %error, "Linked Skill uses an invalid instruction header");
+                }
+                continue;
+            }
+        };
+        capture.main.clear();
+        let key = CandidateKey::new(file.clone(), SkillDirectorySource::Global, None);
+        report.loaded.push(LoadedSkillRecord {
+            skill,
+            skill_root: file.parent().expect("linked bundle has parent").to_owned(),
+            source: SkillDirectorySource::Global,
+            mode: None,
+            skill_file: file,
+        });
+        captures.insert(key, std::sync::Arc::new(capture));
+    }
+    Ok(())
+}
+
 /// Discover additional skill-discovery dirs contributed by installed
 /// plugins: one `SkillDiscoveryDir` per `<plugins_root>/<plugin-id>/skills`
 /// subdirectory.

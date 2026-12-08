@@ -832,6 +832,16 @@ fn is_owned_legacy_skill(raw: &str, target: &Path, source: &Path) -> bool {
         })
 }
 
+// A bundle directory selected through a Skill Library link is read-only for
+// Bamboo's legacy adapters. An absent bundle is still a normal create target.
+async fn legacy_bundle_is_link(path: &Path) -> SkillResult<bool> {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(metadata) => Ok(metadata.file_type().is_symlink()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Synchronize one legacy source into its adapter bundle. Existing non-legacy bundles are never
 /// overwritten; an existing bundle owned by the same source is updated atomically.
 pub async fn sync_legacy_markdown_bundle(
@@ -844,6 +854,9 @@ pub async fn sync_legacy_markdown_bundle(
         return Err(SkillError::InvalidId(id.to_string()));
     }
     let target_dir = skills_dir.join(id);
+    if legacy_bundle_is_link(&target_dir).await? {
+        return Ok(LegacySyncOutcome::Conflict);
+    }
     let target = target_dir.join("SKILL.md");
     let legacy_name = source
         .file_stem()
@@ -915,7 +928,11 @@ pub async fn legacy_bundle_preflight(
     if !is_valid_skill_id(id) {
         return Err(SkillError::InvalidId(id.to_string()));
     }
-    let target = skills_dir.join(id).join("SKILL.md");
+    let directory = skills_dir.join(id);
+    if legacy_bundle_is_link(&directory).await? {
+        return Ok(false);
+    }
+    let target = directory.join("SKILL.md");
     match tokio::fs::read_to_string(&target).await {
         Ok(raw) => Ok(is_owned_legacy_skill(&raw, &target, source)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
@@ -929,7 +946,11 @@ pub async fn remove_legacy_markdown_bundle(
     skills_dir: &Path,
     id: &str,
 ) -> SkillResult<bool> {
-    let target = skills_dir.join(id).join("SKILL.md");
+    let directory = skills_dir.join(id);
+    if legacy_bundle_is_link(&directory).await? {
+        return Ok(false);
+    }
+    let target = directory.join("SKILL.md");
     let raw = match tokio::fs::read_to_string(&target).await {
         Ok(raw) => raw,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -1033,6 +1054,12 @@ pub async fn migrate_legacy_yaml_workflows(
             continue;
         }
         let bundle = skills_dir.join(id);
+        if !matches!(legacy_bundle_is_link(&bundle).await, Ok(false)) {
+            diagnostic.can_map_to_bundle = false;
+            diagnostic.message =
+                "Linked or inaccessible Skill bundle; leaving Library untouched".into();
+            continue;
+        }
         if !tokio::fs::try_exists(&bundle.join("SKILL.md"))
             .await
             .unwrap_or(false)
@@ -1103,6 +1130,51 @@ pub async fn migrate_legacy_yaml_workflows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn linked_skill_is_read_only_to_legacy_adapters() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let installed = temp.path().join("skills");
+        let external = temp.path().join("library/demo");
+        let source = temp.path().join("demo.md");
+        tokio::fs::create_dir_all(&installed).await.unwrap();
+        tokio::fs::create_dir_all(&external).await.unwrap();
+        let contents = "---\nname: demo\ndescription: local Library Skill\n---\nInstructions\n";
+        tokio::fs::write(external.join("SKILL.md"), contents)
+            .await
+            .unwrap();
+        symlink(&external, installed.join("demo")).unwrap();
+        assert!(!legacy_bundle_preflight(&source, &installed, "demo")
+            .await
+            .unwrap());
+        assert!(matches!(
+            sync_legacy_markdown_bundle(&source, &installed, "demo", "replace")
+                .await
+                .unwrap(),
+            LegacySyncOutcome::Conflict
+        ));
+        assert!(!remove_legacy_markdown_bundle(&source, &installed, "demo")
+            .await
+            .unwrap());
+        assert_eq!(
+            tokio::fs::read_to_string(external.join("SKILL.md"))
+                .await
+                .unwrap(),
+            contents
+        );
+        let workflows = temp.path().join("workflows");
+        tokio::fs::create_dir(&workflows).await.unwrap();
+        tokio::fs::write(
+            workflows.join("demo.yaml"),
+            "id: demo\nname: Demo\ndescription: Legacy file\nversion: '1'\ncomposition:\n  type: call\n  tool: read_file\n  args: {}\n",
+        ).await.unwrap();
+        let diagnostics = migrate_legacy_yaml_workflows(&workflows, &installed).await;
+        assert_eq!(diagnostics.len(), 1);
+        assert!(!diagnostics[0].can_map_to_bundle);
+        assert!(!external.join("workflow.yaml").exists());
+    }
 
     #[tokio::test]
     async fn markdown_import_is_lossless_idempotent_and_keeps_source() {
