@@ -196,6 +196,21 @@ pub fn build_merged_config(
             .prepare_update(policy)
             .map_err(|error| AppError::BadRequest(format!("Invalid publisher policy: {error}")))?;
     }
+    if patch_obj
+        .get("provider_instances")
+        .and_then(Value::as_object)
+        .is_some_and(|entries| {
+            entries.values().any(|entry| {
+                entry
+                    .get(crate::handlers::settings::MAGPIE_MANAGEMENT_KEY)
+                    .is_some()
+            })
+        })
+    {
+        return Err(AppError::BadRequest(
+            "Magpie management is server-owned; use the local Magpie settings contract".to_owned(),
+        ));
+    }
     let publisher_policy = patch_obj.get("plugin_trust").cloned();
     // Captured before the merge consumes the patch: which providers/instances
     // this patch explicitly sets or clears — those must NOT get their dropped

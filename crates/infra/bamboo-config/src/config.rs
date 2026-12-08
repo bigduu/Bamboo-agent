@@ -3524,6 +3524,9 @@ pub enum OpenAiWireProtocol {
 
 pub const OPENAI_WIRE_PROTOCOL_CONFIG_KEY: &str = "openai_wire_protocol";
 
+/// Server-owned marker for a managed local Magpie instance.
+pub const MAGPIE_MANAGEMENT_KEY: &str = "bamboo_magpie_management_v1";
+
 impl ProviderInstanceConfig {
     pub fn openai_wire_protocol(&self) -> Result<Option<OpenAiWireProtocol>, String> {
         let Some(value) = self.extra.get(OPENAI_WIRE_PROTOCOL_CONFIG_KEY) else {

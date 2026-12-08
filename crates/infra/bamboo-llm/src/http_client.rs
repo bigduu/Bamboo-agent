@@ -51,6 +51,18 @@ pub(crate) fn build_pinned_inference_client(config: &Config) -> Result<Client, L
         .build()?)
 }
 
+/// Owned local gateways must not consult configured or environment proxies.
+pub(crate) fn build_direct_gateway_client(work: bool) -> Result<Client, LLMError> {
+    let builder = provider_client_builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none());
+    Ok(if work {
+        builder.retry(reqwest::retry::never()).build()?
+    } else {
+        builder.build()?
+    })
+}
+
 pub(crate) fn default_http_client() -> Client {
     provider_client_builder()
         .build()

@@ -459,7 +459,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // bamboo-llm and bamboo-config library owners, and settings in server-settings.
 // The transport pin is not feature-gated; additive case selections stay unchanged.
 // Provider create receipt regressions run in server-settings.
-const FEATURE_SOURCE_SHA256 = "4e8b3505cbdb3739ab744065865f1c61e6fba339db518b10ad784b3183f8c692";
+// #3814's managed Magpie transport regressions use the default LLM library
+// owner; no feature-dependent cases or shard ownership changes.
+const FEATURE_SOURCE_SHA256 = "a35eb46d45d9d1a18d935770121a2debeaac39398c80a7813963dd347b628898";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
