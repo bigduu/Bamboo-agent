@@ -1491,16 +1491,8 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Rust cache
-        uses: swatinem/rust-cache@v2
-        with:
-          shared-key: bamboo-ci-security-${{ runner.os }}
-          save-if: false
-
       - name: Install cargo-audit
-        # Pinned + --locked for reproducible, non-drifting CI runs (was
-        # `cargo install cargo-audit` unpinned — bamboo-agent#254).
-        run: cargo install cargo-audit --version 0.22.2 --locked
+        run: bash scripts/install-cargo-audit.sh
 
       - name: Run security audit
         # RUSTSEC-2026-0154 (russh) + RUSTSEC-2026-0153 (russh-cryptovec) are now
