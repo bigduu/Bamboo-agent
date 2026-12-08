@@ -860,31 +860,13 @@ fn open_legacy_bundle(root: &Path, id: &str, create: bool) -> io::Result<LegacyB
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(LegacyBundle::Missing),
         Err(error) => return Err(error),
     };
-    let Some(root) = open_legacy_child(&parent, Path::new(root_name), create)? else {
-        return match parent.symlink_metadata(root_name) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(LegacyBundle::Missing),
-            _ => Ok(LegacyBundle::Blocked),
-        };
-    };
-    match root.open_dir_nofollow(id) {
-        Ok(dir) => Ok(LegacyBundle::Ordinary(dir)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound && !create => {
-            Ok(LegacyBundle::Missing)
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            match open_legacy_child(&root, Path::new(id), true)? {
-                Some(dir) => Ok(LegacyBundle::Ordinary(dir)),
-                None => Ok(LegacyBundle::Blocked),
-            }
-        }
-        Err(error) => match root.symlink_metadata(id) {
-            Ok(metadata) if !metadata.is_dir() => Ok(LegacyBundle::Blocked),
-            _ => Err(error),
-        },
+    match open_legacy_child(&parent, Path::new(root_name), create)? {
+        LegacyBundle::Ordinary(root) => open_legacy_child(&root, Path::new(id), create),
+        unavailable => Ok(unavailable),
     }
 }
 
-fn open_legacy_child(parent: &Dir, name: &Path, create: bool) -> io::Result<Option<Dir>> {
+fn open_legacy_child(parent: &Dir, name: &Path, create: bool) -> io::Result<LegacyBundle> {
     if create {
         match parent.create_dir(name) {
             Ok(()) => {}
@@ -893,11 +875,19 @@ fn open_legacy_child(parent: &Dir, name: &Path, create: bool) -> io::Result<Opti
         }
     }
     match parent.open_dir_nofollow(name) {
-        Ok(dir) => Ok(Some(dir)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => match parent.symlink_metadata(name) {
-            Ok(metadata) if !metadata.is_dir() => Ok(None),
-            _ => Err(error),
+        Ok(dir) => Ok(LegacyBundle::Ordinary(dir)),
+        // A no-follow open can report ENOENT, ENOTDIR or ELOOP for links
+        // depending on the platform. Only an actual link is intentionally
+        // read-only; a malformed ordinary directory entry is an I/O failure.
+        Err(open_error) => match parent.symlink_metadata(name) {
+            Ok(metadata) if metadata.file_type().is_symlink() => Ok(LegacyBundle::Blocked),
+            Err(metadata_error)
+                if open_error.kind() == io::ErrorKind::NotFound
+                    && metadata_error.kind() == io::ErrorKind::NotFound =>
+            {
+                Ok(LegacyBundle::Missing)
+            }
+            _ => Err(open_error),
         },
     }
 }
@@ -1280,6 +1270,33 @@ mod tests {
             matches!(result, Err(SkillError::Io(error)) if error.kind() == io::ErrorKind::InvalidData)
         );
         assert!(instruction.is_dir());
+        assert_eq!(tokio::fs::read(&source).await.unwrap(), b"workflow source");
+    }
+
+    #[tokio::test]
+    async fn legacy_removal_rejects_malformed_entire_bundle_and_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("demo.md");
+        let skills = temp.path().join("skills");
+        let bundle = skills.join("demo");
+        tokio::fs::write(&source, b"workflow source").await.unwrap();
+        tokio::fs::create_dir(&skills).await.unwrap();
+        tokio::fs::write(&bundle, b"malformed bundle")
+            .await
+            .unwrap();
+        assert!(matches!(
+            remove_legacy_markdown_bundle(&source, &skills, "demo").await,
+            Err(SkillError::Io(_))
+        ));
+        assert_eq!(tokio::fs::read(&bundle).await.unwrap(), b"malformed bundle");
+        tokio::fs::remove_file(&bundle).await.unwrap();
+        tokio::fs::remove_dir(&skills).await.unwrap();
+        tokio::fs::write(&skills, b"malformed root").await.unwrap();
+        assert!(matches!(
+            remove_legacy_markdown_bundle(&source, &skills, "demo").await,
+            Err(SkillError::Io(_))
+        ));
+        assert_eq!(tokio::fs::read(&skills).await.unwrap(), b"malformed root");
         assert_eq!(tokio::fs::read(&source).await.unwrap(), b"workflow source");
     }
 
