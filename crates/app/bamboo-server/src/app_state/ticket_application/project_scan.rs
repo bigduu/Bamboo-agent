@@ -24,6 +24,7 @@ use uuid::Uuid;
 const SUBSYSTEM: &str = "project_scan";
 const INSTRUCTION: &str = "project_scan_candidate_v1";
 const INTERVAL: Duration = Duration::seconds(60);
+const NOTICE_RETRY_DELAY: Duration = Duration::seconds(5);
 const START_WINDOW: Duration = Duration::minutes(5);
 const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(40);
 const MAX_SCANS_PER_PASS: usize = 4;
@@ -91,6 +92,8 @@ struct Notice {
 enum Handoff {
     Pending {
         notice: Notice,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_at: Option<DateTime<Utc>>,
     },
     Notified {
         notice: Notice,
@@ -101,7 +104,7 @@ enum Handoff {
 impl Handoff {
     fn notice(&self) -> &Notice {
         match self {
-            Self::Pending { notice } | Self::Notified { notice, .. } => notice,
+            Self::Pending { notice, .. } | Self::Notified { notice, .. } => notice,
         }
     }
 }
@@ -179,6 +182,23 @@ impl Entry {
 
     fn same_epoch(&self, permit: &Permit) -> bool {
         self.mode == Mode::Enabled && self.epoch == permit.epoch
+    }
+
+    fn next_due(&self) -> Option<DateTime<Utc>> {
+        let retry_at = match &self.handoff {
+            Some(Handoff::Pending { retry_at, .. }) => *retry_at,
+            _ => None,
+        };
+        self.next_at.into_iter().chain(retry_at).min()
+    }
+
+    fn set_notice_retry(&mut self, deadline: Option<DateTime<Utc>>) -> bool {
+        let Some(Handoff::Pending { retry_at, .. }) = self.handoff.as_mut() else {
+            return false;
+        };
+        let changed = *retry_at != deadline;
+        *retry_at = deadline;
+        changed
     }
 
     fn allows_start(&self, permit: &Permit, now: DateTime<Utc>) -> bool {
@@ -679,19 +699,26 @@ impl TicketApplication {
             .iter_mut()
             .filter(|(_, entry)| {
                 entry.mode == Mode::Enabled
-                    && entry.next_at.is_some_and(|next| next <= now)
+                    && entry.next_due().is_some_and(|next| next <= now)
                     && entry
                         .call
                         .as_ref()
                         .is_none_or(|call| call.expires_at <= now)
             })
-            .min_by_key(|(_, entry)| entry.next_at);
+            .min_by_key(|(_, entry)| entry.next_due());
         let Some((project, entry)) = next else {
             return Ok(None);
         };
         let selected = (project.clone(), entry.epoch);
         entry.call = None;
-        entry.next_at = Some(now + INTERVAL);
+        if entry.next_at.is_none_or(|next| next <= now) {
+            entry.next_at = Some(now + INTERVAL);
+            entry.set_notice_retry(Some(now + NOTICE_RETRY_DELAY));
+        } else {
+            // Consume the extra attempt before delivery. A persistent Inbox
+            // failure falls back to the normal Project scan cadence.
+            entry.set_notice_retry(None);
+        }
         file.save()?;
         Ok(Some(selected))
     }
@@ -786,6 +813,9 @@ impl TicketApplication {
                     manager_created_at: manager.created_at,
                     created_at: Utc::now(),
                 },
+                retry_at: summary_call
+                    .is_none()
+                    .then(|| Utc::now() + NOTICE_RETRY_DELAY),
             });
             entry.outcome = Outcome::Pending;
             if summary_call.is_some() {
@@ -858,7 +888,7 @@ impl TicketApplication {
         let file = ScanFile::open(&self.root)?;
         if !file.saved.projects.get(&permit.project_id).is_some_and(|entry| {
             entry.same_epoch(permit)
-                && matches!(&entry.handoff, Some(Handoff::Pending { notice }) if &notice.permit == permit)
+                && matches!(&entry.handoff, Some(Handoff::Pending { notice, .. }) if &notice.permit == permit)
                 && entry.call.as_ref().is_some_and(
                     |call| call.call_id == permit.call_id && call.expires_at > Utc::now()
                 )
@@ -919,9 +949,12 @@ impl TicketApplication {
             _ => None,
         };
         if entry.same_epoch(permit)
-            && matches!(&entry.handoff, Some(Handoff::Pending { notice }) if &notice.permit == permit)
+            && matches!(&entry.handoff, Some(Handoff::Pending { notice, .. }) if &notice.permit == permit)
         {
             entry.outcome = Outcome::Pending;
+            // Save the retry with the settled summary so a delivery error or
+            // restart can resume this permit without another model request.
+            entry.set_notice_retry(Some(Utc::now() + NOTICE_RETRY_DELAY));
             if let Some(check) = entry.last_check.as_mut() {
                 check.summary = summary;
             }
@@ -945,6 +978,9 @@ impl TicketApplication {
         };
         let config = self.config.read().await;
         if !feature_enabled(&config) {
+            if entry.set_notice_retry(None) {
+                file.save()?;
+            }
             return Ok(true);
         }
         let max_parallel = config.features.work_execution.max_parallel;
@@ -981,6 +1017,7 @@ impl TicketApplication {
             return Ok(true);
         }
         if bamboo_orchestration::check_work_dispatch_capacity(&snapshot, max_parallel).is_err() {
+            entry.set_notice_retry(None);
             entry.outcome = Outcome::Capacity;
             file.save()?;
             return Ok(true);

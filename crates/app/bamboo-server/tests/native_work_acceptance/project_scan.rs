@@ -351,6 +351,8 @@ async fn submit_gated_work(
 #[actix_web::test]
 async fn project_scan_refills_three_slots_before_the_periodic_scan() {
     use actix_web::{HttpResponse, HttpServer};
+    use fs2::FileExt;
+    use std::fs;
 
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -360,18 +362,29 @@ async fn project_scan_refills_three_slots_before_the_periodic_scan() {
     let root = home.path().canonicalize().unwrap();
     let server = MockServer::start().await;
     let (send, mut requests) = mpsc::unbounded_channel::<WorkerRequest>();
+    let (gate_second_summary, mut second_summary) = mpsc::unbounded_channel();
+    let summaries = Arc::new(AtomicUsize::new(0));
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let worker_url = format!("http://{}", listener.local_addr().unwrap());
     let workers = HttpServer::new(move || {
         let send = send.clone();
+        let gate_second_summary = gate_second_summary.clone();
+        let summaries = summaries.clone();
         App::new().route(
             "/chat/completions",
             web::post().to(move |body: web::Json<Value>| {
                 let send = send.clone();
+                let gate_second_summary = gate_second_summary.clone();
+                let summaries = summaries.clone();
                 async move {
                     let body = body.into_inner();
                     assert_eq!(body["model"], FAST);
                     let stream = if scan_request(&body) {
+                        if summaries.fetch_add(1, Ordering::Relaxed) == 1 {
+                            let (release, wait) = oneshot::channel();
+                            gate_second_summary.send(release).unwrap();
+                            wait.await.unwrap();
+                        }
                         stream_body(json!({"content":SUMMARY}), "stop")
                     } else {
                         let (reply, receive) = oneshot::channel();
@@ -485,7 +498,8 @@ async fn project_scan_refills_three_slots_before_the_periodic_scan() {
     )
     .await;
     let manager_route = format!("/api/v1/projects/{}/manager", project.id);
-    owner_post!(app, &manager_route, &json!({}), StatusCode::OK);
+    let manager = owner_post!(app, &manager_route, &json!({}), StatusCode::OK);
+    let manager_id = manager["session_id"].as_str().unwrap();
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
         .respond_with(move |request: &Request| {
@@ -510,11 +524,55 @@ async fn project_scan_refills_three_slots_before_the_periodic_scan() {
     owner_post!(app, &route, &json!({"action":"enable"}), StatusCode::OK);
     let mut held = BTreeMap::new();
     let before_tick = tokio::time::timeout(WAIT, async {
-        for _ in 0..3 {
-            let (body, reply) = requests.recv().await.expect("native Worker request");
-            assert!(held
-                .insert(worker_work_id(&service, &body), reply)
-                .is_none());
+        let (body, reply) = next_worker(&mut requests).await;
+        assert_eq!(worker_work_id(&service, &body), *first);
+        held.insert(first.clone(), reply);
+        let release = second_summary
+            .recv()
+            .await
+            .expect("the second scan has selected Work");
+        while state
+            .session_activation_router
+            .has_activation_owner_or_reservation(manager_id)
+            .await
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Fail activation eligibility after the second notice is durably enqueued.
+        let inbox = root.join("sessions").join(manager_id).join("inbox");
+        let watermark = inbox.join("activation-generation");
+        let saved_watermark = inbox.join("fixture-saved-activation-generation");
+        fs::rename(&watermark, &saved_watermark).unwrap();
+        fs::create_dir(&watermark).unwrap();
+        release.send(()).unwrap();
+        let generation = inbox.join("generation");
+        while tokio::fs::read_to_string(&generation).await.unwrap().trim() != "2" {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Delivery still owns the scan writer while promoting this receipt.
+        let lock_path = root.join("orchestration/project-scan-v1.lock");
+        let writer = tokio::task::spawn_blocking(move || {
+            let writer = fs::OpenOptions::new().write(true).open(lock_path).unwrap();
+            FileExt::lock_exclusive(&writer).unwrap();
+            writer
+        })
+        .await
+        .unwrap();
+        let pending = read_scan!(app, route);
+        assert_eq!(pending["last_result"], "pending");
+        assert_eq!(pending["last_check"]["work_id"], initial[1]);
+        assert_eq!(pending["last_check"]["summary"], SUMMARY);
+        assert_eq!(service.published().unwrap().1.occupied_dispatch_slots(), 1);
+        fs::remove_dir(&watermark).unwrap();
+        fs::rename(&saved_watermark, &watermark).unwrap();
+        drop(writer);
+
+        for expected in &initial[1..] {
+            let (body, reply) = next_worker(&mut requests).await;
+            let work = worker_work_id(&service, &body);
+            assert_eq!(&work, expected);
+            assert!(held.insert(work, reply).is_none());
         }
     })
     .await;
@@ -541,6 +599,16 @@ async fn project_scan_refills_three_slots_before_the_periodic_scan() {
     assert_eq!(snapshot.occupied_dispatch_slots(), 3);
     assert_eq!(snapshot.assignments.len(), 3);
     assert!(initial.iter().all(|work| held.contains_key(work)));
+    assert_eq!(read_scan!(app, route)["usage"]["model_requests"], 3);
+    assert_eq!(
+        state
+            .session_inbox
+            .inspect(manager_id)
+            .await
+            .unwrap()
+            .generation,
+        3
+    );
     let original_assignment = snapshot.tickets[first].active_assignment.clone().unwrap();
     for work in [&queued, &dependent] {
         assert!(snapshot.tickets[work].active_assignment.is_none());
