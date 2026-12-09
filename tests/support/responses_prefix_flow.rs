@@ -1,7 +1,13 @@
 use super::{fixture_http_client, post_control, start_host};
 use actix_web::{web, App, HttpResponse, HttpServer};
+use bamboo_domain::{ActorActivationStatus, ActorDirectoryEntry, SessionInboxPort};
+use bamboo_storage::{FileSessionInbox, SessionStoreV2};
 use serde_json::{json, Value};
-use std::{path::PathBuf, sync::Mutex, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 const SESSION: &str = "ordinary-responses-prefix";
 const MODEL: &str = "gpt-5.6";
@@ -105,6 +111,38 @@ async fn follow_up(client: &reqwest::Client, base: &str, message: &str, response
     .await
     .unwrap_or_else(|error| panic!("start follow-up for response {response}: {error}"));
     wait_for_reply(client, base, response).await;
+}
+
+async fn wait_for_root_release(data: &Path) {
+    let store = Arc::new(SessionStoreV2::new(data.to_path_buf()).await.unwrap());
+    let inbox = FileSessionInbox::new(store, Default::default());
+    let authority_path = data
+        .join("sessions")
+        .join(SESSION)
+        .join("actor-authority.json");
+    let mut last_status = None;
+    let mut last_backlog = None;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            // Observe the canonical row without initializing or repairing it.
+            let bytes = tokio::fs::read(&authority_path).await.unwrap();
+            let authority: ActorDirectoryEntry = serde_json::from_slice(&bytes).unwrap();
+            authority.validate().unwrap();
+            last_status = authority.activation.map(|activation| activation.status);
+            if last_status == Some(ActorActivationStatus::Succeeded) {
+                let backlog = inbox.inspect(SESSION).await.unwrap();
+                last_backlog = Some(backlog);
+                if backlog.pending == 0 && backlog.claimed == 0 {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!("Root did not release execution before restart: activation={last_status:?}, inbox={last_backlog:?}")
+    });
 }
 
 async fn change_root_tool_authority(client: &reqwest::Client, base: &str) {
@@ -248,6 +286,8 @@ async fn ordinary_project_responses_preserves_exact_input() {
     .unwrap_or_else(|error| panic!("start first turn: {error}"));
     wait_for_reply(&client, &base, 1).await;
     follow_up(&client, &base, "SECOND_USER_PREFIX_PROBE", 2).await;
+    // History can expose the reply before the Actor and Inbox finish the turn.
+    wait_for_root_release(data).await;
     drop(host);
     let mut restarted = start_host(data, 2);
     let base = restarted.ready(&client).await.unwrap();
