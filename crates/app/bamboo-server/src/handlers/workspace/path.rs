@@ -1,4 +1,7 @@
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
+
+use bamboo_agent_core::workspace_state::WorkspaceResolver;
 
 use crate::error::AppError;
 
@@ -44,6 +47,42 @@ pub(super) fn validate_workspace_path(input_path: &str) -> Result<PathBuf, AppEr
     })?;
 
     Ok(canonical)
+}
+
+pub(super) fn confined_folder_root(
+    resolver: &WorkspaceResolver,
+) -> Result<Option<PathBuf>, AppError> {
+    resolver
+        .workspace_root_config()
+        .filter(|config| config.confine)
+        .map(|config| config.root.canonicalize().map_err(scoped_folder_error))
+        .transpose()
+}
+
+pub(super) fn resolve_workspace_folder(
+    path: &Path,
+    root: Option<&Path>,
+) -> Result<PathBuf, AppError> {
+    if !path.is_absolute() {
+        return Err(AppError::BadRequest(
+            "Select an existing absolute directory".to_string(),
+        ));
+    }
+    let path = path.canonicalize().map_err(scoped_folder_error)?;
+    if root.is_some_and(|root| !path.starts_with(root)) {
+        return Err(AppError::Forbidden(
+            "This directory is outside the configured workspace root".to_string(),
+        ));
+    }
+    Ok(path)
+}
+
+pub(super) fn scoped_folder_error(error: io::Error) -> AppError {
+    match error.kind() {
+        ErrorKind::NotFound | ErrorKind::NotADirectory => AppError::NotFound("Folder".to_string()),
+        ErrorKind::PermissionDenied => AppError::Forbidden("Cannot open this folder".to_string()),
+        _ => error.into(),
+    }
 }
 
 pub(super) fn home_dir() -> Result<PathBuf, AppError> {

@@ -91,6 +91,17 @@ This bound limits tool conversion work and output reservation after parsing.
 Initial JSON deserialization still relies on the shared **25 MiB** request-body
 limit; the count guard does not bound total request memory.
 
+### Working directory picker
+
+When `GET /sessions` advertises `workspace_folder_picker`, pass
+`"scope": "workspace"` to `POST /workspace/browse-folder` and
+`POST /workspace/validate` to choose an existing directory on the Bamboo Host.
+A browse without a path starts at the configured confinement root when
+confinement is enabled, or at the Host's home directory. The response includes
+the full current path, navigable breadcrumbs, and an optional parent. Scoped
+browsing and validation enforce the same configured root. Validation returns
+the canonical selected path, and directory selection makes no workspace writes.
+
 ### User Worktree Management
 
 All routes below use the existing `/api/v1` access gate. Git is the only
