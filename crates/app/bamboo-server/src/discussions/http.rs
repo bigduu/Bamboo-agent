@@ -22,6 +22,7 @@ pub(crate) fn local_scope() -> impl HttpServiceFactory {
         .app_data(web::JsonConfig::default().limit(64 * 1024))
         .route("", web::get().to(list))
         .route("", web::post().to(create))
+        .route("/activity", web::get().to(activity))
         .route("/{id}", web::get().to(read))
         .route("/{id}/members", web::post().to(add_member))
         .route("/{id}/members/{member_id}", web::patch().to(update_member))
@@ -77,6 +78,10 @@ fn private_json(body: impl serde::Serialize) -> HttpResponse {
 
 async fn list(state: web::Data<AppState>) -> Result<HttpResponse> {
     Ok(private_json(state.discussions.summaries().await?))
+}
+
+async fn activity(state: web::Data<AppState>) -> Result<HttpResponse> {
+    Ok(private_json(state.discussions.activity().await?))
 }
 
 async fn create(state: web::Data<AppState>, request: web::Json<Create>) -> Result<HttpResponse> {
