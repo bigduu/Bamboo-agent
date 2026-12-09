@@ -83,9 +83,73 @@ pub enum LLMError {
     #[error("{0}")]
     RequestFailed(String),
 
+    /// A model catalog request failed with a client-safe category.
+    #[error(transparent)]
+    ModelDiscovery(#[from] ModelDiscoveryError),
+
     /// Protocol conversion errors
     #[error("Protocol conversion error: {0}")]
     Protocol(#[from] crate::protocol::ProtocolError),
+}
+
+/// Stable failures from discovering provider model metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum ModelDiscoveryError {
+    #[error("The provider rejected authentication for model discovery")]
+    Authentication,
+    #[error("The provider model catalog endpoint is unavailable")]
+    Endpoint,
+    #[error("Model discovery could not reach the provider or timed out")]
+    Network,
+    #[error("Provider not found")]
+    ProviderNotFound,
+    #[error("Provider model discovery failed")]
+    Unknown,
+}
+
+impl ModelDiscoveryError {
+    /// A safe code for callers of the provider catalog API.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Authentication => "model_discovery_authentication",
+            Self::Endpoint => "model_discovery_endpoint",
+            Self::Network => "model_discovery_network",
+            Self::ProviderNotFound | Self::Unknown => "model_discovery_unknown",
+        }
+    }
+
+    pub(crate) fn from_status(status: reqwest::StatusCode) -> Self {
+        use reqwest::StatusCode;
+
+        match status {
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Self::Authentication,
+            StatusCode::NOT_FOUND
+            | StatusCode::METHOD_NOT_ALLOWED
+            | StatusCode::NOT_IMPLEMENTED => Self::Endpoint,
+            StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => Self::Network,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub(crate) fn from_http_error(error: &reqwest::Error) -> Self {
+        if let Some(status) = error.status() {
+            return Self::from_status(status);
+        }
+        if error.is_timeout() || error.is_connect() || error.is_request() || error.is_body() {
+            Self::Network
+        } else {
+            Self::Unknown
+        }
+    }
+
+    pub(crate) fn from_provider_error(error: &LLMError) -> Self {
+        match error {
+            LLMError::ModelDiscovery(error) => *error,
+            LLMError::Http(error) => Self::from_http_error(error),
+            LLMError::Auth(_) => Self::Authentication,
+            _ => Self::Unknown,
+        }
+    }
 }
 
 /// Convenient result type for LLM operations
