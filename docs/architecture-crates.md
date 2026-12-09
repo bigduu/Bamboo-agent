@@ -139,6 +139,18 @@ flowchart LR
   not a subsystem-independent capability. Keeping it co-located preserves
   cohesion and makes `schedule_app` a clean slice ready to become its own crate.
 
+## Child wait ownership
+
+- **Engine** decides the lease on runner-created waits and what the watchdog
+  should do with an observed wait. Keep that policy in the owning use case,
+  rather than adding another shared trait or a published crate.
+- **Domain** defines the durable wait and expiry receipt, and permits a caller
+  to supply the deadline explicitly. Its historical six-hour constructor stays
+  available to existing callers, including the Storage registration path.
+- **Storage** remains authoritative for the commit. It revalidates the
+  observed wait, deadline, generation and activation under the existing
+  locks. An Engine watchdog decision is not permission to skip these checks.
+
 ## 3. What L1 changed
 
 | | Before | After |
