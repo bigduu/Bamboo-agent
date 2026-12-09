@@ -47,6 +47,12 @@ test("feature shards partition package targets and additive owners exactly once"
     for (const name of names) assert.ok(targets.includes(name), name + " must belong to agent-tests-" + index);
   });
   const server = packages.find(item => item.name === "bamboo-server");
+  // The old main catalog used additive fixtures for these cases. Use the
+  // existing default owners on dev rather than selecting the cases twice.
+  assert.deepEqual(["server-tests-0", "server-tests-1"].filter(shard =>
+    integrationTargets(server, shard).includes("env_cache_isolation")), ["server-tests-1"]);
+  assert.equal(FEATURE_CONTEXTS.some(context => context.targets.some(target =>
+    (target.added || []).some(name => name.endsWith("startup_log_rejects_previous_launch_and_foreign_listener")))), false);
   assert.deepEqual(["server-tests-0", "server-tests-1"].filter(shard =>
     integrationTargets(server, shard).includes("ready_work_scheduler")), ["server-tests-1"]);
   assert.ok(!FEATURE_CONTEXTS.filter(context => context.package === server.name)
@@ -62,7 +68,8 @@ test("feature shards partition package targets and additive owners exactly once"
   assert.equal(FEATURE_CONTEXTS.some(context => context.package === server.name), false);
   const sideChatCase = "handlers::agent::side_chat::tests::side_chat_runs_with_the_main_turn_retries_and_follows_its_source_lifecycle";
   const childToolCase = "tools::sub_agent_tests::new_child";
-  for (const name of ["browser::one", "handlers::agent::chat::browser::two", "handlers::agent::execute::x", childToolCase,
+  const credentialsCase = "handlers::settings::bamboo_config::credentials::tests::generic_mutations_reject_env_refs_without_changing_any_layer";
+  for (const name of [credentialsCase, "browser::one", "handlers::agent::chat::browser::two", "handlers::agent::execute::x", childToolCase,
     "handlers::settings::x", "app_state::x", "handlers::other", "misc::other", sideChatCase,
     "handlers::agent::tickets::token_budget::tests::verified_worker_credentials_cannot_read_or_configure_owner_budget",
     "handlers::agent::tickets::ready_policy::tests::verified_worker_credentials_cannot_observe_or_install_owner_policy"]) {
@@ -74,7 +81,7 @@ test("feature shards partition package targets and additive owners exactly once"
     assert.equal(matches.length, 1, `${name} must belong to exactly one server library shard`);
     assert.ok(defaultShardArguments(server, matches[0]).includes("--lib"));
     if (name === sideChatCase) assert.deepEqual(matches, ["server-handlers"]);
-    if (name === childToolCase) assert.deepEqual(matches, ["server-settings"]);
+    if (name === childToolCase || name === credentialsCase) assert.deepEqual(matches, ["server-settings"]);
   }
   assert.throws(() => selectShard(packages, FEATURE_CONTEXTS, "unknown"));
 });
