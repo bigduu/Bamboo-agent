@@ -1200,7 +1200,12 @@ async fn handoff_response(body: web::Json<Value>, probe: web::Data<HandoffProbe>
                 }
                 11 => {
                     let value = handoff_result(&body, "corrected-report");
-                    assert_eq!(value["available"], true);
+                    assert_eq!(
+                        value["available"],
+                        true,
+                        "corrected-report result: {value}; wait-for-correction: {}",
+                        handoff_tool(&body, "wait-for-correction")
+                    );
                     assert_eq!(
                         value["child_report"]["summary"],
                         "Narrow correction applied"
@@ -1234,7 +1239,12 @@ async fn handoff_response(body: web::Json<Value>, probe: web::Data<HandoffProbe>
                 }
                 14 => {
                     let value = handoff_result(&body, "final-review");
-                    assert_eq!(value["available"], true);
+                    assert_eq!(
+                        value["available"],
+                        true,
+                        "final-review result: {value}; wait-for-review: {}",
+                        handoff_tool(&body, "wait-for-review")
+                    );
                     assert_eq!(
                         value["child_report"]["summary"],
                         "Independent recheck passed"
