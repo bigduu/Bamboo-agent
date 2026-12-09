@@ -464,7 +464,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #3812 retains linked Library admission, watcher and legacy write-authority
 // regressions in default Skills (packages-1), and the registered local endpoint
 // in default server-other. The feature contexts and additive cases do not change.
-const FEATURE_SOURCE_SHA256 = "daa41decfe94bb72ab8d487ca26bf4c30f37b8333614891d245ee1c4214fdd9b";
+// #3804 tests current guidance in the default Engine owner and exact Responses
+// input in actor_recovery's session-permissions group. Additive cases are unchanged.
+const FEATURE_SOURCE_SHA256 = "f30fe6455156f038fcd1d440f8b2668710e1800bc7eee3537193d6ff475c2f91";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
