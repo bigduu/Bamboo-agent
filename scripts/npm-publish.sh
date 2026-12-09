@@ -77,6 +77,11 @@ publish_package() (
   response="$(mktemp)"
   trap 'rm -f "$response"' EXIT
 
+  if [[ "$action" == verify ]]; then
+    wait_for_registry
+    return
+  fi
+
   check_registry
   if [[ "$action" == preflight ]]; then
     return 0
@@ -89,10 +94,13 @@ publish_package() (
     npm stage publish "./$tarball" --access public --tag latest --ignore-scripts --fetch-retries=0 --json
     return
   fi
-  if [[ "$action" == publish ]]; then
+  if [[ "$action" == publish || "$action" == upload ]]; then
     echo "Publishing $package_version to npm"
     if ! npm publish "./$tarball" --access public --tag latest --provenance --ignore-scripts --fetch-retries=0; then
       echo "Checking $package_version on npm after the publish error"
+    fi
+    if [[ "$action" == upload ]]; then
+      return 0
     fi
   else
     echo "Approve the staged $package_version on npm to continue"
@@ -104,10 +112,23 @@ publish_package() (
 IFS=$'\t' read -r launcher_tarball launcher_integrity < <(jq -r '.packages[-1] | [.filename, .integrity] | @tsv' receipt.json)
 publish_package preflight "$release_version" "$launcher" "$launcher_tarball" "$launcher_integrity"
 
+run_platform_phase() {
+  local action="$1" workers="$2"
+  jq -j '.packages[:-1][] | [.name, .filename, .integrity] | join("\u0000") + "\u0000"' receipt.json |
+    xargs -0 -n 3 -P "$workers" bash -euo pipefail -c 'publish_package "$@"' _ "$action" "$release_version"
+}
+
 if [[ "$mode" == publish ]]; then
   export -f registry_status verify_response check_registry wait_for_registry publish_package
-  jq -j '.packages[:-1][] | [.name, .filename, .integrity] | join("\u0000") + "\u0000"' receipt.json |
-    xargs -0 -n 3 -P 4 bash -euo pipefail -c 'publish_package "$@"' _ publish "$release_version" || exit 1
+  # An uploaded package's registry propagation must not occupy an upload slot.
+  # The receipt fixes the set at ten platform archives. Poll them concurrently
+  # and gate the launcher on every matching readback, including uncertain uploads.
+  phase_started="$SECONDS"
+  run_platform_phase upload 4 || exit 1
+  echo "Platform npm uploads finished in $((SECONDS - phase_started))s"
+  phase_started="$SECONDS"
+  run_platform_phase verify 10 || exit 1
+  echo "Platform npm readback finished in $((SECONDS - phase_started))s"
 else
   while IFS=$'\t' read -r package tarball integrity; do
     publish_package "$mode" "$release_version" "$package" "$tarball" "$integrity"

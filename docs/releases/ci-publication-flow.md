@@ -172,13 +172,14 @@ The `verify` operation packs and verifies all eleven archives without publishing
 The `stage` and `publish` operations retain the same archives and a receipt
 with their SHA-256 and npm integrity. The upload jobs recheck those archive
 hashes. Direct OIDC publication restores the archive set once and processes
-the ten platform packages with up to four concurrent workers. Each worker
-checks its package independently. The launcher publishes after all ten exact
-platform versions and integrities pass. Separate releases queue in the
-publication workflow to serialize updates to `latest`.
+the ten platform packages with at most four simultaneous uploads. An upload
+slot is released as soon as npm returns; registry propagation is not part of
+the upload slot. A separate readback phase polls all ten exact versions in
+parallel. The launcher publishes only after every version and integrity passes.
+Separate releases queue to serialize updates to `latest`.
 
 For an absent version the publisher attempts one upload and checks the
-registry every 15 seconds for up to 30 minutes, including when the upload
+registry every 15 seconds for up to 30 minutes in the readback phase, including when the upload
 result is uncertain. An existing version must match the prepared integrity.
 A failed platform check fails the job and blocks the launcher.
 
