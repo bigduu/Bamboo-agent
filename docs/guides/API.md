@@ -100,6 +100,7 @@ worktree registry; Core configuration stores directory preferences only.
 | --- | --- |
 | `GET /worktrees/preferences` | Read `default_root` and `project_roots` |
 | `PUT /worktrees/preferences` | Set or clear one directory scope |
+| `POST /worktrees/validate-root` | Check a chosen directory before using it |
 | `GET /projects/{project_id}/worktrees` | Discover repositories within Project source directories and native Git worktrees |
 | `POST /projects/{project_id}/worktrees` | Create a new branch and user worktree |
 
@@ -111,6 +112,12 @@ or Git metadata directory. Broken `.git` markers and unexpected Git discovery
 errors are rejected; they are never treated as proof of an outside directory.
 The existing configuration transaction persists the change before publication;
 other Project overrides and unrelated configuration remain intact.
+
+Send `{"root":"/Volumes/External/worktrees"}` to validate a directory. The response
+contains its canonical `path`. Validation reads the path and does not save a
+preference or create anything. Save and create check the destination again.
+The Project inventory reports the effective `default_root` alongside
+`default_root_source` (`project`, `global`, or `null`).
 
 Creation accepts:
 

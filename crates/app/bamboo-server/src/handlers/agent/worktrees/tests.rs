@@ -43,6 +43,8 @@ async fn inventory_diagnostics_keep_the_success_contract_separate_from_http_erro
     assert_eq!(response.status(), actix_web::http::StatusCode::OK);
     let body: Value = test::read_body_json(response).await;
     assert_eq!(body["project_id"], project.id.to_string());
+    assert!(body["default_root"].is_null());
+    assert!(body["default_root_source"].is_null());
     assert!(body["repositories"].as_array().unwrap().is_empty());
     assert!(!repo.join(".git").exists());
 
@@ -84,6 +86,48 @@ async fn inventory_diagnostics_keep_the_success_contract_separate_from_http_erro
     let body: Value = test::read_body_json(response).await;
     assert_eq!(body["error"]["type"], "api_error");
     assert!(!body["error"]["message"].as_str().unwrap().is_empty());
+    state.shutdown().await;
+}
+
+#[actix_web::test]
+async fn validate_root_checks_destinations_without_saving_or_creating() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let allowed = base.join("worktrees");
+    let repo = base.join("repo");
+    for directory in [&allowed, &repo] {
+        fs::create_dir(directory).unwrap();
+    }
+    run_git(&repo, &["init", "-b", "main"]);
+
+    let state = web::Data::new(AppState::new(base.join("data")).await.unwrap());
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .route("/worktrees/validate-root", web::post().to(validate_root)),
+    )
+    .await;
+    let request = |root: &Path| {
+        test::TestRequest::post()
+            .uri("/worktrees/validate-root")
+            .set_json(json!({ "root": root }))
+            .to_request()
+    };
+
+    let response = test::call_service(&app, request(&allowed)).await;
+    assert_eq!(response.status(), actix_web::http::StatusCode::OK);
+    let body: Value = test::read_body_json(response).await;
+    assert_eq!(body["path"], allowed.to_str().unwrap());
+    for rejected in [repo.clone(), repo.join(".git"), base.join("missing")] {
+        let response = test::call_service(&app, request(&rejected)).await;
+        assert_eq!(response.status(), actix_web::http::StatusCode::BAD_REQUEST);
+    }
+
+    assert!(fs::read_dir(allowed).unwrap().next().is_none());
+    let config = state.config.read().await;
+    assert!(config.worktrees.default_root.is_none());
+    assert!(config.worktrees.project_roots.is_empty());
+    drop(config);
     state.shutdown().await;
 }
 
@@ -166,6 +210,7 @@ async fn directory_preferences_native_create_discovery_and_session_association_r
     assert!(response.status().is_success());
     let body: Value = test::read_body_json(response).await;
     assert_eq!(body["default_root"], override_root.to_str().unwrap());
+    assert_eq!(body["default_root_source"], "project");
     let entries = body["repositories"][0]["worktrees"].as_array().unwrap();
     let entry = entries
         .iter()
@@ -191,6 +236,11 @@ async fn directory_preferences_native_create_discovery_and_session_association_r
         global.to_str()
     );
     assert!(state.config.read().await.worktrees.project_roots.is_empty());
+    let response = test::call_service(&app, test::TestRequest::get().uri(&uri).to_request()).await;
+    assert!(response.status().is_success());
+    let inventory: Value = test::read_body_json(response).await;
+    assert_eq!(inventory["default_root"], global.to_str().unwrap());
+    assert_eq!(inventory["default_root_source"], "global");
     #[cfg(unix)]
     {
         use std::os::unix::ffi::{OsStrExt, OsStringExt};
