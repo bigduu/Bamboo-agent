@@ -26,6 +26,7 @@ pub(crate) use tool::DiscussionTool;
 pub(crate) const FEATURE: &str = "agent_discussions_v1";
 pub(crate) const MULTIPLE_MENTIONS_FEATURE: &str = "agent_discussion_multi_mentions_v1";
 pub(crate) const PARTICIPATION_FEATURE: &str = "agent_discussion_participation_v1";
+pub(crate) const ACTIVITY_FEATURE: &str = "agent_discussion_activity_v1";
 const MAX_GROUPS: usize = 16;
 const MAX_MEMBERS: usize = 24;
 const MAX_MESSAGES: usize = 1_000;
@@ -282,6 +283,14 @@ pub(super) struct Page {
     last_sequence: u64,
 }
 
+#[derive(Clone, Serialize)]
+pub(super) struct Activity {
+    group_id: Uuid,
+    member_id: Uuid,
+    last_sequence: u64,
+    last_incoming_sequence: u64,
+}
+
 impl Group {
     fn page(&self, group_id: Uuid, members: Vec<Member>, after: Option<u64>) -> Page {
         let last = self.messages.len();
@@ -305,6 +314,30 @@ impl Group {
 }
 
 impl store::State {
+    fn discussion_activity(&self) -> Vec<Activity> {
+        self.bindings
+            .values()
+            .filter(|binding| binding.title.is_some())
+            .filter_map(|binding| {
+                let group = self.groups.get(&binding.group_id)?;
+                let member_id = binding.member.id;
+                let last_incoming_sequence = group
+                    .messages
+                    .iter()
+                    .rfind(|message| {
+                        message.kind == AuthorKind::Agent || message.author.id != member_id
+                    })
+                    .map_or(0, |message| message.sequence);
+                Some(Activity {
+                    group_id: binding.group_id,
+                    member_id,
+                    last_sequence: group.messages.len() as u64,
+                    last_incoming_sequence,
+                })
+            })
+            .collect()
+    }
+
     fn group_members<'a>(
         &'a self,
         room: Uuid,
@@ -666,6 +699,10 @@ impl Discussions {
                     .collect())
             })
             .await
+    }
+
+    async fn activity(&self) -> Result<Vec<Activity>> {
+        self.store.activity().await
     }
 }
 

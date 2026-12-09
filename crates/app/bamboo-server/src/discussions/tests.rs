@@ -290,6 +290,85 @@ async fn response_json(request: reqwest::RequestBuilder) -> Value {
 }
 
 #[test]
+fn owner_activity_distinguishes_own_posts_from_incoming_posts() {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| actix_web::rt::System::new().block_on(exercise_activity()))
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn exercise_activity() {
+    let group = Uuid::new_v4();
+    let other = Uuid::new_v4();
+    let host = Host::start(
+        group,
+        &[("first", "discussion fixture"), ("second", "second room")],
+    )
+    .await;
+    let client = Client::new();
+    let activity_url = host.owner_url("/activity");
+    assert_eq!(response_json(client.get(&activity_url)).await, json!([]));
+    let mut expected = Vec::new();
+    for (group_id, session) in [(group, "first"), (other, "second")] {
+        let room = response_json(client.post(host.owner_url("")).json(&json!({
+            "operation_id":group_id,
+            "title":"Same discussion title",
+            "settings":{"session_id":session,"name":"Reader","role":"Host"}
+        })))
+        .await;
+        expected.push(json!({
+            "group_id": group_id, "member_id": room["member"]["id"],
+            "last_sequence": 0, "last_incoming_sequence": 0
+        }));
+    }
+    let summary = response_json(client.get(&activity_url)).await;
+    assert_eq!(summary.as_array().unwrap().len(), 2);
+    assert!(expected
+        .iter()
+        .all(|entry| summary.as_array().unwrap().contains(entry)));
+
+    let post_url = host.owner_url(&format!("/{group}/messages"));
+    response_json(client.post(&post_url).json(&json!({
+        "operation_id":Uuid::new_v4(), "text":"A post from the Host reader"
+    })))
+    .await;
+    expected[0]["last_sequence"] = json!(1);
+    let summary = response_json(client.get(&activity_url)).await;
+    assert!(expected
+        .iter()
+        .all(|entry| summary.as_array().unwrap().contains(entry)));
+
+    let binding = host.state.discussions.binding(group).await.unwrap();
+    host.state
+        .discussions
+        .publish(
+            &binding,
+            AuthorKind::Agent,
+            Post {
+                operation_id: Uuid::new_v4(),
+                text: "An Agent reply from the same binding".into(),
+                mention: None,
+                mentions: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    response_json(client.post(&post_url).json(&json!({
+        "operation_id":Uuid::new_v4(), "text":"Another post from the Host reader"
+    })))
+    .await;
+    expected[0]["last_sequence"] = json!(3);
+    expected[0]["last_incoming_sequence"] = json!(2);
+    let res = expect_status(client.get(&activity_url), StatusCode::OK).await;
+    assert_eq!(res.headers()["cache-control"], "no-store");
+    let summary = res.json::<Vec<Value>>().await.unwrap();
+    assert_eq!(summary.len(), 2);
+    assert!(expected.iter().all(|entry| summary.contains(entry)));
+}
+
+#[test]
 fn proactive_agent_reports_progress_on_join_and_without_mentions() {
     std::thread::Builder::new()
         .stack_size(8 * 1024 * 1024)
@@ -944,6 +1023,11 @@ async fn exercise_guest_discussion() {
     assert_eq!(member["member"]["role"], "");
     assert_eq!(member["permissions"], read_share);
     assert_eq!(member["member"]["guest_kind"], "human");
+    expect_status(
+        client.get(host.owner_url("/activity")).bearer_auth(token),
+        StatusCode::UNAUTHORIZED,
+    )
+    .await;
 
     let first = host.state.discussions.store.for_guest().unwrap();
     let second = host.state.discussions.store.for_guest().unwrap();
