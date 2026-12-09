@@ -157,6 +157,25 @@ jobs:
           fi
           printf 'shell_sandbox=%s\n' "$shell_sandbox" >> "$GITHUB_OUTPUT"
 
+      - name: Install Rust 1.97 for dependency preflight
+        if: steps.scope.outputs.cargo_preflight != 'false'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.97.0
+
+      - name: Preflight the locked Cargo dependency graph
+        env:
+          CARGO_PREFLIGHT: ${{ steps.scope.outputs.cargo_preflight }}
+          CARGO_TERM_COLOR: never
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$CARGO_PREFLIGHT" == false ]]; then
+            printf 'Cargo dependency inputs are unchanged in the tested merge.\n'
+          else
+            python3 scripts/check-msrv.py --resolve-only
+          fi
+
   quick-checks:
     name: Quick Checks
     needs: validation-source

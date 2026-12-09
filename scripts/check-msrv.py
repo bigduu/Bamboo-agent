@@ -7,7 +7,8 @@ including packages selected only on other targets, so auditing it prevents
 optional or target-specific dependency drift from silently raising the real
 minimum Rust version.
 
-Run from the workspace root. Pass ``--metadata PATH`` only for tests or
+Run from the workspace root. Use ``--resolve-only`` to check dependency
+resolution before CI fan-out. Pass ``--metadata PATH`` only for tests or
 diagnostics that already captured ``cargo metadata --locked`` output.
 """
 
@@ -22,6 +23,7 @@ from pathlib import Path
 
 
 VERSION_PATTERN = re.compile(r"^(\d+)\.(\d+)(?:\.(\d+))?$")
+CARGO_METADATA = ("cargo", "metadata", "--locked", "--all-features", "--format-version", "1")
 
 
 def parse_rust_version(value: str) -> tuple[int, int, int]:
@@ -95,23 +97,62 @@ def audit_metadata(metadata: dict) -> tuple[list[str], str, int, int]:
 def load_metadata(path: Path | None) -> dict:
     if path is not None:
         return json.loads(path.read_text(encoding="utf-8"))
-    output = subprocess.check_output(
-        [
-            "cargo",
-            "metadata",
-            "--locked",
-            "--all-features",
-            "--format-version",
-            "1",
-        ]
-    )
-    return json.loads(output)
+    return json.loads(subprocess.check_output(CARGO_METADATA))
+
+
+def resolution_failure(diagnostics: str) -> str:
+    if re.search(
+        r"^error: failed to select a version for |"
+        r"^error: cannot update the lock file .+--locked|"
+        r"^error: the lock file .+ needs to be updated but --locked|"
+        r"^error: failed to parse manifest at ",
+        diagnostics,
+        re.MULTILINE,
+    ):
+        return "dependency graph rejected"
+    if re.search(
+        r"network failure seems to have happened|failed to download (?:from |config\.json)|"
+        r"failed to get a successful HTTP response|could not resolve host|"
+        r"connection (?:refused|reset|timed out)|operation timed out",
+        diagnostics,
+        re.IGNORECASE,
+    ):
+        return "registry or network failure"
+    return "unclassified Cargo error"
+
+
+def preflight_locked_graph() -> int:
+    try:
+        result = subprocess.run(
+            CARGO_METADATA,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except OSError as error:
+        print(f"Cargo dependency preflight could not start: {error}", file=sys.stderr)
+        return 1
+
+    sys.stderr.write(result.stderr)
+    if result.returncode != 0:
+        reason = resolution_failure(result.stderr)
+        print(f"Cargo dependency preflight failed ({reason}, exit {result.returncode}).", file=sys.stderr)
+        return 1
+
+    print("Resolved the locked workspace dependency graph.")
+    return 0
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--metadata", type=Path, help=argparse.SUPPRESS)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--metadata", type=Path, help=argparse.SUPPRESS)
+    mode.add_argument("--resolve-only", action="store_true", help="check locked dependency resolution")
     args = parser.parse_args()
+
+    if args.resolve_only:
+        return preflight_locked_graph()
 
     try:
         metadata = load_metadata(args.metadata)

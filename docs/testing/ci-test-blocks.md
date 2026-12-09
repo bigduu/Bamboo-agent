@@ -35,6 +35,14 @@ selections and the SSH fixture stay with their package. Dependencies may be comp
 workflow does not run a separate workspace build or repeat a test selection.
 Root and docs Markdown-only PRs run Quick Checks without product compilation.
 
+Validation Source resolves the locked, all-feature Cargo graph on Rust 1.97
+before starting feature jobs when dependency manifests, lockfiles, Cargo
+resolver configuration, toolchain files, or the preflight itself change. An
+exact-dev dispatch also runs the preflight. Cargo diagnostics distinguish
+resolver rejection from registry or network failures. A failed preflight
+blocks the feature jobs and fails each required summary. Successful feature
+PRs still run the full MSRV audit and compile check.
+
 The browser shard also owns the Server additive context and lists the full
 default Server library catalog from its compiled binary. The Settings shard
 runs the server Child tool cases alongside its own cases. Cargo evidence
