@@ -1,9 +1,12 @@
 use actix_web::{web, HttpResponse};
+use std::path::Path;
 
 use crate::app_state::AppState;
 use crate::error::AppError;
 
-use super::super::path::home_dir;
+use super::super::path::{
+    confined_folder_root, home_dir, resolve_workspace_folder, scoped_folder_error,
+};
 use super::super::store::{load_recent_store, save_recent_store};
 use super::super::types::{
     AddRecentWorkspaceRequest, PathSuggestion, PathSuggestionsResponse, WorkspacePathRequest,
@@ -20,9 +23,18 @@ use suggestions::{dedupe_suggestions_by_path, default_path_suggestions, recent_s
 use workspace_info::build_workspace_info;
 
 pub async fn validate_workspace(
-    _app_state: web::Data<AppState>,
+    app_state: web::Data<AppState>,
     payload: web::Json<WorkspacePathRequest>,
 ) -> Result<HttpResponse, AppError> {
+    if payload.scope.is_some() {
+        let root = confined_folder_root(&app_state.workspace_resolver)?;
+        let path = resolve_workspace_folder(Path::new(&payload.path), root.as_deref())?;
+        tokio::fs::read_dir(&path)
+            .await
+            .map_err(scoped_folder_error)?;
+        let path = bamboo_config::paths::path_to_display_string(&path);
+        return Ok(HttpResponse::Ok().json(build_workspace_info(&path).await));
+    }
     let path = payload.path.trim();
     if path.is_empty() {
         return Err(AppError::BadRequest("Path cannot be empty".to_string()));
