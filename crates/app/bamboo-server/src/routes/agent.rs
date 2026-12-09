@@ -327,6 +327,10 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
             web::put().to(agent::worktrees::set_preferences),
         )
         .route(
+            "/worktrees/validate-root",
+            web::post().to(agent::worktrees::validate_root),
+        )
+        .route(
             "/projects/{project_id}/worktrees",
             web::get().to(agent::worktrees::list),
         )
