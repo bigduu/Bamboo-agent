@@ -1,0 +1,61 @@
+{
+  "committed": {
+    "expiry": {
+      "actor_activation_id": "legacy-activation",
+      "conversation": null,
+      "run_id": "legacy-expiry-run",
+      "target_birth": "2025-10-09T08:53:20Z",
+      "wait": {
+        "child_session_ids": [
+          "still-running-child"
+        ],
+        "registered_at": "2025-10-09T08:53:20Z",
+        "timeout_at": "2025-10-09T14:53:20Z",
+        "wait_for": "all"
+      }
+    },
+    "generation": 4,
+    "id": "stable-782f4db84722419fc3486204b9a7f1dafaeabc665339cce257ca4e21d11b4dea"
+  },
+  "envelope": {
+    "body": {
+      "content": {
+        "text": "The child wait expired. Children may still be running. Check their status before drawing conclusions or starting replacements."
+      },
+      "data": {
+        "actor_activation_id": "legacy-activation",
+        "conversation": null,
+        "run_id": "legacy-expiry-run",
+        "target_birth": "2025-10-09T08:53:20Z",
+        "wait": {
+          "child_session_ids": [
+            "still-running-child"
+          ],
+          "registered_at": "2025-10-09T08:53:20Z",
+          "timeout_at": "2025-10-09T14:53:20Z",
+          "wait_for": "all"
+        }
+      },
+      "instruction": "child_wait_expired_v1",
+      "provider_message": {
+        "content": {
+          "text": "The child wait expired. Children may still be running. Check their status before drawing conclusions or starting replacements."
+        },
+        "metadata": {
+          "hidden_from_ui": true,
+          "runtime_kind": "child_wait_watchdog_resume"
+        },
+        "never_compress": false
+      },
+      "type": "runtime_instruction"
+    },
+    "created_at": "2025-10-09T08:53:20Z",
+    "id": "stable-782f4db84722419fc3486204b9a7f1dafaeabc665339cce257ca4e21d11b4dea",
+    "kind": "runtime_instruction",
+    "source": {
+      "subsystem": "child_wait_watchdog",
+      "type": "runtime"
+    },
+    "target_session_id": "legacy-expiry-root"
+  }
+}
