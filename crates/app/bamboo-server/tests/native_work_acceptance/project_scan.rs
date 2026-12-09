@@ -359,13 +359,14 @@ async fn project_scan_starts_work_when_the_manager_responds_without_tools() {
         .and(path("/chat/completions"))
         .respond_with(|request: &Request| {
             let body: Value = request.body_json().unwrap();
-            if scan_request(&body) {
-                return assistant_text(&json!({ "summary": SUMMARY }).to_string());
-            }
-            if body["model"] == CHAT {
+            assert_eq!(body["model"], CHAT);
+            if body["messages"].as_array().unwrap().iter().any(|message| {
+                message["content"]
+                    .as_str()
+                    .is_some_and(|content| content.contains("Project scan dispatched Work"))
+            }) {
                 return assistant_text(REPLY);
             }
-            assert_eq!(body["model"], FAST);
             if tool_result(&body, "fixture-text-only-task").is_some() {
                 assistant_text(CHECKLIST)
             } else {
@@ -379,6 +380,7 @@ async fn project_scan_starts_work_when_the_manager_responds_without_tools() {
         .mount(&server)
         .await;
     let state = web::Data::new(Box::pin(host_for_scan(&root, &server.uri(), None)).await);
+    state.config.write().await.defaults.as_mut().unwrap().fast = None;
     let project = state
         .project_store
         .create_with_project_path(
@@ -410,7 +412,9 @@ async fn project_scan_starts_work_when_the_manager_responds_without_tools() {
     let manager_route = format!("/api/v1/projects/{}/manager", project.id);
     let manager = owner_post!(app, &manager_route, &json!({}), StatusCode::OK);
     let manager_id = manager["session_id"].as_str().unwrap();
-    owner_post!(app, &route, &json!({"action":"enable"}), StatusCode::OK);
+    let enabled = owner_post!(app, &route, &json!({"action":"enable"}), StatusCode::OK);
+    assert_eq!(enabled["model_required"], false);
+    assert!(enabled["model"].is_null());
     tokio::time::timeout(WAIT, async {
         loop {
             let session = state
@@ -461,6 +465,7 @@ async fn project_scan_starts_work_when_the_manager_responds_without_tools() {
     });
     assert_eq!(scan["last_dispatch"]["worker_session_id"], worker.id);
     assert_eq!(scan["last_dispatch"]["work_id"], work);
+    assert_eq!(scan["usage"]["model_requests"], 0);
     assert_eq!(assignment_count, 1);
 }
 

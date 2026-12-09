@@ -753,10 +753,8 @@ impl TicketApplication {
         let enabled = feature_enabled(&config);
         drop(config);
         if action.is_some_and(|action| matches!(action, Action::Enable | Action::Resume)) {
-            if !enabled || model.is_none() {
-                return Err(Error::ResourceBlocked(
-                    "Configure Fast model and enable Work dispatch".into(),
-                ));
+            if !enabled {
+                return Err(Error::ResourceBlocked("Enable Work dispatch".into()));
             }
             project_manager::ensure_manager(
                 &host.creator.projects,
@@ -792,7 +790,7 @@ impl TicketApplication {
             self.project_scan_wake.notify_one();
         }
         Ok(json!({
-            "project_id": project_id, "model": model, "available": enabled,
+            "project_id": project_id, "model": model, "model_required": false, "available": enabled,
             "mode": entry.mode, "last_result": entry.outcome, "next_at": entry.next_at,
             "last_check": entry.last_check, "last_dispatch": entry.last_dispatch,
             "in_flight": entry.call.as_ref().is_some_and(|call| call.expires_at > Utc::now()),
