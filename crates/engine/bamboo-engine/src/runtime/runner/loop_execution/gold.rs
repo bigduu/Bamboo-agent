@@ -513,16 +513,12 @@ pub(super) fn start_queued_gold_evaluation_if_idle(
     // A dedicated Gold model belongs to the executing provider. Without one,
     // the target is the current complete Fast pair, with main fallback only
     // when the SDK left that part unset.
-    let current_model = config
-        .gold_config
-        .as_ref()
-        .filter(|gold| gold.allows_post_round_evaluation())
-        .map(|gold| {
-            gold.model_name
-                .as_deref()
-                .or(state.auxiliary_models.fast_model_name.as_deref())
-                .unwrap_or(state.model_name.as_str())
-        });
+    let current_model = config.post_round_gold_config().map(|gold| {
+        gold.model_name
+            .as_deref()
+            .or(state.auxiliary_models.fast_model_name.as_deref())
+            .unwrap_or(state.model_name.as_str())
+    });
     let Some(_admitted) = current_model.and_then(|model| queued.current_provider(llm, model))
     else {
         tracing::warn!(
@@ -550,11 +546,10 @@ pub(super) fn spawn_gold_evaluation_if_needed(
     llm: Arc<dyn LLMProvider>,
     cancel_token: CancellationToken,
 ) -> Result<(), AgentError> {
-    let Some(gold_config) = config.gold_config.as_ref() else {
+    let Some(gold_config) = config.post_round_gold_config() else {
         return Ok(());
     };
-    if !gold_config.allows_post_round_evaluation() || post_round_evaluation_blocked(session, state)
-    {
+    if post_round_evaluation_blocked(session, state) {
         return Ok(());
     }
 

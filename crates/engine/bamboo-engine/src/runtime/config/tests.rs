@@ -24,35 +24,46 @@ fn auxiliary_evaluation_concurrency_defaults_and_clamps_oversized_config() {
 }
 
 #[test]
-fn goal_post_round_observation_uses_an_independent_opt_in() {
-    let mut config: GoldConfig =
-        serde_json::from_str(r#"{"enabled":true,"goal":"Verify the work"}"#).unwrap();
-    let serialized = serde_json::to_value(&config).unwrap();
+fn autonomous_goal_post_round_observation_requires_opt_in() {
+    let mut gold: GoldConfig = serde_json::from_str(
+        r#"{"enabled":true,"auto_continue_enabled":true,"goal":"Verify the work"}"#,
+    )
+    .unwrap();
+    let serialized = serde_json::to_value(&gold).unwrap();
     assert!(serialized.get("post_round_evaluation_enabled").is_none());
+    let mut config = AgentLoopConfig {
+        gold_config: Some(gold.clone()),
+        ..Default::default()
+    };
+    assert!(config.goal_loop_active());
+    assert!(config.post_round_gold_config().is_none());
 
-    for auto_continue_enabled in [false, true] {
-        config.auto_continue_enabled = auto_continue_enabled;
-        config.post_round_evaluation_enabled = false;
-        assert!(!config.allows_post_round_evaluation());
-        config.post_round_evaluation_enabled = true;
-        assert!(config.allows_post_round_evaluation());
-    }
+    gold.post_round_evaluation_enabled = true;
+    let serialized = serde_json::to_value(&gold).unwrap();
+    config.gold_config = Some(serde_json::from_value(serialized).unwrap());
+    assert!(config.post_round_gold_config().is_some());
 
-    let serialized = serde_json::to_value(&config).unwrap();
-    let restored: GoldConfig = serde_json::from_value(serialized).unwrap();
-    assert!(restored.post_round_evaluation_enabled);
-    config.enabled = false;
-    assert!(!config.allows_post_round_evaluation());
+    config.gold_config.as_mut().unwrap().enabled = false;
+    assert!(config.post_round_gold_config().is_none());
 }
 
 #[test]
-fn legacy_observe_only_gold_keeps_post_round_evaluation() {
-    let mut config: GoldConfig =
-        serde_json::from_str(r#"{"enabled":true,"evaluation_prompt":"Check progress"}"#).unwrap();
-    assert!(config.allows_post_round_evaluation());
+fn observe_only_gold_keeps_post_round_evaluation_with_stored_objectives() {
+    for stored in [
+        r#"{"enabled":true,"goal":"Verify the work"}"#,
+        r#"{"enabled":true,"evaluation_prompt":"Check progress"}"#,
+    ] {
+        let mut config = AgentLoopConfig {
+            gold_config: Some(serde_json::from_str(stored).unwrap()),
+            ..Default::default()
+        };
+        assert!(!config.goal_loop_active());
+        assert!(config.post_round_gold_config().is_some());
 
-    config.auto_continue_enabled = true;
-    assert!(!config.allows_post_round_evaluation());
+        config.gold_config.as_mut().unwrap().auto_continue_enabled = true;
+        assert!(config.goal_loop_active());
+        assert!(config.post_round_gold_config().is_none());
+    }
 }
 
 #[test]

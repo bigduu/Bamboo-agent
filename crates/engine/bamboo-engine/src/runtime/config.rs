@@ -136,7 +136,7 @@ pub struct GoldConfig {
     /// automation behaviors.
     #[serde(default)]
     pub auto_continue_enabled: bool,
-    /// Opt into Gold observations after work rounds in a Goal session.
+    /// Opt into Gold observations after work rounds in an autonomous Goal.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub post_round_evaluation_enabled: bool,
     /// Optional dedicated model for Gold evaluation. Falls back to fast model,
@@ -189,16 +189,6 @@ impl Default for GoldConfig {
 }
 
 impl GoldConfig {
-    pub(crate) fn allows_post_round_evaluation(&self) -> bool {
-        let explicit_goal = self
-            .goal
-            .as_deref()
-            .is_some_and(|goal| !goal.trim().is_empty());
-        // Autonomous Goals may also store their objective in evaluation_prompt.
-        let autonomous_goal = self.auto_continue_enabled && self.effective_goal().is_some();
-        self.enabled && (self.post_round_evaluation_enabled || !(explicit_goal || autonomous_goal))
-    }
-
     /// The session goal text, falling back to the legacy `evaluation_prompt`
     /// for sessions created before the dedicated `goal` field existed.
     ///
@@ -1423,6 +1413,14 @@ impl AgentLoopConfig {
     pub fn goal_loop_active(&self) -> bool {
         self.gold_config.as_ref().is_some_and(|cfg| {
             cfg.enabled && cfg.auto_continue_enabled && cfg.effective_goal().is_some()
+        })
+    }
+
+    /// The post-round observer uses the Gold switch for observe-only sessions.
+    /// Autonomous Goal sessions explicitly enable post-round observation.
+    pub(crate) fn post_round_gold_config(&self) -> Option<&GoldConfig> {
+        self.gold_config.as_ref().filter(|gold| {
+            gold.enabled && (gold.post_round_evaluation_enabled || !self.goal_loop_active())
         })
     }
 

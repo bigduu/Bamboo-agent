@@ -17365,7 +17365,10 @@ mod tests {
     async fn post_round_gold_defers_new_and_queued_requests_during_bash_wait() {
         let session = Session::new("gold-bash-wait", "model");
         let mut state = e2e_loop_state(&session.id);
-        let config = eval_abort_config();
+        let mut config = eval_abort_config();
+        let gold = config.gold_config.as_mut().unwrap();
+        gold.auto_continue_enabled = false;
+        gold.post_round_evaluation_enabled = false;
         let provider: Arc<dyn LLMProvider> = Arc::new(StubProvider);
         let cancel = CancellationToken::new();
         let (tx, _rx) = mpsc::channel(16);
