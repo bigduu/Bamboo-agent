@@ -26,6 +26,8 @@ const INSTRUCTION: &str = "project_scan_candidate_v1";
 const REPORT_INSTRUCTION: &str = "project_scan_dispatched_v1";
 const INTERVAL: Duration = Duration::seconds(60);
 const NOTICE_RETRY_DELAY: Duration = Duration::seconds(5);
+const SCHEDULED_SCAN_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+const SCHEDULED_SCAN_LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 const START_WINDOW: Duration = Duration::minutes(5);
 const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(40);
 const MAX_SCANS_PER_PASS: usize = 4;
@@ -979,6 +981,24 @@ impl TicketApplication {
         Ok(())
     }
 
+    async fn open_scheduled_scan_file(
+        &self,
+    ) -> Result<(tokio::sync::MutexGuard<'_, ()>, ScanFile)> {
+        // The scheduled check has already advanced the next due time.
+        // Keep that check alive through a brief conflict with another writer.
+        let deadline = tokio::time::Instant::now() + SCHEDULED_SCAN_LOCK_WAIT;
+        loop {
+            let guard = self.project_scan_lock.lock().await;
+            match ScanFile::open(&self.root) {
+                Err(Error::RevisionConflict) if tokio::time::Instant::now() < deadline => {
+                    drop(guard);
+                    tokio::time::sleep(SCHEDULED_SCAN_LOCK_POLL).await;
+                }
+                result => return Ok((guard, result?)),
+            }
+        }
+    }
+
     async fn scan_project(
         self: &Arc<Self>,
         project_id: ProjectId,
@@ -986,8 +1006,7 @@ impl TicketApplication {
         shutdown: &CancellationToken,
     ) -> Result<()> {
         let pending = {
-            let _guard = self.project_scan_lock.lock().await;
-            let file = ScanFile::open(&self.root)?;
+            let (_guard, file) = self.open_scheduled_scan_file().await?;
             file.saved.projects.get(&project_id).and_then(|entry| {
                 if let Some(Handoff::Selected(selection)) = &entry.handoff {
                     Some(selection.clone())
@@ -1050,8 +1069,7 @@ impl TicketApplication {
             None
         };
         let (work, selection) = {
-            let _guard = self.project_scan_lock.lock().await;
-            let mut file = ScanFile::open(&self.root)?;
+            let (_guard, mut file) = self.open_scheduled_scan_file().await?;
             let Some(entry) = file.saved.projects.get_mut(&project_id).filter(|entry| {
                 entry.mode == Mode::Enabled && entry.epoch == epoch && entry.handoff.is_none()
             }) else {
@@ -1423,8 +1441,7 @@ impl TicketApplication {
     }
 
     async fn deliver_scan_notice(&self, project_id: &ProjectId) -> Result<bool> {
-        let _guard = self.project_scan_lock.lock().await;
-        let mut file = ScanFile::open(&self.root)?;
+        let (_guard, mut file) = self.open_scheduled_scan_file().await?;
         let Some(entry) = file
             .saved
             .projects
@@ -1562,6 +1579,43 @@ fn dispatch_blocker(error: &Error) -> policy::Blocker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn scheduled_scan_checkpoint_survives_a_writer_conflict() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = Arc::new(
+            bamboo_storage::SessionStoreV2::new(root.path().join("host"))
+                .await
+                .unwrap(),
+        );
+        let app = TicketApplication::open(root.path(), storage, Arc::default()).await;
+        let project = ProjectId::parse(&Uuid::new_v4().to_string()).unwrap();
+        let epoch = {
+            let mut file = ScanFile::open(root.path()).unwrap();
+            let entry = file.saved.projects.entry(project.clone()).or_default();
+            entry.controls(Action::Enable).unwrap();
+            let epoch = entry.epoch;
+            file.save().unwrap();
+            epoch
+        };
+        let now = Utc::now();
+        assert_eq!(
+            app.take_scan_project(now).await.unwrap(),
+            Some((project.clone(), epoch))
+        );
+
+        let writer = ScanFile::open(root.path()).unwrap();
+        let open = app.open_scheduled_scan_file();
+        tokio::pin!(open);
+        assert!(futures::poll!(&mut open).is_pending());
+        assert!(app.project_scan_lock.try_lock().is_ok());
+        drop(writer);
+
+        let (_guard, file) = open.await.unwrap();
+        let entry = &file.saved.projects[&project];
+        assert_eq!(entry.epoch, epoch);
+        assert_eq!(entry.next_at, Some(now + INTERVAL));
+    }
 
     #[test]
     fn host_selection_requires_the_exact_current_decision() {
