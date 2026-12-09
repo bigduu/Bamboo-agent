@@ -308,15 +308,73 @@ fn worker_work_id(service: &TicketService, body: &Value) -> String {
         .clone()
 }
 
-async fn next_worker(requests: &mut mpsc::UnboundedReceiver<WorkerRequest>) -> WorkerRequest {
-    tokio::time::timeout(WAIT, requests.recv())
+struct RefillProgress<'a> {
+    service: &'a TicketService,
+    root: &'a std::path::Path,
+    project: &'a ProjectId,
+    summaries: &'a AtomicUsize,
+    workers: &'a AtomicUsize,
+}
+
+impl RefillProgress<'_> {
+    fn committed_state(&self) -> Value {
+        let saved = std::fs::read(self.root.join("orchestration/project-scan-v1.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+        let scan = saved
+            .as_ref()
+            .map(|saved| &saved["projects"][self.project.as_str()]);
+        let ledger = self.service.published().map(|(commit, snapshot)| {
+            let cards: Vec<_> = snapshot
+                .tickets
+                .values()
+                .filter(|work| snapshot.project.links.get(&work.id) == Some(self.project))
+                .map(|work| {
+                    let assignment = work.active_assignment.as_ref()
+                        .and_then(|id| snapshot.assignments.get(id));
+                    json!({
+                        "id": work.id, "title": work.contract.title, "state": work.state,
+                        "assignment": work.active_assignment,
+                        "assignment_state": assignment.map(|assignment| assignment.state),
+                        "runtime": assignment.is_some_and(|assignment| assignment.runtime.is_some()),
+                    })
+                })
+                .collect();
+            json!({
+                "commit": commit, "seq": snapshot.seq,
+                "occupied_slots": snapshot.occupied_dispatch_slots(), "cards": cards,
+            })
+        });
+        json!({
+            "ledger": ledger.unwrap_or_else(|error| json!({ "error": error.to_string() })),
+            "scan": scan,
+            "summary_requests": self.summaries.load(Ordering::Relaxed),
+            "worker_requests": self.workers.load(Ordering::Relaxed),
+        })
+    }
+}
+
+async fn next_worker(
+    requests: &mut mpsc::UnboundedReceiver<WorkerRequest>,
+    progress: &RefillProgress<'_>,
+    phase: &str,
+    expected: &str,
+) -> oneshot::Sender<String> {
+    let (body, reply) = tokio::time::timeout(WAIT, requests.recv())
         .await
-        .expect("the next Worker starts before the periodic scan")
-        .expect("the Worker request gate is open")
+        .unwrap_or_else(|_| {
+            panic!(
+                "{phase}: Worker {expected} missed the deadline: {}",
+                progress.committed_state()
+            )
+        })
+        .expect("the Worker request gate is open");
+    assert_eq!(worker_work_id(progress.service, &body), expected, "{phase}");
+    reply
 }
 
 async fn submit_gated_work(
-    service: &TicketService,
+    progress: &RefillProgress<'_>,
     requests: &mut mpsc::UnboundedReceiver<WorkerRequest>,
     work: &str,
     reply: oneshot::Sender<String>,
@@ -329,14 +387,13 @@ async fn submit_gated_work(
         }}]}),
         "tool_calls",
     )).unwrap();
-    let (body, reply) = next_worker(requests).await;
-    assert_eq!(worker_work_id(service, &body), work);
+    let reply = next_worker(requests, progress, "continue after Task", work).await;
     reply
         .send(stream_body(json!({"content":CHECKLIST}), "stop"))
         .unwrap();
     tokio::time::timeout(WAIT, async {
         loop {
-            let snapshot = service.published().unwrap().1;
+            let snapshot = progress.service.published().unwrap().1;
             let ticket = &snapshot.tickets[work];
             if ticket.state == WorkState::Submitted {
                 break ticket.current_submission.clone().unwrap();
@@ -345,7 +402,12 @@ async fn submit_gated_work(
         }
     })
     .await
-    .expect("the stopped Worker publishes its Submission")
+    .unwrap_or_else(|_| {
+        panic!(
+            "Worker {work} did not publish a Submission: {}",
+            progress.committed_state()
+        )
+    })
 }
 
 #[actix_web::test]
@@ -489,29 +551,36 @@ async fn project_scan_refills_three_slots_before_the_periodic_scan() {
     let (send, mut requests) = mpsc::unbounded_channel::<WorkerRequest>();
     let (hold_summary, mut held_summary) = mpsc::unbounded_channel();
     let summaries = Arc::new(AtomicUsize::new(0));
+    let worker_requests = Arc::new(AtomicUsize::new(0));
+    let worker_request_count = worker_requests.clone();
+    let summary_request_count = summaries.clone();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let worker_url = format!("http://{}", listener.local_addr().unwrap());
     let workers = HttpServer::new(move || {
         let send = send.clone();
         let hold_summary = hold_summary.clone();
-        let summaries = summaries.clone();
+        let summaries = summary_request_count.clone();
+        let worker_requests = worker_request_count.clone();
         App::new().route(
             "/chat/completions",
             web::post().to(move |body: web::Json<Value>| {
                 let send = send.clone();
                 let hold_summary = hold_summary.clone();
                 let summaries = summaries.clone();
+                let worker_requests = worker_requests.clone();
                 async move {
                     let body = body.into_inner();
                     assert_eq!(body["model"], FAST);
                     let stream = if scan_request(&body) {
                         if summaries.fetch_add(1, Ordering::Relaxed) == 0 {
                             let (release, wait) = oneshot::channel();
-                            hold_summary.send(release).unwrap();
-                            wait.await.unwrap();
+                            if hold_summary.send(release).is_err() || wait.await.is_err() {
+                                return HttpResponse::ServiceUnavailable().finish();
+                            }
                         }
                         stream_body(json!({"content":SUMMARY}), "stop")
                     } else {
+                        worker_requests.fetch_add(1, Ordering::Relaxed);
                         let (reply, receive) = oneshot::channel();
                         if send.send((body, reply)).is_err() {
                             return HttpResponse::ServiceUnavailable().finish();
@@ -625,12 +694,17 @@ async fn project_scan_refills_three_slots_before_the_periodic_scan() {
     let watermark = inbox.join("activation-generation");
     fs::create_dir_all(&watermark).unwrap();
     owner_post!(app, &route, &json!({"action":"enable"}), StatusCode::OK);
+    let progress = RefillProgress {
+        service: &service,
+        root: &root,
+        project: &project.id,
+        summaries: &summaries,
+        workers: &worker_requests,
+    };
     let mut held = BTreeMap::new();
     for expected in &initial {
-        let (body, reply) = next_worker(&mut requests).await;
-        let work = worker_work_id(&service, &body);
-        assert_eq!(&work, expected);
-        assert!(held.insert(work, reply).is_none());
+        let reply = next_worker(&mut requests, &progress, "initial fill", expected).await;
+        assert!(held.insert(expected.clone(), reply).is_none());
     }
     let release = tokio::time::timeout(WAIT, held_summary.recv())
         .await
@@ -674,9 +748,9 @@ async fn project_scan_refills_three_slots_before_the_periodic_scan() {
     }
 
     let submission =
-        submit_gated_work(&service, &mut requests, first, held.remove(first).unwrap()).await;
-    let (body, queued_reply) = next_worker(&mut requests).await;
-    assert_eq!(worker_work_id(&service, &body), queued);
+        submit_gated_work(&progress, &mut requests, first, held.remove(first).unwrap()).await;
+    let queued_reply =
+        next_worker(&mut requests, &progress, "replace submitted Work", &queued).await;
     let snapshot = service.published().unwrap().1;
     assert_eq!(snapshot.occupied_dispatch_slots(), 3);
     assert!(snapshot.tickets[&dependent].active_assignment.is_none());
@@ -697,15 +771,14 @@ async fn project_scan_refills_three_slots_before_the_periodic_scan() {
     assert_eq!(snapshot.tickets[first].state, WorkState::Ready);
     assert!(snapshot.tickets[first].active_assignment.is_none());
 
-    submit_gated_work(&service, &mut requests, &queued, queued_reply).await;
-    let (body, rework_reply) = next_worker(&mut requests).await;
-    assert_eq!(worker_work_id(&service, &body), *first);
+    submit_gated_work(&progress, &mut requests, &queued, queued_reply).await;
+    let rework_reply = next_worker(&mut requests, &progress, "start rejected Work", first).await;
     let snapshot = service.published().unwrap().1;
     let rework_assignment = snapshot.tickets[first].active_assignment.as_ref().unwrap();
     assert_ne!(rework_assignment, &original_assignment);
     assert_eq!(snapshot.occupied_dispatch_slots(), 3);
 
-    let submission = submit_gated_work(&service, &mut requests, first, rework_reply).await;
+    let submission = submit_gated_work(&progress, &mut requests, first, rework_reply).await;
     assert!(
         tokio::time::timeout(Duration::from_millis(250), requests.recv())
             .await
@@ -726,8 +799,13 @@ async fn project_scan_refills_three_slots_before_the_periodic_scan() {
         )
         .unwrap();
     owner_post!(app, "/api/v1/tickets/update", &accept, StatusCode::OK);
-    let (body, dependent_reply) = next_worker(&mut requests).await;
-    assert_eq!(worker_work_id(&service, &body), dependent);
+    let dependent_reply = next_worker(
+        &mut requests,
+        &progress,
+        "start newly unblocked Work",
+        &dependent,
+    )
+    .await;
     let finished = service.published().unwrap().1;
     assert_eq!(finished.tickets[first].state, WorkState::Accepted);
     assert_eq!(finished.occupied_dispatch_slots(), 3);
