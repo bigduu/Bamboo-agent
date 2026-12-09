@@ -5,6 +5,10 @@ with its own target/feature-tests directory. The controller selects existing Car
 default-members plus the recorder; analytics and unrelated example packages
 stay outside acceptance.
 
+Make CI policy and shard changes through a PR to dev. Main promotion admits
+only a merge tree that matches the published release cut. Main-only edits
+to these files can cause conflicts or change the admitted tree.
+
 Ordinary packages belong to one shard. Agent and server are further split by
 test target, and server library cases use disjoint namespace blocks. Library,
 binary, integration and doctest cases each run once. Do not combine the selected packages into one Cargo command:
@@ -43,8 +47,8 @@ resolver rejection from registry or network failures. A failed preflight
 blocks the feature jobs and fails each required summary. Successful feature
 PRs still run the full MSRV audit and compile check.
 
-The browser shard also owns the Server additive context and lists the full
-default Server library catalog from its compiled binary. The Settings shard
+When an additive Server context is needed, the browser shard owns it and
+lists the full default Server library catalog from its compiled binary. The Settings shard
 runs the server Child tool cases alongside its own cases. Cargo evidence
 records elapsed milliseconds for each command so later adjustments can
 distinguish compilation from test execution.
