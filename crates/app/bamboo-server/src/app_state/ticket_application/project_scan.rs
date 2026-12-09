@@ -14,7 +14,7 @@ use chrono::{DateTime, Duration, Utc};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     fs::{self, File, OpenOptions},
     io::Write,
 };
@@ -23,11 +23,13 @@ use uuid::Uuid;
 
 const SUBSYSTEM: &str = "project_scan";
 const INSTRUCTION: &str = "project_scan_candidate_v1";
+const REPORT_INSTRUCTION: &str = "project_scan_dispatched_v1";
 const INTERVAL: Duration = Duration::seconds(60);
 const NOTICE_RETRY_DELAY: Duration = Duration::seconds(5);
 const START_WINDOW: Duration = Duration::minutes(5);
 const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(40);
 const MAX_SCANS_PER_PASS: usize = 4;
+const MAX_PENDING_REPORTS: usize = 32;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -53,7 +55,7 @@ pub struct Control {
     action: Action,
 }
 
-#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Outcome {
     #[default]
@@ -67,6 +69,9 @@ enum Outcome {
     Unconfirmed,
     Pending,
     Notified,
+    Starting,
+    Blocked,
+    Dispatched,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -79,12 +84,47 @@ pub(super) struct Permit {
     call_id: Uuid,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 struct Notice {
     permit: Permit,
     manager_id: String,
     manager_created_at: DateTime<Utc>,
     created_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(super) struct ScanTarget {
+    pub(super) workspace: ExecutionWorkspace,
+    pub(super) section_id: Option<String>,
+    pub(super) project_revision: u64,
+}
+
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub(super) struct Selection {
+    notice: Notice,
+    pub(super) target: ScanTarget,
+    expires_at: DateTime<Utc>,
+}
+
+impl Selection {
+    pub(super) fn permit(&self) -> &Permit {
+        &self.notice.permit
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ScanStart<'a> {
+    Notice(&'a Permit),
+    Host(&'a Selection),
+}
+
+impl<'a> ScanStart<'a> {
+    pub(super) fn permit(self) -> &'a Permit {
+        match self {
+            Self::Notice(permit) => permit,
+            Self::Host(selection) => selection.permit(),
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -99,12 +139,14 @@ enum Handoff {
         notice: Notice,
         expires_at: DateTime<Utc>,
     },
+    Selected(Selection),
 }
 
 impl Handoff {
     fn notice(&self) -> &Notice {
         match self {
             Self::Pending { notice, .. } | Self::Notified { notice, .. } => notice,
+            Self::Selected(selection) => &selection.notice,
         }
     }
 }
@@ -115,6 +157,8 @@ struct Check {
     title: String,
     blocker: Option<policy::Blocker>,
     summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    record_revision: Option<u64>,
 }
 
 impl Check {
@@ -124,6 +168,7 @@ impl Check {
             title: work.contract.title.chars().take(120).collect(),
             blocker,
             summary: None,
+            record_revision: Some(work.record_revision),
         }
     }
 }
@@ -141,6 +186,21 @@ struct Claim {
     expires_at: DateTime<Utc>,
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+struct Dispatch {
+    work_id: String,
+    assignment_id: String,
+    worker_session_id: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct Report {
+    notice: Notice,
+    dispatch: Dispatch,
+    created_at: DateTime<Utc>,
+    retry_at: DateTime<Utc>,
+}
+
 #[derive(Default, Deserialize, Serialize)]
 struct Entry {
     mode: Mode,
@@ -153,6 +213,10 @@ struct Entry {
     legacy_checked: BTreeMap<String, u64>,
     handoff: Option<Handoff>,
     last_check: Option<Check>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_dispatch: Option<Dispatch>,
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    reports: VecDeque<Report>,
     outcome: Outcome,
     usage: Usage,
 }
@@ -175,6 +239,7 @@ impl Entry {
             self.next_at = (mode == Mode::Enabled).then(Utc::now);
             self.handoff = None;
             self.last_check = None;
+            self.reports.clear();
             self.outcome = Outcome::Idle;
         }
         Ok(())
@@ -201,10 +266,78 @@ impl Entry {
         changed
     }
 
-    fn allows_start(&self, permit: &Permit, now: DateTime<Utc>) -> bool {
-        self.same_epoch(permit)
-            && matches!(&self.handoff, Some(Handoff::Notified { notice, expires_at })
-                if &notice.permit == permit && *expires_at > now)
+    fn allows_start(&self, start: ScanStart<'_>, now: DateTime<Utc>) -> bool {
+        self.same_epoch(start.permit())
+            && match (start, &self.handoff) {
+                (ScanStart::Notice(permit), Some(Handoff::Notified { notice, expires_at })) => {
+                    &notice.permit == permit && *expires_at > now
+                }
+                (ScanStart::Host(selection), Some(Handoff::Selected(saved))) => {
+                    saved == selection && saved.expires_at > now
+                }
+                _ => false,
+            }
+    }
+
+    fn reconcile_dispatch(&mut self, snapshot: &Snapshot, now: DateTime<Utc>) -> bool {
+        let Some(handoff) = self.handoff.as_ref() else {
+            return false;
+        };
+        let notice = handoff.notice();
+        let Some(assignment) = notice.permit.assignment(snapshot) else {
+            return false;
+        };
+        use bamboo_tickets::AssignmentState;
+        if let Some(runtime) = assignment.runtime.as_ref().filter(|_| {
+            matches!(
+                assignment.state,
+                AssignmentState::Running | AssignmentState::Submitted
+            )
+        }) {
+            let dispatch = Dispatch {
+                work_id: assignment.work_id.clone(),
+                assignment_id: assignment.id.clone(),
+                worker_session_id: runtime.session_id.clone(),
+            };
+            if matches!(handoff, Handoff::Selected(_)) {
+                if self.reports.len() == MAX_PENDING_REPORTS {
+                    self.reports.pop_front();
+                    tracing::warn!("Oldest Project dispatch report dropped from the retry queue");
+                }
+                self.reports.push_back(Report {
+                    notice: notice.clone(),
+                    dispatch: dispatch.clone(),
+                    created_at: now,
+                    retry_at: now,
+                });
+            }
+            self.last_dispatch = Some(dispatch);
+            self.outcome = Outcome::Dispatched;
+            self.handoff = None;
+            return true;
+        }
+        if assignment.process_stopped
+            || matches!(
+                assignment.state,
+                AssignmentState::Blocked
+                    | AssignmentState::Failed
+                    | AssignmentState::Cancelled
+                    | AssignmentState::OutcomeUnknown
+            )
+        {
+            self.outcome = Outcome::Blocked;
+            if let Some(check) = &mut self.last_check {
+                check.blocker = Some(policy::Blocker::DispatchUnavailable {
+                    reason: "The Work assignment ended or became blocked before a confirmed Worker start."
+                        .into(),
+                });
+            }
+            self.handoff = None;
+            return true;
+        }
+        let changed = self.outcome != Outcome::Starting;
+        self.outcome = Outcome::Starting;
+        changed
     }
 }
 
@@ -316,12 +449,14 @@ fn feature_enabled(config: &Config) -> bool {
     config.features.ticket_mutation && config.features.ticket_dispatch
 }
 
+type SelectedCard<'a> = (&'a Ticket, ScanTarget);
+
 async fn select_work<'a>(
     service: &Arc<TicketService>,
     snapshot: &'a Snapshot,
     projects: &Arc<bamboo_projects::ProjectStore>,
     project: &ProjectManifest,
-) -> Result<(Option<&'a Ticket>, Option<Check>)> {
+) -> Result<(Option<SelectedCard<'a>>, Option<Check>)> {
     let mut ready = snapshot
         .tickets
         .values()
@@ -331,71 +466,160 @@ async fn select_work<'a>(
     let mut first_blocked = None;
     let mut workspaces = None;
     for work in ready {
-        let blocker = match policy::blocker(snapshot, work) {
-            Some(blocker) => Some(blocker),
+        if let Some(blocker) = policy::blocker(snapshot, work) {
+            first_blocked.get_or_insert_with(|| Check::new(work, Some(blocker)));
+            continue;
+        }
+        let Some(section_id) = scan_section(snapshot, project, work) else {
+            first_blocked.get_or_insert_with(|| {
+                Check::new(work, Some(policy::Blocker::SectionChoiceRequired))
+            });
+            continue;
+        };
+        let inventory = match &workspaces {
+            Some(inventory) => inventory,
             None => {
-                // Only discover worktrees when a card has passed the
-                // ledger checks. Reuse the result for the rest of this poll.
-                let workspaces = match &workspaces {
-                    Some(workspaces) => workspaces,
-                    None => workspaces
-                        .insert(scan_workspaces(Arc::clone(projects), project.clone()).await?),
-                };
-                scan_inputs(service, work, workspaces).await?
+                workspaces.insert(scan_workspaces(Arc::clone(projects), project.clone()).await?)
             }
         };
-        if let Some(blocker) = blocker {
-            first_blocked.get_or_insert_with(|| Check::new(work, Some(blocker)));
-        } else {
-            return Ok((Some(work), Some(Check::new(work, None))));
+        match scan_workspace(
+            service,
+            snapshot,
+            work,
+            project.project_path.as_deref(),
+            inventory,
+        )
+        .await?
+        {
+            Ok(workspace) => {
+                let target = ScanTarget {
+                    workspace,
+                    project_revision: project.revision,
+                    section_id,
+                };
+                return Ok((Some((work, target)), Some(Check::new(work, None))));
+            }
+            Err(blocker) => {
+                first_blocked.get_or_insert_with(|| Check::new(work, Some(blocker)));
+            }
         }
     }
     Ok((None, first_blocked))
 }
 
+fn scan_section(
+    snapshot: &Snapshot,
+    project: &ProjectManifest,
+    work: &Ticket,
+) -> Option<Option<String>> {
+    let sections = project
+        .sidebar
+        .as_ref()
+        .map_or(&[][..], |sidebar| sidebar.sections.as_slice());
+    match sections {
+        [] => Some(None),
+        [only] => Some(Some(only.id.clone())),
+        _ => {
+            let previous = snapshot
+                .assignments
+                .values()
+                .filter(|assignment| assignment.work_id == work.id)
+                .max_by_key(|assignment| assignment.generation)?;
+            let target = snapshot
+                .intents
+                .get(&previous.dispatch_key)?
+                .immutable_spec
+                .managed_root
+                .as_ref()
+                .filter(|target| target.project_id == project.id)?;
+            let id = target.section_id.as_ref()?;
+            sections
+                .iter()
+                .any(|section| section.id == *id)
+                .then(|| Some(id.clone()))
+        }
+    }
+}
+
+struct Workspaces {
+    checkouts: Vec<ExecutionWorkspace>,
+    incomplete: bool,
+}
+
 async fn scan_workspaces(
     projects: Arc<bamboo_projects::ProjectStore>,
     project: ProjectManifest,
-) -> Result<Vec<ExecutionWorkspace>> {
+) -> Result<Workspaces> {
     tokio::task::spawn_blocking(move || {
         let candidates = dispatch_worktrees(&projects, &project, None)
             .map_err(|error| Error::AuthorityUnavailable(error.to_string()))?;
-        Ok(candidates
-            .worktrees
-            .into_iter()
-            .filter_map(|tree| project_manager::execution_workspace(&project, tree))
-            .map(|(_, workspace)| workspace)
-            .collect())
+        Ok(Workspaces {
+            incomplete: candidates.incomplete,
+            checkouts: candidates
+                .worktrees
+                .into_iter()
+                .filter_map(|tree| project_manager::execution_workspace(&project, tree))
+                .map(|(_, workspace)| workspace)
+                .collect(),
+        })
     })
     .await
     .map_err(|error| Error::AuthorityUnavailable(error.to_string()))?
 }
 
-async fn scan_inputs(
+async fn scan_workspace(
     service: &Arc<TicketService>,
+    snapshot: &Snapshot,
     work: &Ticket,
-    workspaces: &[ExecutionWorkspace],
-) -> Result<Option<policy::Blocker>> {
-    if workspaces.is_empty() {
-        return Ok(Some(policy::Blocker::WorkspaceUnavailable));
+    project_path: Option<&str>,
+    workspaces: &Workspaces,
+) -> Result<std::result::Result<ExecutionWorkspace, policy::Blocker>> {
+    let binding = snapshot
+        .project
+        .work_contexts
+        .get(&work.id)
+        .and_then(|hash| snapshot.project.contexts.get(hash))
+        .map(|context| context.workspace_binding.path.as_str());
+    let selected = workspaces
+        .checkouts
+        .iter()
+        .find(|workspace| binding == Some(workspace.worktree.as_str()));
+    let bound_checkout = binding.is_some() && binding != project_path;
+    if selected.is_none()
+        && (bound_checkout || workspaces.incomplete || workspaces.checkouts.is_empty())
+    {
+        return Ok(Err(policy::Blocker::WorkspaceUnavailable));
+    }
+    let candidates = selected.map_or(workspaces.checkouts.as_slice(), std::slice::from_ref);
+    let available = candidates
+        .iter()
+        .filter(|workspace| {
+            snapshot
+                .verify_handoff_checkout_released(None, Path::new(&workspace.worktree))
+                .is_ok()
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    if available.is_empty() {
+        return Ok(Err(policy::Blocker::WorktreeBusy));
     }
     let files = required_files(work);
-    if files.is_empty() {
-        return Ok(None);
-    }
     let service = service.clone();
-    let workspaces = workspaces.to_vec();
     tokio::task::spawn_blocking(move || {
+        let mut match_found = None;
         let mut unavailable = None;
-        for workspace in &workspaces {
-            match first_missing_file(&service, workspace, &files) {
-                None => return None,
-                Some(path) => {
-                    unavailable.get_or_insert(path);
-                }
+        for workspace in available {
+            if let Some(path) = first_missing_file(&service, &workspace, &files) {
+                unavailable.get_or_insert(path);
+            } else if match_found.replace(workspace).is_some() {
+                return Err(policy::Blocker::WorktreeChoiceRequired);
             }
         }
-        unavailable.map(|path| policy::Blocker::RequiredFileUnavailable { path })
+        match_found.ok_or_else(|| {
+            unavailable.map_or(policy::Blocker::WorkspaceUnavailable, |path| {
+                policy::Blocker::RequiredFileUnavailable { path }
+            })
+        })
     })
     .await
     .map_err(|error| Error::AuthorityUnavailable(error.to_string()))
@@ -458,11 +682,15 @@ pub(super) fn latest_permit(session: &Session) -> Result<Option<Permit>> {
     else {
         return Ok(None);
     };
-    if metadata
+    let instruction = metadata
         .pointer("/body/instruction")
-        .and_then(Value::as_str)
-        != Some(INSTRUCTION)
-    {
+        .and_then(Value::as_str);
+    if instruction == Some(REPORT_INSTRUCTION) {
+        return Err(Error::ScopeDenied(
+            "A Project dispatch report does not authorize another Start".into(),
+        ));
+    }
+    if instruction != Some(INSTRUCTION) {
         return Ok(None);
     }
     let source = serde_json::from_value::<SessionMessageSource>(metadata["source"].clone())?;
@@ -477,6 +705,10 @@ pub(super) fn latest_permit(session: &Session) -> Result<Option<Permit>> {
 }
 
 impl Permit {
+    pub(super) fn work_id(&self) -> &str {
+        &self.work_id
+    }
+
     pub(super) fn validate_work(
         &self,
         project: &ProjectId,
@@ -499,13 +731,13 @@ impl Permit {
         SessionMessageId::stable("project-scan-start-v1", &json!(self)).to_string()
     }
 
-    fn start_committed(&self, snapshot: &Snapshot) -> bool {
+    fn assignment<'a>(&self, snapshot: &'a Snapshot) -> Option<&'a bamboo_tickets::Assignment> {
         snapshot
             .receipts
             .get(&self.start_key())
             .and_then(|receipt| receipt.ids.get("assignment"))
             .and_then(|id| snapshot.assignments.get(id))
-            .is_some_and(|assignment| assignment.work_id == self.work_id)
+            .filter(|assignment| assignment.work_id == self.work_id)
     }
 }
 
@@ -562,7 +794,7 @@ impl TicketApplication {
         Ok(json!({
             "project_id": project_id, "model": model, "available": enabled,
             "mode": entry.mode, "last_result": entry.outcome, "next_at": entry.next_at,
-            "last_check": entry.last_check,
+            "last_check": entry.last_check, "last_dispatch": entry.last_dispatch,
             "in_flight": entry.call.as_ref().is_some_and(|call| call.expires_at > Utc::now()),
             "usage": entry.usage,
         }))
@@ -571,15 +803,15 @@ impl TicketApplication {
     /// Hold this decision fence until the Ticket start is durably admitted.
     pub(super) async fn scan_start_guard(
         &self,
-        permit: &Permit,
+        start: ScanStart<'_>,
     ) -> Result<(tokio::sync::MutexGuard<'_, ()>, ScanFile)> {
         let guard = self.project_scan_lock.lock().await;
         let file = ScanFile::open(&self.root)?;
         if !file
             .saved
             .projects
-            .get(&permit.project_id)
-            .is_some_and(|entry| entry.allows_start(permit, Utc::now()))
+            .get(&start.permit().project_id)
+            .is_some_and(|entry| entry.allows_start(start, Utc::now()))
         {
             return Err(Error::ScopeDenied(
                 "Project scan is paused, off, expired, or superseded".into(),
@@ -589,6 +821,26 @@ impl TicketApplication {
     }
 
     pub(in crate::app_state) fn spawn_project_scans(self: &Arc<Self>, shutdown: CancellationToken) {
+        let reporter = self.clone();
+        let report_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            let mut timer = tokio::time::interval(std::time::Duration::from_secs(2));
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = report_shutdown.cancelled() => break,
+                    _ = timer.tick() => {}
+                }
+                tokio::select! {
+                    _ = report_shutdown.cancelled() => break,
+                    result = reporter.deliver_dispatch_report() => {
+                        if let Err(error) = result {
+                            tracing::warn!(%error, "Project dispatch report retained for retry");
+                        }
+                    }
+                }
+            }
+        });
         let tickets = self.clone();
         tokio::spawn(async move {
             let mut timer = tokio::time::interval(std::time::Duration::from_secs(2));
@@ -608,7 +860,7 @@ impl TicketApplication {
                             .await?;
                         refresh = false;
                     }
-                    tickets.project_scan_pass().await
+                    tickets.project_scan_pass(&shutdown).await
                 };
                 tokio::select! {
                     _ = shutdown.cancelled() => break,
@@ -664,16 +916,11 @@ impl TicketApplication {
                 .projects
                 .get_mut(&project)
                 .expect("enabled Project entry");
-            let started = matches!(&entry.handoff, Some(Handoff::Notified { notice, .. })
-                if entry.same_epoch(&notice.permit) && notice.permit.start_committed(&snapshot));
-            if started {
-                // This permit already committed its exact Start. Release the
-                // handoff before issuing another one, even after a Host restart.
-                entry.handoff = None;
-                changed = true;
-            }
+            let pending = entry.handoff.is_some();
+            changed |= entry.reconcile_dispatch(&snapshot, now);
+            let released = pending && entry.handoff.is_none();
             if capacity
-                && current.should_rescan(observed, &project, started)
+                && current.should_rescan(observed, &project, released)
                 && entry.next_at.is_none_or(|next| next > now)
             {
                 entry.next_at = Some(now);
@@ -698,19 +945,20 @@ impl TicketApplication {
             .projects
             .iter_mut()
             .filter(|(_, entry)| {
-                entry.mode == Mode::Enabled
-                    && entry.next_due().is_some_and(|next| next <= now)
-                    && entry
-                        .call
-                        .as_ref()
-                        .is_none_or(|call| call.expires_at <= now)
+                entry.mode == Mode::Enabled && entry.next_due().is_some_and(|next| next <= now)
             })
             .min_by_key(|(_, entry)| entry.next_due());
         let Some((project, entry)) = next else {
             return Ok(None);
         };
         let selected = (project.clone(), entry.epoch);
-        entry.call = None;
+        if entry
+            .call
+            .as_ref()
+            .is_some_and(|call| call.expires_at <= now)
+        {
+            entry.call = None;
+        }
         if entry.next_at.is_none_or(|next| next <= now) {
             entry.next_at = Some(now + INTERVAL);
             entry.set_notice_retry(Some(now + NOTICE_RETRY_DELAY));
@@ -723,17 +971,37 @@ impl TicketApplication {
         Ok(Some(selected))
     }
 
-    async fn project_scan_pass(self: &Arc<Self>) -> Result<()> {
+    async fn project_scan_pass(self: &Arc<Self>, shutdown: &CancellationToken) -> Result<()> {
         for _ in 0..MAX_SCANS_PER_PASS {
             let Some((project_id, epoch)) = self.take_scan_project(Utc::now()).await? else {
                 break;
             };
-            self.scan_project(project_id, epoch).await?;
+            self.scan_project(project_id, epoch, shutdown).await?;
         }
         Ok(())
     }
 
-    async fn scan_project(self: &Arc<Self>, project_id: ProjectId, epoch: Uuid) -> Result<()> {
+    async fn scan_project(
+        self: &Arc<Self>,
+        project_id: ProjectId,
+        epoch: Uuid,
+        shutdown: &CancellationToken,
+    ) -> Result<()> {
+        let pending = {
+            let _guard = self.project_scan_lock.lock().await;
+            let file = ScanFile::open(&self.root)?;
+            file.saved.projects.get(&project_id).and_then(|entry| {
+                if let Some(Handoff::Selected(selection)) = &entry.handoff {
+                    Some(selection.clone())
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(selection) = pending {
+            self.start_selection(&selection).await?;
+            return Ok(());
+        }
         if self.deliver_scan_notice(&project_id).await? {
             return Ok(());
         }
@@ -745,135 +1013,231 @@ impl TicketApplication {
         if !feature_enabled(&config) {
             return Ok(());
         }
-        let (work, check) =
+        let (mut selected, mut check) =
             select_work(&service, &snapshot, &host.creator.projects, &project).await?;
         let capacity = bamboo_orchestration::check_work_dispatch_capacity(
             &snapshot,
             config.features.work_execution.max_parallel,
         )
         .is_ok();
-        let manager = if work.is_some() && capacity {
-            Some(
-                project_manager::ensure_manager(
-                    &host.creator.projects,
-                    &host.persistence,
-                    &self.config,
-                    &host.creator.account,
-                    &project_id,
-                )
-                .await?,
+        let manager = if capacity && selected.is_some() {
+            match project_manager::ensure_manager(
+                &host.creator.projects,
+                &host.persistence,
+                &self.config,
+                &host.creator.account,
+                &project_id,
             )
+            .await
+            {
+                Ok(manager) => {
+                    // Provisioning the Manager can update the Project revision.
+                    if !project_manager::manager_matches(&project, &manager) {
+                        let current =
+                            project_manager::active_project(&host.creator.projects, &project_id)?;
+                        (selected, check) =
+                            select_work(&service, &snapshot, &host.creator.projects, &current)
+                                .await?;
+                    }
+                    Some(manager)
+                }
+                Err(error) => {
+                    if let Some(check) = &mut check {
+                        check.blocker = Some(dispatch_blocker(&error));
+                    }
+                    None
+                }
+            }
         } else {
             None
         };
-        let summary_call = work
-            .zip(manager.as_ref())
-            .and_then(|(work, _)| policy::summary_messages(work))
-            .zip(fast_model(&config))
-            .and_then(|(messages, target)| {
-                let (provider, managed) = host
-                    .providers
-                    .provider_for_configured_model_with_origin(&config, target)
-                    .ok()?;
-                (managed && provider.known_pre_dispatch_error().is_none())
-                    .then_some((messages, target, provider))
-            });
-
-        let permit = {
+        let (work, selection) = {
             let _guard = self.project_scan_lock.lock().await;
             let mut file = ScanFile::open(&self.root)?;
             let Some(entry) = file.saved.projects.get_mut(&project_id).filter(|entry| {
-                entry.mode == Mode::Enabled
-                    && entry.epoch == epoch
-                    && entry.handoff.is_none()
-                    && entry.call.is_none()
+                entry.mode == Mode::Enabled && entry.epoch == epoch && entry.handoff.is_none()
             }) else {
                 return Ok(());
             };
             entry.last_check = check;
-            let Some((work, manager)) = work.zip(manager) else {
-                entry.outcome = if work.is_some() {
-                    Outcome::Capacity
-                } else {
-                    Outcome::Waiting
+            let Some(((work, target), manager)) = selected.zip(manager) else {
+                entry.outcome = match &entry.last_check {
+                    Some(check) if check.blocker.is_some() => Outcome::Blocked,
+                    Some(_) => Outcome::Capacity,
+                    None => Outcome::Waiting,
                 };
                 return file.save();
             };
-            let permit = Permit {
-                project_id: project_id.clone(),
-                work_id: work.id.clone(),
-                record_revision: work.record_revision,
-                epoch,
-                call_id: Uuid::new_v4(),
-            };
-            entry.handoff = Some(Handoff::Pending {
+            let now = Utc::now();
+            let selection = Selection {
                 notice: Notice {
-                    permit: permit.clone(),
+                    permit: Permit {
+                        project_id: project_id.clone(),
+                        work_id: work.id.clone(),
+                        record_revision: work.record_revision,
+                        epoch,
+                        call_id: Uuid::new_v4(),
+                    },
                     manager_id: manager.id,
                     manager_created_at: manager.created_at,
-                    created_at: Utc::now(),
+                    created_at: now,
                 },
-                retry_at: summary_call
-                    .is_none()
-                    .then(|| Utc::now() + NOTICE_RETRY_DELAY),
-            });
-            entry.outcome = Outcome::Pending;
-            if summary_call.is_some() {
-                entry.call = Some(Claim {
-                    call_id: permit.call_id,
-                    expires_at: Utc::now() + INTERVAL,
-                });
-                entry.usage.model_requests = entry.usage.model_requests.saturating_add(1);
-                entry.usage.unknown_requests = entry.usage.unknown_requests.saturating_add(1);
-                entry.outcome = Outcome::Scanning;
+                target,
+                expires_at: now + START_WINDOW,
+            };
+            entry.handoff = Some(Handoff::Selected(selection.clone()));
+            entry.outcome = Outcome::Starting;
+            file.save()?;
+            (work, selection)
+        };
+        if self.start_selection(&selection).await? {
+            self.start_summary(selection.permit(), work, config, shutdown)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn start_selection(&self, selection: &Selection) -> Result<bool> {
+        let permit = selection.permit();
+        let (service, _) = self.authority(Principal::Runtime).await?;
+        if permit.assignment(&service.published()?.1).is_some() {
+            return Ok(false);
+        }
+        let start = async {
+            let manager = self
+                .storage
+                .load_root_authority(&selection.notice.manager_id)
+                .await?
+                .filter(|manager| manager.created_at == selection.notice.manager_created_at)
+                .ok_or_else(|| Error::ResourceBlocked("Project Manager lifetime changed".into()))?;
+            self.start_scanned_project_work(
+                &bamboo_domain::SessionCallerReference::from(&manager),
+                selection,
+            )
+            .await
+        }
+        .await;
+        // Runtime activation may fail after the ledger has published Start.
+        // A published intent belongs to the regular Worker recovery loop.
+        if permit.assignment(&service.published()?.1).is_some() {
+            self.project_scan_wake.notify_one();
+            return Ok(true);
+        }
+        let error = start.err().unwrap_or(Error::RevisionConflict);
+        let _guard = self.project_scan_lock.lock().await;
+        let mut file = ScanFile::open(&self.root)?;
+        if let Some(entry) = file.saved.projects.get_mut(&permit.project_id).filter(
+            |entry| matches!(&entry.handoff, Some(Handoff::Selected(saved)) if saved == selection),
+        ) {
+            entry.handoff = None;
+            entry.outcome = Outcome::Blocked;
+            if let Some(check) = &mut entry.last_check {
+                check.blocker = Some(dispatch_blocker(&error));
+            }
+            if matches!(error, Error::RevisionConflict) {
+                entry.next_at = Some(Utc::now() + NOTICE_RETRY_DELAY);
             }
             file.save()?;
-            permit
-        };
-        if let Some((messages, target, provider)) = summary_call {
-            let reply = match WorkTextClient::from_config(&config) {
-                Ok(client) => {
-                    let tickets = self.clone();
-                    let proof = permit.clone();
-                    let route = target.clone();
-                    let expected_provider = provider.clone();
-                    work_text::project_scan(
-                        &client,
-                        provider.as_ref(),
-                        work_text::Request {
-                            model: &target.model,
-                            messages: &messages,
-                            input_cap: policy::INPUT_TOKENS,
-                            output_cap: policy::OUTPUT_TOKENS,
-                            remaining: CALL_TIMEOUT,
-                        },
-                        Arc::new(move || {
-                            let tickets = tickets.clone();
-                            let proof = proof.clone();
-                            let route = route.clone();
-                            let expected_provider = expected_provider.clone();
-                            Box::pin(async move {
-                                tickets
-                                    .confirm_scan_call(&proof, &route, &expected_provider)
-                                    .await
-                                    .map_err(|_| {
-                                        bamboo_llm::LLMError::RequestFailed(
-                                            "Project scan admission changed".into(),
-                                        )
-                                    })
-                            })
-                        }),
-                        target
-                            .reasoning_effort
-                            .or(Some(bamboo_domain::ReasoningEffort::Low)),
-                    )
-                    .await
-                }
-                Err(_) => WorkTextReply::NotSent,
-            };
-            self.settle_summary(&permit, reply).await?;
         }
-        self.deliver_scan_notice(&project_id).await?;
+        Ok(false)
+    }
+
+    async fn start_summary(
+        self: &Arc<Self>,
+        permit: &Permit,
+        work: &Ticket,
+        config: Config,
+        shutdown: &CancellationToken,
+    ) -> Result<()> {
+        let Some((messages, target)) =
+            policy::summary_messages(work).zip(fast_model(&config).cloned())
+        else {
+            return Ok(());
+        };
+        let host = self.project_work_host()?;
+        let Ok((provider, true)) = host
+            .providers
+            .provider_for_configured_model_with_origin(&config, &target)
+        else {
+            return Ok(());
+        };
+        if provider.known_pre_dispatch_error().is_some() {
+            return Ok(());
+        }
+        let Ok(client) = WorkTextClient::from_config(&config) else {
+            return Ok(());
+        };
+        {
+            let _guard = self.project_scan_lock.lock().await;
+            let mut file = ScanFile::open(&self.root)?;
+            let Some(entry) = file
+                .saved
+                .projects
+                .get_mut(&permit.project_id)
+                .filter(|entry| {
+                    entry.same_epoch(permit)
+                        && entry
+                            .call
+                            .as_ref()
+                            .is_none_or(|call| call.expires_at <= Utc::now())
+                })
+            else {
+                return Ok(());
+            };
+            entry.call = Some(Claim {
+                call_id: permit.call_id,
+                expires_at: Utc::now() + INTERVAL,
+            });
+            entry.usage.model_requests = entry.usage.model_requests.saturating_add(1);
+            entry.usage.unknown_requests = entry.usage.unknown_requests.saturating_add(1);
+            file.save()?;
+        }
+        let tickets = self.clone();
+        let proof = permit.clone();
+        let shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            let confirm: work_text::Admission = {
+                let tickets = tickets.clone();
+                let proof = proof.clone();
+                let route = target.clone();
+                let expected_provider = provider.clone();
+                Arc::new(move || {
+                    let tickets = tickets.clone();
+                    let proof = proof.clone();
+                    let route = route.clone();
+                    let expected_provider = expected_provider.clone();
+                    Box::pin(async move {
+                        tickets
+                            .confirm_scan_call(&proof, &route, &expected_provider)
+                            .await
+                            .map_err(|_| {
+                                bamboo_llm::LLMError::RequestFailed(
+                                    "Project scan summary admission changed".into(),
+                                )
+                            })
+                    })
+                })
+            };
+            let reply = tokio::select! {
+                _ = shutdown.cancelled() => return,
+                reply = work_text::project_scan(
+                    &client,
+                    provider.as_ref(),
+                    work_text::Request {
+                        model: &target.model,
+                        messages: &messages,
+                        input_cap: policy::INPUT_TOKENS,
+                        output_cap: policy::OUTPUT_TOKENS,
+                        remaining: CALL_TIMEOUT,
+                    },
+                    confirm,
+                    target.reasoning_effort.or(Some(bamboo_domain::ReasoningEffort::Low)),
+                ) => reply,
+            };
+            if let Err(error) = tickets.settle_summary(&proof, reply).await {
+                tracing::warn!(%error, "Project scan summary could not be recorded");
+            }
+        });
         Ok(())
     }
 
@@ -886,13 +1250,17 @@ impl TicketApplication {
         let (service, _) = self.authority(Principal::Runtime).await?;
         let _guard = self.project_scan_lock.lock().await;
         let file = ScanFile::open(&self.root)?;
-        if !file.saved.projects.get(&permit.project_id).is_some_and(|entry| {
-            entry.same_epoch(permit)
-                && matches!(&entry.handoff, Some(Handoff::Pending { notice, .. }) if &notice.permit == permit)
-                && entry.call.as_ref().is_some_and(
-                    |call| call.call_id == permit.call_id && call.expires_at > Utc::now()
-                )
-        }) {
+        if !file
+            .saved
+            .projects
+            .get(&permit.project_id)
+            .is_some_and(|entry| {
+                entry.same_epoch(permit)
+                    && entry.call.as_ref().is_some_and(|call| {
+                        call.call_id == permit.call_id && call.expires_at > Utc::now()
+                    })
+            })
+        {
             return Err(Error::RevisionConflict);
         }
         let host = self.project_work_host()?;
@@ -910,11 +1278,18 @@ impl TicketApplication {
             return Err(Error::RevisionConflict);
         }
         let snapshot = service.published()?.1;
-        let work = snapshot
-            .tickets
-            .get(&permit.work_id)
+        let assignment = permit
+            .assignment(&snapshot)
             .ok_or(Error::RevisionConflict)?;
-        permit.validate_work(&permit.project_id, &snapshot, work)
+        if snapshot.project.links.get(&permit.work_id) != Some(&permit.project_id)
+            || !snapshot
+                .tickets
+                .get(&permit.work_id)
+                .is_some_and(|work| work.contract_revision == assignment.contract_revision)
+        {
+            return Err(Error::RevisionConflict);
+        }
+        Ok(())
     }
 
     async fn settle_summary(&self, permit: &Permit, reply: WorkTextReply) -> Result<()> {
@@ -948,18 +1323,105 @@ impl TicketApplication {
             }
             _ => None,
         };
-        if entry.same_epoch(permit)
-            && matches!(&entry.handoff, Some(Handoff::Pending { notice, .. }) if &notice.permit == permit)
-        {
-            entry.outcome = Outcome::Pending;
-            // Save the retry with the settled summary so a delivery error or
-            // restart can resume this permit without another model request.
-            entry.set_notice_retry(Some(Utc::now() + NOTICE_RETRY_DELAY));
-            if let Some(check) = entry.last_check.as_mut() {
+        if entry.same_epoch(permit) {
+            if let Some(check) = entry.last_check.as_mut().filter(|check| {
+                check.work_id == permit.work_id
+                    && check.record_revision == Some(permit.record_revision)
+            }) {
                 check.summary = summary;
             }
         }
         file.save()
+    }
+
+    async fn deliver_dispatch_report(&self) -> Result<()> {
+        if !ScanFile::path(&self.root).try_exists()? {
+            return Ok(());
+        }
+        let report = {
+            let _guard = self.project_scan_lock.lock().await;
+            let mut file = ScanFile::open(&self.root)?;
+            let now = Utc::now();
+            let Some(report) = file
+                .saved
+                .projects
+                .values_mut()
+                .filter(|entry| entry.mode == Mode::Enabled)
+                .flat_map(|entry| &mut entry.reports)
+                .filter(|report| report.retry_at <= now)
+                .min_by_key(|report| report.retry_at)
+            else {
+                return Ok(());
+            };
+            report.retry_at = now + NOTICE_RETRY_DELAY;
+            let report = report.clone();
+            file.save()?;
+            report
+        };
+        let notice = &report.notice;
+        let host = self.project_work_host()?;
+        let project =
+            project_manager::active_project(&host.creator.projects, &notice.permit.project_id)?;
+        let manager = self.storage.load_root_authority(&notice.manager_id).await?;
+        if !manager.as_ref().is_some_and(|manager| {
+            manager.created_at == notice.manager_created_at
+                && project_manager::manager_matches(&project, manager)
+        }) {
+            return self.forget_dispatch_report(notice).await;
+        }
+        let dispatch = report.dispatch;
+        let content = format!(
+            "Project scan dispatched Work {} to Worker Session {} (Assignment {}).",
+            dispatch.work_id, dispatch.worker_session_id, dispatch.assignment_id,
+        );
+        let envelope = SessionMessageEnvelope {
+            id: SessionMessageId::stable(
+                REPORT_INSTRUCTION,
+                &json!([notice.permit, notice.manager_id, notice.manager_created_at]),
+            ),
+            source: SessionMessageSource::Runtime {
+                subsystem: SUBSYSTEM.into(),
+            },
+            target_session_id: notice.manager_id.clone(),
+            kind: SessionMessageKind::RuntimeInstruction,
+            body: SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
+                instruction: REPORT_INSTRUCTION.into(),
+                content: Some(SessionMessageContent::text(content)),
+                data: Some(serde_json::to_value(dispatch)?),
+                provider_message: None,
+            }),
+            created_at: report.created_at,
+            thread_id: None,
+            in_reply_to: None,
+            attempt: None,
+            correlation_id: None,
+        };
+        let messenger = &host.creator.messenger;
+        let admission = messenger
+            .admit_runtime_for_target(envelope, notice.manager_created_at)
+            .await
+            .map_err(|error| Error::AuthorityUnavailable(error.to_string()))?;
+        messenger
+            .prepare_message_activation(&admission, SessionActivationPolicy::RespectSpecificWait)
+            .await
+            .map_err(|error| Error::AuthorityUnavailable(error.to_string()))?;
+        self.forget_dispatch_report(notice).await?;
+        if let Err(error) = messenger.activate_prepared(&admission).await {
+            tracing::warn!(%error, "Project dispatch report committed; activation will be reconciled");
+        }
+        Ok(())
+    }
+
+    async fn forget_dispatch_report(&self, notice: &Notice) -> Result<()> {
+        let _guard = self.project_scan_lock.lock().await;
+        let mut file = ScanFile::open(&self.root)?;
+        if let Some(entry) = file.saved.projects.get_mut(&notice.permit.project_id) {
+            entry
+                .reports
+                .retain(|report| report.notice.permit != notice.permit);
+            file.save()?;
+        }
+        Ok(())
     }
 
     async fn deliver_scan_notice(&self, project_id: &ProjectId) -> Result<bool> {
@@ -976,6 +1438,9 @@ impl TicketApplication {
         let Some(handoff) = entry.handoff.as_ref() else {
             return Ok(false);
         };
+        if matches!(handoff, Handoff::Selected(_)) {
+            return Ok(true);
+        }
         let config = self.config.read().await;
         if !feature_enabled(&config) {
             if entry.set_notice_retry(None) {
@@ -990,6 +1455,9 @@ impl TicketApplication {
         let (service, _) = self.authority(Principal::Runtime).await?;
         let snapshot = service.published()?.1;
         let notice = handoff.notice();
+        if notice.permit.assignment(&snapshot).is_some() {
+            return Ok(true);
+        }
         let fresh = entry.same_epoch(&notice.permit)
             && snapshot
                 .tickets
@@ -1084,5 +1552,67 @@ impl TicketApplication {
             tracing::warn!(%error, "Project scan notice committed; activation will be reconciled");
         }
         Ok(true)
+    }
+}
+
+fn dispatch_blocker(error: &Error) -> policy::Blocker {
+    policy::Blocker::DispatchUnavailable {
+        reason: error.to_string().chars().take(240).collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_selection_requires_the_exact_current_decision() {
+        let now = Utc::now();
+        let permit = Permit {
+            project_id: ProjectId::parse(&Uuid::new_v4().to_string()).unwrap(),
+            work_id: "ready-work".into(),
+            record_revision: 3,
+            epoch: Uuid::new_v4(),
+            call_id: Uuid::new_v4(),
+        };
+        let selection = Selection {
+            notice: Notice {
+                permit: permit.clone(),
+                manager_id: "manager".into(),
+                manager_created_at: now,
+                created_at: now,
+            },
+            target: ScanTarget {
+                workspace: ExecutionWorkspace {
+                    repo: "/fixture/checkout".into(),
+                    base_commit: "base".into(),
+                    branch: "fixture".into(),
+                    worktree: "/fixture/checkout".into(),
+                    write_roots: vec!["/fixture/checkout".into()],
+                    claims: BTreeSet::from(["worktree:/fixture/checkout".into()]),
+                },
+                section_id: Some("documentation".into()),
+                project_revision: 10,
+            },
+            expires_at: now + START_WINDOW,
+        };
+        let entry = Entry {
+            mode: Mode::Enabled,
+            epoch: permit.epoch,
+            handoff: Some(Handoff::Selected(selection.clone())),
+            ..Entry::default()
+        };
+        let mut restored: Entry =
+            serde_json::from_value(serde_json::to_value(entry).unwrap()).unwrap();
+        assert!(restored.allows_start(ScanStart::Host(&selection), now));
+        assert!(!restored.allows_start(ScanStart::Notice(&permit), now));
+        assert!(!restored.allows_start(ScanStart::Host(&selection), selection.expires_at));
+
+        let mut changed = selection.clone();
+        changed.target.section_id = Some("testing".into());
+        assert!(!restored.allows_start(ScanStart::Host(&changed), now));
+        restored.controls(Action::Pause).unwrap();
+        restored.controls(Action::Resume).unwrap();
+        assert!(!restored.allows_start(ScanStart::Host(&selection), now));
     }
 }
