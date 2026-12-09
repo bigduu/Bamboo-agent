@@ -516,7 +516,7 @@ pub(super) fn start_queued_gold_evaluation_if_idle(
     let current_model = config
         .gold_config
         .as_ref()
-        .filter(|gold| gold.enabled)
+        .filter(|gold| gold.allows_post_round_evaluation())
         .map(|gold| {
             gold.model_name
                 .as_deref()
@@ -526,7 +526,7 @@ pub(super) fn start_queued_gold_evaluation_if_idle(
     let Some(_admitted) = current_model.and_then(|model| queued.current_provider(llm, model))
     else {
         tracing::warn!(
-            "[{}] Dropped queued Gold evaluation after its model or provider changed",
+            "[{}] Dropped queued Gold evaluation after its configuration or provider changed",
             state.session_id
         );
         return;
@@ -553,7 +553,8 @@ pub(super) fn spawn_gold_evaluation_if_needed(
     let Some(gold_config) = config.gold_config.as_ref() else {
         return Ok(());
     };
-    if !gold_config.enabled || post_round_evaluation_blocked(session, state) {
+    if !gold_config.allows_post_round_evaluation() || post_round_evaluation_blocked(session, state)
+    {
         return Ok(());
     }
 

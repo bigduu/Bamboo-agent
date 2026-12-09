@@ -2,7 +2,7 @@ use bamboo_agent_core::Session;
 use bamboo_config::MemoryConfig;
 
 use super::{
-    normalize_auxiliary_evaluation_max_concurrency, AgentLoopConfig, PromptMemoryFlags,
+    normalize_auxiliary_evaluation_max_concurrency, AgentLoopConfig, GoldConfig, PromptMemoryFlags,
     DEFAULT_AUXILIARY_EVALUATION_MAX_CONCURRENCY, MAX_AUXILIARY_EVALUATION_MAX_CONCURRENCY,
 };
 
@@ -21,6 +21,38 @@ fn auxiliary_evaluation_concurrency_defaults_and_clamps_oversized_config() {
         normalize_auxiliary_evaluation_max_concurrency(Some(u64::MAX)),
         MAX_AUXILIARY_EVALUATION_MAX_CONCURRENCY
     );
+}
+
+#[test]
+fn goal_post_round_observation_uses_an_independent_opt_in() {
+    let mut config: GoldConfig =
+        serde_json::from_str(r#"{"enabled":true,"goal":"Verify the work"}"#).unwrap();
+    let serialized = serde_json::to_value(&config).unwrap();
+    assert!(serialized.get("post_round_evaluation_enabled").is_none());
+
+    for auto_continue_enabled in [false, true] {
+        config.auto_continue_enabled = auto_continue_enabled;
+        config.post_round_evaluation_enabled = false;
+        assert!(!config.allows_post_round_evaluation());
+        config.post_round_evaluation_enabled = true;
+        assert!(config.allows_post_round_evaluation());
+    }
+
+    let serialized = serde_json::to_value(&config).unwrap();
+    let restored: GoldConfig = serde_json::from_value(serialized).unwrap();
+    assert!(restored.post_round_evaluation_enabled);
+    config.enabled = false;
+    assert!(!config.allows_post_round_evaluation());
+}
+
+#[test]
+fn legacy_observe_only_gold_keeps_post_round_evaluation() {
+    let mut config: GoldConfig =
+        serde_json::from_str(r#"{"enabled":true,"evaluation_prompt":"Check progress"}"#).unwrap();
+    assert!(config.allows_post_round_evaluation());
+
+    config.auto_continue_enabled = true;
+    assert!(!config.allows_post_round_evaluation());
 }
 
 #[test]

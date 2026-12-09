@@ -391,6 +391,7 @@ async fn agent_loop_explicit_gold_requires_managed_account_admission() {
             gold_config: Some(GoldConfig {
                 enabled: true,
                 auto_continue_enabled: true,
+                post_round_evaluation_enabled: true,
                 goal: Some("synthetic goal".into()),
                 model_name: Some("explicit-gold".into()),
                 ..Default::default()
@@ -637,6 +638,7 @@ async fn agent_loop_gold_checkpoints_keep_provider_and_model_paired() {
             gold_config: Some(GoldConfig {
                 enabled: true,
                 auto_continue_enabled: true,
+                post_round_evaluation_enabled: true,
                 goal: Some("synthetic goal".into()),
                 model_name: explicit_gold.then(|| "explicit-gold".into()),
                 ..Default::default()

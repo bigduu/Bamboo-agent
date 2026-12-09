@@ -136,6 +136,9 @@ pub struct GoldConfig {
     /// automation behaviors.
     #[serde(default)]
     pub auto_continue_enabled: bool,
+    /// Opt into Gold observations after work rounds in a Goal session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub post_round_evaluation_enabled: bool,
     /// Optional dedicated model for Gold evaluation. Falls back to fast model,
     /// then the main chat model when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -174,6 +177,7 @@ impl Default for GoldConfig {
             enabled: false,
             auto_answer_enabled: false,
             auto_continue_enabled: false,
+            post_round_evaluation_enabled: false,
             model_name: None,
             goal: None,
             evaluation_prompt: None,
@@ -185,6 +189,16 @@ impl Default for GoldConfig {
 }
 
 impl GoldConfig {
+    pub(crate) fn allows_post_round_evaluation(&self) -> bool {
+        let explicit_goal = self
+            .goal
+            .as_deref()
+            .is_some_and(|goal| !goal.trim().is_empty());
+        // Autonomous Goals may also store their objective in evaluation_prompt.
+        let autonomous_goal = self.auto_continue_enabled && self.effective_goal().is_some();
+        self.enabled && (self.post_round_evaluation_enabled || !(explicit_goal || autonomous_goal))
+    }
+
     /// The session goal text, falling back to the legacy `evaluation_prompt`
     /// for sessions created before the dedicated `goal` field existed.
     ///
@@ -1405,8 +1419,7 @@ impl AgentLoopConfig {
     /// This requires Gold to be enabled, a goal to be set, AND auto-continue to
     /// be on. Only then is the `update_goal` self-report tool surfaced to the
     /// model and the terminal double-check allowed to veto a premature stop.
-    /// When Gold is enabled without auto-continue, the evaluator stays purely
-    /// observational (legacy behavior).
+    /// Gold observation is controlled independently of terminal continuation.
     pub fn goal_loop_active(&self) -> bool {
         self.gold_config.as_ref().is_some_and(|cfg| {
             cfg.enabled && cfg.auto_continue_enabled && cfg.effective_goal().is_some()

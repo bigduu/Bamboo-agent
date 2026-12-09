@@ -25,8 +25,10 @@ Counters persist across reloads and are scoped to the goal. A resumed goal respe
 ## Completion and restart
 
 A terminal Gold review confirms achievement before the Goal becomes complete.
-Gold can continue an unfinished Goal across successive work rounds within the
-Run's resource limits. A blocked report goes through Gold review regardless of
+Goal runs check each natural stop candidate once. A continue verdict starts
+another work round within the Run's resource limits. Set
+`gold_config.post_round_evaluation_enabled` to `true` to add observations after
+tool rounds. A blocked report goes through Gold review regardless of
 the number of prior attempts. The terminal gate accepts a blocked verdict when
 it meets the confidence threshold, identifies a required external prerequisite,
 and gives no actionable next step. The saved continuation count records how many
