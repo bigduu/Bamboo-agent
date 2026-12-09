@@ -910,8 +910,19 @@ async fn background_project_scan_isolated_restartable_and_routes_the_original_ca
                 tokio::time::sleep(Duration::from_millis(30)).await;
             }
         })
-        .await
-        .expect("the Host reports the absent declared file");
+        .await;
+        let Ok(blocked) = blocked else {
+            let scan = read_scan!(app, route);
+            let (commit, snapshot) = service.published().unwrap();
+            let card = &snapshot.tickets[&work];
+            let provider_requests = server.received_requests().await.unwrap().len();
+            panic!(
+                "the Host did not report the absent declared file before {WAIT:?}; \
+                 scan={scan}; commit={commit:?}; work={work}; state={:?}; \
+                 active_assignment={:?}; provider_requests={provider_requests}",
+                card.state, card.active_assignment,
+            );
+        };
         assert_eq!(blocked["last_check"]["work_id"], work);
         assert_eq!(
             blocked["last_check"]["blocker"],
@@ -921,6 +932,9 @@ async fn background_project_scan_isolated_restartable_and_routes_the_original_ca
         );
         assert_eq!(blocked["usage"]["model_requests"], 0);
         assert!(server.received_requests().await.unwrap().is_empty());
+        let committed = service.published().unwrap().1;
+        assert_eq!(committed.tickets[&work].state, WorkState::Ready);
+        assert!(committed.tickets[&work].active_assignment.is_none());
         owner_post!(app, &route, &json!({"action":"pause"}), StatusCode::OK);
         std::fs::write(
             std::path::Path::new(&workspace.worktree).join(SOURCE_FILE),
