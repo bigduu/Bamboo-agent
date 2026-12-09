@@ -29,7 +29,7 @@ pub async fn validate_workspace(
     if payload.scope.is_some() {
         let root = confined_folder_root(&app_state.workspace_resolver)?;
         let path = resolve_workspace_folder(Path::new(&payload.path), root.as_deref())?;
-        tokio::fs::read_dir(&path)
+        let _ = tokio::fs::read_dir(&path)
             .await
             .map_err(scoped_folder_error)?;
         let path = bamboo_config::paths::path_to_display_string(&path);
