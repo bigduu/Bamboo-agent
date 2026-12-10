@@ -1391,6 +1391,8 @@ fn start_with_static_dir(data: &Path, port: u16, static_dir: Option<&Path>) -> (
         .current_dir(data)
         .env("HOME", data.join("home"))
         .env("BAMBOO_JIANDU_DATA_DIR", data.join("jiandu"))
+        // Keep tracing field names and values contiguous in the captured log.
+        .env("NO_COLOR", "1")
         .env(
             "RUST_LOG",
             if port == 0 {
