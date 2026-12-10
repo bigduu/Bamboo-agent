@@ -25,6 +25,7 @@ pub(crate) struct ModelInfoCache(Arc<Mutex<Option<CachedModels>>>);
 #[derive(Debug)]
 struct CachedModels {
     route: [u8; 32],
+    completed_at: Instant,
     expires_at: Instant,
     result: std::result::Result<Vec<ProviderModelInfo>, ModelDiscoveryError>,
 }
@@ -50,9 +51,14 @@ impl ModelInfoCache {
             }
         }
         let route = hash.finalize().into();
+        let requested_at = Instant::now();
         let mut cached = self.0.lock().await;
         if let Some(entry) = cached.as_ref() {
-            if entry.route == route && entry.expires_at > Instant::now() {
+            // Share an invalid response with callers already waiting on this
+            // fetch. A later lookup must be able to observe a repaired catalog.
+            let reuse = !matches!(&entry.result, Err(ModelDiscoveryError::InvalidResponse))
+                || requested_at <= entry.completed_at;
+            if reuse && entry.route == route && entry.expires_at > Instant::now() {
                 return entry.result.clone().map_err(Into::into);
             }
         }
@@ -66,9 +72,11 @@ impl ModelInfoCache {
             Err(_) => Err(ModelDiscoveryError::Network),
         };
         let ttl = Duration::from_secs(if result.is_ok() { 300 } else { 30 });
+        let completed_at = Instant::now();
         *cached = Some(CachedModels {
             route,
-            expires_at: Instant::now() + ttl,
+            completed_at,
+            expires_at: completed_at + ttl,
             result: result.clone(),
         });
         result.map_err(Into::into)
@@ -129,27 +137,40 @@ async fn fetch_models(
         }
         bytes.extend_from_slice(&chunk);
     }
-    let json: Value = serde_json::from_slice(&bytes)?;
-    Ok(parse_models(&json, format))
+    let json: Value =
+        serde_json::from_slice(&bytes).map_err(|_| ModelDiscoveryError::InvalidResponse)?;
+    parse_models(&json, format).map_err(Into::into)
 }
 
-fn parse_models(json: &Value, format: ModelListFormat) -> Vec<ProviderModelInfo> {
-    if let Some(data) = json.get("data").and_then(Value::as_array) {
-        extract_models(data, "id", format)
-    } else if let Some(models_arr) = json.get("models").and_then(|m| m.as_array()) {
-        let models = extract_models(models_arr, "name", format);
-        if models.is_empty() {
-            extract_models(models_arr, "id", format)
+fn parse_models(
+    json: &Value,
+    format: ModelListFormat,
+) -> std::result::Result<Vec<ProviderModelInfo>, ModelDiscoveryError> {
+    let (items, models) = if let Some(data) = json.get("data").and_then(Value::as_array) {
+        (data, extract_models(data, "id", format))
+    } else if let Some(items) = json.get("models").and_then(Value::as_array) {
+        let named = extract_models(items, "name", format);
+        let models = if named.is_empty() {
+            extract_models(items, "id", format)
         } else {
-            models
-        }
-    } else if let Some(arr) = json.as_array() {
-        arr.iter()
-            .filter_map(|value| value.as_str().map(ProviderModelInfo::from_id))
-            .collect()
+            named
+        };
+        (items, models)
+    } else if let Some(items) = json.as_array() {
+        let models = items
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+            .map(ProviderModelInfo::from_id)
+            .collect();
+        (items, models)
     } else {
-        vec![]
+        return Err(ModelDiscoveryError::InvalidResponse);
+    };
+    if !items.is_empty() && models.is_empty() {
+        return Err(ModelDiscoveryError::InvalidResponse);
     }
+    Ok(models)
 }
 
 fn extract_models(items: &[Value], key: &str, format: ModelListFormat) -> Vec<ProviderModelInfo> {
@@ -168,6 +189,9 @@ fn extract_models(items: &[Value], key: &str, format: ModelListFormat) -> Vec<Pr
             } else {
                 id
             };
+            if id.trim().is_empty() {
+                return None;
+            }
             let (native_input, native_output) = match format {
                 ModelListFormat::Messages => (None, limit(item, "max_tokens")),
                 ModelListFormat::Gemini => (
@@ -190,15 +214,17 @@ fn extract_models(items: &[Value], key: &str, format: ModelListFormat) -> Vec<Pr
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use wiremock::matchers::{header, method, path};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
     #[test]
     fn model_catalog_keeps_independent_limits_and_unknown_values() {
         let messages = parse_models(
             &json!({"data":[{"id":"messages","max_input_tokens":120_000,"max_tokens":64_000}]}),
             ModelListFormat::Messages,
-        );
+        )
+        .unwrap();
         assert_eq!(messages[0].max_input_tokens, Some(120_000));
         assert_eq!(messages[0].max_output_tokens, Some(64_000));
         assert_eq!(messages[0].max_context_tokens, None);
@@ -207,7 +233,8 @@ mod tests {
             &json!({"models":[{"name":"models/gemini","inputTokenLimit":1_000_000,
                 "outputTokenLimit":65_536}]}),
             ModelListFormat::Gemini,
-        );
+        )
+        .unwrap();
         assert_eq!(gemini[0].id, "gemini");
         assert_eq!(gemini[0].max_input_tokens, Some(1_000_000));
         assert_eq!(gemini[0].max_output_tokens, Some(65_536));
@@ -217,8 +244,91 @@ mod tests {
             &json!({"data":[{"id":"alias","max_input_tokens":null,"max_output_tokens":4294967296_u64,
                 "max_context_tokens":0}]}),
             ModelListFormat::Compatible,
-        );
+        )
+        .unwrap();
         assert_eq!(compatible, vec![ProviderModelInfo::from_id("alias")]);
+    }
+
+    #[test]
+    fn model_catalog_distinguishes_empty_lists_from_invalid_envelopes_and_ids() {
+        for value in [json!({"data":[]}), json!({"models":[]}), json!([])] {
+            assert!(parse_models(&value, ModelListFormat::Compatible)
+                .unwrap()
+                .is_empty());
+        }
+        for value in [
+            json!({"unexpected":[{"id":"model"}]}),
+            json!({"data":{"id":"model"}}),
+            json!({"data":[{"id":42},{"id":""},{"id":" "}]}),
+            json!({"models":[{"name":"models/"}]}),
+            json!([" ", null]),
+        ] {
+            assert_eq!(
+                parse_models(&value, ModelListFormat::Compatible),
+                Err(ModelDiscoveryError::InvalidResponse),
+                "{value}"
+            );
+        }
+        for value in [
+            json!({"data":[{"id":"alias"},{"id":" "}]}),
+            json!({"models":[{"name":"models/alias"}]}),
+            json!({"models":[{"id":"alias"}]}),
+            json!(["alias", null]),
+        ] {
+            assert_eq!(
+                parse_models(&value, ModelListFormat::Compatible).unwrap(),
+                vec![ProviderModelInfo::from_id("alias")],
+                "{value}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn model_catalog_coalesces_invalid_responses_but_refreshes_the_next_lookup() {
+        let server = MockServer::start().await;
+        let requests = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&requests);
+        Mock::given(method("GET"))
+            .and(path("/models"))
+            .respond_with(move |_: &Request| {
+                if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"unknown":[]}))
+                        .set_delay(Duration::from_millis(20))
+                } else {
+                    ResponseTemplate::new(200).set_body_json(json!({"data":[{"id":"recovered"}]}))
+                }
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+        let url = format!("{}/models", server.uri());
+        let client = Client::builder().no_proxy().build().unwrap();
+        let cache = ModelInfoCache::default();
+        let fetch = || {
+            cache.get(
+                &client,
+                &url,
+                HeaderMap::new(),
+                "fixture",
+                ModelListFormat::Compatible,
+            )
+        };
+        let (first, second) = tokio::join!(fetch(), fetch());
+        for result in [first, second] {
+            assert!(matches!(
+                result,
+                Err(LLMError::ModelDiscovery(
+                    ModelDiscoveryError::InvalidResponse
+                ))
+            ));
+        }
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            fetch().await.unwrap(),
+            vec![ProviderModelInfo::from_id("recovered")]
+        );
+        assert_eq!(requests.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test]
