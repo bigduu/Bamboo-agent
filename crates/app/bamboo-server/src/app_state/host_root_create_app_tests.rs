@@ -1038,7 +1038,14 @@ async fn project_manager_creates_one_independent_root_and_input_across_restart()
         .is_none());
     drop(fence);
     let (after_busy, _, _) = Fixture::open(f.home.path()).await;
-    let one = accepted(create(after_busy.clone(), manager_ref.clone(), args.message.clone()).await);
+    let one = accepted(
+        create(
+            after_busy.clone(),
+            manager_ref.clone(),
+            args.message.clone(),
+        )
+        .await,
+    );
     let id = one["target_session_id"].as_str().unwrap();
     assert_eq!(id, reserved);
     let root = after_busy.store.load_session(id).await.unwrap().unwrap();
