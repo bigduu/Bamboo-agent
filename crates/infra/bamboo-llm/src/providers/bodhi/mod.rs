@@ -14,8 +14,9 @@ use serde_json::{json, Value};
 
 use crate::protocol::ToProvider;
 use crate::provider::{
-    LLMError, LLMProvider, LLMRequestOptions, LLMStream, ProviderVisibleToolFootprint,
-    ProviderVisibleToolSegment, ProviderVisibleToolSegmentKind, Result,
+    LLMError, LLMProvider, LLMRequestOptions, LLMStream, ModelDiscoveryError,
+    ProviderVisibleToolFootprint, ProviderVisibleToolSegment, ProviderVisibleToolSegmentKind,
+    Result,
 };
 use crate::providers::common::model_fetcher;
 #[cfg(feature = "litellm-wire-types")]
@@ -297,6 +298,9 @@ impl LLMProvider for BodhiProvider {
         // If the bodhi server doesn't support this endpoint, return empty gracefully.
         match model_fetcher::fetch_model_list(&self.client, &url, headers, "Bodhi").await {
             Ok(models) => Ok(models),
+            Err(error @ LLMError::ModelDiscovery(ModelDiscoveryError::InvalidResponse)) => {
+                Err(error)
+            }
             Err(e) => {
                 tracing::debug!(
                     error_kind = llm_error_kind(&e),
@@ -336,6 +340,9 @@ impl LLMProvider for BodhiProvider {
                 self.request_overrides.as_ref(),
                 |_| generation_endpoints,
             )),
+            Err(error @ LLMError::ModelDiscovery(ModelDiscoveryError::InvalidResponse)) => {
+                Err(error)
+            }
             Err(error) => {
                 tracing::debug!(
                     error_kind = llm_error_kind(&error),
@@ -772,6 +779,40 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn proxy_distinguishes_invalid_catalogs_from_unavailable_legacy_routes() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/proxy/openai/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"unexpected":[]})))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/proxy/gemini/v1/models"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let provider = BodhiProvider::new("fixture")
+            .with_base_url(server.uri())
+            .with_client(Client::builder().no_proxy().build().unwrap());
+        for result in [
+            provider.list_models().await.map(|_| ()),
+            provider.list_model_info().await.map(|_| ()),
+        ] {
+            assert!(matches!(
+                result,
+                Err(LLMError::ModelDiscovery(
+                    ModelDiscoveryError::InvalidResponse
+                ))
+            ));
+        }
+        let legacy = provider.with_target_provider("gemini");
+        assert!(legacy.list_models().await.unwrap().is_empty());
+        assert!(legacy.list_model_info().await.unwrap().is_empty());
     }
 
     #[tokio::test]
