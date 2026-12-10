@@ -231,10 +231,15 @@ impl SessionStoreV2 {
         operation_id: Uuid,
         candidate: &Session,
         replayed: bool,
+        reserve_operation: impl std::future::Future<Output = io::Result<()>> + Send,
     ) -> io::Result<()> {
         let guards = self
             .lock_project_manager_creation(proof, caller, operation_id, candidate, false)
             .await?;
+        // Busy or changed admission must return before persisting a new
+        // operation. Once reserved, an absent Root on replay remains fenced:
+        // publication might have started, or the Root might have been deleted.
+        reserve_operation.await?;
         self.publish_reserved_ordinary_root(candidate, replayed, guards)
             .await
     }

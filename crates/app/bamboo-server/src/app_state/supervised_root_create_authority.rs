@@ -599,6 +599,7 @@ impl CreationAuthority {
         request: &SupervisedRootCreateRequest,
         candidate: &Session,
         replayed: bool,
+        operation: &SessionCreateOperationRecord,
     ) -> std::io::Result<CreationPublication> {
         match self {
             Self::Supervisor {
@@ -652,6 +653,12 @@ impl CreationAuthority {
                         request.operation_id,
                         candidate,
                         replayed,
+                        async {
+                            if !replayed {
+                                creator.operations.save(operation).await?;
+                            }
+                            Ok(())
+                        },
                     )
                     .await?;
                 Ok(CreationPublication {
