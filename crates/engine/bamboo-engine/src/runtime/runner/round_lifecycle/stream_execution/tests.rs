@@ -2472,9 +2472,11 @@ async fn usage_observer_emits_once_per_retry_failure_success_and_cancel() {
     let hooks = Arc::new(hooks);
     let guard = |id: &'static str| super::ModelUsageGuard {
         runner: hooks.clone(),
+        selected_output: None,
         metrics: None,
         metrics_session_id: "usage-session",
-        call_id: id,
+        call_id: uuid::Uuid::new_v4(),
+        receipt: None,
         session_birth: Utc::now(),
         root_session_id: Some("usage-session".into()),
         snapshot: Some(ModelCallUsage {
@@ -2492,29 +2494,42 @@ async fn usage_observer_emits_once_per_retry_failure_success_and_cancel() {
         }),
     };
     let mut failed = guard("attempt-1");
-    failed.finish(
-        ModelCallStatus::Error,
-        Some(ProviderUsageSnapshot {
-            output_tokens: Some(7),
-            ..Default::default()
-        }),
-    );
-    failed.finish(
-        ModelCallStatus::Success,
-        Some(ProviderUsageSnapshot {
-            output_tokens: Some(999),
-            ..Default::default()
-        }),
-    );
+    let completion = bamboo_llm::provider::CompletionDiagnostics::default();
+    failed
+        .finish(
+            ModelCallStatus::Error,
+            Some(ProviderUsageSnapshot {
+                output_tokens: Some(7),
+                ..Default::default()
+            }),
+            &completion,
+        )
+        .await
+        .unwrap();
+    failed
+        .finish(
+            ModelCallStatus::Success,
+            Some(ProviderUsageSnapshot {
+                output_tokens: Some(999),
+                ..Default::default()
+            }),
+            &completion,
+        )
+        .await
+        .unwrap();
     drop(failed);
     let mut retry = guard("attempt-2");
-    retry.finish(
-        ModelCallStatus::Success,
-        Some(ProviderUsageSnapshot {
-            output_tokens: Some(3),
-            ..Default::default()
-        }),
-    );
+    retry
+        .finish(
+            ModelCallStatus::Success,
+            Some(ProviderUsageSnapshot {
+                output_tokens: Some(3),
+                ..Default::default()
+            }),
+            &completion,
+        )
+        .await
+        .unwrap();
     drop(retry);
     drop(guard("cancelled"));
 
@@ -2558,6 +2573,7 @@ async fn execute_llm_stream_emits_final_budget_event_with_provider_usage() {
         budget_limit: 399_872,
         truncation_occurred: false,
         segments_removed: 0,
+        context_pressure: None,
         prompt_cached_tool_outputs: 0,
         prompt_cached_tool_tokens_saved: 0,
         thinking_tokens: 0,
@@ -6080,7 +6096,8 @@ fn on_demand_memory_guidance_follows_round_exposure_without_replaying() {
     let _env_lock = isolate_prompt_safe_env_cache();
     let mut session = Session::new("memory-guidance", "test-model");
     session.add_message(Message::user("Verify the earlier decision."));
-    let config = test_config("system");
+    let mut config = test_config("system");
+    config.provider_type = Some("openai".into());
     let prepared = browser_history_prepared(&session);
     let eligible = [bamboo_tools::tools::memory::SessionMemoryTool::new().to_schema()];
     let wire = [bamboo_domain::discovery_control_fallback_schema()];

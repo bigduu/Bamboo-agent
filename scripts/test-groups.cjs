@@ -242,7 +242,8 @@ async function processRun(command, args, { cwd, env = process.env, timeoutMs, lo
     };
     const interrupt = () => { interrupted = true; kill(); };
     process.once('SIGINT', interrupt); process.once('SIGTERM', interrupt);
-    const timer = setTimeout(() => { timedOut = true; kill(); }, Math.max(1, timeoutMs));
+    const timer = timeoutMs === undefined ? null
+      : setTimeout(() => { timedOut = true; kill(); }, Math.max(1, timeoutMs));
     for (const [stream, fd] of [['stdout', stdoutFd], ['stderr', stderrFd]]) child[stream].setEncoding('utf8').on('data', data => {
       fs.writeSync(fd, data); bytes += Buffer.byteLength(data);
       if (bytes <= 128 * 1024 * 1024) output[stream] += data;

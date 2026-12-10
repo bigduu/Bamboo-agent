@@ -4,6 +4,7 @@ use bamboo_domain::{Message, ProjectId, TaskPriority};
 use bamboo_tickets::{Snapshot, Ticket, TicketKind, WorkState};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const INPUT_TOKENS: u32 = 4096;
 pub const OUTPUT_TOKENS: u32 = 256;
@@ -15,6 +16,10 @@ pub enum Blocker {
     Dependencies,
     ToolContract,
     WorkspaceUnavailable,
+    WorktreeChoiceRequired,
+    WorktreeBusy,
+    SectionChoiceRequired,
+    DispatchUnavailable { reason: String },
     RequiredFileUnavailable { path: String },
 }
 
@@ -57,6 +62,59 @@ pub fn blocker(snapshot: &Snapshot, ticket: &Ticket) -> Option<Blocker> {
 
 pub fn eligible(snapshot: &Snapshot, project: &ProjectId, ticket: &Ticket) -> bool {
     ready_card(snapshot, project, ticket) && blocker(snapshot, ticket).is_none()
+}
+
+/// Cheap scheduling observation. The Host still verifies the current Project,
+/// filesystem inputs, exact revision and dispatch capacity at admission.
+#[derive(Default)]
+pub struct ScanReadiness {
+    occupied_slots: usize,
+    candidates: BTreeMap<ProjectId, BTreeMap<String, u64>>,
+}
+
+impl ScanReadiness {
+    pub fn observe(snapshot: &Snapshot, projects: &BTreeSet<ProjectId>) -> Self {
+        let mut observed = Self {
+            occupied_slots: snapshot.occupied_dispatch_slots(),
+            ..Self::default()
+        };
+        for (id, project) in &snapshot.project.links {
+            if !projects.contains(project) {
+                continue;
+            }
+            if let Some(work) = snapshot
+                .tickets
+                .get(id)
+                .filter(|work| eligible(snapshot, project, work))
+            {
+                observed
+                    .candidates
+                    .entry(project.clone())
+                    .or_default()
+                    .insert(id.clone(), work.record_revision);
+            }
+        }
+        observed
+    }
+
+    pub fn should_rescan(
+        &self,
+        previous: &Self,
+        project: &ProjectId,
+        start_committed: bool,
+    ) -> bool {
+        self.candidates.get(project).is_some_and(|ready| {
+            start_committed
+                || self.occupied_slots < previous.occupied_slots
+                || ready.iter().any(|(id, revision)| {
+                    previous
+                        .candidates
+                        .get(project)
+                        .and_then(|cards| cards.get(id))
+                        != Some(revision)
+                })
+        })
+    }
 }
 
 pub fn order(ticket: &Ticket) -> (u8, u64, &str) {

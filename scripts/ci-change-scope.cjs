@@ -4,6 +4,18 @@
 const assert = require("node:assert/strict");
 const { execFileSync } = require("node:child_process");
 
+const dependencyGraphPaths = [
+  ":(glob)**/Cargo.toml",
+  ":(glob)**/Cargo.lock",
+  ":(glob)**/.cargo/config",
+  ":(glob)**/.cargo/config.toml",
+  ":(glob)**/rust-toolchain",
+  ":(glob)**/rust-toolchain.toml",
+  ".github/workflows/ci.yml",
+  "scripts/ci-change-scope.cjs",
+  "scripts/check-msrv.py",
+];
+
 const targetedPaths = {
   "jiandu-registry": [
     "Cargo.lock",
@@ -87,10 +99,12 @@ function targetedChecks(base, merge) {
   return { targetedTests: selected, observerE2E: selected.includes("observer-lint") };
 }
 
-function printTargetedChecks(base, merge) {
+function printSelectedChecks(base, merge) {
   const scope = targetedChecks(base, merge);
+  const cargoPreflight = base === undefined || changedPaths(base, merge, dependencyGraphPaths).length > 0;
   console.log("targeted_tests=" + JSON.stringify(scope.targetedTests));
   console.log("observer_e2e=" + scope.observerE2E);
+  console.log("cargo_preflight=" + cargoPreflight);
 }
 
 module.exports = { documentationOnly, classify };
@@ -98,12 +112,12 @@ if (require.main === module) {
   try {
     const [base, merge, output] = process.argv.slice(2);
     if (base === "--manual") {
-      printTargetedChecks();
+      printSelectedChecks();
     } else {
       const docsOnly = classify(base, merge);
       if (output === "--github-output") {
         console.log("docs_only=" + docsOnly);
-        printTargetedChecks(base, merge);
+        printSelectedChecks(base, merge);
       } else {
         console.log(docsOnly);
       }

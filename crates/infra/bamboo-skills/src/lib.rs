@@ -299,6 +299,18 @@ impl SkillManager {
         Self::with_config_and_reuse_drafts(config, ReuseDraftConfig::default())
     }
 
+    /// Opt into a single trusted local Library for linked instruction Skills.
+    /// The caller is the Host owner; this is not a project-level preference.
+    pub fn with_linked_library_root(
+        config: SkillStoreConfig,
+        root: &Path,
+    ) -> std::io::Result<Self> {
+        let store = SkillStore::with_linked_library_root(config.clone(), root)?;
+        let mut manager = Self::with_config(config);
+        manager.store = Arc::new(store);
+        Ok(manager)
+    }
+
     #[cfg(feature = "test-utils")]
     pub fn with_snapshot_budget_for_test(config: SkillStoreConfig, bytes: usize) -> Self {
         let mut manager = Self::with_config(config);

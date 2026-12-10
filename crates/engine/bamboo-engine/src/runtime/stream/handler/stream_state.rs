@@ -214,30 +214,17 @@ impl StreamAccumulationState {
         cache_read_input_tokens: Option<u64>,
         cache_write_input_tokens: Option<u64>,
     ) {
-        {
-            let snapshot = self.provider_usage.get_or_insert_default();
-            if let Some(input_tokens) = input_tokens {
-                snapshot.input_tokens = Some(input_tokens);
-            }
-            if let Some(output_tokens) = output_tokens {
-                snapshot.output_tokens = Some(output_tokens);
-            }
-            if let Some(total_tokens) = total_tokens {
-                snapshot.total_tokens = Some(total_tokens);
-            }
-            if let Some(reasoning_tokens) = reasoning_tokens {
-                snapshot.reasoning_tokens = Some(reasoning_tokens);
-            }
-            if let Some(cache_creation_input_tokens) = cache_creation_input_tokens {
-                snapshot.cache_creation_input_tokens = Some(cache_creation_input_tokens);
-            }
-            if let Some(cache_read_input_tokens) = cache_read_input_tokens {
-                snapshot.cache_read_input_tokens = Some(cache_read_input_tokens);
-            }
-            if let Some(cache_write_input_tokens) = cache_write_input_tokens {
-                snapshot.cache_write_input_tokens = Some(cache_write_input_tokens);
-            }
-        }
+        self.provider_usage
+            .get_or_insert_default()
+            .merge_reported(ProviderUsageSnapshot {
+                input_tokens,
+                output_tokens,
+                total_tokens,
+                reasoning_tokens,
+                cache_creation_input_tokens,
+                cache_read_input_tokens,
+                cache_write_input_tokens,
+            });
 
         if let Some(output_tokens) = output_tokens {
             self.output_tokens = output_tokens;

@@ -3118,6 +3118,130 @@ async fn cancelled_published_placeholder_is_adopted_and_abandoned_by_raii() {
 }
 
 #[tokio::test]
+async fn reserved_child_followup_replaces_the_previous_terminal_wait_status() {
+    use crate::session_activation::{SessionActivationReserveOutcome, SessionActivationSpawner};
+    use bamboo_domain::{
+        SessionMessageBody, SessionMessageContent, SessionMessageKind, SessionMessageSource,
+    };
+
+    let harness = build_terminal_delivery_harness(Arc::new(CompletedProvider), None, None).await;
+    let mut child = harness
+        .storage
+        .load_session(&harness.child_session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    child.add_message(Message::assistant("first result", None));
+    child.set_last_run_status("completed");
+    harness.storage.save_session(&child).await.unwrap();
+    let parent = harness
+        .storage
+        .load_session(&harness.parent_session_id)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert!(matches!(
+        harness
+            .coordinator
+            .reserve_activation(&child.id, 0)
+            .await
+            .unwrap(),
+        SessionActivationReserveOutcome::NoWork,
+    ));
+    assert_eq!(
+        harness
+            .storage
+            .list_child_run_statuses_for_ids(&parent.id, std::slice::from_ref(&child.id))
+            .await
+            .unwrap(),
+        vec![(child.id.clone(), Some("completed".into()))],
+    );
+
+    let followup = SessionMessageEnvelope {
+        id: SessionMessageId::new(),
+        source: SessionMessageSource::Session {
+            session_id: parent.id.clone(),
+        },
+        target_session_id: child.id.clone(),
+        kind: SessionMessageKind::PeerMessage,
+        body: SessionMessageBody::Content(SessionMessageContent::text("Recheck the first result")),
+        created_at: chrono::Utc::now(),
+        thread_id: None,
+        in_reply_to: None,
+        attempt: None,
+        correlation_id: None,
+    };
+    let (admission, _) = harness
+        .messenger
+        .admit_background_child_chat(followup, None)
+        .await
+        .unwrap();
+    // Keep the actual reservation unlaunched while the Parent checks the Child.
+    let reservation = harness
+        .coordinator
+        .reserve_activation(&child.id, admission.delivery.generation)
+        .await
+        .unwrap();
+    assert!(matches!(
+        reservation,
+        SessionActivationReserveOutcome::Reserved(_)
+    ));
+    assert_eq!(
+        harness
+            .storage
+            .list_child_run_statuses_for_ids(&parent.id, std::slice::from_ref(&child.id))
+            .await
+            .unwrap(),
+        vec![(child.id.clone(), Some("pending".into()))],
+        "the previous terminal run must no longer satisfy the follow-up wait",
+    );
+    let queued = harness
+        .storage
+        .load_runtime_control_plane(&child.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        queued.child_launch_generation(),
+        child.child_launch_generation() + 1
+    );
+    assert!(
+        queued.recoverable_child_launch_generation().is_none(),
+        "Inbox recovery owns this launch"
+    );
+    let (waiting_parent, count) = harness
+        .storage
+        .register_child_wait_control_plane(
+            &parent,
+            &[(child.id.clone(), Some("wait-for-recheck".into()))],
+            ChildWaitPolicy::All,
+            true,
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+    let wait = waiting_parent
+        .agent_runtime_state
+        .unwrap()
+        .waiting_for_children
+        .unwrap();
+    assert_eq!(wait.child_session_ids, vec![child.id.clone()]);
+    assert_eq!(
+        wait.registered_by_tool_call_id.as_deref(),
+        Some("wait-for-recheck")
+    );
+    assert!(harness
+        .inbox
+        .inspect(&child.id)
+        .await
+        .unwrap()
+        .activation_pending());
+    drop(reservation);
+}
+
+#[tokio::test]
 async fn aborted_reserved_child_setup_waiter_preserves_owned_run_without_successor() {
     let provider_calls = Arc::new(AtomicUsize::new(0));
     let provider_release = Arc::new(Notify::new());

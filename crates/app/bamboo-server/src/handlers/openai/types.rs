@@ -193,6 +193,8 @@ pub(super) struct ResponsesStreamEvent<T> {
     pub(super) content_index: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) delta: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) logprobs: Option<Vec<serde_json::Value>>,
     /// Content part for `response.content_part.added` / `.done`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) part: Option<ResponsesTextContent>,
@@ -223,6 +225,7 @@ impl<T> Default for ResponsesStreamEvent<T> {
             output_index: None,
             content_index: None,
             delta: None,
+            logprobs: None,
             part: None,
             text: None,
             item: None,

@@ -15,6 +15,9 @@ pub fn openai_prefixed_routes(cfg: &mut web::ServiceConfig) {
             .wrap(actix_web::middleware::from_fn(
                 settings::enforce_access_password_middleware,
             ))
+            .wrap(actix_web::middleware::from_fn(
+                openai::selected_responses_access_errors,
+            ))
             .route(
                 "/chat/completions",
                 web::post().to(openai::chat_completions),
@@ -32,6 +35,9 @@ pub fn anthropic_routes(cfg: &mut web::ServiceConfig) {
             .wrap(actix_web::middleware::from_fn(
                 settings::enforce_access_password_middleware,
             ))
+            .wrap(actix_web::middleware::from_fn(
+                anthropic::selected_access_errors,
+            ))
             .route("/messages", web::post().to(anthropic::messages))
             .route("/complete", web::post().to(anthropic::complete))
             .route("/models", web::get().to(anthropic::get_models)),
@@ -45,6 +51,9 @@ pub fn gemini_routes(cfg: &mut web::ServiceConfig) {
             .wrap(actix_web::middleware::from_fn(forward_headers::forward))
             .wrap(actix_web::middleware::from_fn(
                 settings::enforce_access_password_middleware,
+            ))
+            .wrap(actix_web::middleware::from_fn(
+                gemini::selected_access_errors,
             ))
             .route("/models", web::get().to(gemini::list_models))
             .route(

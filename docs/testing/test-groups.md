@@ -11,6 +11,31 @@ existing `scripts/actor-windows-native.ps1`. That script keeps its own exact
 41-case Windows acceptance contract; a generic platform group does not replace it.
 No nextest installation or paid service is required.
 
+## Full default suite
+
+Run `node scripts/test-full.cjs` from the repository root to execute the default
+Cargo test selection with bounded parallelism. The command builds the tests
+once. Fixtures with tight startup, interrupted-write or free-space
+requirements run first in isolation. A serial queue runs the remaining Agent
+targets and the Server integration targets that start their own subprocess
+fixtures. The other Server integration targets run in a separate serial queue
+after the Agent library's external command probes finish. The Server skills
+proofs stay together so their shared test lock still limits their I/O. A combined
+catalog checks the Server library partitions against the unfiltered binary. The
+concurrent stage uses up
+to three test processes by default. Set `BAMBOO_FULL_TEST_PROCESSES` to select
+a different process count.
+
+Each libtest invocation inherits the caller's environment and keeps the default
+ignored-test behavior. Cargo runs the default doctests after the test binaries
+finish. A new evidence directory holds per-process logs and a completion
+summary. Pass a path as the first argument to choose that directory. The full
+runner puts Ticket fixtures in the test temp directory. Cargo runs retain their
+usual Ticket fixture log location. Use the same short `TMPDIR` path for both
+runs when comparing timings.
+
+The group commands below retain separate evidence for focused runs.
+
 ## Inputs and compile boundaries
 
 Choose one explicit build profile per evidence directory. Compile once for that
@@ -21,7 +46,7 @@ Do not copy `target` or race another writer of that target.
 
 | Profile | Existing input preserved | Limits |
 | --- | --- | --- |
-| `default` | `cargo test --locked --no-run`, default-members and default features | Does not produce doctest artifacts or enable server `env_cache_isolation` |
+| `default` | `cargo test --locked --no-run`, default-members and default features | Includes Server `env_cache_isolation`. Doctest artifacts require a separate invocation. |
 | `all-features` | `cargo test --locked --all-features --lib --tests --no-run` | Separate E2E feature selection, includes required `test-utils` targets |
 | `storage-standalone` | `cargo test --locked -p bamboo-storage --lib --no-run` | Retains standalone features; server-unified `storage/test-utils` is different evidence |
 | `macos-server-dev` | `cargo test --locked --profile dev -p bamboo-server --all-features --lib --no-run` | macOS only; rejects `__eh_frame section too large` in compilation diagnostics |

@@ -96,6 +96,20 @@ impl Default for SourceLimits {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum SourceBudgetExhausted {
+    #[error("source temporary handle budget exhausted")]
+    TemporaryHandles,
+    #[error("source retained root/index budget exhausted")]
+    RetainedRootsOrIndex,
+}
+
+impl SourceBudgetExhausted {
+    pub(crate) fn from_io(error: &io::Error) -> Option<Self> {
+        error.get_ref()?.downcast_ref::<Self>().copied()
+    }
+}
+
 #[derive(Debug, Default)]
 struct PoolState {
     retained: usize,
@@ -157,7 +171,7 @@ impl SourcePool {
     fn temporary(&self) -> io::Result<Lease> {
         let mut state = self.state.lock().expect("source budget");
         if state.temporary >= self.limits.temporary {
-            return Err(io::Error::other("source temporary handle budget exhausted"));
+            return Err(io::Error::other(SourceBudgetExhausted::TemporaryHandles));
         }
         state.temporary += 1;
         Ok(Lease {
@@ -206,6 +220,13 @@ impl SourcePool {
             let _locator_scratch = self.temporary()?;
             std::fs::canonicalize(path)?
         };
+        self.admit_absolute_nofollow(&absolute)
+    }
+
+    fn admit_absolute_nofollow(&self, absolute: &Path) -> io::Result<Arc<SourceRoot>> {
+        if !absolute.is_absolute() {
+            return Err(io::Error::other("source root must be absolute"));
+        }
         let mut anchor = PathBuf::new();
         let mut names = Vec::new();
         for component in absolute.components() {
@@ -235,7 +256,7 @@ impl SourcePool {
         }
         if state.retained >= self.limits.roots || state.roots.len() >= self.limits.index {
             return Err(io::Error::other(
-                "source retained root/index budget exhausted",
+                SourceBudgetExhausted::RetainedRootsOrIndex,
             ));
         }
         state.next_anchor = state
@@ -409,7 +430,15 @@ impl SourcePool {
     }
 
     fn inputs(&self, source: &Path, bundle: &Path, limit: usize) -> io::Result<RawInputs> {
-        let root = self.admit(source)?;
+        self.inputs_for_root(self.admit(source)?, bundle, limit)
+    }
+
+    fn inputs_for_root(
+        &self,
+        root: Arc<SourceRoot>,
+        bundle: &Path,
+        limit: usize,
+    ) -> io::Result<RawInputs> {
         let opened = self.walk(&root.dir, bundle)?;
         let dir = opened.as_ref().map(|value| &value.dir).unwrap_or(&root.dir);
         let bundle_identity = physical(&dir.dir_metadata()?)?;
@@ -448,7 +477,98 @@ impl SourcePool {
         mode: Option<String>,
         limit: usize,
     ) -> io::Result<CapturedSkill> {
-        let mut inputs = self.inputs(source, bundle, limit)?;
+        let inputs = self.inputs(source, bundle, limit)?;
+        Self::capture_inputs(inputs, source, bundle, scope, mode, None)
+    }
+
+    pub(crate) fn approve_linked_library(&self, path: &Path) -> io::Result<LinkedLibraryRoot> {
+        if !cfg!(unix) || !path.is_absolute() {
+            return Err(io::Error::other(
+                "linked Skills require a local absolute directory on Unix",
+            ));
+        }
+        let path = std::fs::canonicalize(path)?;
+        if path.parent().is_none() {
+            return Err(io::Error::other(
+                "linked Skills require a dedicated Library directory",
+            ));
+        }
+        let root = self.admit_absolute_nofollow(&path)?;
+        Ok(LinkedLibraryRoot { path, root })
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn capture_linked(
+        &self,
+        source: &Path,
+        bundle: &Path,
+        approved_root: &LinkedLibraryRoot,
+        limit: usize,
+    ) -> io::Result<CapturedSkill> {
+        let mut components = bundle.components();
+        if !matches!(components.next(), Some(Component::Normal(name)) if bundle.as_os_str() == name)
+            || components.next().is_some()
+        {
+            return Err(io::Error::other("linked Skill must be a direct child"));
+        }
+        let target = approved_root.current(self)?;
+        let installation = self.admit(source)?;
+        let expected = approved_root.path.join(bundle);
+        let link = LinkedBundle {
+            link_identity: self.check_link(&installation.dir, bundle, &expected)?,
+            installation,
+            approved_root: approved_root.path.clone(),
+        };
+        let inputs = self.inputs_for_root(target, bundle, limit)?;
+        let capture = Self::capture_inputs(
+            inputs,
+            source,
+            bundle,
+            SkillDirectorySource::Global,
+            None,
+            Some(link),
+        )?;
+        if capture.metadata.kind != WorkflowKind::Instruction {
+            return Err(io::Error::other(
+                "linked Skill must be an instruction bundle",
+            ));
+        }
+        capture.binding.current_root(self)?;
+        Ok(capture)
+    }
+
+    #[cfg(unix)]
+    fn check_link(
+        &self,
+        source: &SourceDir,
+        name: &Path,
+        expected: &Path,
+    ) -> io::Result<PhysicalIdentity> {
+        let _scratch = self.temporary()?;
+        let before = source.symlink_metadata(name)?;
+        if !before.file_type().is_symlink() || source.read_link_contents(name)? != expected {
+            return Err(io::Error::other(
+                "Skill link is outside its approved Library root",
+            ));
+        }
+        let identity = physical(&before)?;
+        let after = source.symlink_metadata(name)?;
+        if !after.file_type().is_symlink() || physical(&after)? != identity {
+            return Err(io::Error::other(
+                "Skill link changed while reading its target",
+            ));
+        }
+        Ok(identity)
+    }
+
+    fn capture_inputs(
+        mut inputs: RawInputs,
+        source: &Path,
+        bundle: &Path,
+        scope: SkillDirectorySource,
+        mode: Option<String>,
+        link: Option<LinkedBundle>,
+    ) -> io::Result<CapturedSkill> {
         let metadata =
             bundle_metadata_from_bytes(inputs.policies[0].bytes(), inputs.policies[1].bytes())
                 .map_err(io::Error::other)?;
@@ -487,6 +607,7 @@ impl SourcePool {
                 scope,
                 mode,
                 signature,
+                link,
             },
         })
     }
@@ -495,6 +616,13 @@ impl SourcePool {
     pub(crate) fn counts(&self) -> (usize, usize, usize) {
         let state = self.state.lock().unwrap();
         (state.retained, state.temporary, state.roots.len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn occupy_temporary_handles(&self) -> impl Send + 'static {
+        (0..self.limits.temporary)
+            .map(|_| self.temporary().unwrap())
+            .collect::<Vec<_>>()
     }
 
     #[cfg(all(windows, test))]
@@ -576,6 +704,54 @@ impl RawInputs {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct LinkedLibraryRoot {
+    path: PathBuf,
+    root: Arc<SourceRoot>,
+}
+
+impl LinkedLibraryRoot {
+    pub(crate) fn is_current(&self, pool: &SourcePool) -> bool {
+        self.current(pool).is_ok()
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn current(&self, pool: &SourcePool) -> io::Result<Arc<SourceRoot>> {
+        let active = pool.admit_absolute_nofollow(&self.path)?;
+        if active.identity != self.root.identity {
+            return Err(io::Error::other(
+                "approved Skill Library directory was replaced",
+            ));
+        }
+        Ok(active)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LinkedBundle {
+    #[cfg(unix)]
+    installation: Arc<SourceRoot>,
+    #[cfg(unix)]
+    approved_root: PathBuf,
+    #[cfg(unix)]
+    link_identity: PhysicalIdentity,
+}
+
+impl PartialEq for LinkedBundle {
+    fn eq(&self, other: &Self) -> bool {
+        #[cfg(unix)]
+        return self.installation.identity == other.installation.identity
+            && self.approved_root == other.approved_root
+            && self.link_identity == other.link_identity;
+        #[cfg(not(unix))]
+        false
+    }
+}
+impl Eq for LinkedBundle {}
+
 #[derive(Debug, Clone)]
 pub(crate) struct SourceBinding {
     root: Arc<SourceRoot>,
@@ -584,6 +760,7 @@ pub(crate) struct SourceBinding {
     scope: SkillDirectorySource,
     mode: Option<String>,
     signature: InputSignature,
+    link: Option<LinkedBundle>,
 }
 
 impl PartialEq for SourceBinding {
@@ -593,11 +770,115 @@ impl PartialEq for SourceBinding {
             && self.bundle == other.bundle
             && self.scope == other.scope
             && self.mode == other.mode
+            && self.link == other.link
     }
 }
 impl Eq for SourceBinding {}
 
 impl SourceBinding {
+    pub(crate) fn is_linked(&self) -> bool {
+        self.link.is_some()
+    }
+
+    fn current_root(&self, pool: &SourcePool) -> io::Result<Arc<SourceRoot>> {
+        #[cfg(unix)]
+        if let Some(link) = &self.link {
+            let installation = pool.admit(&self.source)?;
+            if installation.identity != link.installation.identity
+                || pool.check_link(
+                    &installation.dir,
+                    &self.bundle,
+                    &link.approved_root.join(&self.bundle),
+                )? != link.link_identity
+            {
+                return Err(io::Error::other("installed Skill link changed"));
+            }
+            let current = pool.admit_absolute_nofollow(&link.approved_root)?;
+            if current.identity != self.root.identity {
+                return Err(io::Error::other("approved Skill root changed"));
+            }
+            return Ok(current);
+        }
+        pool.admit(&self.source)
+    }
+
+    // Recheck alias and identity after any I/O; stale resolution never
+    // authorizes the returned result or a subsequent resource read.
+    fn check_link_still_current(&self, pool: &SourcePool) -> io::Result<()> {
+        if self.is_linked() {
+            self.current_root(pool)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn linked_resources(
+        &self,
+        pool: &SourcePool,
+        max_entries: usize,
+        max_path_bytes: usize,
+        max_file_bytes: usize,
+        max_bytes: usize,
+    ) -> io::Result<HashMap<String, Arc<Vec<u8>>>> {
+        let root = self.current_root(pool)?;
+        let bundle = pool.open_directory(&root.dir, &self.bundle)?;
+        if physical(&bundle.dir.dir_metadata()?)? != self.signature.bundle {
+            return Err(io::Error::other("linked Skill bundle changed"));
+        }
+
+        let mut bytes = 0usize;
+        let mut visited = 0usize;
+        let mut pending = vec![PathBuf::new()];
+        let mut resources = HashMap::new();
+        while let Some(relative) = pending.pop() {
+            let opened = pool.walk(&bundle.dir, &relative)?;
+            let dir = opened
+                .as_ref()
+                .map(|entry| &entry.dir)
+                .unwrap_or(&bundle.dir);
+            let _entries = pool.temporary()?;
+            for entry in dir.entries()? {
+                let entry = entry?;
+                visited += 1;
+                if visited > max_entries.saturating_mul(4).saturating_add(1) {
+                    return Err(io::Error::other("linked Skill traversal exceeds limit"));
+                }
+                let path = relative.join(entry.file_name());
+                if path == Path::new("SKILL.md") {
+                    continue;
+                }
+                let file_type = entry.file_type()?;
+                if file_type.is_symlink() || (!file_type.is_dir() && !file_type.is_file()) {
+                    continue;
+                }
+                let locator = path
+                    .to_str()
+                    .filter(|value| value.len() <= max_path_bytes)
+                    .ok_or_else(|| io::Error::other("linked Skill resource path exceeds limits"))?;
+                if file_type.is_dir() {
+                    pending.push(path);
+                    continue;
+                }
+                if resources.len() >= max_entries {
+                    return Err(io::Error::other(
+                        "linked Skill resource count exceeds limit",
+                    ));
+                }
+                let limit = max_file_bytes.min(max_bytes.saturating_sub(bytes));
+                let value = pool.observe(&bundle.dir, &path, limit)?;
+                let ObservedFile::Present(_, value) = value else {
+                    return Err(io::Error::other(
+                        "linked Skill resource disappeared during capture",
+                    ));
+                };
+                bytes = bytes.saturating_add(value.len());
+                resources.insert(locator.to_owned(), value);
+            }
+        }
+        self.check_link_still_current(pool)?;
+        Ok(resources)
+    }
+
     pub(crate) fn candidate_key(&self) -> CandidateKey {
         CandidateKey::new(
             self.source.join(&self.bundle).join("SKILL.md"),
@@ -628,6 +909,12 @@ impl SourceBinding {
         }
         let mut hash = Sha256::new();
         hash.update(b"bamboo-skill-source-v1");
+        #[cfg(unix)]
+        if let Some(link) = &self.link {
+            hash.update(b"linked-install-v1");
+            physical(&mut hash, link.installation.identity);
+            physical(&mut hash, link.link_identity);
+        }
         physical(&mut hash, self.signature.source);
         hash.update(self.signature.anchor.to_le_bytes());
         physical(&mut hash, self.signature.bundle);
@@ -671,7 +958,7 @@ impl SourceBinding {
     ) -> io::Result<()> {
         // Reopen the trusted locator to catch source-root replacement, then walk
         // through that capability. Parsing is never repeated during validation.
-        let mut current = pool.inputs(&self.source, &self.bundle, limit)?;
+        let mut current = pool.inputs_for_root(self.current_root(pool)?, &self.bundle, limit)?;
         if let Some(error) = current.openai_error.take() {
             return Err(error);
         }
@@ -690,7 +977,7 @@ impl SourceBinding {
                 ));
             }
         }
-        Ok(())
+        self.check_link_still_current(pool)
     }
 
     pub(crate) fn validate_charged(
@@ -700,7 +987,7 @@ impl SourceBinding {
         limit: usize,
         budget: &SelectedBudget,
     ) -> io::Result<()> {
-        let root = pool.admit(&self.source)?;
+        let root = self.current_root(pool)?;
         let opened = pool.walk(&root.dir, &self.bundle)?;
         let dir = opened.as_ref().map(|value| &value.dir).unwrap_or(&root.dir);
         let signature = InputSignature {
@@ -727,7 +1014,7 @@ impl SourceBinding {
                 ));
             }
         }
-        Ok(())
+        self.check_link_still_current(pool)
     }
 
     pub(crate) fn selected(
@@ -739,7 +1026,7 @@ impl SourceBinding {
         budget: &SelectedBudget,
         materialize: bool,
     ) -> io::Result<(String, Option<SelectedBuffer>)> {
-        let root = pool.admit(&self.source)?;
+        let root = self.current_root(pool)?;
         let opened = pool.walk(&root.dir, &self.bundle)?;
         let dir = opened.as_ref().map(|value| &value.dir).unwrap_or(&root.dir);
         if root.identity != self.root.identity
@@ -790,6 +1077,7 @@ impl SourceBinding {
             hash.update(identity.1.to_le_bytes());
             hash.update(digest);
         }
+        self.check_link_still_current(pool)?;
         Ok((hex::encode(hash.finalize()), contents))
     }
 

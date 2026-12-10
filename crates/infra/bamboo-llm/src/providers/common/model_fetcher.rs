@@ -8,7 +8,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
-use crate::provider::{LLMError, ProviderModelInfo, Result};
+use crate::provider::{LLMError, ModelDiscoveryError, ProviderModelInfo, Result};
 
 const MAX_MODEL_CATALOG_BYTES: usize = 4 * 1024 * 1024;
 
@@ -26,7 +26,7 @@ pub(crate) struct ModelInfoCache(Arc<Mutex<Option<CachedModels>>>);
 struct CachedModels {
     route: [u8; 32],
     expires_at: Instant,
-    models: Option<Vec<ProviderModelInfo>>,
+    result: std::result::Result<Vec<ProviderModelInfo>, ModelDiscoveryError>,
 }
 
 impl ModelInfoCache {
@@ -53,28 +53,25 @@ impl ModelInfoCache {
         let mut cached = self.0.lock().await;
         if let Some(entry) = cached.as_ref() {
             if entry.route == route && entry.expires_at > Instant::now() {
-                return entry.models.clone().ok_or_else(|| {
-                    LLMError::Api("Provider model metadata is temporarily unavailable".into())
-                });
+                return entry.result.clone().map_err(Into::into);
             }
         }
-        let result = tokio::time::timeout(
+        let result = match tokio::time::timeout(
             Duration::from_secs(2),
             fetch_models(client, url, headers, provider_name, format),
         )
         .await
-        .unwrap_or_else(|_| {
-            Err(LLMError::Api(
-                "Provider model metadata lookup timed out".into(),
-            ))
-        });
+        {
+            Ok(result) => result.map_err(|error| ModelDiscoveryError::from_provider_error(&error)),
+            Err(_) => Err(ModelDiscoveryError::Network),
+        };
         let ttl = Duration::from_secs(if result.is_ok() { 300 } else { 30 });
         *cached = Some(CachedModels {
             route,
             expires_at: Instant::now() + ttl,
-            models: result.as_ref().ok().cloned(),
+            result: result.clone(),
         });
-        result
+        result.map_err(Into::into)
     }
 }
 
@@ -120,23 +117,18 @@ async fn fetch_models(
     crate::http_client::observe_provider_response(&response);
 
     let status = response.status();
+    if !status.is_success() {
+        return Err(ModelDiscoveryError::from_status(status).into());
+    }
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(LLMError::Http)? {
         if bytes.len().saturating_add(chunk.len()) > MAX_MODEL_CATALOG_BYTES {
-            return Err(LLMError::Api(
-                "Provider model catalog exceeds the response limit".into(),
-            ));
+            return Err(LLMError::Api(format!(
+                "{provider_name} model catalog exceeds the response limit"
+            )));
         }
         bytes.extend_from_slice(&chunk);
     }
-    if !status.is_success() {
-        let text = String::from_utf8_lossy(&bytes);
-        return Err(LLMError::Api(format!(
-            "{} models API error: HTTP {}: {}",
-            provider_name, status, text
-        )));
-    }
-
     let json: Value = serde_json::from_slice(&bytes)?;
     Ok(parse_models(&json, format))
 }

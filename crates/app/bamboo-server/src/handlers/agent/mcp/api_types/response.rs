@@ -50,6 +50,8 @@ pub struct McpServerConfigApi {
     pub allowed_tools: Vec<String>,
     #[serde(default)]
     pub denied_tools: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub task_tools: Vec<String>,
 }
 
 /// API record for an MCP server (matches Bodhi frontend expectations).

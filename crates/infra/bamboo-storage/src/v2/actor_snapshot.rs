@@ -1,12 +1,16 @@
 //! Coherent, bounded, read-only projection of one canonical durable Root tree.
 //! No index lookup, ensure/inspect_actor, journal recovery, or Session loader.
 
-use super::SessionStoreV2;
+use super::{SessionStoreV2, NATIVE_CHILD_PLACEMENT_KEY};
 use async_trait::async_trait;
 use bamboo_domain::{
-    ActorSnapshotError as Error, ActorSnapshotLimits, ActorSnapshotPort, ActorSnapshotPrincipal,
-    PublicActorSubtreeSnapshot, PublicActorSubtreeSnapshotV2,
+    ActorActivationFence, ActorSnapshotError as Error, ActorSnapshotLimits, ActorSnapshotPort,
+    ActorSnapshotPrincipal, ChildActorRuntimeWrite, PublicActorSubtreeSnapshot,
+    PublicActorSubtreeSnapshotV2, Session,
 };
+use chrono::{DateTime, Utc};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 enum Snapshot {
     V1(PublicActorSubtreeSnapshot),
@@ -49,6 +53,24 @@ impl ActorSnapshotPort for SessionStoreV2 {
 }
 
 impl SessionStoreV2 {
+    /// Stamp the placement observation for a native Child that has obtained its
+    /// execution slot. The caller saves it with the same fenced runtime writer.
+    pub fn stamp_native_child_placement(
+        &self,
+        session: &mut Session,
+        owner: &ChildActorRuntimeWrite,
+    ) -> serde_json::Result<()> {
+        let binding = native_child_placement_binding(
+            self.native_child_placement_runtime,
+            owner.created_at,
+            &owner.fence,
+        )?;
+        session
+            .metadata
+            .insert(NATIVE_CHILD_PLACEMENT_KEY.into(), binding);
+        Ok(())
+    }
+
     async fn read_actor_snapshot(
         &self,
         principal: ActorSnapshotPrincipal,
@@ -78,11 +100,12 @@ impl SessionStoreV2 {
             let home = self.bamboo_home_dir.clone();
             let root = root_id.to_owned();
             let subtree = subtree_id.to_owned();
+            let native_runtime = v2.then_some(self.native_child_placement_runtime);
             tokio::task::spawn_blocking(move || {
                 // A cancelled HTTP future cannot release these guards while
                 // spawn_blocking is still reading durable authority.
                 let _guards = (lifecycle, transactions);
-                supported::read_snapshot(&home, &principal, &root, &subtree, limits, v2)
+                supported::read_snapshot(&home, &principal, &root, &subtree, limits, native_runtime)
             })
             .await
             .map_err(|_| Error::StorageUnavailable)?
@@ -93,6 +116,16 @@ impl SessionStoreV2 {
             Err(Error::UnsupportedAuthority)
         }
     }
+}
+
+fn native_child_placement_binding(
+    runtime: Uuid,
+    child_birth: DateTime<Utc>,
+    fence: &ActorActivationFence,
+) -> serde_json::Result<String> {
+    // Keep the runtime identity and private Actor fence out of Session metadata.
+    let encoded = serde_json::to_vec(&(runtime, child_birth, fence))?;
+    Ok(format!("{:x}", Sha256::digest(encoded)))
 }
 
 impl SessionStoreV2 {
@@ -141,21 +174,20 @@ mod supported {
     };
     use super::*;
     use bamboo_domain::{
-        ActorAncestorObservation, ActorDirectoryEntry, ActorLogicalState, ActorPlacementClass,
-        ActorPlacementIntent, ActorSnapshotAuthority, PublicActorActivation, PublicActorRevision,
-        PublicActorSnapshotNode, PublicActorSnapshotNodeV2, PublicLocalTaskObservation,
-        PublicLocalTaskReason, PublicLocalTaskState, RootModeOperationReceipt, Session,
-        SessionAuthorityIdentity, SessionKind, SupervisorManagementState,
+        ActorActivationStatus, ActorAncestorObservation, ActorDirectoryEntry, ActorLogicalState,
+        ActorPlacementClass, ActorPlacementIntent, ActorSnapshotAuthority, PublicActorActivation,
+        PublicActorRevision, PublicActorSnapshotNode, PublicActorSnapshotNodeV2,
+        PublicLocalTaskObservation, PublicLocalTaskReason, PublicLocalTaskState,
+        RootModeOperationReceipt, SessionAuthorityIdentity, SessionKind, SupervisorManagementState,
         ACTOR_DIRECTORY_SCHEMA_VERSION, ACTOR_SNAPSHOT_SCHEMA_VERSION,
         ACTOR_SNAPSHOT_V2_SCHEMA_VERSION,
     };
-    use chrono::{DateTime, Utc};
     use serde::{de::DeserializeOwned, Deserialize};
-    use sha2::{Digest, Sha256};
     use std::collections::{BTreeMap, HashSet};
     use std::ffi::OsStr;
     use std::path::Path;
-    use uuid::Uuid;
+
+    const PRESENTATION_AND_ACTOR_ROW_CAP: usize = 512 * 1024;
 
     pub(super) fn selector(id: &str) -> Result<(), Error> {
         if id.is_empty()
@@ -329,6 +361,12 @@ mod supported {
         reason: Option<String>,
         #[serde(rename = "runtime.local_task.instance")]
         instance: Option<Uuid>,
+        #[serde(
+            rename = "runtime.local_task.native_placement_v1",
+            default,
+            deserialize_with = "deserialize_placement_binding"
+        )]
+        placement_binding: Option<String>,
         #[serde(rename = "runtime.kind")]
         runtime_kind: Option<String>,
         #[serde(rename = "external.agent_id")]
@@ -341,6 +379,15 @@ mod supported {
     struct LocalTaskSidecar {
         #[serde(default)]
         metadata: LocalTaskMetadata,
+    }
+
+    fn deserialize_placement_binding<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // A malformed newer placement record must leave the legacy task observation readable.
+        let raw = <&serde_json::value::RawValue>::deserialize(deserializer)?;
+        Ok(serde_json::from_str(raw.get()).ok())
     }
 
     fn local_task_observation(
@@ -416,6 +463,29 @@ mod supported {
             observed_at: Some(observed_at),
             lease_expires_at: Some(activation.lease_expires_at),
         })
+    }
+
+    fn native_child_placement_is_current(source: &Source, runtime: Uuid) -> bool {
+        let Some(binding) = source
+            .local_task
+            .as_ref()
+            .and_then(|task| task.placement_binding.as_deref())
+        else {
+            return false;
+        };
+        source
+            .row
+            .as_ref()
+            .and_then(|row| row.activation.as_ref())
+            .filter(|activation| activation.status == ActorActivationStatus::Running)
+            .is_some_and(|activation| {
+                native_child_placement_binding(
+                    runtime,
+                    source.session.created_at,
+                    &activation.fence(),
+                )
+                .is_ok_and(|expected| expected == binding)
+            })
     }
 
     fn live_fence_matches(source: &Source, fence: &bamboo_domain::ActorActivationFence) -> bool {
@@ -512,7 +582,7 @@ mod supported {
         }
         if let Some(bytes) = directory.read(
             super::super::session_metadata::FILE_NAME,
-            budget.limits.file_bytes,
+            PRESENTATION_AND_ACTOR_ROW_CAP,
             budget,
         )? {
             let metadata = decode::<super::super::session_metadata::Presentation>(&bytes)?;
@@ -535,7 +605,11 @@ mod supported {
         }
         bamboo_domain::ActorSession::from_session(&session)
             .map_err(|_| Error::InconsistentAuthority)?;
-        let row = directory.read("actor-authority.json", budget.limits.file_bytes, budget)?;
+        let row = directory.read(
+            "actor-authority.json",
+            PRESENTATION_AND_ACTOR_ROW_CAP,
+            budget,
+        )?;
         let marker = directory.read("actor-authority.initialized.json", 4096, budget)?;
         let row = match (row, marker) {
             (None, None) => None, // Historical/cold absence stays unknown: never ensure/create.
@@ -644,8 +718,9 @@ mod supported {
         root: &str,
         subtree: &str,
         limits: ActorSnapshotLimits,
-        v2: bool,
+        native_runtime: Option<Uuid>,
     ) -> Result<Snapshot, Error> {
+        let v2 = native_runtime.is_some();
         let home = Directory::open_absolute(home)?;
         let mut budget = ReadBudget::new(limits);
         // Any pending journal makes a coherent view unavailable. Stop at first
@@ -836,15 +911,24 @@ mod supported {
         // later successful publication restores matching canonical identity.
         let stream_cursor = cursor_for_root(&root_dir, &sources[root].session, &mut budget)?
             .map(|(cursor, _revision)| cursor);
-        if v2 {
+        if let Some(native_runtime) = native_runtime {
             let nodes: Vec<_> = nodes
                 .into_iter()
-                .map(|actor| {
+                .map(|mut actor| {
+                    let source = &sources[&actor.actor_id];
                     let local_task = if historical_observations.contains(&actor.actor_id) {
                         None
                     } else {
-                        local_task_observation(&sources[&actor.actor_id], now)
+                        local_task_observation(source, now)
                     };
+                    if actor.placement_class.is_none()
+                        && local_task
+                            .as_ref()
+                            .is_some_and(|task| task.state == PublicLocalTaskState::Running)
+                        && native_child_placement_is_current(source, native_runtime)
+                    {
+                        actor.placement_class = Some(ActorPlacementClass::Local);
+                    }
                     PublicActorSnapshotNodeV2 { actor, local_task }
                 })
                 .collect();

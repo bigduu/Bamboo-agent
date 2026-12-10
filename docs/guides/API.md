@@ -91,6 +91,17 @@ This bound limits tool conversion work and output reservation after parsing.
 Initial JSON deserialization still relies on the shared **25 MiB** request-body
 limit; the count guard does not bound total request memory.
 
+### Working directory picker
+
+When `GET /sessions` advertises `workspace_folder_picker`, pass
+`"scope": "workspace"` to `POST /workspace/browse-folder` and
+`POST /workspace/validate` to choose an existing directory on the Bamboo Host.
+A browse without a path starts at the configured confinement root when
+confinement is enabled, or at the Host's home directory. The response includes
+the full current path, navigable breadcrumbs, and an optional parent. Scoped
+browsing and validation enforce the same configured root. Validation returns
+the canonical selected path, and directory selection makes no workspace writes.
+
 ### User Worktree Management
 
 All routes below use the existing `/api/v1` access gate. Git is the only
@@ -100,6 +111,7 @@ worktree registry; Core configuration stores directory preferences only.
 | --- | --- |
 | `GET /worktrees/preferences` | Read `default_root` and `project_roots` |
 | `PUT /worktrees/preferences` | Set or clear one directory scope |
+| `POST /worktrees/validate-root` | Check a chosen directory before using it |
 | `GET /projects/{project_id}/worktrees` | Discover repositories within Project source directories and native Git worktrees |
 | `POST /projects/{project_id}/worktrees` | Create a new branch and user worktree |
 
@@ -111,6 +123,12 @@ or Git metadata directory. Broken `.git` markers and unexpected Git discovery
 errors are rejected; they are never treated as proof of an outside directory.
 The existing configuration transaction persists the change before publication;
 other Project overrides and unrelated configuration remain intact.
+
+Send `{"root":"/Volumes/External/worktrees"}` to validate a directory. The response
+contains its canonical `path`. Validation reads the path and does not save a
+preference or create anything. Save and create check the destination again.
+The Project inventory reports the effective `default_root` alongside
+`default_root_source` (`project`, `global`, or `null`).
 
 Creation accepts:
 
@@ -348,6 +366,119 @@ and has a 256 KiB limit. Attachments retain their original content. Once the
 consumer checkpoints and acknowledges the input, it becomes visible in history.
 Subscribe to `stream_url` after submission. A fast reply that completed before
 subscription can be read from session history. [HTTP quickstart](./GETTING_STARTED.md#b-http-server--curl)
+
+#### Read Output for a Selected Root Run
+
+`GET /api/v1/sessions/{session_id}/runs/{run_id}/output` returns a replacement
+snapshot of the visible assistant output for the selected run. Send its
+original `Bamboo-Session-Created-At` header. On reconnect, use the latest
+`output.version` as `?min_version=N`. The response preserves that version or
+advances it. If an available snapshot is older than the requested version,
+the endpoint returns HTTP 409.
+
+The Host keeps up to 64 KiB of visible text from the start of the run, with a
+limit of 64 messages. `output_truncated` reports omissions. Up to 64 run
+checkpoints can be read after runner eviction or Host restart, for five minutes
+after the latest checkpoint or until capacity eviction. Unavailable or expired
+checkpoints return HTTP 410 without the original runner. A read from the
+original runner can establish a new checkpoint after expiry. A changed Root
+lifetime or conversation generation returns HTTP 409. On a restored partial
+snapshot, `runner_status` is `"unknown"`. `output.terminal` and
+`output.history_committed` report the
+termination and history evidence captured by the original run.
+
+#### OpenAI Chat Completion for a Selected Root Run
+
+Send `POST /openai/v1/chat/completions` with `Bamboo-Activation: completion`,
+`Bamboo-Session-Id`, `Bamboo-Input-Id`, `Bamboo-Ingress-Seq`,
+`Bamboo-Session-Created-At`, and an `Idempotency-Key` for the selected input.
+Use `{"model":"bamboo-agent","messages":[]}` to receive a
+`chat.completion` after the selected run finishes. The response uses the
+`bamboo-agent` virtual model and identifies its exact run in `Bamboo-Run-Id`.
+
+Set `stream: true` to read `chat.completion.chunk` events while the run produces
+visible text. Successful streams finish with a `stop` choice and `[DONE]`.
+`stream_options: {"include_usage":true}` requests the usage trailer. Usage
+totals are available when the provider reported both token counts for every
+observed call in the run. A failed, cancelled, or suspended run yields an
+error, and a stream that has already sent revised text ends with an error.
+While Native retains the activation receipt, repeat the same operation key
+and input receipt to read that run. Replaying a completed run through this
+route requires its complete text, whether it comes from the live runner or
+from the checkpoint.
+
+
+#### OpenAI Responses for a Selected Root Run
+
+Send `POST /openai/v1/responses` with `Bamboo-Activation: completion` and the
+same five receipt and idempotency headers as the selected Chat Completion
+endpoint. Send `{"model":"bamboo-agent","input":[]}`. The accepted Native
+input supplies the prompt. `Bamboo-Run-Id` identifies the run, and the
+Responses object uses the same run ID with a `resp_` prefix.
+
+Set `stream: true` for named Responses SSE events. A successful stream emits
+the response and assistant text lifecycle, ending in `response.completed`.
+A provider failure emits `response.failed`. Cancellation, suspension, or
+unavailable output ends the stream with an `error` event carrying a Bamboo
+code. The JSON entry returns the corresponding HTTP error.
+
+The JSON result and `response.completed` carry standard `usage` when the
+provider reported input, output, cache reads, cache writes, and reasoning
+counts for every call. When the run has measured totals and the breakdown is
+incomplete, the response preserves known measurements as strings in
+`metadata`, using keys such as `bamboo_total_tokens` and
+`bamboo_reasoning_tokens`. Repeat the original receipt and idempotency key
+to read the same completed run. If its exact output expires, the Responses
+completion request returns HTTP 410.
+
+Set the OpenAI SDK's base URL to the Host's `/openai/v1` prefix. Use
+`responses.create` for JSON or `responses.stream` for SSE, and pass the
+Bamboo selectors as extra request headers.
+
+
+#### Anthropic Messages for a Selected Root Run
+
+Send `POST /anthropic/v1/messages` with `Bamboo-Activation: completion` and
+the same five receipt and idempotency headers as the selected Chat Completion
+endpoint. Use `{"model":"bamboo-agent","messages":[],"max_tokens":1024}`.
+`max_tokens` is a positive integer in the Messages request shape. The Root
+run uses its server-owned budget and tool configuration. `Bamboo-Run-Id`
+identifies the run.
+
+Set `stream: true` for named Messages SSE events. `message_start` begins the
+response, followed by text block events for visible assistant text. An
+`end_turn` delta and `message_stop` mark success. Bamboo executes the Root's
+tools inside the Host. The Messages response contains the Root's visible text
+blocks, and a run waiting for user approval yields an error. Cancellation or a
+runtime failure also ends the response with an error.
+
+The JSON result and final SSE delta carry cumulative input and output token
+counts when the provider reported both counts for every observed call.
+`message_start` starts with null counts, and a result with unavailable usage
+keeps them null. Replay uses the original receipt and idempotency key while
+the exact run's complete output remains available.
+
+
+#### Gemini Content for a Selected Root Run
+
+Send `POST /gemini/v1beta/models/bamboo-agent:generateContent` with
+`Bamboo-Activation: completion` and the same five receipt and idempotency
+headers as the selected Chat Completion endpoint. Send `{"contents":[]}`,
+or use `{"contents":[{"role":"user","parts":[]}]}` with an SDK that
+requires a content object. The admitted Root input supplies the prompt.
+The `Bamboo-Run-Id` header and `responseId` identify the run.
+
+Use `POST /gemini/v1beta/models/bamboo-agent:streamGenerateContent?alt=sse`
+with the same selectors for live text deltas. The final successful candidate
+has `finishReason: "STOP"`. A failed, cancelled, or suspended run ends with
+a Gemini error frame. In JSON mode the error is the HTTP response body.
+
+`usageMetadata.totalTokenCount` reports the measured total across the Root's
+provider calls. The run retains normalized input and output counts, so Gemini's
+separate prompt, tool-prompt, candidate, and thinking counts are unavailable.
+The JSON result and successful terminal SSE frame omit usage when the total is
+unknown. Replay uses the original receipt and idempotency key while the exact
+run's complete output remains available.
 
 
 ---
@@ -1175,6 +1306,21 @@ only send the fields you want to change. Two rules:
 See `bamboo_config::patch::deep_merge_json`'s doc comment for the full
 semantics table and the precedence rules against masked-placeholder
 resolution.
+
+### Recover a provider create
+
+`GET /v1/bamboo/settings/provider-instances` advertises `provider_create_operation_v1: true`
+when the Host supports durable provider create operations. An owner can supply a UUID in
+`operation_id` when posting to the same endpoint. The initial create returns `201`.
+Replaying the same payload with that UUID returns `200` and the same provider ID. A different payload
+under the same UUID returns `409`. If the provider has since been deleted, the replay returns
+`410`.
+
+An owner can check a lost response with
+`GET /v1/bamboo/settings/provider-instances/operations/{operation_id}`. A committed operation
+returns `{"instance_id":"…","present":true}`. A value of `present: false` indicates the provider
+was removed. A `null` result means the Host has no committed receipt at the time of
+the read. Retry the original payload with the same operation ID if the write is still needed.
 
 ### Work review in Config Share
 

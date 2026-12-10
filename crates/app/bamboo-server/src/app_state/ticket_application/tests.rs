@@ -350,6 +350,80 @@ async fn parallel_work_limit_fences_batch_start_and_preserves_exact_replay() {
 }
 
 #[tokio::test]
+async fn settings_write_refuses_dispatch_before_publication_and_allows_exact_retry() {
+    use actix_web::{http::StatusCode, ResponseError};
+
+    let root = tempfile::tempdir().unwrap();
+    let storage = Arc::new(SessionStoreV2::new(root.path().join("host")).await.unwrap());
+    let config = config(true);
+    let app = TicketApplication::open(root.path(), storage, config.clone()).await;
+    let principal = Principal::User {
+        user_id: "host-owner".into(),
+    };
+    let (service, authority) = app.authority(principal.clone()).await.unwrap();
+    let create = service
+        .prepare_command(
+            &authority,
+            "settings-lock-create",
+            vec![
+                Operation::Create {
+                    temp_id: "work".into(),
+                    kind: TicketKind::Work,
+                    parent: None,
+                    contract: contract(),
+                    depends_on: BTreeSet::new(),
+                },
+                Operation::Ready {
+                    work_id: "work".into(),
+                },
+            ],
+        )
+        .unwrap();
+    let work_id = app.update(principal.clone(), &create).await.unwrap().ids["work"].clone();
+    let dispatch = service
+        .prepare_command(
+            &authority,
+            "settings-lock-dispatch",
+            vec![Operation::Start {
+                work_id: work_id.clone(),
+                temp_id: "assignment".into(),
+                workspace: None,
+            }],
+        )
+        .unwrap();
+    let before = service.published().unwrap().0;
+
+    {
+        let _settings_update = config.write().await;
+        // Dispatch already read the configuration during preflight. Model a
+        // writer acquiring it immediately before the synchronous Start check.
+        let error = service.work_dispatch(&authority, &dispatch).unwrap_err();
+        assert!(
+            matches!(&error, Error::ResourceBlocked(message)
+                if message == "Retry the dispatch after Work settings finish updating."),
+            "{error}"
+        );
+        assert_eq!(
+            crate::handlers::agent::tickets::TicketHttpError::from(error).status_code(),
+            StatusCode::LOCKED
+        );
+        let (current, snapshot) = service.published().unwrap();
+        assert_eq!(current, before);
+        assert_eq!(snapshot.tickets[&work_id].state, WorkState::Ready);
+        assert!(snapshot.assignments.is_empty());
+        assert!(!snapshot.receipts.contains_key(&dispatch.operation_id));
+    }
+
+    let accepted = app.dispatch(principal.clone(), &dispatch).await.unwrap();
+    let replay = app.dispatch(principal, &dispatch).await.unwrap();
+    assert_eq!(replay["receipt"], accepted["receipt"]);
+    let assignment_id = accepted["receipt"]["ids"]["assignment"].as_str().unwrap();
+    let snapshot = service.published().unwrap().1;
+    assert_eq!(snapshot.assignments.len(), 1);
+    assert_eq!(snapshot.assignments[assignment_id].work_id, work_id);
+}
+
+#[tokio::test]
 async fn ticket_start_preflight_rejects_git_identity_before_publication_and_preserves_replay() {
     let root = tempfile::tempdir().unwrap();
     let storage = Arc::new(SessionStoreV2::new(root.path().join("host")).await.unwrap());

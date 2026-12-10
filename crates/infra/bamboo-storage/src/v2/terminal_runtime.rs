@@ -775,13 +775,85 @@ impl SessionStoreV2 {
         Ok(Some(after))
     }
 
-    /// Called only after the ordinary physical Session writer locks are held.
+    pub(crate) async fn observe_reconciled_child_failure(
+        &self,
+        expected: &Session,
+    ) -> io::Result<Option<DateTime<Utc>>> {
+        if expected.kind != SessionKind::Child
+            || expected.has_runtime_wait()
+            || expected.last_run_status().as_deref() != Some("error")
+            || !expected.host_run_matches_launch()
+            || expected
+                .metadata
+                .contains_key("runtime.child_completion_source_v1")
+            || expected
+                .metadata
+                .get("runtime.reconciled_terminal_generation")
+                .and_then(|generation| generation.parse().ok())
+                != Some(expected.child_launch_generation())
+        {
+            return Ok(None);
+        }
+        let Some(fence) = expected
+            .metadata
+            .get("runtime.reconciled_activation_fence")
+            .and_then(|raw| serde_json::from_str::<ActorActivationFence>(raw).ok())
+            .filter(|fence| expected.host_run_id() == Some(fence.run_id.as_str()))
+        else {
+            return Ok(None);
+        };
+        let (rel, path, guards) = self
+            .lock_actor_runtime(&expected.id)
+            .await
+            .map_err(io::Error::other)?;
+        let Some(latest) = self.projection_target(&expected.id, &rel).await? else {
+            return Ok(None);
+        };
+        if serde_json::to_value(&latest)? != serde_json::to_value(expected)? {
+            return Ok(None);
+        }
+        let Some(activation) = self
+            .observed_runtime_actor(&path, &latest)
+            .await
+            .map_err(io::Error::other)?
+            .and_then(|entry| entry.activation)
+            .filter(|activation| {
+                activation.status == ActorActivationStatus::Failed
+                    && activation.started_at.is_some()
+                    && activation.matches_fence(&fence)
+            })
+        else {
+            return Ok(None);
+        };
+        // A normal finish requires a live lease. A failure recorded after its
+        // expiry is recoverable even if the preceding Host died before it
+        // could persist the Runtime repair.
+        let Some(failed_at) = activation
+            .finished_at
+            .filter(|finished| *finished >= activation.lease_expires_at)
+        else {
+            return Ok(None);
+        };
+        self.confirm_actor_file_durable(&path, &guards)
+            .await
+            .map_err(io::Error::other)?;
+        self.confirm_actor_file_durable(
+            &path.with_file_name(super::super::RUNTIME_SIDECAR_FILE),
+            &guards,
+        )
+        .await
+        .map_err(io::Error::other)?;
+        Ok(Some(failed_at))
+    }
+
+    /// Return the normalized candidate and the effective sidecar read under
+    /// the physical Session writer locks, for reuse by the same writer.
     pub(in crate::v2) async fn normalize_terminal_runtime_write(
         &self,
         incoming: &Session,
         rel: &str,
         guards: &Arc<DefaultWriterGuards>,
-    ) -> io::Result<Session> {
+    ) -> io::Result<(Session, Option<Box<Session>>)> {
         let path = self.abs_path_from_rel(rel);
         let bound_fence = guards
             .root_actor
@@ -795,19 +867,19 @@ impl SessionStoreV2 {
             });
         let successor_startup =
             bound_fence.is_some_and(|fence| incoming.host_run_id() != Some(fence.run_id.as_str()));
-        let latest = Self::read_runtime_sidecar_at(
+        let previous = Self::read_effective_runtime_sidecar_at(
             &path.join(super::super::RUNTIME_SIDECAR_FILE),
             &incoming.id,
         )
         .await?;
+        let latest = previous.as_deref();
         let mut observed_incoming = incoming.clone();
         if incoming.kind == SessionKind::Child {
             observed_incoming
                 .metadata
                 .remove("runtime.reconciled_terminal_generation");
-            if let Some(marker) = latest
-                .as_ref()
-                .and_then(|s| s.metadata.get("runtime.reconciled_terminal_generation"))
+            if let Some(marker) =
+                latest.and_then(|s| s.metadata.get("runtime.reconciled_terminal_generation"))
             {
                 observed_incoming.metadata.insert(
                     "runtime.reconciled_terminal_generation".into(),
@@ -824,19 +896,14 @@ impl SessionStoreV2 {
                 super::root_terminal_runtime::stamp_owned_observation(
                     &mut observed_incoming,
                     proof.owner(),
-                    latest
-                        .as_ref()
-                        .ok_or_else(|| conflict("Root writer requires its canonical runtime"))?,
+                    latest.ok_or_else(|| conflict("Root writer requires its canonical runtime"))?,
                 )?;
             } else {
-                super::root_terminal_runtime::preserve_observation(
-                    &mut observed_incoming,
-                    latest.as_ref(),
-                );
+                super::root_terminal_runtime::preserve_observation(&mut observed_incoming, latest);
             }
         }
         let incoming = &observed_incoming;
-        if let Some(latest) = latest.as_ref() {
+        if let Some(latest) = latest {
             if incoming.child_launch_generation() < latest.child_launch_generation() {
                 return Err(conflict(
                     "Host runtime writer belongs to an older launch generation",
@@ -863,15 +930,15 @@ impl SessionStoreV2 {
                 return Err(conflict("Host runtime writer would reopen a terminal run"));
             }
         }
-        let mut candidate = incoming.clone();
+        let mut candidate = observed_incoming;
         // A runtime owner may have prepared its snapshot before a concurrent
         // Host command changed the loop. Use the current sidecar while the
         // physical Session writer is held, independent of presentation revision.
-        crate::session_merge::preserve_paced_loop(&mut candidate, latest.as_ref());
-        if let Some(previous) = latest.as_ref() {
+        crate::session_merge::preserve_paced_loop(&mut candidate, latest);
+        if let Some(previous) = latest {
             candidate.adopt_model_selection(previous);
         }
-        if let Some(latest) = latest.as_ref().filter(|latest| {
+        if let Some(latest) = latest.filter(|latest| {
             latest.host_run_id().is_some() && latest.host_run_id() == candidate.host_run_id()
         }) {
             match latest.metadata.get(HOST_PRIOR_ACTIVATION) {
@@ -892,7 +959,7 @@ impl SessionStoreV2 {
             // generation tombstone closes only that unstarted launch; retaining
             // the predecessor marker prevents its late final-save/finish from
             // becoming proof for this newer cancelled/failed launch.
-            if let Some(latest) = latest.as_ref() {
+            if let Some(latest) = latest {
                 let same_snapshot =
                     serde_json::to_value(super::super::runtime_sidecar_snapshot(&candidate))?
                         == serde_json::to_value(latest)?;
@@ -905,7 +972,7 @@ impl SessionStoreV2 {
                     )
                     && (latest.last_run_status().as_deref() == Some("pending") || same_snapshot)
                 {
-                    return Ok(candidate);
+                    return Ok((candidate, previous));
                 }
             }
             return Err(conflict(
@@ -924,9 +991,7 @@ impl SessionStoreV2 {
                 observed
                     .as_ref()
                     .ok_or_else(|| conflict("Root Actor authority disappeared"))?,
-                latest
-                    .as_ref()
-                    .ok_or_else(|| conflict("Root canonical runtime disappeared"))?,
+                latest.ok_or_else(|| conflict("Root canonical runtime disappeared"))?,
             )
             .map_err(io::Error::other)?;
         }
@@ -937,14 +1002,14 @@ impl SessionStoreV2 {
                 // The ordinary predecessor receives no such grant, including
                 // when it retains a wait or pending completion source.
                 if bound_fence == Some(&activation.fence()) {
-                    return Ok(candidate);
+                    return Ok((candidate, previous));
                 }
                 // A legacy backend claims its Actor inside execute. The exact
                 // new Host binding observed this terminal predecessor under the
                 // same lock; permit its startup before that claim. Any new
                 // Actor fence, including a finished successor, invalidates it.
                 if !activation.status.is_live()
-                    && latest.as_ref().is_some_and(|latest| {
+                    && latest.is_some_and(|latest| {
                         latest.host_run_id() == candidate.host_run_id()
                             && latest
                                 .metadata
@@ -956,7 +1021,7 @@ impl SessionStoreV2 {
                                 == Some(&activation.fence())
                     })
                 {
-                    return Ok(candidate);
+                    return Ok((candidate, previous));
                 }
                 if candidate.host_run_id().is_some() {
                     return Err(conflict(
@@ -967,7 +1032,7 @@ impl SessionStoreV2 {
             if !is_root_compaction_lease_owner(&activation.lease_owner)
                 && !candidate.has_runtime_wait()
                 && !pending_delivery(&candidate)
-                && !latest.as_ref().is_some_and(|latest| {
+                && !latest.is_some_and(|latest| {
                     activation.status == ActorActivationStatus::Succeeded
                         && latest.last_run_status().as_deref() == Some("suspended")
                         && candidate.last_run_status().as_deref() == Some("suspended")
@@ -986,7 +1051,7 @@ impl SessionStoreV2 {
                 }
             }
         }
-        Ok(candidate)
+        Ok((candidate, previous))
     }
 }
 

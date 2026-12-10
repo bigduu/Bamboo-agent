@@ -18,12 +18,15 @@ use bamboo_domain::{
     SessionMessageSource, SupervisorReference,
 };
 
+#[path = "session_messaging/mcp_tasks.rs"]
+pub(crate) mod mcp_tasks;
+
 /// A followup is one bounded peer instruction, not a context export or file transfer.
 pub const MAX_SUPERVISOR_FOLLOWUP_BYTES: usize = 16 * 1024;
 
 pub const MAX_PEER_MESSAGE_BYTES: usize = bamboo_domain::MAX_SESSION_PEER_MESSAGE_BYTES;
 pub const MAX_PEER_TARGETS: usize = 128;
-pub const MAX_PEER_TARGET_RESULT_BYTES: usize = 32 * 1024;
+pub const MAX_PEER_TARGET_RESULT_BYTES: usize = bamboo_domain::MAX_SESSION_PEER_TARGET_RESULT_BYTES;
 const MAX_PEER_TARGET_TITLE_BYTES: usize = 256;
 const MAX_PEER_TARGET_STATUS_BYTES: usize = 64;
 const MAX_PEER_TARGET_SCAN: usize = 1024;
@@ -221,6 +224,7 @@ pub struct SessionMessenger {
     inbox: Arc<dyn SessionInboxPort>,
     activation: Arc<dyn SessionActivationPort>,
     metrics: Arc<SessionMessagingMetrics>,
+    mcp_tasks: mcp_tasks::McpTaskRegistry,
 }
 
 impl SessionMessenger {
@@ -234,7 +238,16 @@ impl SessionMessenger {
             inbox,
             activation,
             metrics: Arc::new(SessionMessagingMetrics::default()),
+            mcp_tasks: mcp_tasks::McpTaskRegistry::default(),
         }
+    }
+
+    pub fn with_mcp_task_host_shutdown(
+        mut self,
+        shutdown: tokio_util::sync::CancellationToken,
+    ) -> Self {
+        self.mcp_tasks.shutdown = Some(shutdown);
+        self
     }
 
     pub fn inbox(&self) -> &Arc<dyn SessionInboxPort> {
@@ -802,6 +815,74 @@ impl SessionMessenger {
         intent: Option<SessionMessageDeliveryIntent>,
         original_caller: Option<&SessionCallerReference>,
     ) -> Result<SessionPeerDeliveryReceipt, SessionMessengerError> {
+        let (envelope, caller, target) = self
+            .prepare_peer_send(
+                caller_session_id,
+                target_session_id,
+                operation_id,
+                message,
+                original_caller,
+            )
+            .await?;
+        self.send_peer_envelope(envelope, &caller, &target, None, intent, original_caller)
+            .await
+    }
+
+    pub(crate) async fn send_remote_peer_to_parent(
+        &self,
+        caller: &SessionCallerReference,
+        fence: &bamboo_domain::ActorActivationFence,
+        placement: &bamboo_domain::ActorPlacementRef,
+        target_session_id: &str,
+        operation_id: &str,
+        message: &str,
+    ) -> Result<SessionPeerDeliveryReceipt, SessionMessengerError> {
+        if caller.parent_session_id.as_deref() != Some(target_session_id) {
+            return Err(SessionMessengerError::Unauthorized {
+                source_session_id: caller.session_id.clone(),
+                target: target_session_id.into(),
+            });
+        }
+        let (envelope, source, parent) = self
+            .prepare_peer_send(
+                &caller.session_id,
+                target_session_id,
+                operation_id,
+                message,
+                Some(caller),
+            )
+            .await?;
+        let started = Instant::now();
+        let source = ActorSession::from_session(&source)
+            .map_err(|error| SessionMessengerError::InvalidEnvelope(error.to_string()))?;
+        let parent = ActorSession::from_session(&parent)
+            .map_err(|error| SessionMessengerError::InvalidEnvelope(error.to_string()))?;
+        let delivery = self
+            .inbox
+            .deliver_remote_peer_to_parent(caller, &envelope, &source, &parent, fence, placement)
+            .await
+            .map_err(|error| {
+                let error = SessionMessengerError::Inbox(error);
+                self.record_rejection(&error);
+                error
+            })?;
+        self.finish_peer_delivery(
+            envelope,
+            delivery,
+            started,
+            Some(SessionMessageDeliveryIntent::QueueOnly),
+        )
+        .await
+    }
+
+    async fn prepare_peer_send(
+        &self,
+        caller_session_id: &str,
+        target_session_id: &str,
+        operation_id: &str,
+        message: &str,
+        original_caller: Option<&SessionCallerReference>,
+    ) -> Result<(SessionMessageEnvelope, Session, Session), SessionMessengerError> {
         Self::validate_peer_input(operation_id, message)?;
         let (caller, target) = self.peer_pair(caller_session_id, target_session_id).await?;
         if original_caller.is_some_and(|original| !original.matches_session(&caller)) {
@@ -820,8 +901,7 @@ impl SessionMessenger {
             id.to_string(),
             None,
         );
-        self.send_peer_envelope(envelope, &caller, &target, None, intent, original_caller)
-            .await
+        Ok((envelope, caller, target))
     }
 
     /// Reply only to a canonical received peer envelope in the caller's saved
@@ -1662,16 +1742,33 @@ impl SessionMessenger {
             .await
     }
 
-    async fn admit_with_delivery_intent(
+    /// Admit a background follow-up and report whether it replayed an exact
+    /// delivery first published by the older immediate Child send.
+    pub async fn admit_background_child_chat(
         &self,
         envelope: SessionMessageEnvelope,
         gate: Option<&bamboo_domain::AdmissionGate>,
-        policy: Option<SessionActivationPolicy>,
-        mode: Option<&bamboo_domain::RootChatModePrecondition>,
-    ) -> Result<SessionMessengerAdmission, SessionMessengerError> {
+    ) -> Result<(SessionMessengerAdmission, bool), SessionMessengerError> {
         let started = Instant::now();
-        if let Err(error) = self.validate_relationship(&envelope).await {
-            if mode.is_some() && matches!(error, SessionMessengerError::TargetNotFound(_)) {
+        self.validate_admission(&envelope, false).await?;
+        let receipt = self
+            .inbox
+            .deliver_background_child_chat(&envelope, gate)
+            .await
+            .map_err(|error| self.reject_inbox_admission(error))?;
+        Ok((
+            self.record_admission(envelope, receipt.delivery, started),
+            receipt.replayed_legacy_delivery,
+        ))
+    }
+
+    async fn validate_admission(
+        &self,
+        envelope: &SessionMessageEnvelope,
+        require_root_chat_mode: bool,
+    ) -> Result<(), SessionMessengerError> {
+        if let Err(error) = self.validate_relationship(envelope).await {
+            if require_root_chat_mode && matches!(error, SessionMessengerError::TargetNotFound(_)) {
                 return Err(SessionInboxError::RootChatModeConflict.into());
             }
             self.record_rejection(&error);
@@ -1683,7 +1780,24 @@ impl SessionMessenger {
             );
             return Err(error);
         }
+        Ok(())
+    }
 
+    fn reject_inbox_admission(&self, error: SessionInboxError) -> SessionMessengerError {
+        let error = SessionMessengerError::Inbox(error);
+        self.record_rejection(&error);
+        error
+    }
+
+    async fn admit_with_delivery_intent(
+        &self,
+        envelope: SessionMessageEnvelope,
+        gate: Option<&bamboo_domain::AdmissionGate>,
+        policy: Option<SessionActivationPolicy>,
+        mode: Option<&bamboo_domain::RootChatModePrecondition>,
+    ) -> Result<SessionMessengerAdmission, SessionMessengerError> {
+        let started = Instant::now();
+        self.validate_admission(&envelope, mode.is_some()).await?;
         let delivery = match (policy, gate, mode) {
             (Some(policy), _, Some(mode)) => {
                 self.inbox
@@ -1699,14 +1813,7 @@ impl SessionMessenger {
             (None, None, None) => self.inbox.deliver(&envelope).await,
             (None, _, Some(_)) => unreachable!("Root chat mode requires activation policy"),
         };
-        let delivery = match delivery {
-            Ok(receipt) => receipt,
-            Err(error) => {
-                let error = SessionMessengerError::Inbox(error);
-                self.record_rejection(&error);
-                return Err(error);
-            }
-        };
+        let delivery = delivery.map_err(|error| self.reject_inbox_admission(error))?;
         Ok(self.record_admission(envelope, delivery, started))
     }
 

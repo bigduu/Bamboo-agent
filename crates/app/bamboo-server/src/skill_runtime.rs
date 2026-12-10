@@ -591,7 +591,11 @@ impl NativeRun {
                 current
                     .current_input_id
                     .clone()
-                    .ok_or_else(|| denied("Native current User is unavailable"))?,
+                    .ok_or_else(|| {
+                        denied(
+                            "Native current User is unavailable. Wait for a new User request before calling skills_list or skills_read again.",
+                        )
+                    })?,
             )
         };
         let invocation =

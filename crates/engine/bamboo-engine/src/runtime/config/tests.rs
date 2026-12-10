@@ -2,7 +2,7 @@ use bamboo_agent_core::Session;
 use bamboo_config::MemoryConfig;
 
 use super::{
-    normalize_auxiliary_evaluation_max_concurrency, AgentLoopConfig, PromptMemoryFlags,
+    normalize_auxiliary_evaluation_max_concurrency, AgentLoopConfig, GoldConfig, PromptMemoryFlags,
     DEFAULT_AUXILIARY_EVALUATION_MAX_CONCURRENCY, MAX_AUXILIARY_EVALUATION_MAX_CONCURRENCY,
 };
 
@@ -21,6 +21,49 @@ fn auxiliary_evaluation_concurrency_defaults_and_clamps_oversized_config() {
         normalize_auxiliary_evaluation_max_concurrency(Some(u64::MAX)),
         MAX_AUXILIARY_EVALUATION_MAX_CONCURRENCY
     );
+}
+
+#[test]
+fn autonomous_goal_post_round_observation_requires_opt_in() {
+    let mut gold: GoldConfig = serde_json::from_str(
+        r#"{"enabled":true,"auto_continue_enabled":true,"goal":"Verify the work"}"#,
+    )
+    .unwrap();
+    let serialized = serde_json::to_value(&gold).unwrap();
+    assert!(serialized.get("post_round_evaluation_enabled").is_none());
+    let mut config = AgentLoopConfig {
+        gold_config: Some(gold.clone()),
+        ..Default::default()
+    };
+    assert!(config.goal_loop_active());
+    assert!(config.post_round_gold_config().is_none());
+
+    gold.post_round_evaluation_enabled = true;
+    let serialized = serde_json::to_value(&gold).unwrap();
+    config.gold_config = Some(serde_json::from_value(serialized).unwrap());
+    assert!(config.post_round_gold_config().is_some());
+
+    config.gold_config.as_mut().unwrap().enabled = false;
+    assert!(config.post_round_gold_config().is_none());
+}
+
+#[test]
+fn observe_only_gold_keeps_post_round_evaluation_with_stored_objectives() {
+    for stored in [
+        r#"{"enabled":true,"goal":"Verify the work"}"#,
+        r#"{"enabled":true,"evaluation_prompt":"Check progress"}"#,
+    ] {
+        let mut config = AgentLoopConfig {
+            gold_config: Some(serde_json::from_str(stored).unwrap()),
+            ..Default::default()
+        };
+        assert!(!config.goal_loop_active());
+        assert!(config.post_round_gold_config().is_some());
+
+        config.gold_config.as_mut().unwrap().auto_continue_enabled = true;
+        assert!(config.goal_loop_active());
+        assert!(config.post_round_gold_config().is_none());
+    }
 }
 
 #[test]

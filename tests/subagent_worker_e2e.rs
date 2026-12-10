@@ -118,6 +118,8 @@ async fn real_bamboo_binary_serves_a_subagent_run() {
             activation_run_id: None,
             execution_epoch: 1,
             forwarded_idle_drafts: false,
+            session_peer_discovery: false,
+            session_peer_send: false,
             initial_session_messages: Vec::new(),
             secrets: Default::default(),
         }))
@@ -143,6 +145,8 @@ async fn real_bamboo_binary_serves_a_subagent_run() {
             }
             ChildFrame::ApprovalRequest { .. }
             | ChildFrame::OwnedTreeRequest { .. }
+            | ChildFrame::PeerTargetsRequest { .. }
+            | ChildFrame::PeerMessageRequest { .. }
             | ChildFrame::SubAgentRequest { .. } => {}
             ChildFrame::SessionMessageAdmitted { .. } => {
                 panic!("worker must not confirm an empty initial SessionInbox batch")

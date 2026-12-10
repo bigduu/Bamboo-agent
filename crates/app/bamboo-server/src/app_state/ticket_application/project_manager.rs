@@ -1,3 +1,4 @@
+use super::project_scan::{Permit, ScanStart, Selection};
 use super::*;
 use crate::handlers::agent::worktrees::{dispatch_worktrees, Worktree};
 
@@ -220,6 +221,8 @@ fn project_board_request(
         include_archived: false,
         sprint_filter: None,
         overdue_as_of: None,
+        order: None,
+        priority: None,
         limit: 24,
         cursor,
         fixed_commit,
@@ -555,6 +558,15 @@ pub(super) fn execution_workspace(
         },
     ))
 }
+
+struct ProjectWorkStart<'a> {
+    work_id: &'a str,
+    section_id: Option<&'a str>,
+    requested_worktree: Option<&'a str>,
+    key: String,
+    scan: Option<ScanStart<'a>>,
+}
+
 impl TicketApplication {
     async fn start_project_work(
         &self,
@@ -565,7 +577,6 @@ impl TicketApplication {
         requested_worktree: Option<&str>,
         operation_id: uuid::Uuid,
     ) -> Result<Value> {
-        self.require_managed_work_enabled().await?;
         let manager = self
             .storage
             .load_session(&caller.session_id)
@@ -595,9 +606,59 @@ impl TicketApplication {
             &project.id,
             operation_id,
         )?;
-        let key = scan
-            .as_ref()
-            .map_or(key, super::project_scan::Permit::start_key);
+        let key = scan.as_ref().map_or(key, Permit::start_key);
+        self.start_scoped_project_work(
+            caller,
+            project,
+            ProjectWorkStart {
+                work_id,
+                section_id,
+                requested_worktree,
+                key,
+                scan: scan.as_ref().map(ScanStart::Notice),
+            },
+        )
+        .await
+    }
+
+    pub(super) async fn start_scanned_project_work(
+        &self,
+        caller: &SessionCallerReference,
+        selection: &Selection,
+    ) -> Result<Value> {
+        let project = self.verify_project_manager(caller).await?;
+        if project.revision != selection.target.project_revision {
+            return Err(Error::RevisionConflict);
+        }
+        let permit = selection.permit();
+        self.start_scoped_project_work(
+            caller,
+            project,
+            ProjectWorkStart {
+                work_id: permit.work_id(),
+                section_id: selection.target.section_id.as_deref(),
+                requested_worktree: Some(&selection.target.workspace.worktree),
+                key: permit.start_key(),
+                scan: Some(ScanStart::Host(selection)),
+            },
+        )
+        .await
+    }
+
+    async fn start_scoped_project_work(
+        &self,
+        caller: &SessionCallerReference,
+        project: ProjectManifest,
+        request: ProjectWorkStart<'_>,
+    ) -> Result<Value> {
+        let ProjectWorkStart {
+            work_id,
+            section_id,
+            requested_worktree,
+            key,
+            scan,
+        } = request;
+        self.require_managed_work_enabled().await?;
         let (service, _) = self.authority(coordinator()).await?;
         let mut snapshot = service.published()?.1;
         if snapshot.project.links.get(work_id) != Some(&project.id) {
@@ -625,8 +686,9 @@ impl TicketApplication {
                 .enqueue_receipt(&service, &stored, receipt.clone())
                 .await;
         }
-        if let Some(scan) = &scan {
-            scan.validate_work(&project.id, &snapshot, ticket)?;
+        if let Some(scan) = scan {
+            scan.permit()
+                .validate_work(&project.id, &snapshot, ticket)?;
         }
         if let Some(assignment) = &ticket.active_assignment {
             return Ok(
@@ -667,9 +729,13 @@ impl TicketApplication {
         })
         .await
         .map_err(|error| Error::AuthorityUnavailable(error.to_string()))??;
+        if matches!(scan, Some(ScanStart::Host(selection)) if workspace != selection.target.workspace)
+        {
+            return Err(Error::RevisionConflict);
+        }
         bamboo_engine::ticket_worker_plan::files::verify_workspace(workspace.clone()).await?;
         super::project_scan::verify_required_inputs(&service, ticket, &workspace).await?;
-        let _scan_guard = match &scan {
+        let _scan_guard = match scan {
             Some(scan) => Some(self.scan_start_guard(scan).await?),
             None => None,
         };

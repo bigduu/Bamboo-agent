@@ -1,13 +1,21 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum FolderScope {
+    Workspace,
+}
+
+#[derive(Deserialize)]
 pub struct WorkspacePathRequest {
     pub(super) path: String,
+    pub(super) scope: Option<FolderScope>,
 }
 
 #[derive(Deserialize)]
 pub struct BrowseFolderRequest {
     pub(super) path: Option<String>,
+    pub(super) scope: Option<FolderScope>,
 }
 
 #[derive(Deserialize)]
@@ -23,6 +31,8 @@ pub(super) struct BrowseFolderResponse {
     pub(super) current_path: String,
     pub(super) parent_path: Option<String>,
     pub(super) folders: Vec<FolderItem>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) breadcrumbs: Vec<FolderItem>,
 }
 
 #[derive(Serialize)]
@@ -141,11 +151,13 @@ mod tests {
                 name: "user".to_string(),
                 path: "/home/user".to_string(),
             }],
+            breadcrumbs: Vec::new(),
         };
 
         let json = serde_json::to_string(&response).unwrap();
         assert!(json.contains("/home"));
         assert!(json.contains("user"));
+        assert!(!json.contains("breadcrumbs"));
     }
 
     #[test]

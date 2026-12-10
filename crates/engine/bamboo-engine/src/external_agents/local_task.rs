@@ -15,6 +15,7 @@ use bamboo_domain::{
     ChildActorRuntimeWrite, RuntimeSessionPersistence, SessionKind, Storage,
 };
 use bamboo_llm::{Config, ProviderModelRouter};
+use bamboo_storage::v2::NATIVE_CHILD_PLACEMENT_KEY;
 use futures::FutureExt;
 use std::{
     collections::HashMap,
@@ -297,13 +298,14 @@ impl Drop for RetainedCoordinatorJoin<'_> {
 fn failure(error: impl std::fmt::Display) -> AgentError {
     AgentError::LLM(format!("local task backend: {error}"))
 }
-const LOCAL_TASK_OBSERVATION_KEYS: [&str; 6] = [
+const LOCAL_TASK_OBSERVATION_KEYS: [&str; 7] = [
     "runtime.local_task.state",
     "runtime.local_task.run_id",
     "runtime.local_task.child_birth",
     "runtime.local_task.observed_at",
     "runtime.local_task.reason",
     "runtime.local_task.instance",
+    NATIVE_CHILD_PLACEMENT_KEY,
 ];
 
 fn record_local_task_observation(
@@ -1173,6 +1175,9 @@ impl ExternalChildRunner for LocalTaskChildRunner {
         owned_session.metadata.remove(bamboo_subagent::proto::WORKFLOW_TERMINAL_OBSERVATION_KEY);
         owned_session.metadata.remove(bamboo_subagent::proto::WORKFLOW_USAGE_OBSERVATION_KEY);
         record_local_task_observation(&mut owned_session, &run_id, execution.owner.created_at, "running");
+        store
+            .stamp_native_child_placement(&mut owned_session, &execution.owner)
+            .map_err(failure)?;
         execution
             .persistence
             .checkpoint_runtime_session(&mut owned_session)

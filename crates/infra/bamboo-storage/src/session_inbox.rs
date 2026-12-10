@@ -12,10 +12,10 @@ use std::sync::{Arc, Mutex, Weak};
 
 use async_trait::async_trait;
 use bamboo_domain::{
-    SessionActivationPolicy, SessionInboxActivationIntent, SessionInboxBacklog, SessionInboxClaim,
-    SessionInboxDeliveryReceipt, SessionInboxError, SessionInboxLimits, SessionInboxPort,
-    SessionInboxReceipt, SessionMessageDeliveryIntent, SessionMessageEnvelope, SessionMessageId,
-    SessionMessageSource,
+    SessionActivationPolicy, SessionInboxActivationIntent, SessionInboxBackgroundChatReceipt,
+    SessionInboxBacklog, SessionInboxClaim, SessionInboxDeliveryReceipt, SessionInboxError,
+    SessionInboxLimits, SessionInboxPort, SessionInboxReceipt, SessionMessageDeliveryIntent,
+    SessionMessageEnvelope, SessionMessageId, SessionMessageSource,
 };
 #[cfg(test)]
 use bamboo_subagent::Mailbox;
@@ -488,6 +488,7 @@ impl ExpectedRunAdmission {
 struct StoredDeliveryState {
     receipt: SessionInboxDeliveryReceipt,
     replayed: bool,
+    replayed_legacy_child_chat: bool,
     active_delivery_notified: bool,
 }
 
@@ -2013,7 +2014,7 @@ impl FileSessionInbox {
                     None,
                 )
                 .await?;
-                if receipt.is_none_or(|receipt| receipt.delivery.generation == 0) {
+                if receipt.is_none_or(|(receipt, _)| receipt.delivery.generation == 0) {
                     return Err(SessionInboxError::InvalidClaim(
                         "Observer Root outcome lacks its Supervisor Inbox receipt".into(),
                     ));
@@ -3286,6 +3287,19 @@ impl FileSessionInbox {
             None,
         )
         .await
+        .map(|matched| matched.map(|(receipt, _)| receipt))
+    }
+
+    fn is_legacy_child_chat_retry(
+        stored: &Option<SessionInboxActivationIntent>,
+        requested: &Option<SessionInboxActivationIntent>,
+    ) -> bool {
+        stored.as_ref()
+            == Some(&SessionInboxActivationIntent::new(
+                SessionActivationPolicy::InterruptSpecificWait,
+            ))
+            && requested.as_ref()
+                == Some(&SessionInboxActivationIntent::for_background_child_chat())
     }
 
     // A guarded Supervisor writer may retry a delivery first admitted before
@@ -3297,7 +3311,10 @@ impl FileSessionInbox {
         envelope: &SessionMessageEnvelope,
         authority: Option<&GuardedSupervisorRoot>,
     ) -> bool {
-        if stored == requested {
+        if stored == requested
+            || Self::is_legacy_child_chat_retry(stored, requested)
+            || Self::is_legacy_child_chat_retry(requested, stored)
+        {
             return true;
         }
         let (Some(authority), Some(stored), Some(requested)) =
@@ -3389,7 +3406,7 @@ impl FileSessionInbox {
         filesystem: &OwnedFilesystem,
         mode: ReceiptLookupMode<'_>,
         authority: Option<&GuardedSupervisorRoot>,
-    ) -> Result<Option<SessionInboxDeliveryReceipt>, SessionInboxError> {
+    ) -> Result<Option<(SessionInboxDeliveryReceipt, bool)>, SessionInboxError> {
         if let Some(receipt) =
             Self::admitted_receipt_in_mode_retaining(dir, requested, mode, Some(filesystem)).await?
         {
@@ -3403,10 +3420,13 @@ impl FileSessionInbox {
                     "message id was reused with different activation intent".into(),
                 ));
             }
-            return Ok(Some(SessionInboxDeliveryReceipt {
-                delivery: receipt.delivery,
-                pending: false,
-            }));
+            return Ok(Some((
+                SessionInboxDeliveryReceipt {
+                    delivery: receipt.delivery,
+                    pending: false,
+                },
+                Self::is_legacy_child_chat_retry(&receipt.intent, &requested_intent),
+            )));
         }
         let id = &requested.id;
         for queue in ["new", "cur", "cancelled", "dead"] {
@@ -3482,13 +3502,16 @@ impl FileSessionInbox {
                             id
                         )));
                     }
-                    return Ok(Some(SessionInboxDeliveryReceipt {
-                        delivery: SessionInboxReceipt {
-                            id: id.clone(),
-                            generation,
+                    return Ok(Some((
+                        SessionInboxDeliveryReceipt {
+                            delivery: SessionInboxReceipt {
+                                id: id.clone(),
+                                generation,
+                            },
+                            pending: matches!(queue, "new" | "cur"),
                         },
-                        pending: matches!(queue, "new" | "cur"),
-                    }));
+                        Self::is_legacy_child_chat_retry(&intent, &requested_intent),
+                    )));
                 }
             }
         }
@@ -3735,7 +3758,7 @@ impl FileSessionInbox {
         } else {
             ReceiptLookupMode::Enqueue
         };
-        if let Some(mut receipt) = Self::lookup_receipt(
+        if let Some((mut receipt, replayed_legacy_child_chat)) = Self::lookup_receipt(
             &dir,
             envelope,
             intent.clone(),
@@ -3781,6 +3804,7 @@ impl FileSessionInbox {
             return Ok(StoredDeliveryState {
                 receipt,
                 replayed: true,
+                replayed_legacy_child_chat,
                 active_delivery_notified: false,
             });
         }
@@ -3885,6 +3909,7 @@ impl FileSessionInbox {
                 pending: true,
             },
             replayed: false,
+            replayed_legacy_child_chat: false,
             active_delivery_notified,
         })
     }
@@ -4161,6 +4186,7 @@ impl FileSessionInbox {
                                     }
                                 }
                                 if envelope.is_child_wait_expiry_notice()
+                                    || envelope.mcp_task_completion().is_some()
                                     || bamboo_domain::is_scoped_loop_control(&envelope)
                                         != scoped_only
                                     || active_run_id.is_some_and(|run_id| {
@@ -4992,6 +5018,39 @@ impl SessionInboxPort for FileSessionInbox {
         .await
     }
 
+    fn supports_mcp_task_completion(&self) -> bool {
+        true
+    }
+
+    async fn deliver_mcp_task_completion(
+        &self,
+        envelope: &SessionMessageEnvelope,
+        intent: SessionMessageDeliveryIntent,
+        gate: &bamboo_domain::AdmissionGate,
+    ) -> Result<SessionInboxReceipt, SessionInboxError> {
+        let completion = envelope
+            .mcp_task_completion()
+            .ok_or_else(|| SessionInboxError::InvalidClaim("invalid MCP task completion".into()))?;
+        let lifecycle = self.lock_lifecycle().await?;
+        if !self
+            .sessions
+            .mcp_task_conversation_is_current(&envelope.target_session_id, &completion.conversation)
+            .await
+            .map_err(|error| SessionInboxError::Storage(error.to_string()))?
+        {
+            return Err(SessionInboxError::InvalidClaim(
+                "MCP task completion target conversation changed".into(),
+            ));
+        }
+        self.deliver_with_lifecycle_held(
+            envelope,
+            InboxAuthority::Lifecycle { _guard: lifecycle },
+            Some(gate),
+            Some(SessionInboxActivationIntent::with_delivery(intent)),
+        )
+        .await
+    }
+
     async fn deliver_paced_loop_for_run(
         &self,
         envelope: &SessionMessageEnvelope,
@@ -5078,6 +5137,27 @@ impl SessionInboxPort for FileSessionInbox {
             Some(SessionInboxActivationIntent::new(policy)),
         )
         .await
+    }
+
+    async fn deliver_background_child_chat(
+        &self,
+        envelope: &SessionMessageEnvelope,
+        gate: Option<&bamboo_domain::AdmissionGate>,
+    ) -> Result<SessionInboxBackgroundChatReceipt, SessionInboxError> {
+        let lifecycle = self.lock_lifecycle().await?;
+        let state = self
+            .deliver_with_lifecycle_held_run(
+                envelope,
+                InboxAuthority::Lifecycle { _guard: lifecycle },
+                gate,
+                Some(SessionInboxActivationIntent::for_background_child_chat()),
+                None,
+            )
+            .await?;
+        Ok(SessionInboxBackgroundChatReceipt {
+            delivery: state.receipt.delivery,
+            replayed_legacy_delivery: state.replayed_legacy_child_chat,
+        })
     }
 
     async fn deliver_with_root_chat_mode(
@@ -5415,6 +5495,59 @@ impl SessionInboxPort for FileSessionInbox {
     ) -> Result<SessionInboxDeliveryReceipt, SessionInboxError> {
         self.deliver_peer_impl(envelope, source, target, reply_to, Some(intent))
             .await
+    }
+
+    async fn deliver_remote_peer_to_parent(
+        &self,
+        caller: &bamboo_domain::SessionCallerReference,
+        envelope: &SessionMessageEnvelope,
+        source: &bamboo_domain::ActorSession,
+        parent: &bamboo_domain::ActorSession,
+        fence: &bamboo_domain::ActorActivationFence,
+        placement: &bamboo_domain::ActorPlacementRef,
+    ) -> Result<SessionInboxDeliveryReceipt, SessionInboxError> {
+        let invalid = |message: &str| SessionInboxError::InvalidClaim(message.into());
+        Self::validate_peer_route(envelope, source, parent, None)?;
+        let operation = envelope
+            .correlation_id
+            .as_deref()
+            .ok_or_else(|| invalid("remote peer message requires its stable operation id"))?;
+        SessionMessageId::parse(operation).map_err(|error| invalid(&error.to_string()))?;
+        let id = bamboo_domain::session_peer_message_id(
+            &source.actor_id,
+            source.session_created_at,
+            &parent.actor_id,
+            parent.session_created_at,
+            operation,
+        );
+        if envelope.id != id
+            || envelope.thread_id.as_deref() != Some(id.as_str())
+            || envelope.attempt.is_some()
+            || !matches!(&envelope.body, bamboo_domain::SessionMessageBody::Content(content)
+                if content.parts.is_empty()
+                    && content.skill_request.is_none()
+                    && !content.text.trim().is_empty()
+                    && !content.text.contains('\0')
+                    && content.text.len() <= bamboo_domain::MAX_SESSION_PEER_MESSAGE_BYTES)
+        {
+            return Err(invalid(
+                "remote peer message must be bounded text with its canonical identity",
+            ));
+        }
+        let (authority, gate) = self
+            .sessions
+            .lock_remote_peer_to_parent(caller, source, parent, fence, placement)
+            .await
+            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+        self.deliver_with_lifecycle_held_state(
+            envelope,
+            InboxAuthority::Unscoped { _guard: authority },
+            Some(&gate),
+            Some(SessionInboxActivationIntent::with_delivery(
+                SessionMessageDeliveryIntent::QueueOnly,
+            )),
+        )
+        .await
     }
 
     async fn deliver_stopped_child_steering(
@@ -6063,6 +6196,69 @@ mod tests {
             )
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn mcp_task_completion_requires_the_original_conversation_and_reuses_its_receipt() {
+        let (_temp, sessions, inbox) = fixture(SessionInboxLimits::default()).await;
+        let session = sessions.load_session("session-1").await.unwrap().unwrap();
+        let from_session = |origin: &Session| {
+            bamboo_domain::SessionMcpTaskCompletion {
+                conversation: bamboo_domain::SessionConversationFence::capture(origin).unwrap(),
+                run_id: "original-run".into(),
+                tool_call_id: "original-call".into(),
+            }
+            .into_envelope(
+                SessionMessageId::new(),
+                origin.id.clone(),
+                bamboo_domain::SessionMessageContent::text("MCP result"),
+            )
+        };
+        let intent = SessionMessageDeliveryIntent::TriggerTurn;
+        let gate = bamboo_domain::AdmissionGate::default();
+        let mut older = session.clone();
+        older.created_at -= chrono::Duration::seconds(1);
+        assert!(matches!(
+            inbox
+                .deliver_mcp_task_completion(&from_session(&older), intent, &gate)
+                .await,
+            Err(SessionInboxError::InvalidClaim(_))
+        ));
+        assert_eq!(inbox.inspect(&session.id).await.unwrap().pending, 0);
+        let completion = from_session(&session);
+        let receipt = inbox
+            .deliver_mcp_task_completion(&completion, intent, &gate)
+            .await
+            .unwrap();
+        assert_eq!(
+            inbox
+                .deliver_mcp_task_completion(&completion, intent, &gate)
+                .await
+                .unwrap(),
+            receipt
+        );
+        assert_eq!(inbox.inspect(&session.id).await.unwrap().pending, 1);
+        let startup = inbox
+            .inspect_runtime_startup(&session.id, receipt.generation)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(startup.receipt, receipt);
+        assert_eq!(startup.target_created_at, session.created_at);
+
+        assert!(sessions.clear_session(&session.id).await.unwrap());
+        assert!(matches!(
+            inbox
+                .deliver_mcp_task_completion(&from_session(&session), intent, &gate)
+                .await,
+            Err(SessionInboxError::InvalidClaim(_))
+        ));
+        assert!(inbox
+            .inspect_wake_readiness(&session.id, Utc::now())
+            .await
+            .unwrap()
+            .ready
+            .is_none());
     }
 
     #[test]

@@ -3,9 +3,13 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use bamboo_agent_core::tools::{Tool, ToolClass, ToolCtx, ToolError, ToolOutcome, ToolResult};
+use bamboo_agent_core::tools::{
+    FrameworkSessionToolGuard, FrameworkSessionToolKind, Tool, ToolCall, ToolClass, ToolCtx,
+    ToolError, ToolOutcome, ToolResult,
+};
 use bamboo_domain::{SessionInboxError, SessionMessageDeliveryIntent};
 use bamboo_engine::{SessionMessenger, SessionMessengerError, SessionPeerDeliveryReceipt};
+use bamboo_subagent::proto::RemotePeerSendRequest;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -69,6 +73,152 @@ impl SessionMessageTool {
     pub fn with_scoped_sender(mut self, sender: Arc<dyn ScopedSessionSendPort>) -> Self {
         self.scoped_sender = Some(sender);
         self
+    }
+}
+
+/// The Session message surface bound to a scoped remote Worker Run.
+pub struct RemoteSessionMessageTool {
+    host: bamboo_subagent::executor::HostBridge,
+    session_id: String,
+    send_to_parent: bool,
+}
+
+impl RemoteSessionMessageTool {
+    pub fn new(
+        host: bamboo_subagent::executor::HostBridge,
+        session_id: String,
+        send_to_parent: bool,
+    ) -> Self {
+        Self {
+            host,
+            session_id,
+            send_to_parent,
+        }
+    }
+
+    fn request(
+        &self,
+        args: &Value,
+        ctx: &ToolCtx,
+    ) -> Result<Option<RemotePeerSendRequest>, ToolError> {
+        if ctx.session_id() != Some(self.session_id.as_str()) {
+            return Err(ToolError::Execution(
+                "session_message requires the active Worker Session".into(),
+            ));
+        }
+        match serde_json::from_value(args.clone()) {
+            Ok(SessionMessageArgs::ListTargets) => Ok(None),
+            Ok(SessionMessageArgs::Send {
+                target_session_id,
+                operation_id,
+                message,
+                target_ref: None,
+                delivery_intent: Some(SessionMessageDeliveryIntent::QueueOnly),
+            }) if self.send_to_parent && !ctx.plan_read_only => {
+                let request = RemotePeerSendRequest {
+                    target_session_id,
+                    operation_id,
+                    message,
+                };
+                request
+                    .validate()
+                    .map_err(|error| ToolError::InvalidArguments(error.into()))?;
+                Ok(Some(request))
+            }
+            _ => Err(ToolError::InvalidArguments(
+                "unsupported remote session_message arguments".into(),
+            )),
+        }
+    }
+}
+
+#[async_trait]
+impl FrameworkSessionToolGuard for RemoteSessionMessageTool {
+    async fn check(
+        &self,
+        _: FrameworkSessionToolKind,
+        _: &ToolCall,
+        args: &Value,
+        ctx: &ToolCtx,
+    ) -> Result<(), ToolError> {
+        self.request(args, ctx).map(|_| ())
+    }
+}
+
+#[async_trait]
+impl Tool for RemoteSessionMessageTool {
+    fn name(&self) -> &str {
+        "session_message"
+    }
+
+    fn execution_contract(&self) -> Option<&'static str> {
+        self.send_to_parent
+            .then_some(SCOPED_SESSION_SEND_EXECUTION_CONTRACT)
+    }
+
+    fn description(&self) -> &str {
+        if self.send_to_parent {
+            return "List authorized logical Session peers, or queue collaboration text to your direct parent. For send, provide the parent's logical Session ID, an operation_id, message and delivery_intent=queue_only. Reuse the same operation id and arguments if the result is uncertain. A receipt confirms durable admission. The parent's next safe point can consume the message.";
+        }
+        "List authorized logical Session peers in the current task tree. The listing contains their logical IDs and bounded status metadata."
+    }
+
+    fn parameters_schema(&self) -> Value {
+        if self.send_to_parent {
+            return json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "action": { "type": "string", "enum": ["list_targets", "send"] },
+                    "target_session_id": { "type":"string", "minLength":1, "maxLength":256 },
+                    "operation_id": { "type":"string", "minLength":1, "maxLength":256 },
+                    "message": { "type":"string", "minLength":1, "maxLength":16384 },
+                    "delivery_intent": { "type":"string", "enum":["queue_only"] },
+                },
+                "required": ["action"]
+            });
+        }
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": { "action": { "type": "string", "enum": ["list_targets"] } },
+            "required": ["action"]
+        })
+    }
+
+    fn classify(&self, args: &Value) -> ToolClass {
+        if args.get("action").and_then(Value::as_str) == Some("list_targets") {
+            ToolClass::READONLY_PARALLEL
+        } else {
+            ToolClass::MUTATING_SERIAL
+        }
+    }
+
+    async fn invoke(&self, args: Value, ctx: ToolCtx) -> Result<ToolOutcome, ToolError> {
+        if let Some(request) = self.request(&args, &ctx)? {
+            let receipt = self
+                .host
+                .queue_peer_message(request)
+                .await
+                .map_err(ToolError::Execution)?;
+            return delivery_outcome(Ok(SessionPeerDeliveryReceipt {
+                delivery: bamboo_domain::SessionInboxReceipt {
+                    id: receipt.message_id,
+                    generation: receipt.inbox_generation,
+                },
+                activation: None,
+                active_delivery_notified: receipt.active_delivery_notified,
+            }));
+        }
+        let peers = self
+            .host
+            .list_peer_targets()
+            .await
+            .map_err(ToolError::Execution)?;
+        Ok(ToolOutcome::Completed(ToolResult::text(
+            true,
+            peers.to_string(),
+        )))
     }
 }
 
@@ -680,6 +830,53 @@ mod tests {
             panic!("peer messaging returns an asynchronous admission receipt")
         };
         serde_json::from_str(&result.result).unwrap()
+    }
+
+    #[tokio::test]
+    async fn remote_peer_listing_uses_the_run_bridge_with_read_only_arguments() {
+        use bamboo_subagent::executor::{HostBridge, HostRequestKind};
+
+        let (bridge, mut requests) = HostBridge::channel();
+        let tool = Arc::new(RemoteSessionMessageTool::new(
+            bridge,
+            "worker".into(),
+            false,
+        ));
+        let tools = crate::framework_session_tools::assemble_remote_session_message(
+            Arc::new(bamboo_tools::BuiltinToolExecutor::new()),
+            tool.clone(),
+        );
+        let proof = tools
+            .framework_session_tool_for_exact("session_message")
+            .unwrap();
+        assert_eq!(proof.kind(), FrameworkSessionToolKind::Message);
+        assert_eq!(
+            proof.schema().function.parameters["properties"]["action"]["enum"],
+            json!(["list_targets"])
+        );
+        let mut context = ToolCtx::none("peer-list");
+        context.session_id = Some(Arc::from("worker"));
+        let list = json!({"action":"list_targets"});
+        assert!(matches!(
+            tool.invoke(list.clone(), ToolCtx::none("unbound")).await,
+            Err(ToolError::Execution(_))
+        ));
+        assert!(matches!(
+            tool.invoke(json!({"action":"send"}), context.clone()).await,
+            Err(ToolError::InvalidArguments(_))
+        ));
+        assert!(matches!(
+            requests.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        let listing = json!({"targets":[{"session_id":"root"}],"truncated":false});
+        let (outcome, ()) = tokio::join!(tool.invoke(list, context), async {
+            let request = requests.recv().await.unwrap();
+            assert_eq!(request.kind, HostRequestKind::PeerTargets);
+            assert!(request.body.is_null());
+            request.reply.send(json!({"listing":listing})).unwrap();
+        });
+        assert_eq!(result_json(outcome.unwrap()), listing);
     }
 
     #[tokio::test]

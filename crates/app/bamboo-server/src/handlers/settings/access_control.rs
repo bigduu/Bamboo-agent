@@ -616,7 +616,7 @@ pub(crate) fn presented_bearer_token(req: &HttpRequest) -> Option<&str> {
 }
 
 /// Read the device-scoped bearer and its companion device ID.
-fn presented_device_token(req: &HttpRequest) -> Option<(String, String)> {
+pub(super) fn presented_device_token(req: &HttpRequest) -> Option<(String, String)> {
     let token = presented_bearer_token(req)?;
     if !token.starts_with(DEVICE_TOKEN_PREFIX) {
         return None;
@@ -851,6 +851,22 @@ pub(crate) fn bootstrap_access_snapshot(
         request_state,
         password_enabled,
         device_auth_enabled,
+    }
+}
+
+/// Explicit local settings operations accept the usual open-Host flow, but
+/// do not treat loopback as a credential on a protected Host.
+pub(super) fn authorize_manual_local_integration(req: &HttpRequest, config: &Config) -> bool {
+    if !request_is_authorized(req, config) {
+        return false;
+    }
+    match bootstrap_access_snapshot(config, req).policy {
+        BootstrapAuthPolicy::Open => true,
+        BootstrapAuthPolicy::CredentialRequired => {
+            request_has_verified_access_cookie(req, config)
+                || request_has_valid_device_token(req, config)
+        }
+        BootstrapAuthPolicy::RepairRequired => false,
     }
 }
 
@@ -2706,6 +2722,35 @@ mod tests {
             header::COOKIE,
             format!("{ACCESS_VERIFIED_COOKIE_NAME}={value}"),
         )
+    }
+
+    #[test]
+    fn manual_local_integration_requires_a_credential_when_host_is_protected() {
+        let config = config_with_password();
+        let request = |cookie: Option<&str>| {
+            let mut request = TestRequest::default()
+                .peer_addr("127.0.0.1:34500".parse().unwrap())
+                .insert_header((header::HOST, "127.0.0.1:9562"));
+            if let Some(cookie) = cookie {
+                request = request.insert_header(access_cookie_header(cookie));
+            }
+            request.to_http_request()
+        };
+        assert!(request_is_authorized(&request(None), &config));
+        assert!(!authorize_manual_local_integration(&request(None), &config));
+        assert!(!authorize_manual_local_integration(
+            &request(Some("stale")),
+            &config
+        ));
+        let cookie = access_verification_cookie_value(&config).unwrap();
+        assert!(authorize_manual_local_integration(
+            &request(Some(&cookie)),
+            &config
+        ));
+        assert!(authorize_manual_local_integration(
+            &request(None),
+            &Config::default()
+        ));
     }
 
     #[test]

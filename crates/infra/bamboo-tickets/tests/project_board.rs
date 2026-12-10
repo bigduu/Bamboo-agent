@@ -1,4 +1,4 @@
-use bamboo_domain::{ProjectId, WorkspaceBinding};
+use bamboo_domain::{ProjectId, TaskPriority, WorkspaceBinding};
 use bamboo_tickets::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -188,6 +188,8 @@ impl Fixture {
                     include_archived: false,
                     sprint_filter: None,
                     overdue_as_of: None,
+                    order: None,
+                    priority: None,
                     limit,
                     cursor,
                     fixed_commit: None,
@@ -719,6 +721,8 @@ fn snapshot_pagination_counts_cancelled_and_filter_cursor_binding() {
         include_archived: false,
         sprint_filter: None,
         overdue_as_of: None,
+        order: None,
+        priority: None,
         limit: 10,
         cursor: first.next_cursor,
         fixed_commit: None,
@@ -833,6 +837,8 @@ fn contract_change_requires_fresh_context_and_foreign_scope_cannot_read_board() 
                 include_archived: false,
                 sprint_filter: None,
                 overdue_as_of: None,
+                order: None,
+                priority: None,
                 limit: 10,
                 cursor: None,
                 fixed_commit: None
@@ -905,6 +911,8 @@ fn submitted_stays_testing_until_exact_evidenced_user_acceptance() {
         include_archived: false,
         sprint_filter: None,
         overdue_as_of: None,
+        order: None,
+        priority: None,
         limit: 10,
         cursor: None,
         fixed_commit: None,
@@ -1170,6 +1178,8 @@ fn pending_context_survives_stop_and_restart_and_next_start_adopts_once() {
         include_archived: false,
         sprint_filter: None,
         overdue_as_of: None,
+        order: None,
+        priority: None,
         limit: 10,
         cursor: None,
         fixed_commit: None,
@@ -1279,17 +1289,30 @@ fn overdue_request(as_of: Option<&str>) -> ProjectBoardRequest {
     .unwrap()
 }
 
-fn overdue_deadline(f: &Fixture, work: &str, value: &str) {
+fn set_planning(f: &Fixture, work: &str, priority: TaskPriority, deadline: Option<&str>) {
     let snapshot = f.service.published().unwrap().1;
     f.exec(
         &format!("deadline-{}", snapshot.seq),
         vec![Operation::SetPlanningMetadata {
             ticket_id: work.into(),
             expected_record_revision: snapshot.tickets[work].record_revision,
-            priority: bamboo_domain::TaskPriority::Medium,
-            expected_completion_at: Some(value.into()),
+            priority,
+            expected_completion_at: deadline.map(str::to_owned),
         }],
     );
+}
+
+fn overdue_deadline(f: &Fixture, work: &str, value: &str) {
+    set_planning(f, work, TaskPriority::Medium, Some(value));
+}
+
+fn ordered_ids(board: &ReadEnvelope<ProjectBoard>) -> Vec<&str> {
+    board
+        .data
+        .rows
+        .iter()
+        .map(|row| row.ticket.id.as_str())
+        .collect()
 }
 
 fn overdue_ids(board: &ReadEnvelope<ProjectBoard>) -> BTreeSet<String> {
@@ -1318,6 +1341,202 @@ fn overdue_sprint(f: &Fixture, action: SprintAction) {
             },
         )
         .unwrap();
+}
+
+#[test]
+fn planning_order_uses_deadline_instants_and_ticket_id_ties_before_paging() {
+    let f = Fixture::new();
+    let undated = f.create("default-undated", true);
+    let tied_utc = f.create("utc", true);
+    let tied_offset = f.create("offset", true);
+    let later = f.create("later", true);
+    let earlier = f.create("earlier", true);
+    let mut tied = [tied_utc.as_str(), tied_offset.as_str()];
+    tied.sort_unstable();
+    set_planning(
+        &f,
+        &tied_utc,
+        TaskPriority::High,
+        Some("2026-12-07T00:00:00Z"),
+    );
+    set_planning(
+        &f,
+        &tied_offset,
+        TaskPriority::High,
+        Some("2026-12-06T16:00:00-08:00"),
+    );
+    set_planning(
+        &f,
+        &later,
+        TaskPriority::Critical,
+        Some("2026-12-07T00:02:00Z"),
+    );
+    set_planning(
+        &f,
+        &earlier,
+        TaskPriority::Low,
+        Some("2026-12-07T12:59:00+13:00"),
+    );
+
+    let read =
+        |request: &ProjectBoardRequest| f.service.project_board(&f.authority, request).unwrap();
+    let mut request = overdue_request(None);
+    request.order = Some(ProjectBoardOrder::ExpectedCompletion);
+    request.limit = 2;
+    let first = read(&request);
+    assert_eq!(first.data.counts.total, 5);
+    assert_eq!(ordered_ids(&first), [earlier.as_str(), tied[0]]);
+    request.cursor = first.next_cursor;
+    request.limit = 100;
+    let rest = read(&request);
+    assert_eq!(
+        ordered_ids(&rest),
+        [tied[1], later.as_str(), undated.as_str()]
+    );
+    assert_eq!(rest.data.counts.total, 5);
+
+    request.cursor = None;
+    request.order = Some(ProjectBoardOrder::Priority);
+    assert_eq!(
+        ordered_ids(&read(&request)),
+        [
+            later.as_str(),
+            tied[0],
+            tied[1],
+            undated.as_str(),
+            earlier.as_str()
+        ]
+    );
+    request.order = Some(ProjectBoardOrder::Updated);
+    assert_eq!(
+        ordered_ids(&read(&request)),
+        [
+            earlier.as_str(),
+            later.as_str(),
+            tied_offset.as_str(),
+            tied_utc.as_str(),
+            undated.as_str()
+        ]
+    );
+    request.order = None;
+    request.priority = Some(TaskPriority::Medium);
+    assert_eq!(ordered_ids(&read(&request)), [undated.as_str()]);
+}
+
+#[test]
+fn planning_filters_pin_the_query_and_compose_with_the_existing_board_filters() {
+    let f = Fixture::new();
+    let first_id = f.create("first", true);
+    let second_id = f.create("second", true);
+    let sprint_id = f.create("member", true);
+    let archived_id = f.create("archived", true);
+    let cancelled_id = f.create("cancelled", true);
+    let low_id = f.create("low", true);
+    let future_id = f.create("future", true);
+    for work in [
+        &first_id,
+        &second_id,
+        &sprint_id,
+        &archived_id,
+        &cancelled_id,
+    ] {
+        set_planning(&f, work, TaskPriority::High, Some("2026-12-06T09:00:00Z"));
+    }
+    set_planning(&f, &low_id, TaskPriority::Low, Some("2026-12-06T09:00:00Z"));
+    set_planning(
+        &f,
+        &future_id,
+        TaskPriority::High,
+        Some("2026-12-06T11:00:00Z"),
+    );
+    overdue_sprint(
+        &f,
+        SprintAction::Create {
+            definition: SprintDefinition {
+                name: "Board planning".into(),
+                goal: "Keep the Project filter fixed".into(),
+                starts_at: None,
+                ends_at: None,
+            },
+        },
+    );
+    overdue_sprint(
+        &f,
+        SprintAction::Add {
+            expected_revision: 1,
+            work_id: sprint_id.clone(),
+        },
+    );
+    f.exec(
+        "archive-and-cancel",
+        vec![
+            Operation::Archive {
+                ticket_id: archived_id.clone(),
+                archived: true,
+            },
+            Operation::Cancel {
+                work_id: cancelled_id.clone(),
+            },
+        ],
+    );
+
+    let read =
+        |request: &ProjectBoardRequest| f.service.project_board(&f.authority, request).unwrap();
+    let mut request = overdue_request(Some("2026-12-06T10:00:00Z"));
+    request.priority = Some(TaskPriority::High);
+    request.order = Some(ProjectBoardOrder::ExpectedCompletion);
+    request.sprint_filter = Some(SprintBoardFilter::Backlog {});
+    request.limit = 1;
+    let first = read(&request);
+    assert_eq!(first.data.counts.total, 2);
+    let mut matching = [first_id.as_str(), second_id.as_str()];
+    matching.sort_unstable();
+    assert_eq!(ordered_ids(&first), [matching[0]]);
+    let next_id = matching[1];
+    set_planning(&f, next_id, TaskPriority::Low, None);
+    request.cursor = first.next_cursor;
+    let next = read(&request);
+    assert_eq!(next.snapshot.commit, first.snapshot.commit);
+    assert_eq!(next.data.counts.total, 2);
+    assert_eq!(ordered_ids(&next), [next_id]);
+    assert_eq!(next.data.rows[0].ticket.priority, TaskPriority::High);
+    assert_eq!(
+        next.data.rows[0].ticket.expected_completion_at.as_deref(),
+        Some("2026-12-06T09:00:00Z")
+    );
+
+    for changed in [
+        ProjectBoardRequest {
+            priority: None,
+            ..request.clone()
+        },
+        ProjectBoardRequest {
+            priority: Some(TaskPriority::Low),
+            ..request.clone()
+        },
+        ProjectBoardRequest {
+            order: Some(ProjectBoardOrder::Updated),
+            ..request.clone()
+        },
+    ] {
+        assert!(matches!(
+            f.service.project_board(&f.authority, &changed),
+            Err(Error::ResyncRequired)
+        ));
+    }
+    request.cursor = None;
+    request.limit = 100;
+    assert_eq!(read(&request).data.counts.total, 1);
+    request.overdue_as_of = None;
+    request.include_archived = true;
+    request.include_cancelled = true;
+    let unbounded = read(&request);
+    assert_eq!(unbounded.data.counts.cancelled, 1);
+    assert_eq!(unbounded.data.counts.total, 4);
+    assert!(overdue_ids(&unbounded).contains(&archived_id));
+    assert!(overdue_ids(&unbounded).contains(&cancelled_id));
+    assert!(overdue_ids(&unbounded).contains(&future_id));
+    assert!(!overdue_ids(&unbounded).contains(&sprint_id));
 }
 
 #[test]
@@ -1546,6 +1765,8 @@ fn overdue_omission_preserves_legacy_cursors_and_intersects_sprint_membership() 
     );
     let mut null = serde_json::to_value(&legacy).unwrap();
     null["overdue_as_of"] = serde_json::Value::Null;
+    null["order"] = serde_json::Value::Null;
+    null["priority"] = serde_json::Value::Null;
     let null: ProjectBoardRequest = serde_json::from_value(null).unwrap();
     assert_eq!(
         canonical_bytes(&f.service.project_board(&f.authority, &null).unwrap()).unwrap(),

@@ -38,15 +38,21 @@ test("feature shards partition package targets and additive owners exactly once"
   const agent = packages.find(item => item.name === "bamboo-agent");
   const agentShards = [
     ["ticket_runtime_files", "ticket_runtime_publication"],
-    ["ordinary_root_actor_writer", "ordinary_root_inbox_lifecycle"],
-    ["compact_subagent_facade", "remote_broker_activation"],
-    ["local_zero_tool_actor", "native_tool_ceiling"],
+    ["actor_recovery", "local_actor"],
+    ["actor_dispatch"],
+    ["project_shell_server", "ticket_runtime"],
   ];
   agentShards.forEach((names, index) => {
     const targets = integrationTargets(agent, "agent-tests-" + index);
     for (const name of names) assert.ok(targets.includes(name), name + " must belong to agent-tests-" + index);
   });
   const server = packages.find(item => item.name === "bamboo-server");
+  // The old main catalog used additive fixtures for these cases. Use the
+  // existing default owners on dev rather than selecting the cases twice.
+  assert.deepEqual(["server-tests-0", "server-tests-1"].filter(shard =>
+    integrationTargets(server, shard).includes("env_cache_isolation")), ["server-tests-1"]);
+  assert.equal(FEATURE_CONTEXTS.some(context => context.targets.some(target =>
+    (target.added || []).some(name => name.endsWith("startup_log_rejects_previous_launch_and_foreign_listener")))), false);
   assert.deepEqual(["server-tests-0", "server-tests-1"].filter(shard =>
     integrationTargets(server, shard).includes("ready_work_scheduler")), ["server-tests-1"]);
   assert.ok(!FEATURE_CONTEXTS.filter(context => context.package === server.name)
@@ -59,12 +65,11 @@ test("feature shards partition package targets and additive owners exactly once"
   "Budget owner HTTP cases use their default integration owner without additive repetition");
   assert.equal(packageShard("bamboo-tickets"), "packages-0");
   assert.equal(packageShard("bamboo-mcp"), "packages-2");
-  assert.deepEqual(SERVER_LIB_SHARDS.filter(shard =>
-    selectShard(packages, FEATURE_CONTEXTS, shard).featureContexts.some(context => context.package === server.name)),
-    ["server-browser"], "The feature context must stay with one default Server library catalog");
+  assert.equal(FEATURE_CONTEXTS.some(context => context.package === server.name), false);
   const sideChatCase = "handlers::agent::side_chat::tests::side_chat_runs_with_the_main_turn_retries_and_follows_its_source_lifecycle";
   const childToolCase = "tools::sub_agent_tests::new_child";
-  for (const name of ["browser::one", "handlers::agent::chat::browser::two", "handlers::agent::execute::x", childToolCase,
+  const credentialsCase = "handlers::settings::bamboo_config::credentials::tests::generic_mutations_reject_env_refs_without_changing_any_layer";
+  for (const name of [credentialsCase, "browser::one", "handlers::agent::chat::browser::two", "handlers::agent::execute::x", childToolCase,
     "handlers::settings::x", "app_state::x", "handlers::other", "misc::other", sideChatCase,
     "handlers::agent::tickets::token_budget::tests::verified_worker_credentials_cannot_read_or_configure_owner_budget",
     "handlers::agent::tickets::ready_policy::tests::verified_worker_credentials_cannot_observe_or_install_owner_policy"]) {
@@ -76,7 +81,7 @@ test("feature shards partition package targets and additive owners exactly once"
     assert.equal(matches.length, 1, `${name} must belong to exactly one server library shard`);
     assert.ok(defaultShardArguments(server, matches[0]).includes("--lib"));
     if (name === sideChatCase) assert.deepEqual(matches, ["server-handlers"]);
-    if (name === childToolCase) assert.deepEqual(matches, ["server-settings"]);
+    if (name === childToolCase || name === credentialsCase) assert.deepEqual(matches, ["server-settings"]);
   }
   assert.throws(() => selectShard(packages, FEATURE_CONTEXTS, "unknown"));
 });
@@ -86,7 +91,7 @@ test("actual Cargo runs split agent and server targets, doctests and examples on
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   for (const dir of ["src", "tests", "examples", "server/src", "server/tests", "server/examples", "recorder/src"]) fs.mkdirSync(path.join(root, dir), { recursive: true });
   fs.writeFileSync(path.join(root, "Cargo.toml"), '[package]\nname="bamboo-agent"\nversion="0.0.0"\nedition="2021"\n[workspace]\nmembers=[".","server","recorder"]\ndefault-members=[".","server"]\n');
-  fs.writeFileSync(path.join(root, "server/Cargo.toml"), '[package]\nname="bamboo-server"\nversion="0.0.0"\nedition="2021"\n[features]\ntest-utils=[]\n[[test]]\nname="env_cache_isolation"\nrequired-features=["test-utils"]\n');
+  fs.writeFileSync(path.join(root, "server/Cargo.toml"), '[package]\nname="bamboo-server"\nversion="0.0.0"\nedition="2021"\n[features]\ntest-utils=[]\n');
   fs.writeFileSync(path.join(root, "recorder/Cargo.toml"), '[package]\nname="bamboo-tool-event-recorder-example"\nversion="0.0.0"\nedition="2021"\n');
   fs.writeFileSync(path.join(root, "recorder/src/lib.rs"), 'pub fn recorder() {}\n');
   const record = name => `use std::io::Write;writeln!(std::fs::OpenOptions::new().create(true).append(true).open(std::env::var("TEST_EVIDENCE").unwrap()).unwrap(),"${name}").unwrap();`;
@@ -105,9 +110,8 @@ test("actual Cargo runs split agent and server targets, doctests and examples on
 '#[test] fn other(){' + record("srv-other") + '}\n' +
 '#[cfg(feature="test-utils")] #[test] fn additive(){' + record("server-additive") + '}\n');
   fs.writeFileSync(path.join(root, "server/examples/demo.rs"), 'fn main(){}\n');
-  const serverTargets = Array.from({ length: 12 }, (_, i) => `srv_target_${i}`);
+  const serverTargets = ["env_cache_isolation", ...Array.from({ length: 12 }, (_, i) => `srv_target_${i}`)];
   for (const name of serverTargets) fs.writeFileSync(path.join(root, "server/tests", name + ".rs"), `#[test]fn check(){${record(name)}}\n`);
-  fs.writeFileSync(path.join(root, "server/tests/env_cache_isolation.rs"), '#[test]fn gated(){' + record("server-gated") + '}\n');
   const baseEnv = { ...process.env, RUNNER_TEMP: root, TEST_EVIDENCE: path.join(root, "evidence"), CARGO_INCREMENTAL: "0" };
   assert.equal(spawnSync("cargo", ["generate-lockfile", "--offline"], { cwd: root, env: baseEnv }).status, 0);
   const metadata = JSON.parse(spawnSync("cargo", ["metadata", "--locked", "--format-version", "1", "--no-deps"],
@@ -117,7 +121,6 @@ test("actual Cargo runs split agent and server targets, doctests and examples on
   const featureContexts = [{
     package: "bamboo-server", features: ["test-utils"], targets: [
       { name: "bamboo_server", kind: "lib", added: ["additive"] },
-      { name: "env_cache_isolation", kind: "test", added: ["gated"] },
     ],
   }];
   for (const shard of ["agent-core", "agent-tests-0", "agent-tests-1", "agent-tests-2", "agent-tests-3", ...SERVER_LIB_SHARDS, "server-tests-0", "server-tests-1"]) {
@@ -134,7 +137,7 @@ test("actual Cargo runs split agent and server targets, doctests and examples on
     }
   }
   assert.deepEqual(fs.readFileSync(baseEnv.TEST_EVIDENCE, "utf8").trim().split("\n").sort(),
-    ["binary", "unit", "server-additive", "server-gated", ...targets, ...serverTargets, ...serverGroups.map(name => "srv-" + name)].sort());
+    ["binary", "unit", "server-additive", ...targets, ...serverTargets, ...serverGroups.map(name => "srv-" + name)].sort());
 });
 
 function packageMetadata(name, targets = []) { return { id: name, name, targets, features: {} }; }
@@ -164,7 +167,7 @@ test("ordinary owners preserve isolated defaults and feature owners select only 
       assert.deepEqual(args.slice(args.indexOf("--") + 1), SERIAL_STORAGE_SELECTORS.flatMap((name) => ["--skip", name]));
     } else assert.ok(!args.includes("--"));
   }
-  assert.equal(FEATURE_CONTEXTS.flatMap((context) => context.targets.flatMap((target) => target.added)).length, 23);
+  assert.equal(FEATURE_CONTEXTS.flatMap((context) => context.targets.flatMap((target) => target.added)).length, 20);
   assert.ok(FEATURE_CONTEXTS.find((context) => context.package === "bamboo-infrastructure")
     .targets.find((target) => target.name === "bamboo_infrastructure").added
     .includes("telemetry::config::tests::zero_export_sampling_keeps_local_spans_without_sending_them"));
@@ -242,30 +245,28 @@ test("new or removed feature cases fail closed without rerunning common defaults
   }
 });
 
-test("A95 live target catalogs keep the shared helper additive only for publication", (t) => {
+test("Ticket fault targets run only their additive cases", (t) => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "bamboo-target-runtime-")));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const helper = "fixture::startup_log_rejects_previous_launch_and_foreign_listener";
-  // Original run40425939556/Mbc2a artifact12702667670: publication was empty;
-  // files already passed this helper in its default harness. Preserve that RED.
+  const defaultCase = "actual_native_worker_writes_only_its_git_worktree_and_submits_managed_code";
   const before = { "test/ticket_runtime_publication": [], "test/ticket_runtime_files": [
-    "actual_native_worker_writes_only_its_git_worktree_and_submits_managed_code",
-    "expired_capacity_lease_cannot_admit_same_worktree_while_native_pid_is_alive", helper,
+    defaultCase,
+    "expired_capacity_lease_cannot_admit_same_worktree_while_native_pid_is_alive",
     "inspect_uses_fresh_connection_after_idle_peer_close_without_retry"] };
   const context = FEATURE_CONTEXTS.find(item => item.package === "bamboo-agent");
-  // Publication's four names came from the original failure. The files extension
-  // is the existing reviewed source expectation, not an observed feature PASS.
-  const after = { "test/ticket_runtime_publication": [helper,
+  const after = { "test/ticket_runtime_publication": [
     "actual_admission_exit_retains_exact_prepared_run_without_worker_execution",
     "actual_intent_exit_before_or_after_head_never_launches_unpublished_or_unknown_work",
     "actual_result_exit_recovers_submission_before_broker_ack_without_reexecution"].sort(),
     "test/ticket_runtime_files": [...before["test/ticket_runtime_files"],
       "actual_stopped_native_unknown_file_is_reconciled_offline_without_rewriting_or_acceptance"].sort() };
-  assert.equal(context.targets[0].added.filter(name => name === helper).length, 1);
-  assert.equal(context.targets[1].added.includes(helper), false);
   validateFeatureCatalog(context, before, after);
-  assert.throws(() => validateFeatureCatalog({ ...context, targets: context.targets.map(target => ({
-    ...target, added: target.added.filter(name => name !== helper) })) }, before, after), /Unowned additive cases/);
+  // Original run 40425939556 included a duplicate fixture case in the
+  // feature publication catalog. The default Ticket owner now runs it once.
+  assert.throws(() => validateFeatureCatalog(context, before, {
+    ...after, "test/ticket_runtime_publication": [...after["test/ticket_runtime_publication"], helper],
+  }), /Unowned additive cases/);
 
   const metadata = metadataFixture();
   metadata.packages[0].targets = context.targets.map(target => ({ name: target.name, kind: [target.kind], test: true }));
@@ -299,7 +300,7 @@ test("A95 live target catalogs keep the shared helper additive only for publicat
         for (const row of rows) fs.writeSync(options.stdio[1], JSON.stringify(row) + "\n");
         if (runtime) {
           const names = args.slice(args.indexOf("--") + 1).filter(name => !name.startsWith("--"));
-          if (!publication && fault === "repeated-default") names.push(helper);
+          if (!publication && fault === "repeated-default") names.push(defaultCase);
           for (const name of names) fs.writeSync(options.stdio[1], "test " + name + " ... ok\n");
         }
         return { status: publication && fault === "exit" ? 23 : 0 };
@@ -308,8 +309,7 @@ test("A95 live target catalogs keep the shared helper additive only for publicat
     const runtimeCalls = calls.filter(args => !args.includes("--no-run"));
     assert.equal(runtimeCalls.length, 2, "the other target retains its result after a failure");
     assert.deepEqual(runtimeCalls.map(args => args[args.indexOf("--test") + 1]), context.targets.map(target => target.name));
-    assert.equal(runtimeCalls[0].includes(helper), true);
-    assert.equal(runtimeCalls[1].includes(helper), false, "files' default helper never repeats");
+    assert.ok(runtimeCalls.every(args => !args.includes(helper) && !args.includes(defaultCase)));
     assert.equal(result.status === 0, fault === "none", fault);
     const progress = JSON.parse(fs.readFileSync(path.join(result.directory, "progress.json"), "utf8"));
     assert.equal(progress.complete, fault === "none", fault);

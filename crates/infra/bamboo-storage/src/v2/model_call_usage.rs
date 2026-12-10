@@ -1,0 +1,366 @@
+use std::{io, path::Path};
+
+use bamboo_domain::{
+    ChildActorRuntimeWrite, ChildModelCallUsageReceipt, ProviderModelCallUsage,
+    RootActorRuntimeWrite, RootModelCallUsageReceipt,
+};
+use serde::{de::DeserializeOwned, Serialize};
+use uuid::Uuid;
+
+use super::{
+    durable_atomic_write_blocking, sync_parent_directory_entry_blocking, validate_session_id,
+    DurableWritePhase, SessionStoreV2,
+};
+
+const SCHEMA_VERSION: u8 = 1;
+
+fn root_receipt_filename(call_id: Uuid) -> String {
+    format!("root-model-call-usage-{call_id}.json")
+}
+
+fn child_receipt_filename(call_id: Uuid) -> String {
+    format!("child-model-call-usage-{call_id}.json")
+}
+
+fn read_receipt<T: DeserializeOwned>(
+    path: &Path,
+    schema_version: impl FnOnce(&T) -> u8,
+) -> io::Result<Option<T>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid usage receipt file",
+            ))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let receipt = serde_json::from_slice(&std::fs::read(path)?)?;
+    if schema_version(&receipt) != SCHEMA_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported usage receipt schema",
+        ));
+    }
+    Ok(Some(receipt))
+}
+
+/// The calling writer job holds the physical guards through the revalidation,
+/// durable publication, and any failed-write cleanup.
+fn commit_receipt<T: DeserializeOwned + Serialize + PartialEq>(
+    path: &Path,
+    receipt: &T,
+    schema_version: impl FnOnce(&T) -> u8,
+    revalidate: &dyn Fn() -> io::Result<()>,
+) -> io::Result<()> {
+    if let Some(existing) = read_receipt(path, schema_version)? {
+        if &existing != receipt {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "model call ID already has a different usage receipt",
+            ));
+        }
+        revalidate()?;
+        // Finish a retry if the original rename landed before its
+        // directory sync returned.
+        return sync_parent_directory_entry_blocking(path);
+    }
+    let bytes = serde_json::to_vec(receipt)?;
+    durable_atomic_write_blocking(path, &bytes, |phase| {
+        if phase == DurableWritePhase::BeforeReplace {
+            revalidate()?;
+        }
+        Ok(())
+    })
+}
+
+impl SessionStoreV2 {
+    pub(super) async fn commit_root_model_call_usage_impl(
+        &self,
+        owner: &RootActorRuntimeWrite,
+        call: ProviderModelCallUsage,
+    ) -> io::Result<()> {
+        validate_session_id(&owner.fence.actor_id)?;
+        let path = self
+            .sessions_dir
+            .join(&owner.fence.actor_id)
+            .join(root_receipt_filename(call.call_id));
+        let receipt = RootModelCallUsageReceipt {
+            schema_version: SCHEMA_VERSION,
+            root_session_id: owner.fence.actor_id.clone(),
+            session_created_at: owner.created_at,
+            run_id: owner.fence.run_id.clone(),
+            activation_attempt: owner.fence.attempt,
+            call,
+        };
+        self.publish_root_actor_runtime_event_impl(
+            owner,
+            Box::new(move |revalidate| {
+                commit_receipt(&path, &receipt, |stored| stored.schema_version, revalidate)
+            }),
+        )
+        .await
+    }
+
+    /// Look up the immutable receipt for a previously observed call ID.
+    pub async fn load_root_model_call_usage(
+        &self,
+        root_session_id: &str,
+        call_id: Uuid,
+    ) -> io::Result<Option<RootModelCallUsageReceipt>> {
+        validate_session_id(root_session_id)?;
+        let root_session_id = root_session_id.to_owned();
+        let path = self
+            .sessions_dir
+            .join(&root_session_id)
+            .join(root_receipt_filename(call_id));
+        tokio::task::spawn_blocking(move || {
+            let receipt = read_receipt(&path, |stored: &RootModelCallUsageReceipt| {
+                stored.schema_version
+            })?;
+            if receipt.as_ref().is_some_and(|receipt| {
+                receipt.root_session_id != root_session_id || receipt.call.call_id != call_id
+            }) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "usage receipt identity mismatch",
+                ));
+            }
+            Ok(receipt)
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
+    pub(super) async fn commit_child_model_call_usage_impl(
+        &self,
+        owner: &ChildActorRuntimeWrite,
+        call: ProviderModelCallUsage,
+    ) -> io::Result<()> {
+        validate_session_id(&owner.root_session_id)?;
+        validate_session_id(&owner.fence.actor_id)?;
+        let path = self
+            .abs_path_from_rel(&Self::child_rel_path(
+                &owner.root_session_id,
+                &owner.fence.actor_id,
+            ))
+            .join(child_receipt_filename(call.call_id));
+        let receipt = ChildModelCallUsageReceipt {
+            schema_version: SCHEMA_VERSION,
+            root_session_id: owner.root_session_id.clone(),
+            child_session_id: owner.fence.actor_id.clone(),
+            session_created_at: owner.created_at,
+            run_id: owner.fence.run_id.clone(),
+            activation_attempt: owner.fence.attempt,
+            call,
+        };
+        self.publish_child_actor_runtime_event_impl(
+            owner,
+            Box::new(move |revalidate| {
+                commit_receipt(&path, &receipt, |stored| stored.schema_version, revalidate)
+            }),
+        )
+        .await
+    }
+
+    /// Look up the immutable receipt for a previously observed Child call ID.
+    pub async fn load_child_model_call_usage(
+        &self,
+        root_session_id: &str,
+        child_session_id: &str,
+        call_id: Uuid,
+    ) -> io::Result<Option<ChildModelCallUsageReceipt>> {
+        validate_session_id(root_session_id)?;
+        validate_session_id(child_session_id)?;
+        let path = self
+            .abs_path_from_rel(&Self::child_rel_path(root_session_id, child_session_id))
+            .join(child_receipt_filename(call_id));
+        let root_session_id = root_session_id.to_owned();
+        let child_session_id = child_session_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let receipt = read_receipt(&path, |stored: &ChildModelCallUsageReceipt| {
+                stored.schema_version
+            })?;
+            if receipt.as_ref().is_some_and(|receipt| {
+                receipt.root_session_id != root_session_id
+                    || receipt.child_session_id != child_session_id
+                    || receipt.call.call_id != call_id
+            }) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "usage receipt identity mismatch",
+                ));
+            }
+            Ok(receipt)
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bamboo_domain::{
+        ActorActivationClaim, ActorActivationFinish, ActorDirectoryPort, ModelCallStatus,
+        ModelTokenUsage, ProviderUsageEvidence, Session, Storage,
+    };
+    use chrono::Utc;
+
+    use super::*;
+
+    async fn start(
+        store: &SessionStoreV2,
+        session: &Session,
+        run_id: &str,
+    ) -> RootActorRuntimeWrite {
+        let now = Utc::now();
+        let owner = store
+            .claim_activation(&ActorActivationClaim {
+                actor_id: session.id.clone(),
+                run_id: run_id.into(),
+                lease_owner: format!("worker-{run_id}"),
+                lease_expires_at: now + chrono::TimeDelta::minutes(1),
+                inbox_generation: 0,
+                placement_ref: None,
+                now,
+            })
+            .await
+            .unwrap();
+        let fence = owner.fence();
+        store.start_activation(&fence, Utc::now()).await.unwrap();
+        RootActorRuntimeWrite {
+            fence,
+            created_at: session.created_at,
+            conversation_generation: session.conversation_generation_observation(),
+        }
+    }
+
+    #[tokio::test]
+    async fn root_model_call_usage_replays_once_across_writers_and_restart() {
+        let data = tempfile::tempdir().unwrap();
+        let first = SessionStoreV2::new(data.path().to_owned()).await.unwrap();
+        let root = Session::new("usage-root", "synthetic-model");
+        first.save_session(&root).await.unwrap();
+        let owner = start(&first, &root, "original-run").await;
+        let second = SessionStoreV2::new(data.path().to_owned()).await.unwrap();
+        let call = ProviderModelCallUsage {
+            call_id: Uuid::new_v4(),
+            provider_id: Some("synthetic-provider".into()),
+            model_id: Some("synthetic-model".into()),
+            status: ModelCallStatus::Success,
+            usage: ProviderUsageEvidence::Confirmed {
+                counts: ModelTokenUsage {
+                    cache_read_input_tokens: Some(0),
+                    ..Default::default()
+                },
+                total_tokens: Some(11),
+            },
+        };
+        let (a, b) = tokio::join!(
+            first.commit_root_model_call_usage(&owner, call.clone()),
+            second.commit_root_model_call_usage(&owner, call.clone())
+        );
+        a.unwrap();
+        b.unwrap();
+        drop(first);
+        drop(second);
+
+        let reopened = SessionStoreV2::new(data.path().to_owned()).await.unwrap();
+        reopened
+            .commit_root_model_call_usage(&owner, call.clone())
+            .await
+            .unwrap();
+        let orig = reopened
+            .load_root_model_call_usage(&root.id, call.call_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(orig.run_id, owner.fence.run_id);
+        assert_eq!(orig.activation_attempt, owner.fence.attempt);
+        assert_eq!(orig.session_created_at, root.created_at);
+        assert_eq!(orig.call, call);
+        let mut different = call.clone();
+        different.usage = ProviderUsageEvidence::Unavailable;
+        assert_eq!(
+            reopened
+                .commit_root_model_call_usage(&owner, different)
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists,
+        );
+
+        reopened
+            .finish_activation(&owner.fence, Utc::now(), ActorActivationFinish::Succeeded)
+            .await
+            .unwrap();
+        let replacement = start(&reopened, &root, "replacement-run").await;
+        assert_eq!(
+            reopened
+                .commit_root_model_call_usage(&owner, call.clone())
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock,
+        );
+        assert_eq!(
+            reopened
+                .commit_root_model_call_usage(&replacement, call.clone())
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists,
+        );
+        let next = ProviderModelCallUsage {
+            call_id: Uuid::new_v4(),
+            ..call.clone()
+        };
+        assert_eq!(
+            reopened
+                .commit_root_model_call_usage(&owner, next.clone())
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock,
+        );
+        assert_eq!(
+            reopened
+                .load_root_model_call_usage(&root.id, next.call_id)
+                .await
+                .unwrap(),
+            None
+        );
+        reopened
+            .commit_root_model_call_usage(&replacement, next.clone())
+            .await
+            .unwrap();
+        let new = reopened
+            .load_root_model_call_usage(&root.id, next.call_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(new.run_id, replacement.fence.run_id);
+        assert_eq!(new.activation_attempt, replacement.fence.attempt);
+        assert_eq!(
+            reopened
+                .load_root_model_call_usage(&root.id, call.call_id)
+                .await
+                .unwrap(),
+            Some(orig)
+        );
+        let usage_count = std::fs::read_dir(reopened.sessions_dir.join(&root.id))
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("root-model-call-usage-")
+            })
+            .count();
+        assert_eq!(usage_count, 2);
+    }
+}

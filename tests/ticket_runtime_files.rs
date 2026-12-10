@@ -4,8 +4,10 @@
 #![cfg(unix)]
 #[path = "support/ticket_runtime.rs"]
 mod fixture;
-use fixture::{command, post, Fixture};
-use serde_json::json;
+use fixture::{
+    command, dispatch_response_with_settings_retry, dispatch_with_settings_retry, post, Fixture,
+};
+use serde_json::{json, Value};
 use std::{path::Path, process::Command, sync::atomic::Ordering, time::Duration};
 #[path = "ticket_runtime_files/post_reap.rs"]
 mod post_reap;
@@ -501,7 +503,7 @@ async fn expired_capacity_lease_cannot_admit_same_worktree_while_native_pid_is_a
         json!([{"op":"start","work_id":a,"temp_id":"aa","workspace":workspace}]),
     )
     .await;
-    let dispatched = post(&f.client, &f.base, "/tickets/dispatch", &start).await;
+    let dispatched = dispatch_with_settings_retry(&f.client, &f.base, &start).await;
     assert_eq!(dispatched["errors"], json!([]), "{dispatched}");
     tokio::time::timeout(Duration::from_secs(30), async {
         while f.probe.held.load(Ordering::SeqCst) != 1 {
@@ -594,15 +596,18 @@ async fn expired_capacity_lease_cannot_admit_same_worktree_while_native_pid_is_a
         json!([{"op":"start","work_id":b,"temp_id":"bb","workspace":workspace}]),
     )
     .await;
-    let response = f
-        .client
-        .post(format!("{}/tickets/dispatch", f.base))
-        .json(&blocked)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status().as_u16(), 423);
-    assert!(response.text().await.unwrap().contains("resource_blocked"));
+    let (status, body) = dispatch_response_with_settings_retry(&f.client, &f.base, &blocked).await;
+    assert_eq!(status, reqwest::StatusCode::LOCKED, "{body}");
+    let response: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        response["error"]["message"],
+        "resource_blocked: workspace has an unconfirmed or active owner"
+    );
+    assert_eq!(
+        unsafe { libc::kill(pid as i32, 0) },
+        0,
+        "original native worker is still alive after the workspace refusal"
+    );
     assert_eq!(
         std::fs::read_to_string(tree.join("answer.rs")).unwrap(),
         "pub fn answer() -> u8 { 0 }\n"
@@ -641,7 +646,7 @@ async fn expired_capacity_lease_cannot_admit_same_worktree_while_native_pid_is_a
     )
     .await;
     let provider_calls_before_b = f.probe.calls.load(Ordering::SeqCst);
-    let admitted = post(&f.client, &f.base, "/tickets/dispatch", &start_b).await;
+    let admitted = dispatch_with_settings_retry(&f.client, &f.base, &start_b).await;
     assert_eq!(admitted["errors"], json!([]), "{admitted}");
     let inspect = json!({"ids":[b],"depth":0,"sections":["assignments","submissions"],"budget_bytes":65536,"fixed_commit":null});
     let mut last = post_reap::LastInspect::default();

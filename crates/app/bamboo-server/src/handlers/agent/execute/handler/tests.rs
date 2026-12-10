@@ -90,7 +90,10 @@ fn execute_response_payload_formats_status_and_events_url() {
 
 #[actix_web::test]
 async fn single_chat_no_work_distinguishes_new_input_from_idle_resume_and_sync_mismatch() {
-    use super::{response::completed_response, ExecuteOrigin};
+    use super::{
+        response::{completed_response, yielded_response, QueuedChatHandoff},
+        ExecuteOrigin,
+    };
     use crate::handlers::agent::chat::ChatResponse;
 
     let input = ChatResponse {
@@ -109,15 +112,37 @@ async fn single_chat_no_work_distinguishes_new_input_from_idle_resume_and_sync_m
         has_pending_user_message: false,
     };
     let mismatch = bamboo_engine::session_app::types::ExecuteSyncReason::MessageCountMismatch;
-    for (origin, reason, expected) in [
-        (ExecuteOrigin::Chat(&input), None, "queued"),
-        (ExecuteOrigin::Http, None, "completed"),
-        (ExecuteOrigin::Chat(&input), Some(mismatch), "completed"),
+    let chat = ExecuteOrigin::Chat {
+        input: &input,
+        admitted_birth: None,
+    };
+    for (response, origin, reason, expected, handoff) in [
+        (
+            completed_response as fn(_, _, _) -> _,
+            chat,
+            None,
+            "queued",
+            true,
+        ),
+        (yielded_response, chat, None, "queued", false),
+        (
+            completed_response,
+            ExecuteOrigin::Http,
+            None,
+            "completed",
+            false,
+        ),
+        (completed_response, chat, Some(mismatch), "completed", false),
+        (yielded_response, chat, Some(mismatch), "completed", false),
     ] {
-        let response = completed_response(
+        let response = response(
             origin,
             "session",
             super::server_snapshot_to_sync_info(&snapshot, reason),
+        );
+        assert_eq!(
+            response.extensions().get::<QueuedChatHandoff>().is_some(),
+            handoff
         );
         assert_eq!(response.status(), actix_web::http::StatusCode::OK);
         let bytes = actix_web::body::to_bytes(response.into_body())
@@ -127,7 +152,7 @@ async fn single_chat_no_work_distinguishes_new_input_from_idle_resume_and_sync_m
         assert_eq!(body["status"], expected);
         assert_eq!(body["sync"]["need_sync"], reason.is_some());
         assert!(body.get("run_id").is_none());
-        if matches!(origin, ExecuteOrigin::Chat(_)) {
+        if matches!(origin, ExecuteOrigin::Chat { .. }) {
             assert_eq!(body["message_id"], "new-input");
             assert_eq!(body["ingress_seq"], 2);
         }

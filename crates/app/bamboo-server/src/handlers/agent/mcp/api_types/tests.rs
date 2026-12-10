@@ -29,6 +29,7 @@ fn into_internal_builds_stdio_server_with_defaults() {
         reconnect: None,
         allowed_tools: vec!["read".to_string()],
         denied_tools: vec!["write".to_string()],
+        task_tools: vec!["read".to_string()],
     };
 
     let config = request
@@ -39,6 +40,8 @@ fn into_internal_builds_stdio_server_with_defaults() {
     assert_eq!(config.id, "server-a");
     assert_eq!(config.allowed_tools, vec!["read"]);
     assert_eq!(config.denied_tools, vec!["write"]);
+    assert_eq!(config.task_tools, vec!["read"]);
+    assert_eq!(super::to_api_config(&config).task_tools, vec!["read"]);
     match config.transport {
         TransportConfig::Stdio(stdio) => {
             assert_eq!(stdio.command, "npx");
@@ -72,6 +75,7 @@ fn into_internal_rejects_conflicting_transport_fields() {
         reconnect: None,
         allowed_tools: Vec::new(),
         denied_tools: Vec::new(),
+        task_tools: Vec::new(),
     };
 
     let error = request
@@ -100,6 +104,7 @@ fn to_api_config_masks_stdio_env_values() {
         reconnect: ReconnectConfig::default(),
         allowed_tools: Vec::new(),
         denied_tools: Vec::new(),
+        task_tools: Vec::new(),
     };
 
     let api_config = super::to_api_config(&config);
@@ -133,6 +138,7 @@ fn to_api_config_masks_http_header_values() {
         reconnect: ReconnectConfig::default(),
         allowed_tools: Vec::new(),
         denied_tools: Vec::new(),
+        task_tools: Vec::new(),
     };
 
     let api_config = super::to_api_config(&config);

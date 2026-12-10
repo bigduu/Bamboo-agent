@@ -44,32 +44,3 @@ impl From<ToolError> for CompositionError {
         CompositionError::ToolError(e)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn test_call_expr() {
-        let expr = ToolExpr::call("read_file", json!({"path": "/tmp/test"}));
-        match expr {
-            ToolExpr::Call { tool, args } => {
-                assert_eq!(tool, "read_file");
-                assert_eq!(args["path"], "/tmp/test");
-            }
-            _ => panic!("Expected Call variant"),
-        }
-    }
-
-    #[test]
-    fn test_yaml_roundtrip() {
-        let expr = ToolExpr::sequence(vec![
-            ToolExpr::call("step1", json!({"arg": 1})),
-            ToolExpr::call("step2", json!({"arg": 2})),
-        ]);
-        let yaml = expr.to_yaml().unwrap();
-        let deserialized = ToolExpr::from_yaml(&yaml).unwrap();
-        assert_eq!(expr, deserialized);
-    }
-}

@@ -43,6 +43,26 @@ pub fn build_http_client(config: &Config) -> Result<Client, LLMError> {
     Ok(client_builder(config)?.build()?)
 }
 
+/// Pin inference to the configured endpoint instead of allowing redirect-driven
+/// replay of the request body on a different path or origin.
+pub(crate) fn build_pinned_inference_client(config: &Config) -> Result<Client, LLMError> {
+    Ok(client_builder(config)?
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?)
+}
+
+/// Owned local gateways must not consult configured or environment proxies.
+pub(crate) fn build_direct_gateway_client(work: bool) -> Result<Client, LLMError> {
+    let builder = provider_client_builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none());
+    Ok(if work {
+        builder.retry(reqwest::retry::never()).build()?
+    } else {
+        builder.build()?
+    })
+}
+
 pub(crate) fn default_http_client() -> Client {
     provider_client_builder()
         .build()

@@ -83,6 +83,8 @@ async fn runner_style_child_run_over_the_bus_with_a_real_subprocess() {
         activation_run_id: Some("activation-child-e2e".into()),
         execution_epoch: 7,
         forwarded_idle_drafts: false,
+        session_peer_discovery: false,
+        session_peer_send: false,
         initial_session_messages: Vec::new(),
         secrets: Default::default(),
     }))
@@ -215,6 +217,8 @@ async fn one_warm_worker_serves_two_sequential_runs() {
             activation_run_id: None,
             execution_epoch: 0,
             forwarded_idle_drafts: false,
+            session_peer_discovery: false,
+            session_peer_send: false,
             initial_session_messages: Vec::new(),
             secrets: Default::default(),
         }))
@@ -360,6 +364,8 @@ async fn one_cluster_worker_multiplexes_200_concurrent_runs_end_to_end() {
                 activation_run_id: Some(activation_id.clone()),
                 execution_epoch: run + 1,
                 forwarded_idle_drafts: false,
+                session_peer_discovery: false,
+                session_peer_send: false,
                 initial_session_messages: Vec::new(),
                 secrets: Default::default(),
             }))
@@ -415,6 +421,8 @@ async fn one_cluster_worker_multiplexes_200_concurrent_runs_end_to_end() {
                     }
                     ChildFrame::ApprovalRequest { .. }
                     | ChildFrame::OwnedTreeRequest { .. }
+                    | ChildFrame::PeerTargetsRequest { .. }
+                    | ChildFrame::PeerMessageRequest { .. }
                     | ChildFrame::SubAgentRequest { .. }
                     | ChildFrame::SessionMessageAdmitted { .. } => {
                         panic!("echo run {run} emitted an unexpected control frame")

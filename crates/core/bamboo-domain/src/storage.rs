@@ -311,6 +311,23 @@ pub trait Storage: Send + Sync {
         ))
     }
 
+    fn supports_child_model_call_usage(&self) -> bool {
+        false
+    }
+
+    /// Commit one provider receipt under the exact active Child writer.
+    /// A replay with the same contents is idempotent.
+    async fn commit_child_model_call_usage(
+        &self,
+        _owner: &ChildActorRuntimeWrite,
+        _call: crate::ProviderModelCallUsage,
+    ) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "storage backend does not support Child model call usage",
+        ))
+    }
+
     /// Bind an Inbox to this exact Root execution before opting into owned
     /// claims. Unsupported/custom queues fail closed, without a legacy claim.
     fn bind_root_actor_inbox(
@@ -391,6 +408,23 @@ pub trait Storage: Send + Sync {
     /// claimed execution whose writes fall back to an ordinary snapshot save.
     fn supports_root_actor_runtime_write(&self) -> bool {
         false
+    }
+
+    fn supports_root_model_call_usage(&self) -> bool {
+        false
+    }
+
+    /// Commit one provider receipt under the exact active Root writer.
+    /// A replay with the same contents is idempotent.
+    async fn commit_root_model_call_usage(
+        &self,
+        _owner: &RootActorRuntimeWrite,
+        _call: crate::ProviderModelCallUsage,
+    ) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "storage backend does not support Root model call usage",
+        ))
     }
 
     /// Publish a synchronous runtime event through the same current-owner
@@ -1367,6 +1401,16 @@ pub trait Storage: Send + Sync {
         publish: RootActorRuntimePublisher,
     ) -> std::io::Result<Option<Session>> {
         let _ = (expected, before, error, publish);
+        Ok(None)
+    }
+
+    /// Confirm that this exact repaired Child run lost its Actor lease before
+    /// a Host completion was committed. The time describes logical failure,
+    /// not proof that a Worker stopped or that its work had no side effects.
+    async fn confirmed_reconciled_child_failure(
+        &self,
+        _expected: &Session,
+    ) -> std::io::Result<Option<chrono::DateTime<chrono::Utc>>> {
         Ok(None)
     }
 

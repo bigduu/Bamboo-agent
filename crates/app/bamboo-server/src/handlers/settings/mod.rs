@@ -31,15 +31,18 @@ pub use access_control::{
     pair_device, revoke_device, rotate_device, update_access_password, verify_access_password,
     PairingCodeEntry, PairingCodeGuard, RootPasswordGuard,
 };
+pub(crate) use bamboo_config::MAGPIE_MANAGEMENT_KEY;
 pub use bamboo_config::{
-    clear_credential, confirm_config_recovery, detect_codex_cli, get_bamboo_config,
-    get_bamboo_tools, get_config_recovery_status, get_connect_config, get_credential_status,
-    get_live_config_health, get_mcp_section, get_model_limit_defaults, get_notification_config,
-    get_provider_section, get_provider_settings_section, get_proxy_auth_status, get_typed_section,
-    list_credentials, put_connect_config, put_mcp_section, put_notification_config,
-    put_provider_section, put_provider_settings_section, put_typed_section, replace_credential,
-    reset_bamboo_config, reset_credentials, reset_typed_section, resolve_model_limit_windows,
-    set_bamboo_config, set_proxy_auth, validate_bamboo_config_patch, ProxyAuthPayload,
+    clear_credential, confirm_config_recovery, connect_bound_magpie_provider,
+    connect_magpie_provider, detect_codex_cli, disconnect_bound_magpie_provider,
+    disconnect_magpie_provider, get_bamboo_config, get_bamboo_tools, get_bound_magpie_capability,
+    get_config_recovery_status, get_connect_config, get_credential_status, get_live_config_health,
+    get_mcp_section, get_model_limit_defaults, get_notification_config, get_provider_section,
+    get_provider_settings_section, get_proxy_auth_status, get_typed_section, list_credentials,
+    put_connect_config, put_mcp_section, put_notification_config, put_provider_section,
+    put_provider_settings_section, put_typed_section, replace_credential, reset_bamboo_config,
+    reset_credentials, reset_typed_section, resolve_model_limit_windows, set_bamboo_config,
+    set_proxy_auth, validate_bamboo_config_patch, ProxyAuthPayload,
 };
 pub use cluster_fabric::{
     create_cluster, create_node, delete_cluster, delete_node, get_node, list_nodes, node_deploy,
@@ -59,8 +62,9 @@ pub use permission::{
 };
 pub use provider::{fetch_catalog_models, get_provider_catalog, reload_provider_config};
 pub use provider_instances::{
-    create_provider_instance, delete_provider_instance, list_provider_instances,
-    probe_provider_model, set_default_provider_instance, update_provider_instance,
+    create_provider_instance_route, delete_provider_instance, get_provider_create_operation,
+    list_provider_instances, probe_provider_model, set_default_provider_instance,
+    update_provider_instance,
 };
 pub use redaction::{redact_config_for_api, redact_providers_for_api};
 pub use setup::{get_setup_status, mark_setup_complete, mark_setup_incomplete};

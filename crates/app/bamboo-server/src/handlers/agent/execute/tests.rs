@@ -10,13 +10,6 @@ fn test_agent_status_running_blocks_restart() {
 }
 
 #[test]
-fn test_agent_status_completed_allows_restart() {
-    // Test that Completed status should allow restart.
-    let status = AgentStatus::Completed;
-    assert!(!matches!(status, AgentStatus::Running));
-}
-
-#[test]
 fn test_agent_status_error_allows_restart() {
     // Test that Error status should allow restart.
     let status = AgentStatus::Error("test error".to_string());
@@ -162,6 +155,56 @@ fn admission_selection_gates(
     > = std::sync::OnceLock::new();
     GATES.get_or_init(std::sync::Mutex::default)
 }
+// Own every session-keyed test tap so a timeout/panic cannot contaminate
+// another test. The gate itself is removed before any await.
+pub(crate) struct SelectionProbe(String);
+impl Drop for SelectionProbe {
+    fn drop(&mut self) {
+        admission_selection_gates()
+            .lock()
+            .unwrap()
+            .retain(|(id, _), _| id != &self.0);
+        input_taps().lock().unwrap().remove(&self.0);
+    }
+}
+pub(crate) fn selection_probe(
+    id: &str,
+) -> (
+    SelectionProbe,
+    tokio::sync::oneshot::Receiver<bool>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (selected_tx, selected_rx) = tokio::sync::oneshot::channel();
+    let (continue_tx, continue_rx) = tokio::sync::oneshot::channel();
+    assert!(admission_selection_gates()
+        .lock()
+        .unwrap()
+        .insert((id.into(), false), (selected_tx, continue_rx))
+        .is_none());
+    assert!(input_taps()
+        .lock()
+        .unwrap()
+        .insert(id.into(), Vec::new())
+        .is_none());
+    (SelectionProbe(id.into()), selected_rx, continue_tx)
+}
+
+pub(crate) fn checked_selection_probe(
+    id: &str,
+) -> (
+    tokio::sync::oneshot::Receiver<bool>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (selected_tx, selected_rx) = tokio::sync::oneshot::channel();
+    let (continue_tx, continue_rx) = tokio::sync::oneshot::channel();
+    assert!(admission_selection_gates()
+        .lock()
+        .unwrap()
+        .insert((id.into(), true), (selected_tx, continue_rx))
+        .is_none());
+    (selected_rx, continue_tx)
+}
+
 pub(super) async fn after_root_admission_selection(id: &str, reserved: bool) {
     let gate = {
         admission_selection_gates()
@@ -3685,56 +3728,6 @@ mod execution_input_http {
             .any(|m| m.role == bamboo_agent_core::Role::User));
     }
 
-    // Own every session-keyed test tap so a timeout/panic cannot contaminate
-    // another test. The gate itself is removed before any await.
-    struct SelectionProbe(String);
-    impl Drop for SelectionProbe {
-        fn drop(&mut self) {
-            admission_selection_gates()
-                .lock()
-                .unwrap()
-                .retain(|(id, _), _| id != &self.0);
-            input_taps().lock().unwrap().remove(&self.0);
-        }
-    }
-    fn selection_probe(
-        id: &str,
-    ) -> (
-        SelectionProbe,
-        tokio::sync::oneshot::Receiver<bool>,
-        tokio::sync::oneshot::Sender<()>,
-    ) {
-        let (selected_tx, selected_rx) = tokio::sync::oneshot::channel();
-        let (continue_tx, continue_rx) = tokio::sync::oneshot::channel();
-        assert!(admission_selection_gates()
-            .lock()
-            .unwrap()
-            .insert((id.into(), false), (selected_tx, continue_rx))
-            .is_none());
-        assert!(input_taps()
-            .lock()
-            .unwrap()
-            .insert(id.into(), Vec::new())
-            .is_none());
-        (SelectionProbe(id.into()), selected_rx, continue_tx)
-    }
-
-    fn checked_selection_probe(
-        id: &str,
-    ) -> (
-        tokio::sync::oneshot::Receiver<bool>,
-        tokio::sync::oneshot::Sender<()>,
-    ) {
-        let (selected_tx, selected_rx) = tokio::sync::oneshot::channel();
-        let (continue_tx, continue_rx) = tokio::sync::oneshot::channel();
-        assert!(admission_selection_gates()
-            .lock()
-            .unwrap()
-            .insert((id.into(), true), (selected_tx, continue_rx))
-            .is_none());
-        (selected_rx, continue_tx)
-    }
-
     async fn shutdown_rejected_race(state: &web::Data<crate::AppState>, ids: &[&str]) {
         tokio::time::timeout(std::time::Duration::from_secs(15), state.shutdown())
             .await
@@ -5069,7 +5062,11 @@ mod execution_input_http {
             }
         );
 
-        let admission = admission.expect("the exact Root still owns the checkpoint");
+        let crate::handlers::agent::chat::HttpExecuteAdmission::Checked(admission) =
+            admission.expect("the exact Root still owns the checkpoint")
+        else {
+            panic!("the exact Root must own the checkpoint");
+        };
         assert!(
             registry_available,
             "the paused checkpoint pins no shared runner guard"

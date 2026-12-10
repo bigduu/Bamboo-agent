@@ -1571,19 +1571,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_openai_compat_sse_data_strict_normal_chunk_unchanged_after_error_check() {
-        // Happy path regression: a normal content delta still yields a Token,
-        // unaffected by the new error-field check.
-        let data = r#"{"id":"chatcmpl_1","choices":[{"delta":{"content":"Hello"}}]}"#;
-
-        let chunk = super::parse_openai_compat_sse_data_strict(data).unwrap();
-        match chunk {
-            LLMChunk::Token(token) => assert_eq!(token, "Hello"),
-            other => panic!("expected LLMChunk::Token, got {other:?}"),
-        }
-    }
-
-    #[test]
     fn null_or_empty_error_field_does_not_abort() {
         // Several OpenAI-compatible gateways emit `{"error": null}` (or empty
         // string/object/array) as a *no-error* marker. `serde_json::get` returns

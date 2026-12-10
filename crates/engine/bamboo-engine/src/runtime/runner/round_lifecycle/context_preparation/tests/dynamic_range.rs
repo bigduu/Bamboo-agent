@@ -146,6 +146,8 @@ async fn shared_range_summary_trigger_includes_the_complete_provider_request() {
         .unwrap();
         assert!(counter.count_messages(&session.messages) < 80_000);
         assert!(preflight.active_tokens > 80_000);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        let cancel = CancellationToken::new();
         let prepared = prepare_round_context(
             &mut session,
             &config,
@@ -153,10 +155,42 @@ async fn shared_range_summary_trigger_includes_the_complete_provider_request() {
             &id,
             &schemas,
             &provider,
-            None,
+            Some((&tx, &cancel)),
         )
         .await
         .unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AgentEvent::ContextCompressionStatus { status, .. }) if status == "started"
+        ));
+        let AgentEvent::TokenBudgetUpdated { usage } = rx.try_recv().unwrap() else {
+            panic!("report context pressure before the summary model runs");
+        };
+        let pressure = usage.context_pressure.unwrap();
+        let event = session.compression_events.last().unwrap();
+        assert_eq!(pressure.window_tokens, 100_000);
+        assert_eq!(pressure.trigger_tokens, 80_000);
+        assert!(pressure.estimated_input_tokens > pressure.trigger_tokens);
+        assert_eq!(pressure.usage_percent, event.usage_before_percent);
+        let after = session
+            .token_usage
+            .as_ref()
+            .unwrap()
+            .context_pressure
+            .unwrap();
+        assert_eq!(after.usage_percent, event.usage_after_percent);
+        let published_after = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|event| match event {
+                AgentEvent::TokenBudgetUpdated { usage } => usage.context_pressure,
+                _ => None,
+            })
+            .last()
+            .expect("publish the committed context pressure");
+        assert_eq!(published_after.usage_percent, after.usage_percent);
+        assert_eq!(
+            published_after.estimated_input_tokens,
+            after.estimated_input_tokens
+        );
         assert!(!calls.lock().unwrap().is_empty(), "strategy={strategy:?}");
         assert!(session.messages.iter().any(|message| message.compressed));
         let projected = super::super::super::stream_execution::project_request_usage(

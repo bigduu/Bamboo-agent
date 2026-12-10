@@ -8,6 +8,7 @@ const os = require('node:os');
 const { spawnSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
 const r = require('./test-groups.cjs');
+const { runCounts, testFull } = require('./test-full.cjs');
 const clone = value => JSON.parse(JSON.stringify(value));
 const record = (pkg, target, names, kind = ['lib']) => ({ id: pkg + '/' + target, package: pkg, target, kind,
   tests: names.map(name => ({ name, ignored: false })) });
@@ -111,7 +112,7 @@ test('actual package/target routes separate costly cases before broad thematic g
     ['bamboo-llm', 'bamboo_llm', ['lib'], 'retry::tests::timeout', 'llm-retry'],
     ['bamboo-engine', 'bamboo_engine', ['lib'], 'session_app::approval_replay::test', 'session-permissions'],
     ['bamboo-engine', 'bamboo_engine', ['lib'], 'runtime::compression::budget', 'engine-compression'],
-    ['bamboo-agent', 'supervisor_inspection_wait', ['test'], 'supervisor_inspection_wait_native_host_mechanism_and_directory_followup', 'engine-compression'],
+    ['bamboo-agent', 'local_actor', ['test'], 'supervisor_inspection_wait::supervisor_inspection_wait_native_host_mechanism_and_directory_followup', 'engine-compression'],
     ['bamboo-server', 'frontend_build_contract', ['test'], 'frontend_build::tests::zip', 'frontend-resources'],
     ['bamboo-server', 'ordinary_root_owned_inbox_restart', ['test'], 'claimed_owned_input_survives_real_host_process_loss_and_restarts_once', 'restart-takeover'],
     ['bamboo-orchestration', 'patrol_restart', ['test'], 'restart', 'restart-takeover'],
@@ -385,4 +386,120 @@ test('timeout retains live stdout/stderr, kills only its own process group and r
   assert.equal(result.timedOut, true); assert.notEqual(result.exitCode, 0);
   assert.match(fs.readFileSync(log + '.stdout.log', 'utf8'), /before timeout/);
   assert.match(fs.readFileSync(log + '.stderr.log', 'utf8'), /before stderr/);
+});
+
+const backgroundCase = 'app_state::supervised_root_run::tests::exact_background_snapshot_preserves_output_after_provider_failure';
+const novaCase = 'handlers::agent::plugin::official_nova::tests::case';
+const storagePreparationCase = 'browser::storage::prepare::tests::first_use_persists_pending_before_a_native_mutation_and_cannot_run_it_in_unit_tests';
+const regularCases = [backgroundCase, novaCase, storagePreparationCase, 'app_state::one', 'browser::two', 'handlers::agent::chat::three',
+  'handlers::agent::execute::four', 'handlers::settings::five', 'handlers::common::six', 'other::seven',
+  'skill_runtime::tests::receipt_run_tests::skill_case'];
+
+function result(passed, failed, ignored, filtered) {
+  const status = failed ? 'FAILED' : 'ok';
+  return `test result: ${status}. ${passed} passed; ${failed} failed; ${ignored} ignored; 0 measured; ${filtered} filtered out; finished in 0.10s`;
+}
+
+test('full-suite counts the outer libtest result when a fixture runs a child test', () => {
+  assert.deepEqual(runCounts([
+    'running 2 tests', 'running 1 test', result(1, 0, 0, 11), result(1, 0, 1, 0),
+  ].join('\n')), { status: 'ok', passed: 1, failed: 0, ignored: 1, measured: 0, filtered: 0 });
+});
+
+test('the full suite runs each default-member selection and runs doctests after a Rust test fails', async t => {
+  const root = temp(t);
+  const packages = [];
+  const records = [];
+  const caseLists = new Map();
+  const serverCases = [...regularCases, 'tools::sub_agent_tests::moved_child_case'];
+  for (const [name, targets] of [
+    ['bamboo-server', [['bamboo_server', 'lib', serverCases], ['ordinary_root_owned_inbox_restart', 'test', ['http_case']],
+      ['accept_stop_guard_http', 'test', ['shared_http_case']]]],
+    ['bamboo-agent', [['bamboo_agent', 'lib', ['agent_case']], ['actor_dispatch', 'test', ['actor_case']],
+      ['tailscale_access', 'test', ['tailscale_case']]]],
+    ['bamboo-broker', [['bamboo_broker', 'lib', ['broker_case']], ['bus_e2e', 'test', ['bus_case']]]],
+    ['bamboo-subagent', [['e2e_subprocess', 'test', ['subprocess_case']]]],
+    ['bamboo-tools', [['project_shell', 'test', ['shell_case']]]],
+    ['bamboo-storage', [['interrupted_history_append', 'test', ['storage_case']]]],
+    ['other', [['other', 'lib', ['other_case']]]],
+  ]) {
+    const manifest = path.join(root, name, 'Cargo.toml');
+    const pkg = { id: name, name, version: '0.0.0', manifest_path: manifest, features: {}, targets: [] };
+    for (const [targetName, kind, cases] of targets) {
+      const target = { name: targetName, kind: [kind], test: true };
+      const executable = path.join(root, targetName);
+      pkg.targets.push(target);
+      records.push({ reason: 'compiler-artifact', package_id: name, manifest_path: manifest,
+        target, profile: { test: true }, features: [], executable });
+      caseLists.set(executable, cases);
+    }
+    packages.push(pkg);
+  }
+
+  const log = [];
+  const executedCases = [];
+  const isolatedCases = ['actor_case', 'broker_case', 'bus_case', 'shell_case', 'subprocess_case', 'storage_case', 'tailscale_case', backgroundCase, novaCase, storagePreparationCase];
+  let hostActive = false;
+  const execute = async (command, args, options) => {
+    assert.equal(path.dirname(options.log), path.join(root, 'evidence'));
+    assert.doesNotMatch(path.basename(options.log), /[<>:"|?*]/);
+    log.push([command, ...args]);
+    const response = (stdout, exitCode = 0) => ({ command, args, cwd: options.cwd, log: options.log,
+      exitCode, signal: null, interrupted: false, timedOut: false, error: null, stdout, stderr: '', durationMs: 100,
+    });
+    if (command === 'rustc') return response(path.join(root, 'rustc-libdir'));
+    if (args.includes('metadata')) {
+      return response(JSON.stringify({ packages, workspace_default_members: packages.map(pkg => pkg.id) }));
+    }
+    if (args.includes('--no-run')) {
+      return response([...records, { reason: 'build-finished', success: true }].map(item => JSON.stringify(item)).join('\n'));
+    }
+    if (args.includes('--doc')) {
+      assert.equal(executedCases.length, 23);
+      assert.ok(!hostActive);
+      return response('Doc-tests completed');
+    }
+
+    const all = caseLists.get(command);
+    assert.ok(all, 'the executable came from a Cargo artifact');
+    assert.equal(options.env.BAMBOO_TICKET_FIXTURE_TMPDIR, os.tmpdir());
+    const excluded = [];
+    const include = [];
+    for (let index = 0; index < args.length; index++) {
+      if (args[index] === '--skip') excluded.push(args[++index]);
+      else if (args[index] !== '--list' && args[index] !== '--exact') include.push(args[index]);
+    }
+    const matchesFilter = name => !include.length || include.some(filter =>
+      args.includes('--exact') ? name === filter : name.includes(filter));
+    const cases = all.filter(name => matchesFilter(name) && !excluded.some(filter => name.includes(filter)));
+    if (args.includes('--list')) {
+      return response(cases.map(name => name + ': test').concat(`${cases.length} tests, 0 benchmarks`).join('\n'));
+    }
+
+    if (cases.some(name => isolatedCases.includes(name))) {
+      assert.ok(executedCases.every(name => isolatedCases.includes(name)));
+    }
+    if (cases.includes('shared_http_case')) assert.ok(executedCases.includes('agent_case'));
+    const isHost = cases.includes('agent_case') || cases.includes('http_case');
+    if (isHost) {
+      assert.equal(hostActive, false);
+      hostActive = true;
+    }
+    await new Promise(resolve => setImmediate(resolve));
+    if (isHost) hostActive = false;
+    executedCases.push(...cases);
+    const failed = cases.includes('actor_case') ? 1 : 0;
+    const stdout = [
+      `running ${cases.length} tests`, result(cases.length - failed, failed, 0, all.length - cases.length),
+    ].join('\n');
+    return response(stdout, failed ? 101 : 0);
+  };
+
+  const summary = await testFull(root, path.join(root, 'evidence'), execute);
+  assert.equal(summary.passed, false);
+  assert.equal(summary.artifacts, 12);
+  assert.deepEqual(executedCases.sort(), [...serverCases, ...isolatedCases.filter(name => !serverCases.includes(name)), 'http_case', 'shared_http_case', 'agent_case', 'other_case'].sort());
+  assert.equal(summary.results.filter(record => record.error).length, 1);
+  assert.equal(log.filter(args => args.includes('--no-run')).length, 1);
+  assert.deepEqual(log.at(-1), ['cargo', 'test', '--locked', '--doc', '--no-fail-fast']);
 });

@@ -5,15 +5,22 @@
 //! controls. Ordinary replay clears at the durable history barrier; a selected
 //! execution can retain the same buffer for its finite runner lifetime.
 
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
+use bamboo_domain::{ModelTokenUsage, TokenUsage};
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+use super::runner_state::AgentStatus;
+
+tokio::task_local! {
+    pub(crate) static SELECTED_MODEL_USAGE_OUTPUT: Arc<VisibleMessageStream>;
+}
+
 /// One visible assistant message retained until durable history is confirmed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VisibleAssistantMessage {
     pub id: String,
     pub content: String,
@@ -25,7 +32,7 @@ pub struct VisibleAssistantMessage {
 }
 
 /// Atomic point-in-time replay for a message-only subscriber.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VisibleMessageSnapshot {
     pub version: u64,
     pub messages: Vec<VisibleAssistantMessage>,
@@ -35,19 +42,67 @@ pub struct VisibleMessageSnapshot {
 
 /// Host-captured identity for one receipt-bound execution's visible output.
 /// This is read data, never an execution capability or a transcript proof.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SelectedRunOutputIdentity {
     pub session_id: String,
     pub run_id: String,
     pub session_created_at: DateTime<Utc>,
-    pub receipt: bamboo_domain::SessionInboxReceipt,
+    pub conversation_ledger_sha256: Option<String>,
+    pub message_id: bamboo_domain::SessionMessageId,
+    pub ingress_seq: u64,
 }
 
-/// A replacement snapshot of visible text, not a full event/completion replay.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectedRunFinalStatus {
+    Completed,
+    Cancelled,
+    Error,
+}
+
+/// Measured subdivisions of the normalized totals for a selected run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectedRunUsageDetails {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_read_input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write_input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
+}
+
+impl SelectedRunUsageDetails {
+    fn add(self, other: Self) -> Self {
+        let add = |previous: Option<u64>, current: Option<u64>| previous?.checked_add(current?);
+        Self {
+            cache_read_input_tokens: add(
+                self.cache_read_input_tokens,
+                other.cache_read_input_tokens,
+            ),
+            cache_write_input_tokens: add(
+                self.cache_write_input_tokens,
+                other.cache_write_input_tokens,
+            ),
+            reasoning_tokens: add(self.reasoning_tokens, other.reasoning_tokens),
+        }
+    }
+}
+
+/// A bounded replacement snapshot of one run's visible output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SelectedRunOutputSnapshot {
     pub identity: SelectedRunOutputIdentity,
     pub output: VisibleMessageSnapshot,
+    pub truncated: bool,
+    pub final_status: Option<SelectedRunFinalStatus>,
+    #[serde(default)]
+    pub suspended: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_created_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_usage: Option<TokenUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_usage_details: Option<SelectedRunUsageDetails>,
 }
 
 /// Safe realtime event emitted by [`VisibleMessageStream`].
@@ -87,6 +142,17 @@ struct VisibleMessageReplay {
     terminal: Option<String>,
     history_committed: bool,
     selected_output: Option<SelectedRunOutputIdentity>,
+    selected_final_status: Option<SelectedRunFinalStatus>,
+    selected_suspended: bool,
+    selected_usage: SelectedUsage,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+enum SelectedUsage {
+    #[default]
+    Unobserved,
+    Measured(TokenUsage, SelectedRunUsageDetails),
+    Incomplete,
 }
 
 /// Per-run message-only replay and broadcast state.
@@ -97,6 +163,7 @@ struct VisibleMessageReplay {
 /// is replaced/evicted. Silently evicting it would make subscribers lose text.
 #[derive(Debug)]
 pub struct VisibleMessageStream {
+    created_at: DateTime<Utc>,
     state: Mutex<VisibleMessageReplay>,
     sender: broadcast::Sender<VisibleMessageEvent>,
 }
@@ -113,6 +180,7 @@ impl VisibleMessageStream {
     pub fn new() -> Self {
         let (sender, _) = broadcast::channel(Self::CHANNEL_CAPACITY);
         Self {
+            created_at: Utc::now(),
             state: Mutex::new(VisibleMessageReplay::default()),
             sender,
         }
@@ -208,7 +276,12 @@ impl VisibleMessageStream {
             session_id: owner.fence.actor_id.clone(),
             run_id: owner.fence.run_id.clone(),
             session_created_at: owner.created_at,
-            receipt,
+            conversation_ledger_sha256: owner
+                .conversation_generation
+                .ledger_sha256()
+                .map_err(std::io::Error::other)?,
+            message_id: receipt.id,
+            ingress_seq: receipt.generation,
         };
         let mut state = self.lock();
         if let Some(current) = &state.selected_output {
@@ -220,7 +293,7 @@ impl VisibleMessageStream {
                 ))
             };
         }
-        if state.version != 0 || identity.receipt.generation == 0 {
+        if state.version != 0 || identity.ingress_seq == 0 {
             return Err(std::io::Error::other(
                 "Selected output must bind before publication",
             ));
@@ -229,25 +302,124 @@ impl VisibleMessageStream {
         Ok(())
     }
 
-    /// Read the same visible-message buffer atomically, including text already
-    /// acknowledged by history. Ordinary WS snapshots still hide that prefix.
-    /// Only the owning runner's lifetime retains these bytes; no new store/TTL.
+    /// Capture up to 64 KiB of visible text and 64 messages for exact readback.
+    /// Committed text is included, while ordinary WS snapshots hide that prefix.
     pub fn selected_output_snapshot(&self) -> Option<SelectedRunOutputSnapshot> {
+        self.selected_snapshot_with_limits(64 * 1024, 64)
+    }
+
+    /// Read the whole visible output directly from the owning live stream.
+    pub fn selected_live_output(&self) -> Option<SelectedRunOutputSnapshot> {
+        self.selected_snapshot_with_limits(usize::MAX, usize::MAX)
+    }
+
+    /// Detect output and finalization changes without cloning the visible text.
+    pub fn selected_output_position(&self) -> (u64, Option<SelectedRunFinalStatus>) {
         let state = self.lock();
+        (state.version, state.selected_final_status)
+    }
+
+    fn selected_snapshot_with_limits(
+        &self,
+        mut remaining_bytes: usize,
+        message_limit: usize,
+    ) -> Option<SelectedRunOutputSnapshot> {
+        let state = self.lock();
+        let identity = state.selected_output.clone()?;
+        let mut messages = Vec::new();
+        let mut truncated = false;
+        for message in state.messages.iter().filter(|m| !m.content.is_empty()) {
+            let content_end = message
+                .content
+                .floor_char_boundary(message.content.len().min(remaining_bytes));
+            if content_end == 0 || messages.len() == message_limit {
+                truncated = true;
+                break;
+            }
+            remaining_bytes -= content_end;
+            messages.push(VisibleAssistantMessage {
+                id: message.id.clone(),
+                content: message.content[..content_end].to_owned(),
+                created_at: message.created_at,
+                round_count: message.round_count,
+                committed: message.committed,
+            });
+            if content_end < message.content.len() {
+                truncated = true;
+                break;
+            }
+        }
         Some(SelectedRunOutputSnapshot {
-            identity: state.selected_output.clone()?,
+            identity,
             output: VisibleMessageSnapshot {
                 version: state.version,
-                messages: state
-                    .messages
-                    .iter()
-                    .filter(|m| !m.content.is_empty())
-                    .cloned()
-                    .collect(),
+                messages,
                 terminal: state.terminal.clone(),
                 history_committed: state.history_committed,
             },
+            truncated,
+            final_status: state.selected_final_status,
+            suspended: state.selected_suspended,
+            run_created_at: Some(self.created_at),
+            provider_usage: match (state.selected_usage, state.selected_final_status) {
+                (SelectedUsage::Measured(usage, _), Some(_)) => Some(usage),
+                _ => None,
+            },
+            provider_usage_details: match (state.selected_usage, state.selected_final_status) {
+                (SelectedUsage::Measured(_, details), Some(_))
+                    if details != SelectedRunUsageDetails::default() =>
+                {
+                    Some(details)
+                }
+                _ => None,
+            },
         })
+    }
+
+    /// Record one dispatched call at the provider-usage boundary. A missing
+    /// component on any call leaves the activation total unknown.
+    pub(crate) fn record_selected_model_usage(&self, usage: Option<&ModelTokenUsage>) {
+        let mut state = self.lock();
+        let (previous, previous_details) = match state.selected_usage {
+            SelectedUsage::Unobserved => (TokenUsage::default(), None),
+            SelectedUsage::Measured(previous, details) => (previous, Some(details)),
+            SelectedUsage::Incomplete => return,
+        };
+        let measured = usage.and_then(|usage| {
+            let prompt_tokens = previous.prompt_tokens.checked_add(usage.input_tokens?)?;
+            let completion_tokens = previous
+                .completion_tokens
+                .checked_add(usage.output_tokens?)?;
+            let total = TokenUsage {
+                prompt_tokens,
+                completion_tokens,
+                total_tokens: prompt_tokens.checked_add(completion_tokens)?,
+            };
+            let details = SelectedRunUsageDetails {
+                cache_read_input_tokens: usage.cache_read_input_tokens,
+                cache_write_input_tokens: usage.cache_write_input_tokens,
+                reasoning_tokens: usage.reasoning_tokens,
+            };
+            Some(SelectedUsage::Measured(
+                total,
+                previous_details.map_or(details, |previous| previous.add(details)),
+            ))
+        });
+        state.selected_usage = measured.unwrap_or(SelectedUsage::Incomplete);
+    }
+
+    pub(super) fn finalize_selected_output(&self, status: &AgentStatus, suspended: bool) {
+        let mut state = self.lock();
+        if state.selected_output.is_none() {
+            return;
+        }
+        state.selected_suspended = suspended;
+        state.selected_final_status = match status {
+            AgentStatus::Completed => Some(SelectedRunFinalStatus::Completed),
+            AgentStatus::Cancelled => Some(SelectedRunFinalStatus::Cancelled),
+            AgentStatus::Error(_) => Some(SelectedRunFinalStatus::Error),
+            AgentStatus::Pending | AgentStatus::Running => None,
+        };
     }
 
     pub fn begin_round(&self, round_count: u32) {
@@ -565,7 +737,8 @@ mod tests {
         assert_eq!(replay.identity.session_id, owner.fence.actor_id);
         assert_eq!(replay.identity.run_id, owner.fence.run_id);
         assert_eq!(replay.identity.session_created_at, owner.created_at);
-        assert_eq!(replay.identity.receipt, selected_receipt());
+        assert_eq!(replay.identity.message_id, selected_receipt().id);
+        assert_eq!(replay.identity.ingress_seq, selected_receipt().generation);
         assert_eq!(
             serde_json::to_value(&replay.output.messages).unwrap(),
             serde_json::to_value(&before.output.messages).unwrap()
@@ -610,6 +783,123 @@ mod tests {
             .retain_selected_output(&owner, selected_receipt())
             .is_err());
         assert!(late.selected_output_snapshot().is_none());
+    }
+
+    #[test]
+    fn run_output_checkpoint_bounds_preserve_utf8_and_leave_ws_replay_intact() {
+        let stream = VisibleMessageStream::new();
+        stream
+            .retain_selected_output(&selected_owner(), selected_receipt())
+            .unwrap();
+        let prefix = "X".repeat(64 * 1024 - 2);
+        let full_text = format!("{prefix}界tail");
+        stream.append(full_text.clone());
+        let snapshot = stream.selected_output_snapshot().unwrap();
+        assert!(snapshot.truncated);
+        assert_eq!(snapshot.output.messages[0].content, prefix);
+        let live = stream.selected_live_output().unwrap();
+        assert!(!live.truncated);
+        assert_eq!(live.output.messages[0].content, full_text);
+        assert_eq!(
+            stream.subscribe_with_snapshot().1.messages[0].content,
+            full_text
+        );
+
+        let stream = VisibleMessageStream::new();
+        stream
+            .retain_selected_output(&selected_owner(), selected_receipt())
+            .unwrap();
+        for index in 0..65 {
+            stream.start(index.to_string(), Utc::now());
+            stream.append("visible".into());
+        }
+        let snapshot = stream.selected_output_snapshot().unwrap();
+        assert!(snapshot.truncated);
+        assert_eq!(snapshot.output.messages.len(), 64);
+        assert_eq!(snapshot.output.messages.last().unwrap().id, "63");
+        assert_eq!(stream.subscribe_with_snapshot().1.messages.len(), 65);
+    }
+
+    #[test]
+    fn selected_model_usage_requires_both_reported_components_from_every_call() {
+        let complete = VisibleMessageStream::new();
+        let incomplete = VisibleMessageStream::new();
+        let usage = ModelTokenUsage {
+            input_tokens: Some(12),
+            output_tokens: Some(0),
+            ..Default::default()
+        };
+        for stream in [&complete, &incomplete] {
+            stream
+                .retain_selected_output(&selected_owner(), selected_receipt())
+                .unwrap();
+            stream.record_selected_model_usage(Some(&usage));
+            assert!(stream
+                .selected_live_output()
+                .unwrap()
+                .provider_usage
+                .is_none());
+        }
+        complete.record_selected_model_usage(Some(&usage));
+        incomplete.record_selected_model_usage(Some(&ModelTokenUsage {
+            input_tokens: Some(12),
+            ..Default::default()
+        }));
+        for stream in [&complete, &incomplete] {
+            stream.finalize_selected_output(&AgentStatus::Completed, false);
+        }
+        assert_eq!(
+            complete.selected_live_output().unwrap().provider_usage,
+            Some(TokenUsage {
+                prompt_tokens: 24,
+                completion_tokens: 0,
+                total_tokens: 24
+            })
+        );
+        assert!(incomplete
+            .selected_live_output()
+            .unwrap()
+            .provider_usage
+            .is_none());
+    }
+
+    #[test]
+    fn selected_model_usage_details_require_each_call_to_report_the_component() {
+        let stream = VisibleMessageStream::new();
+        stream
+            .retain_selected_output(&selected_owner(), selected_receipt())
+            .unwrap();
+        let usage = ModelTokenUsage {
+            input_tokens: Some(12),
+            output_tokens: Some(4),
+            reasoning_tokens: Some(1),
+            cache_read_input_tokens: Some(2),
+            cache_write_input_tokens: Some(0),
+            ..Default::default()
+        };
+        stream.record_selected_model_usage(Some(&usage));
+        stream.record_selected_model_usage(Some(&ModelTokenUsage {
+            cache_read_input_tokens: None,
+            ..usage.clone()
+        }));
+        stream.record_selected_model_usage(Some(&usage));
+        assert!(stream
+            .selected_live_output()
+            .unwrap()
+            .provider_usage_details
+            .is_none());
+        stream.finalize_selected_output(&AgentStatus::Completed, false);
+        assert_eq!(
+            stream
+                .selected_output_snapshot()
+                .unwrap()
+                .provider_usage_details,
+            Some(SelectedRunUsageDetails {
+                cache_read_input_tokens: None,
+                cache_write_input_tokens: Some(0),
+                reasoning_tokens: Some(3),
+            })
+        );
     }
 
     #[test]

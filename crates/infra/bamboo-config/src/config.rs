@@ -474,6 +474,9 @@ pub struct MemoryConfig {
     /// Deprecated compatibility input for automatic Dream prompt injection. Ignored.
     #[serde(default, alias = "memory_project_first_dream")]
     pub project_first_dream: bool,
+    /// Offer a current Project Dream as orientation in the model request.
+    #[serde(default = "default_true")]
+    pub project_dream_on_start: bool,
     /// Opt in to including open ledger records in the main prompt.
     #[serde(default, alias = "memory_ledger_agenda_injection")]
     pub ledger_agenda_injection: bool,
@@ -576,6 +579,7 @@ impl Default for MemoryConfig {
             relevant_recall: false,
             relevant_recall_rerank: false,
             project_first_dream: false,
+            project_dream_on_start: true,
             ledger_agenda_injection: false,
             ledger_gardener_enabled: default_true_ledger_gardener_enabled(),
             ledger_gardener_interval_secs: default_ledger_gardener_interval_secs(),
@@ -2592,6 +2596,13 @@ pub struct ConfigRecoveryStatus {
     pub confirmed: bool,
 }
 
+/// Receipt written in the same provider transaction as the new instance.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderInstanceCreateReceipt {
+    pub instance_id: String,
+    pub request_fingerprint: String,
+}
+
 /// Container for provider-specific configurations
 ///
 /// Each field is optional, allowing users to configure only the providers they need.
@@ -2616,6 +2627,10 @@ pub struct ProviderConfigs {
     /// The previous default was retired and requires explicit reconfiguration.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub copilot_default_retired: bool,
+
+    /// Durable create receipts also protect against recreating a deleted instance.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub instance_create_receipts: BTreeMap<String, ProviderInstanceCreateReceipt>,
 
     /// Preserve unknown provider keys (forward compatibility).
     #[serde(default, flatten)]
@@ -3494,6 +3509,42 @@ pub struct ProviderInstanceConfig {
     /// Provider-type-specific extra fields preserved through (de)serialization.
     #[serde(default, flatten)]
     pub extra: BTreeMap<String, Value>,
+}
+
+/// Upstream wire protocol for an OpenAI provider instance, independent of the
+/// model alias or the API used to call Bamboo.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenAiWireProtocol {
+    #[default]
+    Legacy,
+    ChatCompletions,
+    Responses,
+}
+
+pub const OPENAI_WIRE_PROTOCOL_CONFIG_KEY: &str = "openai_wire_protocol";
+
+/// Server-owned marker for a managed local Magpie instance.
+pub const MAGPIE_MANAGEMENT_KEY: &str = "bamboo_magpie_management_v1";
+
+impl ProviderInstanceConfig {
+    pub fn openai_wire_protocol(&self) -> Result<Option<OpenAiWireProtocol>, String> {
+        let Some(value) = self.extra.get(OPENAI_WIRE_PROTOCOL_CONFIG_KEY) else {
+            return Ok(None);
+        };
+        if self.provider_type != "openai" {
+            return Err(format!(
+                "{OPENAI_WIRE_PROTOCOL_CONFIG_KEY} is only accepted for OpenAI provider instances"
+            ));
+        }
+        serde_json::from_value(value.clone())
+            .map(Some)
+            .map_err(|_| {
+                format!(
+            "{OPENAI_WIRE_PROTOCOL_CONFIG_KEY} must be legacy, chat_completions, or responses"
+        )
+            })
+    }
 }
 
 fn default_true() -> bool {
@@ -9143,6 +9194,13 @@ mod tests {
     }
 
     #[test]
+    fn project_dream_orientation_defaults_on_for_existing_memory_config() {
+        let legacy: MemoryConfig =
+            serde_json::from_value(serde_json::json!({ "project_first_dream": false })).unwrap();
+        assert!(legacy.project_dream_on_start);
+    }
+
+    #[test]
     fn memory_config_preserves_auto_dream_dream_refine_and_prompt_flags() {
         let legacy = serde_json::json!({
             "memory": MemoryConfig {
@@ -9155,6 +9213,7 @@ mod tests {
                 relevant_recall: true,
                 relevant_recall_rerank: true,
                 project_first_dream: true,
+                project_dream_on_start: false,
                 ledger_agenda_injection: false,
                 ledger_gardener_enabled: false,
                 ledger_gardener_interval_secs: 7_200,
@@ -9191,6 +9250,7 @@ mod tests {
         assert!(memory.relevant_recall);
         assert!(memory.relevant_recall_rerank);
         assert!(memory.project_first_dream);
+        assert!(!memory.project_dream_on_start);
         assert!(memory.dream_refine_mode);
         assert!(memory.gardener_enabled);
         assert_eq!(memory.gardener_interval_secs, 3_600);
@@ -10042,6 +10102,7 @@ mod tests {
                 reconnect: bamboo_domain::mcp_config::ReconnectConfig::default(),
                 allowed_tools: vec![],
                 denied_tools: vec![],
+                task_tools: Vec::new(),
             },
             bamboo_domain::mcp_config::McpServerConfig {
                 id: "http-secret".to_string(),
@@ -10064,6 +10125,7 @@ mod tests {
                 reconnect: bamboo_domain::mcp_config::ReconnectConfig::default(),
                 allowed_tools: vec![],
                 denied_tools: vec![],
+                task_tools: Vec::new(),
             },
         ];
 

@@ -2,7 +2,7 @@ use crate::error::ResponseResult;
 use actix_web::{web, HttpRequest, HttpResponse, ResponseError};
 
 use super::{ChatRequest, ChatResponse};
-use crate::app_state::mutation_idempotency::IDEMPOTENCY_KEY_HEADER;
+use crate::app_state::mutation_idempotency::{PreparedMutationIdempotency, IDEMPOTENCY_KEY_HEADER};
 use crate::app_state::session_create_operations::SessionCreateOperationRecord;
 use crate::app_state::AppState;
 use bamboo_engine::config::GoldConfig;
@@ -14,6 +14,7 @@ use bamboo_engine::session_app::metadata::SessionMetadataService;
 
 mod first_admission;
 pub(crate) use first_admission::recover_first_chat;
+mod goal_kickoff;
 mod goal_resume;
 pub(crate) use goal_resume::resume_goal;
 mod images;
@@ -30,6 +31,7 @@ use legacy_selection::{
 mod ingress;
 #[cfg(test)]
 pub(crate) use ingress::admit_for_execute;
+pub(crate) use ingress::HttpExecuteAdmission;
 mod request;
 
 /// Publish the validated workspace after its session checkpoint is durable.
@@ -390,6 +392,7 @@ async fn submit_actor(
             session_id,
             None,
             activate_via_coordinator,
+            None,
         )
         .await;
         return delivery.finish(state, response).await;
@@ -397,6 +400,11 @@ async fn submit_actor(
     let store = state.mutation_idempotency.clone();
     let key_digest = prepared.key_digest.clone();
     let explicit_key = http_request.headers().contains_key(IDEMPOTENCY_KEY_HEADER);
+    let goal_start = matches!(
+        parse_goal_command(&req.message),
+        Some(GoalCommand::SetPrompt(_))
+    );
+    let kickoff_key = goal_start.then(|| prepared.clone());
     let operation = || async {
         if let Err(response) = first_admission::check_key(&state, &key_digest).await {
             return *response;
@@ -408,11 +416,12 @@ async fn submit_actor(
             session_id,
             None,
             activate_via_coordinator,
+            kickoff_key.as_ref(),
         )
         .await;
         delivery.finish(state, response).await
     };
-    if explicit_key {
+    if explicit_key && !goal_start {
         store.execute(prepared, operation).await
     } else {
         // A message rejected before admission can be retried after the refusal clears.
@@ -427,6 +436,7 @@ async fn handle_chat(
     session_id: String,
     mut first_chat: Option<&mut SessionCreateOperationRecord>,
     activate_via_coordinator: bool,
+    kickoff_key: Option<&PreparedMutationIdempotency>,
 ) -> HttpResponse {
     use crate::handlers::agent::paced_loop::{self, LoopChatInput};
 
@@ -1196,6 +1206,22 @@ async fn handle_chat(
         }
         drop(source_scope_guard);
         drop(persistence_guard);
+        if let GoalCommand::SetPrompt(objective) = &goal_cmd {
+            if root_input_messages.is_some()
+                && crate::skill_runtime::registered_main(&session)
+                && !session
+                    .metadata
+                    .contains_key(bamboo_engine::ticket_runtime::TICKET_DISPATCH_KEY)
+            {
+                return Box::pin(goal_kickoff::admit(
+                    &state,
+                    &session,
+                    objective,
+                    kickoff_key,
+                ))
+                .await;
+            }
+        }
         return handle_goal_command(state.as_ref(), &session_id, &goal_cmd).await;
     }
 
@@ -1438,6 +1464,7 @@ async fn handle_chat(
         bamboo_engine::runner::refresh_prompt_snapshot(&mut session);
     }
 
+    let admitted_birth = session.created_at;
     let commit = if let Some(envelope) = native_input {
         if let Err(response) = first_admission::bind_input(&state, first_chat, &envelope).await {
             if let Some(staging) = staged_workflow_activation.as_mut() {
@@ -1544,13 +1571,19 @@ async fn handle_chat(
         tracing::warn!(%session_id, status = %response.status(), "queued chat was accepted but its session metadata was not refreshed");
     }
 
-    created_chat_response(session_id, ingress_receipt.as_ref(), replay)
+    created_chat_response(
+        session_id,
+        ingress_receipt.as_ref(),
+        replay,
+        Some(admitted_birth),
+    )
 }
 
 fn created_chat_response(
     session_id: String,
     receipt: Option<&bamboo_domain::SessionInboxReceipt>,
     replay: bool,
+    admitted_birth: Option<chrono::DateTime<chrono::Utc>>,
 ) -> HttpResponse {
     super::turn::Admission::ready(
         ChatResponse {
@@ -1562,6 +1595,7 @@ fn created_chat_response(
             goal_command: None,
         },
         replay,
+        admitted_birth,
     )
 }
 
@@ -1658,14 +1692,7 @@ async fn handle_goal_command(
             cfg.auto_continue_enabled = true;
             (cfg, false)
         }
-        GoalCommand::SetPrompt(prompt) => {
-            let mut cfg = current_effective.unwrap_or_default();
-            cfg.enabled = true;
-            cfg.auto_answer_enabled = true;
-            cfg.auto_continue_enabled = true;
-            cfg.goal = Some(prompt.clone());
-            (cfg, true)
-        }
+        GoalCommand::SetPrompt(prompt) => (goal_kickoff::config(current_effective, prompt), true),
     };
 
     // Serialize the new config and persist via authoritative metadata writer.
@@ -1695,11 +1722,7 @@ async fn handle_goal_command(
         // `apply_gold_evaluation_result`) plus the legacy auto_continue_count — so
         // this list can't drift out of sync with what the evaluator writes. The
         // config lives under `gold_config` (no dot), so it is left untouched.
-        session.metadata.retain(|key, _| !key.starts_with("gold."));
-        // Durable goal state (status, continuation count, declared status, and
-        // the double-check eval history). Keyed by
-        // `goal_state::GOAL_STATE_METADATA_KEY`.
-        session.metadata.remove("goal.state");
+        goal_kickoff::clear_runtime_state(&mut session);
 
         if should_resume {
             // Reset runtime suspension so execute can proceed.
@@ -1717,15 +1740,7 @@ async fn handle_goal_command(
                 .unwrap_or_default();
 
             // Kick off work without turning an ordinary ambiguity into a stop.
-            let instruction = format!(
-                "The user has set a session goal. Begin working toward it now.\n\n<objective>\n{goal_text}\n</objective>\n\nResolve uncertainty by checking the available context and using reasonable, reversible assumptions. Make progress on any independent steps first. Ask a focused question only when a specific answer from the user is essential to further safe progress. Follow required approval and permission steps."
-            );
-            let mut resume_msg = bamboo_domain::Message::user(instruction);
-            resume_msg.metadata = Some(serde_json::json!({
-                "hidden_from_ui": true,
-                "runtime_kind": "gold_goal_resume"
-            }));
-            session.add_message(resume_msg);
+            session.add_message(goal_kickoff::message(&goal_text));
             crate::handlers::agent::events::mark_pending_turn(&mut session);
         }
 
@@ -1754,7 +1769,7 @@ async fn handle_goal_command(
         }),
     };
     if should_resume {
-        super::turn::Admission::ready(chat, false)
+        super::turn::Admission::ready(chat, false, None)
     } else {
         HttpResponse::Ok().json(chat)
     }

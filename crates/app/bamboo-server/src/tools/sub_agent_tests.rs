@@ -916,7 +916,7 @@ struct WaitOrderPort {
     first_enqueue_entered: tokio::sync::Notify,
     release_first_enqueue: tokio::sync::Notify,
     message_delivery_entered: tokio::sync::Notify,
-    release_message_delivery: tokio::sync::Notify,
+    message_delivery_cancelled: tokio::sync::Notify,
     running_probe_entered: tokio::sync::Notify,
     release_running_probe: tokio::sync::Notify,
     interrupt_completed: tokio::sync::Notify,
@@ -951,7 +951,7 @@ impl WaitOrderPort {
             first_enqueue_entered: tokio::sync::Notify::new(),
             release_first_enqueue: tokio::sync::Notify::new(),
             message_delivery_entered: tokio::sync::Notify::new(),
-            release_message_delivery: tokio::sync::Notify::new(),
+            message_delivery_cancelled: tokio::sync::Notify::new(),
             running_probe_entered: tokio::sync::Notify::new(),
             release_running_probe: tokio::sync::Notify::new(),
             interrupt_completed: tokio::sync::Notify::new(),
@@ -983,6 +983,21 @@ impl WaitOrderPort {
             "child {child_id} could complete before its parent wait was armed"
         );
         self.checked_launches.fetch_add(1, Ordering::SeqCst);
+    }
+
+    async fn hold_message_at_admission(&self) {
+        if self.hold_message_delivery.swap(false, Ordering::SeqCst) {
+            struct SignalCancellation<'a>(&'a tokio::sync::Notify);
+            impl Drop for SignalCancellation<'_> {
+                fn drop(&mut self) {
+                    self.0.notify_one();
+                }
+            }
+
+            let _signal = SignalCancellation(&self.message_delivery_cancelled);
+            self.message_delivery_entered.notify_one();
+            std::future::pending::<()>().await;
+        }
     }
 
     fn maybe_fail_launch(&self) -> Result<(), ChildSessionError> {
@@ -1141,13 +1156,31 @@ impl ChildSessionPort for WaitOrderPort {
     ) -> Result<child_session::ChildSessionMessageDelivery, ChildSessionError> {
         self.assert_wait_armed(source_session_id, target_session_id)
             .await;
-        if self.hold_message_delivery.swap(false, Ordering::SeqCst) {
-            self.message_delivery_entered.notify_one();
-            self.release_message_delivery.notified().await;
-        }
+        self.hold_message_at_admission().await;
         self.maybe_fail_launch()?;
         self.inner
             .send_session_message_with_gate(
+                source_session_id,
+                target_session_id,
+                message,
+                idempotency_key,
+                gate,
+            )
+            .await
+    }
+
+    async fn send_background_child_chat(
+        &self,
+        source_session_id: &str,
+        target_session_id: &str,
+        message: &str,
+        idempotency_key: Option<&str>,
+        gate: Option<&bamboo_domain::AdmissionGate>,
+    ) -> Result<(child_session::ChildSessionMessageDelivery, bool), ChildSessionError> {
+        self.hold_message_at_admission().await;
+        self.maybe_fail_launch()?;
+        self.inner
+            .send_background_child_chat(
                 source_session_id,
                 target_session_id,
                 message,
@@ -1967,7 +2000,16 @@ async fn cancelled_run_clears_wait_without_releasing_precommit_scheduler_block()
 }
 
 #[tokio::test]
-async fn compact_chat_cancellation_clears_wait_without_releasing_precommit_inbox_block() {
+async fn legacy_send_cancellation_clears_wait_while_inbox_is_blocked() {
+    assert_chat_cancellation_before_admission(false).await;
+}
+
+#[tokio::test]
+async fn compact_chat_cancellation_leaves_parent_free_while_inbox_is_blocked() {
+    assert_chat_cancellation_before_admission(true).await;
+}
+
+async fn assert_chat_cancellation_before_admission(compact: bool) {
     let harness = build_test_harness().await;
     let port = Arc::new(WaitOrderPort::new(
         harness.adapter.clone(),
@@ -1977,23 +2019,43 @@ async fn compact_chat_cancellation_clears_wait_without_releasing_precommit_inbox
     let tool = Arc::new(SubAgentTool::new(port.clone(), harness.adapter.clone()));
     let parent_id = harness.parent_session_id.clone();
     let child_id = harness.child_session_id.clone();
+    let args = if compact {
+        json!({"target": child_id, "message": "Do this only if admitted"})
+    } else {
+        json!({
+            "action": "send_message",
+            "child_session_id": child_id,
+            "message": "Do this only if admitted",
+        })
+    };
     let entered = port.message_delivery_entered.notified();
+    let cancelled = port.message_delivery_cancelled.notified();
     let outer = tokio::spawn(async move {
         invoke_completed(
             &tool,
-            json!({
-                "target": child_id,
-                "message": "Do this only if admitted",
-            }),
+            args,
             subagent_test_ctx(&parent_id, "send-message-precommit-cancel"),
         )
         .await
     });
     tokio::time::timeout(Duration::from_secs(5), entered)
         .await
-        .expect("delivery must reach a pre-commit block after arming the wait");
+        .expect("delivery must reach the pre-commit Inbox boundary");
+    assert_eq!(
+        harness
+            .parent()
+            .await
+            .agent_runtime_state
+            .and_then(|state| state.waiting_for_children)
+            .is_some(),
+        !compact,
+        "only a legacy send arms a wait before delivery"
+    );
     outer.abort();
     assert!(outer.await.unwrap_err().is_cancelled());
+    tokio::time::timeout(Duration::from_secs(5), cancelled)
+        .await
+        .expect("cancellation must drop the blocked admission");
 
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -2015,13 +2077,14 @@ async fn compact_chat_cancellation_clears_wait_without_releasing_precommit_inbox
         }
     })
     .await
-    .expect("cancellation must clear the parent wait without releasing Inbox");
+    .expect("the parent must have no wait after cancellation");
     let backlog = harness
         .session_inbox
         .inspect(&harness.child_session_id)
         .await
         .unwrap();
     assert_eq!(backlog.pending + backlog.claimed, 0);
+    assert_eq!(backlog.generation, 0);
 }
 
 #[tokio::test]
@@ -6630,6 +6693,193 @@ async fn compact_chat_keeps_durable_receipt_when_parent_wait_cleanup_fails() {
     assert_wait_cleanup_failure_reports_delivery(true).await;
 }
 
+#[tokio::test]
+async fn compact_chat_replays_delivery_without_changing_an_explicit_wait() {
+    let harness = build_test_harness_with_hook(None, None, true, None, false).await;
+    let parent = harness.parent().await;
+    let mut child = harness.child().await;
+    let mut sibling = Session::new_child_of("wait-sibling", &parent, "gpt-5", "Sibling work");
+    child.set_last_run_status("pending");
+    sibling.set_last_run_status("pending");
+    harness.storage.save_session(&child).await.unwrap();
+    harness.storage.save_session(&sibling).await.unwrap();
+
+    let targets = [child.id.clone(), sibling.id.clone()];
+    assert_eq!(
+        harness
+            .adapter
+            .register_parent_wait_for_children_tagged(
+                &parent.id,
+                &targets,
+                ChildWaitPolicy::Any,
+                "explicit-any",
+            )
+            .await
+            .unwrap(),
+        2,
+    );
+    let before = harness
+        .parent()
+        .await
+        .agent_runtime_state
+        .unwrap()
+        .waiting_for_children
+        .unwrap();
+    harness
+        .activation
+        .force_disposition(SessionActivationDisposition::ActivationReserved);
+    let args = json!({"target": child.id, "message": "continue this assignment"});
+    let context = || subagent_test_ctx(&parent.id, "compact-chat-during-explicit-wait");
+    let mut delivery_id = None;
+    for _ in 0..2 {
+        let result = invoke_completed(&harness.tool, args.clone(), context())
+            .await
+            .unwrap();
+        assert!(result.success);
+        assert_ne!(
+            result.display_preference.as_deref(),
+            Some("runtime_control:waiting_for_children")
+        );
+        let receipt: serde_json::Value = serde_json::from_str(&result.result).unwrap();
+        assert_eq!(receipt["actor_id"], child.id);
+        assert_eq!(receipt["observed_status"], "queued");
+        assert!(receipt.get("parent_wait_cleanup").is_none());
+        let id = receipt["delivery_message_id"].as_str().unwrap();
+        assert_eq!(
+            delivery_id.get_or_insert_with(|| id.to_owned()).as_str(),
+            id
+        );
+        assert_eq!(harness.inbox_generation().await, 1);
+        assert_eq!(
+            harness
+                .parent()
+                .await
+                .agent_runtime_state
+                .unwrap()
+                .waiting_for_children,
+            Some(before.clone()),
+        );
+    }
+}
+
+#[tokio::test]
+async fn compact_chat_cannot_reconcile_an_unpublished_wait_with_a_reused_call_id() {
+    let harness = build_test_harness_with_hook(None, None, true, None, false).await;
+    let parent = harness.parent().await;
+    let child = harness.child().await;
+    let call_id = "provider-reused-this-call-id";
+    let older_attempt = bamboo_domain::ChildDeliveryWaitAttempt::new(call_id, child.created_at);
+    harness
+        .adapter
+        .arm_parent_delivery_wait(&parent, &child.id, &older_attempt)
+        .await
+        .unwrap();
+    let before = harness
+        .parent()
+        .await
+        .agent_runtime_state
+        .unwrap()
+        .waiting_for_children;
+    assert!(before.is_some());
+    assert_eq!(harness.inbox_generation().await, 0);
+    harness
+        .activation
+        .force_disposition(SessionActivationDisposition::ActivationReserved);
+
+    let args = json!({"target":child.id,"message":"A later, independent follow-up"});
+    let mut delivery_id = None;
+    for acknowledge in [false, true, false] {
+        let result = invoke_completed(
+            &harness.tool,
+            args.clone(),
+            subagent_test_ctx(&parent.id, call_id),
+        )
+        .await
+        .unwrap();
+        assert!(result.success);
+        let receipt: serde_json::Value = serde_json::from_str(&result.result).unwrap();
+        let id = receipt["delivery_message_id"].as_str().unwrap();
+        assert_eq!(
+            delivery_id.get_or_insert_with(|| id.to_owned()).as_str(),
+            id
+        );
+        assert_eq!(harness.inbox_generation().await, 1);
+        assert_eq!(
+            harness
+                .parent()
+                .await
+                .agent_runtime_state
+                .unwrap()
+                .waiting_for_children,
+            before,
+        );
+
+        if acknowledge {
+            let claims = harness.session_inbox.claim(&child.id, 1).await.unwrap();
+            assert_eq!(claims.len(), 1);
+            assert_eq!(claims[0].envelope.id.as_str(), id);
+            harness
+                .session_inbox
+                .ack(&child.id, &claims[0])
+                .await
+                .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn compact_retry_of_a_legacy_receipt_keeps_an_unconfirmed_wait() {
+    let harness = build_test_harness_with_hook(None, None, true, None, false).await;
+    let parent = harness.parent().await;
+    let child = harness.child().await;
+    let call_id = "reused-legacy-call-id";
+    let message = "Original live delivery";
+    harness
+        .activation
+        .force_disposition(SessionActivationDisposition::ActiveNotified);
+    harness
+        .adapter
+        .send_session_message(&parent.id, &child.id, message, Some(call_id))
+        .await
+        .unwrap();
+    let later = bamboo_domain::ChildDeliveryWaitAttempt::new(call_id, child.created_at);
+    harness
+        .adapter
+        .arm_parent_delivery_wait(&parent, &child.id, &later)
+        .await
+        .unwrap();
+    let before = harness
+        .parent()
+        .await
+        .agent_runtime_state
+        .unwrap()
+        .waiting_for_children;
+
+    let result = invoke_completed(
+        &harness.tool,
+        json!({"target":child.id,"message":message}),
+        subagent_test_ctx(&parent.id, call_id),
+    )
+    .await
+    .unwrap();
+    assert!(result.success);
+    let receipt: serde_json::Value = serde_json::from_str(&result.result).unwrap();
+    assert_eq!(
+        receipt["parent_wait_cleanup"]["code"],
+        "previous_delivery_wait_unconfirmed"
+    );
+    assert_eq!(harness.inbox_generation().await, 1);
+    assert_eq!(
+        harness
+            .parent()
+            .await
+            .agent_runtime_state
+            .unwrap()
+            .waiting_for_children,
+        before,
+    );
+}
+
 async fn assert_wait_cleanup_failure_reports_delivery(compact: bool) {
     const TOOL_CALL_ID: &str = "delivery-with-wait-failure";
     const MESSAGE: &str = "Deliver this follow-up once";
@@ -6638,9 +6888,30 @@ async fn assert_wait_cleanup_failure_reports_delivery(compact: bool) {
         harness.adapter.clone(),
         harness.storage.clone(),
     ));
+    let tool = SubAgentTool::new(port.clone(), harness.adapter.clone());
+    let context = || subagent_test_ctx(&harness.parent_session_id, TOOL_CALL_ID);
+    let legacy_args = json!({
+        "action":"send_message",
+        "child_session_id":harness.child_session_id,
+        "message":MESSAGE
+    });
+    if compact {
+        // Run the old path through a failed activation and let its known
+        // rollback marker survive a failed compensation.
+        harness.activation.fail_next();
+        port.fail_wait_rollback.store(true, Ordering::SeqCst);
+        let original = invoke_completed(&tool, legacy_args.clone(), context())
+            .await
+            .unwrap();
+        let original: serde_json::Value = serde_json::from_str(&original.result).unwrap();
+        assert_eq!(original["status"], "activation_pending");
+        assert_eq!(
+            original["parent_wait_cleanup"]["code"],
+            "parent_wait_rollback_failed"
+        );
+    }
     port.fail_wait_rollback.store(true, Ordering::SeqCst);
     harness.activation.fail_next();
-    let tool = SubAgentTool::new(port.clone(), harness.adapter.clone());
     let (args, status_field, id_field) = if compact {
         (
             json!({"intent":"chat","target":harness.child_session_id,"message":MESSAGE}),
@@ -6648,13 +6919,8 @@ async fn assert_wait_cleanup_failure_reports_delivery(compact: bool) {
             "delivery_message_id",
         )
     } else {
-        (
-            json!({"action":"send_message","child_session_id":harness.child_session_id,"message":MESSAGE}),
-            "status",
-            "message_id",
-        )
+        (legacy_args, "status", "message_id")
     };
-    let context = || subagent_test_ctx(&harness.parent_session_id, TOOL_CALL_ID);
     let first = invoke_completed(&tool, args.clone(), context())
         .await
         .expect("report the committed delivery when parent wait cleanup fails");
@@ -6714,12 +6980,38 @@ async fn assert_wait_cleanup_failure_reports_delivery(compact: bool) {
         vec![harness.child_session_id.clone()]
     );
 
+    if compact {
+        let claims = harness
+            .session_inbox
+            .claim(&harness.child_session_id, 1)
+            .await
+            .unwrap();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].envelope.id, message_id);
+        harness
+            .session_inbox
+            .ack(&harness.child_session_id, &claims[0])
+            .await
+            .unwrap();
+        harness
+            .activation
+            .force_disposition(SessionActivationDisposition::ActivationReserved);
+    }
     let retry = invoke_completed(&tool, args, context()).await.unwrap();
     let retry: serde_json::Value = serde_json::from_str(&retry.result).unwrap();
     assert_eq!(retry[status_field], "queued");
     assert_eq!(retry[id_field], message_id.as_str());
     if compact {
         assert!(retry.get("inbox_generation").is_none());
+        assert!(
+            harness
+                .parent()
+                .await
+                .agent_runtime_state
+                .and_then(|state| state.waiting_for_children)
+                .is_none(),
+            "the exact receipt retry releases the old implicit wait"
+        );
     } else {
         assert_eq!(retry["inbox_generation"], first["inbox_generation"]);
     }

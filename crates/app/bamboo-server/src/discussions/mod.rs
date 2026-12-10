@@ -16,6 +16,7 @@ mod delivery;
 pub(crate) mod guests;
 mod guide;
 pub(crate) mod http;
+mod mentions;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -23,6 +24,9 @@ mod tool;
 
 pub(crate) use tool::DiscussionTool;
 pub(crate) const FEATURE: &str = "agent_discussions_v1";
+pub(crate) const MULTIPLE_MENTIONS_FEATURE: &str = "agent_discussion_multi_mentions_v1";
+pub(crate) const PARTICIPATION_FEATURE: &str = "agent_discussion_participation_v1";
+pub(crate) const ACTIVITY_FEATURE: &str = "agent_discussion_activity_v1";
 const MAX_GROUPS: usize = 16;
 const MAX_MEMBERS: usize = 24;
 const MAX_MESSAGES: usize = 1_000;
@@ -76,6 +80,8 @@ pub(super) struct Settings {
     pub role: String,
     #[serde(default)]
     pub wake_on_mention: bool,
+    #[serde(default)]
+    pub auto_participate: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -95,6 +101,27 @@ pub(super) struct Binding {
     session_birth: DateTime<Utc>,
     wake_on_mention: bool,
     delivery_cursor: u64,
+    #[serde(default)]
+    auto_participate: bool,
+    #[serde(default)]
+    participation_after: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    participation_start: Option<ParticipationStart>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct ParticipationStart {
+    id: Uuid,
+    created_at: DateTime<Utc>,
+}
+
+impl ParticipationStart {
+    fn new() -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            created_at: Utc::now(),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -114,9 +141,14 @@ struct LocalMemberSession {
     member_id: Uuid,
     session_id: String,
     session_birth: DateTime<Utc>,
+    auto_participate: bool,
 }
 
 impl Binding {
+    fn follows_group_message(&self, sequence: u64) -> bool {
+        self.auto_participate && sequence > self.participation_after
+    }
+
     fn matches_session(&self, session_id: &str, birth: DateTime<Utc>) -> bool {
         self.session_id == session_id && self.session_birth == birth
     }
@@ -126,6 +158,7 @@ impl Binding {
             && self.member.role == other.member.role
             && self.matches_session(&other.session_id, other.session_birth)
             && self.wake_on_mention == other.wake_on_mention
+            && self.auto_participate == other.auto_participate
     }
 }
 
@@ -145,6 +178,7 @@ fn summary(state: &store::State, primary: &Binding) -> Option<BindingSummary> {
                 member_id: binding.member.id,
                 session_id: binding.session_id.clone(),
                 session_birth: binding.session_birth,
+                auto_participate: binding.auto_participate,
             })
             .collect(),
     })
@@ -171,6 +205,8 @@ pub(super) struct Post {
     pub operation_id: Uuid,
     pub text: String,
     pub mention: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<Uuid>,
 }
 
 impl Post {
@@ -179,7 +215,29 @@ impl Post {
             &self.text,
             MAX_BODY,
             "Enter a message of up to 4,096 UTF-8 bytes",
-        )
+        )?;
+        if self.mentions.len() > MAX_MEMBERS
+            || (self.mention.is_some() && !self.mentions.is_empty())
+        {
+            return Err(invalid(
+                "Use mention or mentions to select discussion recipients",
+            ));
+        }
+        if self
+            .mentions
+            .iter()
+            .enumerate()
+            .any(|(index, id)| self.mentions[..index].contains(id))
+        {
+            return Err(invalid("Select each discussion recipient once"));
+        }
+        Ok(())
+    }
+
+    fn recipients(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.mention
+            .into_iter()
+            .chain(self.mentions.iter().copied())
     }
 }
 
@@ -194,6 +252,26 @@ pub(super) struct Message {
     mention_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mention_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    mention_members: Vec<Member>,
+}
+
+impl Message {
+    fn mentions(&self, id: Uuid) -> bool {
+        self.post.recipients().any(|recipient| recipient == id)
+            || self.mention_members.iter().any(|member| member.id == id)
+    }
+
+    fn recipient_role(&self, id: Uuid) -> Option<&str> {
+        if self.post.mention == Some(id) {
+            self.mention_role.as_deref()
+        } else {
+            self.mention_members
+                .iter()
+                .find(|member| member.id == id)
+                .map(|member| member.role.as_str())
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -203,6 +281,14 @@ pub(super) struct Page {
     members: Vec<Member>,
     messages: Vec<Message>,
     last_sequence: u64,
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct Activity {
+    group_id: Uuid,
+    member_id: Uuid,
+    last_sequence: u64,
+    last_incoming_sequence: u64,
 }
 
 impl Group {
@@ -228,6 +314,30 @@ impl Group {
 }
 
 impl store::State {
+    fn discussion_activity(&self) -> Vec<Activity> {
+        self.bindings
+            .values()
+            .filter(|binding| binding.title.is_some())
+            .filter_map(|binding| {
+                let group = self.groups.get(&binding.group_id)?;
+                let member_id = binding.member.id;
+                let last_incoming_sequence = group
+                    .messages
+                    .iter()
+                    .rfind(|message| {
+                        message.kind == AuthorKind::Agent || message.author.id != member_id
+                    })
+                    .map_or(0, |message| message.sequence);
+                Some(Activity {
+                    group_id: binding.group_id,
+                    member_id,
+                    last_sequence: group.messages.len() as u64,
+                    last_incoming_sequence,
+                })
+            })
+            .collect()
+    }
+
     fn group_members<'a>(
         &'a self,
         room: Uuid,
@@ -244,20 +354,22 @@ impl store::State {
         author: Member,
         kind: AuthorKind,
         post: &Post,
+        can_read: bool,
     ) -> Result<Message> {
         let group = self.groups.get(&room).ok_or_else(binding_unavailable)?;
         if let Some(message) = group.messages.iter().find(|message| {
             message.author.id == author.id && message.post.operation_id == post.operation_id
         }) {
             if &message.post == post && message.kind == kind {
+                guests::require(can_read || message.mention_members.is_empty())?;
                 return Ok(message.clone());
             }
             return Err(invalid(
                 "An operation ID is already bound to a different message",
             ));
         }
-        let recipient = post
-            .mention
+        let mut recipients = post
+            .recipients()
             .map(|id| {
                 self.group_members(room, group)
                     .find(|member| {
@@ -266,7 +378,16 @@ impl store::State {
                     .cloned()
                     .ok_or_else(|| invalid("Select a recipient in this discussion"))
             })
-            .transpose()?;
+            .collect::<Result<Vec<_>>>()?;
+        if recipients.is_empty() && kind == AuthorKind::Agent && can_read {
+            let members: Vec<_> = self.group_members(room, group).collect();
+            recipients = mentions::resolve(&post.text, &members, author.id);
+        }
+        let single = if post.mention.is_some() {
+            recipients.pop()
+        } else {
+            None
+        };
         let group = self.groups.get_mut(&room).ok_or_else(binding_unavailable)?;
         if group.messages.len() >= MAX_MESSAGES {
             return Err(invalid("This discussion has reached its message limit"));
@@ -277,8 +398,9 @@ impl store::State {
             author,
             kind,
             post: post.clone(),
-            mention_name: recipient.as_ref().map(|member| member.name.clone()),
-            mention_role: recipient.map(|member| member.role),
+            mention_name: single.as_ref().map(|member| member.name.clone()),
+            mention_role: single.map(|member| member.role),
+            mention_members: recipients,
         };
         group.messages.push(message.clone());
         Ok(message)
@@ -349,6 +471,9 @@ impl Discussions {
             session_birth: session.created_at,
             wake_on_mention: settings.wake_on_mention,
             delivery_cursor: 0,
+            auto_participate: settings.auto_participate,
+            participation_after: 0,
+            participation_start: settings.auto_participate.then(ParticipationStart::new),
         })
     }
 
@@ -409,28 +534,43 @@ impl Discussions {
                 let mut binding = proposed.clone();
                 binding.title = Some(group.name.clone());
                 binding.delivery_cursor = group.messages.len() as u64;
+                binding.participation_after = binding.delivery_cursor;
                 state.local_members.entry(id).or_default().push(binding);
                 group_summary(state, id)
             })
             .await
     }
 
-    async fn update_member_role(
+    async fn update_member(
         &self,
         id: Uuid,
         member_id: Uuid,
         role: String,
+        auto_participate: Option<bool>,
     ) -> Result<BindingSummary> {
         let role = role.trim().to_owned();
         bounded(&role, 512, "Enter a role of up to 512 UTF-8 bytes")?;
         let _membership = self.membership.lock().await;
         self.store
             .update(move |state| {
+                let sequence = state
+                    .groups
+                    .get(&id)
+                    .ok_or_else(binding_unavailable)?
+                    .messages
+                    .len() as u64;
                 let binding = state
                     .group_bindings_mut(id)
                     .find(|binding| binding.member.id == member_id)
                     .ok_or_else(binding_unavailable)?;
                 binding.member.role = role.clone();
+                if let Some(enabled) =
+                    auto_participate.filter(|enabled| *enabled != binding.auto_participate)
+                {
+                    binding.auto_participate = enabled;
+                    binding.participation_after = sequence;
+                    binding.participation_start = enabled.then(ParticipationStart::new);
+                }
                 group_summary(state, id)
             })
             .await
@@ -499,7 +639,7 @@ impl Discussions {
                     .find(|binding| binding.member.id == member_id)
                     .map(|binding| binding.member.clone())
                     .ok_or_else(binding_unavailable)?;
-                state.publish(group_id, author, kind, &post)
+                state.publish(group_id, author, kind, &post, true)
             })
             .await
     }
@@ -559,6 +699,10 @@ impl Discussions {
                     .collect())
             })
             .await
+    }
+
+    async fn activity(&self) -> Result<Vec<Activity>> {
+        self.store.activity().await
     }
 }
 

@@ -58,6 +58,20 @@ pub struct ListSchedulesResponse {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct PreviewScheduleRequest {
+    pub trigger: ScheduleTrigger,
+    pub timezone: Option<String>,
+    pub start_at: Option<DateTime<Utc>>,
+    pub end_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SchedulePreviewView {
+    pub next_fire_at: Option<DateTime<Utc>>,
+    pub timezone: String,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct CreateScheduleRequest {
     pub name: String,
     pub trigger: ScheduleTrigger,

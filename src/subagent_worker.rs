@@ -2267,7 +2267,8 @@ impl ChildExecutor for BambooRuntimeExecutor {
         // Phase 6: when this worker self-orchestrates, run with the tool executor
         // that includes the REAL SubAgent tool (bound to the worker's own spawn
         // stack), so its LLM can create+wait on grandchildren directly.
-        if let Some(mut tools) = self.run_tools.clone() {
+        let mut run_tools = self.run_tools.clone();
+        if let Some(mut tools) = run_tools.take() {
             if let (Some(sub_agent), Some(host), Some(identity)) = (
                 self.run_sub_agent.as_ref(),
                 tree_host.as_ref(),
@@ -2283,6 +2284,32 @@ impl ChildExecutor for BambooRuntimeExecutor {
                     Arc::new(scoped),
                 ));
             }
+            run_tools = Some(tools);
+        }
+        if run.session_peer_discovery
+            && remote_workspace.is_some()
+            && !self.read_only_child
+            && self.native_tool_ceiling.is_none()
+        {
+            if let (Some(host), Some(identity)) = (&tree_host, &logical_identity) {
+                let tool =
+                    bamboo_server::server_tools::session_message::RemoteSessionMessageTool::new(
+                        host.clone(),
+                        identity.session_id.clone(),
+                        run.session_peer_send,
+                    );
+                let base = run_tools
+                    .take()
+                    .unwrap_or_else(|| self.agent.default_tools().clone());
+                run_tools = Some(
+                    bamboo_server::server_tools::framework_session_tools::assemble_remote_session_message(
+                        base,
+                        Arc::new(tool),
+                    ),
+                );
+            }
+        }
+        if let Some(tools) = run_tools {
             builder = builder.tools(tools);
         }
         if self.run_sub_agent.is_some() && tree_host.is_some() && logical_identity.is_some() {
@@ -3352,6 +3379,8 @@ mod tests {
             activation_run_id: Some(activation_run_id.to_string()),
             execution_epoch: 1,
             forwarded_idle_drafts: false,
+            session_peer_discovery: false,
+            session_peer_send: false,
             initial_session_messages: deliveries,
             secrets: RunSecrets::default(),
         }

@@ -10,8 +10,8 @@ mod types;
 pub(crate) use handler::admit_for_execute;
 #[cfg(test)]
 pub use handler::handler;
-pub(crate) use handler::GoalCommandResponse;
 pub(crate) use handler::{recover_first_chat, resume_goal};
+pub(crate) use handler::{GoalCommandResponse, HttpExecuteAdmission};
 pub(crate) use turn::submit;
 pub use types::{ChatImage, ChatRequest, ChatResponse};
 

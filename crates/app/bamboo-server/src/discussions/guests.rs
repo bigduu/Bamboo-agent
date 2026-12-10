@@ -91,6 +91,7 @@ impl From<&Guest> for GuestIdentity {
 pub(super) struct Membership {
     group_id: Uuid,
     title: String,
+    multi_mentions: bool,
     #[serde(flatten)]
     identity: GuestIdentity,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -126,7 +127,7 @@ fn random_secret() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
 
-fn require(allowed: bool) -> Result<()> {
+pub(super) fn require(allowed: bool) -> Result<()> {
     if allowed {
         Ok(())
     } else {
@@ -147,6 +148,7 @@ impl Group {
         Membership {
             group_id,
             title: self.name.clone(),
+            multi_mentions: true,
             identity: guest.into(),
             token,
         }
@@ -303,11 +305,13 @@ impl Discussions {
                 let group = state.groups.get(&room).ok_or_else(unauthorized)?;
                 let guest = group.guests.guest(&token)?;
                 require(
-                    guest.permissions.post && (post.mention.is_none() || guest.permissions.read),
+                    guest.permissions.post
+                        && (post.recipients().next().is_none() || guest.permissions.read),
                 )?;
                 let author = guest.member.clone();
                 let kind = author.guest_kind.ok_or_else(unauthorized)?;
-                state.publish(room, author, kind, &post)
+                let can_read = guest.permissions.read;
+                state.publish(room, author, kind, &post, can_read)
             })
             .await
     }

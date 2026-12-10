@@ -59,6 +59,8 @@ pub struct MainstreamServerRequest {
     pub allowed_tools: Vec<String>,
     #[serde(default)]
     pub denied_tools: Vec<String>,
+    #[serde(default)]
+    pub task_tools: Vec<String>,
 }
 
 impl MainstreamServerRequest {
@@ -130,6 +132,7 @@ impl MainstreamServerRequest {
             reconnect,
             allowed_tools: self.allowed_tools,
             denied_tools: self.denied_tools,
+            task_tools: self.task_tools,
         })
     }
 }

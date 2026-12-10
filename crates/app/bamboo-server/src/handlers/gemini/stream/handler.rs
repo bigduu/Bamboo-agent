@@ -6,21 +6,26 @@ use crate::{app_state::AppState, error::AppError};
 use bamboo_metrics::types::ForwardStatus;
 
 use super::super::conversion::{convert_gemini_to_messages, convert_gemini_tools};
+use super::super::{request::GeminiHttpRequest, selected};
 use super::runtime::{build_gemini_event_stream, StreamRuntimeContext};
-use crate::handlers::llm_compat::usage::estimate_prompt_tokens;
+use crate::handlers::llm_compat::{activation, usage::estimate_prompt_tokens};
 
 /// Stream generate content.
 pub async fn stream_generate_content(
     path: web::Path<String>,
-    request: web::Json<bamboo_llm::protocol::gemini::GeminiRequest>,
+    request: GeminiHttpRequest,
     state: web::Data<AppState>,
     http: HttpRequest,
 ) -> Result<HttpResponse, AppError> {
-    if crate::handlers::llm_compat::activation::requested(&http) {
-        return Ok(crate::handlers::llm_compat::activation::unsupported());
-    }
-    let forward_id = uuid::Uuid::new_v4().to_string();
     let gemini_model = path.into_inner();
+    let request = match request {
+        GeminiHttpRequest::Completion(body) => {
+            return Ok(selected::complete(state, http, &gemini_model, body, true).await);
+        }
+        GeminiHttpRequest::Forward(request) if !activation::requested(&http) => request,
+        _ => return Ok(activation::unsupported()),
+    };
+    let forward_id = uuid::Uuid::new_v4().to_string();
 
     let resolution = {
         let config = state.config.read().await;

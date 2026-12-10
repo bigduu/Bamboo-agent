@@ -4,7 +4,7 @@
 //! enabling support for multiple LLM backends through a common trait.
 
 use crate::prompt_ir::PromptIR;
-use crate::types::{LLMChunk, ProviderUsageReplacement};
+use crate::types::{LLMChunk, ProviderUsageReplacement, ProviderUsageSnapshot};
 use async_trait::async_trait;
 use bamboo_domain::ToolSchema;
 use bamboo_domain::{CapabilityLoadingMode, ReasoningEffort};
@@ -83,9 +83,73 @@ pub enum LLMError {
     #[error("{0}")]
     RequestFailed(String),
 
+    /// A model catalog request failed with a client-safe category.
+    #[error(transparent)]
+    ModelDiscovery(#[from] ModelDiscoveryError),
+
     /// Protocol conversion errors
     #[error("Protocol conversion error: {0}")]
     Protocol(#[from] crate::protocol::ProtocolError),
+}
+
+/// Stable failures from discovering provider model metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum ModelDiscoveryError {
+    #[error("The provider rejected authentication for model discovery")]
+    Authentication,
+    #[error("The provider model catalog endpoint is unavailable")]
+    Endpoint,
+    #[error("Model discovery could not reach the provider or timed out")]
+    Network,
+    #[error("Provider not found")]
+    ProviderNotFound,
+    #[error("Provider model discovery failed")]
+    Unknown,
+}
+
+impl ModelDiscoveryError {
+    /// A safe code for callers of the provider catalog API.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Authentication => "model_discovery_authentication",
+            Self::Endpoint => "model_discovery_endpoint",
+            Self::Network => "model_discovery_network",
+            Self::ProviderNotFound | Self::Unknown => "model_discovery_unknown",
+        }
+    }
+
+    pub(crate) fn from_status(status: reqwest::StatusCode) -> Self {
+        use reqwest::StatusCode;
+
+        match status {
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Self::Authentication,
+            StatusCode::NOT_FOUND
+            | StatusCode::METHOD_NOT_ALLOWED
+            | StatusCode::NOT_IMPLEMENTED => Self::Endpoint,
+            StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => Self::Network,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub(crate) fn from_http_error(error: &reqwest::Error) -> Self {
+        if let Some(status) = error.status() {
+            return Self::from_status(status);
+        }
+        if error.is_timeout() || error.is_connect() || error.is_request() || error.is_body() {
+            Self::Network
+        } else {
+            Self::Unknown
+        }
+    }
+
+    pub(crate) fn from_provider_error(error: &LLMError) -> Self {
+        match error {
+            LLMError::ModelDiscovery(error) => *error,
+            LLMError::Http(error) => Self::from_http_error(error),
+            LLMError::Auth(_) => Self::Authentication,
+            _ => Self::Unknown,
+        }
+    }
 }
 
 /// Convenient result type for LLM operations
@@ -345,6 +409,7 @@ struct CompletionDiagnosticState {
     response_progress_seen: bool,
     repeated_reasoning_tokens: u64,
     pending_usage: Option<(ProviderProtocol, ProviderUsageReplacement)>,
+    observed_provider_usage: Option<ProviderUsageSnapshot>,
     compatible_messages: bool,
     endpoint: Option<&'static str>,
     changed_protocol: bool,
@@ -540,10 +605,9 @@ impl CompletionDiagnostics {
         protocol: ProviderProtocol,
         usage: ProviderUsageReplacement,
     ) {
-        self.state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .pending_usage = Some((protocol, usage));
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.pending_usage = Some((protocol, usage));
+        state.observed_provider_usage = Some(usage.into());
     }
 
     /// Counters already reported on this Messages response before cancellation.
@@ -551,6 +615,56 @@ impl CompletionDiagnostics {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         let (protocol, usage) = state.pending_usage?;
         (protocol == ProviderProtocol::AnthropicMessages2023_06_01).then_some(usage)
+    }
+
+    /// Current numeric evidence parsed by this dispatch's adapter. The
+    /// stream can end locally before delivering every chunk from a frame.
+    pub fn observed_provider_usage(&self) -> Option<ProviderUsageSnapshot> {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .observed_provider_usage
+    }
+
+    pub(crate) fn observe_provider_usage_frame(&self, chunks: &[LLMChunk]) {
+        let mut state = None;
+        for chunk in chunks {
+            let (snapshot, replaces_snapshot) = match *chunk {
+                LLMChunk::ProviderUsageReplace(usage) => (usage.into(), true),
+                LLMChunk::ProviderUsage {
+                    input_tokens,
+                    output_tokens,
+                    total_tokens,
+                    reasoning_tokens,
+                    cache_creation_input_tokens,
+                    cache_read_input_tokens,
+                    cache_write_input_tokens,
+                } => (
+                    ProviderUsageSnapshot {
+                        input_tokens,
+                        output_tokens,
+                        total_tokens,
+                        reasoning_tokens,
+                        cache_creation_input_tokens,
+                        cache_read_input_tokens,
+                        cache_write_input_tokens,
+                    },
+                    false,
+                ),
+                _ => continue,
+            };
+            let state = state.get_or_insert_with(|| {
+                self.state.lock().unwrap_or_else(|error| error.into_inner())
+            });
+            if replaces_snapshot {
+                state.observed_provider_usage = Some(snapshot);
+            } else {
+                state
+                    .observed_provider_usage
+                    .get_or_insert_default()
+                    .merge_reported(snapshot);
+            }
+        }
     }
 
     pub fn take_pending_usage(&self) -> Option<LLMChunk> {
@@ -1670,6 +1784,7 @@ mod tests {
 
         diagnostics.record_pending_usage(ProviderProtocol::GeminiGenerateContentV1Beta, measured);
         assert_eq!(diagnostics.pending_messages_usage(), None);
+        assert_eq!(diagnostics.observed_provider_usage(), Some(measured.into()));
         assert!(matches!(
             diagnostics.take_pending_usage(),
             Some(LLMChunk::ProviderUsage {
@@ -1679,6 +1794,7 @@ mod tests {
             })
         ));
         assert!(diagnostics.take_pending_usage().is_none());
+        assert_eq!(diagnostics.observed_provider_usage(), Some(measured.into()));
     }
 
     #[tokio::test]

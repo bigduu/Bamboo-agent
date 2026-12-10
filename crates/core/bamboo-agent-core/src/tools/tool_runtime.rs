@@ -165,8 +165,26 @@ pub enum AsyncWaitKind {
 /// Boxed `'static` future yielding the real result of a promoted / driven tool.
 pub type ToolResultFuture = Pin<Box<dyn Future<Output = ToolResult> + Send + 'static>>;
 
-/// How the real result of a [`ToolOutcome::Running`] re-enters the loop. Both
-/// variants terminate at the same `pending_injected_messages` → merge boundary.
+tokio::task_local! {
+    // Scoped by the Host dispatch after it reserves a completion owner.
+    static MCP_TASK_HANDOFF_CALL_ID: String;
+}
+
+/// Permit a configured MCP tool to hand off an acknowledged server task.
+pub async fn with_mcp_task_handoff<F: Future>(call_id: &str, dispatch: F) -> F::Output {
+    MCP_TASK_HANDOFF_CALL_ID
+        .scope(call_id.to_owned(), dispatch)
+        .await
+}
+
+/// Whether this invocation can return an MCP task for Host-owned completion.
+pub fn mcp_task_handoff_enabled(call_id: &str) -> bool {
+    MCP_TASK_HANDOFF_CALL_ID
+        .try_with(|admitted| admitted == call_id)
+        .unwrap_or(false)
+}
+
+/// How the real result of a [`ToolOutcome::Running`] re-enters the loop.
 pub enum RunningCompletion {
     /// The tool already wired its own out-of-band delivery (background Bash clones
     /// the completion sink into its background registry). The executor only
@@ -176,12 +194,18 @@ pub enum RunningCompletion {
     /// [`ToolResult`] to the completion sink. The vehicle for latency-adaptive
     /// promotion — wrap any slow `Completed` future here with no per-tool code.
     Driven(ToolResultFuture),
+    /// The Host owns the continuation of a request accepted by an MCP Tasks
+    /// peer. Dropping this future also drops the caller's remote cancellation
+    /// guard.
+    McpTask {
+        handle: bamboo_domain::SessionMessageId,
+        future: ToolResultFuture,
+    },
 }
 
 /// The detached-work handle carried by [`ToolOutcome::Running`].
 pub struct RunningHandle {
-    /// The model's `tool_call_id` — pairs the synthetic ack now with the real
-    /// result later.
+    /// The model's `tool_call_id`, used to pair the synthetic acknowledgement.
     pub tool_call_id: String,
     /// The synthetic paired `tool_result` shown now (`{handle, status:"running"}`).
     pub ack: ToolResult,

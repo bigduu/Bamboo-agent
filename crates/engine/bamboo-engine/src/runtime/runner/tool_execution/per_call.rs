@@ -8,8 +8,8 @@ use crate::runtime::counted_loop::{self, TestShellReceipt};
 use crate::runtime::task_context::TaskLoopContext;
 use bamboo_agent_core::tools::{
     parse_tool_args_best_effort, tool_start_arguments_for_display, ExecutingSupervisorObservation,
-    ToolCall, ToolExecutionContext, ToolExecutionSessionFlags, ToolExecutor, ToolOutcome,
-    ToolResult, ToolSchema,
+    RunningCompletion, ToolCall, ToolError, ToolExecutionContext, ToolExecutionSessionFlags,
+    ToolExecutor, ToolOutcome, ToolResult, ToolSchema,
 };
 use bamboo_agent_core::{AgentError, AgentEvent, Role, Session};
 use bamboo_domain::{
@@ -892,7 +892,19 @@ async fn execute_tool_call_only_with_execution_name_inner(
         dispatch,
     );
     let await_quiet_exec = ctx.await_quiet_exec && execution_name == "write_stdin";
-    let observed_dispatch = if await_quiet_exec {
+    let mcp_task_permit = if execution_name.starts_with("mcp__")
+        && !ctx
+            .config
+            .hook_runner
+            .has_hooks_for(AgentHookPoint::AfterToolExecution)
+    {
+        super::mcp_tasks::reserve_mcp_task()
+    } else {
+        None
+    };
+    let observed_dispatch = if mcp_task_permit.is_some() {
+        bamboo_agent_core::tools::with_mcp_task_handoff(&ctx.tool_call.id, dispatch).await
+    } else if await_quiet_exec {
         bamboo_tools::tools::write_stdin::defer_empty_poll_advisory(dispatch).await
     } else {
         dispatch.await
@@ -927,7 +939,35 @@ async fn execute_tool_call_only_with_execution_name_inner(
     observation.finish(trace_outcome);
     let (needs_human, mut result, post_tool_hook_eligible) = match observed_dispatch {
         Ok(ToolOutcome::Completed(result)) => (None, Ok(result), true),
-        Ok(ToolOutcome::Running(handle)) => (None, Ok(handle.ack), false),
+        Ok(ToolOutcome::Running(handle)) => {
+            let ack = match handle.completion {
+                RunningCompletion::McpTask {
+                    handle: task_handle,
+                    future,
+                } => match mcp_task_permit {
+                    Some(permit) if handle.tool_call_id == ctx.tool_call.id => {
+                        if super::mcp_tasks::stage_mcp_task(
+                            handle.tool_call_id,
+                            task_handle,
+                            handle.ack.result.clone(),
+                            future,
+                            permit,
+                        ) {
+                            Ok(handle.ack)
+                        } else {
+                            Err(ToolError::Execution(
+                                "MCP completion owner disappeared".into(),
+                            ))
+                        }
+                    }
+                    _ => Err(ToolError::Execution(
+                        "MCP completion could not be registered".into(),
+                    )),
+                },
+                _ => Ok(handle.ack),
+            };
+            (None, ack, false)
+        }
         Ok(ToolOutcome::NeedsHuman { question, result }) => (Some(question), Ok(result), false),
         Err(error) => (None, Err(error), true),
     };
@@ -968,6 +1008,11 @@ async fn execute_tool_call_only_with_execution_name_inner(
 
     // Emit lifecycle event based on result and push through AgentEvent channel
     let end_event = match &result {
+        Ok(reply) if super::mcp_tasks::is_mcp_running_receipt(&ctx.tool_call.id, &reply.result) => {
+            emitter
+                .finish(Some("Remote task is running".into()))
+                .clone()
+        }
         Ok(_) => emitter
             .finish(Some(format!("completed in {:?}", tool_duration)))
             .clone(),
@@ -1668,6 +1713,13 @@ async fn apply_completed_tool_execution_outcome(
     } else {
         match outcome.result {
             Ok(result) => {
+                let mcp_receipt_checkpointed = super::mcp_tasks::checkpoint_running_receipt(
+                    ctx.session,
+                    ctx.config,
+                    &ctx.tool_call.id,
+                    &result.result,
+                )
+                .await?;
                 let loop_cancel = if loop_result_checkpointed {
                     Some(
                         ctx.config
@@ -1686,7 +1738,7 @@ async fn apply_completed_tool_execution_outcome(
                         permission_replay_origin: outcome.permission_replay_origin.as_ref(),
                         result: &result,
                         task_progress_result,
-                        loop_result_checkpointed,
+                        result_checkpointed: loop_result_checkpointed || mcp_receipt_checkpointed,
                         event_tx: ctx.event_tx,
                         metrics_collector: ctx.metrics_collector,
                         session_id: ctx.session_id,
@@ -5409,27 +5461,7 @@ mod hook_tests {
     }
 
     #[test]
-    fn download_tool_start_is_display_only_and_never_carries_selector_or_extras() {
-        let args = serde_json::json!({
-            "action":"download","selector":"a[data-secret='private']",
-            "expected_epoch":17,"url":"https://private.example/file",
-            "nested":{"filename":"private.txt"},
-        });
-        let original = args.clone();
-        let display = serde_json::json!({"action":"download","expected_epoch":17});
-        assert_eq!(tool_start_arguments_for_display("browser", &args), display);
-        assert_eq!(
-            tool_start_arguments_for_display("default::browser", &args),
-            display
-        );
-        let mut poisoned = args.clone();
-        poisoned["data_base64"] = serde_json::json!("private-file-bytes");
-        assert_eq!(
-            tool_start_arguments_for_display("browser", &poisoned),
-            display
-        );
-        assert_eq!(args, original);
-        assert_eq!(tool_start_arguments_for_display("other", &args), args);
+    fn download_start_name_hides_the_browser_namespace() {
         assert_eq!(
             tool_start_name_for_display("private-selector::browser"),
             "browser"

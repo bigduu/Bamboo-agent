@@ -3289,6 +3289,8 @@ mod tests {
                 activation_run_id: None,
                 execution_epoch: 0,
                 forwarded_idle_drafts: false,
+                session_peer_discovery: false,
+                session_peer_send: false,
                 initial_session_messages: Vec::new(),
                 secrets: Default::default(),
             }
@@ -3305,6 +3307,8 @@ mod tests {
                 activation_run_id: None,
                 execution_epoch: 0,
                 forwarded_idle_drafts: false,
+                session_peer_discovery: false,
+                session_peer_send: false,
                 initial_session_messages: Vec::new(),
                 secrets: Default::default(),
             }

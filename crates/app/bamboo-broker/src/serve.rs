@@ -1242,7 +1242,10 @@ where
                         }
                         Handled::Ack
                     }
-                    InboxKind::OwnedTreeReply => {
+                    kind @ (InboxKind::OwnedTreeReply
+                    | InboxKind::PeerTargetsReply
+                    | InboxKind::PeerMessageReply
+                    | InboxKind::SubAgentReply) => {
                         let id = msg
                             .body
                             .get("id")
@@ -1252,39 +1255,24 @@ where
                         if pending.get(id).is_some_and(|waiter| {
                             waiter.parent == msg.from
                                 && msg.correlation_id.as_ref() == Some(&waiter.run_id)
+                                && kind == waiter.kind
                         }) {
                             if let Some(waiter) = pending.remove(id) {
-                                let page = msg
-                                    .body
-                                    .get("page")
-                                    .filter(|page| {
-                                        serde_json::to_vec(page)
-                                            .is_ok_and(|bytes| bytes.len() <= 8192)
-                                    })
-                                    .cloned();
-                                let _ = waiter.reply.send(page);
-                            }
-                        }
-                        Handled::Ack
-                    }
-                    InboxKind::SubAgentReply => {
-                        let id = msg
-                            .body
-                            .get("id")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or_default();
-                        let mut pending = tree_waiters_lock(&tree_waiters);
-                        if pending.get(id).is_some_and(|waiter| {
-                            waiter.parent == msg.from
-                                && msg.correlation_id.as_ref() == Some(&waiter.run_id)
-                        }) {
-                            if let Some(waiter) = pending.remove(id) {
+                                let (field, max_bytes) = match kind {
+                                    InboxKind::OwnedTreeReply => ("page", 8192),
+                                    InboxKind::PeerTargetsReply => (
+                                        "listing",
+                                        bamboo_domain::MAX_SESSION_PEER_TARGET_RESULT_BYTES,
+                                    ),
+                                    InboxKind::PeerMessageReply => ("receipt", 1024),
+                                    _ => ("result", 16 * 1024),
+                                };
                                 let result = msg
                                     .body
-                                    .get("result")
+                                    .get(field)
                                     .filter(|value| {
                                         serde_json::to_vec(value)
-                                            .is_ok_and(|bytes| bytes.len() <= 16 * 1024)
+                                            .is_ok_and(|bytes| bytes.len() <= max_bytes)
                                     })
                                     .cloned();
                                 let _ = waiter.reply.send(result);
@@ -1333,6 +1321,7 @@ type ApprovalWaiters = Arc<std::sync::Mutex<HashMap<String, tokio::sync::oneshot
 struct TreeReplyWaiter {
     parent: AgentRef,
     run_id: MsgId,
+    kind: InboxKind,
     reply: tokio::sync::oneshot::Sender<Option<serde_json::Value>>,
 }
 type TreeWaiters = Arc<std::sync::Mutex<HashMap<String, TreeReplyWaiter>>>;
@@ -1747,31 +1736,34 @@ where
             };
             if matches!(
                 req.kind,
-                HostRequestKind::OwnedTree | HostRequestKind::SubAgent
+                HostRequestKind::OwnedTree
+                    | HostRequestKind::PeerTargets
+                    | HostRequestKind::PeerSend
+                    | HostRequestKind::SubAgent
             ) {
                 let request_id = MsgId::new();
                 let request_id_str = format!("{request_id:?}");
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                tree_waiters_lock(&tree_waiters_drain).insert(
-                    request_id_str.clone(),
-                    TreeReplyWaiter {
-                        parent: parent_actor_appr.clone(),
-                        run_id: run_id_appr.clone(),
-                        reply: tx,
-                    },
-                );
-                let _registration = TreeWaiterRegistration {
-                    waiters: tree_waiters_drain.clone(),
-                    id: request_id_str.clone(),
-                };
-                let (kind, body, timeout) = match req.kind {
+                let (kind, reply_kind, body, timeout) = match req.kind {
                     HostRequestKind::OwnedTree => (
                         InboxKind::OwnedTreeRequest,
+                        InboxKind::OwnedTreeReply,
                         serde_json::json!({
                             "id": request_id_str,
                             "cursor": req.body.get("cursor").cloned().unwrap_or_default(),
                         }),
                         Duration::from_secs(8),
+                    ),
+                    HostRequestKind::PeerTargets => (
+                        InboxKind::PeerTargetsRequest,
+                        InboxKind::PeerTargetsReply,
+                        serde_json::json!({"id":request_id_str}),
+                        Duration::from_secs(8),
+                    ),
+                    HostRequestKind::PeerSend => (
+                        InboxKind::PeerMessageRequest,
+                        InboxKind::PeerMessageReply,
+                        serde_json::json!({"id":request_id_str,"request":req.body}),
+                        Duration::from_secs(10),
                     ),
                     HostRequestKind::SubAgent => {
                         let mut body = serde_json::json!({
@@ -1782,9 +1774,28 @@ where
                         if let Some(message_id) = req.body.get("assistant_message_id") {
                             body["assistant_message_id"] = message_id.clone();
                         }
-                        (InboxKind::SubAgentRequest, body, Duration::from_secs(30))
+                        (
+                            InboxKind::SubAgentRequest,
+                            InboxKind::SubAgentReply,
+                            body,
+                            Duration::from_secs(30),
+                        )
                     }
                     HostRequestKind::Approval => unreachable!(),
+                };
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                tree_waiters_lock(&tree_waiters_drain).insert(
+                    request_id_str.clone(),
+                    TreeReplyWaiter {
+                        parent: parent_actor_appr.clone(),
+                        run_id: run_id_appr.clone(),
+                        kind: reply_kind,
+                        reply: tx,
+                    },
+                );
+                let _registration = TreeWaiterRegistration {
+                    waiters: tree_waiters_drain.clone(),
+                    id: request_id_str.clone(),
                 };
                 let message = InboxMessage {
                     id: MsgId::new(),
@@ -1807,14 +1818,15 @@ where
                 } else {
                     None
                 };
-                let reply = if req.kind == HostRequestKind::OwnedTree {
-                    serde_json::json!({ "page": result })
-                } else {
-                    result.unwrap_or_else(|| {
+                let reply = match req.kind {
+                    HostRequestKind::OwnedTree => serde_json::json!({ "page": result }),
+                    HostRequestKind::PeerTargets => serde_json::json!({ "listing": result }),
+                    HostRequestKind::PeerSend => serde_json::json!({ "receipt": result }),
+                    _ => result.unwrap_or_else(|| {
                         serde_json::json!({
                             "error": "canonical SubAgent operation unavailable"
                         })
-                    })
+                    }),
                 };
                 let _ = req.reply.send(reply);
                 continue;
@@ -1988,6 +2000,8 @@ where
                 activation_run_id: None,
                 execution_epoch: 0,
                 forwarded_idle_drafts: false,
+                session_peer_discovery: false,
+                session_peer_send: false,
                 initial_session_messages: Vec::new(),
                 secrets: Default::default(),
             },
@@ -2765,6 +2779,8 @@ mod tests {
                     activation_run_id: Some("same-activation".into()),
                     execution_epoch: 1,
                     forwarded_idle_drafts: false,
+                    session_peer_discovery: false,
+                    session_peer_send: false,
                     initial_session_messages: Vec::new(),
                     secrets: Default::default(),
                 })
@@ -2840,6 +2856,8 @@ mod tests {
                 activation_run_id: Some("inbound-loss-activation".into()),
                 execution_epoch: 1,
                 forwarded_idle_drafts: false,
+                session_peer_discovery: false,
+                session_peer_send: false,
                 initial_session_messages: Vec::new(),
                 secrets: Default::default(),
             })
@@ -2903,6 +2921,8 @@ mod tests {
                 activation_run_id: Some("cancel-activation".into()),
                 execution_epoch: 1,
                 forwarded_idle_drafts: false,
+                session_peer_discovery: false,
+                session_peer_send: false,
                 initial_session_messages: Vec::new(),
                 secrets: Default::default(),
             })
@@ -3534,6 +3554,8 @@ mod tests {
             activation_run_id: None,
             execution_epoch: 0,
             forwarded_idle_drafts: false,
+            session_peer_discovery: false,
+            session_peer_send: false,
             initial_session_messages: Vec::new(),
             secrets: Default::default(),
         };
@@ -3648,6 +3670,8 @@ mod tests {
                 activation_run_id: Some("nested-activation".into()),
                 execution_epoch: 1,
                 forwarded_idle_drafts: false,
+                session_peer_discovery: false,
+                session_peer_send: false,
                 initial_session_messages: Vec::new(),
                 secrets: Default::default(),
             })

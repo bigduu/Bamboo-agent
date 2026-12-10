@@ -20,6 +20,7 @@ pub fn redact_config_for_api(mut value: Value, config: &Config) -> Value {
     root.remove("https_proxy_auth_encrypted");
 
     if let Some(providers) = root.get_mut("providers").and_then(|v| v.as_object_mut()) {
+        providers.remove("instance_create_receipts");
         for (name, provider_cfg) in providers.iter_mut() {
             provider::redact_provider_entry(name, provider_cfg, config);
         }
@@ -35,6 +36,7 @@ pub fn redact_config_for_api(mut value: Value, config: &Config) -> Value {
             };
 
             instance_obj.remove("api_key_encrypted");
+            instance_obj.remove(super::MAGPIE_MANAGEMENT_KEY);
 
             let is_configured = config
                 .provider_instances
@@ -291,6 +293,7 @@ pub fn redact_providers_for_api(mut value: Value, config: &Config) -> Value {
         return value;
     };
 
+    obj.remove("instance_create_receipts");
     for (name, provider_cfg) in obj.iter_mut() {
         provider::redact_provider_entry(name, provider_cfg, config);
     }

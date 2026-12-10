@@ -13,7 +13,7 @@
 //! `sessions.json` at first open. A corrupt legacy file is backed up and invokes
 //! [`SessionStoreV2::rebuild_index_from_disk`] to recover rows from session files.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -124,6 +124,7 @@ pub use provider_transcript_metrics::{
     ProviderTranscriptRetentionMetrics,
 };
 mod history_pages;
+mod model_call_usage;
 mod recent_history;
 mod root_actor_input;
 #[cfg(test)]
@@ -366,6 +367,7 @@ const SESSION_INDEX_LOCK_FILE: &str = ".sessions-index.lock";
 const SESSION_WRITE_LOCK_DIR: &str = ".session-write-locks";
 const ACTOR_TREE_LOCK_DIR: &str = ".actor-tree-locks";
 const ACTOR_TREE_REVISION_FILE: &str = ".actor-tree-revision.json";
+pub const NATIVE_CHILD_PLACEMENT_KEY: &str = "runtime.local_task.native_placement_v1";
 const MAX_ACTOR_TREE_REVISION: u64 = (1_u64 << 53) - 1;
 
 /// The revision is published before a tree-visible write. A failed write can
@@ -1111,6 +1113,7 @@ fn actor_tree_session_projection(session: &Session) -> serde_json::Value {
             session.metadata.get("runtime.local_task.observed_at"),
             session.metadata.get("runtime.local_task.reason"),
             session.metadata.get("runtime.local_task.instance"),
+            session.metadata.get(NATIVE_CHILD_PLACEMENT_KEY),
             session.metadata.get("runtime.kind"),
             session.metadata.get("external.agent_id"),
             session.metadata.get("external.protocol"),
@@ -1304,6 +1307,33 @@ pub struct SessionIndexEntry {
 }
 
 impl SessionIndexEntry {
+    fn direct_parent(&self) -> Option<&str> {
+        if self.kind == SessionKind::Child {
+            self.parent_session_id.as_deref()
+        } else {
+            None
+        }
+    }
+
+    fn recovery_status(&self) -> Option<&'static str> {
+        self.last_run_status
+            .as_deref()
+            .and_then(ActiveRunStatusIndex::indexed_status)
+    }
+
+    fn project_activity(&self) -> Option<(&str, DateTime<Utc>)> {
+        self.project_id
+            .as_deref()
+            .map(|project| (project, self.last_activity_at))
+    }
+
+    fn root_project_category(&self) -> Option<(&str, &str)> {
+        if self.kind != SessionKind::Root {
+            return None;
+        }
+        self.project_id.as_deref().zip(self.category.as_deref())
+    }
+
     fn same_location(&self, other: &Self) -> bool {
         self.id == other.id
             && self.created_at == other.created_at
@@ -1333,6 +1363,157 @@ impl ProjectionStamp {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct ProjectCategoryCounts {
+    by_project: HashMap<String, BTreeMap<String, usize>>,
+}
+
+impl ProjectCategoryCounts {
+    fn increment(&mut self, project: &str, category: &str) {
+        *self
+            .by_project
+            .entry(project.to_owned())
+            .or_default()
+            .entry(category.to_owned())
+            .or_default() += 1;
+    }
+
+    fn replace(&mut self, previous: Option<(&str, &str)>, next: Option<(&str, &str)>) {
+        if previous == next {
+            return;
+        }
+        if let Some((project, category)) = previous {
+            if let Some(counts) = self.by_project.get_mut(project) {
+                if let Some(count) = counts.get_mut(category) {
+                    *count -= 1;
+                    if *count == 0 {
+                        counts.remove(category);
+                    }
+                }
+                if counts.is_empty() {
+                    self.by_project.remove(project);
+                }
+            }
+        }
+        if let Some((project, category)) = next {
+            self.increment(project, category);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct ProjectActivity {
+    session_count: usize,
+    timestamps: BTreeMap<DateTime<Utc>, usize>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ProjectActivityIndex {
+    by_project: HashMap<String, ProjectActivity>,
+}
+
+impl ProjectActivityIndex {
+    fn increment(&mut self, project: &str, timestamp: DateTime<Utc>) {
+        let activity = self.by_project.entry(project.to_owned()).or_default();
+        activity.session_count += 1;
+        *activity.timestamps.entry(timestamp).or_default() += 1;
+    }
+
+    fn replace(
+        &mut self,
+        previous: Option<(&str, DateTime<Utc>)>,
+        next: Option<(&str, DateTime<Utc>)>,
+    ) {
+        if previous == next {
+            return;
+        }
+        if let Some((project, timestamp)) = previous {
+            if let Some(activity) = self.by_project.get_mut(project) {
+                if let Some(count) = activity.timestamps.get_mut(&timestamp) {
+                    activity.session_count -= 1;
+                    *count -= 1;
+                    if *count == 0 {
+                        activity.timestamps.remove(&timestamp);
+                    }
+                }
+                if activity.session_count == 0 {
+                    self.by_project.remove(project);
+                }
+            }
+        }
+        if let Some((project, timestamp)) = next {
+            self.increment(project, timestamp);
+        }
+    }
+
+    fn summary(&self, project: &str) -> ProjectSessionSummary {
+        let Some(activity) = self.by_project.get(project) else {
+            return ProjectSessionSummary::default();
+        };
+        ProjectSessionSummary {
+            session_count: activity.session_count,
+            last_activity_at: activity.timestamps.last_key_value().map(|(date, _)| *date),
+        }
+    }
+}
+
+/// The statuses queried by restart reconciliation and the periodic watchdog.
+/// Finished runs do not occupy this index.
+#[derive(Debug, Clone, Default)]
+struct ActiveRunStatusIndex {
+    by_status: HashMap<&'static str, BTreeSet<String>>,
+}
+
+impl ActiveRunStatusIndex {
+    fn indexed_status(status: &str) -> Option<&'static str> {
+        ["running", "suspended"]
+            .into_iter()
+            .find(|candidate| *candidate == status)
+    }
+
+    fn replace(&mut self, id: &str, previous: Option<&'static str>, next: Option<&'static str>) {
+        if previous == next {
+            return;
+        }
+        if let Some(ids) = previous.and_then(|status| self.by_status.get_mut(status)) {
+            ids.remove(id);
+        }
+        if let Some(status) = next {
+            self.by_status
+                .entry(status)
+                .or_default()
+                .insert(id.to_owned());
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct DirectChildrenIndex {
+    by_parent: HashMap<String, BTreeSet<String>>,
+}
+
+impl DirectChildrenIndex {
+    fn replace(&mut self, child: &str, previous_parent: Option<&str>, next_parent: Option<&str>) {
+        if previous_parent == next_parent {
+            return;
+        }
+        if let Some(parent) = previous_parent {
+            if let Some(children) = self.by_parent.get_mut(parent) {
+                children.remove(child);
+                if children.is_empty() {
+                    self.by_parent.remove(parent);
+                }
+            }
+        }
+        if let Some(parent) = next_parent {
+            self.by_parent
+                .entry(parent.to_owned())
+                .or_default()
+                .insert(child.to_owned());
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionsIndex {
     pub version: u32,
@@ -1340,6 +1521,15 @@ pub struct SessionsIndex {
     pub sessions: HashMap<String, SessionIndexEntry>,
     #[serde(skip)]
     projected_at: HashMap<String, ProjectionStamp>,
+    /// Derived from the live catalog rows under the same cache lock.
+    #[serde(skip)]
+    project_categories: ProjectCategoryCounts,
+    #[serde(skip)]
+    project_activity: ProjectActivityIndex,
+    #[serde(skip)]
+    active_runs: ActiveRunStatusIndex,
+    #[serde(skip)]
+    direct_children: DirectChildrenIndex,
     /// Durable crash-resume marker for an old/corrupt index rebuild. It lets a
     /// second constructor join an in-progress rebuild without clearing entries
     /// already recovered (or concurrently published by live session saves).
@@ -1348,12 +1538,22 @@ pub struct SessionsIndex {
 }
 
 impl SessionsIndex {
+    fn entries(&self, projected_only: bool) -> impl Iterator<Item = &SessionIndexEntry> {
+        self.sessions.iter().filter_map(move |(id, entry)| {
+            (!projected_only || self.projected_at.contains_key(id)).then_some(entry)
+        })
+    }
+
     fn empty() -> Self {
         Self {
             version: SESSIONS_INDEX_VERSION,
             updated_at: Utc::now(),
             sessions: HashMap::new(),
             projected_at: HashMap::new(),
+            project_categories: ProjectCategoryCounts::default(),
+            project_activity: ProjectActivityIndex::default(),
+            active_runs: ActiveRunStatusIndex::default(),
+            direct_children: DirectChildrenIndex::default(),
             rebuild_in_progress: false,
         }
     }
@@ -1369,6 +1569,33 @@ impl SessionsIndex {
                 }
             }
         }
+    }
+
+    fn rebuild_derived_indexes(&mut self) {
+        let mut categories = ProjectCategoryCounts::default();
+        let mut activity = ProjectActivityIndex::default();
+        let mut active_runs = ActiveRunStatusIndex::default();
+        let mut direct_children = DirectChildrenIndex::default();
+        for (id, entry) in &self.sessions {
+            if let Some((project, category)) = entry.root_project_category() {
+                categories.increment(project, category);
+            }
+            if let Some((project, timestamp)) = entry.project_activity() {
+                activity.increment(project, timestamp);
+            }
+            active_runs.replace(id, None, entry.recovery_status());
+            direct_children.replace(id, None, entry.direct_parent());
+        }
+        self.project_categories = categories;
+        self.project_activity = activity;
+        self.active_runs = active_runs;
+        self.direct_children = direct_children;
+    }
+
+    fn replace_cached_snapshot(&mut self, mut snapshot: Self) {
+        snapshot.retain_projections(self);
+        snapshot.rebuild_derived_indexes();
+        *self = snapshot;
     }
 }
 
@@ -1977,6 +2204,9 @@ pub struct SessionStoreV2 {
     persistence_metrics: Arc<SessionPersistenceMetrics>,
     provider_transcript_retention: Option<ProviderTranscriptRetention>,
     root_child_budget: RootChildBudget,
+    /// Shared by the Host's native Child runner and Actor snapshot reader.
+    /// Opening the same store in another runtime gets a new identity.
+    native_child_placement_runtime: Uuid,
     #[cfg(test)]
     recent_history_cold_reads: AtomicUsize,
     /// Coordinates destructive target lifecycle transitions with durable inbox
@@ -2048,6 +2278,7 @@ const COPY_TRANSIENT_METADATA_KEYS: &[&str] = &[
     bamboo_domain::session::SCHEDULE_NATIVE_POLICY_METADATA_KEY,
     bamboo_domain::session::SCHEDULE_NATIVE_CHECKPOINT_METADATA_KEY,
     "runtime.host_run_id",
+    NATIVE_CHILD_PLACEMENT_KEY,
     "runtime.root_writer_observation_v1",
     "runtime.host_launch_generation",
     "runtime.host_prior_activation_fence",
@@ -2360,6 +2591,7 @@ impl SessionStoreV2 {
             persistence_metrics,
             provider_transcript_retention,
             root_child_budget,
+            native_child_placement_runtime: Uuid::new_v4(),
             #[cfg(test)]
             recent_history_cold_reads: AtomicUsize::new(0),
             session_lifecycle_lock: std::sync::Arc::new(RwLock::new(())),
@@ -3898,15 +4130,21 @@ impl SessionStoreV2 {
         self.snapshot_index_entries(true).await
     }
 
+    /// Inspect published entries while the in-memory catalog is read-locked.
+    /// The callback can filter and select rows before cloning the result.
+    pub async fn with_published_session_entries<T>(
+        &self,
+        read: impl FnOnce(&mut dyn Iterator<Item = &SessionIndexEntry>) -> T,
+    ) -> T {
+        let index = self.index.read().await;
+        let mut entries = index.entries(true);
+        read(&mut entries)
+    }
+
     async fn snapshot_index_entries(&self, projected_only: bool) -> Vec<SessionIndexEntry> {
         let mut items: Vec<_> = {
             let index = self.index.read().await;
-            index
-                .sessions
-                .iter()
-                .filter(|(id, _)| !projected_only || index.projected_at.contains_key(*id))
-                .map(|(_, entry)| entry.clone())
-                .collect()
+            index.entries(projected_only).cloned().collect()
         };
         items.sort_by_key(|entry| std::cmp::Reverse(entry.updated_at));
         items
@@ -4023,16 +4261,8 @@ impl SessionStoreV2 {
         }
 
         let index = self.index.read().await;
-        for entry in index.sessions.values() {
-            if let Some(summary) = entry
-                .project_id
-                .as_deref()
-                .and_then(|id| summaries.get_mut(id))
-            {
-                summary.session_count += 1;
-                summary.last_activity_at =
-                    summary.last_activity_at.max(Some(entry.last_activity_at));
-            }
+        for (project, summary) in &mut summaries {
+            *summary = index.project_activity.summary(project);
         }
         summaries
     }
@@ -4041,17 +4271,14 @@ impl SessionStoreV2 {
         &self,
         project_id: &ProjectId,
     ) -> BTreeMap<String, usize> {
-        let index = self.index.read().await;
-        let mut counts = BTreeMap::new();
-        for entry in index.sessions.values().filter(|entry| {
-            entry.kind == SessionKind::Root
-                && entry.project_id.as_deref() == Some(project_id.as_str())
-        }) {
-            if let Some(category) = &entry.category {
-                *counts.entry(category.clone()).or_default() += 1;
-            }
-        }
-        counts
+        self.index
+            .read()
+            .await
+            .project_categories
+            .by_project
+            .get(project_id.as_str())
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub async fn recent_index_entries_matching(
@@ -4632,6 +4859,29 @@ impl SessionStoreV2 {
             bamboo_domain::CommittedChildWaitExpiry::matches_input(&session, envelope, generation)
                 .then_some(session.created_at),
         )
+    }
+
+    pub(crate) async fn mcp_task_conversation_is_current(
+        &self,
+        session_id: &str,
+        conversation: &bamboo_domain::SessionConversationFence,
+    ) -> io::Result<bool> {
+        validate_session_id(session_id)?;
+        // Inbox admission and claim hold the Session lifecycle guard. Main
+        // owns the conversation ledger and the legacy clear epoch.
+        let path = self.sessions_dir.join(session_id).join("session.json");
+        let bytes = match control_main::read(&path).await {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let main = serde_json::from_slice::<SessionControlPlane>(&bytes)
+            .map_err(io::Error::other)?
+            .session;
+        Ok(main.id == session_id
+            && main.kind == SessionKind::Root
+            && main.authority_identity.is_ordinary()
+            && conversation.matches(&main))
     }
 
     async fn load_runtime_control_plane_unchecked(
@@ -8704,7 +8954,7 @@ impl SessionStoreV2 {
             None => None,
         };
         let session = reconciled.as_ref().unwrap_or(session);
-        let normalized = self
+        let (normalized, previous) = self
             .normalize_terminal_runtime_write(session, rel, guards)
             .await?;
         let session = &normalized;
@@ -8758,12 +9008,10 @@ impl SessionStoreV2 {
                 ));
             }
         }
-        let previous = Self::read_runtime_sidecar_at(
-            &self.abs_path_from_rel(rel).join(RUNTIME_SIDECAR_FILE),
-            &session.id,
-        )
-        .await?;
-        if let Some(previous) = previous.as_ref() {
+        // Normalization read the effective sidecar under the same physical
+        // writer guards. The strict Main/runtime checks above still apply.
+        let previous = previous.as_deref();
+        if let Some(previous) = previous {
             reject_incompatible_session_write(previous)?;
             reject_conversation_generation_change(session, previous)?;
             // Runtime does not own Main's stamp. Legacy absence and v1 have
@@ -8818,7 +9066,7 @@ impl SessionStoreV2 {
         let mut runtime_snapshot = runtime_sidecar_snapshot(session);
         Self::adopt_managed_task_blocker(
             &mut runtime_snapshot,
-            previous.as_ref(),
+            previous,
             guards.root_actor.as_ref(),
         );
         let runtime_bytes = serde_json::to_vec_pretty(&runtime_snapshot)
@@ -8833,7 +9081,6 @@ impl SessionStoreV2 {
         let tree = self.acquire_actor_tree_write_guard(root_id).await?;
         guards.hold_tree(tree);
         let tree_projection_changed = previous
-            .as_ref()
             .and_then(|side| actor_tree_runtime_projection(side, session))
             .as_ref()
             != Some(&actor_tree_session_projection(session));
@@ -8862,9 +9109,7 @@ impl SessionStoreV2 {
         // A different store may have registered a wait after this store
         // cached its index. Compare the previous durable sidecar too, so a
         // clear still updates the shared row when our cached row says no wait.
-        let waits_changed = previous
-            .as_ref()
-            .is_none_or(|saved| saved.persisted_wait_presence() != waits);
+        let waits_changed = previous.is_none_or(|saved| saved.persisted_wait_presence() != waits);
         let runtime_index_changed = waits_changed
             || self.get_index_entry(&session.id).await.is_none_or(|entry| {
                 entry.workspace_path != workspace_path
@@ -8987,7 +9232,7 @@ impl SessionStoreV2 {
 
         self.check_root_birth_guards(session, guards, true).await?;
         let intended_rel = Self::default_writer_rel_path(session)?;
-        let mut normalized = self
+        let (mut normalized, previous_runtime) = self
             .normalize_terminal_runtime_write(session, &intended_rel, guards)
             .await?;
         if let Some(value) = paced_loop {
@@ -9030,15 +9275,7 @@ impl SessionStoreV2 {
                     session,
                     guards.resident_idle_assignment.is_some(),
                 )?;
-                if let Some(mut previous_runtime) = Self::read_runtime_sidecar_at(
-                    &current_main
-                        .parent()
-                        .expect("session.json has a parent")
-                        .join(RUNTIME_SIDECAR_FILE),
-                    &session.id,
-                )
-                .await?
-                {
+                if let Some(mut previous_runtime) = previous_runtime.map(|session| *session) {
                     if resident_idle_assignment::prepared_assignment_committed(
                         &durable,
                         &mut previous_runtime,
@@ -9069,15 +9306,7 @@ impl SessionStoreV2 {
                 // Repairing an interrupted Main creation may reuse this exact
                 // Root context, but cannot reset a future contract retained in
                 // the runtime sidecar just because Main is absent.
-                if let Some(previous_runtime) = Self::read_runtime_sidecar_at(
-                    &current_main
-                        .parent()
-                        .expect("session.json has a parent")
-                        .join(RUNTIME_SIDECAR_FILE),
-                    &session.id,
-                )
-                .await?
-                {
+                if let Some(previous_runtime) = previous_runtime {
                     reject_incompatible_session_write(&previous_runtime)?;
                 }
                 None
@@ -9661,6 +9890,13 @@ impl Storage for SessionStoreV2 {
         }
     }
 
+    async fn confirmed_reconciled_child_failure(
+        &self,
+        expected: &Session,
+    ) -> io::Result<Option<DateTime<Utc>>> {
+        self.observe_reconciled_child_failure(expected).await
+    }
+
     async fn find_host_session_scope(
         &self,
         caller: &bamboo_domain::SessionCallerReference,
@@ -9810,6 +10046,18 @@ impl Storage for SessionStoreV2 {
             .await
     }
 
+    fn supports_child_model_call_usage(&self) -> bool {
+        true
+    }
+
+    async fn commit_child_model_call_usage(
+        &self,
+        owner: &bamboo_domain::ChildActorRuntimeWrite,
+        call: bamboo_domain::ProviderModelCallUsage,
+    ) -> io::Result<()> {
+        self.commit_child_model_call_usage_impl(owner, call).await
+    }
+
     fn bind_root_actor_inbox(
         &self,
         owner: &bamboo_domain::RootActorRuntimeWrite,
@@ -9860,6 +10108,18 @@ impl Storage for SessionStoreV2 {
 
     fn supports_root_actor_runtime_write(&self) -> bool {
         true
+    }
+
+    fn supports_root_model_call_usage(&self) -> bool {
+        true
+    }
+
+    async fn commit_root_model_call_usage(
+        &self,
+        owner: &bamboo_domain::RootActorRuntimeWrite,
+        call: bamboo_domain::ProviderModelCallUsage,
+    ) -> io::Result<()> {
+        self.commit_root_model_call_usage_impl(owner, call).await
     }
 
     async fn publish_root_actor_runtime_event(
@@ -10748,12 +11008,12 @@ impl Storage for SessionStoreV2 {
     ) -> io::Result<Vec<(String, Option<String>)>> {
         let index = self.index.read().await;
         Ok(index
-            .sessions
-            .values()
-            .filter(|entry| {
-                entry.kind == SessionKind::Child
-                    && entry.parent_session_id.as_deref() == Some(parent_session_id)
-            })
+            .direct_children
+            .by_parent
+            .get(parent_session_id)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| index.sessions.get(id))
             .map(|entry| (entry.id.clone(), entry.last_run_status.clone()))
             .collect())
     }
@@ -10772,9 +11032,7 @@ impl Storage for SessionStoreV2 {
                         .sessions
                         .get(id)
                         .filter(|entry| {
-                            entry.id == *id
-                                && entry.kind == SessionKind::Child
-                                && entry.parent_session_id.as_deref() == Some(parent_session_id)
+                            entry.id == *id && entry.direct_parent() == Some(parent_session_id)
                         })
                         .map(|entry| {
                             (
@@ -10814,11 +11072,24 @@ impl Storage for SessionStoreV2 {
         status: &str,
     ) -> io::Result<Vec<(String, Option<String>)>> {
         let index = self.index.read().await;
+        let result_row =
+            |entry: &SessionIndexEntry| (entry.id.clone(), entry.parent_session_id.clone());
+        if let Some(status) = ActiveRunStatusIndex::indexed_status(status) {
+            return Ok(index
+                .active_runs
+                .by_status
+                .get(status)
+                .into_iter()
+                .flatten()
+                .filter_map(|id| index.sessions.get(id))
+                .map(result_row)
+                .collect());
+        }
         Ok(index
             .sessions
             .values()
             .filter(|entry| entry.last_run_status.as_deref() == Some(status))
-            .map(|entry| (entry.id.clone(), entry.parent_session_id.clone()))
+            .map(result_row)
             .collect())
     }
 
@@ -13962,7 +14233,9 @@ mod tests {
         let reader = SessionStoreV2::new(home.path().to_path_buf()).await?;
         let direct = Session::new_child_of("count-direct", &root, "test-model", "direct");
         let idle = Session::new_child_of("count-idle", &root, "test-model", "idle");
-        let grandchild = Session::new_child_of("count-grandchild", &direct, "test-model", "nested");
+        let mut grandchild =
+            Session::new_child_of("count-grandchild", &direct, "test-model", "nested");
+        grandchild.set_last_run_status("running");
         let other_root = Session::new("other-count-root", "test-model");
         let other = Session::new_child_of("other-count-child", &other_root, "test-model", "other");
         let running = HashSet::from([
@@ -13991,6 +14264,16 @@ mod tests {
             reader.session_child_counts(&other_root.id, &running).await,
             (1, 1)
         );
+        let mut children = reader.list_child_run_statuses(&root.id).await?;
+        children.sort_unstable();
+        assert_eq!(
+            children,
+            vec![(direct.id.clone(), None), (idle.id.clone(), None)]
+        );
+        assert_eq!(
+            reader.list_child_run_statuses(&direct.id).await?,
+            vec![(grandchild.id.clone(), Some("running".into()))]
+        );
 
         assert!(writer.delete_session(&grandchild.id).await?);
         assert_eq!(
@@ -14001,6 +14284,7 @@ mod tests {
             reader.session_child_counts(&direct.id, &running).await,
             (0, 0)
         );
+        assert!(reader.list_child_run_statuses(&direct.id).await?.is_empty());
         Ok(())
     }
 
@@ -14400,6 +14684,7 @@ mod tests {
             budget_limit: 900,
             truncation_occurred: false,
             segments_removed: 0,
+            context_pressure: None,
             prompt_cached_tool_outputs: 0,
             prompt_cached_tool_tokens_saved: 0,
             thinking_tokens: 0,

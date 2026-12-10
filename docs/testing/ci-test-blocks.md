@@ -5,19 +5,50 @@ with its own target/feature-tests directory. The controller selects existing Car
 default-members plus the recorder; analytics and unrelated example packages
 stay outside acceptance.
 
+Make CI policy and shard changes through a PR to dev. Main promotion admits
+only a merge tree that matches the published release cut. Main-only edits
+to these files can cause conflicts or change the admitted tree.
+
 Ordinary packages belong to one shard. Agent and server are further split by
 test target, and server library cases use disjoint namespace blocks. Library,
 binary, integration and doctest cases each run once. Do not combine the selected packages into one Cargo command:
 workspace feature unification can enable test utilities in production-default
 dependencies. Unit/E2E are logical target groups, not separate build jobs.
 
+The Unix Actor integration cases share three harnesses. Run a single module
+with a test-name filter, for example
+`cargo test --locked -p bamboo-agent --test actor_recovery child_owner_replacement::`.
+
+| Shard | Harness | Cases |
+| --- | --- | --- |
+| agent-tests-1 | `actor_recovery` | Child owner replacement, Root writer, Root inbox |
+| agent-tests-1 | `local_actor` | Zero-tool Actor, native tool ceiling, Supervisor inspection |
+| agent-tests-2 | `actor_dispatch` | Compact facade, named profiles, remote broker activation |
+
+The `agent-tests-3` shard runs the native Linux Shell probe when selected by
+the PR's changes or an exact-`dev` seed dispatch.
+
+Each case uses its own data and provider. Real lease waits overlap with
+independent cases in the same harness. The recovery and dispatch fixtures
+bound each Host to two HTTP workers so cases can share the runner. The Ticket fixture's startup-log
+regression runs once in `ticket_runtime`. This harness reuses the same
+fixture for nine synthetic Ticket modules and runs on `agent-tests-3`.
+
 Each additive owner shares a shard with its relevant default catalog; serial
 selections and the SSH fixture stay with their package. Dependencies may be compiled in more than one isolated runner; the
 workflow does not run a separate workspace build or repeat a test selection.
 Root and docs Markdown-only PRs run Quick Checks without product compilation.
 
-The browser shard also owns the Server additive context and lists the full
-default Server library catalog from its compiled binary. The Settings shard
+Validation Source resolves the locked, all-feature Cargo graph on Rust 1.97
+before starting feature jobs when dependency manifests, lockfiles, Cargo
+resolver configuration, toolchain files, or the preflight itself change. An
+exact-dev dispatch also runs the preflight. Cargo diagnostics distinguish
+resolver rejection from registry or network failures. A failed preflight
+blocks the feature jobs and fails each required summary. Successful feature
+PRs still run the full MSRV audit and compile check.
+
+When an additive Server context is needed, the browser shard owns it and
+lists the full default Server library catalog from its compiled binary. The Settings shard
 runs the server Child tool cases alongside its own cases. Cargo evidence
 records elapsed milliseconds for each command so later adjustments can
 distinguish compilation from test execution.
@@ -34,8 +65,12 @@ Only these additive feature owners run extra cases:
 | --- | --- | --- |
 | Infrastructure | otel-otlp, test-utils | 5 OTLP, 1 shutdown, 1 public test-API |
 | Tickets | test-utils | 5 file publication/reconciliation fault cases |
-| Server | test-utils | 1 credential Unit case, 1 env-cache integration case |
-| Agent | ticket-runtime-fixtures | 3 publication, 1 file reconciliation cases |
+| Agent | ticket-runtime-fixtures | 3 publication, 1 file reconciliation case |
+
+The credential regression runs in the default `server-settings` library
+shard. The env-cache regression runs in its own default Server integration
+executable because it tests a process-global publisher. Server's dev dependency
+on `bamboo-config` provides both tests with the scoped cache fixture.
 
 Each owner first compiles its selected targets and compares their actual test
 catalog with the independently tested default catalog. Added/removed names must
@@ -94,6 +129,24 @@ target size. Standard [Ubuntu runners](https://docs.github.com/en/actions/how-to
 advertise 14 GB SSD storage. A full cold hosted run must establish that the
 suite fits; a tiny executor fixture or cache hit does not prove capacity.
 
+Cargo cache writes prioritize the longer merge-gate jobs. The Ticket, Server
+settings, packages-0, Windows ARM64 and MSRV jobs save dependency outputs. The
+Linux Shell shard saves a separate Ubuntu 22.04 cache when selected. The
+selected Observer tests save their API-only test dependencies, and Planner
+lint saves dependencies for the shared Planner and Observer API-only lint
+checks. Cargo compiles and validates workspace crates from the exact event
+source.
+
+Same-repository feature PRs can warm these caches for their own retries.
+To seed shared caches for later PRs, dispatch CI on the current exact `dev`
+SHA with `warm_feature_caches=true`. That dispatch includes the Linux Shell
+probes and keeps the optional Windows x64 and macOS diagnostics controlled by
+`native_diagnostics`. A PR continues to run its own required checks.
+
+The Windows ARM64 frontend check uses the bundled LLVM linker with the native
+MSVC target. It verifies the CLI's PE architecture and launches the executable
+to exercise the committed embedded frontend.
+
 Ordinary Linux orchestration, scoped-context and recorder cases already belong
 to these shards. All agents use the same ownership path. Policy rejects new
 ordinary Linux PR Cargo-test producers, including tests hidden behind supported
@@ -106,10 +159,12 @@ The macOS TLS guard deliberately uses a dev profile for compact-unwind checks.
 Native consolidation needs one owner/target per OS and compatible configuration;
 this slice does not establish ecosystem-wide zero duplicate compilation.
 
-Required Test rejects failed, missing, cancelled or skipped selected results.
-E2E Tests reports the same shard results without another runtime pass. Repair
-failures in the feature branch before dev admission. Keep original attempt and
-source evidence when rerunning a failed job.
+Test, E2E Tests and Feature Unit and E2E read the Linux shard and native ARM64
+results directly. This lets GitHub schedule the three required summaries in
+parallel as soon as each summary's owners finish. They reject failed, missing,
+cancelled or skipped results for selected owners. Repair failures in the
+feature branch before dev admission. Keep original attempt and source evidence
+when rerunning a failed job.
 
 Release-source publication cutover is separate from #2311. Frozen legacy release
 matrices, main admission and historical recovery remain active until it lands.
