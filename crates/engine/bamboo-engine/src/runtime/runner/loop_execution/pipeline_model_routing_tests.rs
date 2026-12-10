@@ -53,6 +53,7 @@ fn config(context: &RoutingContext) -> AgentLoopConfig {
         gold_config: Some(GoldConfig {
             enabled: true,
             auto_continue_enabled: true,
+            post_round_evaluation_enabled: true,
             goal: Some("Verify synthetic routing".into()),
             ..Default::default()
         }),

@@ -814,6 +814,98 @@ fn handoff_get(child: &str, binding: &Value) -> Value {
         "expected_child_created_at":binding["child_created_at"],
         "expected_assignment_sha256":binding["assignment_sha256"]})
 }
+
+fn handoff_checkpoint(session: &bamboo_domain::Session) -> Value {
+    let wait = session
+        .agent_runtime_state
+        .as_ref()
+        .and_then(|runtime| runtime.waiting_for_children.as_ref());
+    let recent_messages: Vec<_> = session
+        .messages
+        .iter()
+        .rev()
+        .take(5)
+        .map(|message| {
+            let calls: Vec<_> = message
+                .tool_calls
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .map(|call| call.id.as_str())
+                .collect();
+            let marker = ["HANDOFF_ROOT_COMPLETED", "auxiliary response"]
+                .into_iter()
+                .find(|marker| *marker == message.content.as_str());
+            json!({"id": message.id, "role": message.role, "calls": calls,
+                "tool_call_id": message.tool_call_id, "tool_success": message.tool_success,
+                "marker": marker})
+        })
+        .collect();
+    json!({"session_id": session.id, "status": session.last_run_status(),
+        "waiting_for_children": wait, "message_count": session.messages.len(),
+        "recent_messages": recent_messages})
+}
+
+async fn handoff_timeout_progress(
+    observer: &SessionStoreV2,
+    probe: &HandoffProbe,
+    last_root: Option<&bamboo_domain::Session>,
+) -> Value {
+    let (implementer, reviewer, reports) = {
+        let state = probe.state.lock().unwrap();
+        (
+            state.implementer.clone(),
+            state.reviewer.clone(),
+            state.reports.len(),
+        )
+    };
+    let recent_root_requests: Vec<_> = probe
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .filter(|request| request["model"] == "handoff-root")
+        .take(3)
+        .map(|request| {
+            let last = request["messages"]
+                .as_array()
+                .and_then(|messages| messages.last());
+            json!({"subagent_declared": request["tools"].to_string().contains("SubAgent"),
+                "last_message_role": last.map(|message| &message["role"]),
+                "last_tool_call_id": last.map(|message| &message["tool_call_id"])})
+        })
+        .collect();
+    let checkpoints = tokio::time::timeout(Duration::from_secs(2), async {
+        // The Children were created after the Root observer opened its catalog.
+        observer
+            .refresh_session_list_snapshot()
+            .await
+            .map_err(|error| error.to_string())?;
+        let mut checkpoints = Vec::new();
+        for (role, id) in [
+            ("root", HANDOFF_ROOT),
+            ("implementer", implementer.as_str()),
+            ("reviewer", reviewer.as_str()),
+        ]
+        .into_iter()
+        .filter(|(_, id)| !id.is_empty())
+        {
+            let checkpoint = observer
+                .load_session(id)
+                .await
+                .map(|session| session.as_ref().map(handoff_checkpoint))
+                .map_err(|error| error.to_string());
+            checkpoints.push(json!({"actor": role, "id": id, "checkpoint": checkpoint}));
+        }
+        Ok(checkpoints)
+    })
+    .await
+    .unwrap_or_else(|_| Err("timed out rereading committed sessions".to_owned()));
+    json!({"reports_seen": reports, "last_observed_root": last_root.map(handoff_checkpoint),
+        "checkpoints": checkpoints, "recent_root_requests": recent_root_requests})
+}
+
 async fn handoff_freeze(probe: &HandoffProbe, child: &str, role: &str) {
     let store = SessionStoreV2::new(probe.data.clone()).await.unwrap();
     let selected = store.load_session(child).await.unwrap().unwrap();
@@ -1108,7 +1200,12 @@ async fn handoff_response(body: web::Json<Value>, probe: web::Data<HandoffProbe>
                 }
                 11 => {
                     let value = handoff_result(&body, "corrected-report");
-                    assert_eq!(value["available"], true);
+                    assert_eq!(
+                        value["available"],
+                        true,
+                        "corrected-report result: {value}; wait-for-correction: {}",
+                        handoff_tool(&body, "wait-for-correction")
+                    );
                     assert_eq!(
                         value["child_report"]["summary"],
                         "Narrow correction applied"
@@ -1142,7 +1239,12 @@ async fn handoff_response(body: web::Json<Value>, probe: web::Data<HandoffProbe>
                 }
                 14 => {
                     let value = handoff_result(&body, "final-review");
-                    assert_eq!(value["available"], true);
+                    assert_eq!(
+                        value["available"],
+                        true,
+                        "final-review result: {value}; wait-for-review: {}",
+                        handoff_tool(&body, "wait-for-review")
+                    );
                     assert_eq!(
                         value["child_report"]["summary"],
                         "Independent recheck passed"
@@ -1312,15 +1414,21 @@ async fn actual_implementer_reviewer_bounded_handoff_and_correction() {
         "chat: {}",
         created.text().await.unwrap()
     );
-    let parent = tokio::time::timeout(Duration::from_secs(90), async {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    // Opening a Store runs recovery under exclusive locks shared with the Host.
+    // Reuse the observer so each poll reads the latest physical snapshot.
+    let observer = tokio::time::timeout_at(deadline, SessionStoreV2::new(data.clone()))
+        .await
+        .expect("open the physical handoff observer before the deadline")
+        .unwrap();
+    let mut last_root = None;
+    let parent = tokio::time::timeout_at(deadline, async {
         loop {
             assert!(
                 host.0.try_wait().unwrap().is_none(),
                 "actual Host exited during handoff"
             );
-            // Fresh physical reader: the real Host owns index publication.
-            let store = SessionStoreV2::new(data.clone()).await.unwrap();
-            let parent = store.load_session(HANDOFF_ROOT).await.unwrap().unwrap();
+            let parent = observer.load_session(HANDOFF_ROOT).await.unwrap().unwrap();
             if parent
                 .messages
                 .iter()
@@ -1329,27 +1437,34 @@ async fn actual_implementer_reviewer_bounded_handoff_and_correction() {
             {
                 break parent;
             }
+            last_root = Some(parent);
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
-    .await
-    .unwrap_or_else(|error| {
-        panic!(
-            "handoff timeout {error}; Root/implementer/reviewer={}/{}/{}; Host tail={}",
-            probe.root.load(Ordering::SeqCst),
-            probe.implementer.load(Ordering::SeqCst),
-            probe.reviewer.load(Ordering::SeqCst),
-            std::fs::read_to_string(data.join("host.log"))
-                .unwrap()
-                .chars()
-                .rev()
-                .take(2048)
-                .collect::<String>()
-                .chars()
-                .rev()
-                .collect::<String>()
-        )
-    });
+    .await;
+    let parent = match parent {
+        Ok(parent) => parent,
+        Err(error) => {
+            let progress = handoff_timeout_progress(&observer, &probe, last_root.as_ref()).await;
+            panic!(
+                "handoff timeout {error}; Root/implementer/reviewer={}/{}/{}\n\
+             committed progress={progress}\nHost tail={}",
+                probe.root.load(Ordering::SeqCst),
+                probe.implementer.load(Ordering::SeqCst),
+                probe.reviewer.load(Ordering::SeqCst),
+                std::fs::read_to_string(data.join("host.log"))
+                    .unwrap()
+                    .chars()
+                    .rev()
+                    .take(2048)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect::<String>()
+            )
+        }
+    };
+    drop(observer);
     assert!(
         parent
             .messages

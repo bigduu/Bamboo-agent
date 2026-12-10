@@ -1,5 +1,8 @@
 //! Actual isolated Host/native processes; controlled HTTP provider only.
-use crate::fixture::{command, get, post, Fixture};
+use crate::fixture::{
+    command, dispatch_response_with_settings_retry, dispatch_with_settings_retry, get, post,
+    Fixture,
+};
 use bamboo_domain::{Session, Storage};
 use bamboo_storage::SessionStoreV2;
 use serde_json::{json, Value};
@@ -47,7 +50,7 @@ async fn actual_host_loss_fences_unknown_run_without_automatic_redispatch() {
     let (project, workspace, fresh_workspace) = f.project_workspaces().await;
     let work = f.ready_project_work("crashed", &project, true).await;
     let start_request = f.start_request("start-held", &work, &workspace).await;
-    let dispatched = post(&f.client, &f.base, "/tickets/dispatch", &start_request).await;
+    let dispatched = dispatch_with_settings_retry(&f.client, &f.base, &start_request).await;
     assert_eq!(dispatched["errors"], json!([]), "{dispatched}");
     let before = f
         .until(&work, |_| f.probe.held.load(Ordering::SeqCst) == 1)
@@ -120,7 +123,7 @@ async fn actual_host_loss_fences_unknown_run_without_automatic_redispatch() {
     assert!(!recovered_child
         .metadata
         .contains_key("ticket.runtime.owned_stop.v1"));
-    let replay = post(&f.client, &f.base, "/tickets/dispatch", &start_request).await;
+    let replay = dispatch_with_settings_retry(&f.client, &f.base, &start_request).await;
     assert_eq!(replay["receipt"], dispatched["receipt"]);
     assert_eq!(
         replay["runtime"][0]["observation"]["status"],
@@ -166,20 +169,13 @@ async fn actual_host_loss_fences_unknown_run_without_automatic_redispatch() {
         .start_request("same-claim-after-loss", &fresh, &workspace)
         .await;
     let prior = f.view(&fresh).await;
-    let response = f
-        .client
-        .post(format!("{}/tickets/dispatch", f.base))
-        .json(&blocked)
-        .send()
-        .await
-        .unwrap();
-    let status = response.status();
-    let denied: Value = response.json().await.unwrap();
-    assert_eq!(status, reqwest::StatusCode::LOCKED, "{denied}");
-    assert!(denied["error"]["message"]
-        .as_str()
-        .unwrap()
-        .starts_with("resource_blocked:"));
+    let (status, body) = dispatch_response_with_settings_retry(&f.client, &f.base, &blocked).await;
+    assert_eq!(status, reqwest::StatusCode::LOCKED, "{body}");
+    let denied: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        denied["error"]["message"],
+        "resource_blocked: workspace has an unconfirmed or active owner"
+    );
     let unchanged = f.view(&fresh).await;
     assert_eq!(unchanged["snapshot"], prior["snapshot"]);
     assert_eq!(unchanged["data"], prior["data"]);
@@ -194,7 +190,7 @@ async fn actual_host_loss_fences_unknown_run_without_automatic_redispatch() {
     let fresh_start = f
         .start_request("disjoint-claim-after-loss", &fresh, &fresh_workspace)
         .await;
-    let fresh_dispatch = post(&f.client, &f.base, "/tickets/dispatch", &fresh_start).await;
+    let fresh_dispatch = dispatch_with_settings_retry(&f.client, &f.base, &fresh_start).await;
     assert_eq!(fresh_dispatch["errors"], json!([]), "{fresh_dispatch}");
     let finished = f
         .until(&fresh, |v| {

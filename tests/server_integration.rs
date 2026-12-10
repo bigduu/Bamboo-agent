@@ -76,6 +76,10 @@ mod startup_access_password {
     use std::net::TcpListener;
     use std::path::Path;
     use std::process::Stdio;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
     use std::time::Duration;
 
     use futures::{future::join_all, SinkExt, StreamExt};
@@ -83,6 +87,8 @@ mod startup_access_password {
     use serde_json::{json, Value};
     use tokio::{process::Command, time};
     use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
     // Each fixture boots an entire AppState and extracts the embedded frontend.
     // Keep those boots sequential so the startup deadlines are reproducible.
@@ -158,6 +164,214 @@ mod startup_access_password {
         .await;
         assert_eq!(started.ok(), Some(true), "{:?}", fs::read_to_string(log));
         child
+    }
+
+    #[tokio::test]
+    async fn model_catalog_retries_recovered_invalid_provider_responses() {
+        let _startup = SERVER_STARTUP.lock().await;
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = temp.path();
+        let data = fixture.join("data");
+        fs::create_dir(&data).unwrap();
+
+        let upstream = MockServer::start().await;
+        let recovered = Arc::new(AtomicBool::new(false));
+        let healthy = json!({"data":[{"id":"recovered-model","max_context_tokens":8192}]});
+        let empty = json!({"data":[]});
+        let cases = [
+            (
+                "unknown-envelope",
+                json!({"unexpected":[{"id":"ignored"}]}),
+                healthy.clone(),
+            ),
+            (
+                "unusable-ids",
+                json!({"data":[{"id":123},{"name":"not-an-id"},{"id":" "},{"id":""}]}),
+                healthy.clone(),
+            ),
+            ("empty", empty.clone(), empty),
+            ("healthy", healthy.clone(), healthy),
+        ];
+        let mut providers = serde_json::Map::new();
+        for (name, initial, after) in cases {
+            providers.insert(
+                name.into(),
+                json!({
+                    "provider_type":"openai",
+                    "enabled":true,
+                    "label":name,
+                    "model":"chat",
+                    "runtime_models":["chat"],
+                    "base_url":format!("{}/{name}", upstream.uri()),
+                    "api_key":"fixture-key-not-a-real-credential"
+                }),
+            );
+            let recovered = Arc::clone(&recovered);
+            Mock::given(method("GET"))
+                .and(path(format!("/{name}/models")))
+                .respond_with(move |_: &Request| {
+                    let catalog = if recovered.load(Ordering::Relaxed) {
+                        &after
+                    } else {
+                        &initial
+                    };
+                    ResponseTemplate::new(200).set_body_json(catalog)
+                })
+                .mount(&upstream)
+                .await;
+        }
+        fs::write(
+            data.join("config.json"),
+            serde_json::to_vec(&json!({
+                "headless_auth":true,
+                "features":{"provider_model_ref":true},
+                "default_provider_instance":"unknown-envelope",
+                "defaults":{"chat":{"provider":"unknown-envelope","model":"chat"}},
+                "provider_instances":providers
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let (command, base) = command_with_bind(fixture, "127.0.0.1");
+        let mut host = ready(command, &client, &base, fixture).await;
+        let url = format!("{base}/api/v1/bamboo/provider-catalog/fetch-models");
+        let fetch = |provider: &str| {
+            let request = client.post(&url).json(&json!({"provider":provider}));
+            async move {
+                let response = request.send().await.unwrap();
+                let status = response.status();
+                (status, response.json::<Value>().await.unwrap())
+            }
+        };
+        let wrong_envelope = fetch("unknown-envelope").await;
+        let unusable_ids = fetch("unusable-ids").await;
+        let empty = fetch("empty").await;
+        let healthy = fetch("healthy").await;
+        recovered.store(true, Ordering::Relaxed);
+        let recovered_envelope = fetch("unknown-envelope").await;
+        let recovered_ids = fetch("unusable-ids").await;
+        let cached_recovery = fetch("unknown-envelope").await;
+        let requests = upstream.received_requests().await.unwrap();
+        let counts = ["unknown-envelope", "unusable-ids", "empty", "healthy"].map(|name| {
+            let route = format!("/{name}/models");
+            requests
+                .iter()
+                .filter(|request| request.url.path() == route)
+                .count()
+        });
+        host.kill().await.unwrap();
+
+        assert_eq!(
+            (wrong_envelope.0, unusable_ids.0, counts),
+            (StatusCode::BAD_REQUEST, StatusCode::BAD_REQUEST, [2, 2, 1, 1]),
+            "wrong envelope {wrong_envelope:?} recovered as {recovered_envelope:?}; unusable IDs {unusable_ids:?} recovered as {recovered_ids:?}"
+        );
+        for (_, body) in [wrong_envelope, unusable_ids] {
+            assert_eq!(body["error"]["code"], "model_discovery_invalid_response");
+        }
+        assert_eq!(empty.0, StatusCode::OK);
+        assert_eq!(empty.1["fetched"][0]["models"], json!([]));
+        for (status, body) in [healthy, recovered_envelope, recovered_ids, cached_recovery] {
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let models = body["fetched"][0]["models"].as_array().unwrap();
+            assert_eq!(models.len(), 1);
+            assert_eq!(models[0]["reference"]["model"], "recovered-model");
+            assert_eq!(models[0]["capabilities"]["max_context_tokens"], 8192);
+        }
+    }
+
+    #[tokio::test]
+    async fn named_model_discovery_retries_a_recovered_network_failure() {
+        let _startup = SERVER_STARTUP.lock().await;
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = temp.path();
+        let data = fixture.join("data");
+        fs::create_dir_all(&data).unwrap();
+        let upstream = MockServer::start().await;
+        let recovered = Arc::new(AtomicBool::new(false));
+        let upstream_recovered = Arc::clone(&recovered);
+        Mock::given(method("GET"))
+            .and(path("/models"))
+            .respond_with(move |_: &Request| {
+                if upstream_recovered.load(Ordering::Relaxed) {
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"data":[{"id":"recovered-model"}]}))
+                } else {
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"data":[]}))
+                        .set_delay(Duration::from_secs(3))
+                }
+            })
+            .mount(&upstream)
+            .await;
+        fs::write(
+            data.join("config.json"),
+            serde_json::to_vec(&json!({
+                "headless_auth":true,
+                "features":{"provider_model_ref":true},
+                "default_provider_instance":"retry-catalog",
+                "defaults":{"chat":{"provider":"retry-catalog","model":"chat"}},
+                "provider_instances":{
+                    "retry-catalog":{
+                        "provider_type":"openai","enabled":true,
+                        "api_key":"fixture-key-not-a-real-credential",
+                        "base_url":upstream.uri(),"model":"chat","runtime_models":["chat"]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let (command, base) = command_with_bind(fixture, "127.0.0.1");
+        let mut host = ready(command, &client, &base, fixture).await;
+        let url = format!("{base}/api/v1/bamboo/provider-catalog/fetch-models");
+        let fetch = |body: Value| {
+            let request = client.post(&url).json(&body);
+            async move {
+                let response = request.send().await.unwrap();
+                (response.status(), response.json::<Value>().await.unwrap())
+            }
+        };
+        let named = || json!({"provider":"retry-catalog"});
+        let first = fetch(named()).await;
+        recovered.store(true, Ordering::Relaxed);
+        let bulk = fetch(json!({})).await;
+        let before_retry = upstream.received_requests().await.unwrap().len();
+        let retry = fetch(named()).await;
+        let cached = fetch(named()).await;
+        let after_retry = upstream.received_requests().await.unwrap().len();
+        host.kill().await.unwrap();
+
+        assert_eq!(first.0, StatusCode::BAD_REQUEST, "{first:?}");
+        assert_eq!(first.1["error"]["code"], "model_discovery_network");
+        assert_eq!(bulk.0, StatusCode::OK, "{bulk:?}");
+        assert_eq!(
+            bulk.1["fetched"][0]["error_code"],
+            "model_discovery_network"
+        );
+        assert_eq!(
+            (retry.0, before_retry, after_retry),
+            (StatusCode::OK, 1, 2),
+            "{retry:?}"
+        );
+        assert_eq!(retry.1["fetched"][0]["provider"], "retry-catalog");
+        assert_eq!(
+            retry.1["fetched"][0]["models"][0]["reference"]["model"],
+            "recovered-model"
+        );
+        assert_eq!(cached, retry);
     }
 
     async fn verify(client: &Client, base: &str, password: &str) -> Response {

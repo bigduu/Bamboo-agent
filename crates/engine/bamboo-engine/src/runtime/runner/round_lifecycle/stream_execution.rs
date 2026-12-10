@@ -1617,19 +1617,20 @@ fn build_request_envelope_with_context_hashes<'a>(
     let ledger_context = build_external_memory_context_block(session);
     let has_ledger_context = ledger_context.is_some();
     let mut current_context = ledger_context.into_iter().collect::<Vec<_>>();
+    let mut tool_guidance = Vec::new();
     let mut trimmed_history_reference = None;
     if !standalone_discovery {
         let permission_mode = config.permission_mode.unwrap_or_default();
         trimmed_history_reference =
             build_trimmed_history_reference(session, prepared_context, wire_tool_schemas);
-        current_context.extend(build_memory_usage_context_block(
+        tool_guidance.extend(build_memory_usage_context_block(
             session,
             tool_schemas,
             wire_tool_schemas,
             loading_mode,
             permission_mode,
         ));
-        current_context.extend(build_session_coordination_context_block(
+        tool_guidance.extend(build_session_coordination_context_block(
             session,
             tool_schemas,
             wire_tool_schemas,
@@ -1664,7 +1665,7 @@ fn build_request_envelope_with_context_hashes<'a>(
             } else {
                 None
             };
-            current_context.extend(hint.map(|hint| {
+            tool_guidance.extend(hint.map(|hint| {
                 ContextBlock::new(
                     ContextBlockType::ToolGuide,
                     ContextBlockPriority::High,
@@ -1679,13 +1680,53 @@ fn build_request_envelope_with_context_hashes<'a>(
         if let Some(fixed) = hashes.fixed.as_mut() {
             hash_projection_context_blocks(fixed, &trimmed_history_reference);
         }
-        hash_projection_context_blocks(&mut hashes.live, &current_context);
+        hash_projection_context_blocks(
+            &mut hashes.live,
+            current_context.iter().chain(&tool_guidance),
+        );
+    }
+    let visible_user = |message: &&Message| {
+        message.role == Role::User
+            && !crate::session_app::execute::is_hidden_from_ui(message)
+            && message
+                .metadata
+                .as_ref()
+                .is_none_or(|metadata| metadata.get("runtime_kind").is_none())
+    };
+    if matches!(
+        requested_family,
+        Some(ProviderFamily::OpenAi | ProviderFamily::Copilot)
+    ) && session.kind == bamboo_domain::SessionKind::Root
+        && session.authority_identity.is_ordinary()
+        && !tool_guidance.is_empty()
+    {
+        // Full Responses requests can reuse earlier input when the current tool
+        // guidance stays at the first User boundary. Rebuild it on every
+        // request so a capability change replaces or removes it immediately.
+        let anchor = real_transcript
+            .iter()
+            .find(visible_user)
+            .or_else(|| real_transcript.first());
+        let index = anchor
+            .and_then(|anchor| {
+                model_transcript
+                    .iter()
+                    .position(|message| message.id == anchor.id)
+            })
+            .unwrap_or(0);
+        model_transcript.splice(
+            index..index,
+            tool_guidance
+                .drain(..)
+                .map(|block| block.render_runtime_context_message()),
+        );
     }
     if let Some(reference) = trimmed_history_reference {
         current_context.insert(usize::from(has_ledger_context), reference);
     }
-    // The agenda, tool guidance and omission notice are current context,
-    // outside the generated ledger. Present them before the current user.
+    current_context.extend(tool_guidance);
+    // Live context and omission notices stay outside the generated ledger.
+    // Present them before the current User request.
     let has_current_context = !current_context.is_empty() || protected_history_notice.is_some();
     let external_memory_message_id = if !has_current_context {
         None
@@ -1694,14 +1735,7 @@ fn build_request_envelope_with_context_hashes<'a>(
         let anchor = real_transcript
             .iter()
             .rev()
-            .find(|message| {
-                message.role == Role::User
-                    && !crate::session_app::execute::is_hidden_from_ui(message)
-                    && message
-                        .metadata
-                        .as_ref()
-                        .is_none_or(|metadata| metadata.get("runtime_kind").is_none())
-            })
+            .find(visible_user)
             .or_else(|| real_transcript.first());
         let index = anchor
             .and_then(|anchor| {
@@ -1717,8 +1751,8 @@ fn build_request_envelope_with_context_hashes<'a>(
                 .map(|block| block.render_runtime_context_message())
                 .chain(protected_history_notice),
         );
-        // Anthropic moves this ID to the live tail. The tool guidance
-        // stay with the context that precedes the current user request.
+        // Anthropic moves this ID to the live tail and leaves its tool
+        // guidance with the context preceding the current User request.
         has_ledger_context.then(|| model_transcript[index].id.clone())
     };
     cache_plan.anthropic_history = real_transcript.last().map(|newest| {

@@ -283,6 +283,22 @@ pub(super) struct Page {
     last_sequence: u64,
 }
 
+#[derive(Serialize)]
+struct Roster {
+    group_id: Uuid,
+    you: Uuid,
+    members: Vec<RosterMember>,
+}
+
+#[derive(Serialize)]
+struct RosterMember {
+    id: Uuid,
+    name: String,
+    role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<AuthorKind>,
+}
+
 #[derive(Clone, Serialize)]
 pub(super) struct Activity {
     group_id: Uuid,
@@ -314,6 +330,20 @@ impl Group {
 }
 
 impl store::State {
+    fn room_for_session(
+        &self,
+        group_id: Uuid,
+        session_id: &str,
+        session_birth: DateTime<Utc>,
+    ) -> Result<(&Group, &Binding)> {
+        let group = self.groups.get(&group_id).ok_or_else(binding_unavailable)?;
+        let binding = self
+            .group_bindings(group_id)
+            .find(|binding| binding.matches_session(session_id, session_birth))
+            .ok_or_else(binding_unavailable)?;
+        Ok((group, binding))
+    }
+
     fn discussion_activity(&self) -> Vec<Activity> {
         self.bindings
             .values()
@@ -677,14 +707,44 @@ impl Discussions {
         let birth = session.created_at;
         self.store
             .read(move |state| {
-                if !state.groups.contains_key(&id) {
-                    return Err(binding_unavailable());
-                }
-                state
-                    .group_bindings(id)
-                    .find(|binding| binding.matches_session(&session_id, birth))
-                    .cloned()
-                    .ok_or_else(binding_unavailable)
+                let (_, binding) = state.room_for_session(id, &session_id, birth)?;
+                Ok(binding.clone())
+            })
+            .await
+    }
+
+    async fn roster_for_session(&self, group_id: Uuid, session: &Session) -> Result<Roster> {
+        let session_id = session.id.clone();
+        let birth = session.created_at;
+        self.store
+            .read(move |state| {
+                let (group, caller) = state.room_for_session(group_id, &session_id, birth)?;
+                let local_agents = state
+                    .local_members
+                    .get(&group_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                let members = state
+                    .group_members(group_id, group)
+                    .map(|member| RosterMember {
+                        id: member.id,
+                        name: member.name.clone(),
+                        role: member.role.clone(),
+                        // Only a peer binding identifies an Agent-only local member. The primary
+                        // member can also post as a human from the owner UI.
+                        kind: member.guest_kind.or_else(|| {
+                            local_agents
+                                .iter()
+                                .any(|binding| binding.member.id == member.id)
+                                .then_some(AuthorKind::Agent)
+                        }),
+                    })
+                    .collect();
+                Ok(Roster {
+                    group_id,
+                    you: caller.member.id,
+                    members,
+                })
             })
             .await
     }

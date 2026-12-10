@@ -5671,26 +5671,29 @@ async fn run_pipeline_inner(
                 error
             );
         }
-        let gold_provider = select_gold_evaluation_provider(
-            config,
-            &llm,
-            state.auxiliary_models.fast_model_provider.as_ref(),
-        );
-        if let Err(error) = spawn_gold_evaluation_if_needed(
-            turn_counter as usize,
-            session,
-            event_tx,
-            config,
-            state,
-            gold_provider,
-            cancel_token.clone(),
-        ) {
-            tracing::warn!(
-                "[{}] Failed to spawn async Gold evaluation after round {}: {}",
-                state.session_id,
-                turn_counter + 1,
-                error
+        // A no-tool Goal response already went through its terminal check.
+        if round_had_tool_calls || !config.goal_loop_active() {
+            let gold_provider = select_gold_evaluation_provider(
+                config,
+                &llm,
+                state.auxiliary_models.fast_model_provider.as_ref(),
             );
+            if let Err(error) = spawn_gold_evaluation_if_needed(
+                turn_counter as usize,
+                session,
+                event_tx,
+                config,
+                state,
+                gold_provider,
+                cancel_token.clone(),
+            ) {
+                tracing::warn!(
+                    "[{}] Failed to spawn async Gold evaluation after round {}: {}",
+                    state.session_id,
+                    turn_counter + 1,
+                    error
+                );
+            }
         }
 
         turn_counter += 1;
@@ -10178,6 +10181,170 @@ mod tests {
             }
         }
         assert_eq!(completes, 1, "exactly one terminal Complete");
+    }
+
+    #[derive(Default)]
+    struct GoalCheckpointProbe {
+        main_calls: AtomicUsize,
+        checkpoints: std::sync::Mutex<Vec<bamboo_agent_core::GoldCheckpoint>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LLMProvider for GoalCheckpointProbe {
+        async fn chat_stream(
+            &self,
+            _: &[Message],
+            _: &[bamboo_agent_core::tools::ToolSchema],
+            _: Option<u32>,
+            _: &str,
+        ) -> Result<LLMStream, LLMError> {
+            panic!("the execution loop supplies a request purpose")
+        }
+
+        async fn chat_stream_with_options(
+            &self,
+            messages: &[Message],
+            tools: &[bamboo_agent_core::tools::ToolSchema],
+            max_output_tokens: Option<u32>,
+            model: &str,
+            options: Option<&bamboo_llm::LLMRequestOptions>,
+        ) -> Result<LLMStream, LLMError> {
+            use bamboo_agent_core::GoldCheckpoint;
+
+            let purpose = options.and_then(|options| options.request_purpose.as_deref());
+            if purpose == Some("gold_evaluation") {
+                let checkpoint = messages
+                    .last()
+                    .and_then(|message| message.content.lines().nth(1))
+                    .expect("Gold request carries its checkpoint");
+                let checkpoint = match checkpoint {
+                    "checkpoint=post_round" => GoldCheckpoint::PostRound,
+                    "checkpoint=terminal" => GoldCheckpoint::Terminal,
+                    checkpoint => panic!("unexpected Gold checkpoint: {checkpoint}"),
+                };
+                let first_stop = {
+                    let mut checkpoints = self.checkpoints.lock().unwrap();
+                    let first_stop = checkpoint == GoldCheckpoint::Terminal
+                        && !checkpoints.contains(&GoldCheckpoint::Terminal);
+                    checkpoints.push(checkpoint);
+                    first_stop
+                };
+                return ScriptedGoldProvider {
+                    decision: if first_stop { "continue" } else { "achieved" },
+                    confidence: "high",
+                }
+                .chat_stream(messages, tools, max_output_tokens, model)
+                .await;
+            }
+
+            let round = self.main_calls.fetch_add(1, Ordering::SeqCst);
+            // Let work spawned after the previous round reach the provider before
+            // the next response, so a stray PostRound request is observable.
+            tokio::task::yield_now().await;
+            let chunk = match round {
+                0 | 1 | 3 => LLMChunk::ToolCalls(vec![bamboo_agent_core::tools::ToolCall {
+                    id: format!("work-{round}"),
+                    tool_type: "function".to_string(),
+                    function: bamboo_agent_core::tools::FunctionCall {
+                        name: "tool_b".to_string(),
+                        arguments: "{}".to_string(),
+                    },
+                }]),
+                2 | 4 => LLMChunk::Token("I am ready to finish.".to_string()),
+                _ => panic!("unexpected main round {round}"),
+            };
+            Ok(Box::pin(stream::iter(vec![Ok(chunk), Ok(LLMChunk::Done)])))
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_checks_once_per_natural_stop_candidate() {
+        use bamboo_agent_core::GoldCheckpoint::Terminal;
+
+        assert_goal_checkpoint_requests(false, &[Terminal, Terminal]).await;
+    }
+
+    #[tokio::test]
+    async fn opted_in_goal_adds_checks_after_work_rounds() {
+        use bamboo_agent_core::GoldCheckpoint::{PostRound, Terminal};
+
+        assert_goal_checkpoint_requests(
+            true,
+            &[PostRound, PostRound, Terminal, PostRound, Terminal],
+        )
+        .await;
+    }
+
+    async fn assert_goal_checkpoint_requests(
+        post_round_evaluation_enabled: bool,
+        expected: &[bamboo_agent_core::GoldCheckpoint],
+    ) {
+        use crate::runtime::config::PromptMemoryFlags;
+
+        let mut session = Session::new("goal-checkpoints", "model");
+        let mut state = e2e_loop_state(&session.id);
+        let mut config = gold_continue_config();
+        config
+            .gold_config
+            .as_mut()
+            .unwrap()
+            .post_round_evaluation_enabled = post_round_evaluation_enabled;
+        config.model_name = Some("model".to_string());
+        config.prompt_memory_flags = PromptMemoryFlags {
+            project_prompt_injection: false,
+            relevant_recall: false,
+            relevant_recall_rerank: false,
+            project_first_dream: false,
+            ledger_agenda: false,
+        };
+        config.run_budget.max_rounds = Some(10);
+        let (tx, mut rx) = mpsc::channel(128);
+        let provider = Arc::new(GoalCheckpointProbe::default());
+        let executed = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let sent_complete = super::run_pipeline(
+            &mut session,
+            &tx,
+            provider.clone(),
+            Arc::new(RecordingSequentialExecutor {
+                executed: executed.clone(),
+            }),
+            &CancellationToken::new(),
+            &mut config,
+            &mut state,
+        )
+        .await
+        .expect("pipeline runs through both natural stop candidates");
+
+        assert!(sent_complete);
+        assert_eq!(provider.main_calls.load(Ordering::SeqCst), 5);
+        let successful_tools = session
+            .messages
+            .iter()
+            .filter(|message| message.tool_success == Some(true))
+            .count();
+        assert_eq!(successful_tools, 3);
+        assert_eq!(
+            executed.lock().unwrap().as_slice(),
+            ["tool_b", "tool_b", "tool_b"]
+        );
+        let goal = read_goal_state(&session).expect("Goal state persisted");
+        assert_eq!(goal.status, GoalRuntimeStatus::Complete);
+        assert_eq!(goal.continuation_count, 1);
+        let verdicts: Vec<_> = goal
+            .eval_history
+            .iter()
+            .map(|entry| (entry.checkpoint.as_str(), entry.decision.as_str()))
+            .collect();
+        assert_eq!(
+            verdicts,
+            [("terminal", "continue"), ("terminal", "achieved")]
+        );
+        let completions = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|event| matches!(event, AgentEvent::Complete { .. }))
+            .count();
+        assert_eq!(completions, 1);
+        assert_eq!(provider.checkpoints.lock().unwrap().as_slice(), expected);
     }
 
     struct DelegationLoopProvider {
@@ -17173,6 +17340,7 @@ mod tests {
             gold_config: Some(crate::runtime::config::GoldConfig {
                 enabled: true,
                 auto_continue_enabled: true,
+                post_round_evaluation_enabled: true,
                 goal: Some("ship it".to_string()),
                 max_auto_continuations: 3,
                 ..crate::runtime::config::GoldConfig::default()
@@ -17197,7 +17365,10 @@ mod tests {
     async fn post_round_gold_defers_new_and_queued_requests_during_bash_wait() {
         let session = Session::new("gold-bash-wait", "model");
         let mut state = e2e_loop_state(&session.id);
-        let config = eval_abort_config();
+        let mut config = eval_abort_config();
+        let gold = config.gold_config.as_mut().unwrap();
+        gold.auto_continue_enabled = false;
+        gold.post_round_evaluation_enabled = false;
         let provider: Arc<dyn LLMProvider> = Arc::new(StubProvider);
         let cancel = CancellationToken::new();
         let (tx, _rx) = mpsc::channel(16);
