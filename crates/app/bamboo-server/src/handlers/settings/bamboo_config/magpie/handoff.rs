@@ -373,6 +373,7 @@ pub async fn disconnect_magpie_handoff(
             expected_revision: request.expected_revision,
             provider_instance_id: request.provider_instance_id,
         },
+        true,
         move |current| still_authorized(&grant, current),
     )
     .await
@@ -645,6 +646,10 @@ mod tests {
                 .provider,
             "user-provider"
         );
+        write_selection(&path, &fixture);
+        let reselected: Value = actix_test::call_and_read_body_json(&app, get().to_request()).await;
+        assert_eq!(reselected["handoff_digest"], preview["handoff_digest"]);
+        assert_eq!(reselected["reviewed"], false);
         server_handle.stop(true).await;
     }
 }

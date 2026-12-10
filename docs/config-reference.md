@@ -444,7 +444,9 @@ Dismissing the notice or canceling review does not apply anything.
 - `POST /api/v1/bamboo/settings/magpie/handoff/disconnect` takes the
   `host_incarnation`, `expected_revision`, and exact `provider_instance_id`.
   It releases only the integration-owned chat binding, not saved references
-  or credentials. Switching Magpie Off removes its handoff independently;
+  or credentials. Removal retires the confirmation for that proposal, so
+  choosing the same model again can prompt for a fresh review. Switching Magpie
+  Off removes its handoff independently;
   it does not initiate a Bamboo settings mutation.
 
 The apply handler probes the loopback gateway's `/api/hello` without redirects,

@@ -88,6 +88,8 @@ struct ChatLease {
     applied: ProviderModelRef,
     #[serde(default)]
     enabled_model_refs: bool,
+    #[serde(default)]
+    owns_runtime_default: bool,
 }
 
 #[derive(Serialize)]
@@ -445,6 +447,7 @@ fn connect(
         .as_ref()
         .map(|defaults| defaults.chat.clone());
     let mut enabled_model_refs = false;
+    let mut owns_runtime_default = false;
     if allow_first_chat
         && current_chat.is_none()
         && candidate.default_provider_instance.is_none()
@@ -454,6 +457,7 @@ fn connect(
         // Do not silently take over an existing legacy-selected default.
         enabled_model_refs = !candidate.features.provider_model_ref;
         candidate.features.provider_model_ref = true;
+        owns_runtime_default = true;
     } else if !candidate.features.provider_model_ref || current_chat.is_none() {
         return Err(invalid(
             "configure an explicit Bamboo chat binding before taking it over",
@@ -477,6 +481,8 @@ fn connect(
         }
         previous = lease.previous;
         enabled_model_refs = lease.enabled_model_refs;
+        owns_runtime_default = lease.owns_runtime_default
+            && candidate.default_provider_instance.as_deref() == Some(old_id.as_str());
         old_lease = Some(old_id.clone());
     }
     if previous
@@ -504,12 +510,16 @@ fn connect(
         previous,
         applied: applied.clone(),
         enabled_model_refs,
+        owns_runtime_default,
     });
     save_ownership(instance, record)?;
     if let Some(defaults) = &mut candidate.defaults {
         defaults.chat = applied;
     } else {
         candidate.defaults = Some(chat_only_defaults(applied));
+    }
+    if owns_runtime_default {
+        candidate.default_provider_instance = Some(id.to_owned());
     }
     Ok((ChatStatus::Bound, (BTreeSet::new(), touched)))
 }
@@ -591,11 +601,31 @@ fn disconnect(candidate: &mut Config, id: &str) -> Result<(ChatStatus, Intents),
     } else {
         ChatStatus::PreservedOperatorChange
     };
+    // The durable provider and credential stay usable by existing sessions.
+    // The review receipt must not suppress a later selection of the same
+    // model; multiple protocol instances can share this proposal digest.
+    if lease.owns_runtime_default && candidate.default_provider_instance.as_deref() == Some(id) {
+        candidate.default_provider_instance = None;
+    }
+    let retired_digest = record.reviewed_handoff.take();
     let instance = candidate
         .provider_instances
         .get_mut(id)
         .expect("lease owner exists");
     save_ownership(instance, record)?;
+    if let Some(digest) = retired_digest {
+        for (other_id, other) in &mut candidate.provider_instances {
+            if other_id == id || !other_id.starts_with(PREFIX) {
+                continue;
+            }
+            if let Some(mut other_record) = ownership(other).ok().flatten() {
+                if other_record.reviewed_handoff.as_deref() == Some(digest.as_str()) {
+                    other_record.reviewed_handoff = None;
+                    save_ownership(other, other_record)?;
+                }
+            }
+        }
+    }
     // A durable Session/Project can still use this instance. This operation
     // intentionally does not remove the provider or its credential.
     Ok((status, Intents::default()))
@@ -640,34 +670,38 @@ async fn connect_magpie_guarded(
     let response_id = id.clone();
     let (tx, rx) = tokio::sync::oneshot::channel();
     let revision = app_state
-        .put_provider_settings(request.expected_revision, move |current, candidate| {
-            guard(current)?;
-            if reviewed_handoff.is_some()
-                && request.gateway_key.is_none()
-                && !candidate.provider_instances.contains_key(&id)
-            {
-                request.gateway_key = Some("magpie-bamboo".into());
-            }
-            let (chat, intents) = connect(
-                candidate,
-                &request,
-                &id,
-                provider,
-                reviewed_handoff.is_some(),
-            )?;
-            if let Some(digest) = reviewed_handoff {
-                let instance = candidate
-                    .provider_instances
-                    .get_mut(&id)
-                    .expect("selected provider exists");
-                let mut record =
-                    ownership(instance)?.expect("selected provider is integration-owned");
-                record.reviewed_handoff = Some(digest);
-                save_ownership(instance, record)?;
-            }
-            let _ = tx.send(chat);
-            Ok(intents)
-        })
+        .put_provider_settings_with_unbound(
+            request.expected_revision,
+            reviewed_handoff.is_some(),
+            move |current, candidate| {
+                guard(current)?;
+                if reviewed_handoff.is_some()
+                    && request.gateway_key.is_none()
+                    && !candidate.provider_instances.contains_key(&id)
+                {
+                    request.gateway_key = Some("magpie-bamboo".into());
+                }
+                let (chat, intents) = connect(
+                    candidate,
+                    &request,
+                    &id,
+                    provider,
+                    reviewed_handoff.is_some(),
+                )?;
+                if let Some(digest) = reviewed_handoff {
+                    let instance = candidate
+                        .provider_instances
+                        .get_mut(&id)
+                        .expect("selected provider exists");
+                    let mut record =
+                        ownership(instance)?.expect("selected provider is integration-owned");
+                    record.reviewed_handoff = Some(digest);
+                    save_ownership(instance, record)?;
+                }
+                let _ = tx.send(chat);
+                Ok(intents)
+            },
+        )
         .await
         .map_err(map_mutation_error)?;
     let chat = rx.await.map_err(|_| {
@@ -703,7 +737,7 @@ async fn disconnect_magpie_impl(
     request: DisconnectMagpieRequest,
     device: Option<BoundDevice>,
 ) -> Result<HttpResponse, AppError> {
-    disconnect_magpie_guarded(app_state, request, move |current| {
+    disconnect_magpie_guarded(app_state, request, false, move |current| {
         device.map_or(Ok(()), |device| device.verify(current))
     })
     .await
@@ -712,6 +746,7 @@ async fn disconnect_magpie_impl(
 async fn disconnect_magpie_guarded(
     app_state: web::Data<AppState>,
     request: DisconnectMagpieRequest,
+    allow_unbound: bool,
     guard: impl FnOnce(&Config) -> Result<(), MutationError> + Send + 'static,
 ) -> Result<HttpResponse, AppError> {
     if !request
@@ -732,17 +767,21 @@ async fn disconnect_magpie_guarded(
     let response_id = id.clone();
     let (tx, rx) = tokio::sync::oneshot::channel();
     let revision = app_state
-        .put_provider_settings(request.expected_revision, move |current, candidate| {
-            guard(current)?;
-            let (chat, intents) = disconnect(candidate, &id)?;
-            let retained = candidate.provider_instances.get(&id);
-            let _ = tx.send((
-                chat,
-                retained.is_some(),
-                retained.is_some_and(|instance| instance.enabled),
-            ));
-            Ok(intents)
-        })
+        .put_provider_settings_with_unbound(
+            request.expected_revision,
+            allow_unbound,
+            move |current, candidate| {
+                guard(current)?;
+                let (chat, intents) = disconnect(candidate, &id)?;
+                let retained = candidate.provider_instances.get(&id);
+                let _ = tx.send((
+                    chat,
+                    retained.is_some(),
+                    retained.is_some_and(|instance| instance.enabled),
+                ));
+                Ok(intents)
+            },
+        )
         .await
         .map_err(map_mutation_error)?;
     let (chat, retained, may_still_route) = rx.await.map_err(|_| {
@@ -815,6 +854,10 @@ mod tests {
         let (status, _) = connect(&mut config, &req, &id, provider, true).unwrap();
         assert!(matches!(status, ChatStatus::Bound));
         assert_eq!(config.defaults.as_ref().unwrap().chat.provider, id);
+        assert_eq!(
+            config.default_provider_instance.as_deref(),
+            Some(id.as_str())
+        );
         config.defaults.as_mut().unwrap().fast = Some(ProviderModelRef::new(&id, "keep-fast"));
         assert!(disconnect(&mut config, &id).is_err());
         assert_eq!(
@@ -834,6 +877,7 @@ mod tests {
             ChatStatus::Restored
         ));
         assert!(config.defaults.is_none());
+        assert!(config.default_provider_instance.is_none());
         assert!(!config.features.provider_model_ref);
         assert!(config.provider_instances.contains_key(&id));
     }
