@@ -604,7 +604,14 @@ fn disconnect(candidate: &mut Config, id: &str) -> Result<(ChatStatus, Intents),
     // The durable provider and credential stay usable by existing sessions.
     // The review receipt must not suppress a later selection of the same
     // model; multiple protocol instances can share this proposal digest.
-    if lease.owns_runtime_default && candidate.default_provider_instance.as_deref() == Some(id) {
+    // An operator may edit the typed chat default without changing the
+    // physical registry default. Only clear the latter when the first-chat
+    // setup was actually restored to the unconfigured state.
+    if matches!(status, ChatStatus::Restored)
+        && candidate.defaults.is_none()
+        && lease.owns_runtime_default
+        && candidate.default_provider_instance.as_deref() == Some(id)
+    {
         candidate.default_provider_instance = None;
     }
     let retired_digest = record.reviewed_handoff.take();
@@ -880,6 +887,38 @@ mod tests {
         assert!(config.default_provider_instance.is_none());
         assert!(!config.features.provider_model_ref);
         assert!(config.provider_instances.contains_key(&id));
+    }
+
+    #[actix_web::test]
+    async fn first_chat_disconnect_preserves_an_operator_edit_and_valid_runtime_default() {
+        let mut config: Config = serde_json::from_value(json!({})).unwrap();
+        let req = request(Protocol::Chat);
+        let (id, provider) = plan(&req).unwrap();
+        assert!(matches!(
+            connect(&mut config, &req, &id, provider, true).unwrap().0,
+            ChatStatus::Bound
+        ));
+
+        let operator = ProviderModelRef::new(&id, "operator-selected");
+        config.defaults.as_mut().unwrap().chat = operator.clone();
+
+        assert!(matches!(
+            disconnect(&mut config, &id).unwrap().0,
+            ChatStatus::PreservedOperatorChange
+        ));
+        assert_eq!(config.defaults.as_ref().unwrap().chat, operator);
+        assert_eq!(
+            config.default_provider_instance.as_deref(),
+            Some(id.as_str())
+        );
+        assert!(config.features.provider_model_ref);
+        assert!(
+            ownership(&config.provider_instances[&id])
+                .unwrap()
+                .unwrap()
+                .chat
+                .is_none()
+        );
     }
 
     #[actix_web::test]
