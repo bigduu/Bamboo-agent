@@ -63,14 +63,18 @@ fn write_frontend_package_embed(manifest_dir: &Path, out_dir: &Path) -> io::Resu
     // Staging is deliberately not a Cargo side effect. Explicit staging
     // callers own and propagate the Node command's exit status before build.rs
     // validates the committed/package-archive bytes here.
+    let mode = FrontendBuildMode::from_environment()?;
     println!("cargo:rerun-if-env-changed={FRONTEND_BUILD_MODE_ENV}");
-    println!("cargo:rerun-if-changed={}", zip_path.display());
-    println!("cargo:rerun-if-changed={}", manifest_path.display());
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=frontend_build.rs");
+    if mode == FrontendBuildMode::Embedded {
+        println!("cargo:rerun-if-changed={}", zip_path.display());
+        println!("cargo:rerun-if-changed={}", manifest_path.display());
+    }
 
     let dest = out_dir.join("frontend_package_embedded.rs");
     let mut file = fs::File::create(dest)?;
 
-    let mode = FrontendBuildMode::from_environment()?;
     match frontend_package_for_mode(mode, &frontend_root) {
         Ok(None) => write_disabled_embed(&mut file),
         Ok(Some(package)) => write_required_embed(&mut file, out_dir, package),

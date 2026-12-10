@@ -130,6 +130,91 @@ async fn browse_folder_returns_only_directories_sorted_case_insensitively() {
 }
 
 #[actix_web::test]
+async fn workspace_folder_picker_uses_the_configured_root_for_browse_and_selection() {
+    use actix_web::test;
+    use bamboo_agent_core::workspace_state::{WorkspaceResolver, WorkspaceRootConfig};
+    use bamboo_config::paths::path_to_display_string;
+    use serde_json::{json, Value};
+
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    let child = root.join("child");
+    let other = temp.path().join("other");
+    std::fs::create_dir_all(&child).unwrap();
+    std::fs::create_dir(&other).unwrap();
+
+    let mut app_state = crate::app_state::AppState::new(temp.path().join("data"))
+        .await
+        .unwrap();
+    let configured_root = root.clone();
+    app_state.workspace_resolver = WorkspaceResolver::new(
+        || None,
+        move || WorkspaceRootConfig {
+            root: configured_root.clone(),
+            confine: true,
+        },
+    );
+    let state = web::Data::new(app_state);
+    let app = test::init_service(
+        actix_web::App::new()
+            .app_data(state.clone())
+            .configure(super::config),
+    )
+    .await;
+    let request = |route, body| {
+        test::TestRequest::post()
+            .uri(route)
+            .set_json(body)
+            .to_request()
+    };
+
+    let root = path_to_display_string(&root.canonicalize().unwrap());
+    let child = path_to_display_string(&child.canonicalize().unwrap());
+    let result: Value = test::call_and_read_body_json(
+        &app,
+        request("/workspace/browse-folder", json!({"scope": "workspace"})),
+    )
+    .await;
+    assert_eq!(result["current_path"], root);
+    assert!(result["parent_path"].is_null());
+    assert_eq!(result["breadcrumbs"].as_array().unwrap().len(), 1);
+    assert_eq!(result["breadcrumbs"][0]["path"], root);
+    assert_eq!(result["folders"][0]["path"], child);
+
+    let nested: Value = test::call_and_read_body_json(
+        &app,
+        request(
+            "/workspace/browse-folder",
+            json!({"scope": "workspace", "path": child}),
+        ),
+    )
+    .await;
+    assert_eq!(nested["current_path"], child);
+    assert_eq!(nested["parent_path"], root);
+    assert_eq!(nested["breadcrumbs"][1]["path"], child);
+
+    let valid: Value = test::call_and_read_body_json(
+        &app,
+        request(
+            "/workspace/validate",
+            json!({"scope": "workspace", "path": child}),
+        ),
+    )
+    .await;
+    assert_eq!(valid["path"], child);
+    assert_eq!(valid["is_valid"], true);
+    for route in ["/workspace/browse-folder", "/workspace/validate"] {
+        let denied = test::call_service(
+            &app,
+            request(route, json!({"scope": "workspace", "path": other})),
+        )
+        .await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN, "{route}");
+    }
+    state.shutdown().await;
+}
+
+#[actix_web::test]
 async fn list_workspace_files_respects_depth_and_hidden_flag() {
     let temp = tempdir().expect("create temp dir");
     let workspace_root = temp.path().join("ws");

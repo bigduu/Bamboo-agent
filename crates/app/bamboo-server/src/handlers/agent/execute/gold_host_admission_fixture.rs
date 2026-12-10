@@ -135,6 +135,7 @@ async fn host_execute_explicit_gold_rechecks_managed_session_target() {
             "gold_config".into(),
             json!({
                 "enabled":true,"auto_continue_enabled":true,"goal":"synthetic goal",
+                "post_round_evaluation_enabled":true,
                 "model_name":"explicit-gold"
             })
             .to_string(),

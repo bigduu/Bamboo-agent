@@ -169,6 +169,7 @@ async fn prepare_session_inbox_activation(
     child_scheduler_available: bool,
 ) -> std::io::Result<Option<(Session, bool)>> {
     let mut eligible = false;
+    let mut child_launch_exhausted = false;
     let saved = persistence
         .update_runtime_config(session_id, |latest| {
             // Inbox steering never answers a human question. Check under the
@@ -204,8 +205,24 @@ async fn prepare_session_inbox_activation(
                 return;
             }
             eligible = true;
-            if latest.kind == SessionKind::Child && !child_scheduler_available {
-                return;
+            if latest.kind == SessionKind::Child {
+                if !child_scheduler_available {
+                    return;
+                }
+                if latest
+                    .last_run_status()
+                    .as_deref()
+                    .is_some_and(is_terminal_child_status)
+                {
+                    // The Inbox already has eligible work. Publish it as pending
+                    // before the activation receipt lets the parent wait.
+                    if latest.advance_child_launch_generation().is_none() {
+                        child_launch_exhausted = true;
+                        return;
+                    }
+                    latest.set_last_run_status("pending");
+                    latest.clear_last_run_error();
+                }
             }
             // Explicit steering interrupts only this reasoning gate. The
             // durable child/Bash wait remains owned so later terminal events
@@ -219,6 +236,9 @@ async fn prepare_session_inbox_activation(
             latest.updated_at = Utc::now();
         })
         .await?;
+    if child_launch_exhausted {
+        return Err(std::io::Error::other("Child launch generation exhausted"));
+    }
     Ok(saved.map(|session| (session, eligible)))
 }
 

@@ -16,6 +16,10 @@ pub enum Blocker {
     Dependencies,
     ToolContract,
     WorkspaceUnavailable,
+    WorktreeChoiceRequired,
+    WorktreeBusy,
+    SectionChoiceRequired,
+    DispatchUnavailable { reason: String },
     RequiredFileUnavailable { path: String },
 }
 

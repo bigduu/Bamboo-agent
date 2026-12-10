@@ -197,5 +197,92 @@ async fn discovery_selection_custom_routing_and_reload_share_exact_admission() {
     assert!(restored
         .get_provider_for_model_ref(&ProviderModelRef::new("relay", "relay-8"))
         .is_err());
+    verify_discovery_failures(&restored, &upstream).await;
     restored.shutdown().await;
+}
+
+async fn verify_discovery_failures(state: &web::Data<AppState>, upstream: &MockServer) {
+    const PRIVATE_DETAIL: &str = "fixture-upstream-private-detail";
+    let cases = [
+        ("credentials", 401, "model_discovery_authentication"),
+        ("endpoint", 404, "model_discovery_endpoint"),
+        ("timeout", 200, "model_discovery_network"),
+        ("unrecognized", 500, "model_discovery_unknown"),
+    ];
+    let mut providers = Vec::new();
+    for (name, status, code) in cases {
+        let models_path = format!("/{name}/models");
+        let response = ResponseTemplate::new(status)
+            .set_body_json(json!({"error": {"message": PRIVATE_DETAIL}}));
+        let response = if name == "timeout" {
+            response.set_delay(std::time::Duration::from_secs(3))
+        } else {
+            response
+        };
+        Mock::given(method("GET"))
+            .and(path(&models_path))
+            .respond_with(response)
+            .expect(1)
+            .mount(upstream)
+            .await;
+        let (status, saved) = request(
+            state,
+            Method::POST,
+            INSTANCES,
+            Some(json!({
+                "type": "openai",
+                "label": name,
+                "enabled": true,
+                "config": {
+                    "api_key": "fixture-provider-key",
+                    "base_url": format!("{}/{name}", upstream.uri()),
+                    "runtime_models": [],
+                }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{saved}");
+        providers.push((saved["id"].as_str().unwrap().to_owned(), code));
+    }
+
+    let (_, before) = request(state, Method::GET, INSTANCES, None).await;
+    let route = format!("{CATALOG}/fetch-models");
+    for (id, code) in &providers {
+        let (status, rejected) =
+            request(state, Method::POST, &route, Some(json!({"provider": id}))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(rejected["error"]["type"], "api_error");
+        assert_eq!(rejected["error"]["code"], *code, "provider {id}");
+        assert!(!rejected.to_string().contains(PRIVATE_DETAIL));
+    }
+
+    let (id, code) = &providers[0];
+    let (status, repeated) =
+        request(state, Method::POST, &route, Some(json!({"provider": id}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(repeated["error"]["code"], *code);
+
+    let (status, bulk) = request(state, Method::POST, &route, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::OK);
+    let fetched = bulk["fetched"].as_array().unwrap();
+    let success = fetched
+        .iter()
+        .find(|result| result["provider"] == "relay")
+        .unwrap();
+    assert!(success["models"]
+        .as_array()
+        .is_some_and(|models| models.len() == 1000));
+    assert!(success["error_code"].is_null());
+    for (id, code) in providers {
+        let failure = fetched
+            .iter()
+            .find(|result| result["provider"] == id)
+            .unwrap();
+        assert_eq!(failure["error_code"], code);
+        assert!(failure["error"].is_string());
+        assert!(failure["models"].is_null());
+    }
+    assert!(!bulk.to_string().contains(PRIVATE_DETAIL));
+    let (_, after) = request(state, Method::GET, INSTANCES, None).await;
+    assert_eq!(after["instances"], before["instances"]);
 }

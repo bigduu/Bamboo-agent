@@ -1,4 +1,4 @@
-//! Real CLI Host → default current_exe worker. Only the model endpoint is fake.
+//! Real CLI Host and its default current_exe worker, driven by a fixture provider.
 #[path = "../support/listener_discovery.rs"]
 mod listener_discovery;
 
@@ -11,7 +11,7 @@ use bamboo_storage::{FileSessionInbox, SessionStoreV2};
 use listener_discovery::ListenerDiscovery;
 use serde_json::{json, Value};
 use std::{
-    net::TcpListener,
+    net::{SocketAddr, TcpListener},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -23,6 +23,18 @@ use std::{
 
 const TASK: &str = "  Inspect the compact-marker.txt file with Glob 🪷\n\nKeep this complete task, including the trailing spaces.  ";
 const CORRECTION: &str = "  Keep the same logical Child; report COMPACT_CORRECTION_DONE.  ";
+const CHILD_EVENT_DEADLINE: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Debug, Default)]
+struct ChildEventProgress {
+    child_id: Option<String>,
+    open_attempts: u8,
+    first_open_error: Option<String>,
+    status: Option<u16>,
+    completed: bool,
+    failure: Option<String>,
+}
+
 struct Probe {
     data: PathBuf,
     workspace: PathBuf,
@@ -34,23 +46,57 @@ struct Probe {
     parent_observed_independent_result: AtomicBool,
     release_followup: tokio::sync::watch::Sender<bool>,
     host_api: OnceLock<(reqwest::Client, String)>,
+    child_events: Mutex<ChildEventProgress>,
     grandchild_parent: Mutex<Option<String>>,
     requests: Mutex<Vec<Value>>,
 }
 // The Host publishes SubAgentCompleted after releasing the previous Router
 // owner. A terminal Session checkpoint can be visible before that release.
-async fn await_child_completion(probe: &Probe, target: &str) {
+async fn await_child_completion(probe: &Probe, target: &str) -> Result<(), String> {
     let (client, base) = probe.host_api.get().unwrap();
-    let mut stream = client
-        .get(format!("{base}/sessions/compact-root/events"))
-        .timeout(Duration::from_secs(60))
-        .send()
-        .await
-        .unwrap()
+    let request = || {
+        client
+            .get(format!("{base}/sessions/compact-root/events"))
+            .timeout(CHILD_EVENT_DEADLINE)
+            .send()
+    };
+    {
+        let mut progress = probe.child_events.lock().unwrap();
+        progress.child_id = Some(target.to_owned());
+        progress.open_attempts = 1;
+    }
+    let opened = match request().await {
+        Err(error) if error.is_request() && !error.is_timeout() => {
+            // The Host replays cached Child completion on a new subscription.
+            // Repeat only the read-only open when no HTTP response arrived.
+            {
+                let mut progress = probe.child_events.lock().unwrap();
+                progress.first_open_error = Some(format!("{error:?}"));
+                progress.open_attempts = 2;
+            }
+            request().await
+        }
+        result => result,
+    }
+    .map_err(|error| format!("open Root event stream: {error:?}"))?;
+    probe.child_events.lock().unwrap().status = Some(opened.status().as_u16());
+    let mut stream = opened
         .error_for_status()
-        .unwrap();
+        .map_err(|error| format!("Root event stream status: {error}"))?;
+    if !stream
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("text/event-stream"))
+    {
+        return Err("Root event response was not an event stream".into());
+    }
     let mut pending = Vec::new();
-    while let Some(chunk) = stream.chunk().await.expect("read the Host's Child event") {
+    while let Some(chunk) = stream
+        .chunk()
+        .await
+        .map_err(|error| format!("read Root event stream: {error:?}"))?
+    {
         pending.extend_from_slice(&chunk);
         while let Some(end) = pending.iter().position(|&byte| byte == b'\n') {
             let line: Vec<_> = pending.drain(..=end).collect();
@@ -64,12 +110,100 @@ async fn await_child_completion(probe: &Probe, target: &str) {
             }) = serde_json::from_slice(data)
             {
                 if child_session_id == target && status == "completed" {
-                    return;
+                    probe.child_events.lock().unwrap().completed = true;
+                    return Ok(());
                 }
             }
         }
     }
-    panic!("Host event stream ended before Child {target} completed");
+    Err(format!(
+        "Host event stream ended before Child {target} completed"
+    ))
+}
+
+async fn drop_first_root_event_open(host: SocketAddr) -> String {
+    use tokio::io::AsyncBufReadExt;
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    actix_web::rt::spawn(async move {
+        let (connection, _) = listener.accept().await.unwrap();
+        let mut request = tokio::io::BufReader::new(connection).lines();
+        assert_eq!(
+            request.next_line().await.unwrap().as_deref(),
+            Some("GET /api/v1/sessions/compact-root/events HTTP/1.1"),
+        );
+        while !request
+            .next_line()
+            .await
+            .unwrap()
+            .expect("complete event request headers")
+            .is_empty()
+        {}
+        drop(request);
+
+        // Forward the second connection to the real Host, including its SSE body.
+        let (mut subscription, _) = listener.accept().await.unwrap();
+        let mut host_connection = tokio::net::TcpStream::connect(host).await.unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut subscription, &mut host_connection).await;
+    });
+    format!("http://{address}/api/v1")
+}
+
+fn session_checkpoint(session: &Session) -> Value {
+    let messages: Vec<_> = session
+        .messages
+        .iter()
+        .rev()
+        .take(5)
+        .map(|message| {
+            let tool_calls: Vec<_> = message
+                .tool_calls
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .map(|call| call.id.as_str())
+                .collect();
+            json!({"id":message.id, "role":message.role, "tool_calls":tool_calls,
+                "tool_call_id":message.tool_call_id, "tool_success":message.tool_success})
+        })
+        .collect();
+    let wait = session
+        .agent_runtime_state
+        .as_ref()
+        .and_then(|runtime| runtime.waiting_for_children.as_ref());
+    json!({"id":session.id, "status":session.last_run_status(), "wait":wait,
+        "message_count":session.messages.len(), "recent_messages":messages})
+}
+
+async fn compact_wait_diagnostics(probe: &Probe) -> String {
+    let events = probe.child_events.lock().unwrap().clone();
+    let checkpoints = tokio::time::timeout(Duration::from_secs(2), async {
+        let disk = SessionStoreV2::new(probe.data.clone()).await?;
+        let root = disk.load_session("compact-root").await?;
+        let child = match events.child_id.as_deref() {
+            Some(id) => disk.load_session(id).await?,
+            None => None,
+        };
+        Ok::<_, std::io::Error>(json!({"root":root.as_ref().map(session_checkpoint),
+            "child":child.as_ref().map(session_checkpoint)}))
+    })
+    .await;
+    let log = std::fs::read_to_string(probe.data.join("host.log")).unwrap_or_default();
+    let tail: String = log
+        .chars()
+        .rev()
+        .take(2048)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!("role={:?}, fast_grandchild={}, root_requests={}, child_requests={}, followup_in_flight={}, independent_result={}\nRoot event stream={events:?}\ncommitted checkpoints={checkpoints:?}\nHost tail={tail}",
+        probe.role, probe.fast_grandchild, probe.root_calls.load(Ordering::SeqCst),
+        probe.child_calls.load(Ordering::SeqCst), probe.followup_in_flight.load(Ordering::SeqCst),
+        probe.parent_observed_independent_result.load(Ordering::SeqCst))
 }
 
 fn call(id: &str, name: &str, args: Value) -> (Value, &'static str) {
@@ -367,6 +501,9 @@ async fn response(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
             }
         }
     } else if body["model"] == "compact-root" && body["tools"].to_string().contains("SubAgent") {
+        if probe.child_events.lock().unwrap().failure.is_some() {
+            return HttpResponse::ServiceUnavailable().finish();
+        }
         match probe.root_calls.fetch_add(1, Ordering::SeqCst) {
             0 => {
                 let schema = body["tools"]
@@ -389,7 +526,16 @@ async fn response(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
             }
             1 => {
                 let child_id = logical_child(&body);
-                await_child_completion(&probe, &child_id).await;
+                let event = tokio::time::timeout(
+                    CHILD_EVENT_DEADLINE,
+                    await_child_completion(&probe, &child_id),
+                )
+                .await
+                .unwrap_or_else(|_| Err("Root event observation reached its deadline".into()));
+                if let Err(error) = event {
+                    probe.child_events.lock().unwrap().failure = Some(error);
+                    return HttpResponse::ServiceUnavailable().finish();
+                }
                 call(
                     "compact-result",
                     "SubAgent",
@@ -577,6 +723,7 @@ async fn fixture(role: Option<&'static str>, fast_grandchild: bool) {
         parent_observed_independent_result: AtomicBool::new(false),
         release_followup,
         host_api: OnceLock::new(),
+        child_events: Mutex::default(),
         grandchild_parent: Mutex::new(None),
         requests: Mutex::new(vec![]),
     });
@@ -618,6 +765,7 @@ async fn fixture(role: Option<&'static str>, fast_grandchild: bool) {
     let mut host = start(&data);
     let client = reqwest::Client::builder()
         .no_proxy()
+        .pool_max_idle_per_host(0)
         .timeout(Duration::from_secs(15))
         .build()
         .unwrap();
@@ -658,7 +806,15 @@ async fn fixture(role: Option<&'static str>, fast_grandchild: bool) {
     );
     drop(competitor);
     let base = format!("http://{address}/api/v1");
-    assert!(probe.host_api.set((client.clone(), base.clone())).is_ok());
+    // One variant exercises a pre-header disconnect. The other variants
+    // subscribe directly, and all completions come from the actual Host.
+    let drop_initial_events = role.is_none() && !fast_grandchild;
+    let events_base = if drop_initial_events {
+        drop_first_root_event_open(address).await
+    } else {
+        base.clone()
+    };
+    assert!(probe.host_api.set((client.clone(), events_base)).is_ok());
     let created = client.post(format!("{base}/chat")).json(&json!({"session_id":"compact-root",
         "message":"Delegate the complete task and correct the same child", "model":"compact-root", "provider":"openai",
         "model_ref":{"provider":"openai","model":"compact-root"},"thinking_mode":"ultra",
@@ -668,8 +824,11 @@ async fn fixture(role: Option<&'static str>, fast_grandchild: bool) {
         "{}",
         created.text().await.unwrap()
     );
-    tokio::time::timeout(Duration::from_secs(90), async {
+    let explicit_wait = tokio::time::timeout(Duration::from_secs(90), async {
         loop {
+            if probe.child_events.lock().unwrap().failure.is_some() {
+                return false;
+            }
             let disk = SessionStoreV2::new(data.clone()).await.unwrap();
             let parent = disk.load_session("compact-root").await.unwrap();
             if let Some(wait) = parent
@@ -695,14 +854,23 @@ async fn fixture(role: Option<&'static str>, fast_grandchild: bool) {
                         message.role == Role::Assistant
                             && message.content == "COMPACT_CORRECTION_DONE"
                     }));
-                    break;
+                    return true;
                 }
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
-    .await
-    .expect("parent should finish independent work, then explicitly wait for the held Child");
+    .await;
+    if !matches!(explicit_wait, Ok(true)) {
+        panic!("parent should finish independent work, then explicitly wait for the held Child ({explicit_wait:?})\n{}", compact_wait_diagnostics(&probe).await);
+    }
+    if drop_initial_events {
+        let events = probe.child_events.lock().unwrap();
+        assert_eq!(events.open_attempts, 2);
+        assert!(events.first_open_error.is_some(), "{events:?}");
+        assert_eq!(events.status, Some(200));
+        assert!(events.completed);
+    }
     probe.release_followup.send_replace(true);
     let parent = tokio::time::timeout(Duration::from_secs(90), async {
         loop {

@@ -6096,7 +6096,8 @@ fn on_demand_memory_guidance_follows_round_exposure_without_replaying() {
     let _env_lock = isolate_prompt_safe_env_cache();
     let mut session = Session::new("memory-guidance", "test-model");
     session.add_message(Message::user("Verify the earlier decision."));
-    let config = test_config("system");
+    let mut config = test_config("system");
+    config.provider_type = Some("openai".into());
     let prepared = browser_history_prepared(&session);
     let eligible = [bamboo_tools::tools::memory::SessionMemoryTool::new().to_schema()];
     let wire = [bamboo_domain::discovery_control_fallback_schema()];

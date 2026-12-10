@@ -41,6 +41,21 @@ pub async fn get_preferences(state: web::Data<AppState>) -> Response {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ValidateRootRequest {
+    root: String,
+}
+
+pub async fn validate_root(request: web::Json<ValidateRootRequest>) -> Response {
+    let root = request.into_inner().root;
+    let canonical = blocking(move || git::root(Path::new(&root))).await?;
+    let path = canonical
+        .to_str()
+        .ok_or_else(|| AppError::BadRequest("Worktree root must be UTF-8".into()))?;
+    Ok(HttpResponse::Ok().json(json!({ "path": path })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PreferenceRequest {
     /// Absent selects the global default; null root clears only this scope.
     pub project_id: Option<String>,
@@ -164,11 +179,13 @@ pub async fn list(
     };
     let preferences = state.config.read().await.worktrees.clone();
     let project_id = project.id.to_string();
-    let default_root = preferences
-        .project_roots
-        .get(&project_id)
-        .cloned()
-        .or(preferences.default_root);
+    let (default_root, default_root_source) =
+        if let Some(root) = preferences.project_roots.get(&project_id) {
+            (Some(root.clone()), Some("project"))
+        } else {
+            let source = preferences.default_root.as_ref().map(|_| "global");
+            (preferences.default_root, source)
+        };
     let repositories = blocking(move || {
         // One wall-clock budget for the whole inventory, shared by every
         // repository: a per-repository budget alone would leave the response
@@ -296,7 +313,12 @@ pub async fn list(
         }
         Ok(repositories)
     }).await?;
-    Ok(HttpResponse::Ok().json(json!({"project_id": project_id, "default_root": default_root, "repositories": repositories})))
+    Ok(HttpResponse::Ok().json(json!({
+        "project_id": project_id,
+        "default_root": default_root,
+        "default_root_source": default_root_source,
+        "repositories": repositories,
+    })))
 }
 
 #[derive(Deserialize)]
@@ -364,7 +386,7 @@ pub async fn create(
 /// Advertised in `GET /sessions`, which every client already calls at boot, so a
 /// client can gate an optional request without probing and collecting a 404. An
 /// older server omits the list entirely; absence means "do not ask".
-pub const FEATURES: &[&str] = &["worktree_merge_state"];
+pub const FEATURES: &[&str] = &["worktree_merge_state", "worktree_root_validation"];
 
 /// Per-checkout merge state, derived from local refs and optionally corroborated
 /// by a forge.

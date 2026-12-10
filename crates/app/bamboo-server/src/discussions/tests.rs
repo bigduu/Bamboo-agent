@@ -15,6 +15,8 @@ use serde_json::{json, Value};
 use super::*;
 use crate::AppState;
 
+mod roster;
+
 struct Reviewer {
     group: Uuid,
 }
@@ -187,13 +189,20 @@ impl Host {
         sessions: &[(&str, &str)],
         password: Option<&str>,
     ) -> Self {
+        Self::start_with_provider(sessions, password, Arc::new(Reviewer { group })).await
+    }
+
+    async fn start_with_provider(
+        sessions: &[(&str, &str)],
+        password: Option<&str>,
+        provider: Arc<dyn LLMProvider>,
+    ) -> Self {
         const PROVIDER: &str = "openai";
         const MODEL: &str = "discussion-fixture";
         let home = tempfile::tempdir().unwrap();
         let workspace = home.path().canonicalize().unwrap();
         let mut config = bamboo_llm::Config::from_data_dir(Some(workspace.clone()));
         config.provider = PROVIDER.into();
-        let provider: Arc<dyn LLMProvider> = Arc::new(Reviewer { group });
         let state = if password.is_some() {
             Box::pin(AppState::new(home.path().into())).await.unwrap()
         } else {
@@ -1104,6 +1113,23 @@ async fn exercise_guest_discussion() {
     assert_ne!(agent_id, member_id);
     assert_eq!(agent["member"]["role"], "");
     assert_eq!(agent["permissions"], read_only);
+    let owner_session = host.state.discussions.root("owner").await.unwrap();
+    let roster = host
+        .state
+        .discussions
+        .roster_for_session(group, &owner_session)
+        .await
+        .unwrap();
+    for (id, kind) in [
+        (member_id, AuthorKind::Human),
+        (agent_id, AuthorKind::Agent),
+    ] {
+        let id = Uuid::parse_str(id).unwrap();
+        assert!(roster
+            .members
+            .iter()
+            .any(|member| member.id == id && member.kind == Some(kind)));
+    }
     expect_status(
         client
             .post(url(group, "/invites"))

@@ -48,6 +48,7 @@ pub(crate) fn llm_error_kind(error: &LLMError) -> &'static str {
         LLMError::Api(_) => "api",
         LLMError::Auth(_) => "auth",
         LLMError::RequestFailed(_) => "request_failed",
+        LLMError::ModelDiscovery(error) => error.code(),
         LLMError::Protocol(_) => "protocol",
     }
 }

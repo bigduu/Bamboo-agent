@@ -7,8 +7,8 @@ mod listener_discovery;
 use actix_web::{web, App, HttpResponse, HttpServer};
 use bamboo_agent_core::storage::Storage;
 use bamboo_domain::{
-    ActorActivationStatus, ActorDirectoryPort, ActorSnapshotLimits, ActorSnapshotPort,
-    ActorSnapshotPrincipal, DISCOVERY_CONTROL_FALLBACK_TOOL_NAME,
+    ActorActivationFence, ActorActivationStatus, ActorDirectoryPort, ActorSnapshotLimits,
+    ActorSnapshotPort, ActorSnapshotPrincipal, DISCOVERY_CONTROL_FALLBACK_TOOL_NAME,
 };
 use bamboo_storage::SessionStoreV2;
 use listener_discovery::ListenerDiscovery;
@@ -796,6 +796,7 @@ impl Drop for AckWriteFault {
 async fn await_host_pre_ack_cut(
     probe: &Probe,
     id: &str,
+    original_fence: &ActorActivationFence,
 ) -> (bamboo_domain::Session, chrono::DateTime<chrono::Utc>) {
     use bamboo_domain::SessionInboxPort;
     let store = std::sync::Arc::new(SessionStoreV2::new(probe.data.clone()).await.unwrap());
@@ -803,31 +804,30 @@ async fn await_host_pre_ack_cut(
         store.clone(),
         bamboo_domain::SessionInboxLimits::default(),
     );
+    let host_log = probe.data.join("host.log");
+    let child_field = format!("child_session_id={id} ");
+    let run_field = format!("activation_run_id={:?}", original_fence.run_id);
     let cut = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let child = store.load_session(id).await.unwrap().unwrap();
             let entry = store.inspect_actor(id).await.unwrap();
-            if entry.activation.as_ref().unwrap().status == ActorActivationStatus::Failed
+            let activation = entry.activation.as_ref().unwrap();
+            // A rejected successor can overwrite the Session's latest error.
+            // Require the actual ACK failure from the original Host activation.
+            if activation.status == ActorActivationStatus::Failed
                 && child.last_run_status().as_deref() == Some("error")
                 && child.last_run_error().is_some()
-            {
-                let host_log =
-                    std::fs::read_to_string(probe.data.join("host.log")).unwrap_or_default();
-                let checkpoint_error = host_log
-                    .lines()
-                    .rev()
-                    .find(|line| {
-                        line.contains("Actor correction checkpoint rejected or unconfirmed")
+                && std::fs::read_to_string(&host_log).is_ok_and(|log| {
+                    log.lines().any(|line| {
+                        line.contains("Actor correction ACK unresolved")
+                            && line.contains(&child_field)
+                            && line.contains(&run_field)
                     })
-                    .unwrap_or("checkpoint log unavailable");
-                assert!(
-                    child.last_run_error().unwrap().contains("ACK unresolved"),
-                    "actual error: {}; checkpoint: {}",
-                    bounded_diagnostic(&child.last_run_error().unwrap(), 512),
-                    bounded_diagnostic(checkpoint_error, 512)
-                );
+                })
+            {
                 assert_eq!(entry.actor.current_attempt, 1);
-                let placement = entry.activation.unwrap().placement_ref.unwrap();
+                assert_eq!(&activation.fence(), original_fence);
+                let placement = activation.placement_ref.as_ref().unwrap();
                 assert_eq!(placement.class, bamboo_domain::ActorPlacementClass::Local);
                 assert!(placement
                     .lease_id
@@ -870,8 +870,10 @@ async fn await_host_pre_ack_cut(
     .await;
     if cut.is_err() {
         panic!(
-            "actual pre-ACK cut timeout: {}",
-            bounded_diagnostic(&provider_host_phase(probe).await.to_string(), 2048)
+            "actual pre-ACK cut timeout for activation {}: {}; Host log tail: {}",
+            original_fence.run_id,
+            bounded_diagnostic(&provider_host_phase(probe).await.to_string(), 2048),
+            fixture_host_log_tail(&probe.data)
         );
     }
     cut.unwrap()
@@ -1389,6 +1391,8 @@ fn start_with_static_dir(data: &Path, port: u16, static_dir: Option<&Path>) -> (
         .current_dir(data)
         .env("HOME", data.join("home"))
         .env("BAMBOO_JIANDU_DATA_DIR", data.join("jiandu"))
+        // Keep tracing field names and values contiguous in the captured log.
+        .env("NO_COLOR", "1")
         .env(
             "RUST_LOG",
             if port == 0 {
@@ -1612,10 +1616,9 @@ async fn fixture_with_followups(
         .unwrap();
         let initial = store.inspect_actor(&id).await.unwrap();
         assert_eq!(initial.actor.current_attempt, 1);
-        assert_eq!(
-            initial.activation.as_ref().unwrap().status,
-            ActorActivationStatus::Running
-        );
+        let initial_activation = initial.activation.as_ref().unwrap();
+        assert_eq!(initial_activation.status, ActorActivationStatus::Running);
+        let original_fence = initial_activation.fence();
         assert_eq!(probe.child_calls.load(Ordering::SeqCst), 1);
         let response = client.post(format!("{base}/chat")).json(&json!({"session_id":"plain-root","message":"Correct the same running Child now","model":"plain-root","provider":"openai"})).send().await.unwrap();
         let status = response.status();
@@ -1649,10 +1652,7 @@ async fn fixture_with_followups(
                     assert_eq!(current.actor.current_attempt, 1);
                     let activation = current.activation.as_ref().unwrap();
                     assert_eq!(activation.status, ActorActivationStatus::Running);
-                    assert_eq!(
-                        activation.fence(),
-                        initial.activation.as_ref().unwrap().fence()
-                    );
+                    assert_eq!(activation.fence(), original_fence);
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1689,7 +1689,7 @@ async fn fixture_with_followups(
         );
         probe.release.store(true, Ordering::SeqCst);
         probe.wake.notify_waiters();
-        let (cut, deadline) = await_host_pre_ack_cut(&probe, &id).await;
+        let (cut, deadline) = await_host_pre_ack_cut(&probe, &id, &original_fence).await;
         let parent_done = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let parent = store.load_session("plain-root").await.unwrap().unwrap();
