@@ -23,20 +23,17 @@ fn provider_is_configured(name: &str, config: &Config) -> bool {
             .providers()
             .openai
             .as_ref()
-            .map(|c| !c.api_key.trim().is_empty() || c.api_key_encrypted.is_some())
-            .unwrap_or(false),
+            .is_some_and(|c| !c.api_key.trim().is_empty()),
         "anthropic" => config
             .providers()
             .anthropic
             .as_ref()
-            .map(|c| !c.api_key.trim().is_empty() || c.api_key_encrypted.is_some())
-            .unwrap_or(false),
+            .is_some_and(|c| !c.api_key.trim().is_empty()),
         "gemini" => config
             .providers()
             .gemini
             .as_ref()
-            .map(|c| !c.api_key.trim().is_empty() || c.api_key_encrypted.is_some())
-            .unwrap_or(false),
+            .is_some_and(|c| !c.api_key.trim().is_empty()),
         _ => false,
     }
 }

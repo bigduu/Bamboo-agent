@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use bamboo_agent_core::{Tool, ToolClass, ToolCtx, ToolError, ToolOutcome, ToolResult};
 use serde::Deserialize;
+use std::fmt::Write as _;
 use std::path::Path;
 
 use super::parameter_schema;
@@ -109,17 +110,20 @@ fn continuation_hint(
 }
 
 fn render_file_with_line_numbers(content: &str, offset: usize, limit: Option<usize>) -> String {
-    let lines: Vec<&str> = content.lines().collect();
-    let (start, end) = slice_bounds(lines.len(), offset, limit);
+    let mut rendered = String::new();
+    let mut total = 0;
+    for (index, line) in content.lines().enumerate() {
+        total = index + 1;
+        if index >= offset && limit.is_none_or(|limit| index - offset < limit) {
+            if !rendered.is_empty() {
+                rendered.push('\n');
+            }
+            write!(rendered, "{:>6}\t{line}", index + 1).expect("writing to a String succeeds");
+        }
+    }
 
-    let mut rendered = lines[start..end]
-        .iter()
-        .enumerate()
-        .map(|(idx, line)| format!("{:>6}\t{}", start + idx + 1, line))
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    if let Some(hint) = continuation_hint("lines", start, end, lines.len(), limit) {
+    let (start, end) = slice_bounds(total, offset, limit);
+    if let Some(hint) = continuation_hint("lines", start, end, total, limit) {
         if !rendered.is_empty() {
             rendered.push('\n');
         }
@@ -263,7 +267,7 @@ impl Tool for ReadTool {
             }));
         }
 
-        let content = String::from_utf8_lossy(bytes).to_string();
+        let content = String::from_utf8_lossy(bytes);
         let rendered =
             render_file_with_line_numbers(&content, parsed.offset.unwrap_or(0), parsed.limit);
 
@@ -422,6 +426,20 @@ mod tests {
         assert!(result.success);
         assert!(result.result.contains("l1"));
         assert!(result.result.contains("Continue with offset=1"));
+    }
+
+    #[test]
+    fn numbered_file_page_preserves_blank_lines_and_zero_limit() {
+        let content = "a\r\n\r\nβ\n";
+        assert_eq!(
+            render_file_with_line_numbers(content, 1, Some(1)),
+            "     2\t\n[TRUNCATED] Showing lines 2-2 of 3. Continue with offset=2, limit=1"
+        );
+        assert_eq!(
+            render_file_with_line_numbers(content, 1, Some(0)),
+            "[TRUNCATED] No lines returned. Continue with offset=1, limit=0"
+        );
+        assert_eq!(render_file_with_line_numbers(content, usize::MAX, None), "");
     }
 
     #[tokio::test]

@@ -145,9 +145,8 @@ pub(super) async fn handle_successful_tool_result(mut ctx: SuccessPathContext<'_
         })
     );
 
-    if ctx.loop_result_checkpointed {
-        // The owner checkpointed this immutable pair, then any bounded native
-        // feedback in the existing hook-context plane. Never rewrite the pair.
+    if ctx.result_checkpointed {
+        // The owner checkpointed this immutable pair before ToolComplete.
         return false;
     }
 

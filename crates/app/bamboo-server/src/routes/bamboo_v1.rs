@@ -184,6 +184,26 @@ pub(crate) fn bamboo_relative_routes() -> impl HttpServiceFactory {
             web::put().to(settings::put_provider_settings_section),
         )
         .route(
+            "/bamboo/settings/magpie/bound",
+            web::get().to(settings::get_bound_magpie_capability),
+        )
+        .route(
+            "/bamboo/settings/magpie/bound/connect",
+            web::post().to(settings::connect_bound_magpie_provider),
+        )
+        .route(
+            "/bamboo/settings/magpie/bound/disconnect",
+            web::post().to(settings::disconnect_bound_magpie_provider),
+        )
+        .route(
+            "/bamboo/settings/magpie/connect",
+            web::post().to(settings::connect_magpie_provider),
+        )
+        .route(
+            "/bamboo/settings/magpie/disconnect",
+            web::post().to(settings::disconnect_magpie_provider),
+        )
+        .route(
             "/bamboo/config/sections/providers",
             web::get().to(settings::get_provider_section),
         )
@@ -324,6 +344,10 @@ pub(crate) fn bamboo_relative_routes() -> impl HttpServiceFactory {
             web::delete().to(settings::delete_env_var),
         )
         // Skill routes
+        .route(
+            "/bamboo/skills/local-install-target",
+            web::get().to(skill::get_local_install_target),
+        )
         .route("/skills", web::get().to(skill::list_skills))
         .route(
             "/skills/reuse-drafts/candidates",
@@ -390,7 +414,11 @@ pub(crate) fn bamboo_relative_routes() -> impl HttpServiceFactory {
         )
         .route(
             "/bamboo/settings/provider-instances",
-            web::post().to(settings::create_provider_instance),
+            web::post().to(settings::create_provider_instance_route),
+        )
+        .route(
+            "/bamboo/settings/provider-instances/operations/{operation_id}",
+            web::get().to(settings::get_provider_create_operation),
         )
         .route(
             "/bamboo/settings/provider-instances/{instance_id}",

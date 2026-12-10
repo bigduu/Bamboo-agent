@@ -1,8 +1,13 @@
 //! Yielding shell execution whose results are pulled through ordinary tools.
 use async_trait::async_trait;
 use bamboo_agent_core::{Tool, ToolCtx, ToolError, ToolOutcome, ToolResult};
+use bamboo_domain::{BackgroundExecOutputPreview, BackgroundExecTerminalOutput};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::borrow::Cow;
+use std::collections::VecDeque;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -13,9 +18,16 @@ use tokio::time::{timeout_at, Duration, Instant};
 pub use super::project_shell::ShellWorkspace;
 use super::{bash_runtime, project_shell::ProjectShell, workspace_state};
 
+#[path = "exec_command_invocation.rs"]
+mod invocation;
+pub use invocation::{
+    BackgroundCommandInvocation, BACKGROUND_COMMAND_INVOCATION_KEY, BACKGROUND_COMMAND_SUMMARY_KEY,
+};
+
 const MAX_EXEC_SESSIONS: usize = 64;
 const MAX_OUTPUT_LOGS: usize = 32;
 const MAX_CAPTURE_BYTES: usize = 256 * 1024;
+const BACKGROUND_PREVIEW_BYTES: usize = 8 * 1024;
 const MAX_OUTPUT_TOKENS: usize = 8192;
 const DEFAULT_OUTPUT_TOKENS: usize = 2000;
 const MAX_COMMAND_BYTES: usize = 64 * 1024;
@@ -27,7 +39,7 @@ const QUIET_POLL_ADVISORY: &str = "No new output after three consecutive empty p
 
 #[derive(Debug, Clone)]
 struct CapturedOutput {
-    bytes: Vec<u8>,
+    bytes: VecDeque<u8>,
     omitted_bytes: usize,
     retained_log: Option<RetainedOutputLog>,
     completion: Option<(&'static str, Option<i32>)>,
@@ -35,6 +47,10 @@ struct CapturedOutput {
     error: Option<String>,
     started_at: Instant,
     last_output_at: Instant,
+    last_output_time: Option<DateTime<Utc>>,
+    preview: VecDeque<u8>,
+    preview_truncated: bool,
+    background_observer: Option<(DateTime<Utc>, String)>,
     consecutive_empty_readouts: usize,
     // Raw readouts still drive diagnostics. A write_stdin call can take two
     // readouts before delivering its single result.
@@ -47,7 +63,7 @@ impl Default for CapturedOutput {
     fn default() -> Self {
         let now = Instant::now();
         Self {
-            bytes: Vec::new(),
+            bytes: VecDeque::new(),
             omitted_bytes: 0,
             retained_log: None,
             completion: None,
@@ -55,6 +71,10 @@ impl Default for CapturedOutput {
             error: None,
             started_at: now,
             last_output_at: now,
+            last_output_time: None,
+            preview: VecDeque::new(),
+            preview_truncated: false,
+            background_observer: None,
             consecutive_empty_readouts: 0,
             consecutive_empty_polls: 0,
             pending_empty_poll: None,
@@ -64,6 +84,25 @@ impl Default for CapturedOutput {
 }
 
 impl CapturedOutput {
+    fn background_preview(&self) -> BackgroundExecOutputPreview {
+        let preview = capture_range(&self.preview, 0..self.preview.len());
+        BackgroundExecOutputPreview {
+            output: String::from_utf8_lossy(&preview).into_owned(),
+            output_truncated: self.preview_truncated,
+            last_output_at: self.last_output_time,
+        }
+    }
+
+    fn terminal_output(&self) -> Option<BackgroundExecTerminalOutput> {
+        let (_, exit_code) = self.completion?;
+        Some(BackgroundExecTerminalOutput {
+            preview: self.background_preview(),
+            exit_code,
+            error: self.error.clone(),
+            confirmed_at: Utc::now(),
+        })
+    }
+
     fn reset_poll_advisory(&mut self) {
         self.consecutive_empty_polls = 0;
         self.pending_empty_poll = None;
@@ -104,13 +143,12 @@ impl CapturedOutput {
 #[derive(Debug, Clone, Default)]
 struct RetainedOutputLog {
     first_offset: u64,
-    bytes: Vec<u8>,
+    bytes: VecDeque<u8>,
 }
 
 impl RetainedOutputLog {
     fn append(&mut self, bytes: &[u8]) {
-        self.bytes.extend_from_slice(bytes);
-        self.first_offset += trim_capture(&mut self.bytes) as u64;
+        self.first_offset += append_capture(&mut self.bytes, bytes, MAX_CAPTURE_BYTES) as u64;
     }
 
     fn range(&self, id: &str, next_offset: Option<u64>) -> OutputLogRange {
@@ -122,38 +160,75 @@ impl RetainedOutputLog {
         }
     }
 
-    fn read(&self, offset: u64, max_output_tokens: Option<usize>) -> Result<&str, ToolError> {
+    fn read(&self, offset: u64, max_output_tokens: Option<usize>) -> Result<String, ToolError> {
         let end_offset = self.first_offset + self.bytes.len() as u64;
-        let text = std::str::from_utf8(&self.bytes).expect("polled capture is normalized UTF-8");
-        let page = offset
+        let start = offset
             .checked_sub(self.first_offset)
             .and_then(|index| usize::try_from(index).ok())
-            .and_then(|index| text.get(index..))
+            .filter(|index| {
+                *index <= self.bytes.len()
+                    && !self.bytes.get(*index).is_some_and(is_utf8_continuation)
+            })
             .ok_or_else(|| {
                 ToolError::InvalidArguments(format!(
                     "output_offset must be a UTF-8 boundary within retained log offsets {}..={end_offset}",
                     self.first_offset
                 ))
             })?;
-        let end = json_output_prefix_end(page, encoded_output_budget(max_output_tokens));
-        if end == 0 && !page.is_empty() {
+        let budget = encoded_output_budget(max_output_tokens);
+        // Encoding only adds bytes. Bound the range before joining the ring.
+        let mut end = start.saturating_add(budget).min(self.bytes.len());
+        while self.bytes.get(end).is_some_and(is_utf8_continuation) {
+            end -= 1;
+        }
+        let window = capture_range(&self.bytes, start..end);
+        let text = std::str::from_utf8(&window).expect("polled capture is normalized UTF-8");
+        let end = json_output_prefix_end(text, budget);
+        if end == 0 && start < self.bytes.len() {
             return Err(ToolError::InvalidArguments(
                 "max_output_tokens cannot fit the next log character; increase it and retry the same output_offset".into(),
             ));
         }
-        Ok(&page[..end])
+        Ok(text[..end].to_owned())
     }
 }
 
-fn trim_capture(bytes: &mut Vec<u8>) -> usize {
-    let mut excess = bytes.len().saturating_sub(MAX_CAPTURE_BYTES);
+fn is_utf8_continuation(byte: &u8) -> bool {
+    *byte & 0b1100_0000 == 0b1000_0000
+}
+
+fn append_capture(buffer: &mut VecDeque<u8>, bytes: &[u8], limit: usize) -> usize {
+    let buffered = buffer.len();
+    let mut excess = (buffered + bytes.len()).saturating_sub(limit);
     if excess > 0 {
-        while excess < bytes.len() && bytes[excess] & 0b1100_0000 == 0b1000_0000 {
+        let byte_at = |index| {
+            if index < buffered {
+                buffer.get(index)
+            } else {
+                bytes.get(index - buffered)
+            }
+        };
+        while byte_at(excess).is_some_and(is_utf8_continuation) {
             excess += 1;
         }
-        bytes.drain(..excess);
+        buffer.drain(..excess.min(buffered));
     }
+    buffer.extend(&bytes[excess.saturating_sub(buffered)..]);
     excess
+}
+
+fn capture_range(buffer: &VecDeque<u8>, range: Range<usize>) -> Cow<'_, [u8]> {
+    let (head, tail) = buffer.as_slices();
+    if range.end <= head.len() {
+        Cow::Borrowed(&head[range])
+    } else if range.start >= head.len() {
+        Cow::Borrowed(&tail[range.start - head.len()..range.end - head.len()])
+    } else {
+        let mut bytes = Vec::with_capacity(range.len());
+        bytes.extend_from_slice(&head[range.start..]);
+        bytes.extend_from_slice(&tail[..range.end - head.len()]);
+        Cow::Owned(bytes)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -168,6 +243,7 @@ pub(super) enum EmptyPoll<'a> {
 #[derive(Debug)]
 pub(crate) struct PolledShellState {
     output: Mutex<CapturedOutput>,
+    invocation: OnceLock<BackgroundCommandInvocation>,
     completed: Notify,
     terminal_delivery: OnceLock<(&'static str, Option<i32>)>,
     // A reaped parent may still have descendants holding its output pipes.
@@ -210,6 +286,7 @@ impl PolledShellState {
                 retained_log: retain_output.then(RetainedOutputLog::default),
                 ..CapturedOutput::default()
             }),
+            invocation: OnceLock::new(),
             completed: Notify::new(),
             terminal_delivery: OnceLock::new(),
             process_exited: AtomicBool::new(false),
@@ -229,10 +306,12 @@ impl PolledShellState {
         }
         let mut output = self.output.lock().await;
         output.last_output_at = Instant::now();
+        output.last_output_time = Some(Utc::now());
+        output.preview_truncated |=
+            append_capture(&mut output.preview, bytes, BACKGROUND_PREVIEW_BYTES) > 0;
         output.consecutive_empty_readouts = 0;
         output.reset_poll_advisory();
-        output.bytes.extend_from_slice(bytes);
-        let excess = trim_capture(&mut output.bytes);
+        let excess = append_capture(&mut output.bytes, bytes, MAX_CAPTURE_BYTES);
         output.omitted_bytes = output.omitted_bytes.saturating_add(excess);
         if let Some(log) = output.retained_log.as_mut() {
             log.append(bytes);
@@ -403,8 +482,8 @@ impl PolledShellState {
                 advisory,
             }
         });
-        let bytes = std::mem::take(&mut output.bytes);
-        let decoded = String::from_utf8_lossy(&bytes);
+        let mut bytes = std::mem::take(&mut output.bytes);
+        let decoded = String::from_utf8_lossy(bytes.make_contiguous());
         let end = json_output_prefix_end(&decoded, encoded_output_budget(max_output_tokens));
         let omitted = std::mem::take(&mut output.omitted_bytes)
             .saturating_add(decoded.len().saturating_sub(end));
@@ -466,26 +545,39 @@ pub enum BackgroundExecStopOutcome {
 /// Stop the exact command in the owner's registry and wait for its retained
 /// process owner to certify cleanup. This leaves the captured output unread.
 pub async fn stop_owned_background_exec(owner: &str, handle: &str) -> BackgroundExecStopOutcome {
-    use BackgroundExecStopOutcome::{NotFound, Stopped, Unconfirmed};
+    match stop_owned_background_exec_with_output(owner, handle).await {
+        Ok(_) => BackgroundExecStopOutcome::Stopped,
+        Err(outcome) => outcome,
+    }
+}
 
+/// Confirm the physical Stop and keep its terminal output even if another
+/// reader collects the ordinary cursor before the Stop receipt commits.
+pub async fn stop_owned_background_exec_with_output(
+    owner: &str,
+    handle: &str,
+) -> Result<BackgroundExecTerminalOutput, BackgroundExecStopOutcome> {
+    use BackgroundExecStopOutcome::{NotFound, Unconfirmed};
     let Some(shell) = owned_exec(owner, handle) else {
-        return NotFound;
+        return Err(NotFound);
     };
     if !shell.request_owned_exec_stop() {
-        return Unconfirmed;
+        return Err(Unconfirmed);
     }
     let state = shell.polled.as_ref().expect("validated exec capture");
     let deadline = Instant::now() + BACKGROUND_EXEC_STOP_TIMEOUT;
-    let verified = timeout_at(deadline, async {
+    timeout_at(deadline, async {
         state.wait_until(deadline).await;
-        state.output.lock().await.cleanup_confirmed
+        let output = state.output.lock().await;
+        if !output.cleanup_confirmed {
+            return None;
+        }
+        output.terminal_output()
     })
-    .await;
-    if matches!(verified, Ok(true)) {
-        Stopped
-    } else {
-        Unconfirmed
-    }
+    .await
+    .ok()
+    .flatten()
+    .ok_or(Unconfirmed)
 }
 
 pub(super) async fn read_retained_output(
@@ -503,6 +595,7 @@ pub(super) async fn read_retained_output(
         ToolError::Execution("This command was not started with retain_output=true".into())
     })?;
     let page = log.read(offset, max_output_tokens)?;
+    let next_offset = offset + page.len() as u64;
     // The initial handoff can deliver a reaped exit before the capture task
     // records completion. An immediate log read must keep that terminal truth.
     let (status, exit_code) = output
@@ -512,12 +605,12 @@ pub(super) async fn read_retained_output(
     Ok(result_outcome(&ExecSessionResult {
         session_id: None,
         status,
-        output: page.to_owned(),
+        output: page,
         exit_code,
         output_omitted_bytes: 0,
         error: output.error.clone(),
         polling: None,
-        output_log: Some(log.range(id, Some(offset + page.len() as u64))),
+        output_log: Some(log.range(id, Some(next_offset))),
     }))
 }
 
@@ -544,13 +637,65 @@ pub fn exec_wait_target_is_ready(owner: &str, handle: &str) -> bool {
     })
 }
 
+/// Reading the preview does not advance the tool's ordinary output cursor.
+#[derive(Debug)]
+pub struct BackgroundExecObservation {
+    pub status: &'static str,
+    pub exit_code: Option<i32>,
+    pub preview: BackgroundExecOutputPreview,
+    pub error: Option<String>,
+}
+
+pub async fn observe_background_exec(
+    owner: &str,
+    birth: DateTime<Utc>,
+    run_id: &str,
+    handle: &str,
+) -> Option<BackgroundExecObservation> {
+    let shell = owned_shell(owner, handle)?;
+    let state = shell.polled.as_ref()?;
+    let output = state.output.lock().await;
+    let (bound_birth, bound_run) = output.background_observer.as_ref()?;
+    if *bound_birth != birth || bound_run != run_id {
+        return None;
+    }
+    let (status, exit_code) = output.completion.unwrap_or((
+        if state.process_exited() {
+            "finishing"
+        } else {
+            "running"
+        },
+        None,
+    ));
+    Some(BackgroundExecObservation {
+        status,
+        exit_code,
+        preview: output.background_preview(),
+        error: output.error.clone(),
+    })
+}
+
 impl BackgroundExecJob {
+    pub fn invocation(&self) -> Option<&BackgroundCommandInvocation> {
+        self.shell.polled.as_ref()?.invocation.get()
+    }
+
+    pub async fn bind_observation(&self, birth: DateTime<Utc>, run_id: &str) {
+        let state = self.shell.polled.as_ref().expect("validated exec capture");
+        state.output.lock().await.background_observer = Some((birth, run_id.to_owned()));
+    }
+
     pub fn id(&self) -> &str {
         &self.shell.id
     }
 
     pub fn session_id(&self) -> &str {
         self.shell.session_id.as_deref().expect("validated owner")
+    }
+
+    pub async fn terminal_output(&self) -> Option<BackgroundExecTerminalOutput> {
+        let state = self.shell.polled.as_ref().expect("validated exec capture");
+        state.output.lock().await.terminal_output()
     }
 
     /// Check terminal containment cleanup without signaling or reading output.
@@ -1022,6 +1167,12 @@ impl Tool for ExecCommandTool {
             None => resolve_cwd(owner, parsed.workdir.as_deref())?,
         };
         let state = PolledShellState::with_retained_output(parsed.retain_output)?;
+        let workspace = policy
+            .as_ref()
+            .map(|policy| policy.root.clone())
+            .or_else(|| workspace_state::peek_workspace(owner));
+        let invocation = BackgroundCommandInvocation::capture(&parsed.cmd, &cwd, workspace).await;
+        let _ = state.invocation.set(invocation);
         let shell = bash_runtime::spawn_polled(
             &parsed.cmd,
             &cwd,

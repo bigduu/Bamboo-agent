@@ -9,7 +9,7 @@ use super::super::super::types::{
 /// Assign the next response-scoped sequence number immediately before an event
 /// is serialized. Keeping this at the final emission boundary makes every
 /// event family share one monotonic counter.
-pub(super) fn sequence_event<T>(
+pub(in crate::handlers::openai::responses) fn sequence_event<T>(
     mut event: ResponsesStreamEvent<T>,
     next_sequence_number: &mut u64,
 ) -> ResponsesStreamEvent<T> {
@@ -38,7 +38,7 @@ pub(super) fn created_event(
     }
 }
 
-pub(super) fn output_text_delta_event(
+pub(in crate::handlers::openai::responses) fn output_text_delta_event(
     response_id: &str,
     item_id: &str,
     delta: String,
@@ -84,7 +84,7 @@ fn item_event(
 /// output_index 0 (in_progress, empty content) — emitted right after
 /// `response.created`, so clients that assemble output from output_item
 /// events (Codex) see the message item, not just its text deltas (#525).
-pub(super) fn message_item_added_event(
+pub(in crate::handlers::openai::responses) fn message_item_added_event(
     response_id: &str,
     message_id: &str,
 ) -> ResponsesStreamEvent<ResponsesCreateResponse> {
@@ -99,7 +99,7 @@ pub(super) fn message_item_added_event(
     event
 }
 
-pub(super) fn message_content_part_added_event(
+pub(in crate::handlers::openai::responses) fn message_content_part_added_event(
     response_id: &str,
     message_id: &str,
 ) -> ResponsesStreamEvent<ResponsesCreateResponse> {
@@ -114,7 +114,7 @@ pub(super) fn message_content_part_added_event(
 }
 
 /// Complete the assistant text content before marking its output item done.
-pub(super) fn message_item_done_events(
+pub(in crate::handlers::openai::responses) fn message_item_done_events(
     response_id: &str,
     item: &ResponsesMessageOutputItem,
 ) -> Vec<ResponsesStreamEvent<ResponsesCreateResponse>> {
@@ -201,7 +201,9 @@ pub(super) fn function_call_item_events(
     vec![added, arguments_delta, arguments_done, done]
 }
 
-pub(super) fn event_to_sse_bytes<T: Serialize>(event: &ResponsesStreamEvent<T>) -> Bytes {
+pub(in crate::handlers::openai::responses) fn event_to_sse_bytes<T: Serialize>(
+    event: &ResponsesStreamEvent<T>,
+) -> Bytes {
     let payload = serde_json::to_string(event).unwrap_or_else(|_| "{}".to_string());
     Bytes::from(format!(
         "event: {}\ndata: {}\n\n",
@@ -212,7 +214,7 @@ pub(super) fn event_to_sse_bytes<T: Serialize>(event: &ResponsesStreamEvent<T>) 
 /// Serialize an upstream Responses event while assigning Bamboo's own
 /// response-scoped monotonic sequence number. All other provider fields and
 /// item structure remain untouched.
-pub(super) fn raw_event_to_sse_bytes(
+pub(in crate::handlers::openai::responses) fn raw_event_to_sse_bytes(
     event_type: &str,
     data: &serde_json::Value,
     next_sequence_number: &mut u64,
@@ -247,6 +249,6 @@ pub(super) fn failed_sse_bytes(message: &str, sequence_number: u64) -> Bytes {
     Bytes::from(format!("event: response.failed\ndata: {payload}\n\n"))
 }
 
-pub(super) fn done_sse_bytes() -> Bytes {
+pub(in crate::handlers::openai::responses) fn done_sse_bytes() -> Bytes {
     Bytes::from_static(b"data: [DONE]\n\n")
 }

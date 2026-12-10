@@ -301,6 +301,8 @@ async fn connect_and_stream(endpoint: &str, prompt: &str, raw: bool) -> Result<(
             activation_run_id: None,
             execution_epoch: 1,
             forwarded_idle_drafts: false,
+            session_peer_discovery: false,
+            session_peer_send: false,
             initial_session_messages: Vec::new(),
             secrets: Default::default(),
         }))
@@ -345,6 +347,12 @@ async fn connect_and_stream(endpoint: &str, prompt: &str, raw: bool) -> Result<(
                     Ok(Some(ChildFrame::OwnedTreeRequest { id, .. })) => {
                         // The standalone CLI has no canonical Session authority.
                         let _ = client.send(ParentFrame::OwnedTreeReply { id, page: None }).await;
+                    }
+                    Ok(Some(ChildFrame::PeerTargetsRequest { id })) => {
+                        let _ = client.send(ParentFrame::PeerTargetsReply { id, listing: None }).await;
+                    }
+                    Ok(Some(ChildFrame::PeerMessageRequest { id, .. })) => {
+                        let _ = client.send(ParentFrame::PeerMessageReply { id, receipt: None }).await;
                     }
                     Ok(Some(ChildFrame::SubAgentRequest { id, .. })) => {
                         let _ = client.send(ParentFrame::SubAgentReply {

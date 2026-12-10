@@ -376,6 +376,76 @@ mod tests {
     }
 
     #[actix_web::test]
+    async fn snapshot_reads_runtime_sidecars_up_to_one_mib() {
+        let _key = bamboo_config::encryption::set_test_encryption_key([0x37; 32]);
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let state = web::Data::new(AppState::new(home.clone()).await.unwrap());
+        let app = test::init_service(
+            App::new()
+                .app_data(state.clone())
+                .configure(crate::agent_routes),
+        )
+        .await;
+        for (actor_id, bytes, expected_status) in [
+            ("large-runtime", 768 * 1024, StatusCode::OK),
+            (
+                "over-budget-runtime",
+                1024 * 1024,
+                StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+        ] {
+            let mut root = Session::new(actor_id, "model");
+            root.metadata.insert(
+                "test-private-context".into(),
+                format!("PRIVATE-RUNTIME-CONTEXT{}", "x".repeat(bytes)),
+            );
+            state.session_store.save_session(&root).await.unwrap();
+            let runtime = home.join("sessions").join(actor_id).join("runtime.json");
+            let persisted = std::fs::read(&runtime).unwrap();
+            assert!(persisted.len() > 512 * 1024);
+            assert_eq!(
+                persisted.len() <= 1024 * 1024,
+                expected_status == StatusCode::OK
+            );
+            let uri = format!("/api/v1/actors/{actor_id}/snapshot");
+            for version in [Version::V1, Version::V2] {
+                let response = test::call_service(
+                    &app,
+                    test::TestRequest::get()
+                        .uri(&uri)
+                        .peer_addr("127.0.0.1:1234".parse().unwrap())
+                        .insert_header((header::HOST, "localhost"))
+                        .insert_header((header::ACCEPT, version.media_type()))
+                        .to_request(),
+                )
+                .await;
+                let status = response.status();
+                let body = test::read_body(response).await;
+                assert_eq!(
+                    status,
+                    expected_status,
+                    "snapshot with {} persisted runtime bytes: {}",
+                    persisted.len(),
+                    String::from_utf8_lossy(&body)
+                );
+                assert!(!std::str::from_utf8(&body)
+                    .unwrap()
+                    .contains("PRIVATE-RUNTIME-CONTEXT"));
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body["schema_version"], version.schema());
+                if status == StatusCode::OK {
+                    assert_eq!(body["nodes"].as_array().unwrap().len(), 1);
+                    assert_eq!(body["nodes"][0]["actor_id"], actor_id);
+                } else {
+                    assert_eq!(body["error"], crate::error::error_value("budget_exceeded"));
+                }
+            }
+            assert_eq!(std::fs::read(runtime).unwrap(), persisted);
+        }
+    }
+
+    #[actix_web::test]
     async fn corrupt_and_unsupported_authority_return_private_typed_errors_without_writes() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x37; 32]);
         let bootstrap = tempfile::tempdir().unwrap();

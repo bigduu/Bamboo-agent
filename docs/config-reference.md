@@ -188,6 +188,18 @@ forward-compat fields. `AnthropicConfig` adds `max_tokens` and
 GLM's `/anthropic` endpoint). Existing Bodhi gateway configurations use
 `target_provider` to select `openai`, `anthropic` or `gemini`.
 
+OpenAI provider **instances** can set `openai_wire_protocol` to
+`chat_completions` or `responses` to pin the upstream endpoint regardless
+of the model alias. A pinned instance does not switch protocols on rejection
+or follow inference redirects. Use the final base URL for hosted endpoints
+that return redirects. Model catalog discovery keeps its prior behavior.
+Omission or `legacy` preserves the existing `responses_only_models`
+matching and Chat-to-Responses compatibility fallback on an unpinned instance.
+Omitting the field from an existing instance settings update preserves its
+pin; set `legacy` explicitly to opt out and reactivate the saved model patterns. To use the same alias on both
+wire protocols, configure two instances and choose the desired instance in
+the Session/model role binding.
+
 The Anthropic, OpenAI and Gemini compatible inference endpoints forward
 end-to-end HTTP headers in both directions for JSON and streaming calls.
 Custom fields such as `Provider-Route` and `X-LiteLLM-Session-ID` work with
@@ -316,6 +328,112 @@ legacy `GET/POST /v1/bamboo/settings/provider` and
 older clients receive `404` and must migrate to the canonical contracts. This
 HTTP retirement does not remove the on-disk compatibility input described
 above.
+
+### Local Magpie provider setup
+
+The staged Magpie integration can register a dedicated provider and, if
+explicitly asked, replace the Host's configured default chat model. It uses the
+same revision and credential transaction as Bamboo provider settings, but never
+replaces the provider section supplied by another caller.
+
+These settings routes are for a **direct local request to a selected Bamboo
+Host** and are intended for explicit manual changes only. They reject forwarded
+and cross-origin requests. On an open Host, direct loopback is allowed but is
+not a credential or an identity check. On a protected Host, these routes require
+a verified Bamboo access cookie or device token even when ordinary local settings
+access bypasses authentication. A Magpie inference key never authenticates a
+Bamboo settings request. The gateway must be a literal loopback origin with an
+explicit port. Owned provider traffic goes directly to that local endpoint,
+without configured/system proxies or HTTP redirects. Do not use these routes
+for unattended setup: the origin and
+revision cannot identify a specific Host after a restart or port reuse.
+
+#### Connect
+
+Read the `revision` from `GET /api/v1/bamboo/config/provider-settings`, then
+`POST /api/v1/bamboo/settings/magpie/connect`:
+
+```json
+{
+  "expected_revision": 12,
+  "gateway_origin": "http://127.0.0.1:3425",
+  "protocol": "responses",
+  "routing": "reported_native",
+  "model": "vendor/model-name",
+  "gateway_key": "<Magpie inference key, required only for a new instance>",
+  "use_for_chat": true
+}
+```
+
+- The supported settings plans are `chat` (Chat Completions), `responses`,
+  `anthropic` (Messages), and `gemini` (GenerateContent). OpenAI selections
+  pin the upstream wire protocol without model-name patterns, redirects, or
+  cross-protocol fallback. The same alias can be saved as separate Chat and
+  Responses instances.
+- `routing` is either `reported_native` or `allow_gateway_translation`
+  according to the user's selection and Magpie's model catalog. It records the
+  client's explicit choice, not an independent verification of Magpie's
+  upstream behavior. Bamboo's requested wire protocol does not change.
+- For `anthropic`, supply a positive `max_output_tokens` from the catalog or an
+  explicit configuration. A missing cap never produces an invented default.
+- `use_for_chat` defaults to false. Setting it to true requires an existing
+  explicit Bamboo chat model binding and the already-enabled explicit
+  provider/model capability. It does not opt into or migrate those settings.
+  Other explicitly configured model bindings are unchanged; purposes that
+  already inherit chat can follow the new chat default.
+- The response supplies `revision`, `provider_instance_id`, and
+  `chat_binding` (`bound` or `not_requested`). The ID identifies an immutable
+  protocol/model selection: choosing another model creates or reuses another
+  instance instead of changing the route of existing session references. A
+  repeat selection reuses its instance. An existing credential cannot be
+  replaced through this operation.
+- Repeating a change with a stale revision is a conflict. Re-read the settings
+  and surface the conflict; do not automatically reacquire a chat binding that
+  an operator has changed.
+
+#### Disconnect chat
+
+`POST /api/v1/bamboo/settings/magpie/disconnect` with a current
+`expected_revision` and the exact `provider_instance_id` from Connect.
+
+The response reports `restored` if the integration still owned the chat
+binding, `preserved_operator_change` if it did not, or `not_owned` for an
+already released binding. A failed restore leaves the ownership record intact.
+The provider and credential are intentionally retained
+(`provider_retained: true`, `credential_action: unchanged`,
+`may_still_route: true` when enabled) because persisted Sessions or Projects may still
+reference them. This operation does **not** revoke a Magpie key or prove the
+provider has no references. Retire residual providers separately once their
+references have been reviewed.
+
+Provider settings other than the integration-owned instance and, when claimed,
+the explicit chat binding are left alone. A model change in Magpie's existing
+npm package does not yet call these endpoints automatically.
+
+#### Authenticated Host-bound automation (v1)
+
+This is a distinct opt-in client contract. Do not upgrade a manual request or
+fall back to the manual routes if a bound request fails. The operator first
+pairs a Bamboo device and selects one literal loopback Host origin and port.
+Use that paired device's Bamboo bearer authorization and `X-Device-Id` on
+every request. A Magpie gateway key, an access cookie alone, or the usual
+localhost convenience access is not a paired-device credential. Browser
+origin and forwarded requests are not accepted.
+
+`GET /api/v1/bamboo/settings/magpie/bound` returns only `version: 1`,
+`host_incarnation` and `provider_revision`, with `Cache-Control: no-store`.
+The opaque incarnation belongs to the running Host and changes when it is
+replaced or restarted. It is not a secret or an authorization credential.
+
+`POST /api/v1/bamboo/settings/magpie/bound/connect` and `/bound/disconnect`
+accept the corresponding manual request body, including `expected_revision`,
+and require `Bamboo-Magpie-Host-Incarnation` from the selected Host's discovery.
+The Host verifies the paired device again before committing. A replaced Host
+returns HTTP 409 with code `magpie_host_changed`; a stale revision is a separate
+conflict. On either conflict, revoked/rotated credentials, or ownership
+conflict, stop and show the result to the operator. Do not silently rediscover,
+retry, change the selected Host, or submit a manual write. Unbinding still
+does not revoke the gateway credential.
 
 ## Server
 
@@ -625,6 +743,13 @@ Use `session_read` when the task needs continuity notes from the current Session
 `project_first_dream` are deprecated compatibility fields. They default to
 `false`, and the runtime ignores saved values and legacy aliases.
 
+`memory.project_dream_on_start` defaults to `true`. The Host checks the assigned
+Project's Dream before model requests and includes a bounded excerpt when its
+source generation is current. The Agent uses `memory` for details the snapshot
+does not cover and for facts that need verification. Missing or stale snapshots
+keep the regular on-demand lookup path. Set `project_dream_on_start` to `false`
+to opt out of Project Dream orientation.
+
 `auto_dream_enabled`/`gardener_enabled` intentionally consume model tokens
 when on; turn them off (`{"memory": {"auto_dream_enabled": false}}`) for a
 minimal-cost deployment.
@@ -748,6 +873,20 @@ auto-reconnect backoff (`enabled`, `initial_backoff_ms`, `max_backoff_ms`,
 the server's advertised tools are actually exposed (empty `allowed_tools` =
 all allowed). Run `bamboo mcp --help` for the management commands.
 For SDK integration, see the [MCP client example](../examples/mcp_client.rs).
+
+Set `task_tools` on a server to list the exact original names of non-interactive
+tools that can use the [MCP Tasks extension](https://tasks.extensions.modelcontextprotocol.io/specification/2026-07-28/tasks).
+The list defaults to empty and the normal tool filters still apply. A compatible
+server can return the tool result immediately or acknowledge a pending task.
+In an eligible Native Root turn containing one tool call, Bamboo records a
+paired running receipt with a unique task handle and delivers the result to
+the same conversation. If the Inbox is full, the live Host retains the
+result and retries delivery. Tool batches and calls with a post-tool hook
+wait inline. The original `request_timeout_ms` applies throughout polling.
+An exact Stop can request cancellation after the calling run has finished.
+Bamboo reports an unconfirmed outcome if it cannot establish the peer's
+terminal result. Polling belongs to the live Host. Bamboo never automatically
+replays the original call.
 
 ## Notifications
 

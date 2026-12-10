@@ -1,6 +1,7 @@
 use ignore::{Walk, WalkBuilder};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio_util::sync::CancellationToken;
 
 const SEARCH_WORKERS: usize = 4;
 static WORKERS: Semaphore = Semaphore::const_new(SEARCH_WORKERS);
@@ -66,9 +67,17 @@ const SKIP_DIRS: [&str; 8] = [
 /// remain discoverable; machine-specific global ignores, `.ignore` files and
 /// `.git/info/exclude` do not affect results. Explicit Grep files bypass this
 /// walker. Ignore matching is a discovery filter, not a permission check.
-pub(super) fn walk(base: &Path, include_ignored: bool) -> Walk {
+pub(super) fn walk(
+    base: &Path,
+    include_ignored: bool,
+    glob_pattern: Option<&str>,
+    cancel: &CancellationToken,
+) -> Walk {
     #[cfg(test)]
     discovery_test::pause_directory_discovery(base);
+    let directory = glob_pattern.and_then(|pattern| literal_search_directory(pattern, base));
+    let cancel = cancel.clone();
+    // Keep the original walk root so ancestor ignore rules still apply.
     let mut builder = WalkBuilder::new(base);
     // ignore exempts the explicitly supplied root from filter_entry. Keep the
     // previous fixed exclusions even when one of those directories is the root.
@@ -84,10 +93,38 @@ pub(super) fn walk(base: &Path, include_ignored: bool) -> Walk {
         .git_global(false)
         .git_exclude(false)
         .require_git(true)
-        .filter_entry(|entry| {
-            !entry.file_type().is_some_and(|kind| kind.is_dir()) || !should_skip_dir(entry.path())
+        .filter_entry(move |entry| {
+            if !entry.file_type().is_some_and(|kind| kind.is_dir()) {
+                return true;
+            }
+            let path = entry.path();
+            !should_skip_dir(path)
+                && directory.as_ref().is_none_or(|directory| {
+                    cancel.is_cancelled()
+                        || path.starts_with(directory)
+                        || directory.starts_with(path)
+                })
         });
     builder.build()
+}
+
+fn literal_search_directory(pattern: &str, root: &Path) -> Option<PathBuf> {
+    // Only complete components before the first metacharacter are required.
+    let literal = pattern.split(['*', '?', '[', '{', '\\']).next()?;
+    let (prefix, _) = literal.rsplit_once('/')?;
+    let directory = Path::new(prefix);
+    // These relative patterns can only match the relative form of a path
+    // from an absolute root. Globset can match lossy path strings.
+    if !root.is_absolute()
+        || prefix.is_empty()
+        || prefix.contains('\u{FFFD}')
+        || !directory
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+    {
+        return None;
+    }
+    Some(root.join(directory))
 }
 
 fn should_skip_dir(path: &Path) -> bool {

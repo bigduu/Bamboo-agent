@@ -159,10 +159,13 @@ pub use bamboo_engine::execution::runner_state::{AgentRunner, AgentStatus};
 /// | `metrics_service` | Usage metrics collection | Yes (Arc) |
 /// | `agent_runners` | Active agent executions | Yes (RwLock) |
 pub struct AppState {
+    /// Non-persistent identity for one running Host, never included in generic settings.
+    pub(crate) magpie_host_incarnation: uuid::Uuid,
     /// Shared, process-owned browser pages used by the workbench and root agent.
     pub browser: Arc<crate::browser::BrowserManager>,
     /// Application data directory (configured via `BAMBOO_DATA_DIR`; default `${HOME}/.bamboo`)
     pub app_data_dir: PathBuf,
+    pub(crate) discussions: crate::discussions::Discussions,
 
     /// Independent Jiandu store shared by every memory surface in this state.
     pub memory_store: bamboo_memory::memory_store::MemoryStore,
@@ -260,6 +263,8 @@ pub struct AppState {
 
     /// Concrete session store implementation (for index/list/cleanup APIs).
     pub session_store: Arc<SessionStoreV2>,
+    pub(crate) local_chats: crate::handlers::agent::local_chat::LocalChats,
+    pub(crate) child_adapter: Arc<crate::tools::ChildSessionAdapter>,
 
     /// Optional trusted embedding-host consent verifier. Never set by HTTP,
     /// model arguments, access configuration, locality or credential fallback.

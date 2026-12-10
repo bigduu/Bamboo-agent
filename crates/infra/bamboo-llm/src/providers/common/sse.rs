@@ -111,6 +111,9 @@ where
                 let mut chunks =
                     handler(event.event.as_str(), event.data.as_str()).map_err(to_stream_error)?;
                 if let Some(completion) = &completion {
+                    // The caller can Stop after the first content chunk or
+                    // hit a watchdog before consuming a ready usage chunk.
+                    completion.observe_provider_usage_frame(&chunks);
                     // Record every chunk of this frame before exposing its
                     // first reasoning delta to the agent's stream guard.
                     if chunks.iter().any(LLMChunk::blocks_reasoning_cutoff) {

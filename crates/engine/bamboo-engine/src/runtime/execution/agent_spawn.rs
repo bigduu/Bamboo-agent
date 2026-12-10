@@ -367,9 +367,11 @@ impl SessionExecutionReservation {
 
     /// Opt only a selected, actual Root execution into finite visible output
     /// replay. No public request data can supply its writer or runner identity.
-    pub async fn retain_selected_run_output(&self) -> std::io::Result<bool> {
+    pub async fn retain_selected_run_output(
+        &self,
+    ) -> std::io::Result<Option<Arc<super::visible_messages::VisibleMessageStream>>> {
         if !self.selected_input {
-            return Ok(false);
+            return Ok(None);
         }
         let owner = self
             .root_actor_writer()
@@ -396,7 +398,7 @@ impl SessionExecutionReservation {
         runner
             .visible_messages
             .retain_selected_output(&owner, receipt)?;
-        Ok(true)
+        Ok(Some(Arc::clone(&runner.visible_messages)))
     }
 
     pub fn root_actor_writer(&self) -> Option<bamboo_domain::RootActorRuntimeWrite> {
@@ -1814,6 +1816,16 @@ pub fn spawn_session_execution_with_title_generation(
             let root_actor_bound = root_actor.is_some();
             let startup_error = root_actor.as_mut().and_then(|actor| actor.startup_error.take());
             let history_committed_hook = root_actor.as_mut().and_then(|actor| actor.after_history_commit.take());
+            let selected_output = if execution_reservation.selected_input {
+                runners
+                    .read()
+                    .await
+                    .get(&session_id)
+                    .filter(|runner| runner.run_id == activation_run_id)
+                    .map(|runner| Arc::clone(&runner.visible_messages))
+            } else {
+                None
+            };
             let (_, mut activation_registration) = execution_reservation.disarm_for_execution();
 
             // Panic containment (issue #546): everything below — the terminal
@@ -1843,6 +1855,15 @@ pub fn spawn_session_execution_with_title_generation(
                         upstream_retry,
                         execution_reservation.run_deadline,
                     );
+                    let execution = async move {
+                        if let Some(output) = selected_output {
+                            super::visible_messages::SELECTED_MODEL_USAGE_OUTPUT
+                                .scope(output, Box::pin(execution))
+                                .await
+                        } else {
+                            execution.await
+                        }
+                    };
                     match work
                         .as_ref()
                         .map(|work| &work.resources)
@@ -2107,6 +2128,7 @@ pub fn spawn_session_execution_with_title_generation(
                 &activation_run_id,
                 &result,
                 Some(usage),
+                suspended_non_terminal,
             )
             .await;
 

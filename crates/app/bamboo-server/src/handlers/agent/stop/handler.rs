@@ -10,17 +10,24 @@ pub async fn handler(state: web::Data<AppState>, path: web::Path<String>) -> imp
     let session_id = path.into_inner();
     tracing::info!("[{}] Stop request received", session_id);
 
-    if cancel_session(&state, &session_id).await {
-        HttpResponse::Ok().json(StopResponse {
+    match cancel_session_with_outcome(&state, &session_id).await {
+        SessionCancelOutcome::Active => HttpResponse::Ok().json(StopResponse {
             success: true,
             message: "Agent execution stopped".to_string(),
-        })
-    } else {
-        tracing::warn!("[{}] No active runner or cancel token found", session_id);
-        HttpResponse::NotFound().json(StopResponse {
-            success: false,
-            message: "No active agent execution found".to_string(),
-        })
+        }),
+        SessionCancelOutcome::BackgroundMcpRequested => {
+            HttpResponse::Accepted().json(StopResponse {
+                success: true,
+                message: "Background MCP task cancellation requested".to_string(),
+            })
+        }
+        SessionCancelOutcome::NoOwner => {
+            tracing::warn!("[{}] No active runner or cancel token found", session_id);
+            HttpResponse::NotFound().json(StopResponse {
+                success: false,
+                message: "No active agent execution found".to_string(),
+            })
+        }
     }
 }
 
@@ -63,8 +70,16 @@ pub async fn handler_with_run(
         }
     };
     let id = path.into_inner();
-    if cancel_exact_run(&state, &id, run_id).await {
+    if state.local_chats.cancel(&id, Some(run_id)) || cancel_exact_run(&state, &id, run_id).await {
         HttpResponse::Ok().json(serde_json::json!({"success":true,"session_id":id,"run_id":run_id}))
+    } else if state
+        .session_messenger
+        .request_mcp_task_cancellation(&id, Some(run_id))
+        .await
+    {
+        HttpResponse::Accepted().json(serde_json::json!({
+            "success":true,"session_id":id,"run_id":run_id,"status":"cancellation_requested"
+        }))
     } else {
         crate::error::json_error(
             actix_web::http::StatusCode::CONFLICT,
@@ -134,25 +149,50 @@ pub(crate) async fn cancel_exact_run(state: &web::Data<AppState>, id: &str, run_
     true
 }
 
-/// Cancel a running agent session through the shared v1 HTTP / v2 WebSocket
-/// control path, returning whether an active cancellation was acknowledged.
+/// Cancel current Session work through the shared HTTP and WebSocket path.
 pub(crate) async fn cancel_session(state: &web::Data<AppState>, session_id: &str) -> bool {
+    !matches!(
+        cancel_session_with_outcome(state, session_id).await,
+        SessionCancelOutcome::NoOwner
+    )
+}
+
+enum SessionCancelOutcome {
+    Active,
+    BackgroundMcpRequested,
+    NoOwner,
+}
+
+async fn cancel_session_with_outcome(
+    state: &web::Data<AppState>,
+    session_id: &str,
+) -> SessionCancelOutcome {
+    if state.local_chats.cancel(session_id, None) {
+        return SessionCancelOutcome::Active;
+    }
     match cancel_running_runner(state, session_id).await {
         RunnerCancelOutcome::Triggered { run_id } => {
             // The authoritative token has already fired. Do not queue this
             // modern stop behind the unrelated legacy token registry.
             mark_runner_cancelled(state, session_id, Some(&run_id)).await;
-            true
+            SessionCancelOutcome::Active
         }
         // Retried control frames must acknowledge the same exact stop without
         // falling through to unrelated legacy bookkeeping.
-        RunnerCancelOutcome::AlreadyCancelled => true,
+        RunnerCancelOutcome::AlreadyCancelled => SessionCancelOutcome::Active,
         RunnerCancelOutcome::NotActive => {
-            let legacy_cancelled = cancel_legacy_token(state, session_id).await;
-            if legacy_cancelled {
+            if cancel_legacy_token(state, session_id).await {
                 mark_runner_cancelled(state, session_id, None).await;
+                SessionCancelOutcome::Active
+            } else if state
+                .session_messenger
+                .request_mcp_task_cancellation(session_id, None)
+                .await
+            {
+                SessionCancelOutcome::BackgroundMcpRequested
+            } else {
+                SessionCancelOutcome::NoOwner
             }
-            legacy_cancelled
         }
     }
 }

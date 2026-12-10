@@ -10,13 +10,6 @@ fn test_agent_status_running_blocks_restart() {
 }
 
 #[test]
-fn test_agent_status_completed_allows_restart() {
-    // Test that Completed status should allow restart.
-    let status = AgentStatus::Completed;
-    assert!(!matches!(status, AgentStatus::Running));
-}
-
-#[test]
 fn test_agent_status_error_allows_restart() {
     // Test that Error status should allow restart.
     let status = AgentStatus::Error("test error".to_string());
@@ -162,6 +155,56 @@ fn admission_selection_gates(
     > = std::sync::OnceLock::new();
     GATES.get_or_init(std::sync::Mutex::default)
 }
+// Own every session-keyed test tap so a timeout/panic cannot contaminate
+// another test. The gate itself is removed before any await.
+pub(crate) struct SelectionProbe(String);
+impl Drop for SelectionProbe {
+    fn drop(&mut self) {
+        admission_selection_gates()
+            .lock()
+            .unwrap()
+            .retain(|(id, _), _| id != &self.0);
+        input_taps().lock().unwrap().remove(&self.0);
+    }
+}
+pub(crate) fn selection_probe(
+    id: &str,
+) -> (
+    SelectionProbe,
+    tokio::sync::oneshot::Receiver<bool>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (selected_tx, selected_rx) = tokio::sync::oneshot::channel();
+    let (continue_tx, continue_rx) = tokio::sync::oneshot::channel();
+    assert!(admission_selection_gates()
+        .lock()
+        .unwrap()
+        .insert((id.into(), false), (selected_tx, continue_rx))
+        .is_none());
+    assert!(input_taps()
+        .lock()
+        .unwrap()
+        .insert(id.into(), Vec::new())
+        .is_none());
+    (SelectionProbe(id.into()), selected_rx, continue_tx)
+}
+
+pub(crate) fn checked_selection_probe(
+    id: &str,
+) -> (
+    tokio::sync::oneshot::Receiver<bool>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (selected_tx, selected_rx) = tokio::sync::oneshot::channel();
+    let (continue_tx, continue_rx) = tokio::sync::oneshot::channel();
+    assert!(admission_selection_gates()
+        .lock()
+        .unwrap()
+        .insert((id.into(), true), (selected_tx, continue_rx))
+        .is_none());
+    (selected_rx, continue_tx)
+}
+
 pub(super) async fn after_root_admission_selection(id: &str, reserved: bool) {
     let gate = {
         admission_selection_gates()
@@ -306,7 +349,7 @@ mod execution_input_http {
                     .configure(crate::routes::configure_routes),
             )
             .await;
-            let response = test::call_service(&app, test::TestRequest::post().uri(&format!("/api/v1/execute/{id}")).set_json(serde_json::json!({"model":"test-model","upstream_retry":{"mode":"until_cancelled"}})).to_request()).await;
+            let response = test::call_service(&app, test::TestRequest::post().uri("/api/v1/chat").set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model","upstream_retry":{"mode":"until_cancelled"}}})).to_request()).await;
             assert!(response.status().is_success());
             let started: serde_json::Value = test::read_body_json(response).await;
             let run_id = started["run_id"]
@@ -337,8 +380,8 @@ mod execution_input_http {
                 let duplicate = test::call_service(
                     &app,
                     test::TestRequest::post()
-                        .uri(&format!("/api/v1/execute/{id}"))
-                        .set_json(serde_json::json!({"upstream_retry":{"mode":"bounded"}}))
+                        .uri("/api/v1/chat")
+                        .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"upstream_retry":{"mode":"bounded"}}}))
                         .to_request(),
                 )
                 .await;
@@ -1063,8 +1106,8 @@ mod execution_input_http {
         let response = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{id}"))
-                .set_json(serde_json::json!({"resume_interrupted":true}))
+                .uri("/api/v1/chat")
+                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"resume_interrupted":true}}))
                 .to_request(),
         )
         .await;
@@ -1233,8 +1276,8 @@ mod execution_input_http {
             let response = test::call_service(
                 &app,
                 test::TestRequest::post()
-                    .uri(&format!("/api/v1/execute/{id}"))
-                    .set_json(serde_json::json!({"resume_interrupted":true}))
+                    .uri("/api/v1/chat")
+                    .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"resume_interrupted":true}}))
                     .to_request(),
             )
             .await;
@@ -1279,8 +1322,8 @@ mod execution_input_http {
         let first = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{id}"))
-                .set_json(serde_json::json!({"model":"test-model"}))
+                .uri("/api/v1/chat")
+                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model"}}))
                 .to_request(),
         )
         .await;
@@ -1389,8 +1432,8 @@ mod execution_input_http {
             1
         );
         let response = test::call_service(&app, test::TestRequest::post()
-            .uri(&format!("/api/v1/execute/{id}"))
-            .set_json(serde_json::json!({"model":"test-model", "upstream_retry":{"mode":"until_cancelled"}}))
+            .uri("/api/v1/chat")
+            .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model", "upstream_retry":{"mode":"until_cancelled"}}}))
             .to_request()).await;
         let status = response.status();
         let body: serde_json::Value = test::read_body_json(response).await;
@@ -1476,8 +1519,8 @@ mod execution_input_http {
         let response = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{id}"))
-                .set_json(serde_json::json!({"model":"test-model"}))
+                .uri("/api/v1/chat")
+                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model"}}))
                 .to_request(),
         )
         .await;
@@ -1534,8 +1577,8 @@ mod execution_input_http {
         assert_eq!(hook_before, "s", "first SessionStart really ran once");
 
         let response = test::call_service(&app, test::TestRequest::post()
-            .uri(&format!("/api/v1/execute/{id}"))
-            .set_json(serde_json::json!({"model":"test-model", "upstream_retry":{"mode":"until_cancelled"}}))
+            .uri("/api/v1/chat")
+            .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model", "upstream_retry":{"mode":"until_cancelled"}}}))
             .to_request()).await;
         let status = response.status();
         let body: serde_json::Value = test::read_body_json(response).await;
@@ -1611,8 +1654,8 @@ mod execution_input_http {
         let response = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{id}"))
-                .set_json(serde_json::json!({"model":"test-model"}))
+                .uri("/api/v1/chat")
+                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model"}}))
                 .to_request(),
         )
         .await;
@@ -1674,8 +1717,8 @@ mod execution_input_http {
             String::from_utf8_lossy(&chat_body)
         );
         let response = test::call_service(&app, test::TestRequest::post()
-            .uri(&format!("/api/v1/execute/{id}"))
-            .set_json(serde_json::json!({"model":"test-model", "upstream_retry":{"mode":"until_cancelled"}}))
+            .uri("/api/v1/chat")
+            .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model", "upstream_retry":{"mode":"until_cancelled"}}}))
             .to_request()).await;
         let status = response.status();
         let body: serde_json::Value = test::read_body_json(response).await;
@@ -1875,8 +1918,8 @@ mod execution_input_http {
         )
         .await;
         let response = test::call_service(&app, test::TestRequest::post()
-            .uri(&format!("/api/v1/execute/{id}"))
-            .set_json(serde_json::json!({"model":"test-model","upstream_retry":{"mode":"until_cancelled"}}))
+            .uri("/api/v1/chat")
+            .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model","upstream_retry":{"mode":"until_cancelled"}}}))
             .to_request()).await;
         let status = response.status();
         let body: serde_json::Value = test::read_body_json(response).await;
@@ -2061,12 +2104,12 @@ mod execution_input_http {
         let response = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{id}"))
-                .set_json(serde_json::json!({
+                .uri("/api/v1/chat")
+                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{
                     "model": "test-model",
                     "upstream_retry": {"mode": "until_cancelled"},
                     "client_sync": {"client_message_count": 0, "client_has_pending_question": false}
-                }))
+                }}))
                 .to_request(),
         )
         .await;
@@ -2210,12 +2253,12 @@ mod execution_input_http {
         let response = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{changed_id}"))
-                .set_json(serde_json::json!({
+                .uri("/api/v1/chat")
+                .set_json(serde_json::json!({"action":"resume","session_id":changed_id,"execution":{
                     "model": "test-model",
                     "upstream_retry": {"mode": "until_cancelled"},
                     "client_sync": {"client_message_count": 0, "client_has_pending_question": false}
-                }))
+                }}))
                 .to_request(),
         )
         .await;
@@ -2367,8 +2410,8 @@ mod execution_input_http {
         let response = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{id}"))
-                .set_json(serde_json::json!({"model":"test-model"}))
+                .uri("/api/v1/chat")
+                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model"}}))
                 .to_request(),
         )
         .await;
@@ -2400,11 +2443,9 @@ mod execution_input_http {
         let response = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{id}"))
-                .set_json(
-                    serde_json::json!({"model":"test-model","upstream_retry":{"mode":"until_cancelled"},
-                "client_sync":{"client_message_count":0,"client_has_pending_question":false}}),
-                )
+                .uri("/api/v1/chat")
+                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model","upstream_retry":{"mode":"until_cancelled"},
+                "client_sync":{"client_message_count":0,"client_has_pending_question":false}}}))
                 .to_request(),
         )
         .await;
@@ -2443,14 +2484,12 @@ mod execution_input_http {
         let response = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{id}"))
-                .set_json(
-                    serde_json::json!({"model":"test-model","upstream_retry":{"mode":"until_cancelled"},
+                .uri("/api/v1/chat")
+                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model","upstream_retry":{"mode":"until_cancelled"},
                 "client_sync":{"client_message_count":snapshot.message_count,
                     "client_last_message_id":snapshot.last_message_id,
                     "client_has_pending_question":snapshot.has_pending_question,
-                    "client_pending_question_tool_call_id":snapshot.pending_question_tool_call_id}}),
-                )
+                    "client_pending_question_tool_call_id":snapshot.pending_question_tool_call_id}}}))
                 .to_request(),
         )
         .await;
@@ -2554,8 +2593,8 @@ mod execution_input_http {
         let response = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{id}"))
-                .set_json(serde_json::json!({"model":"test-model"}))
+                .uri("/api/v1/chat")
+                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model"}}))
                 .to_request(),
         )
         .await;
@@ -2586,8 +2625,8 @@ mod execution_input_http {
             "one failed parent + one real child"
         );
         let response = test::call_service(&app, test::TestRequest::post()
-            .uri(&format!("/api/v1/execute/{id}"))
-            .set_json(serde_json::json!({"model":"test-model","upstream_retry":{"mode":"until_cancelled"}}))
+            .uri("/api/v1/chat")
+            .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model","upstream_retry":{"mode":"until_cancelled"}}}))
             .to_request()).await;
         let status = response.status();
         let body: serde_json::Value = test::read_body_json(response).await;
@@ -2684,8 +2723,8 @@ mod execution_input_http {
         let first_response = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{id}"))
-                .set_json(serde_json::json!({"model":"test-model"}))
+                .uri("/api/v1/chat")
+                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model"}}))
                 .to_request(),
         )
         .await;
@@ -2732,8 +2771,8 @@ mod execution_input_http {
         let response = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{id}"))
-                .set_json(serde_json::json!({"model":"test-model", "upstream_retry":{"mode":"until_cancelled"}}))
+                .uri("/api/v1/chat")
+                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model", "upstream_retry":{"mode":"until_cancelled"}}}))
                 .to_request(),
         )
         .await;
@@ -2854,9 +2893,9 @@ mod execution_input_http {
         )
         .await;
         let mismatch = test::call_service(&app, test::TestRequest::post()
-            .uri(&format!("/api/v1/execute/{id}"))
-            .set_json(serde_json::json!({"model":"test-model", "upstream_retry":{"mode":"until_cancelled"},
-                "client_sync":{"client_message_count":0,"client_has_pending_question":false}}))
+            .uri("/api/v1/chat")
+            .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model", "upstream_retry":{"mode":"until_cancelled"},
+                "client_sync":{"client_message_count":0,"client_has_pending_question":false}}}))
             .to_request()).await;
         let mismatch_status = mismatch.status();
         let mismatch_body: serde_json::Value = test::read_body_json(mismatch).await;
@@ -2864,8 +2903,8 @@ mod execution_input_http {
         assert_eq!(mismatch_body["sync"]["need_sync"], true);
         assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
         let response = test::call_service(&app, test::TestRequest::post()
-            .uri(&format!("/api/v1/execute/{id}"))
-            .set_json(serde_json::json!({"model":"test-model", "upstream_retry":{"mode":"until_cancelled"}}))
+            .uri("/api/v1/chat")
+            .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model", "upstream_retry":{"mode":"until_cancelled"}}}))
             .to_request()).await;
         let status = response.status();
         let body: serde_json::Value = test::read_body_json(response).await;
@@ -2954,8 +2993,8 @@ mod execution_input_http {
         )
         .await;
         let response = test::call_service(&app, test::TestRequest::post()
-            .uri(&format!("/api/v1/execute/{id}"))
-            .set_json(serde_json::json!({"model":"test-model", "upstream_retry":{"mode":"until_cancelled"}}))
+            .uri("/api/v1/chat")
+            .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model", "upstream_retry":{"mode":"until_cancelled"}}}))
             .to_request()).await;
         let status = response.status();
         let body: serde_json::Value = test::read_body_json(response).await;
@@ -3003,8 +3042,8 @@ mod execution_input_http {
             let original = serde_json::to_value(&session.messages).unwrap();
             state.storage.save_session(&session).await.unwrap();
             let response = test::call_service(&app, test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{id}"))
-                .set_json(serde_json::json!({"model":"test-model", "upstream_retry":{"mode":"until_cancelled"}}))
+                .uri("/api/v1/chat")
+                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model", "upstream_retry":{"mode":"until_cancelled"}}}))
                 .to_request()).await;
             let status = response.status();
             let body: serde_json::Value = test::read_body_json(response).await;
@@ -3072,8 +3111,8 @@ mod execution_input_http {
         )
         .await;
         let response = test::call_service(&app, test::TestRequest::post()
-            .uri(&format!("/api/v1/execute/{id}"))
-            .set_json(serde_json::json!({
+            .uri("/api/v1/chat")
+            .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{
                 "model":"test-model",
                 "upstream_retry":{"mode":"until_cancelled"},
                 "client_sync":{
@@ -3082,7 +3121,7 @@ mod execution_input_http {
                     "client_has_pending_question":cached_snapshot.has_pending_question,
                     "client_pending_question_tool_call_id":cached_snapshot.pending_question_tool_call_id
                 }
-            }))
+            }}))
             .to_request()).await;
         let status = response.status();
         let body: serde_json::Value = test::read_body_json(response).await;
@@ -3130,8 +3169,8 @@ mod execution_input_http {
         let first = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{id}"))
-                .set_json(serde_json::json!({"model":"test-model"}))
+                .uri("/api/v1/chat")
+                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model"}}))
                 .to_request(),
         )
         .await;
@@ -3161,8 +3200,8 @@ mod execution_input_http {
         );
         assert!(!running.metadata.contains_key("retry_resume_pending"));
         let response = test::call_service(&app, test::TestRequest::post()
-            .uri(&format!("/api/v1/execute/{id}"))
-            .set_json(serde_json::json!({"model":"test-model", "upstream_retry":{"mode":"until_cancelled"}}))
+            .uri("/api/v1/chat")
+            .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model", "upstream_retry":{"mode":"until_cancelled"}}}))
             .to_request()).await;
         let status = response.status();
         let body: serde_json::Value = test::read_body_json(response).await;
@@ -3218,8 +3257,8 @@ mod execution_input_http {
                 assert!(state.storage.delete_session(id).await.unwrap());
             }
             let response = test::call_service(&app, test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{id}"))
-                .set_json(serde_json::json!({"model":"test-model", "upstream_retry":{"mode":"until_cancelled"}}))
+                .uri("/api/v1/chat")
+                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model", "upstream_retry":{"mode":"until_cancelled"}}}))
                 .to_request()).await;
             let status = response.status();
             let body: serde_json::Value = test::read_body_json(response).await;
@@ -3270,8 +3309,8 @@ mod execution_input_http {
         )
         .await;
         let response = test::call_service(&app, test::TestRequest::post()
-            .uri(&format!("/api/v1/execute/{id}"))
-            .set_json(serde_json::json!({"model":"test-model", "upstream_retry":{"mode":"until_cancelled"}}))
+            .uri("/api/v1/chat")
+            .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model", "upstream_retry":{"mode":"until_cancelled"}}}))
             .to_request()).await;
         let status = response.status();
         let body: serde_json::Value = test::read_body_json(response).await;
@@ -3311,8 +3350,10 @@ mod execution_input_http {
             let response = test::call_service(
                 &app,
                 test::TestRequest::post()
-                    .uri(&format!("/api/v1/execute/{id}"))
-                    .set_json(body)
+                    .uri("/api/v1/chat")
+                    .set_json(
+                        serde_json::json!({"action":"resume","session_id":id,"execution":body}),
+                    )
                     .to_request(),
             )
             .await;
@@ -3382,8 +3423,8 @@ mod execution_input_http {
                 state.agent_runners.write().await.insert(id.clone(), runner);
             }
             let response = test::call_service(&app, test::TestRequest::post()
-                .uri(&format!("/api/v1/execute/{id}"))
-                .set_json(serde_json::json!({"model":"test-model", "upstream_retry":{"mode":"until_cancelled"}}))
+                .uri("/api/v1/chat")
+                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model", "upstream_retry":{"mode":"until_cancelled"}}}))
                 .to_request()).await;
             let status = response.status();
             let body: serde_json::Value = test::read_body_json(response).await;
@@ -3685,56 +3726,6 @@ mod execution_input_http {
             .messages
             .iter()
             .any(|m| m.role == bamboo_agent_core::Role::User));
-    }
-
-    // Own every session-keyed test tap so a timeout/panic cannot contaminate
-    // another test. The gate itself is removed before any await.
-    struct SelectionProbe(String);
-    impl Drop for SelectionProbe {
-        fn drop(&mut self) {
-            admission_selection_gates()
-                .lock()
-                .unwrap()
-                .retain(|(id, _), _| id != &self.0);
-            input_taps().lock().unwrap().remove(&self.0);
-        }
-    }
-    fn selection_probe(
-        id: &str,
-    ) -> (
-        SelectionProbe,
-        tokio::sync::oneshot::Receiver<bool>,
-        tokio::sync::oneshot::Sender<()>,
-    ) {
-        let (selected_tx, selected_rx) = tokio::sync::oneshot::channel();
-        let (continue_tx, continue_rx) = tokio::sync::oneshot::channel();
-        assert!(admission_selection_gates()
-            .lock()
-            .unwrap()
-            .insert((id.into(), false), (selected_tx, continue_rx))
-            .is_none());
-        assert!(input_taps()
-            .lock()
-            .unwrap()
-            .insert(id.into(), Vec::new())
-            .is_none());
-        (SelectionProbe(id.into()), selected_rx, continue_tx)
-    }
-
-    fn checked_selection_probe(
-        id: &str,
-    ) -> (
-        tokio::sync::oneshot::Receiver<bool>,
-        tokio::sync::oneshot::Sender<()>,
-    ) {
-        let (selected_tx, selected_rx) = tokio::sync::oneshot::channel();
-        let (continue_tx, continue_rx) = tokio::sync::oneshot::channel();
-        assert!(admission_selection_gates()
-            .lock()
-            .unwrap()
-            .insert((id.into(), true), (selected_tx, continue_rx))
-            .is_none());
-        (selected_rx, continue_tx)
     }
 
     async fn shutdown_rejected_race(state: &web::Data<crate::AppState>, ids: &[&str]) {
@@ -4914,8 +4905,8 @@ mod execution_input_http {
             .timeout(std::time::Duration::from_secs(20))
             .build()
             .unwrap()
-            .post(format!("http://{address}/api/v1/execute/{id}"))
-            .json(&serde_json::json!({}))
+            .post(format!("http://{address}/api/v1/chat"))
+            .json(&serde_json::json!({"action":"resume","session_id":id,"execution":{}}))
             .send()
             .await
             .unwrap();
@@ -5071,7 +5062,11 @@ mod execution_input_http {
             }
         );
 
-        let admission = admission.expect("the exact Root still owns the checkpoint");
+        let crate::handlers::agent::chat::HttpExecuteAdmission::Checked(admission) =
+            admission.expect("the exact Root still owns the checkpoint")
+        else {
+            panic!("the exact Root must own the checkpoint");
+        };
         assert!(
             registry_available,
             "the paused checkpoint pins no shared runner guard"

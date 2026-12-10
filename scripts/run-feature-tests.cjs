@@ -420,7 +420,53 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // (packages-0). The feature contexts and additive selections are unchanged.
 // #1066 keeps Skill Store in packages-1, the sticky replay case in packages-3,
 // and the real runner case in default Server Tools packages-4.
-const FEATURE_SOURCE_SHA256 = "0740d659ddc8d0b1c6fbafff62d7ef160db730fe75acf79e9d9903ab39b4ec48";
+// #3617 assigns the local discussion HTTP and Inbox delivery test to default
+// Server server-other. The Domain and Storage wake changes use the existing
+// default packages. The additive features and case selections stay intact.
+// #1569 gives the resolver tests to default Config in packages-4, with the
+// existing Permission owner in packages-0 and encryption integration in agent-tests-1.
+// #1570 exercises legacy key-source failures in default Config packages-4
+// and default Server server-other. Feature contexts stay unchanged.
+// #3628 exercises session prefix-cache measurement in default Engine (packages-3)
+// and persistence in default Infrastructure (packages-4). Additive cases are unchanged.
+// #3637 exercises the native Child round-trip and cold Local Chat recovery in
+// server-other. Journal cases use default Storage (packages-0), whose existing
+// V2 cleanup coverage also protects the Actor lineage. Additive cases are unchanged.
+// Ticket fixtures use the local full-suite runner scratch directory.
+// Agent shard zero owns the default and additive Ticket fixture selections.
+// #3702 updates context pressure in the default Engine and Storage owners.
+// #3594 adds selected-run Chat completion delivery and usage coverage in the
+// existing default Server and Engine owners.
+// #3737 covers Project Dream in default Config/packages-4, Engine/packages-3,
+// and Storage/packages-0.
+// #3755 adds native Tasks interoperability to default MCP (packages-2).
+// Config fixtures take the new field's empty default. Additive cases stay unchanged.
+// #3576 covers Native Root MCP handoff in server-other, checkpoint cancellation
+// and retry in Engine (packages-3), and Inbox admission in Storage (packages-0).
+// #3759 runs compact Child follow-up and replay in the existing default
+// agent actor-dispatch and server-tools owners. Additive cases are unchanged.
+// #3766 exercises discussion text mention parsing, owned Inbox delivery and
+// guest roster permissions in the existing default Server server-other owner.
+// #3768 runs source pressure and watcher recovery in the default Skills
+// packages-1 owner. Its existing test-utils gate and additive cases are unchanged.
+// #3770 waits for mode watcher readiness in the default Skills ledger test.
+// #3775 covers the native lease case in agent-tests-0 and dispatch retry in agent-tests-3.
+// #3797 retains the default Tickets owner and adds slot refill coverage to
+// native_work_acceptance in server-tests-1. Additive case selections stay intact.
+// #3805 covers Native Child usage in default Storage (packages-0), Engine
+// (packages-3), and the local Actor harness (agent-tests-1).
+// #3803 keeps explicit OpenAI wire and Config Share assertions in the default
+// bamboo-llm and bamboo-config library owners, and settings in server-settings.
+// The transport pin is not feature-gated; additive case selections stay unchanged.
+// Provider create receipt regressions run in server-settings.
+// #3814's managed Magpie transport regressions use the default LLM library
+// owner; no feature-dependent cases or shard ownership changes.
+// #3812 retains linked Library admission, watcher and legacy write-authority
+// regressions in default Skills (packages-1), and the registered local endpoint
+// in default server-other. The feature contexts and additive cases do not change.
+// #3804 tests current guidance in the default Engine owner and exact Responses
+// input in actor_recovery's session-permissions group. Additive cases are unchanged.
+const FEATURE_SOURCE_SHA256 = "122de542e16e3778b63758b1cd9851572b1efd716ad936a962969e33487f56bc";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
@@ -445,13 +491,8 @@ const FEATURE_CONTEXTS = [
       "changed_file_stale_plan_and_one_of_two_effects_never_release_unresolved_claims",
       "metadata_failure_replays_frozen_observation_receipt_and_schema_three_remains_quarantined",
       "offline_observation_uncertain_head_keeps_readonly_until_verified_reopen"] }] },
-  { package: "bamboo-server", features: ["test-utils"], targets: [
-    { name: "bamboo_server", kind: "lib", added: [
-      "handlers::settings::bamboo_config::credentials::tests::generic_mutations_reject_env_refs_without_changing_any_layer"] },
-    { name: "env_cache_isolation", kind: "test", added: ["scoped_env_cache_survives_parallel_global_publication_and_restores_nested_state"] }] },
   { package: "bamboo-agent", features: ["ticket-runtime-fixtures"], targets: [
     { name: "ticket_runtime_publication", kind: "test", added: [
-      "fixture::startup_log_rejects_previous_launch_and_foreign_listener",
       "actual_intent_exit_before_or_after_head_never_launches_unpublished_or_unknown_work",
       "actual_admission_exit_retains_exact_prepared_run_without_worker_execution",
       "actual_result_exit_recovers_submission_before_broker_ack_without_reexecution"] },
@@ -464,8 +505,15 @@ const FEATURE_CONTEXTS = [
       "tests::wire_type_supports_schema_generation"] }] },
 ];
 
-const SERVER_FILTERS = ["browser::", "handlers::agent::chat::", "handlers::agent::execute::",
-  "handlers::settings::", "app_state::", "handlers::"];
+const SERVER_FILTERS = [
+  ["browser::"],
+  ["handlers::agent::chat::"],
+  ["handlers::agent::execute::"],
+  ["handlers::settings::", "tools::sub_agent_tests::"],
+  ["app_state::"],
+  ["handlers::"],
+  [],
+];
 const SERVER_LIB_SHARDS = ["server-browser", "server-chat", "server-execute", "server-settings",
   "server-app-state", "server-handlers", "server-other"];
 const FEATURE_SHARDS = ["agent-core", "agent-tests-0", "agent-tests-1", "agent-tests-2", "agent-tests-3",
@@ -475,17 +523,17 @@ const AGENT_INTEGRATION_OVERRIDES = new Map([
   // The additive Ticket owner needs both default catalogs in the same job.
   ["ticket_runtime_publication", 0],
   ["ticket_runtime_files", 0],
-  // Spread the slowest default Actor and Broker harnesses across the existing jobs.
-  ["ordinary_root_actor_writer", 1],
-  ["ordinary_root_inbox_lifecycle", 1],
-  ["compact_subagent_facade", 2],
-  ["remote_broker_activation", 2],
-  ["local_zero_tool_actor", 3],
-  ["native_tool_ceiling", 3],
+  ["ticket_runtime", 3],
+  ["actor_recovery", 1],
+  // Run the long Actor harnesses in parallel with native Shell verification.
+  ["local_actor", 1],
+  ["actor_dispatch", 2],
 ]);
 function packageShard(name) {
   if (name === "bamboo-agent") return "agent";
   if (name === "bamboo-server") return "server";
+  // Keep the MCP build and its tests off the larger Storage and Tickets shard.
+  if (name === "bamboo-mcp") return "packages-2";
   return "packages-" + createHash("sha256").update(name).digest().readUInt32BE(0) % 5;
 }
 function defaultFeatures(owner) {
@@ -520,9 +568,8 @@ function defaultShardArguments(owner, shard) {
   }
   const index = SERVER_LIB_SHARDS.indexOf(shard);
   if (index >= 0) {
-    args.push("--lib");
-    if (index < SERVER_FILTERS.length) args.push(SERVER_FILTERS[index]);
-    args.push("--", ...SERVER_FILTERS.slice(0, index).flatMap((filter) => ["--skip", filter]));
+    args.push("--lib", "--", ...SERVER_FILTERS[index],
+      ...SERVER_FILTERS.slice(0, index).flat().flatMap((filter) => ["--skip", filter]));
   }
   return args;
 }
@@ -535,7 +582,7 @@ function selectShard(packages, featureContexts, shard) {
   const names = new Set(selected.map((owner) => owner.name));
   return { packages: selected, featureContexts: featureContexts.filter((context) => names.has(context.package) &&
     (context.package !== "bamboo-agent" || shard === "agent-tests-0") &&
-    (context.package !== "bamboo-server" || shard === "server-other")) };
+    (context.package !== "bamboo-server" || shard === "server-browser")) };
 }
 
 function selectedPackages(metadata) {
@@ -789,12 +836,14 @@ function runFeatureTests({ root = process.cwd(), environment = process.env, exec
     checkpoint("cargo", label, ["cargo", ...args]);
     const logPath = path.join(directory, label + ".log"), fd = fs.openSync(logPath, "wx");
     let result;
+    const startedAt = performance.now();
     try { result = execute("cargo", args, { cwd: root, env, stdio: ["ignore", fd, "inherit"] }); }
     finally { fs.closeSync(fd); }
+    const durationMs = Math.round(performance.now() - startedAt);
     assert.ok(fs.statSync(logPath).size <= 64 * 1024 * 1024, "Cargo evidence exceeds its bound");
     const log = fs.readFileSync(logPath, "utf8"), units = artifacts(log);
     if (echoLog) process.stdout.write(log.split("\n").filter((line) => !line.startsWith("{")).join("\n"));
-    const receipt = { label, command: ["cargo", ...args], targetDirectory: env.CARGO_TARGET_DIR,
+    const receipt = { label, command: ["cargo", ...args], targetDirectory: env.CARGO_TARGET_DIR, durationMs,
       status: result.error ? 1 : result.status ?? 1, artifacts: units.map(evidence) };
     contexts.push(receipt);
     checkpoint("cargo-finished", label, receipt.command);

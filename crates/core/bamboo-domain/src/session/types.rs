@@ -74,6 +74,18 @@ impl MessagePhase {
     }
 }
 
+/// Timing and token use recorded when the final reply completes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FinalReplyTurnStats {
+    pub completed_at: DateTime<Utc>,
+    pub total_tokens: u64,
+}
+
+impl FinalReplyTurnStats {
+    pub const METADATA_KEY: &'static str = "turn_stats";
+}
+
 /// Message content in a conversation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -170,6 +182,20 @@ fn is_zero_usize(value: &usize) -> bool {
 }
 
 impl Message {
+    /// Validates the one metadata entry accepted on a Worker final reply.
+    pub fn has_only_final_reply_turn_stats(&self) -> bool {
+        self.role == Role::Assistant
+            && self.phase == Some(MessagePhase::FinalAnswer)
+            && self.tool_calls.is_none()
+            && self
+                .metadata
+                .as_ref()
+                .and_then(serde_json::Value::as_object)
+                .filter(|fields| fields.len() == 1)
+                .and_then(|fields| fields.get(FinalReplyTurnStats::METADATA_KEY))
+                .is_some_and(|stats| FinalReplyTurnStats::deserialize(stats).is_ok())
+    }
+
     pub fn user(content: impl Into<String>) -> Self {
         Self {
             id: Uuid::new_v4().to_string(),
@@ -870,6 +896,10 @@ pub struct Session {
     /// that takes priority. (#180, #763)
     #[serde(skip)]
     pub resolved_token_budget: Option<(String, TokenBudget)>,
+    /// Project Dream orientation read for the current round. Jiandu owns the
+    /// snapshot; the Session transcript and durable state never store its body.
+    #[serde(skip)]
+    pub project_dream_context: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token_usage: Option<TokenBudgetUsage>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -975,6 +1005,7 @@ impl Session {
             metadata: self.metadata.clone(),
             token_budget: self.token_budget.clone(),
             resolved_token_budget: self.resolved_token_budget.clone(),
+            project_dream_context: self.project_dream_context.clone(),
             token_usage: self.token_usage.clone(),
             conversation_summary: self.conversation_summary.clone(),
             prompt_snapshot: self.prompt_snapshot.clone(),
@@ -1075,6 +1106,7 @@ impl Session {
             metadata: std::collections::HashMap::new(),
             token_budget: None,
             resolved_token_budget: None,
+            project_dream_context: None,
             token_usage: None,
             conversation_summary: None,
             prompt_snapshot: None,
@@ -1174,6 +1206,7 @@ impl Session {
             metadata: std::collections::HashMap::new(),
             token_budget: None,
             resolved_token_budget: None,
+            project_dream_context: None,
             token_usage: None,
             conversation_summary: None,
             prompt_snapshot: None,
@@ -1766,6 +1799,7 @@ mod tests {
             budget_limit: 800,
             truncation_occurred: false,
             segments_removed: 0,
+            context_pressure: None,
             prompt_cached_tool_outputs: 0,
             prompt_cached_tool_tokens_saved: 0,
             thinking_tokens: 0,

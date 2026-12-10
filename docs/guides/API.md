@@ -50,6 +50,27 @@ This endpoint is independent of `ticket_mutation` and `ticket_dispatch`: it
 does not change either flag or attach/import a Ticket scope. Session-list GETs
 remain read-only and include the real empty Supervisor after it is opened.
 
+### Ledger change notifications
+
+Subscribe to one Ledger scope through the authenticated account SSE stream.
+
+```http
+GET /api/v1/stream?ledger_scope=global
+GET /api/v1/stream?ledger_scope=project&ledger_project_key=project-a
+```
+
+For a Project subscription, use the same project key as the Ledger record
+read. Bamboo applies the selected scope to both live changes and replay.
+
+A committed creation, update, or cancellation produces a
+`ledger_record_changed` account event. Its `change` contains `record_id`,
+`scope`, `project_key` for Project records, `kind` (`created`, `updated`,
+or `cancelled`), and `revision`. The revision equals the committed record's
+`updated_at`. Use the record endpoint to retrieve its current contents.
+
+Resume the same subscription with `Last-Event-ID` or `since`. Fetch the
+current Ledger records when changing scope or receiving a `feed_reset`.
+
 ### Responses Tool Limit
 
 Ordinary forwarding through `POST /openai/v1/responses` accepts at most
@@ -70,6 +91,17 @@ This bound limits tool conversion work and output reservation after parsing.
 Initial JSON deserialization still relies on the shared **25 MiB** request-body
 limit; the count guard does not bound total request memory.
 
+### Working directory picker
+
+When `GET /sessions` advertises `workspace_folder_picker`, pass
+`"scope": "workspace"` to `POST /workspace/browse-folder` and
+`POST /workspace/validate` to choose an existing directory on the Bamboo Host.
+A browse without a path starts at the configured confinement root when
+confinement is enabled, or at the Host's home directory. The response includes
+the full current path, navigable breadcrumbs, and an optional parent. Scoped
+browsing and validation enforce the same configured root. Validation returns
+the canonical selected path, and directory selection makes no workspace writes.
+
 ### User Worktree Management
 
 All routes below use the existing `/api/v1` access gate. Git is the only
@@ -79,6 +111,7 @@ worktree registry; Core configuration stores directory preferences only.
 | --- | --- |
 | `GET /worktrees/preferences` | Read `default_root` and `project_roots` |
 | `PUT /worktrees/preferences` | Set or clear one directory scope |
+| `POST /worktrees/validate-root` | Check a chosen directory before using it |
 | `GET /projects/{project_id}/worktrees` | Discover repositories within Project source directories and native Git worktrees |
 | `POST /projects/{project_id}/worktrees` | Create a new branch and user worktree |
 
@@ -90,6 +123,12 @@ or Git metadata directory. Broken `.git` markers and unexpected Git discovery
 errors are rejected; they are never treated as proof of an outside directory.
 The existing configuration transaction persists the change before publication;
 other Project overrides and unrelated configuration remain intact.
+
+Send `{"root":"/Volumes/External/worktrees"}` to validate a directory. The response
+contains its canonical `path`. Validation reads the path and does not save a
+preference or create anything. Save and create check the destination again.
+The Project inventory reports the effective `default_root` alongside
+`default_root_source` (`project`, `global`, or `null`).
 
 Creation accepts:
 
@@ -186,7 +225,12 @@ No delete/prune/force operation or runtime-child GC is invoked by these endpoint
 POST /api/v1/chat
 ```
 
-Create a new chat session or add a message to an existing session.
+Submit a message to a new or existing session and start or join its run.
+
+Clients upgrading from `POST /api/v1/execute/{session_id}` or
+`POST /api/v1/sessions/{session_id}/execute` send the turn options in Chat's
+`execution` object. Both former POST routes have been removed. Upgrade the
+server and callers together.
 
 Supply an optional `Idempotency-Key` header when a client may retry after an
 ambiguous timeout. For 10 minutes, an equivalent retry returns the first
@@ -203,7 +247,8 @@ bounded; omitting the header preserves the normal behavior.
   "model": "claude-sonnet-4-6",
   "system_prompt": "You are a helpful assistant",
   "enhance_prompt": "Additional instructions",
-  "workspace_path": "/path/to/workspace"
+  "workspace_path": "/path/to/workspace",
+  "execution": {"skill_mode": "code", "no_human_approver": false}
 }
 ```
 
@@ -268,7 +313,7 @@ same `message_id` and a still-current expectation returns the existing receipt.
 An Inbox retry by `message_id` with a stale expectation returns the same `409`.
 The execution owner checks the expectation again before writing the queued
 input to the transcript. If the selection is stale, the owner discards that
-input and continues with any eligible siblings. Execute returns
+input and continues with any eligible siblings. Chat returns
 `409 root_chat_mode_conflict` with the discarded `message_id` and `ingress_seq`
 when the selected input is stale or the batch has no usable input. The discarded
 input adds no transcript message and reaches no provider request. Recompose
@@ -279,28 +324,162 @@ the turn, including interruptions and durable waits. A mode operation that
 would change that mode returns `409 root_chat_mode_pinned` with the input's
 `message_id`. The execution owner's terminal checkpoint releases the pin
 after confirmed Inbox admission and with no remaining wait. If startup fails
-after admission, retry Execute for that turn in its pinned mode.
+after admission, resume the existing session in its pinned mode.
 
-**Response:** `201 Created`
+A successful submission returns the session and stream URL. Actor execution
+reports `started`, `already_running`, `queued` or `completed`. Local JSONL
+execution reports `local_started`. A startup failure after admission returns
+`start_failed` with `start_error.message` and the original input receipt.
 
 ```json
 {
   "session_id": "uuid-string",
-  "stream_url": "/api/v1/events/session-id",
-  "status": "streaming"
+  "stream_url": "/api/v1/events/uuid-string",
+  "status": "started",
+  "run_id": "run-uuid",
+  "message_id": "message-uuid",
+  "ingress_seq": 1
 }
 ```
 
-For accepted native chat input, `message_id` and `ingress_seq` identify the
-admitted message and its inbox order. The serialized inbox envelope requires
-semantic content and has a 256 KiB limit. Attachments retain their original
-content. Once the consumer checkpoints and acknowledges the input, the server
-shows the message in history and emits `MessageAppended`. An active run may
-consume the input before the client calls `execute`.
+HTTP 200 with `status: "queued"` acknowledges a new input whose activation
+is owned in the background. It includes the stable `message_id` and can omit
+`run_id`. Follow this input with read-only
+`GET /api/v1/sessions/{id}/history?since_message_id={message_id}&require_cursor=true`.
+While the cursor is missing, this request returns HTTP 200 with
+`cursor_found: false`, `is_delta: false`, an empty `messages` array,
+`truncated: false` and `total_message_count: 0`. Once the cursor is visible,
+the existing delta response applies. A history reader that omits
+`require_cursor` keeps the full-snapshot fallback for an unknown cursor. Wait for a
+non-truncated delta from the same session with `is_delta: true`. Read assistant
+text following that cursor up to the next user message, including an image-only
+user message as a boundary. Tool-call progress can precede the reply. Use a
+deadline or cancellation for the wait. An `accepted` replay with a message ID can
+be observed with the same cursor. An `accepted` control response without an input
+ID acknowledges that control. Session-wide terminal events may belong
+to earlier work. A queued input is already admitted and requires no further
+POST. An explicit resume of an idle session can still return `completed`.
 
-For an idle session, connect to the returned SSE URL, then call
-`POST /api/v1/execute/{session_id}`. The [HTTP quickstart](./GETTING_STARTED.md#b-http-server--curl)
-shows the order.
+For native input, `message_id` and `ingress_seq` identify the admitted message
+and its inbox order. The serialized inbox envelope requires semantic content
+and has a 256 KiB limit. Attachments retain their original content. Once the
+consumer checkpoints and acknowledges the input, it becomes visible in history.
+Subscribe to `stream_url` after submission. A fast reply that completed before
+subscription can be read from session history. [HTTP quickstart](./GETTING_STARTED.md#b-http-server--curl)
+
+#### Read Output for a Selected Root Run
+
+`GET /api/v1/sessions/{session_id}/runs/{run_id}/output` returns a replacement
+snapshot of the visible assistant output for the selected run. Send its
+original `Bamboo-Session-Created-At` header. On reconnect, use the latest
+`output.version` as `?min_version=N`. The response preserves that version or
+advances it. If an available snapshot is older than the requested version,
+the endpoint returns HTTP 409.
+
+The Host keeps up to 64 KiB of visible text from the start of the run, with a
+limit of 64 messages. `output_truncated` reports omissions. Up to 64 run
+checkpoints can be read after runner eviction or Host restart, for five minutes
+after the latest checkpoint or until capacity eviction. Unavailable or expired
+checkpoints return HTTP 410 without the original runner. A read from the
+original runner can establish a new checkpoint after expiry. A changed Root
+lifetime or conversation generation returns HTTP 409. On a restored partial
+snapshot, `runner_status` is `"unknown"`. `output.terminal` and
+`output.history_committed` report the
+termination and history evidence captured by the original run.
+
+#### OpenAI Chat Completion for a Selected Root Run
+
+Send `POST /openai/v1/chat/completions` with `Bamboo-Activation: completion`,
+`Bamboo-Session-Id`, `Bamboo-Input-Id`, `Bamboo-Ingress-Seq`,
+`Bamboo-Session-Created-At`, and an `Idempotency-Key` for the selected input.
+Use `{"model":"bamboo-agent","messages":[]}` to receive a
+`chat.completion` after the selected run finishes. The response uses the
+`bamboo-agent` virtual model and identifies its exact run in `Bamboo-Run-Id`.
+
+Set `stream: true` to read `chat.completion.chunk` events while the run produces
+visible text. Successful streams finish with a `stop` choice and `[DONE]`.
+`stream_options: {"include_usage":true}` requests the usage trailer. Usage
+totals are available when the provider reported both token counts for every
+observed call in the run. A failed, cancelled, or suspended run yields an
+error, and a stream that has already sent revised text ends with an error.
+While Native retains the activation receipt, repeat the same operation key
+and input receipt to read that run. Replaying a completed run through this
+route requires its complete text, whether it comes from the live runner or
+from the checkpoint.
+
+
+#### OpenAI Responses for a Selected Root Run
+
+Send `POST /openai/v1/responses` with `Bamboo-Activation: completion` and the
+same five receipt and idempotency headers as the selected Chat Completion
+endpoint. Send `{"model":"bamboo-agent","input":[]}`. The accepted Native
+input supplies the prompt. `Bamboo-Run-Id` identifies the run, and the
+Responses object uses the same run ID with a `resp_` prefix.
+
+Set `stream: true` for named Responses SSE events. A successful stream emits
+the response and assistant text lifecycle, ending in `response.completed`.
+A provider failure emits `response.failed`. Cancellation, suspension, or
+unavailable output ends the stream with an `error` event carrying a Bamboo
+code. The JSON entry returns the corresponding HTTP error.
+
+The JSON result and `response.completed` carry standard `usage` when the
+provider reported input, output, cache reads, cache writes, and reasoning
+counts for every call. When the run has measured totals and the breakdown is
+incomplete, the response preserves known measurements as strings in
+`metadata`, using keys such as `bamboo_total_tokens` and
+`bamboo_reasoning_tokens`. Repeat the original receipt and idempotency key
+to read the same completed run. If its exact output expires, the Responses
+completion request returns HTTP 410.
+
+Set the OpenAI SDK's base URL to the Host's `/openai/v1` prefix. Use
+`responses.create` for JSON or `responses.stream` for SSE, and pass the
+Bamboo selectors as extra request headers.
+
+
+#### Anthropic Messages for a Selected Root Run
+
+Send `POST /anthropic/v1/messages` with `Bamboo-Activation: completion` and
+the same five receipt and idempotency headers as the selected Chat Completion
+endpoint. Use `{"model":"bamboo-agent","messages":[],"max_tokens":1024}`.
+`max_tokens` is a positive integer in the Messages request shape. The Root
+run uses its server-owned budget and tool configuration. `Bamboo-Run-Id`
+identifies the run.
+
+Set `stream: true` for named Messages SSE events. `message_start` begins the
+response, followed by text block events for visible assistant text. An
+`end_turn` delta and `message_stop` mark success. Bamboo executes the Root's
+tools inside the Host. The Messages response contains the Root's visible text
+blocks, and a run waiting for user approval yields an error. Cancellation or a
+runtime failure also ends the response with an error.
+
+The JSON result and final SSE delta carry cumulative input and output token
+counts when the provider reported both counts for every observed call.
+`message_start` starts with null counts, and a result with unavailable usage
+keeps them null. Replay uses the original receipt and idempotency key while
+the exact run's complete output remains available.
+
+
+#### Gemini Content for a Selected Root Run
+
+Send `POST /gemini/v1beta/models/bamboo-agent:generateContent` with
+`Bamboo-Activation: completion` and the same five receipt and idempotency
+headers as the selected Chat Completion endpoint. Send `{"contents":[]}`,
+or use `{"contents":[{"role":"user","parts":[]}]}` with an SDK that
+requires a content object. The admitted Root input supplies the prompt.
+The `Bamboo-Run-Id` header and `responseId` identify the run.
+
+Use `POST /gemini/v1beta/models/bamboo-agent:streamGenerateContent?alt=sse`
+with the same selectors for live text deltas. The final successful candidate
+has `finishReason: "STOP"`. A failed, cancelled, or suspended run ends with
+a Gemini error frame. In JSON mode the error is the HTTP response body.
+
+`usageMetadata.totalTokenCount` reports the measured total across the Root's
+provider calls. The run retains normalized input and output counts, so Gemini's
+separate prompt, tool-prompt, candidate, and thinking counts are unavailable.
+The JSON result and successful terminal SSE frame omit usage when the total is
+unknown. Replay uses the original receipt and idempotency key while the exact
+run's complete output remains available.
+
 
 ---
 
@@ -392,43 +571,23 @@ no operation ID, so its terminal result cannot be proven here.
 
 ### Agent Execution
 
-#### Execute Agent
+#### Resume an Existing Session
+
+Use the same Chat endpoint to start pending work in an existing session without
+creating another message. Both message submissions and explicit resumes take
+an optional `execution` object and an optional `Idempotency-Key` header. An
+equivalent retry within the process's replay window returns the original result.
 
 ```http
-POST /api/v1/execute/{session_id}
+POST /api/v1/chat
+Content-Type: application/json
+
+{"action":"resume","session_id":"session-id","execution":{"model":"claude-sonnet-4-6"}}
 ```
 
-Start the agent execution loop for a session.
+The resume response contains `session_id`, `status`, `events_url`, and the
+`run_id` when one is assigned. An already settled session can return `completed`.
 
-`Idempotency-Key` has the same optional 10-minute replay contract as chat. An
-equivalent retry returns the original status, body, and `run_id` without
-starting another run. The canonical nested route
-`POST /api/v1/sessions/{session_id}/execute` shares the same receipt.
-
-**Path Parameters:**
-
-- `session_id` - Session identifier from `/api/v1/chat`
-
-**Request Body:**
-
-```json
-{
-  "model": "claude-sonnet-4-6"
-}
-```
-
-**Response:** `202 Accepted`
-
-```json
-{
-  "session_id": "session-id",
-  "status": "started",
-  "events_url": "/api/v1/events/session-id"
-}
-```
-
-The `model` field is an optional compatibility fallback. Send an empty JSON
-object to use the session's model or the server's configured default.
 
 ---
 
@@ -474,7 +633,7 @@ eventSource.onmessage = (event) => {
   const data = JSON.parse(event.data);
   console.log('Event:', data);
 
-  if (data.type === 'Complete' || data.type === 'Error') {
+  if (data.type === 'complete' || data.type === 'error') {
     eventSource.close();
   }
 };
@@ -485,6 +644,54 @@ eventSource.onmessage = (event) => {
 ---
 
 ### Session Management
+
+#### List Sessions by Project or Category
+
+Servers that advertise `sessions.project_category_list.v1` in bootstrap and
+the list's `features` accept these optional filters on `GET /api/v1/sessions`.
+
+- `project_id` selects Sessions with that recorded Project ID. It combines
+  with `kind` and `root_session_id`.
+- `category` selects Roots with the exact name after trimming. Names preserve
+  case and can contain literal values such as `*` and `__new__`.
+- `uncategorized=true` selects Roots with no assigned category.
+
+Category filters require `project_id`. Passing both `category` and
+`uncategorized=true`, or an invalid category name, returns HTTP 400.
+The server computes `total`, `offset` and `next_offset` over the matching list
+in its existing newest-first order.
+
+#### Search Session Content
+
+Hosts that advertise `sessions.content_search.v1` in `GET /api/v1/bootstrap`
+support message search under the usual Host access policy.
+
+```http
+POST /api/v1/sessions/content/search
+Content-Type: application/json
+
+{"query":"release checklist","project_id":"project-id","limit":20}
+```
+
+`query` must contain 1–256 characters after trimming. `limit` defaults to 20
+and accepts 1–50. The optional `project_id` and `session_id` filters intersect.
+Project searches include sessions with that Project ID. Ordinary local text
+chats are included in an unscoped search or by their exact Session ID. An exact
+Session outside the requested scope or absent from the Host returns HTTP 404.
+
+The response contains `limit` and a `matches` array. Each result has
+`session_id`, `root_session_id`, `parent_session_id`, `session_kind`,
+`session_title`, `project_id`, `message_id`, `role`, `created_at`, and
+`content_preview`. Use the Session and message IDs to open the hit in normal
+history. The Host selects indexed matches from each storage backend and returns
+the combined results in descending message timestamp order. An empty result is
+returned as `"matches":[]`.
+
+Only indexed, committed user and assistant messages from visible Sessions can
+match. Actor search uses the existing recent-Session index window and checks
+candidate messages in their current transcripts before returning excerpts. Index
+maintenance is asynchronous, so recent additions can take time to appear. Very
+short literal searches may cover only the latest indexed messages in scope.
 
 #### Manual Session Categories
 
@@ -946,32 +1153,23 @@ curl -X POST http://localhost:9562/api/v1/chat \
   }'
 ```
 
-Response includes `session_id` and `stream_url`.
+The turn starts immediately. The response includes `session_id`, `stream_url`
+and the assigned `run_id` when available.
 
-### 2. Start Agent Execution
-
-```bash
-curl -X POST http://localhost:9562/api/v1/execute/{session_id} \
-  -H "Content-Type: application/json" \
-  -d '{"model": "claude-sonnet-4-6"}'
-```
-
-Response includes `events_url`.
-
-### 3. Subscribe to Events
+### 2. Subscribe to Events
 
 ```javascript
 const eventSource = new EventSource('/api/v1/events/{session_id}');
 eventSource.onmessage = (event) => {
   const data = JSON.parse(event.data);
   console.log(data);
-  if (data.type === 'Complete' || data.type === 'Error') {
+  if (data.type === 'complete' || data.type === 'error') {
     eventSource.close();
   }
 };
 ```
 
-### 4. Handle Interactive Questions (Optional)
+### 3. Handle Interactive Questions (Optional)
 
 If the agent asks a question:
 
@@ -985,7 +1183,7 @@ curl -X POST http://localhost:9562/api/v1/sessions/{session_id}/respond \
   -d '{"response": "Use async/await"}'
 ```
 
-### 5. Stop or Delete (Optional)
+### 4. Stop or Delete (Optional)
 
 ```bash
 # Stop execution
@@ -1108,6 +1306,21 @@ only send the fields you want to change. Two rules:
 See `bamboo_config::patch::deep_merge_json`'s doc comment for the full
 semantics table and the precedence rules against masked-placeholder
 resolution.
+
+### Recover a provider create
+
+`GET /v1/bamboo/settings/provider-instances` advertises `provider_create_operation_v1: true`
+when the Host supports durable provider create operations. An owner can supply a UUID in
+`operation_id` when posting to the same endpoint. The initial create returns `201`.
+Replaying the same payload with that UUID returns `200` and the same provider ID. A different payload
+under the same UUID returns `409`. If the provider has since been deleted, the replay returns
+`410`.
+
+An owner can check a lost response with
+`GET /v1/bamboo/settings/provider-instances/operations/{operation_id}`. A committed operation
+returns `{"instance_id":"…","present":true}`. A value of `present: false` indicates the provider
+was removed. A `null` result means the Host has no committed receipt at the time of
+the read. Retry the original payload with the same operation ID if the write is still needed.
 
 ### Work review in Config Share
 

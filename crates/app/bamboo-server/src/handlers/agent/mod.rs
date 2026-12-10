@@ -4,6 +4,7 @@
 //! chat, execution, event streaming, session management, and MCP.
 
 pub mod actor_snapshot;
+pub(crate) mod background_command;
 pub mod bootstrap;
 pub mod browser;
 pub mod chat;
@@ -19,6 +20,7 @@ pub mod health;
 pub mod history;
 pub mod ledger;
 pub(crate) mod llm_diagnostics;
+pub(crate) mod local_chat;
 pub mod mcp;
 pub mod messages;
 pub mod metrics;

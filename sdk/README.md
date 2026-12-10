@@ -9,25 +9,35 @@ explicit URL ending in `/api/v1` or a reverse-proxy prefix.
 | Operation | HTTP route beneath `/api/v1` |
 | --- | --- |
 | Discover server and access capabilities | `GET /bootstrap` |
-| Send a message to a new or existing session | `POST /chat` |
-| Start execution for a session | `POST /sessions/{id}/execute` |
+| Send a message and start or join its turn | `POST /chat` |
+| Resume pending work without adding a message | `POST /chat` with `action: "resume"` |
 | Find the currently active run IDs | `GET /runs/active` |
 | Read session metadata | `GET /sessions/{id}` |
 | Read conversation history | `GET /sessions/{id}/history` |
 | Subscribe to session events | `GET /sessions/{id}/events` |
 | Stop a particular run | `POST /sessions/{id}/stop` |
 
-`chat` returns `session_id`. Pass that ID as `session_id` in a later chat
-request to continue the conversation. Open the SSE connection before calling
-`execute` when starting a new session. Bamboo may activate an existing
-session when it accepts a follow-up. The stream can join an already running
-session and the history contains replies completed before subscription.
-Both mutations accept an optional
-idempotency key for caller-controlled retries within Bamboo's server-side
-replay window. A replay needs the same key and request, on the same server
-process. In an execute response, `status: "completed"` with no
-`run_id` indicates that this request had no new work to start. Read events
-and history to observe the reply.
+`chat` admits the input and starts or joins its run. Its response includes the
+`session_id`, `stream_url`, status, and a `run_id` when assigned. To continue the
+conversation, send the next message with the same `session_id`. Pass per-turn
+settings such as `skill_mode` or `no_human_approver` in `execution`. An optional
+idempotency key allows a caller to repeat the same submission after a timeout
+within the server process's replay window. A `start_failed` receipt identifies
+the accepted input and includes the startup error. Call `resume` on the existing
+session to retry pending work without appending the message. A settled session
+can return `completed` without a run ID.
+
+A `queued` receipt and an `accepted` input replay carry the admitted `message_id`. Its worker may take
+ownership before a run ID is available. Poll `replyTo` (Python `reply_to`, Go
+`ReplyTo`) with the session and message IDs until it returns text or your
+deadline expires. This read requests `require_cursor=true`, so a missing input returns an empty
+result without transferring older messages. Once the cursor exists, it checks for a visible
+assistant reply, and stops at the next user. A session-wide completion can
+describe an older input. Resubmitting the message would start another mutation.
+
+For a started turn, subscribe to events as soon as Chat returns. A fast response can finish before
+the subscription opens. Fetch the session history after the stream ends for
+the complete reply.
 
 Each event carries its Bamboo `type` and JSON fields. The clients consume
 `[KEEPALIVE]` and finish at `[DONE]`. A closed connection without `[DONE]`
@@ -38,8 +48,8 @@ caller can read session detail until `is_running` is false and
 the next turn. Use a deadline on that wait. The stream can also deliver
 `error`, `cancelled`, and events for interactive prompts.
 
-Use the `run_id` returned by execute or the active-runs snapshot when stopping a run. The client checks
-for `http.native_receipt_run.v1` and the stop receipt confirms the same run.
+Use the `run_id` returned by Chat or the active-runs snapshot when stopping a run. The client checks
+for `http.single_chat_turn.v1` and the stop receipt confirms the same run.
 `bootstrap` reports server access capabilities. For servers that require
 device authentication, pass the paired device token and device ID together
 when constructing the client. HTTP errors expose the status and response
@@ -54,15 +64,23 @@ python -m pip install ./sdk/python
 ```
 
 ```python
+from time import monotonic, sleep
 from bamboo_sdk import BambooClient
 
 client = BambooClient()
 chat = client.chat({"message": "Say hello in one sentence."})
-with client.events(chat["session_id"]) as events:
-    run = client.execute(chat["session_id"])
-    for event in events:
-        if event["type"] == "token":
-            print(event.get("content", ""), end="", flush=True)
+if chat["status"] in ("queued", "accepted") and chat.get("message_id"):
+    deadline = monotonic() + 60
+    while (reply := client.reply_to(chat["session_id"], chat["message_id"])) is None:
+        if monotonic() >= deadline:
+            raise TimeoutError("Waiting for the queued reply")
+        sleep(1)
+    print(reply)
+else:
+    with client.events(chat["session_id"]) as events:
+        for event in events:
+            if event["type"] == "token":
+                print(event.get("content", ""), end="", flush=True)
 ```
 
 ## JavaScript and TypeScript
@@ -88,14 +106,21 @@ import { BambooClient } from "@bigduu/bamboo-sdk";
 const client = new BambooClient();
 const options = { signal: AbortSignal.timeout(60_000) };
 const chat = await client.chat({ message: "Say hello in one sentence." }, options);
-const events = await client.events(chat.session_id, options);
-try {
-  const run = await client.execute(chat.session_id, {}, options);
-  for await (const event of events) {
-    if (event.type === "token") console.log(event.content);
+if ((chat.status === "queued" || chat.status === "accepted") && chat.message_id) {
+  let reply;
+  while ((reply = await client.replyTo(chat.session_id, chat.message_id, options)) === undefined) {
+    await new Promise(resolve => setTimeout(resolve, 1000));
   }
-} finally {
-  await events.close();
+  console.log(reply);
+} else {
+  const events = await client.events(chat.session_id, options);
+  try {
+    for await (const event of events) {
+      if (event.type === "token") console.log(event.content);
+    }
+  } finally {
+    await events.close();
+  }
 }
 ```
 
@@ -111,7 +136,7 @@ go mod edit -replace=github.com/bigduu/Bamboo-agent/sdk/go=/path/to/Bamboo-agent
 
 Import the module as `bamboo` and construct the client with
 `bamboo.NewClient(serverURL, bamboo.Options{})`. The client methods take a
-`context.Context`. Call `Events` before `Execute`, close the stream when
+`context.Context`. For `ChatQueued`, poll `ReplyTo(ctx, chat.SessionID, chat.MessageID)` until it returns text or the context expires. For a started turn, call `Events`, close the stream when
 finished, and read `Next()` until `io.EOF`. [Runnable Go example](./go/client_test.go)
 
 ## Java
@@ -124,14 +149,14 @@ mvn -f sdk/java/pom.xml install
 
 Add `io.github.bigduu:bamboo-agent-sdk:0.0.0` to your Maven dependencies.
 Construct `io.github.bigduu.bamboo.BambooClient` with a `URI`. Its responses
-are Jackson JSON objects. Open `events(id)` in a try-with-resources block and
+are Jackson JSON objects. For `BambooClient.CHAT_QUEUED`, poll `replyTo(sessionId, messageId)` until a reply is available or your deadline expires. For a started turn, open `events(id)` in a try-with-resources block and
 call `next()` until it returns `null`. [Runnable Java example](./tests/Smoke.java)
 
 ## Verification
 
 Run the same lifecycle checks in each runtime against an isolated copy
 of Bamboo with a loopback fixture model. The checks cover a new session,
-a follow-up in the same session, Unicode SSE, chat and execute replays,
+a follow-up in the same session, Unicode SSE, idempotent Chat replay, fast completion before subscribe, resumption,
 history, and rejection of a stale run ID before successful cancellation.
 
 ```sh

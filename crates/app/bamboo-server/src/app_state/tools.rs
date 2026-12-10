@@ -58,6 +58,7 @@ pub(super) fn build_base_tools(
     diagnostics: Arc<crate::tools::diagnostics::DiagnosticsSource>,
     workspace_scope_guard: Arc<dyn bamboo_server_tools::project_tools::WorkspaceScopeGuard>,
     workspace_handoff_hook: Arc<dyn bamboo_server_tools::project_tools::WorkspaceHandoffHook>,
+    discussions: crate::discussions::Discussions,
 ) -> (
     Arc<dyn ToolExecutor>,
     Arc<dyn bamboo_engine::external_agents::runtime::NativeToolCeilingSource>,
@@ -101,6 +102,7 @@ pub(super) fn build_base_tools(
     );
     let with_workspace: Arc<dyn ToolExecutor> =
         Arc::new(crate::tools::OverlayToolExecutor::new(base, workspace_tool));
+    let ledger_store = account_sink.ledger_store(app_data_dir.clone());
     let project_tool = Arc::new(
         crate::tools::ProjectTool::new_with_workspace_resolver(
             session_repo.clone(),
@@ -157,7 +159,7 @@ pub(super) fn build_base_tools(
     // record that woke them. The schedule bridge is late-bound: the scheduler
     // is built after the tool chain, and the builder binds it once it's up.
     let ledger_tool = Arc::new(
-        crate::tools::LedgerTool::new(session_repo.clone(), app_data_dir.clone())
+        crate::tools::LedgerTool::with_store(session_repo.clone(), ledger_store)
             .with_schedule_bridge(ledger_schedule_bridge)
             .with_project_store(project_store.clone()),
     );
@@ -228,6 +230,10 @@ pub(super) fn build_base_tools(
             coordination: Some(coordination_tool),
         },
     );
+    let base: Arc<dyn ToolExecutor> = Arc::new(crate::tools::OverlayToolExecutor::new(
+        base,
+        Arc::new(crate::discussions::DiscussionTool(discussions)),
+    ));
     let ceiling = Arc::new(HostNativeToolCeiling {
         builtin: builtin_executor.clone(),
         base: base.clone(),

@@ -289,6 +289,8 @@ async fn fixture() {
         activation_run_id: Some("auth-native-run".into()),
         execution_epoch: 7,
         forwarded_idle_drafts: false,
+        session_peer_discovery: false,
+        session_peer_send: false,
         initial_session_messages: vec![],
         secrets: Default::default(),
     };

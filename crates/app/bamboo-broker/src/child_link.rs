@@ -332,6 +332,8 @@ impl BrokerChildLink {
                         activation_run_id: spec.activation_run_id.clone(),
                         execution_epoch: spec.execution_epoch,
                         forwarded_idle_drafts: false,
+                        session_peer_discovery: false,
+                        session_peer_send: false,
                         initial_session_messages: Vec::new(),
                         secrets: Default::default(),
                     });
@@ -411,6 +413,33 @@ impl BrokerChildLink {
                 let m = self.msg(
                     InboxKind::OwnedTreeReply,
                     serde_json::json!({ "id": id, "page": page }),
+                    self.run_id.clone(),
+                );
+                self.client.deliver(&self.child, m).await?;
+            }
+            ParentFrame::PeerTargetsReply { id, listing } => {
+                if id.is_empty()
+                    || id.len() > 128
+                    || serde_json::to_vec(&listing).map_or(true, |bytes| {
+                        bytes.len() > bamboo_domain::MAX_SESSION_PEER_TARGET_RESULT_BYTES
+                    })
+                {
+                    return Err(BrokerError::Protocol("invalid peer listing reply".into()));
+                }
+                let m = self.msg(
+                    InboxKind::PeerTargetsReply,
+                    serde_json::json!({ "id": id, "listing": listing }),
+                    self.run_id.clone(),
+                );
+                self.client.deliver(&self.child, m).await?;
+            }
+            ParentFrame::PeerMessageReply { id, receipt } => {
+                if id.is_empty() || id.len() > 128 {
+                    return Err(BrokerError::Protocol("invalid peer send reply id".into()));
+                }
+                let m = self.msg(
+                    InboxKind::PeerMessageReply,
+                    serde_json::json!({ "id": id, "receipt": receipt }),
                     self.run_id.clone(),
                 );
                 self.client.deliver(&self.child, m).await?;
@@ -560,6 +589,41 @@ impl BrokerChildLink {
                         }
                     };
                     Some(ChildFrame::OwnedTreeRequest { id, cursor })
+                }
+                InboxKind::PeerTargetsRequest => {
+                    let id = msg
+                        .body
+                        .as_object()
+                        .filter(|object| object.len() == 1)
+                        .and_then(|object| object.get("id"))
+                        .and_then(|id| id.as_str())
+                        .filter(|id| !id.is_empty() && id.len() <= 128)
+                        .ok_or_else(|| {
+                            BrokerError::Protocol("invalid peer listing request".into())
+                        })?;
+                    Some(ChildFrame::PeerTargetsRequest { id: id.to_owned() })
+                }
+                InboxKind::PeerMessageRequest => {
+                    let invalid =
+                        || BrokerError::Protocol("invalid remote peer send request".into());
+                    let object = msg
+                        .body
+                        .as_object()
+                        .filter(|object| object.len() == 2)
+                        .ok_or_else(invalid)?;
+                    let id = object
+                        .get("id")
+                        .and_then(|id| id.as_str())
+                        .filter(|id| !id.is_empty() && id.len() <= 128)
+                        .ok_or_else(invalid)?;
+                    let request: bamboo_subagent::proto::RemotePeerSendRequest =
+                        serde_json::from_value(object.get("request").ok_or_else(invalid)?.clone())
+                            .map_err(|_| invalid())?;
+                    request.validate().map_err(|_| invalid())?;
+                    Some(ChildFrame::PeerMessageRequest {
+                        id: id.to_owned(),
+                        request,
+                    })
                 }
                 InboxKind::SubAgentRequest => {
                     let object = msg.body.as_object().ok_or_else(|| {
@@ -1029,6 +1093,8 @@ mod tests {
             activation_run_id: None,
             execution_epoch: 1,
             forwarded_idle_drafts: false,
+            session_peer_discovery: false,
+            session_peer_send: false,
             initial_session_messages: Vec::new(),
             secrets: Default::default(),
         }))
@@ -1218,6 +1284,8 @@ mod tests {
             activation_run_id: None,
             execution_epoch: 0,
             forwarded_idle_drafts: false,
+            session_peer_discovery: false,
+            session_peer_send: false,
             initial_session_messages: Vec::new(),
             secrets: Default::default(),
         }))
@@ -1274,6 +1342,8 @@ mod tests {
             activation_run_id: None,
             execution_epoch: 0,
             forwarded_idle_drafts: false,
+            session_peer_discovery: false,
+            session_peer_send: false,
             initial_session_messages: Vec::new(),
             secrets: Default::default(),
         }))
@@ -1332,6 +1402,8 @@ mod tests {
             activation_run_id: None,
             execution_epoch: 0,
             forwarded_idle_drafts: false,
+            session_peer_discovery: false,
+            session_peer_send: false,
             initial_session_messages: Vec::new(),
             secrets: Default::default(),
         }))

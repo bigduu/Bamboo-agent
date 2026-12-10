@@ -3,11 +3,10 @@ use std::sync::Arc;
 use bamboo_agent_core::{AgentEvent, Session, SessionKind};
 use bamboo_domain::{
     AgentRuntimeState, AgentStatusState, BackgroundExecConversation,
-    BackgroundExecStopReceipt as StopReceipt, BACKGROUND_EXEC_STOP_RECEIPT_PREFIX,
+    BackgroundExecStopReceipt as StopReceipt, BackgroundExecTerminalOutput,
+    BACKGROUND_EXEC_STOP_RECEIPT_PREFIX,
 };
-use bamboo_tools::tools::exec_command::{
-    stop_owned_background_exec, BackgroundExecStopOutcome as ProcessStop,
-};
+use bamboo_tools::tools::exec_command::stop_owned_background_exec_with_output;
 use chrono::Utc;
 
 use super::{
@@ -89,6 +88,7 @@ impl ChildCompletionCoordinator {
                 run_id: observed.host_run_id().map(str::to_owned),
                 native_run_id: None,
                 confirmed: false,
+                terminal_output: None,
             };
             let claimed =
                 self.persistence
@@ -130,12 +130,12 @@ impl ChildCompletionCoordinator {
                 Err(error) => return Err(error),
             }
         };
-        if stop_owned_background_exec(session_id, handle).await != ProcessStop::Stopped {
+        let Ok(output) = stop_owned_background_exec_with_output(session_id, handle).await else {
             // Keep the exact wait available for retry and suppress its wake.
             return Ok(Unconfirmed);
-        }
+        };
 
-        self.confirm_background_exec_stop(session_id, handle, receipt)
+        self.confirm_background_exec_stop(session_id, handle, receipt, Some(output))
             .await
     }
 
@@ -145,13 +145,14 @@ impl ChildCompletionCoordinator {
         &self,
         session: &Session,
         handle: &str,
+        terminal_output: Option<BackgroundExecTerminalOutput>,
     ) -> std::io::Result<()> {
         let Some(value) = session.metadata.get(&receipt_key(handle)) else {
             return Ok(());
         };
         let receipt = serde_json::from_str::<StopReceipt>(value)?;
         if !receipt.confirmed && receipt.conversation.matches(session) {
-            self.confirm_background_exec_stop(&session.id, handle, receipt)
+            self.confirm_background_exec_stop(&session.id, handle, receipt, terminal_output)
                 .await?;
         }
         Ok(())
@@ -162,12 +163,14 @@ impl ChildCompletionCoordinator {
         session_id: &str,
         handle: &str,
         receipt: StopReceipt,
+        terminal_output: Option<BackgroundExecTerminalOutput>,
     ) -> std::io::Result<BackgroundExecStopOutcome> {
         use BackgroundExecStopOutcome::{NotCurrent, Stopped};
 
         let key = receipt_key(handle);
         let confirmed = StopReceipt {
             confirmed: true,
+            terminal_output,
             ..receipt.clone()
         };
         let confirmation = serde_json::to_string(&confirmed)?;

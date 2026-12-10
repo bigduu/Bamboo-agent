@@ -237,7 +237,7 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
             "/browser/sessions/{session_id}/screenshot",
             web::get().to(agent::browser::screenshot),
         )
-        .route("/chat", web::post().to(agent::chat::handler))
+        .route("/chat", web::post().to(agent::chat::submit))
         .route(
             "/chat/recover",
             web::post().to(agent::chat::recover_first_chat),
@@ -307,6 +307,7 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
         )
         .route("/sessions", web::get().to(agent::sessions::list_sessions))
         .route("/sessions", web::post().to(agent::sessions::create_session))
+        .service(agent::sessions::content_search::resource())
         .route(
             "/session-create-operations/{key}",
             web::get().to(agent::sessions::get_session_create_operation),
@@ -324,6 +325,10 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
         .route(
             "/worktrees/preferences",
             web::put().to(agent::worktrees::set_preferences),
+        )
+        .route(
+            "/worktrees/validate-root",
+            web::post().to(agent::worktrees::validate_root),
         )
         .route(
             "/projects/{project_id}/worktrees",
@@ -500,6 +505,10 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
             web::post().to(agent::schedules::create_schedule),
         )
         .route(
+            "/schedules/preview",
+            web::post().to(agent::schedules::preview_schedule),
+        )
+        .route(
             "/schedules/{schedule_id}",
             web::patch().to(agent::schedules::patch_schedule),
         )
@@ -555,30 +564,17 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
             "/schedules/{schedule_id}/runs/{run_id}/cancel",
             web::post().to(agent::schedules::cancel_schedule_run),
         )
-        // New separated execute + events endpoints
-        // `/execute/defaults` MUST be registered before the `/execute/{session_id}`
-        // dynamic route below (same precedent as `/sessions/cleanup` vs
-        // `/sessions/{session_id}` above) so a literal `defaults` path segment
-        // isn't swallowed as a session id.
+        // Read-only execution defaults used when composing a turn.
         .route(
             "/execute/defaults",
             web::get().to(agent::execute::defaults_handler),
         )
         // ── Session sub-resources — canonical nested form (#251 finding 4) ──
-        // Every per-session action below is nested under `/sessions/{session_id}/…`,
-        // matching the already-nested `messages`/`attachments` sub-resources. The
-        // flat root-level siblings further down (`/execute/{id}`, `/events/{id}`,
-        // `/stop/{id}`, `/history/{id}`, `/task/{id}`, `/respond/{id}`,
-        // `/child-approval/{id}`) are kept registered as LEGACY ALIASES pointing at
-        // the exact same handlers — old clients (Lotus, bamboo CLI/SDK, magpie)
-        // keep working unchanged. New callers should prefer the nested form.
+        // Flat aliases remain for session observation and control. Submitting
+        // new input and resuming a turn both use POST /chat.
         .route(
             "/sessions/{session_id}/execute/retry",
             web::get().to(agent::execute::retry_waiting_handler),
-        )
-        .route(
-            "/sessions/{session_id}/execute",
-            web::post().to(agent::execute::handler),
         )
         .route(
             "/sessions/{session_id}/events",
@@ -595,6 +591,10 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
         .route(
             "/sessions/{session_id}/background-command-wait/cancel",
             web::post().to(agent::stop::cancel_background_command_wait),
+        )
+        .route(
+            "/sessions/{session_id}/runs/{run_id}/background-commands/{command_id}",
+            web::get().to(agent::background_command::handler),
         )
         .route(
             "/sessions/{session_id}/history",
@@ -632,10 +632,6 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
         .route(
             "/execute/{session_id}/retry",
             web::get().to(agent::execute::retry_waiting_handler),
-        )
-        .route(
-            "/execute/{session_id}",
-            web::post().to(agent::execute::handler),
         )
         .route(
             "/events/{session_id}",
@@ -754,6 +750,7 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
     // access-password middleware as everything else in this scope — see
     // `ledger_scope`'s doc comment.
     scope = scope.service(ledger_scope());
+    scope = scope.service(crate::discussions::http::local_scope());
 
     scope = scope.service(
         web::resource("/sessions/{session_id}/loop")

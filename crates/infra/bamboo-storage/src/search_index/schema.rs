@@ -425,6 +425,8 @@ pub(super) fn initialize(conn: &mut Connection) -> std::io::Result<()> {
                 "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'index'
                         AND name = 'idx_session_messages_search_session_id'
                         AND tbl_name = 'session_messages_search')
+                    AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table'
+                        AND name = 'session_search_visibility')
                     AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'trigger'
                         AND tbl_name = 'session_search_meta')",
                 [],
@@ -490,7 +492,12 @@ pub(super) fn initialize(conn: &mut Connection) -> std::io::Result<()> {
     }
     tx.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_session_messages_search_session_id
-        ON session_messages_search(session_id, message_index);",
+        ON session_messages_search(session_id, message_index);
+        CREATE TABLE IF NOT EXISTS session_search_visibility (
+            session_id TEXT PRIMARY KEY NOT NULL,
+            source_revision TEXT NOT NULL,
+            hidden_message_ids TEXT NOT NULL
+        );",
     )
     .map_err(sql_error)?;
     tx.execute_batch(FTS_SCHEMA).map_err(sql_error)?;

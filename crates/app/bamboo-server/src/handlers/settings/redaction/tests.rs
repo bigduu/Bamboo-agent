@@ -24,7 +24,7 @@ fn config_with_openai_key() -> Config {
     test_config! {
         providers: ProviderConfigs {
             openai: Some(OpenAIConfig {
-                api_key: String::new(),
+                api_key: "fixture-runtime-key".to_string(),
                 api_key_from_env: false,
                 api_key_encrypted: Some("enc-key".to_string()),
                 credential_ref: None,
@@ -314,6 +314,7 @@ fn redact_config_redacts_legacy_mcp_and_falls_back_to_runtime_env_keys() {
         reconnect: Default::default(),
         allowed_tools: vec![],
         denied_tools: vec![],
+        task_tools: Vec::new(),
     });
 
     let input = json!({

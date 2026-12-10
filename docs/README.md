@@ -46,9 +46,9 @@ history, not as a spec.
 <details>
 <summary>Full list</summary>
 
-- [`design/architecture-overview.md`](design/architecture-overview.md) — broker-mediated remote sub-agents, hub-and-spoke topology.
-- [`design/remote-actor-plan.md`](design/remote-actor-plan.md) — remote sub-agent actor seams (P0/P1/P2).
-- [`design/remote-mailbox-broker-design.md`](design/remote-mailbox-broker-design.md) — the standalone `bamboo broker` network mailbox design.
+- [`design/architecture-overview.md`](design/architecture-overview.md) — remote sub-agent implementation and acceptance.
+- [`design/remote-actor-plan.md`](design/remote-actor-plan.md) — remote Actor source, evidence and archived plan.
+- [`design/remote-mailbox-broker-design.md`](design/remote-mailbox-broker-design.md) — broker wire contract, source and acceptance.
 
 </details>
 
@@ -63,7 +63,7 @@ Current provider registration and live reload are defined by the [registry imple
 - [Root tool authority](../crates/core/bamboo-domain/src/session/tool_authority.rs) and [Ultra Skill tests](../crates/app/bamboo-server/src/skill_runtime_ultra_tests.rs) define ordinary Standard and Ultra eligibility.
 - [Host HTTP tests](../crates/app/bamboo-server/tests/) and [Work service tests](../crates/infra/bamboo-tickets/tests/) cover runtime admission and owner controls.
 
-- See the [WebSocket wire types](../crates/app/bamboo-server/src/handlers/agent/ws_v2/envelope.rs), [WebSocket tests](../crates/app/bamboo-server/tests/ws_v2_live.rs) and [Ledger API](../crates/app/bamboo-server/src/handlers/agent/ledger/mod.rs). TLS automation and reload are tracked in [#3578](https://github.com/bigduu/Bamboo-agent/issues/3578) and [#3581](https://github.com/bigduu/Bamboo-agent/issues/3581). Ledger change events are [#3579](https://github.com/bigduu/Bamboo-agent/issues/3579).
+- See the [WebSocket wire types](../crates/app/bamboo-server/src/handlers/agent/ws_v2/envelope.rs), [WebSocket tests](../crates/app/bamboo-server/tests/ws_v2_live.rs) and [Ledger API](../crates/app/bamboo-server/src/handlers/agent/ledger/mod.rs). TLS automation and reload are tracked in [#3578](https://github.com/bigduu/Bamboo-agent/issues/3578) and [#3581](https://github.com/bigduu/Bamboo-agent/issues/3581). [Ledger change notifications](./guides/API.md#ledger-change-notifications) use the account SSE stream.
 - [Credential migration](../crates/infra/bamboo-config/src/credential_migration.rs) implements configuration storage transactions. The first master-key implementation slice is [#1569](https://github.com/bigduu/Bamboo-agent/issues/1569), with the full migration tracked in [#1552](https://github.com/bigduu/Bamboo-agent/issues/1552).
 - [Orchestration](../crates/engine/bamboo-orchestration/src/) and the [Ready Work scheduler integration suite](../crates/app/bamboo-server/tests/ready_work_scheduler.rs) define owner and patrol behavior.
 

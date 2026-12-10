@@ -231,6 +231,16 @@ impl TicketService {
         self
     }
 
+    /// Signal the Host after a durable execution-facts publication. The
+    /// notifier runs under the transaction lock and must only wake a reader.
+    pub fn with_execution_change_notifier(self, notify: impl Fn() + Send + Sync + 'static) -> Self {
+        self.inner
+            .lock()
+            .expect("store mutex")
+            .execution_change_notifier = Some(Arc::new(notify));
+        self
+    }
+
     pub fn health(&self) -> Health {
         self.inner.lock().expect("store mutex").health.clone()
     }

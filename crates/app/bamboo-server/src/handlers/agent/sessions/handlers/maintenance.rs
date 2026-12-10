@@ -2,7 +2,9 @@ use actix_web::{web, HttpResponse, Result};
 
 use crate::app_state::AppState;
 use bamboo_agent_core::{Session, Storage};
-use bamboo_engine::auto_dream::{run_project_auto_dream_once_for_project, AutoDreamContext};
+use bamboo_engine::auto_dream::{
+    run_project_auto_dream_once_for_project_with_ledger, AutoDreamContext,
+};
 use bamboo_engine::project_context::ProjectContextResolver;
 use bamboo_memory::memory_store::MemoryStore;
 use bamboo_storage::{CleanupFailure, CleanupMode, CleanupResult};
@@ -50,6 +52,9 @@ pub async fn clear_session(
     path: web::Path<String>,
 ) -> Result<HttpResponse> {
     let session_id = path.into_inner();
+    if state.local_chats.contains(&session_id).await {
+        return Ok(crate::handlers::agent::local_chat::unsupported_mutation());
+    }
     let _persistence_guard = state.persistence.acquire_lock(&session_id).await;
     // A warm cache is an observation, never permission to rewrite a newer
     // durable contract. Storage rechecks under its cross-process writer guards.
@@ -208,7 +213,8 @@ pub async fn run_project_dream(
         config: state.config.clone(),
         provider_registry: state.provider_registry.clone(),
     };
-    let result = run_project_auto_dream_once_for_project(&ctx, &project_id)
+    let ledger = state.account_sink.ledger_store(state.app_data_dir.clone());
+    let result = run_project_auto_dream_once_for_project_with_ledger(&ctx, &project_id, &ledger)
         .await
         .map_err(|error| {
             crate::error::json_internal_server_error(format!(

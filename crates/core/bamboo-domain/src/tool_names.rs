@@ -505,6 +505,8 @@ mod tests {
     #[test]
     fn retired_shell_names_are_not_normalized_as_builtins() {
         for name in [
+            "bash",
+            "default::execute_command",
             "Bash",
             "default::Bash",
             "default::bash",
@@ -570,6 +572,7 @@ mod tests {
     fn test_normalize_tool_ref_accepts_spawn_task_aliases() {
         for reference in [
             "spawn_session",
+            "spawnSession",
             "default::spawn_session",
             "default::spawnSession",
         ] {

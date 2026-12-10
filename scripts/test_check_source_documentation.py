@@ -24,6 +24,7 @@ class SourceDocumentationTest(unittest.TestCase):
         self.git("init", "-q")
         self.git("config", "core.autocrlf", "false")
         self.add("README.md", "Project entry point\n")
+        self.add("AGENTS.md", "Work in an isolated checkout.\n")
         self.add("docs/legacy-plan.md", "Existing prose\n")
         self.base = self.save()
 
@@ -64,12 +65,51 @@ class SourceDocumentationTest(unittest.TestCase):
 
     def test_owning_inputs_contributor_controls_assets_and_legal_are_admitted(self):
         for name in (*OWNED_FIXTURES, ".github/ISSUE_TEMPLATE/bug.md",
-                     "docs/evidence/schema.json", "assets/demo.png", "vendor/lib/LICENSE.txt",
-                     "feature/AGENTS.md"):
+                     "docs/evidence/schema.json", "assets/demo.png", "vendor/lib/LICENSE.txt"):
             self.add(name)
         self.save()
         result = self.check()
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_alternate_agent_instruction_locations_are_rejected(self):
+        paths = ("CLAUDE.md", "feature/AGENTS.md", ".cursorrules", ".cursor/rules/dev.mdc",
+                 ".agents/skills/extra/SKILL.md", ".codex/rules/project.rules")
+        for path in paths:
+            self.add(path)
+        self.save()
+        result = self.check()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        for path in paths:
+            self.assertIn(repr(path), result.stderr)
+
+    def test_changed_root_instructions_are_bounded_in_utf8_bytes(self):
+        self.add("AGENTS.md", "界" * 85 + "a")
+        boundary = self.save()
+        self.assertEqual(self.check().returncode, 0)
+        self.add("AGENTS.md", "界" * 86)
+        oversize = self.save()
+        result = self.check(base=boundary)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("AGENTS.md is 258 bytes", result.stderr)
+        self.add("src/ordinary.rs", "pub fn unrelated() {}\n")
+        self.save()
+        self.assertEqual(self.check(base=oversize).returncode, 0)
+
+    def test_removing_the_root_instructions_fails(self):
+        (self.repo / "AGENTS.md").unlink()
+        self.save()
+        result = self.check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("regular tracked file", result.stderr)
+
+    @unittest.skipUnless(os.name == "posix", "requires symlink support")
+    def test_root_instructions_cannot_be_a_symlink(self):
+        (self.repo / "AGENTS.md").unlink()
+        (self.repo / "AGENTS.md").symlink_to("README.md")
+        self.save()
+        result = self.check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("regular tracked file", result.stderr)
 
     def test_renamed_or_copied_prose_uses_the_destination(self):
         (self.repo / "docs/legacy-plan.md").rename(self.repo / "docs/new-plan.md")

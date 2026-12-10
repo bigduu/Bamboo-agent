@@ -4,7 +4,7 @@ use super::*;
 async fn test_full_api_routing() {
     let state = crate::e2e::common::create_test_app().await;
 
-    let app = test::init_service(App::new().app_data(state).service(create_api_scope())).await;
+    let app = test::init_service(App::new().app_data(state).configure(agent_routes)).await;
 
     // Test health endpoint as basic connectivity check
     let req = test::TestRequest::get().uri("/api/v1/health").to_request();
@@ -17,7 +17,7 @@ async fn test_full_api_routing() {
 async fn test_all_endpoints_respond() {
     let state = crate::e2e::common::create_test_app().await;
 
-    let app = test::init_service(App::new().app_data(state).service(create_api_scope())).await;
+    let app = test::init_service(App::new().app_data(state).configure(agent_routes)).await;
 
     let session_id = uuid::Uuid::new_v4().to_string();
 

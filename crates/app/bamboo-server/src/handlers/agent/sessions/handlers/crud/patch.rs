@@ -224,6 +224,9 @@ pub async fn patch_session(
     req: web::Json<SessionPatchBody>,
 ) -> Result<HttpResponse> {
     let session_id = path.into_inner();
+    if state.local_chats.contains(&session_id).await {
+        return Ok(crate::handlers::agent::local_chat::unsupported_mutation());
+    }
     let req = match req.into_inner() {
         SessionPatchBody::Category(patch) => {
             return patch_category(state, session_id, &http_req, patch.category.as_deref()).await;

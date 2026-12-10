@@ -238,6 +238,7 @@ impl McpServerManifestEntry {
             reconnect: ReconnectConfig::default(),
             allowed_tools: self.allowed_tools.clone(),
             denied_tools: self.denied_tools.clone(),
+            task_tools: Vec::new(),
         })
     }
 }

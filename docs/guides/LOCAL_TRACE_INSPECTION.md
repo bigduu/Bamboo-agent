@@ -153,10 +153,11 @@ stable within one process only, changes after restart, is not intended to be
 reversed or used as an authorization credential, and must not be treated as
 the persisted session ID. A run ID outside the identifier policy remains
 unknown (`null`); the session reference is not substituted for a run ID.
-Dropping an in-flight call emits a best-effort cancelled/error observation with
-unknown usage. Internal transport retries share a call ID; a new outer dispatch
-gets a new ID. A provider stream error can retain previously observed counters;
-timeouts, cancellation or protocol-specific handling can leave them unknown.
+For executions without V2 usage receipts, dropping an in-flight call emits a
+best-effort cancelled/error observation with unknown usage. Internal transport
+retries share a call ID. A new outer dispatch gets a new ID. A provider stream
+error can retain previously observed counters. Timeouts, cancellation or
+protocol-specific handling can leave them unknown.
 Repeated cumulative snapshots update known counters instead of adding them.
 Hook execution is best effort: a process-wide
 maximum of 32 queued/running observers and a two-second deadline can drop work.
@@ -205,3 +206,23 @@ A reviewed, runnable portable example is in
 [`crates/infra/bamboo-plugin/examples/model-usage`](../../crates/infra/bamboo-plugin/examples/model-usage).
 It reads JSON from stdin and keeps the last 1,000 distinct event IDs in the
 plugin data directory. This is an example, not a billing or durable audit system.
+
+## Durable Root usage receipts
+
+The ordinary native Root runner commits an accepted primary model stream's
+usage before publishing its terminal usage observation. V2 stores one
+`root-model-call-usage-<call_id>.json` receipt in the Root Session directory.
+The receipt identifies the Root's lifetime, run, activation attempt, provider,
+and model. The same call ID identifies the usage event. Provider and model
+identifiers outside the observer identifier rules use stable digest references.
+
+The terminal status covers success, stream failure, and Stop. Confirmed usage
+contains the provider-reported counts, including an explicit zero. A missing
+counter stays absent, and an accepted stream with no counters records
+`unavailable`. When Stop or a watchdog ends a stream early, the receipt can
+capture counts already parsed by the adapter. A repeat commit by the active
+writer with identical contents reuses the receipt. Reopening V2 preserves
+committed receipts. A bootstrap
+failure before an accepted stream still reports its diagnostic observation.
+If the process exits before committing a receipt, any counters it held in
+memory can be lost.

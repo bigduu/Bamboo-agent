@@ -11,7 +11,7 @@ use super::PreparedResponsesRequest;
 use worker::{spawn_stream_worker, StreamWorkerArgs};
 
 mod errors;
-mod events;
+pub(super) mod events;
 #[cfg(test)]
 mod tests;
 mod worker;

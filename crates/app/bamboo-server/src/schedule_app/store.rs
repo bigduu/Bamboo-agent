@@ -394,14 +394,41 @@ fn definition_window(definition: &ScheduleDefinitionChanges) -> ScheduleWindow {
     }
 }
 
-fn compute_initial_next_run_at(
-    trigger: &ScheduleTrigger,
-    timezone: Option<&str>,
+pub(crate) struct InitialScheduleTiming {
+    trigger: ScheduleTrigger,
+    timezone: Option<String>,
+    pub(crate) next_fire_at: Option<DateTime<Utc>>,
+}
+
+impl InitialScheduleTiming {
+    pub(crate) fn effective_timezone(&self) -> &str {
+        trigger_timezone(&self.trigger, self.timezone.as_deref()).unwrap_or("UTC")
+    }
+}
+
+pub(crate) fn resolve_initial_schedule_timing(
+    trigger: ScheduleTrigger,
+    timezone: Option<String>,
     window: &ScheduleWindow,
     now: DateTime<Utc>,
-) -> io::Result<DateTime<Utc>> {
-    compute_definition_next_run_at(trigger, timezone, window, now)?
-        .ok_or_else(|| other_io_error("schedule has no next run within configured window"))
+) -> io::Result<InitialScheduleTiming> {
+    let trigger = normalize_trigger_for_storage(trigger, now);
+    let timezone = normalize_optional_string(timezone);
+    let next_fire_at = compute_definition_next_run_at(&trigger, timezone.as_deref(), window, now)?;
+    Ok(InitialScheduleTiming {
+        trigger,
+        timezone,
+        next_fire_at,
+    })
+}
+
+fn trigger_timezone<'a>(trigger: &ScheduleTrigger, timezone: Option<&'a str>) -> Option<&'a str> {
+    match trigger {
+        // Interval and Once are defined on absolute UTC instants; the engine
+        // rejects a timezone for them, so never pass one through.
+        ScheduleTrigger::Interval { .. } | ScheduleTrigger::Once { .. } => None,
+        _ => timezone,
+    }
 }
 
 fn compute_definition_next_run_at(
@@ -411,14 +438,8 @@ fn compute_definition_next_run_at(
     now: DateTime<Utc>,
 ) -> io::Result<Option<DateTime<Utc>>> {
     let engine = default_trigger_engine();
-    let runtime_timezone = match trigger {
-        // Interval and Once are defined on absolute UTC instants; the engine
-        // rejects a timezone for them, so never pass one through.
-        ScheduleTrigger::Interval { .. } | ScheduleTrigger::Once { .. } => None,
-        _ => timezone,
-    };
     engine
-        .next_after(trigger, runtime_timezone, now, window)
+        .next_after(trigger, trigger_timezone(trigger, timezone), now, window)
         .map_err(|error| other_io_error(format!("failed to compute initial next run: {error}")))
 }
 
@@ -1125,15 +1146,20 @@ impl ScheduleStore {
         let now = Utc::now();
         let id = Uuid::new_v4().to_string();
         let window = definition_window(&definition);
-        let trigger = normalize_trigger_for_storage(
+        let InitialScheduleTiming {
+            trigger,
+            timezone,
+            next_fire_at,
+        } = resolve_initial_schedule_timing(
             definition
                 .trigger
                 .ok_or_else(|| other_io_error("schedule trigger is required"))?,
+            definition.timezone,
+            &window,
             now,
-        );
-        let timezone = normalize_optional_string(definition.timezone);
-        let next_fire_at =
-            compute_initial_next_run_at(&trigger, timezone.as_deref(), &window, now)?;
+        )?;
+        let next_fire_at = next_fire_at
+            .ok_or_else(|| other_io_error("schedule has no next run within configured window"))?;
         let entry = ScheduleEntry {
             id: id.clone(),
             name,

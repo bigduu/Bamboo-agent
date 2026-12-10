@@ -18,11 +18,9 @@
 //!
 //! # API Architecture
 //!
-//! Bamboo uses a two-step execution model for better reliability:
-//!
-//! 1. **Create Chat**: `POST /api/v1/chat` creates a session and adds messages
-//! 2. **Execute**: `POST /api/v1/execute/{session_id}` starts agent execution
-//! 3. **Subscribe**: `GET /api/v1/events/{session_id}` receives real-time events
+//! `POST /api/v1/chat` accepts a message and starts or queues the turn.
+//! The same endpoint resumes existing work with `action: "resume"`.
+//! Clients receive output through the returned stream and can read session history.
 
 // Agent API handlers (core functionality)
 pub mod agent;

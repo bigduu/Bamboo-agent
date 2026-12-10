@@ -282,6 +282,7 @@ pub(super) fn map_store_read_error(error: ConfigStoreError) -> AppError {
             AppError::InternalError(anyhow::anyhow!("credential store document is invalid"))
         }
         ConfigStoreError::Io(error) => AppError::StorageError(error),
+        ConfigStoreError::LegacyCredential(error) => error.into(),
         ConfigStoreError::Watch(error) => {
             AppError::InternalError(anyhow::anyhow!("credential store watch failed: {error}"))
         }
@@ -897,7 +898,6 @@ mod tests {
         assert!(state.credential_store.status(&orphan).unwrap().configured);
     }
 
-    #[cfg(feature = "test-utils")]
     #[actix_web::test]
     async fn generic_mutations_reject_env_refs_without_changing_any_layer() {
         let dir = tempfile::tempdir().unwrap();

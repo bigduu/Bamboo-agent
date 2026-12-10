@@ -23,12 +23,8 @@ const DEFAULT_AGENDA_HORIZON_DAYS: i64 = 7;
 
 // ── actix entry points ──────────────────────────────────────────────────────
 //
-// The store is constructed per request: `LedgerStore` is a stateless path
-// resolver over `{app_data_dir}/ledger/v1` (the same pattern the memory
-// metrics handlers use with `MemoryStore`).
-
 fn ledger_store(state: &AppState) -> LedgerStore {
-    LedgerStore::new(state.app_data_dir.clone())
+    state.account_sink.ledger_store(state.app_data_dir.clone())
 }
 
 /// `GET /api/v1/ledger/records`

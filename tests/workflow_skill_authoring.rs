@@ -13,7 +13,6 @@ use wiremock::{
     Mock, MockServer, Request, ResponseTemplate,
 };
 
-const SESSION: &str = "workflow-teaching-session";
 const MODEL: &str = "workflow-teaching-fixture";
 const DESCRIPTIONS: [&str; 2] = [
     "Read the first  project fixture",
@@ -218,17 +217,18 @@ async fn workflow_skill_teaching_runs_the_curator_and_publishes_only_accepted_re
             "workflow_schema":1,"id":id,"revision":1,"steps":[step],"plan":{"type":"step","step":"step"},
         }).to_string()).unwrap();
     }
-    expect_json(client.post(format!("{base}/chat")).json(&json!({
-        "session_id":SESSION,"message":"Workflow authoring fixture","project_id":project_id,"workspace_path":workspace,
+    let created = expect_json(client.post(format!("{base}/sessions")).json(&json!({
+        "title":"Workflow authoring fixture","project_id":project_id,"workspace_path":workspace,
         "model":MODEL,"model_ref":{"provider":"openai","model":MODEL},"provider":"openai",
     })).send().await.unwrap(), StatusCode::CREATED).await;
 
-    let proposals = format!("{base}/sessions/{SESSION}/workflow-proposals");
+    let session_id = created["session"]["id"].as_str().unwrap();
+    let proposals = format!("{base}/sessions/{session_id}/workflow-proposals");
     let definitions = format!("{base}/bamboo/workflow-definitions");
-    let runs = format!("{base}/sessions/{SESSION}/workflow-runs");
+    let runs = format!("{base}/sessions/{session_id}/workflow-runs");
     let authored_url = format!("{definitions}/read-project-fixture");
-    let read_url = format!("{authored_url}?target=project&session_id={SESSION}");
-    let catalog_url = format!("{base}/bamboo/workflow-catalog?session_id={SESSION}");
+    let read_url = format!("{authored_url}?target=project&session_id={session_id}");
+    let catalog_url = format!("{base}/bamboo/workflow-catalog?session_id={session_id}");
     let catalog = expect_json(
         client.get(&catalog_url).send().await.unwrap(),
         StatusCode::OK,
@@ -250,7 +250,7 @@ async fn workflow_skill_teaching_runs_the_curator_and_publishes_only_accepted_re
         .await;
     }
     expect_json(client.post(format!("{base}/bamboo/workflow-catalog/skill-curator/clone")).json(&json!({
-        "target":"project","session_id":SESSION,"source":"builtin","revision":1,"content_digest":"a".repeat(64),
+        "target":"project","session_id":session_id,"source":"builtin","revision":1,"content_digest":"a".repeat(64),
     })).send().await.unwrap(), StatusCode::BAD_REQUEST).await;
     assert_eq!(
         expect_json(client.get(&runs).send().await.unwrap(), StatusCode::OK).await,
@@ -283,7 +283,7 @@ async fn workflow_skill_teaching_runs_the_curator_and_publishes_only_accepted_re
         assert_eq!(proposal["description"], expected_description);
         assert!(body.get("prompt").is_none());
 
-        let mut publication = json!({"target":"project","session_id":SESSION,"expected_project_id":project_id,
+        let mut publication = json!({"target":"project","session_id":session_id,"expected_project_id":project_id,
             "definition":proposal["definition"], "description":proposal["description"]});
         let saved = if revision == 1 {
             assert_eq!(
@@ -345,7 +345,7 @@ async fn workflow_skill_teaching_runs_the_curator_and_publishes_only_accepted_re
         let catalog = expect_json(
             client
                 .get(format!(
-                    "{base}/bamboo/workflow-catalog?session_id={SESSION}"
+                    "{base}/bamboo/workflow-catalog?session_id={session_id}"
                 ))
                 .send()
                 .await

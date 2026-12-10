@@ -201,17 +201,21 @@ impl GrepTool {
 
     fn collect_files(
         base: &Path,
-        type_filter: Option<&str>,
-        include_ignored: bool,
+        parsed: &GrepArgs,
         cancel: &CancellationToken,
         scan_limit: usize,
         coverage: &mut SearchCoverage,
     ) -> Vec<PathBuf> {
         let ext_map = Self::extension_map();
-        let allowed_ext = type_filter.and_then(|name| ext_map.get(name).copied());
+        let allowed_ext = parsed
+            .r#type
+            .as_deref()
+            .and_then(|name| ext_map.get(name).copied());
 
         let mut files = Vec::new();
-        for entry in search_traversal::walk(base, include_ignored) {
+        let entries =
+            search_traversal::walk(base, parsed.include_ignored, parsed.glob.as_deref(), cancel);
+        for entry in entries {
             if cancel.is_cancelled() {
                 break;
             }
@@ -563,14 +567,7 @@ impl GrepTool {
         let files = if exact_file {
             vec![root.to_path_buf()]
         } else if root.is_dir() {
-            Self::collect_files(
-                root,
-                parsed.r#type.as_deref(),
-                parsed.include_ignored,
-                cancel,
-                scan_limit,
-                &mut coverage,
-            )
+            Self::collect_files(root, parsed, cancel, scan_limit, &mut coverage)
         } else {
             return Err(ToolError::Execution(format!(
                 "Path does not exist: {}",
@@ -742,6 +739,100 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::time::Duration;
+
+    #[tokio::test]
+    #[ignore = "manual benchmark for Grep with a directory-scoped glob"]
+    async fn benchmark_grep_directory_glob() {
+        async fn measure(
+            label: &str,
+            root: &Path,
+            pattern: &str,
+            glob: &str,
+            expected_matches: usize,
+        ) {
+            const SAMPLES: usize = 40;
+            let tool = GrepTool::new();
+            let args = json!({"pattern": pattern, "path": root, "glob": glob, "type": "rust"});
+            let mut samples = Vec::with_capacity(SAMPLES);
+            for iteration in 0..=SAMPLES {
+                let request = args.clone();
+                let start = Instant::now();
+                let result = run(&tool, request).await.unwrap();
+                let elapsed = start.elapsed();
+                assert!(result.success);
+                assert_eq!(result_lines(&result).len(), expected_matches);
+                assert!(!result.result.contains("[PARTIAL]"));
+                if iteration > 0 {
+                    samples.push(elapsed);
+                }
+            }
+            samples.sort_unstable();
+            let p50 = samples[(SAMPLES - 1) / 2].as_micros();
+            let p95 = samples[(SAMPLES * 95).div_ceil(100) - 1].as_micros();
+            println!(
+                "BENCH grep workload={label} matches={expected_matches} p50_us={p50} p95_us={p95}"
+            );
+        }
+
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(3)
+            .unwrap();
+        measure(
+            "bamboo-scoped",
+            workspace,
+            "CLOCK_THREAD_CPUTIME_ID",
+            "crates/engine/bamboo-tools/src/tools/grep/**/thread_cpu.rs",
+            1,
+        )
+        .await;
+        measure(
+            "bamboo-anywhere",
+            workspace,
+            "CLOCK_THREAD_CPUTIME_ID",
+            "**/grep/thread_cpu.rs",
+            1,
+        )
+        .await;
+
+        for files in [1_000, 10_000, 40_000] {
+            let root = tempfile::tempdir().unwrap();
+            let selected = root.path().join("services/api/src/routes");
+            std::fs::create_dir_all(&selected).unwrap();
+            for index in 0..12 {
+                std::fs::write(
+                    selected.join(format!("route-{index}.rs")),
+                    "benchmark needle\n",
+                )
+                .unwrap();
+            }
+            for group in 0..files / 50 {
+                let directory = root.path().join(format!("packages/pkg-{group:03}/src"));
+                std::fs::create_dir_all(&directory).unwrap();
+                for index in 0..50 {
+                    std::fs::File::create(directory.join(format!("module-{index}.rs"))).unwrap();
+                }
+            }
+            measure(
+                &format!("synthetic-{files}-scoped"),
+                root.path(),
+                "benchmark needle",
+                "services/api/src/routes/**/*.rs",
+                12,
+            )
+            .await;
+            if files == 40_000 {
+                measure(
+                    "synthetic-40000-anywhere",
+                    root.path(),
+                    "benchmark needle",
+                    "**/routes/*.rs",
+                    12,
+                )
+                .await;
+            }
+        }
+    }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn grep_directory_discovery_keeps_async_heartbeat_running() {
@@ -1161,6 +1252,44 @@ mod tests {
         assert!(!partial.contains("Output limited"));
     }
 
+    #[test]
+    fn grep_directory_glob_skips_unrelated_subtrees_before_the_candidate_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let selected = dir.path().join("services/api");
+        let unrelated = dir.path().join("packages/library");
+        std::fs::create_dir_all(&selected).unwrap();
+        std::fs::create_dir_all(&unrelated).unwrap();
+        std::fs::write(selected.join("match.rs"), "needle\n").unwrap();
+        for name in ["first.rs", "second.rs"] {
+            std::fs::write(unrelated.join(name), "needle\n").unwrap();
+        }
+
+        let args: GrepArgs = serde_json::from_value(json!({
+            "pattern": "needle",
+            "glob": "services/api/**/*.rs"
+        }))
+        .unwrap();
+        let filter = GrepTool::compile_glob(args.glob.as_deref()).unwrap();
+        let ToolOutcome::Completed(result) = GrepTool::search(
+            &args,
+            &SearchRoot {
+                path: dir.path().to_path_buf(),
+                single_file: false,
+            },
+            &Regex::new("needle").unwrap(),
+            filter.as_ref(),
+            &CancellationToken::new(),
+            &mut SearchMetrics::default(),
+            1,
+        )
+        .unwrap() else {
+            panic!("expected Complete");
+        };
+        let lines = result_lines(&result);
+        assert_eq!(lines.len(), 1);
+        assert!(Path::new(lines[0]).ends_with(Path::new("services/api/match.rs")));
+    }
+
     #[tokio::test]
     async fn grep_output_limit_does_not_imply_skipped_file_coverage() {
         let dir = tempfile::tempdir().unwrap();
@@ -1538,36 +1667,35 @@ mod tests {
     async fn grep_ignored_file_opt_out_keeps_type_glob_and_file_size_limits() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join(".git")).unwrap();
-        tokio::fs::write(dir.path().join(".gitignore"), "*\n")
+        let selected = dir.path().join("services/api");
+        std::fs::create_dir_all(selected.join("node_modules")).unwrap();
+        tokio::fs::write(dir.path().join(".gitignore"), "services/api/\n")
             .await
             .unwrap();
-        tokio::fs::write(dir.path().join("small.rs"), "needle\n")
-            .await
-            .unwrap();
-        tokio::fs::write(dir.path().join("other.rs"), "needle\n")
-            .await
-            .unwrap();
-        tokio::fs::write(dir.path().join("small.txt"), "needle\n")
-            .await
-            .unwrap();
+        for path in ["small.rs", "other.rs", "small.txt", "node_modules/small.rs"] {
+            tokio::fs::write(selected.join(path), "needle\n")
+                .await
+                .unwrap();
+        }
         let mut oversized = vec![b'x'; MAX_FILE_BYTES as usize + 1];
         oversized[..6].copy_from_slice(b"needle");
-        tokio::fs::write(dir.path().join("large.rs"), oversized)
+        tokio::fs::write(selected.join("large.rs"), oversized)
             .await
             .unwrap();
 
-        let result = run(
-            &GrepTool::new(),
+        let tool = GrepTool::new();
+        let args = |include_ignored| {
             json!({
                 "pattern": "needle",
                 "path": dir.path(),
-                "include_ignored": true,
+                "include_ignored": include_ignored,
                 "type": "rust",
-                "glob": "**/{small,large}.rs"
-            }),
-        )
-        .await
-        .unwrap();
+                "glob": "services/api/**/{small,large}.*"
+            })
+        };
+        let default = run(&tool, args(false)).await.unwrap();
+        assert!(default.success && default.result.is_empty());
+        let result = run(&tool, args(true)).await.unwrap();
         let lines = non_partial_lines(&result);
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("small.rs"));

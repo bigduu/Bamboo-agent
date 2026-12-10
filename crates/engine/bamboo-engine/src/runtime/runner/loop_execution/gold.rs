@@ -486,15 +486,24 @@ fn spawn_gold_evaluation_request(
     });
 }
 
+fn post_round_evaluation_blocked(session: &Session, state: &LoopRunState) -> bool {
+    // A reasoning turn can run while a child or Bash wait still owns the
+    // session's next wake. The terminal gate restores suspension if it remains.
+    session.metadata.contains_key("runtime.suspend_reason")
+        || state.runtime_state.waiting_for_children.is_some()
+        || state.runtime_state.waiting_for_bash.is_some()
+}
+
 pub(super) fn start_queued_gold_evaluation_if_idle(
     state: &mut LoopRunState,
+    session: &Session,
     event_tx: &mpsc::Sender<AgentEvent>,
     llm: Arc<dyn LLMProvider>,
     config: &AgentLoopConfig,
     cancel_token: CancellationToken,
     configured_limit: usize,
 ) {
-    if state.gold_evaluation.in_flight.is_some() {
+    if state.gold_evaluation.in_flight.is_some() || post_round_evaluation_blocked(session, state) {
         return;
     }
 
@@ -504,20 +513,16 @@ pub(super) fn start_queued_gold_evaluation_if_idle(
     // A dedicated Gold model belongs to the executing provider. Without one,
     // the target is the current complete Fast pair, with main fallback only
     // when the SDK left that part unset.
-    let current_model = config
-        .gold_config
-        .as_ref()
-        .filter(|gold| gold.enabled)
-        .map(|gold| {
-            gold.model_name
-                .as_deref()
-                .or(state.auxiliary_models.fast_model_name.as_deref())
-                .unwrap_or(state.model_name.as_str())
-        });
+    let current_model = config.post_round_gold_config().map(|gold| {
+        gold.model_name
+            .as_deref()
+            .or(state.auxiliary_models.fast_model_name.as_deref())
+            .unwrap_or(state.model_name.as_str())
+    });
     let Some(_admitted) = current_model.and_then(|model| queued.current_provider(llm, model))
     else {
         tracing::warn!(
-            "[{}] Dropped queued Gold evaluation after its model or provider changed",
+            "[{}] Dropped queued Gold evaluation after its configuration or provider changed",
             state.session_id
         );
         return;
@@ -541,10 +546,10 @@ pub(super) fn spawn_gold_evaluation_if_needed(
     llm: Arc<dyn LLMProvider>,
     cancel_token: CancellationToken,
 ) -> Result<(), AgentError> {
-    let Some(gold_config) = config.gold_config.as_ref() else {
+    let Some(gold_config) = config.post_round_gold_config() else {
         return Ok(());
     };
-    if !gold_config.enabled {
+    if post_round_evaluation_blocked(session, state) {
         return Ok(());
     }
 
@@ -816,6 +821,7 @@ mod tests {
         .unwrap();
         let mut state = crate::runtime::runner::loop_execution::startup::LoopRunState {
             session_id: session.id.clone(),
+            final_reply_id: None,
             execution_id: "queued-gold-fixture-run".into(),
             current_inputs: None,
             model_name: "model".into(),
@@ -843,6 +849,7 @@ mod tests {
         let held = crate::runtime::runner::auxiliary_budget::acquire(&provider, &model, 1).await;
         start_queued_gold_evaluation_if_idle(
             &mut state,
+            &session,
             &tx,
             provider.clone(),
             &config,
@@ -878,7 +885,9 @@ mod tests {
         assert!(state.gold_evaluation.queued_request.is_some());
         let cancelled = CancellationToken::new();
         cancelled.cancel();
-        start_queued_gold_evaluation_if_idle(&mut state, &tx, callable, &config, cancelled, 1);
+        start_queued_gold_evaluation_if_idle(
+            &mut state, &session, &tx, callable, &config, cancelled, 1,
+        );
         assert!(
             state.gold_evaluation.in_flight.is_some(),
             "the valid route reaches the cancellable task"
@@ -1432,6 +1441,7 @@ mod tests {
 
         let mut state = crate::runtime::runner::loop_execution::startup::LoopRunState {
             session_id: "session-gold-eval".to_string(),
+            final_reply_id: None,
             execution_id: "gold-eval-execution".to_string(),
             current_inputs: None,
             model_name: "model".to_string(),

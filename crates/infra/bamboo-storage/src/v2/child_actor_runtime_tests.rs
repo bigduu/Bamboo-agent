@@ -17,6 +17,175 @@ const CHILD: &str = "native-child";
 const WAIT: Duration = Duration::from_secs(10);
 
 #[tokio::test]
+async fn child_model_call_usage_replays_once_and_rejects_superseded_writers() {
+    use bamboo_domain::{
+        ModelCallStatus, ModelTokenUsage, ProviderModelCallUsage, ProviderUsageEvidence,
+    };
+    use uuid::Uuid;
+
+    let call = ProviderModelCallUsage {
+        call_id: Uuid::new_v4(),
+        provider_id: Some("synthetic-provider".into()),
+        model_id: Some("model".into()),
+        status: ModelCallStatus::Success,
+        usage: ProviderUsageEvidence::Confirmed {
+            counts: ModelTokenUsage {
+                input_tokens: Some(13),
+                cache_read_input_tokens: Some(0),
+                ..Default::default()
+            },
+            total_tokens: None,
+        },
+    };
+    let (data, owner, base, directory) = {
+        let f = Fixture::new().await;
+        let unbound = crate::LockedSessionStore::new(f.a.clone());
+        assert!(!unbound.records_model_call_usage());
+        let bound = Arc::new(
+            unbound
+                .bind_child_actor_writer(f.owner.clone(), f.a.clone(), f.publisher())
+                .unwrap(),
+        );
+        assert!(bound.records_model_call_usage());
+        for (session_id, birth) in [
+            (ROOT, f.base.created_at),
+            (CHILD, f.base.created_at + LeaseDuration::seconds(1)),
+        ] {
+            assert_eq!(
+                bound
+                    .commit_model_call_usage(session_id, birth, call.clone())
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput,
+            );
+        }
+        let (first, second) = tokio::join!(
+            bound.commit_model_call_usage(CHILD, f.base.created_at, call.clone()),
+            f.b.commit_child_model_call_usage(&f.owner, call.clone())
+        );
+        first.unwrap();
+        second.unwrap();
+        let directory = f.directory();
+        (f._home, f.owner, f.base, directory)
+    };
+
+    let reopened = SessionStoreV2::new(data.path().into()).await.unwrap();
+    reopened
+        .commit_child_model_call_usage(&owner, call.clone())
+        .await
+        .unwrap();
+    let original = reopened
+        .load_child_model_call_usage(ROOT, CHILD, call.call_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(original.root_session_id, ROOT);
+    assert_eq!(original.child_session_id, CHILD);
+    assert_eq!(original.session_created_at, base.created_at);
+    assert_eq!(original.run_id, owner.fence.run_id);
+    assert_eq!(original.activation_attempt, owner.fence.attempt);
+    assert_eq!(original.call, call);
+    let conflicting = ProviderModelCallUsage {
+        usage: ProviderUsageEvidence::Unavailable,
+        ..call.clone()
+    };
+    assert_eq!(
+        reopened
+            .commit_child_model_call_usage(&owner, conflicting)
+            .await
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::AlreadyExists,
+    );
+
+    reopened
+        .finish_activation(&owner.fence, Utc::now(), ActorActivationFinish::Succeeded)
+        .await
+        .unwrap();
+    let now = Utc::now();
+    let activation = reopened
+        .claim_activation(&ActorActivationClaim {
+            actor_id: CHILD.into(),
+            run_id: "local-run-b".into(),
+            lease_owner: "tokio-owner-b".into(),
+            lease_expires_at: now + LeaseDuration::minutes(1),
+            inbox_generation: 0,
+            placement_ref: None,
+            now,
+        })
+        .await
+        .unwrap();
+    let replacement = ChildActorRuntimeWrite::from_session(activation.fence(), &base).unwrap();
+    reopened
+        .start_activation(&replacement.fence, Utc::now())
+        .await
+        .unwrap();
+    let next = ProviderModelCallUsage {
+        call_id: Uuid::new_v4(),
+        status: ModelCallStatus::Cancelled,
+        usage: ProviderUsageEvidence::Unavailable,
+        ..call.clone()
+    };
+    for stale_call in [call.clone(), next.clone()] {
+        assert_eq!(
+            reopened
+                .commit_child_model_call_usage(&owner, stale_call)
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock,
+        );
+    }
+    assert_eq!(
+        reopened
+            .load_child_model_call_usage(ROOT, CHILD, next.call_id)
+            .await
+            .unwrap(),
+        None,
+    );
+    assert_eq!(
+        reopened
+            .commit_child_model_call_usage(&replacement, call.clone())
+            .await
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::AlreadyExists,
+    );
+    reopened
+        .commit_child_model_call_usage(&replacement, next.clone())
+        .await
+        .unwrap();
+    let accepted = reopened
+        .load_child_model_call_usage(ROOT, CHILD, next.call_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(accepted.run_id, replacement.fence.run_id);
+    assert_eq!(accepted.activation_attempt, replacement.fence.attempt);
+    assert_eq!(accepted.call, next);
+    assert_eq!(
+        reopened
+            .load_child_model_call_usage(ROOT, CHILD, call.call_id)
+            .await
+            .unwrap(),
+        Some(original),
+    );
+    assert_eq!(
+        std::fs::read_dir(directory)
+            .unwrap()
+            .filter(|entry| entry
+                .as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("child-model-call-usage-"))
+            .count(),
+        2,
+    );
+}
+
+#[tokio::test]
 async fn task_status_update_uses_the_current_native_child_writer() {
     use bamboo_domain::{TaskItem, TaskItemStatus};
 

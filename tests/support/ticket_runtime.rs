@@ -3,7 +3,7 @@
 use actix_web::{web, App, HttpResponse, HttpServer};
 use serde_json::{json, Value};
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
@@ -87,7 +87,12 @@ pub async fn get(client: &reqwest::Client, base: &str, path: &str) -> Value {
     serde_json::from_str(&body).unwrap()
 }
 
-pub async fn post(client: &reqwest::Client, base: &str, path: &str, request: &Value) -> Value {
+async fn post_response(
+    client: &reqwest::Client,
+    base: &str,
+    path: &str,
+    request: &Value,
+) -> (reqwest::StatusCode, String) {
     let response = client
         .post(format!("{base}{path}"))
         .json(request)
@@ -96,8 +101,54 @@ pub async fn post(client: &reqwest::Client, base: &str, path: &str, request: &Va
         .unwrap_or_else(|error| panic!("POST {path} transport failed before response: {error:?}"));
     let status = response.status();
     let body = response.text().await.unwrap();
+    (status, body)
+}
+
+pub async fn post(client: &reqwest::Client, base: &str, path: &str, request: &Value) -> Value {
+    let (status, body) = post_response(client, base, path, request).await;
     assert!(status.is_success(), "POST {path}: {status} {body}");
     serde_json::from_str(&body).unwrap()
+}
+
+pub async fn dispatch_with_settings_retry(
+    client: &reqwest::Client,
+    base: &str,
+    request: &Value,
+) -> Value {
+    let (status, body) = dispatch_response_with_settings_retry(client, base, request).await;
+    assert!(
+        status.is_success(),
+        "POST /tickets/dispatch for {}: {status} {body}",
+        request["operation_id"]
+    );
+    serde_json::from_str(&body).unwrap()
+}
+
+pub async fn dispatch_response_with_settings_retry(
+    client: &reqwest::Client,
+    base: &str,
+    request: &Value,
+) -> (reqwest::StatusCode, String) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (status, body) = post_response(client, base, "/tickets/dispatch", request).await;
+        let settings_locked = status == reqwest::StatusCode::LOCKED
+            && serde_json::from_str::<Value>(&body).is_ok_and(|response| {
+                response["error"]["message"]
+                    == "resource_blocked: Retry the dispatch after Work settings finish updating."
+            });
+        if !settings_locked {
+            return (status, body);
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "POST /tickets/dispatch for {}: {status} {body}",
+            request["operation_id"]
+        );
+        // This refusal precedes publication. Keep the exact prepared command
+        // and retry it once the settings writer releases the lock.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 pub async fn command(client: &reqwest::Client, base: &str, id: &str, operations: Value) -> Value {
@@ -189,7 +240,7 @@ async fn wait_for_host(
     });
 }
 
-fn listener_started(log: &[u8], start: u64, base: &str) -> bool {
+pub(super) fn listener_started(log: &[u8], start: u64, base: &str) -> bool {
     let Ok(start) = usize::try_from(start) else {
         return false;
     };
@@ -203,23 +254,6 @@ fn listener_started(log: &[u8], start: u64, base: &str) -> bool {
     String::from_utf8_lossy(current)
         .lines()
         .any(|line| line.ends_with(&expected))
-}
-
-#[test]
-fn startup_log_rejects_previous_launch_and_foreign_listener() {
-    let base = "http://127.0.0.1:46443/api/v1";
-    let old = b"Unified server running on http://127.0.0.1:46443\n";
-    assert!(!listener_started(old, old.len() as u64, base));
-    assert!(!listener_started(
-        b"Unified server running on http://127.0.0.1:46444\n",
-        0,
-        base
-    ));
-    assert!(!listener_started(b"Failed to bind listener\n", 0, base));
-    assert!(!listener_started(old, u64::MAX, base));
-    let mut appended = old.to_vec();
-    appended.extend_from_slice(b"INFO Unified server running on http://127.0.0.1:46443\n");
-    assert!(listener_started(&appended, old.len() as u64, base));
 }
 
 pub type ControlledResponse = fn(&Value, &Probe) -> Option<(Value, &'static str)>;
@@ -673,9 +707,12 @@ impl Fixture {
     }
     async fn with_backend(fault: Option<(&str, &str)>, legacy_worker: bool) -> Self {
         let _startup = HOST_STARTUP.lock().await;
+        let fixture_tmpdir = std::env::var_os("BAMBOO_TICKET_FIXTURE_TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
         let temp = tempfile::Builder::new()
             .prefix("bamboo-1481-ticket-lifecycle-")
-            .tempdir_in("/tmp")
+            .tempdir_in(fixture_tmpdir)
             .unwrap()
             .keep();
         let data = temp.canonicalize().unwrap().join("host");
@@ -767,7 +804,7 @@ impl Fixture {
     pub async fn finish(mut self) {
         drop(self.host.take());
         self.probe.release.notify_waiters();
-        self.provider.stop(true).await;
+        self.provider.stop(false).await;
         std::fs::remove_dir_all(&self.temp).unwrap();
     }
 }

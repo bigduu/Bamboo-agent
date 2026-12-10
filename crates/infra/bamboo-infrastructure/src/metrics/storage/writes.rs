@@ -215,6 +215,30 @@ pub(super) fn apply_mutation_on_connection(
                 Ok(())
             })
         }
+        MetricsMutation::ModelCallPrefixCache(usage) => {
+            let input_tokens = i64::try_from(usage.input_tokens).map_err(|_| {
+                MetricsError::InvalidData("provider input exceeds SQLite range".into())
+            })?;
+            let cache_read_input_tokens =
+                i64::try_from(usage.cache_read_input_tokens).map_err(|_| {
+                    MetricsError::InvalidData("provider cache reads exceed SQLite range".into())
+                })?;
+            execute_cached(
+                connection,
+                "INSERT INTO model_call_prefix_cache
+                    (call_id, session_id, completed_at, input_tokens, cache_read_input_tokens)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(call_id) DO NOTHING",
+                params![
+                    usage.call_id,
+                    usage.session_id,
+                    format_timestamp(usage.completed_at),
+                    input_tokens,
+                    cache_read_input_tokens,
+                ],
+            )?;
+            Ok(())
+        }
         MetricsMutation::ToolStarted {
             tool_call_id,
             round_id,

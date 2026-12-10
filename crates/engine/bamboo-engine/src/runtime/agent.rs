@@ -428,6 +428,25 @@ impl Agent {
         }
     }
 
+    /// Use the Host's captured model limits without consulting disk or the provider.
+    #[doc(hidden)]
+    pub fn configured_chat_model_ceilings(
+        &self,
+        config: &bamboo_config::Config,
+        model: &str,
+    ) -> Option<(u32, u32)> {
+        let section = self
+            .runtime
+            .model_limits_section
+            .as_ref()
+            .map(|section| section.snapshot());
+        crate::runtime::runner::round_lifecycle::configured_model_ceilings(
+            section.as_ref().map(|snapshot| snapshot.data.as_ref()),
+            config.extra.get("model_limits"),
+            model,
+        )
+    }
+
     /// Resolve the selected auxiliary route against the Host's model limits.
     #[doc(hidden)]
     pub async fn effective_auxiliary_model_budget(

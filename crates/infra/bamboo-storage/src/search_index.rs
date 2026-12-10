@@ -13,6 +13,9 @@ mod delta;
 #[cfg(test)]
 mod incremental_tests;
 mod schema;
+mod visible;
+
+pub use visible::{visible_message_preview, VisibleMessageSearchCandidate};
 
 const INDEX_RECENT_DAYS: i64 = 7;
 const PURGE_OLDER_THAN_DAYS: i64 = 10;
@@ -46,6 +49,11 @@ fn open_db(db_path: &Path) -> std::io::Result<Connection> {
         .map_err(|e| to_io_error(format!("sqlite busy_timeout failed: {e}")))?;
     conn.pragma_update(None, "synchronous", "NORMAL")
         .map_err(|e| to_io_error(format!("sqlite pragma synchronous failed: {e}")))?;
+    register_message_matcher(&conn)?;
+    Ok(conn)
+}
+
+pub(super) fn register_message_matcher(conn: &Connection) -> std::io::Result<()> {
     conn.create_scalar_function(
         SESSION_MATCH_CLASS_FUNCTION,
         2,
@@ -56,8 +64,7 @@ fn open_db(db_path: &Path) -> std::io::Result<Connection> {
             Ok(session_content_match_class(&content, &query))
         },
     )
-    .map_err(|e| to_io_error(format!("sqlite register search matcher failed: {e}")))?;
-    Ok(conn)
+    .map_err(|e| to_io_error(format!("sqlite register search matcher failed: {e}")))
 }
 
 #[derive(Debug, Clone)]
@@ -228,6 +235,20 @@ impl SessionSearchIndex {
         task::spawn_blocking(move || search_db(&db_path, &query, limit))
             .await
             .map_err(|error| to_io_error(format!("session search query join error: {error}")))?
+    }
+
+    /// Select visible user and assistant message candidates within a
+    /// caller-selected corpus. The Host validates candidates against storage.
+    pub async fn search_visible_message_candidates(
+        &self,
+        query: String,
+        allowed_sessions: HashSet<String>,
+        limit: usize,
+    ) -> std::io::Result<Vec<VisibleMessageSearchCandidate>> {
+        let db_path = self.db_path.clone();
+        task::spawn_blocking(move || visible::search(&db_path, &query, allowed_sessions, limit))
+            .await
+            .map_err(|error| to_io_error(format!("visible message search join error: {error}")))?
     }
 
     /// Search message content in exactly one Session.
@@ -496,34 +517,46 @@ ORDER BY session_messages_search_fts.rank
 LIMIT ?2
 "#;
 
-// The projection FTS is candidate-only. Its helper-token document lengths must
-// never influence relevance, so rank comes from the canonical content-only FTS
-// when the original token-prefix query is representable there. Helper-only
-// substring hits retain a NULL rank and fall through to deterministic recency.
+// Restrict each FTS scan to the rowid range of the relevant messages. Use one
+// canonical content-only FTS cursor to reuse BM25 corpus statistics across the
+// candidate rows. Helper-only substring hits retain a NULL rank.
 const SESSION_MESSAGE_SEARCH_SQL: &str = r#"
-SELECT
-    m.message_id,
-    m.message_index,
-    m.role,
-    (SELECT bm25(session_messages_search_fts)
-     FROM session_messages_search_fts
-     WHERE session_messages_search_fts MATCH ?6
-       AND session_messages_search_fts.rowid = m.search_rowid) AS rank,
-    m.content,
-    m.compressed,
-    m.created_at,
-    length(m.content) AS content_len,
-    bamboo_session_match_class(m.content, ?4) AS match_class
-FROM session_messages_current_search_fts
-JOIN session_messages_search m
-  ON m.session_id = session_messages_current_search_fts.session_id
- AND m.message_id = session_messages_current_search_fts.message_id
-WHERE session_messages_current_search_fts MATCH ?1
-  AND m.session_id = ?2
-  AND m.message_index < ?3
-  AND m.history_search_artifact = 0
-  AND bamboo_session_match_class(m.content, ?4) > 0
-ORDER BY match_class DESC, rank IS NULL, rank, m.message_index DESC
+WITH session_rowids AS MATERIALIZED (
+    SELECT min(search_rowid) AS first_row, max(search_rowid) AS last_row
+    FROM session_messages_search
+    WHERE session_id = ?2 AND message_index < ?3 AND history_search_artifact = 0
+), candidates AS MATERIALIZED (
+    SELECT m.search_rowid, bamboo_session_match_class(m.content, ?4) AS match_class
+    FROM session_messages_current_search_fts
+    JOIN session_messages_search m
+      ON m.session_id = session_messages_current_search_fts.session_id
+     AND m.message_id = session_messages_current_search_fts.message_id
+    WHERE session_messages_current_search_fts MATCH ?1
+      AND session_messages_current_search_fts.rowid BETWEEN
+          (SELECT first_row FROM session_rowids) AND (SELECT last_row FROM session_rowids)
+      AND m.session_id = ?2
+      AND m.message_index < ?3
+      AND m.history_search_artifact = 0
+      AND bamboo_session_match_class(m.content, ?4) > 0
+), candidate_rowids AS MATERIALIZED (
+    SELECT min(search_rowid) AS first_row, max(search_rowid) AS last_row FROM candidates
+), canonical_ranks AS MATERIALIZED (
+    SELECT session_messages_search_fts.rowid AS search_rowid,
+           bm25(session_messages_search_fts) AS rank
+    FROM session_messages_search_fts
+    CROSS JOIN candidates
+    WHERE session_messages_search_fts MATCH ?6
+      AND session_messages_search_fts.rowid BETWEEN
+          (SELECT first_row FROM candidate_rowids) AND (SELECT last_row FROM candidate_rowids)
+      AND candidates.search_rowid = session_messages_search_fts.rowid
+)
+SELECT m.message_id, m.message_index, m.role, canonical_ranks.rank, m.content, m.compressed,
+       m.created_at, length(m.content) AS content_len, candidates.match_class
+FROM candidates
+JOIN session_messages_search m ON m.search_rowid = candidates.search_rowid
+LEFT JOIN canonical_ranks ON canonical_ranks.search_rowid = candidates.search_rowid
+ORDER BY candidates.match_class DESC, canonical_ranks.rank IS NULL,
+         canonical_ranks.rank, m.message_index DESC
 LIMIT ?5
 "#;
 
@@ -940,6 +973,11 @@ fn session_content_match_class(content: &str, query: &str) -> i64 {
 /// message content using the same literal/lexical contract as the SQLite UDF.
 pub fn session_message_content_matches(content: &str, query: &str) -> bool {
     session_content_match_class(content, query) > 0
+}
+
+pub(super) fn message_search_plan(query: &str) -> (Option<String>, bool) {
+    let plan = session_message_query_plan(query);
+    (plan.fts_query, plan.needs_literal_fallback)
 }
 
 /// Identify generated self-history call/result messages so derived current-
@@ -1379,7 +1417,7 @@ fn read_compressed_cache_db(
     })
 }
 
-fn literal_excerpt(content: &str, query: &str, max_chars: usize) -> String {
+pub(super) fn literal_excerpt(content: &str, query: &str, max_chars: usize) -> String {
     let content_len = content.chars().count();
     if content_len <= max_chars {
         return content.to_string();
@@ -2166,6 +2204,64 @@ mod tests {
             .any(|m| m.match_type == "message" || m.match_type == "session"));
     }
 
+    #[test]
+    #[ignore = "release benchmark for current-Session search in a shared index"]
+    fn benchmark_scoped_history_search_in_shared_index() {
+        use std::time::Instant;
+
+        const SELECTED_MESSAGES: usize = 256;
+        const LIMIT: usize = 20;
+        const SAMPLES: usize = 20;
+
+        fn add_session(path: &Path, id: &str, message_count: usize) {
+            let mut session = Session::new(id, "test-model");
+            for index in 0..message_count {
+                let mut message = Message::user("needle shared history keyword fixture");
+                message.id = format!("message-{index}");
+                session.messages.push(message);
+            }
+            upsert_session_db(path, &session, None).unwrap();
+        }
+
+        for unrelated in [0, 20_000, 100_000] {
+            let temp = TempDir::new().unwrap();
+            let path = temp.path().join("search.db");
+            init_db(&path).unwrap();
+            let add_archive = |group| {
+                for batch in 0..unrelated / 2_000 {
+                    add_session(&path, &format!("archive-{group}-{batch}"), 1_000);
+                }
+            };
+            add_archive("before");
+            add_session(&path, "selected", SELECTED_MESSAGES);
+            add_archive("after");
+
+            let mut samples = Vec::with_capacity(SAMPLES);
+            for iteration in 0..=SAMPLES {
+                let started = Instant::now();
+                let page =
+                    search_session_messages_db(&path, "selected", "needle", usize::MAX, &[], LIMIT)
+                        .unwrap();
+                let elapsed = started.elapsed();
+                assert!(page
+                    .matches
+                    .iter()
+                    .map(|item| item.message_index)
+                    .eq((SELECTED_MESSAGES - LIMIT..SELECTED_MESSAGES).rev()));
+                assert!(page.matches.iter().all(|item| item.rank.is_some()));
+                if iteration > 0 {
+                    samples.push(elapsed);
+                }
+            }
+            samples.sort_unstable();
+            println!(
+                "BENCH scoped-history unrelated={unrelated} p50_us={} p95_us={}",
+                samples[(SAMPLES - 1) / 2].as_micros(),
+                samples[(SAMPLES * 95).div_ceil(100) - 1].as_micros(),
+            );
+        }
+    }
+
     #[tokio::test]
     async fn session_scoped_search_reads_compressed_and_active_messages_without_mutation() {
         let temp = TempDir::new().expect("tempdir");
@@ -2413,6 +2509,52 @@ mod tests {
             "current-Session candidates must rank against canonical content, not helper grams"
         );
         assert!(current_session.matches[0].rank.is_some());
+    }
+
+    #[tokio::test]
+    async fn session_scoped_search_ranks_interleaved_rows_before_the_boundary() {
+        let temp = TempDir::new().unwrap();
+        let index = SessionSearchIndex::new(temp.path().join("search.db"));
+        index.init().await.unwrap();
+
+        let mut selected = Session::new("interleaved-target", "fixture-model");
+        let mut exact = Message::user("needle first");
+        exact.id = "exact".to_string();
+        selected.add_message(exact);
+        index.upsert_session(&selected).await.unwrap();
+
+        let mut other = Session::new("interleaved-other", "fixture-model");
+        let mut shared_id = Message::user("needle");
+        shared_id.id = "exact".to_string();
+        other.add_message(shared_id);
+        index.upsert_session(&other).await.unwrap();
+
+        let mut helper_only = Message::user("hayneedle");
+        helper_only.id = "substring".to_string();
+        selected.add_message(helper_only);
+        index.upsert_session(&selected).await.unwrap();
+
+        let page = index
+            .search_messages_in_session(&selected.id, "needle", usize::MAX, &[], 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            page.matches
+                .iter()
+                .map(|hit| hit.message_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["exact", "substring"],
+        );
+        assert!(page.matches[0].rank.is_some());
+        assert!(page.matches[1].rank.is_none());
+
+        let bounded = index
+            .search_messages_in_session(&selected.id, "needle", 1, &[], 10)
+            .await
+            .unwrap();
+        assert_eq!(bounded.matches.len(), 1);
+        assert_eq!(bounded.matches[0].message_id, "exact");
+        assert_eq!(bounded.matches[0].rank, page.matches[0].rank);
     }
 
     #[tokio::test]

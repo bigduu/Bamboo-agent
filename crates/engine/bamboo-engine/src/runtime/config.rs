@@ -136,6 +136,9 @@ pub struct GoldConfig {
     /// automation behaviors.
     #[serde(default)]
     pub auto_continue_enabled: bool,
+    /// Opt into Gold observations after work rounds in an autonomous Goal.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub post_round_evaluation_enabled: bool,
     /// Optional dedicated model for Gold evaluation. Falls back to fast model,
     /// then the main chat model when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -174,6 +177,7 @@ impl Default for GoldConfig {
             enabled: false,
             auto_answer_enabled: false,
             auto_continue_enabled: false,
+            post_round_evaluation_enabled: false,
             model_name: None,
             goal: None,
             evaluation_prompt: None,
@@ -976,6 +980,7 @@ pub struct AgentLoopConfig {
     pub(crate) guidance_active_run_id: Option<String>,
     /// Durable logical-session inbox admitted at safe round boundaries.
     pub(crate) session_inbox: Option<Arc<dyn bamboo_domain::SessionInboxPort>>,
+    pub(crate) mcp_task_messenger: Option<Arc<crate::SessionMessenger>>,
     pub(crate) live_bootstrap_host: Option<Arc<dyn LiveBootstrapHost>>,
     pub(crate) interrupted_resume_context: bool,
     pub(crate) gold_target_resolver: Option<GoldTargetResolver>,
@@ -1107,6 +1112,8 @@ pub struct AgentLoopConfig {
     pub(crate) message_digests: super::runner::round_lifecycle::MessageDigests,
     /// Feature flags controlling prompt-time memory injection behavior.
     pub(crate) prompt_memory_flags: PromptMemoryFlags,
+    /// The Host's Jiandu store when Project Dream orientation is enabled.
+    pub(crate) project_dream_store: Option<bamboo_memory::memory_store::MemoryStore>,
     /// Maximum tool calls allowed per round (default: 80).
     pub(crate) max_tool_calls_per_round: usize,
     /// Maximum consecutive failures per tool before circuit breaker (default: 3).
@@ -1236,6 +1243,7 @@ impl Default for AgentLoopConfig {
             persistence: None,
             guidance_active_run_id: None,
             session_inbox: None,
+            mcp_task_messenger: None,
             live_bootstrap_host: None,
             interrupted_resume_context: false,
             gold_target_resolver: None,
@@ -1277,6 +1285,7 @@ impl Default for AgentLoopConfig {
             vision_description_reuse: Default::default(),
             message_digests: Default::default(),
             prompt_memory_flags: PromptMemoryFlags::default(),
+            project_dream_store: None,
             max_tool_calls_per_round: 80,
             max_consecutive_failures_per_tool: 3,
             per_tool_timeout_secs: 120,
@@ -1400,11 +1409,18 @@ impl AgentLoopConfig {
     /// This requires Gold to be enabled, a goal to be set, AND auto-continue to
     /// be on. Only then is the `update_goal` self-report tool surfaced to the
     /// model and the terminal double-check allowed to veto a premature stop.
-    /// When Gold is enabled without auto-continue, the evaluator stays purely
-    /// observational (legacy behavior).
+    /// Gold observation is controlled independently of terminal continuation.
     pub fn goal_loop_active(&self) -> bool {
         self.gold_config.as_ref().is_some_and(|cfg| {
             cfg.enabled && cfg.auto_continue_enabled && cfg.effective_goal().is_some()
+        })
+    }
+
+    /// The post-round observer uses the Gold switch for observe-only sessions.
+    /// Autonomous Goal sessions explicitly enable post-round observation.
+    pub(crate) fn post_round_gold_config(&self) -> Option<&GoldConfig> {
+        self.gold_config.as_ref().filter(|gold| {
+            gold.enabled && (gold.post_round_evaluation_enabled || !self.goal_loop_active())
         })
     }
 

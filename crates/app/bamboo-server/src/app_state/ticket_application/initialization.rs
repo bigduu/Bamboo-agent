@@ -341,6 +341,7 @@ impl TicketApplication {
         let service_slot = self.service.clone();
         let service_publisher = self.service_publisher.clone();
         let work_config = self.config.clone();
+        let project_scan_wake = self.project_scan_wake.clone();
         let created = Arc::new(AtomicBool::new(false));
         let created_job = created.clone();
         let operation = Box::new(move || {
@@ -378,13 +379,18 @@ impl TicketApplication {
                     "New scope requires recovery",
                 ));
             }
-            let service = Arc::new(Self::bind_work_start_check(service, work_config));
+            let service = Arc::new(Self::bind_ticket_service(
+                service,
+                work_config,
+                project_scan_wake.clone(),
+            ));
             service_slot.set(service.clone()).map_err(|_| {
                 io::Error::new(io::ErrorKind::WouldBlock, "concurrent initialization")
             })?;
             if let Some(publish) = service_publisher.get() {
                 publish(service);
             }
+            project_scan_wake.notify_one();
             created_job.store(true, Ordering::Release);
             Ok(())
         });

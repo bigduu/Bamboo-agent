@@ -65,7 +65,7 @@ async fn output(
     run: &str,
     birth: Option<&str>,
 ) -> (StatusCode, Value) {
-    output_from_peer(state, id, run, birth, "127.0.0.1:5700").await
+    output_from_peer(state, id, run, birth, "127.0.0.1:5700", None).await
 }
 async fn output_from_peer(
     state: &web::Data<AppState>,
@@ -73,6 +73,7 @@ async fn output_from_peer(
     run: &str,
     birth: Option<&str>,
     peer: &str,
+    min_version: Option<u64>,
 ) -> (StatusCode, Value) {
     let app = test::init_service(
         App::new()
@@ -81,8 +82,12 @@ async fn output_from_peer(
             .configure(crate::configure_routes),
     )
     .await;
+    let mut uri = format!("/api/v1/sessions/{id}/runs/{run}/output");
+    if let Some(min_version) = min_version {
+        uri.push_str(&format!("?min_version={min_version}"));
+    }
     let mut req = test::TestRequest::get()
-        .uri(&format!("/api/v1/sessions/{id}/runs/{run}/output"))
+        .uri(&uri)
         .peer_addr(peer.parse().unwrap())
         .insert_header(("Origin", "http://127.0.0.1:1420"));
     if let Some(birth) = birth {
@@ -109,15 +114,34 @@ async fn start_output_receipt(
     provider: &OutputProvider,
     input: Value,
 ) -> (Value, String) {
+    let run = start_output_without_reader(state, id, key, provider, &input).await;
+    committed_visible_text(
+        state,
+        id,
+        &run,
+        input["session_created_at"].as_str().unwrap(),
+        key,
+    )
+    .await;
+    (input, run)
+}
+
+async fn start_output_without_reader(
+    state: &web::Data<AppState>,
+    id: &str,
+    key: &str,
+    provider: &OutputProvider,
+    input: &Value,
+) -> String {
     assert!(
         input["message_id"].is_string(),
         "actual accepted receipt required: {input}"
     );
     let (status, body, _) = request_headers(
         state,
-        &format!("/api/v1/execute/{id}"),
-        json!({}),
-        &receipt_headers(&input, key),
+        "/api/v1/chat",
+        serde_json::json!({"action":"resume","session_id":id,"execution":{}}),
+        &receipt_headers(input, key),
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
@@ -127,14 +151,21 @@ async fn start_output_receipt(
     )
     .await
     .unwrap();
-    let run = body["run_id"].as_str().unwrap().to_owned();
+    body["run_id"].as_str().unwrap().to_owned()
+}
+async fn committed_visible_text(
+    state: &web::Data<AppState>,
+    id: &str,
+    run: &str,
+    birth: &str,
+    key: &str,
+) {
     // Provider production precedes the asynchronous fenced forwarder. Wait
     // for real HTTP publication, rather than treating provider entry as ACK.
-    let birth = input["session_created_at"].as_str().unwrap();
     let expected = format!("visible answer for {key}");
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
         loop {
-            let (status, published) = output(state, id, &run, Some(birth)).await;
+            let (status, published) = output(state, id, run, Some(birth)).await;
             assert_eq!(status, StatusCode::OK, "{published}");
             if published["output"]["messages"]
                 .as_array()
@@ -147,14 +178,13 @@ async fn start_output_receipt(
     })
     .await
     .expect("selected visible text was not published through the real HTTP output boundary");
-    (input, run)
 }
 async fn committed_output(state: &web::Data<AppState>, id: &str, run: &str, birth: &str) -> Value {
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
         loop {
             let (status, body) = output(state, id, run, Some(birth)).await;
             assert_eq!(status, StatusCode::OK, "{body}");
-            if body["output"]["history_committed"] == true {
+            if body["output"]["history_committed"] == true && body["runner_status"] == "completed" {
                 return body;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -162,6 +192,13 @@ async fn committed_output(state: &web::Data<AppState>, id: &str, run: &str, birt
     })
     .await
     .unwrap()
+}
+
+async fn wait_for_output_finalization(state: &web::Data<AppState>, id: &str) {
+    let finalized = state.agent_runners.read().await[id].wait_for_exact_finalization();
+    tokio::time::timeout(std::time::Duration::from_secs(15), finalized)
+        .await
+        .expect("runner must finish before simulating eviction");
 }
 
 #[actix_web::test]
@@ -190,6 +227,9 @@ async fn run_output_real_selected_execution_replays_after_history_and_never_foll
     let replay = committed_output(&state, id, &run, birth).await;
     assert_eq!(replay["output"]["terminal"], "complete");
     assert_eq!(replay["output"]["messages"], live["output"]["messages"]);
+    assert!(
+        replay["output"]["version"].as_u64().unwrap() > live["output"]["version"].as_u64().unwrap()
+    );
     let (status, again) = output(&state, id, &run, Some(birth)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(again, replay);
@@ -224,7 +264,8 @@ async fn run_output_real_selected_execution_replays_after_history_and_never_foll
         start_output_receipt(&state, id, "OUTPUT_TWO", &provider, next_input).await;
     assert_ne!(run, next_run);
     let (status, old) = output(&state, id, &run, Some(birth)).await;
-    assert_eq!(status, StatusCode::GONE, "{old}");
+    assert_eq!(status, StatusCode::OK, "{old}");
+    assert_eq!(old, replay);
     assert!(!old.to_string().contains("OUTPUT_TWO"));
     let (status, next) = output(&state, id, &next_run, Some(birth)).await;
     assert_eq!(status, StatusCode::OK, "{next}");
@@ -235,21 +276,175 @@ async fn run_output_real_selected_execution_replays_after_history_and_never_foll
     assert!(matches!(done(&state, id).await, AgentStatus::Completed));
     let final_output = committed_output(&state, id, &next_run, birth).await;
     assert_eq!(final_output["output"]["terminal"], "complete");
-    // Original runner reclamation removes replay; no durable/history fallback.
+    // Reclaim the live runner before reading from the durable checkpoint.
     state.agent_runners.write().await.remove(id);
     assert_eq!(
-        output(&state, id, &next_run, Some(birth)).await.0,
-        StatusCode::GONE
+        output(&state, id, &next_run, Some(birth)).await,
+        (StatusCode::OK, final_output.clone())
     );
     drop(state);
-    let restarted = state_for_restart(home.path()).await;
+    let restarted = web::Data::new(app_state(home.path(), Arc::new(RestartProbe::default())).await);
+    let version = final_output["output"]["version"].as_u64().unwrap();
     assert_eq!(
-        output(&restarted, id, &next_run, Some(birth)).await.0,
+        output_from_peer(
+            &restarted,
+            id,
+            &next_run,
+            Some(birth),
+            "127.0.0.1:5700",
+            Some(version)
+        )
+        .await,
+        (StatusCode::OK, final_output)
+    );
+    assert_eq!(
+        output_from_peer(
+            &restarted,
+            id,
+            &next_run,
+            Some(birth),
+            "127.0.0.1:5700",
+            Some(version + 1)
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        output(&restarted, id, &run, Some(birth)).await,
+        (StatusCode::OK, replay)
+    );
+    // Startup can service the deliberately pending sibling independently.
+    assert!(restarted
+        .agent_runners
+        .read()
+        .await
+        .get(id)
+        .is_none_or(|runner| runner.run_id != run && runner.run_id != next_run));
+}
+
+#[actix_web::test]
+async fn run_output_fresh_host_reads_disconnected_partial_checkpoint() {
+    let _proof = HTTP_PROOF.lock().await;
+    let home = tempfile::tempdir().unwrap();
+    let provider = OutputProvider::new(false);
+    let first = state(home.path(), provider.clone()).await;
+    let id = "run-output-fresh-partial";
+    seed(&first, id).await;
+    let input = chat(&first, id, "DISCONNECTED_PREFIX").await;
+    let birth = input["session_created_at"].as_str().unwrap();
+    let run =
+        start_output_without_reader(&first, id, "DISCONNECTED_PREFIX", &provider, &input).await;
+
+    let probe = Arc::new(RestartProbe::default());
+    let fresh = state(home.path(), probe.clone()).await;
+    let partial = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            let (status, body) = output(&fresh, id, &run, Some(birth)).await;
+            if status == StatusCode::OK && body.to_string().contains("DISCONNECTED_PREFIX") {
+                break body;
+            }
+            assert!(
+                matches!(status, StatusCode::OK | StatusCode::GONE),
+                "{body}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("partial output is checkpointed without a live reader");
+    assert_eq!(partial["runner_status"], "unknown");
+    assert!(partial["output"]["terminal"].is_null());
+    assert_eq!(partial["output"]["history_committed"], false);
+    assert_eq!(partial["input"]["message_id"], input["message_id"]);
+    assert_eq!(partial["output_truncated"], false);
+    assert!(!partial.to_string().contains("PRIVATE_REASONING_NOT_OUTPUT"));
+    let version = partial["output"]["version"].as_u64().unwrap();
+    assert!(version > 0);
+    assert_eq!(
+        output_from_peer(
+            &fresh,
+            id,
+            &run,
+            Some(birth),
+            "127.0.0.1:5700",
+            Some(version)
+        )
+        .await,
+        (StatusCode::OK, partial)
+    );
+    assert!(!fresh.agent_runners.read().await.contains_key(id));
+    assert!(probe.purposes.lock().unwrap().is_empty());
+    provider.release.notify_one();
+    assert!(matches!(done(&first, id).await, AgentStatus::Completed));
+    let terminal = committed_output(&fresh, id, &run, birth).await;
+    assert_eq!(terminal["output"]["terminal"], "complete");
+    assert!(terminal["output"]["version"].as_u64().unwrap() > version);
+    assert!(!fresh.agent_runners.read().await.contains_key(id));
+    assert!(probe.purposes.lock().unwrap().is_empty());
+}
+
+#[actix_web::test]
+async fn run_output_checkpoint_expires_and_rejects_a_stale_conversation_ledger() {
+    let _proof = HTTP_PROOF.lock().await;
+    let home = tempfile::tempdir().unwrap();
+    let provider = OutputProvider::new(false);
+    let first = state(home.path(), provider.clone()).await;
+    let id = "run-output-retention";
+    seed(&first, id).await;
+    let (input, run) = start_output(&first, id, "RETAINED_EXACT_TEXT", &provider).await;
+    let birth = input["session_created_at"].as_str().unwrap();
+    provider.release.notify_one();
+    assert!(matches!(done(&first, id).await, AgentStatus::Completed));
+    let final_output = committed_output(&first, id, &run, birth).await;
+    let checkpoint_dir = home.path().join("selected-run-output-v1");
+    let checkpoint_path = std::fs::read_dir(checkpoint_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .unwrap();
+    let fresh = state(home.path(), Arc::new(RestartProbe::default())).await;
+    let age_checkpoint = || {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&checkpoint_path)
+            .unwrap();
+        let expired = std::time::SystemTime::now() - std::time::Duration::from_secs(301);
+        file.set_modified(expired).unwrap();
+    };
+    age_checkpoint();
+    assert_eq!(
+        output(&fresh, id, &run, Some(birth)).await.0,
         StatusCode::GONE
     );
-}
-async fn state_for_restart(home: &Path) -> web::Data<AppState> {
-    state(home, Arc::new(RestartProbe::default())).await
+    assert_eq!(
+        output(&first, id, &run, Some(birth)).await,
+        (StatusCode::OK, final_output.clone())
+    );
+    assert_eq!(
+        output(&fresh, id, &run, Some(birth)).await,
+        (StatusCode::OK, final_output)
+    );
+    drop(first);
+    let bytes = std::fs::read(&checkpoint_path).unwrap();
+    let mut different_generation: Value = serde_json::from_slice(&bytes).unwrap();
+    // Inject a checkpoint with a different ledger while keeping the exact
+    // lifetime, receipt and run. A normal Root writer cannot install a reset.
+    different_generation["identity"]["conversation_ledger_sha256"] = json!("b".repeat(64));
+    std::fs::write(
+        &checkpoint_path,
+        serde_json::to_vec(&different_generation).unwrap(),
+    )
+    .unwrap();
+    let (status, body) = output(&fresh, id, &run, Some(birth)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(!body.to_string().contains("RETAINED_EXACT_TEXT"));
+
+    std::fs::write(&checkpoint_path, bytes).unwrap();
+    age_checkpoint();
+    let (status, body) = output(&fresh, id, &run, Some(birth)).await;
+    assert_eq!(status, StatusCode::GONE);
+    assert!(!body.to_string().contains("RETAINED_EXACT_TEXT"));
 }
 
 #[actix_web::test]
@@ -292,6 +487,7 @@ async fn run_output_real_cancel_and_error_keep_exact_visible_prefix() {
             },
             "{final_status:?}"
         );
+        wait_for_output_finalization(&state, id).await;
         let body = tokio::time::timeout(std::time::Duration::from_secs(15), async {
             loop {
                 let (status, body) = output(&state, id, &run, Some(birth)).await;
@@ -313,6 +509,11 @@ async fn run_output_real_cancel_and_error_keep_exact_visible_prefix() {
         assert!(body.to_string().contains("VISIBLE_PREFIX"));
         assert!(!body.to_string().contains("PRIVATE_REASONING_NOT_OUTPUT"));
         assert_eq!(body["run_id"], run);
+        state.agent_runners.write().await.remove(id);
+        assert_eq!(
+            output(&state, id, &run, Some(birth)).await,
+            (StatusCode::OK, body)
+        );
     }
 }
 
@@ -439,8 +640,8 @@ async fn run_output_cancelled_before_binding_never_starts_title_or_primary() {
     });
     let (status, body, _) = request_headers(
         &state,
-        &format!("/api/v1/execute/{id}"),
-        json!({}),
+        "/api/v1/chat",
+        serde_json::json!({"action":"resume","session_id":id,"execution":{}}),
         &receipt_headers(&input, "cancel-before-output"),
     )
     .await;
@@ -503,7 +704,7 @@ async fn run_output_waits_for_root_recreation_and_rechecks_supervisor_owner() {
         } else {
             "127.0.0.1:5700"
         };
-        let mut read = Box::pin(output_from_peer(&state, id, &run, Some(birth), peer));
+        let mut read = Box::pin(output_from_peer(&state, id, &run, Some(birth), peer, None));
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(100), &mut read)
                 .await
@@ -578,23 +779,40 @@ async fn root_chat_receipt_actual_http_retry_conflict_selected_cancel_and_siblin
     assert!(sibling["ingress_seq"].as_u64().unwrap() > 0);
 
     let chat_body = json!({"session_id":id,"message":"ROOT_CHAT_SELECTED"});
-    let chat_headers = [("Idempotency-Key", "root-chat-returned-receipt".to_owned())];
-    let (status, raw, _) =
+    let chat_headers = [
+        ("Idempotency-Key", "root-chat-returned-receipt".to_owned()),
+        ("Bamboo-Session-Created-At", birth.to_owned()),
+        ("Bamboo-Output-Scope", "activation-receipt".to_owned()),
+    ];
+    let (status, raw, headers) =
         request_headers(&state, "/api/v1/chat", chat_body.clone(), &chat_headers).await;
-    assert_eq!(status, StatusCode::CREATED, "{raw}");
-    assert!(
-        raw["message_id"].is_string(),
-        "real Root Chat must return its receipt: {raw}"
+    assert_eq!(status, StatusCode::ACCEPTED, "{raw}");
+    let run = raw["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        headers.get("bamboo-input-id").unwrap(),
+        raw["message_id"].as_str().unwrap()
+    );
+    assert_eq!(
+        headers.get("bamboo-ingress-seq").unwrap().to_str().unwrap(),
+        raw["ingress_seq"].to_string()
+    );
+    assert_eq!(
+        headers.get("bamboo-output-scope").unwrap(),
+        "activation-receipt"
     );
     assert!(raw["ingress_seq"].as_u64().unwrap() > sibling["ingress_seq"].as_u64().unwrap());
     assert_ne!(raw["message_id"], sibling["message_id"]);
-    assert!(deferred.requests.lock().unwrap().iter().any(
+    assert!(!deferred.requests.lock().unwrap().iter().any(
         |(target, generation)| target == id && Some(*generation) == raw["ingress_seq"].as_u64()
     ));
-    let (status, retry, _) =
+    let (status, retry, retry_headers) =
         request_headers(&state, "/api/v1/chat", chat_body.clone(), &chat_headers).await;
-    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(status, StatusCode::ACCEPTED);
     assert_eq!(retry, raw);
+    assert_eq!(
+        retry_headers.get("bamboo-input-id").unwrap(),
+        headers.get("bamboo-input-id").unwrap()
+    );
     let (status, _, _) = request_headers(
         &state,
         "/api/v1/chat",
@@ -603,13 +821,13 @@ async fn root_chat_receipt_actual_http_retry_conflict_selected_cancel_and_siblin
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(state.session_inbox.inspect(id).await.unwrap().pending, 2);
-    assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
-
-    let mut selected = raw.clone();
-    selected["session_created_at"] = json!(birth);
-    let (selected, run) =
-        start_output_receipt(&state, id, "ROOT_CHAT_SELECTED", &provider, selected).await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        provider.entered.notified(),
+    )
+    .await
+    .unwrap();
+    committed_visible_text(&state, id, &run, birth, "ROOT_CHAT_SELECTED").await;
     let (status, visible) = output(&state, id, &run, Some(birth)).await;
     assert_eq!(status, StatusCode::OK, "{visible}");
     assert_eq!(visible["input"]["message_id"], raw["message_id"]);
@@ -640,18 +858,9 @@ async fn root_chat_receipt_actual_http_retry_conflict_selected_cancel_and_siblin
         cancelled["output"]["messages"],
         visible["output"]["messages"]
     );
-    let (status, replay, _) = request_headers(
-        &state,
-        &format!("/api/v1/execute/{id}"),
-        json!({}),
-        &receipt_headers(&selected, "ROOT_CHAT_SELECTED"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::ACCEPTED);
-    assert_eq!(replay["run_id"], run);
     let (status, retry, _) =
         request_headers(&state, "/api/v1/chat", chat_body, &chat_headers).await;
-    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(status, StatusCode::ACCEPTED);
     assert_eq!(retry, raw);
     assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
     assert_eq!(state.session_inbox.inspect(id).await.unwrap().pending, 1);
@@ -684,7 +893,8 @@ async fn root_chat_receipt_real_coordinator_can_consume_before_execute_without_o
     // Keep the actual AppState coordinator here; no scheduling port is replaced.
     let body = json!({"session_id":id,"message":"ROOT_CHAT_AUTO_CONSUMED"});
     let headers = [("Idempotency-Key", "root-chat-real-coordinator".to_owned())];
-    let (status, raw, _) = request_headers(&state, "/api/v1/chat", body.clone(), &headers).await;
+    let (status, raw, _) =
+        request_headers(&state, "/__test/chat/admit", body.clone(), &headers).await;
     assert_eq!(status, StatusCode::CREATED, "{raw}");
     assert!(raw["message_id"].is_string(), "{raw}");
     assert!(raw["ingress_seq"].as_u64().unwrap() > 0);
@@ -703,13 +913,13 @@ async fn root_chat_receipt_real_coordinator_can_consume_before_execute_without_o
         .unwrap());
     let actual_run = state.agent_runners.read().await[id].run_id.clone();
     assert_ne!(actual_run, bootstrap_run);
-    let (status, retry, _) = request_headers(&state, "/api/v1/chat", body, &headers).await;
+    let (status, retry, _) = request_headers(&state, "/__test/chat/admit", body, &headers).await;
     assert_eq!(status, StatusCode::CREATED);
     assert_eq!(retry, raw);
     let (status, rejected, _) = request_headers(
         &state,
-        &format!("/api/v1/execute/{id}"),
-        json!({}),
+        "/api/v1/chat",
+        serde_json::json!({"action":"resume","session_id":id,"execution":{}}),
         &receipt_headers(&input, "never-adopt-auto-owner"),
     )
     .await;
@@ -825,14 +1035,21 @@ async fn retry_preparation_keeps_retained_output_and_replay_until_execute() {
             .await
             .is_none());
     }
-    // A real successor reservation may replace this one retained output. Retry
-    // itself added no User input and did not dispatch an execution or a tool.
-    let (status, successor, _) =
-        request_headers(&state, &format!("/api/v1/execute/{id}"), json!({}), &[]).await;
+    // The successor replaces the live runner. Read the original run by its
+    // exact identity after the new runner has taken the slot.
+    let (status, successor, _) = request_headers(
+        &state,
+        "/api/v1/chat",
+        serde_json::json!({"action":"resume","session_id":id,"execution":{}}),
+        &[],
+    )
+    .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{successor}");
     assert_ne!(successor["run_id"].as_str().unwrap(), run);
-    let (status, _) = output(&state, id, &run, Some(birth)).await;
-    assert_eq!(status, StatusCode::GONE);
+    assert_eq!(
+        output(&state, id, &run, Some(birth)).await,
+        (StatusCode::OK, before)
+    );
     tokio::time::timeout(
         std::time::Duration::from_secs(30),
         provider.entered.notified(),

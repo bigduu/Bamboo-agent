@@ -8,6 +8,10 @@ use chrono::Utc;
 use serde_json::json;
 use std::{future::Future, pin::Pin};
 
+use crate::execution::child_completion::{
+    is_local_chat_delegation_parent, LOCAL_CHAT_DELEGATION_ROLE,
+};
+
 use super::helpers::{
     append_subagent_delegation_contract, compute_status_guidance,
     format_child_assignment_with_background, metadata_text, normalize_non_empty_optional,
@@ -176,6 +180,11 @@ async fn create_child_action_inner(
             .is_some_and(|v| v == "true");
     let profile = match pinned_profile {
         Some(profile) => Some(profile),
+        None if input.subagent_type == LOCAL_CHAT_DELEGATION_ROLE
+            && is_local_chat_delegation_parent(&input.parent_session) =>
+        {
+            None
+        }
         None => {
             port.resolve_named_profile(&input.parent_session, &input.subagent_type)
                 .await?
@@ -899,15 +908,17 @@ pub async fn get_child_action(
         "latest_user_message",
         &mut truncated_fields,
     );
-    let guidance = bounded_overview_field(
-        Some(compute_status_guidance(
+    let guidance = if port.is_child_stop_unconfirmed(&child).await {
+        "The Host could not confirm that this Child stopped. Verify that the original execution has stopped before retrying the assignment or starting a replacement."
+            .to_owned()
+    } else {
+        compute_status_guidance(
             status.as_deref(),
             runner_info.as_ref(),
             child.has_pending_injected_messages(),
-        )),
-        "guidance",
-        &mut truncated_fields,
-    );
+        )
+    };
+    let guidance = bounded_overview_field(Some(guidance), "guidance", &mut truncated_fields);
 
     let mut result = json!({
         "child_session_id": child.id,
@@ -1307,6 +1318,72 @@ pub async fn send_message_to_child_action_with_gate(
     wait_if_queued: bool,
     admission_gate: Option<&bamboo_domain::AdmissionGate>,
 ) -> Result<serde_json::Value, ChildSessionError> {
+    send_message_to_child(
+        port,
+        parent,
+        child_session_id,
+        message,
+        auto_run,
+        interrupt_running,
+        idempotency_key,
+        DeliveryWait::legacy(wait_if_queued),
+        admission_gate,
+    )
+    .await
+}
+
+/// Deliver a compact chat follow-up while the parent continues.
+pub async fn send_background_chat_to_child(
+    port: &dyn ChildSessionPort,
+    parent: &Session,
+    child_session_id: String,
+    message: String,
+    tool_call_id: &str,
+    admission_gate: Option<&AdmissionGate>,
+) -> Result<serde_json::Value, ChildSessionError> {
+    send_message_to_child(
+        port,
+        parent,
+        child_session_id,
+        message,
+        Some(true),
+        None,
+        Some(tool_call_id),
+        DeliveryWait::BackgroundChat,
+        admission_gate,
+    )
+    .await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeliveryWait {
+    WaitIfQueued,
+    Continue,
+    BackgroundChat,
+}
+
+impl DeliveryWait {
+    fn legacy(wait_if_queued: bool) -> Self {
+        if wait_if_queued {
+            Self::WaitIfQueued
+        } else {
+            Self::Continue
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_message_to_child(
+    port: &dyn ChildSessionPort,
+    parent: &Session,
+    child_session_id: String,
+    message: String,
+    auto_run: Option<bool>,
+    interrupt_running: Option<bool>,
+    idempotency_key: Option<&str>,
+    wait: DeliveryWait,
+    admission_gate: Option<&AdmissionGate>,
+) -> Result<serde_json::Value, ChildSessionError> {
     let child = port
         .load_child_for_parent(&parent.id, &child_session_id)
         .await?;
@@ -1338,7 +1415,7 @@ pub async fn send_message_to_child_action_with_gate(
                     tool_call_id,
                     message: &message,
                     auto_run: should_auto_run,
-                    wait_if_queued,
+                    wait_if_queued: wait == DeliveryWait::WaitIfQueued,
                 },
                 admission_gate,
             )
@@ -1362,7 +1439,7 @@ pub async fn send_message_to_child_action_with_gate(
         should_auto_run,
         is_running,
         idempotency_key,
-        wait_if_queued,
+        wait,
         admission_gate,
         None,
     )
@@ -1400,7 +1477,7 @@ pub async fn deliver_stopped_child_steering(
         true,
         is_running,
         Some(&record.key.tool_call_id),
-        record.wait_if_queued,
+        DeliveryWait::legacy(record.wait_if_queued),
         None,
         Some(record),
     )
@@ -1416,7 +1493,7 @@ async fn deliver_child_message(
     should_auto_run: bool,
     is_running: bool,
     idempotency_key: Option<&str>,
-    wait_if_queued: bool,
+    wait: DeliveryWait,
     delivery_gate: Option<&AdmissionGate>,
     steering: Option<&ChildSteeringRecord>,
 ) -> Result<serde_json::Value, ChildSessionError> {
@@ -1424,6 +1501,7 @@ async fn deliver_child_message(
     // On an idle child, `auto_run=false` must retain the historical draft-only
     // behavior regardless of that otherwise-inert flag.
     if should_route_child_message_through_inbox(is_running, should_auto_run) {
+        let wait_if_queued = wait == DeliveryWait::WaitIfQueued;
         // An idle child's SessionInbox delivery can reserve and execute its
         // activation inside send_session_message. Arm the parent's durable wait
         // first, then remove it if delivery did not actually queue a new run.
@@ -1435,6 +1513,7 @@ async fn deliver_child_message(
         let attempt = delivery_key
             .filter(|key| {
                 armed_wait
+                    || wait == DeliveryWait::BackgroundChat
                     || (wait_if_queued
                         && parent
                             .agent_runtime_state
@@ -1472,9 +1551,19 @@ async fn deliver_child_message(
             return Err(rollback_failed_delivery_wait(port, parent, &child.id, arm, error).await);
         }
         let send = async {
-            if let Some(record) = steering {
+            if wait == DeliveryWait::BackgroundChat {
+                port.send_background_child_chat(
+                    &parent.id,
+                    &child.id,
+                    message,
+                    delivery_key,
+                    delivery_gate,
+                )
+                .await
+            } else if let Some(record) = steering {
                 port.send_interrupted_child_message(parent, child, record)
                     .await
+                    .map(|delivery| (delivery, false))
             } else {
                 port.send_session_message_with_gate(
                     &parent.id,
@@ -1484,6 +1573,7 @@ async fn deliver_child_message(
                     delivery_gate,
                 )
                 .await
+                .map(|delivery| (delivery, false))
             }
         };
         // The detached owner must not hold a newly armed parent wait while a
@@ -1500,7 +1590,7 @@ async fn deliver_child_message(
             },
             None => send.await,
         };
-        let delivery = match delivery {
+        let (delivery, replayed_legacy_delivery) = match delivery {
             Ok(delivery) => delivery,
             Err(error) => {
                 return Err(
@@ -1560,6 +1650,12 @@ async fn deliver_child_message(
         let reserved =
             activation == Some(bamboo_domain::SessionActivationDisposition::ActivationReserved);
         let wait_result = match attempt.as_ref() {
+            Some(attempt) if replayed_legacy_delivery => {
+                // The older delivery's receipt is exact. Its wait still
+                // needs its own recorded rollback before it can be released.
+                release_delivery_wait(port, parent, &child.id, attempt, false).await
+            }
+            _ if wait == DeliveryWait::BackgroundChat => Ok(ChildDeliveryWaitOutcome::NoWait),
             Some(attempt) if reserved => {
                 port.update_parent_delivery_wait(
                     parent,
@@ -1600,7 +1696,7 @@ async fn deliver_child_message(
             Err(error) => {
                 tracing::warn!(parent_session_id = %parent.id, child_session_id = %child.id,
                     message_id = %delivery.id, %error, "Could not confirm the parent wait after Child Inbox delivery");
-                Some(if reserved {
+                Some(if reserved && wait_if_queued {
                     "parent_wait_confirmation_failed"
                 } else {
                     "parent_wait_rollback_failed"

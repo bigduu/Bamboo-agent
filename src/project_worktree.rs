@@ -399,18 +399,55 @@ mod tests {
         git(&project, &["add", "README.md"]).await;
         git(&project, &["commit", "-m", "initial"]).await;
 
-        let worktree = create_with_heartbeat_interval(&project, "leased", Duration::from_millis(5))
+        let heartbeat_interval = Duration::from_millis(5);
+        let worktree = create_with_heartbeat_interval(&project, "leased", heartbeat_interval)
             .await
             .expect("create leased worktree");
         let retention = Duration::from_millis(30);
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        assert_eq!(gc_orphans(&project, retention).await.expect("live gc"), 0);
+        let observation_timeout = Duration::from_secs(5);
+        let marker = ownership_marker(&worktree.project_root, "leased");
+        let modified = |path: &Path| {
+            std::fs::metadata(path)
+                .and_then(|metadata| metadata.modified())
+                .expect("read worktree lease timestamp")
+        };
+        let is_expired = |modified: SystemTime| modified.elapsed().is_ok_and(|age| age > retention);
+        let checkout_modified = modified(&worktree.path);
+        let initial_marker = modified(&marker);
+        tokio::time::timeout(observation_timeout, async {
+            while !is_expired(checkout_modified) || modified(&marker) <= initial_marker {
+                tokio::time::sleep(heartbeat_interval).await;
+            }
+        })
+        .await
+        .expect("the live heartbeat should renew the marker on an aged checkout");
+        assert_eq!(
+            gc_orphans(&worktree.project_root, retention)
+                .await
+                .expect("live gc"),
+            0
+        );
         assert!(worktree.path.exists(), "live lease must prevent reaping");
 
-        let marker = ownership_marker(&worktree.project_root, "leased");
         stop_lease_heartbeat(&marker).await;
-        tokio::time::sleep(Duration::from_millis(45)).await;
-        assert_eq!(gc_orphans(&project, retention).await.expect("stale gc"), 1);
+        let removed = tokio::time::timeout(observation_timeout, async {
+            loop {
+                let last_heartbeat = modified(&marker);
+                if is_expired(last_heartbeat) {
+                    let removed = gc_orphans(&worktree.project_root, retention)
+                        .await
+                        .expect("stale gc");
+                    // A queued file write can renew the marker after the task joins.
+                    if removed != 0 || modified(&marker) == last_heartbeat {
+                        break removed;
+                    }
+                }
+                tokio::time::sleep(heartbeat_interval).await;
+            }
+        })
+        .await
+        .expect("the last heartbeat marker should expire");
+        assert_eq!(removed, 1, "expired lease should be collected");
         assert!(!worktree.path.exists(), "expired lease should be reaped");
     }
 

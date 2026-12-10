@@ -31,8 +31,8 @@ pub use actions::{
     build_session_tree_action, cancel_child_action, create_child_action,
     create_idle_child_draft_action, create_shared_child_action, create_ticket_child_action,
     delete_child_action, deliver_stopped_child_steering, get_child_action,
-    rollback_failed_wait_launch, run_child_action, send_message_to_child_action,
-    send_message_to_child_action_with_gate, update_child_action,
+    rollback_failed_wait_launch, run_child_action, send_background_chat_to_child,
+    send_message_to_child_action, send_message_to_child_action_with_gate, update_child_action,
     update_child_action_with_background, ChildSessionUpdate, SessionTreeNode,
 };
 pub use depth_policy::validate_spawn_parent;
@@ -415,6 +415,10 @@ pub trait ChildSessionPort: Send + Sync {
     ) -> Result<Session, ChildSessionError> {
         self.load_child_for_parent(caller_id, child_id).await
     }
+    /// Inspect the current physical stop observation for an authorized Child.
+    async fn is_child_stop_unconfirmed(&self, _child: &Session) -> bool {
+        false
+    }
     /// Read bounded operational evidence for an already authorized direct child.
     /// Implementations without a durable diagnostic source must say so.
     async fn inspect_child_diagnostics(
@@ -605,6 +609,27 @@ pub trait ChildSessionPort: Send + Sync {
             idempotency_key,
         )
         .await
+    }
+    /// Return the durable delivery and whether it replays the original,
+    /// older immediate send. Backends without that observation preserve the
+    /// pending wait and still use their usual cancellation-aware delivery.
+    async fn send_background_child_chat(
+        &self,
+        source_session_id: &str,
+        target_session_id: &str,
+        message: &str,
+        idempotency_key: Option<&str>,
+        gate: Option<&AdmissionGate>,
+    ) -> Result<(ChildSessionMessageDelivery, bool), ChildSessionError> {
+        self.send_session_message_with_gate(
+            source_session_id,
+            target_session_id,
+            message,
+            idempotency_key,
+            gate,
+        )
+        .await
+        .map(|delivery| (delivery, false))
     }
     /// Commit the live parent's posture plus a validated workspace when
     /// reusing a resident. Persistence happens before the runtime workspace is

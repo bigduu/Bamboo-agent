@@ -4,6 +4,74 @@
 const assert = require("node:assert/strict");
 const { execFileSync } = require("node:child_process");
 
+const dependencyGraphPaths = [
+  ":(glob)**/Cargo.toml",
+  ":(glob)**/Cargo.lock",
+  ":(glob)**/.cargo/config",
+  ":(glob)**/.cargo/config.toml",
+  ":(glob)**/rust-toolchain",
+  ":(glob)**/rust-toolchain.toml",
+  ".github/workflows/ci.yml",
+  "scripts/ci-change-scope.cjs",
+  "scripts/check-msrv.py",
+];
+
+const targetedPaths = {
+  "jiandu-registry": [
+    "Cargo.lock",
+    "crates/infra/bamboo-memory/**",
+    "crates/app/bamboo-server/src/app_state/ticket_application*",
+    "crates/app/bamboo-server/src/app_state/ticket_application/**",
+    "crates/app/bamboo-server/tests/native_work_memory_source.rs",
+  ],
+  "root-birth-lint": [
+    "crates/infra/bamboo-storage/src/v2.rs",
+    "crates/infra/bamboo-storage/src/v2/default_actor_context.rs",
+    "crates/infra/bamboo-storage/src/v2/host_session_scope.rs",
+    "crates/infra/bamboo-storage/src/v2/host_root_create.rs",
+    "crates/infra/bamboo-storage/src/v2/supervisor*.rs",
+    "crates/infra/bamboo-storage/src/v2/root_birth_tests.rs",
+  ],
+  "planner-lint": [
+    "crates/app/bamboo-server/src/app_state/tools.rs",
+    "crates/engine/bamboo-engine/src/session_app/child_session/planner_artifact.rs",
+    "crates/engine/bamboo-engine/src/session_app/child_session/result_projection.rs",
+    "crates/engine/bamboo-engine/src/session_app/child_completion_coordinator.rs",
+    "crates/engine/bamboo-engine/src/runtime/runner/loop_execution/pipeline.rs",
+    "crates/infra/bamboo-memory/src/plan_store.rs",
+    "tests/required_child_context_packet.rs",
+  ],
+  "observer-lint": [
+    "crates/core/bamboo-domain/src/session/supervisor_management.rs",
+    "crates/core/bamboo-domain/src/storage.rs",
+    "crates/infra/bamboo-storage/src/v2.rs",
+    "crates/infra/bamboo-storage/src/v2/supervisor*.rs",
+    "crates/infra/bamboo-storage/src/v2/child_wait_control_plane.rs",
+    "crates/engine/bamboo-engine/src/external_agents/**",
+    "crates/engine/bamboo-engine/src/runtime/runner/loop_execution/pipeline.rs",
+    "crates/app/bamboo-server/src/app_state/supervisor_observer*.rs",
+    "crates/app/bamboo-server/src/tools/child_session_adapter.rs",
+    "crates/app/bamboo-server-tools/src/session_inspector/scoped_context.rs",
+    "crates/core/bamboo-domain/src/observer_subscription.rs",
+    "crates/infra/bamboo-storage/src/context_view.rs",
+    "crates/infra/bamboo-storage/src/session_inbox*.rs",
+    "crates/infra/bamboo-storage/src/v2/observer_subscriptions.rs",
+    "crates/infra/bamboo-storage/src/v2/supervisor_management.rs",
+    "crates/app/bamboo-server-tools/src/session_inspector/**",
+    "crates/app/bamboo-server/src/app_state/observer_subscription*.rs",
+    "crates/app/bamboo-server/src/app_state/observer_fault_tests.rs",
+    "crates/app/bamboo-server/src/app_state/builder.rs",
+    "crates/app/bamboo-server/src/app_state/mod.rs",
+    "crates/app/bamboo-server/src/app_state/wake_reconciler.rs",
+    "crates/engine/bamboo-engine/src/runtime/runner/state_bridge.rs",
+  ],
+  "release-cargo-isolation": [
+    "scripts/release-cargo-sandbox*",
+    "scripts/release-cargo-upload*",
+    ".github/workflows/publish-crate.yml",
+  ],
+};
+
 function documentationOnly(files) {
   return files.length > 0 && files.every((file) =>
     /^[^/]+\.md$/u.test(file) || /^docs\/(?:[^/]+\/)*[^/]+\.md$/u.test(file));
@@ -15,12 +83,47 @@ function classify(base, merge) {
   const parents = execFileSync("git", ["show", "-s", "--format=%P", merge], { encoding: "utf8" }).trim().split(" ");
   assert.equal(parents.length, 2, "Expected the pull request merge snapshot");
   assert.equal(parents[0], base, "Pull request base differs from the tested merge");
-  const changed = execFileSync("git", ["diff", "--name-only", "--no-renames", "-z", base, merge, "--"], { encoding: "utf8" });
-  return documentationOnly(changed.split("\0").filter(Boolean));
+  return documentationOnly(changedPaths(base, merge));
+}
+
+function changedPaths(base, merge, paths = []) {
+  const args = ["diff", "--name-only", "--no-renames", "-z", base, merge, "--", ...paths];
+  return execFileSync("git", args, { encoding: "utf8" }).split("\0").filter(Boolean);
+}
+
+function targetedChecks(base, merge) {
+  const all = base === undefined;
+  const shared = [".github/workflows/ci.yml", "scripts/ci-change-scope.cjs"];
+  const selected = Object.keys(targetedPaths).filter(name => all ||
+    changedPaths(base, merge, [...shared, ...targetedPaths[name].map(path => ":(glob)" + path)]).length > 0);
+  return { targetedTests: selected, observerE2E: selected.includes("observer-lint") };
+}
+
+function printSelectedChecks(base, merge) {
+  const scope = targetedChecks(base, merge);
+  const cargoPreflight = base === undefined || changedPaths(base, merge, dependencyGraphPaths).length > 0;
+  console.log("targeted_tests=" + JSON.stringify(scope.targetedTests));
+  console.log("observer_e2e=" + scope.observerE2E);
+  console.log("cargo_preflight=" + cargoPreflight);
 }
 
 module.exports = { documentationOnly, classify };
 if (require.main === module) {
-  try { console.log(classify(process.argv[2], process.argv[3]) ? "true" : "false"); }
-  catch (error) { console.error(error.message); process.exitCode = 1; }
+  try {
+    const [base, merge, output] = process.argv.slice(2);
+    if (base === "--manual") {
+      printSelectedChecks();
+    } else {
+      const docsOnly = classify(base, merge);
+      if (output === "--github-output") {
+        console.log("docs_only=" + docsOnly);
+        printSelectedChecks(base, merge);
+      } else {
+        console.log(docsOnly);
+      }
+    }
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = 1;
+  }
 }

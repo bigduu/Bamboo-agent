@@ -2531,3 +2531,108 @@ async fn root_password_throttle_does_not_block_code_path() {
         "code path must be unaffected by the root-password throttle"
     );
 }
+
+#[actix_web::test]
+async fn local_install_target_returns_the_selected_host_skill_directory() {
+    let profiles = tempdir().unwrap();
+    for name in ["one", "two"] {
+        let profile = profiles.path().join(name);
+        let app_state = web::Data::new(AppState::new(profile.clone()).await.unwrap());
+        let app =
+            test::init_service(App::new().app_data(app_state).configure(configure_routes)).await;
+
+        let response = test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri("/api/v1/bamboo/skills/local-install-target")
+                .peer_addr("127.0.0.1:30242".parse().unwrap())
+                .insert_header((header::HOST, "127.0.0.1:9562"))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("no-store")
+        );
+        let body: serde_json::Value = test::read_body_json(response).await;
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "schema_version": 1,
+                "skills_dir": profile.join("skills").to_str().unwrap(),
+                "linked_bundles": "unsupported",
+            })
+        );
+
+        for (peer, host, extra) in [
+            ("192.0.2.1:30242", "127.0.0.1:9562", None),
+            ("127.0.0.1:30242", "remote.example:9562", None),
+            (
+                "127.0.0.1:30242",
+                "127.0.0.1:9562",
+                Some(("origin", "https://remote.example")),
+            ),
+            (
+                "127.0.0.1:30242",
+                "127.0.0.1:9562",
+                Some(("forwarded", "for=192.0.2.1")),
+            ),
+            (
+                "127.0.0.1:30242",
+                "127.0.0.1:9562",
+                Some(("x-forwarded-for", "192.0.2.1")),
+            ),
+        ] {
+            let mut req = test::TestRequest::get()
+                .uri("/api/v1/bamboo/skills/local-install-target")
+                .peer_addr(peer.parse().unwrap())
+                .insert_header((header::HOST, host));
+            if let Some(h) = extra {
+                req = req.insert_header(h);
+            }
+            assert_eq!(
+                test::call_service(&app, req.to_request()).await.status(),
+                StatusCode::FORBIDDEN,
+                "{peer} {host} {extra:?}"
+            );
+        }
+
+        let wrong_surface = test::TestRequest::get()
+            .uri("/openai/v1/bamboo/skills/local-install-target")
+            .peer_addr("127.0.0.1:30242".parse().unwrap())
+            .insert_header((header::HOST, "127.0.0.1:9562"))
+            .to_request();
+        assert_eq!(
+            test::call_service(&app, wrong_surface).await.status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+}
+
+#[actix_web::test]
+async fn local_install_target_does_not_bypass_required_bamboo_access() {
+    let data_dir = tempdir().unwrap();
+    let app_state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
+    let app = test::init_service(
+        App::new()
+            .app_data(app_state)
+            .app_data(crate::handlers::settings::RequireAccessPassword)
+            .configure(configure_routes),
+    )
+    .await;
+
+    let response = test::call_service(
+        &app,
+        test::TestRequest::get()
+            .uri("/api/v1/bamboo/skills/local-install-target")
+            .peer_addr("127.0.0.1:30242".parse().unwrap())
+            .insert_header((header::HOST, "127.0.0.1:9562"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}

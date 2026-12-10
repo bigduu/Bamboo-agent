@@ -11,6 +11,7 @@ pub(crate) mod runtime;
 mod types;
 
 pub use defaults::handler as defaults_handler;
+pub(crate) use handler::start_chat_turn;
 pub use handler::{handle_execute, handler, retry_waiting_handler};
 #[cfg(test)]
 pub(crate) use runtime::spawn_agent_execution;
@@ -54,3 +55,6 @@ pub(crate) mod scheduled_startup_test_hooks {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use tests::{checked_selection_probe, selection_probe};

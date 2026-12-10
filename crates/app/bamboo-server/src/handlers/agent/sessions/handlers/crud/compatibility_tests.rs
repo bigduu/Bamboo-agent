@@ -164,11 +164,7 @@ async fn session_version_http_future_is_readable_but_chat_and_execute_refuse_wit
                 )
                 .route(
                     "/chat",
-                    web::post().to(crate::handlers::agent::chat::handler),
-                )
-                .route(
-                    "/execute/{id}",
-                    web::post().to(crate::handlers::agent::execute::handler),
+                    web::post().to(crate::handlers::agent::chat::submit),
                 ),
         )
         .await;
@@ -180,8 +176,8 @@ async fn session_version_http_future_is_readable_but_chat_and_execute_refuse_wit
                 )
                 .to_request(),
             test::TestRequest::post()
-                .uri(&format!("/execute/{id}"))
-                .set_json(json!({}))
+                .uri("/chat")
+                .set_json(json!({"action":"resume","session_id":id}))
                 .to_request(),
         ] {
             let response = test::call_service(&app, request).await;

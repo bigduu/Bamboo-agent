@@ -80,12 +80,10 @@ object advertises `supported_modes: ["bounded", "until_cancelled"]`,
 `attempt_timeout_ms`. Clients must not infer support from a version string or
 send an unnegotiated mode to an older server that could ignore unknown fields.
 
-Continue the existing pending session using
-`POST /api/v1/sessions/{session_id}/execute` (legacy alias:
-`POST /api/v1/execute/{session_id}`):
+To continue work already pending in a session, send this body to `POST /api/v1/chat`.
 
 ```json
-{"upstream_retry":{"mode":"until_cancelled"}}
+{"action":"resume","session_id":"<session ID>","execution":{"upstream_retry":{"mode":"until_cancelled"}}}
 ```
 
 Omit the field, or send `{"upstream_retry":{"mode":"bounded"}}`, to retain

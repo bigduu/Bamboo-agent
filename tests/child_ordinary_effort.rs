@@ -150,9 +150,10 @@ async fn run_effort_fixture() {
         "model_ref":{"provider":"openai","model":"root-test"},
         "thinking_mode":"ultra","permission_mode":"bypass","reasoning_effort":"high","workspace_path":home_path
     })).await;
-    assert_eq!(response.status().as_u16(), 201);
-    let response = host.post(&format!("execute/{root_id}"), json!({})).await;
-    assert!(response.status().is_success(), "execute must start");
+    let status = response.status();
+    let receipt: Value = response.json().await.unwrap();
+    assert_eq!(status, reqwest::StatusCode::ACCEPTED, "{receipt}");
+    assert_eq!(receipt["status"], "started", "{receipt}");
     let (waiting_root, child_id) = tokio::time::timeout(Duration::from_secs(45), async {
         loop {
             let root = host.session(root_id).await;
@@ -350,6 +351,8 @@ async fn verify_reused_worker(home: &std::path::Path, base_url: &str, probe: &Pr
                 activation_run_id: Some(format!("ordinary-run-{index}")),
                 execution_epoch: index as u64 + 1,
                 forwarded_idle_drafts: false,
+                session_peer_discovery: false,
+                session_peer_send: false,
                 initial_session_messages: vec![],
                 secrets: Default::default(),
             }))
@@ -368,7 +371,9 @@ async fn verify_reused_worker(home: &std::path::Path, base_url: &str, probe: &Pr
                     ChildFrame::ApprovalRequest { .. } => {
                         panic!("ordinary effort cannot request authority")
                     }
-                    ChildFrame::OwnedTreeRequest { .. } => {
+                    ChildFrame::OwnedTreeRequest { .. }
+                    | ChildFrame::PeerTargetsRequest { .. }
+                    | ChildFrame::PeerMessageRequest { .. } => {
                         panic!("ordinary effort cannot request a Host tree")
                     }
                     ChildFrame::SubAgentRequest { .. } => {

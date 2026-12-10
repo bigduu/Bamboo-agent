@@ -1249,6 +1249,10 @@ async fn every_budget_rejects_the_whole_view_and_counts_non_candidate_entries() 
             ..default
         },
         ActorSnapshotLimits {
+            file_bytes: default.file_bytes + 1,
+            ..default
+        },
+        ActorSnapshotLimits {
             aggregate_read_bytes: 1,
             ..default
         },
@@ -2393,6 +2397,14 @@ impl Fixture {
             .unwrap()
     }
 
+    fn stamp_native_placement(&self, child: &mut Session, activation: &ActorActivation) {
+        let owner =
+            bamboo_domain::ChildActorRuntimeWrite::from_session(activation.fence(), child).unwrap();
+        self.store
+            .stamp_native_child_placement(child, &owner)
+            .unwrap();
+    }
+
     async fn local_checkpoint(
         &self,
         child: &mut Session,
@@ -2426,6 +2438,10 @@ impl Fixture {
                 uuid::Uuid::new_v4().to_string(),
             );
         }
+        self.save_local_observation(child, activation).await;
+    }
+
+    async fn save_local_observation(&self, child: &mut Session, activation: &ActorActivation) {
         let owner =
             bamboo_domain::ChildActorRuntimeWrite::from_session(activation.fence(), child).unwrap();
         self.store
@@ -2492,6 +2508,7 @@ async fn snapshot_v2_diagnostics_are_sidecar_only_private_and_leave_v1_exact() {
     old_wire["stream_cursor"] = serde_json::json!(current_v1.stream_cursor);
     assert_eq!(old_wire, serde_json::to_value(&current_v1).unwrap());
     assert_eq!(running.nodes[0].actor, current_v1.nodes[0]);
+    assert!(running.nodes[0].actor.placement_class.is_none());
 
     f.local_checkpoint(&mut child, &activation, "stop_unconfirmed")
         .await;
@@ -2563,6 +2580,88 @@ async fn snapshot_v2_diagnostics_are_sidecar_only_private_and_leave_v1_exact() {
 }
 
 #[tokio::test]
+async fn snapshot_v2_native_placement_is_bound_to_the_exact_attempt() {
+    let f = Fixture::new().await;
+    let mut child = f.child("native-placement-child", &f.root).await;
+    let activation = f.activate_local(&child, chrono::Duration::minutes(5)).await;
+    let v1 = f
+        .snapshot(&child.id, ActorSnapshotLimits::default())
+        .await
+        .unwrap();
+    f.stamp_native_placement(&mut child, &activation);
+    f.local_checkpoint(&mut child, &activation, "running").await;
+    let placed = f
+        .snapshot_v2(&child.id, ActorSnapshotLimits::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        placed.nodes[0].actor.placement_class,
+        Some(ActorPlacementClass::Local)
+    );
+    let wire = serde_json::to_string(&placed).unwrap();
+    assert!(!wire.contains(&child.metadata[NATIVE_CHILD_PLACEMENT_KEY]));
+    assert!(!wire.contains(&activation.lease_owner));
+
+    let sidecar = f.directory(&child.id).join(RUNTIME_SIDECAR_FILE);
+    let original = fs::read(&sidecar).await.unwrap();
+    f.edit(&child.id, RUNTIME_SIDECAR_FILE, |v| {
+        v["metadata"][NATIVE_CHILD_PLACEMENT_KEY] = serde_json::json!({"invalid": true});
+    })
+    .await;
+    let malformed = f
+        .snapshot_v2(&child.id, ActorSnapshotLimits::default())
+        .await
+        .unwrap();
+    assert!(malformed.nodes[0].actor.placement_class.is_none());
+    assert_eq!(malformed.nodes[0].local_task, placed.nodes[0].local_task);
+    fs::write(sidecar, original).await.unwrap();
+
+    let current_v1 = f
+        .snapshot(&child.id, ActorSnapshotLimits::default())
+        .await
+        .unwrap();
+    assert_eq!(v1.nodes, current_v1.nodes);
+    assert_eq!(v1.snapshot_id, current_v1.snapshot_id);
+
+    f.store
+        .finish_activation_observed(
+            &activation.fence(),
+            Utc::now(),
+            bamboo_domain::ActorActivationFinish::Succeeded,
+        )
+        .await
+        .unwrap();
+    let replacement = f.activate_local(&child, chrono::Duration::minutes(5)).await;
+    assert_eq!(activation.run_id, replacement.run_id);
+    assert_ne!(activation.activation_id, replacement.activation_id);
+    // Keep the previous placement stamp even when the other observation fields
+    // describe the new attempt with the same run and Child birth.
+    f.local_checkpoint(&mut child, &replacement, "running")
+        .await;
+    let replaced = f
+        .snapshot_v2(&child.id, ActorSnapshotLimits::default())
+        .await
+        .unwrap();
+    assert!(replaced.nodes[0].actor.placement_class.is_none());
+    assert_eq!(
+        replaced.nodes[0].local_task.as_ref().unwrap().state,
+        bamboo_domain::PublicLocalTaskState::Running
+    );
+
+    f.stamp_native_placement(&mut child, &replacement);
+    f.save_local_observation(&mut child, &replacement).await;
+    let rebound = f
+        .snapshot_v2(&child.id, ActorSnapshotLimits::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        rebound.nodes[0].actor.placement_class,
+        Some(ActorPlacementClass::Local)
+    );
+    assert_ne!(replaced.stream_cursor, rebound.stream_cursor);
+}
+
+#[tokio::test]
 async fn snapshot_v2_expiry_changes_only_derived_identity_and_rearms_remaining_running() {
     use bamboo_domain::{PublicLocalTaskReason as Reason, PublicLocalTaskState as State};
     let f = Fixture::new().await;
@@ -2571,12 +2670,23 @@ async fn snapshot_v2_expiry_changes_only_derived_identity_and_rearms_remaining_r
     let long = f.activate_local(&later, chrono::Duration::minutes(5)).await;
     f.local_checkpoint(&mut later, &long, "running").await;
     let short = f.activate_local(&soon, chrono::Duration::seconds(5)).await;
+    f.stamp_native_placement(&mut soon, &short);
     f.local_checkpoint(&mut soon, &short, "running").await;
     let first = f
         .snapshot_v2(&f.root.id, ActorSnapshotLimits::default())
         .await
         .unwrap();
     assert!((1000..=5000).contains(&first.refresh_after_ms.unwrap()));
+    assert_eq!(
+        first
+            .nodes
+            .iter()
+            .find(|node| node.actor.actor_id == soon.id)
+            .unwrap()
+            .actor
+            .placement_class,
+        Some(ActorPlacementClass::Local)
+    );
     let v1 = f
         .snapshot(&f.root.id, ActorSnapshotLimits::default())
         .await
@@ -2593,14 +2703,13 @@ async fn snapshot_v2_expiry_changes_only_derived_identity_and_rearms_remaining_r
     assert_eq!(first.stream_cursor, expired.stream_cursor);
     assert_ne!(first.snapshot_id, expired.snapshot_id);
     assert!((30001..=300000).contains(&expired.refresh_after_ms.unwrap()));
-    let observation = expired
+    let expired_node = expired
         .nodes
         .iter()
         .find(|n| n.actor.actor_id == soon.id)
-        .unwrap()
-        .local_task
-        .as_ref()
         .unwrap();
+    assert!(expired_node.actor.placement_class.is_none());
+    let observation = expired_node.local_task.as_ref().unwrap();
     assert_eq!(observation.state, State::StopUnconfirmed);
     assert_eq!(observation.reason, Some(Reason::LeaseExpiredWithoutStop));
     assert_eq!(observation.observed_at, Some(short.lease_expires_at));
@@ -2626,6 +2735,7 @@ async fn snapshot_v2_suppresses_stale_malformed_foreign_and_root_diagnostics() {
     let f = Fixture::new().await;
     let mut child = f.child("invalid-diagnostic-child", &f.root).await;
     let activation = f.activate_local(&child, chrono::Duration::minutes(5)).await;
+    f.stamp_native_placement(&mut child, &activation);
     f.local_checkpoint(&mut child, &activation, "stopped").await;
     let side_path = f.directory(&child.id).join(RUNTIME_SIDECAR_FILE);
     let original = fs::read(&side_path).await.unwrap();
@@ -2679,6 +2789,10 @@ async fn snapshot_v2_suppresses_stale_malformed_foreign_and_root_diagnostics() {
             .await
             .unwrap();
         assert!(diagnostic.nodes[0].local_task.is_none(), "accepted {key}");
+        assert!(
+            diagnostic.nodes[0].actor.placement_class.is_none(),
+            "projected native placement from invalid {key}"
+        );
         assert_eq!(diagnostic.refresh_after_ms, None);
         assert_eq!(
             baseline,
@@ -2693,22 +2807,21 @@ async fn snapshot_v2_suppresses_stale_malformed_foreign_and_root_diagnostics() {
     let row_path = f.directory(&child.id).join("actor-authority.json");
     let row = fs::read(&row_path).await.unwrap();
     for placement in [
-        serde_json::json!("remote"),
-        serde_json::json!("docker"),
-        serde_json::json!("ssh"),
+        ActorPlacementClass::Remote,
+        ActorPlacementClass::Docker,
+        ActorPlacementClass::Ssh,
     ] {
         f.edit(&child.id, "actor-authority.json", |v| {
             v["activation"]["placement_ref"] =
                 serde_json::json!({"class": placement, "lease_id": "PRIVATE-REMOTE-LEASE", "slot_epoch": 1})
         })
         .await;
-        assert!(f
+        let view = f
             .snapshot_v2(&child.id, ActorSnapshotLimits::default())
             .await
-            .unwrap()
-            .nodes[0]
-            .local_task
-            .is_none());
+            .unwrap();
+        assert!(view.nodes[0].local_task.is_none());
+        assert_eq!(view.nodes[0].actor.placement_class, Some(placement));
     }
     fs::write(row_path, row).await.unwrap();
     f.edit(&child.id, "actor-authority.json", |v| {
@@ -2772,6 +2885,59 @@ async fn snapshot_v2_reads_more_than_eight_mib_with_default_limits() {
         .unwrap_err(),
         Error::BudgetExceeded
     );
+}
+
+#[tokio::test]
+async fn larger_runtime_sidecars_still_count_toward_snapshot_read_budgets() {
+    let f = Fixture::new().await;
+    let child = f.child("large-runtime-child", &f.root).await;
+    let runtime = f.directory(&child.id).join(RUNTIME_SIDECAR_FILE);
+    let mut payload = fs::read(&runtime).await.unwrap();
+    payload.resize(768 * 1024, b' ');
+    fs::write(&runtime, &payload).await.unwrap();
+
+    let default = ActorSnapshotLimits::default();
+    let snapshot = f.snapshot_v2(&f.root.id, default).await.unwrap();
+    assert_eq!(snapshot.nodes.len(), 2);
+    for limits in [
+        ActorSnapshotLimits {
+            file_bytes: payload.len() - 1,
+            ..default
+        },
+        ActorSnapshotLimits {
+            aggregate_read_bytes: payload.len(),
+            ..default
+        },
+    ] {
+        assert_eq!(
+            f.snapshot_v2(&f.root.id, limits).await.unwrap_err(),
+            Error::BudgetExceeded
+        );
+    }
+}
+
+#[tokio::test]
+async fn presentation_and_actor_rows_keep_their_existing_file_caps() {
+    let f = Fixture::new().await;
+    let child = f.child("bounded-evidence-child", &f.root).await;
+    f.store.ensure_actor(&child.id).await.unwrap();
+    let default = ActorSnapshotLimits::default();
+    for file in [session_metadata::FILE_NAME, "actor-authority.json"] {
+        let path = f.directory(&child.id).join(file);
+        let original = fs::read(&path).await.unwrap();
+        let mut payload = original.clone();
+        payload.resize(512 * 1024, b' ');
+        fs::write(&path, &payload).await.unwrap();
+        f.snapshot_v2(&f.root.id, default).await.unwrap();
+        payload.push(b' ');
+        fs::write(&path, &payload).await.unwrap();
+        assert_eq!(
+            f.snapshot_v2(&f.root.id, default).await.unwrap_err(),
+            Error::BudgetExceeded,
+            "{file}"
+        );
+        fs::write(&path, original).await.unwrap();
+    }
 }
 
 #[tokio::test]

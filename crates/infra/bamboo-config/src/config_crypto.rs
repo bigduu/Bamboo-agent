@@ -8,7 +8,65 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use super::{Config, ProxyAuth};
+use crate::master_key::MasterKeyError;
 use crate::patch::ProviderApiKeyIntents;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum LegacyCredentialError {
+    #[error(transparent)]
+    MasterKey(#[from] MasterKeyError),
+    #[error("legacy credential could not be decrypted")]
+    DecryptionFailed,
+    #[error("legacy proxy authentication is invalid")]
+    InvalidProxyAuth,
+}
+
+impl LegacyCredentialError {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::MasterKey(error) => error.code(),
+            Self::DecryptionFailed => "legacy_decryption_failed",
+            Self::InvalidProxyAuth => "invalid_legacy_proxy_auth",
+        }
+    }
+}
+
+pub(crate) fn legacy_crypto_store_error(
+    error: anyhow::Error,
+    invalid_message: impl FnOnce() -> String,
+) -> crate::ConfigStoreError {
+    match error.downcast_ref::<MasterKeyError>() {
+        Some(error) => LegacyCredentialError::from(*error).into(),
+        None => crate::ConfigStoreError::Validation(invalid_message()),
+    }
+}
+
+pub(crate) fn decrypt_legacy_credential(ciphertext: &str) -> Result<String, LegacyCredentialError> {
+    crate::encryption::decrypt(ciphertext).map_err(|error| {
+        error
+            .downcast_ref::<MasterKeyError>()
+            .map_or(LegacyCredentialError::DecryptionFailed, |error| {
+                (*error).into()
+            })
+    })
+}
+
+fn decrypt_legacy_proxy_auth(ciphertext: &str) -> Result<ProxyAuth, LegacyCredentialError> {
+    let decrypted = decrypt_legacy_credential(ciphertext)?;
+    serde_json::from_str(&decrypted).map_err(|_| LegacyCredentialError::InvalidProxyAuth)
+}
+
+pub(crate) fn hydrate_legacy_credential(
+    plaintext: &mut String,
+    ciphertext: Option<&str>,
+) -> Result<(), LegacyCredentialError> {
+    if plaintext.trim().is_empty() {
+        if let Some(ciphertext) = ciphertext {
+            *plaintext = decrypt_legacy_credential(ciphertext)?;
+        }
+    }
+    Ok(())
+}
 
 trait CredentialResolver {
     fn resolve(
@@ -145,67 +203,53 @@ impl crate::BrokerClientConfig {
 impl Config {
     // ── Proxy auth ─────────────────────────────────────────────────────
 
-    /// Populate `proxy_auth` (plaintext) from `proxy_auth_encrypted` if present.
-    ///
-    /// Many parts of the code rely on `proxy_auth` being hydrated in-memory so
-    /// we can re-encrypt deterministically on save without ever persisting
-    /// plaintext credentials.
-    pub fn hydrate_proxy_auth_from_encrypted(&mut self) {
-        if self.proxy_auth_credential_ref.is_some() {
-            self.proxy_auth_encrypted = None;
-            return;
-        }
-        if self.proxy_auth.is_some() {
-            return;
-        }
-
-        // Backward compatibility:
-        // Older Bodhi/Tauri builds persisted proxy auth as per-scheme encrypted fields:
-        // `http_proxy_auth_encrypted` / `https_proxy_auth_encrypted`.
-        //
-        // Those live under `extra` (flatten) in the unified config. Seed the new
-        // `proxy_auth_encrypted` field so the rest of the code can stay uniform.
-        if self
-            .proxy_auth_encrypted
+    fn legacy_proxy_auth_ciphertext(&self) -> Option<&str> {
+        self.proxy_auth_encrypted
             .as_deref()
-            .map(|s| s.trim().is_empty())
-            .unwrap_or(true)
-        {
-            let legacy = self
-                .extra
-                .get("https_proxy_auth_encrypted")
-                .and_then(|v| v.as_str())
-                .or_else(|| {
-                    self.extra
-                        .get("http_proxy_auth_encrypted")
-                        .and_then(|v| v.as_str())
-                })
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string());
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| {
+                ["https_proxy_auth_encrypted", "http_proxy_auth_encrypted"]
+                    .into_iter()
+                    .filter_map(|field| self.extra.get(field)?.as_str())
+                    .map(str::trim)
+                    .find(|value| !value.is_empty())
+            })
+    }
 
-            if let Some(legacy) = legacy {
-                self.proxy_auth_encrypted = Some(legacy);
+    /// Hydrate legacy proxy authentication, preserving the original fields on failure.
+    pub fn hydrate_proxy_auth_from_encrypted(&mut self) -> Result<(), LegacyCredentialError> {
+        if self.proxy_auth_credential_ref.is_some() || self.proxy_auth.is_some() {
+            return Ok(());
+        }
+        let Some(ciphertext) = self.legacy_proxy_auth_ciphertext() else {
+            return Ok(());
+        };
+        let auth = decrypt_legacy_proxy_auth(ciphertext)?;
+        if self.proxy_auth_encrypted.as_deref() != Some(ciphertext) {
+            self.proxy_auth_encrypted = Some(ciphertext.to_owned());
+        }
+        self.proxy_auth = Some(auth);
+        self.extra.remove("http_proxy_auth_encrypted");
+        self.extra.remove("https_proxy_auth_encrypted");
+        Ok(())
+    }
+
+    pub(crate) fn ensure_proxy_auth_isolated(&self) -> Result<()> {
+        if self.proxy_auth_credential_ref.is_some() {
+            return Ok(());
+        }
+        let legacy = self.legacy_proxy_auth_ciphertext();
+        if self.proxy_auth.is_none() {
+            if let Some(ciphertext) = legacy {
+                decrypt_legacy_proxy_auth(ciphertext)?;
             }
         }
-
-        let Some(encrypted) = self.proxy_auth_encrypted.as_deref() else {
-            return;
-        };
-
-        match crate::encryption::decrypt(encrypted) {
-            Ok(decrypted) => match serde_json::from_str::<ProxyAuth>(&decrypted) {
-                Ok(auth) => {
-                    self.proxy_auth = Some(auth);
-                    // Once hydrated successfully, drop legacy keys so a future save writes only
-                    // the canonical `proxy_auth_encrypted` field.
-                    self.extra.remove("http_proxy_auth_encrypted");
-                    self.extra.remove("https_proxy_auth_encrypted");
-                }
-                Err(e) => tracing::warn!("Failed to parse decrypted proxy auth JSON: {}", e),
-            },
-            Err(e) => tracing::warn!("Failed to decrypt proxy auth: {}", e),
+        if self.proxy_auth.is_some() || self.proxy_auth_encrypted.is_some() || legacy.is_some() {
+            anyhow::bail!(
+                "proxy auth requires the isolated credential transaction before persistence"
+            );
         }
+        Ok(())
     }
 
     /// Refresh `proxy_auth_encrypted` from the current in-memory `proxy_auth`.
@@ -217,11 +261,9 @@ impl Config {
             self.proxy_auth_encrypted = None;
             return Ok(());
         }
-        // Keep on-disk representation fully derived from the in-memory plaintext:
-        // - Some(auth)  => always (re-)encrypt and store `proxy_auth_encrypted`
-        // - None        => remove `proxy_auth_encrypted`
+        // An unhydrated legacy proxy secret remains present until the explicit
+        // credential transaction replaces or clears it.
         let Some(auth) = self.proxy_auth.as_ref() else {
-            self.proxy_auth_encrypted = None;
             return Ok(());
         };
 
@@ -268,48 +310,46 @@ impl Config {
 
     // ── Provider API keys ──────────────────────────────────────────────
 
-    pub fn hydrate_provider_api_keys_from_encrypted(&mut self) {
-        if let Some(openai) = self.providers.openai.as_mut() {
-            if openai.api_key.trim().is_empty() {
-                if let Some(encrypted) = openai.api_key_encrypted.as_deref() {
-                    match crate::encryption::decrypt(encrypted) {
-                        Ok(value) => openai.api_key = value,
-                        Err(e) => tracing::warn!("Failed to decrypt OpenAI api_key: {}", e),
+    /// Hydrate independent built-in keys and return the first legacy read failure.
+    pub fn hydrate_provider_api_keys_from_encrypted(
+        &mut self,
+    ) -> Result<(), LegacyCredentialError> {
+        let mut result = Ok(());
+        macro_rules! hydrate {
+            ($field:ident) => {
+                if let Some(provider) = self.providers.$field.as_mut() {
+                    if provider.credential_ref.is_none() {
+                        result = result.and(hydrate_legacy_credential(
+                            &mut provider.api_key,
+                            provider.api_key_encrypted.as_deref(),
+                        ));
                     }
                 }
-            }
+            };
         }
+        hydrate!(openai);
+        hydrate!(anthropic);
+        hydrate!(gemini);
+        hydrate!(bodhi);
+        result
+    }
 
-        if let Some(anthropic) = self.providers.anthropic.as_mut() {
-            if anthropic.api_key.trim().is_empty() {
-                if let Some(encrypted) = anthropic.api_key_encrypted.as_deref() {
-                    match crate::encryption::decrypt(encrypted) {
-                        Ok(value) => anthropic.api_key = value,
-                        Err(e) => tracing::warn!("Failed to decrypt Anthropic api_key: {}", e),
-                    }
-                }
-            }
-        }
-
-        if let Some(gemini) = self.providers.gemini.as_mut() {
-            if gemini.api_key.trim().is_empty() {
-                if let Some(encrypted) = gemini.api_key_encrypted.as_deref() {
-                    match crate::encryption::decrypt(encrypted) {
-                        Ok(value) => gemini.api_key = value,
-                        Err(e) => tracing::warn!("Failed to decrypt Gemini api_key: {}", e),
-                    }
-                }
-            }
-        }
-
-        if let Some(bodhi) = self.providers.bodhi.as_mut() {
-            if bodhi.api_key.trim().is_empty() {
-                if let Some(encrypted) = bodhi.api_key_encrypted.as_deref() {
-                    match crate::encryption::decrypt(encrypted) {
-                        Ok(value) => bodhi.api_key = value,
-                        Err(e) => tracing::warn!("Failed to decrypt Bodhi api_key: {}", e),
-                    }
-                }
+    /// Load usable legacy secrets while keeping metadata available for repair.
+    pub fn hydrate_legacy_provider_and_proxy_credentials(&mut self) {
+        for (domain, result) in [
+            ("proxy", self.hydrate_proxy_auth_from_encrypted()),
+            ("provider", self.hydrate_provider_api_keys_from_encrypted()),
+            (
+                "provider_instance",
+                self.hydrate_provider_instance_api_keys_from_encrypted(),
+            ),
+        ] {
+            if let Err(error) = result {
+                tracing::warn!(
+                    domain,
+                    category = error.code(),
+                    "legacy credential unavailable"
+                );
             }
         }
     }
@@ -452,21 +492,20 @@ impl Config {
 
     // ── Provider instance API keys ─────────────────────────────────────
 
-    /// Hydrate plaintext `api_key` fields on provider instances from their
-    /// encrypted counterparts.
-    pub fn hydrate_provider_instance_api_keys_from_encrypted(&mut self) {
-        for (id, instance) in self.provider_instances.iter_mut() {
-            if instance.api_key.trim().is_empty() {
-                if let Some(encrypted) = instance.api_key_encrypted.as_deref() {
-                    match crate::encryption::decrypt(encrypted) {
-                        Ok(value) => instance.api_key = value,
-                        Err(e) => {
-                            tracing::warn!(instance_id = id, "Failed to decrypt api_key: {}", e)
-                        }
-                    }
-                }
+    /// Hydrate independent instance keys and return the first legacy read failure.
+    pub fn hydrate_provider_instance_api_keys_from_encrypted(
+        &mut self,
+    ) -> Result<(), LegacyCredentialError> {
+        let mut result = Ok(());
+        for instance in self.provider_instances.values_mut() {
+            if instance.credential_ref.is_none() {
+                result = result.and(hydrate_legacy_credential(
+                    &mut instance.api_key,
+                    instance.api_key_encrypted.as_deref(),
+                ));
             }
         }
+        result
     }
 
     /// Re-encrypt all provider instance API keys and write back to

@@ -470,11 +470,16 @@ impl AppState {
         } else {
             bamboo_engine::SessionActivationRouter::new()
         };
-        let session_messenger = Arc::new(bamboo_engine::SessionMessenger::new(
-            storage.clone(),
-            session_inbox.clone(),
-            session_activation_router.clone(),
-        ));
+        let mcp_proxy_shutdown = tokio_util::sync::CancellationToken::new();
+        let shutdown_on_drop = mcp_proxy_shutdown.clone().drop_guard();
+        let session_messenger = Arc::new(
+            bamboo_engine::SessionMessenger::new(
+                storage.clone(),
+                session_inbox.clone(),
+                session_activation_router.clone(),
+            )
+            .with_mcp_task_host_shutdown(mcp_proxy_shutdown.clone()),
+        );
 
         // In-memory session cache (shared across handlers and background jobs).
         let sessions: bamboo_engine::SessionCache = Arc::default();
@@ -769,6 +774,12 @@ impl AppState {
             crate::skill_runtime::WorkspaceHandoffs::new(storage.clone(), agent_runners.clone())
                 .with_actor_directory(session_store.clone()),
         );
+        let discussions = crate::discussions::Discussions::new(
+            &bamboo_home_dir,
+            storage.clone(),
+            session_inbox.clone(),
+            session_activation_router.clone(),
+        );
         let (base_tools, native_tool_ceiling) = build_base_tools(
             config.clone(),
             permission_checker.clone(),
@@ -794,6 +805,7 @@ impl AppState {
             diagnostics.clone(),
             workflow_workspace_scope_guard.clone(),
             workspace_handoffs.clone(),
+            discussions.clone(),
         );
 
         // The workflow engine executes against the base tool surface. The
@@ -959,8 +971,6 @@ impl AppState {
 
         // Initialize sub-session spawn scheduler (async background jobs).
         let config_snapshot = config.read().await.clone();
-        let mcp_proxy_shutdown = tokio_util::sync::CancellationToken::new();
-        let shutdown_on_drop = mcp_proxy_shutdown.clone().drop_guard();
         let memory_maintenance_admission =
             bamboo_engine::auto_dream::MemoryMaintenanceAdmission::for_host(&mcp_proxy_shutdown);
         let managed_update_runtime = managed_lifecycle_hooks.map(|lifecycle_hooks| {
@@ -1244,7 +1254,8 @@ impl AppState {
             mcp_proxy_shutdown.clone(),
         );
 
-        bamboo_engine::auto_dream::spawn_guarded_auto_dream_task(
+        let ledger_store = account_sink.ledger_store(data_dir.clone());
+        bamboo_engine::auto_dream::spawn_guarded_auto_dream_task_with_ledger(
             bamboo_engine::auto_dream::AutoDreamContext {
                 session_store: session_store.clone(),
                 storage: storage.clone(),
@@ -1255,6 +1266,7 @@ impl AppState {
             },
             project_context_resolver.as_ref().clone(),
             memory_maintenance_admission.clone(),
+            ledger_store.clone(),
         );
 
         // Background memory "gardener": opt-in blob remediation + near-duplicate
@@ -1276,7 +1288,7 @@ impl AppState {
         // Background ledger gardener: expiry + record↔schedule reconciliation
         // are deterministic and free; distillation uses the background model
         // and no-ops without one. The bridge handle is already bound above.
-        bamboo_engine::ledger_gardener::spawn_guarded_ledger_gardener_task(
+        bamboo_engine::ledger_gardener::spawn_guarded_ledger_gardener_task_with_ledger(
             bamboo_engine::ledger_gardener::LedgerGardenerContext {
                 dream: bamboo_engine::auto_dream::AutoDreamContext {
                     session_store: session_store.clone(),
@@ -1289,6 +1301,7 @@ impl AppState {
                 schedule_bridge: Some(ledger_schedule_bridge.clone()),
             },
             memory_maintenance_admission,
+            ledger_store,
         );
 
         let config_for_resolver = config.clone();
@@ -1532,6 +1545,7 @@ impl AppState {
             ),
         );
         if startup.start_inbox_reconciler() {
+            discussions.start_polling(mcp_proxy_shutdown.clone());
             tickets.spawn_project_scans(mcp_proxy_shutdown.clone());
             observer_subscriptions.spawn_material_notifications(mcp_proxy_shutdown.clone());
             observer_subscriptions.tick(chrono::Utc::now()).await;
@@ -1694,6 +1708,9 @@ impl AppState {
             })
         };
 
+        let local_chats =
+            crate::handlers::agent::local_chat::LocalChats::new(&bamboo_home_dir).await;
+
         // Publish the persisted retry policy before the watcher starts, so the
         // first request already uses the operator's values rather than the
         // provider's built-in defaults.
@@ -1720,8 +1737,12 @@ impl AppState {
         });
         super::init::start_session_list_refresh(&session_store, mcp_proxy_shutdown.clone());
         Ok(Self {
+            magpie_host_incarnation: uuid::Uuid::new_v4(),
             browser,
+            local_chats,
+            child_adapter,
             app_data_dir: bamboo_home_dir,
+            discussions,
             memory_store,
             tool_event_publisher,
             tool_event_router,

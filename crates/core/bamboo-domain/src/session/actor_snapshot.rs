@@ -51,6 +51,7 @@ pub struct ActorSnapshotLimits {
     pub nodes: usize,
     pub directory_entries: usize,
     pub file_reads: usize,
+    /// Upper bound for each source read. Individual sources may have smaller ceilings.
     pub file_bytes: usize,
     pub aggregate_read_bytes: usize,
     pub response_bytes: usize,
@@ -62,7 +63,8 @@ impl Default for ActorSnapshotLimits {
             nodes: 256,
             directory_entries: 4096,
             file_reads: 2048,
-            file_bytes: 512 * 1024,
+            // The Runtime sidecar can include private state that the view does not emit.
+            file_bytes: 1024 * 1024,
             aggregate_read_bytes: 16 * 1024 * 1024,
             response_bytes: 256 * 1024,
         }
@@ -152,6 +154,8 @@ pub struct PublicLocalTaskObservation {
 
 /// Separate opt-in wire shape: adding diagnostics must not alter v1 bodies or
 /// identities. Only whitelisted observations appear here, never private proof.
+/// A current native Child binding can also supply `placement_class = local`
+/// in this view. It describes the Bamboo runtime that admitted the execution.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct PublicActorSnapshotNodeV2 {
     #[serde(flatten)]

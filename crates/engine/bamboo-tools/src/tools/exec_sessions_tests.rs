@@ -67,6 +67,26 @@ async fn retained_log_reports_evicted_offsets_and_preserves_utf8_page_boundaries
     assert_eq!(log.read(available.end_offset, None).unwrap(), "");
 }
 
+#[test]
+fn retained_log_reads_utf8_across_the_ring_boundary() {
+    let mut bytes = VecDeque::with_capacity(16);
+    let capacity = bytes.capacity();
+    bytes.extend(std::iter::repeat_n(b'x', capacity - 1));
+    bytes.drain(..capacity - 2);
+    bytes.extend("界🙂tail".as_bytes());
+    let (head, tail) = bytes.as_slices();
+    assert_eq!(head, &[b'x', "界".as_bytes()[0]]);
+    assert!(!tail.is_empty());
+
+    let log = RetainedOutputLog {
+        first_offset: 20,
+        bytes,
+    };
+    assert!(log.read(22, None).is_err());
+    assert_eq!(log.read(21, Some(2)).unwrap(), "界");
+    assert_eq!(log.read(24, Some(2)).unwrap(), "🙂ta");
+}
+
 #[tokio::test]
 async fn response_budget_accounts_for_json_escaping_and_utf8_without_miscounting_omissions() {
     let text = "\0\"\\汉🙂\n\r\t\u{8}\u{c}\u{1f}/\u{7f}\u{2028}\u{2029}".repeat(40);
@@ -761,7 +781,7 @@ mod process_tests {
         *worker = Some(tokio::spawn(async move {
             let written = {
                 if let Ok(mut output) = state.output.try_lock() {
-                    output.bytes.extend_from_slice(b"tail");
+                    output.bytes.extend(b"tail");
                     output.omitted_bytes += 3;
                     output.error = Some("late capture error".to_owned());
                     true

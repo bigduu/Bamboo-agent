@@ -13,10 +13,12 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{Message, MessagePart, Role, Session};
+use super::{Message, MessagePart, Role, Session, SessionConversationFence};
 
 pub const PACED_LOOP_SUBSYSTEM: &str = "paced_session_loop";
 pub const PACED_LOOP_INSTRUCTION: &str = "paced_session_loop_iteration_v1";
+const MCP_TASK_SUBSYSTEM: &str = "mcp_tasks";
+const MCP_TASK_RESULT_INSTRUCTION: &str = "mcp_task_result_v1";
 
 /// Serialize JSON with every object key sorted recursively.
 ///
@@ -57,6 +59,8 @@ pub const SESSION_INBOX_ADMITTED_CAPACITY: usize = 4096;
 
 /// One peer instruction is bounded text, not a transcript or attachment export.
 pub const MAX_SESSION_PEER_MESSAGE_BYTES: usize = 16 * 1024;
+/// Maximum serialized response for a logical Session peer listing.
+pub const MAX_SESSION_PEER_TARGET_RESULT_BYTES: usize = 32 * 1024;
 
 /// Globally unique idempotency key supplied by the sender.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
@@ -392,6 +396,44 @@ pub struct SessionRuntimeInstruction {
     pub provider_message: Option<SessionProviderMessage>,
 }
 
+/// Correlates a later Runtime input with one paired MCP running receipt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionMcpTaskCompletion {
+    pub conversation: SessionConversationFence,
+    pub run_id: String,
+    pub tool_call_id: String,
+}
+
+impl SessionMcpTaskCompletion {
+    pub fn into_envelope(
+        self,
+        id: SessionMessageId,
+        target_session_id: String,
+        content: SessionMessageContent,
+    ) -> SessionMessageEnvelope {
+        SessionMessageEnvelope {
+            id,
+            source: SessionMessageSource::Runtime {
+                subsystem: MCP_TASK_SUBSYSTEM.into(),
+            },
+            target_session_id,
+            kind: SessionMessageKind::RuntimeInstruction,
+            body: SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
+                instruction: MCP_TASK_RESULT_INSTRUCTION.into(),
+                content: Some(content),
+                data: Some(serde_json::to_value(self).expect("MCP task correlation serializes")),
+                provider_message: None,
+            }),
+            created_at: Utc::now(),
+            thread_id: None,
+            in_reply_to: None,
+            attempt: None,
+            correlation_id: None,
+        }
+    }
+}
+
 /// Semantic body; delivery metadata is deliberately not embedded here.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -423,6 +465,28 @@ pub struct SessionMessageEnvelope {
 }
 
 impl SessionMessageEnvelope {
+    fn mcp_task_instruction(&self) -> Option<&SessionRuntimeInstruction> {
+        match (&self.source, &self.body) {
+            (
+                SessionMessageSource::Runtime { subsystem },
+                SessionMessageBody::RuntimeInstruction(instruction),
+            ) if subsystem == MCP_TASK_SUBSYSTEM
+                && instruction.instruction == MCP_TASK_RESULT_INSTRUCTION =>
+            {
+                Some(instruction)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn mcp_task_completion(&self) -> Option<SessionMcpTaskCompletion> {
+        let instruction = self.mcp_task_instruction()?;
+        if instruction.provider_message.is_some() || instruction.content.is_none() {
+            return None;
+        }
+        SessionMcpTaskCompletion::deserialize(instruction.data.as_ref()?).ok()
+    }
+
     /// Carry a validated chat prompt through the existing typed instruction
     /// payload. Its User presentation and stable turn identity are retained;
     /// only the owned Root consumer applies the prompt at its checkpoint.
@@ -772,6 +836,9 @@ impl SessionMessageEnvelope {
                 return Err(SessionMessageValidationError::EmptyRuntimeContent)
             }
             _ => {}
+        }
+        if self.mcp_task_instruction().is_some() && self.mcp_task_completion().is_none() {
+            return Err(SessionMessageValidationError::KindSourceBodyMismatch);
         }
         self.validate_skill_requests()?;
         self.root_chat_prompt()?;
@@ -1231,6 +1298,14 @@ pub struct SessionInboxDeliveryReceipt {
     pub pending: bool,
 }
 
+/// Receipt from a background Child chat. Only an exact replay of an older
+/// immediate delivery can be used to reconcile that delivery's provisional wait.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionInboxBackgroundChatReceipt {
+    pub delivery: SessionInboxReceipt,
+    pub replayed_legacy_delivery: bool,
+}
+
 /// New explicit steer admission; accepted does not imply context consumption.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionInboxSteerReceipt {
@@ -1346,6 +1421,15 @@ impl SessionInboxActivationIntent {
         }
     }
 
+    /// v6 retains the first delivery's background origin through Inbox ACK.
+    /// Its scheduling policy is the same as the older immediate Child send.
+    pub fn for_background_child_chat() -> Self {
+        Self {
+            version: 6,
+            ..Self::new(SessionActivationPolicy::InterruptSpecificWait)
+        }
+    }
+
     /// Explicit delivery is versioned separately from legacy steering. Old
     /// readers reject v2 rather than treating QueueOnly as activation authority.
     pub fn with_delivery(delivery: SessionMessageDeliveryIntent) -> Self {
@@ -1458,6 +1542,7 @@ impl SessionInboxActivationIntent {
             ) => valid_session_run_id(run_id),
             (4, _, SessionActivationPolicy::RespectSpecificWait, None, Some(_), None) => true,
             (5, None, _, None, None, Some(mode)) => mode.is_valid(),
+            (6, None, SessionActivationPolicy::InterruptSpecificWait, None, None, None) => true,
             _ => false,
         };
         if !supported {
@@ -2052,6 +2137,34 @@ pub trait SessionInboxPort: Send + Sync {
         ))
     }
 
+    /// Admit a RuntimeInstruction into this Session lifetime with a durable wake
+    /// intent. The caller can reconcile activation after the receipt is stored.
+    async fn trigger_runtime_for_target(
+        &self,
+        _envelope: &SessionMessageEnvelope,
+        _target_created_at: DateTime<Utc>,
+    ) -> Result<SessionInboxReceipt, SessionInboxError> {
+        Err(SessionInboxError::InvalidClaim(
+            "lifetime-bound Runtime wake admission is unsupported".into(),
+        ))
+    }
+
+    /// MCP handoff is opt-in to durable, conversation-bound admission.
+    fn supports_mcp_task_completion(&self) -> bool {
+        false
+    }
+
+    async fn deliver_mcp_task_completion(
+        &self,
+        _envelope: &SessionMessageEnvelope,
+        _intent: SessionMessageDeliveryIntent,
+        _gate: &super::AdmissionGate,
+    ) -> Result<SessionInboxReceipt, SessionInboxError> {
+        Err(SessionInboxError::InvalidClaim(
+            "MCP task completion admission is unsupported".into(),
+        ))
+    }
+
     /// Publish one scheduled prompt to an already reserved Root turn. Its exact
     /// owner may consume the delivery, but the delivery cannot wake a Session.
     async fn deliver_paced_loop_for_run(
@@ -2111,6 +2224,27 @@ pub trait SessionInboxPort: Send + Sync {
         ))
     }
 
+    /// Publish background Child chat with its origin, atomically with the
+    /// delivery. Adapters without first-delivery provenance may deliver with
+    /// the normal policy but cannot prove a replay of an older delivery.
+    async fn deliver_background_child_chat(
+        &self,
+        envelope: &SessionMessageEnvelope,
+        gate: Option<&super::AdmissionGate>,
+    ) -> Result<SessionInboxBackgroundChatReceipt, SessionInboxError> {
+        let delivery = self
+            .deliver_with_activation_intent(
+                envelope,
+                SessionActivationPolicy::InterruptSpecificWait,
+                gate,
+            )
+            .await?;
+        Ok(SessionInboxBackgroundChatReceipt {
+            delivery,
+            replayed_legacy_delivery: false,
+        })
+    }
+
     /// Publish one user's chat input while the same physical writer excludes
     /// a Root mode selection or a change of lifetime.
     async fn deliver_with_root_chat_mode(
@@ -2159,6 +2293,23 @@ pub trait SessionInboxPort: Send + Sync {
     ) -> Result<SessionInboxDeliveryReceipt, SessionInboxError> {
         Err(SessionInboxError::Storage(
             "explicit peer delivery intent is unsupported".into(),
+        ))
+    }
+
+    /// Queue one new-thread message from an active remote Child to its direct
+    /// canonical parent. Retain original caller and Actor authority through
+    /// physical publication. A missing writer capability fails closed.
+    async fn deliver_remote_peer_to_parent(
+        &self,
+        _caller: &super::SessionCallerReference,
+        _envelope: &SessionMessageEnvelope,
+        _source: &super::ActorSession,
+        _parent: &super::ActorSession,
+        _fence: &super::ActorActivationFence,
+        _placement: &super::ActorPlacementRef,
+    ) -> Result<SessionInboxDeliveryReceipt, SessionInboxError> {
+        Err(SessionInboxError::Storage(
+            "remote parent peer admission is unsupported".into(),
         ))
     }
 

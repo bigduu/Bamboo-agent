@@ -46,6 +46,7 @@ pub struct TicketApplication {
     adapter: OnceLock<Arc<ChildSessionAdapter>>,
     managed_work_host: OnceLock<managed_work::ManagedWorkHost>,
     project_scan_lock: tokio::sync::Mutex<()>,
+    project_scan_wake: Arc<tokio::sync::Notify>,
     messenger: OnceLock<Arc<bamboo_engine::SessionMessenger>>,
     workspace: String,
     ready_scheduler: Arc<bamboo_orchestration::ReadyWorkScheduler>,
@@ -113,9 +114,12 @@ impl TicketApplication {
     }
 
     pub async fn open(root: &Path, storage: Arc<dyn Storage>, config: Arc<RwLock<Config>>) -> Self {
+        let project_scan_wake = Arc::new(tokio::sync::Notify::new());
         let opened = Self::open_scope(root, storage.as_ref(), &config)
             .await
-            .map(|service| Self::bind_work_start_check(service, config.clone()));
+            .map(|service| {
+                Self::bind_ticket_service(service, config.clone(), project_scan_wake.clone())
+            });
         let (service, unavailable) = match opened {
             Ok(service) => (Some(Arc::new(service)), None),
             Err(error) => (None, Some(error.to_string())),
@@ -132,6 +136,7 @@ impl TicketApplication {
             adapter: OnceLock::new(),
             managed_work_host: OnceLock::new(),
             project_scan_lock: Default::default(),
+            project_scan_wake,
             messenger: OnceLock::new(),
             workspace: root
                 .join("workspaces")
@@ -153,23 +158,29 @@ impl TicketApplication {
         }
     }
 
-    fn bind_work_start_check(service: TicketService, config: Arc<RwLock<Config>>) -> TicketService {
-        service.with_work_start_check(move |snapshot| {
-            let config = config.try_read().map_err(|_| {
-                Error::ResourceBlocked(
-                    "Retry the dispatch after Work settings finish updating.".into(),
+    fn bind_ticket_service(
+        service: TicketService,
+        config: Arc<RwLock<Config>>,
+        project_scan_wake: Arc<tokio::sync::Notify>,
+    ) -> TicketService {
+        service
+            .with_execution_change_notifier(move || project_scan_wake.notify_one())
+            .with_work_start_check(move |snapshot| {
+                let config = config.try_read().map_err(|_| {
+                    Error::ResourceBlocked(
+                        "Retry the dispatch after Work settings finish updating.".into(),
+                    )
+                })?;
+                if !config.features.ticket_mutation {
+                    return Err(Error::AuthorityUnavailable(
+                        "Ticket mutation feature is disabled".into(),
+                    ));
+                }
+                bamboo_orchestration::check_work_dispatch_capacity(
+                    snapshot,
+                    config.features.work_execution.max_parallel,
                 )
-            })?;
-            if !config.features.ticket_mutation {
-                return Err(Error::AuthorityUnavailable(
-                    "Ticket mutation feature is disabled".into(),
-                ));
-            }
-            bamboo_orchestration::check_work_dispatch_capacity(
-                snapshot,
-                config.features.work_execution.max_parallel,
-            )
-        })
+            })
     }
 
     /// Freeze new Ticket runtime admission and prove the current scope idle.

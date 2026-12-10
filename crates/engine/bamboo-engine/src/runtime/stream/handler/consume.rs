@@ -1,3 +1,4 @@
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -5,12 +6,16 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use bamboo_agent_core::{AgentError, AgentEvent, StreamTimeoutPhase};
+use bamboo_domain::bounded_dedup::{BoundedFingerprintSet, DEFAULT_BOUNDED_FINGERPRINT_CAPACITY};
 use bamboo_llm::{LLMChunk, LLMStream};
 
 use super::chunk_handling::handle_chunk_result;
 use super::stream_state::StreamAccumulationState;
 use super::{StreamHandlingFailure, StreamHandlingOutput, StreamTimeoutContext};
 use crate::runtime::planned_update::StreamUpdateControl;
+
+static REPORTED_INVALID_ARGUMENTS: LazyLock<BoundedFingerprintSet> =
+    LazyLock::new(|| BoundedFingerprintSet::new(DEFAULT_BOUNDED_FINGERPRINT_CAPACITY));
 
 fn timeout_duration(seconds: u64) -> Duration {
     Duration::from_secs(seconds)
@@ -230,6 +235,13 @@ pub(super) async fn consume_llm_stream_internal_with_partial(
         }
 
         if let Err(error) = serde_json::from_str::<serde_json::Value>(args) {
+            // Repeated delivery can reuse the call ID. Changed input still merits a warning.
+            if !REPORTED_INVALID_ARGUMENTS.insert_if_new(
+                &(session_id, tool_call.id.as_str()),
+                &(tool_call.function.name.as_str(), args),
+            ) {
+                continue;
+            }
             tracing::warn!(
                 "[{}] Finalized tool call has invalid JSON arguments: tool_call_id={}, tool_name={}, args_len={}, args_preview=\"{}\", error={}",
                 session_id,

@@ -391,6 +391,7 @@ async fn agent_loop_explicit_gold_requires_managed_account_admission() {
             gold_config: Some(GoldConfig {
                 enabled: true,
                 auto_continue_enabled: true,
+                post_round_evaluation_enabled: true,
                 goal: Some("synthetic goal".into()),
                 model_name: Some("explicit-gold".into()),
                 ..Default::default()
@@ -637,6 +638,7 @@ async fn agent_loop_gold_checkpoints_keep_provider_and_model_paired() {
             gold_config: Some(GoldConfig {
                 enabled: true,
                 auto_continue_enabled: true,
+                post_round_evaluation_enabled: true,
                 goal: Some("synthetic goal".into()),
                 model_name: explicit_gold.then(|| "explicit-gold".into()),
                 ..Default::default()
@@ -1828,6 +1830,71 @@ async fn wait_for_runner_metrics(
 }
 
 #[tokio::test]
+async fn session_prefix_cache_counts_complete_provider_reports_across_executions() {
+    let session_id = "metrics-prefix-cache-execution";
+    let (_directory, collector, storage) = create_runner_metrics().await;
+    let queue = [(100, Some(100)), (900, Some(0)), (500, None)]
+        .into_iter()
+        .map(|(input, cache_read)| {
+            vec![
+                Ok(LLMChunk::ProviderUsage {
+                    input_tokens: Some(input),
+                    output_tokens: Some(1),
+                    total_tokens: Some(input + 1),
+                    reasoning_tokens: None,
+                    cache_creation_input_tokens: None,
+                    cache_read_input_tokens: cache_read,
+                    cache_write_input_tokens: None,
+                }),
+                Ok(LLMChunk::Token("answer".into())),
+                Ok(LLMChunk::Done),
+            ]
+        })
+        .collect();
+    let provider = Arc::new(MetricsQueueProvider {
+        queue: Mutex::new(queue),
+        requested_messages: Mutex::new(Vec::new()),
+    });
+    let tools: Arc<dyn bamboo_agent_core::tools::ToolExecutor> =
+        Arc::new(bamboo_tools::BuiltinToolExecutor::new());
+    let mut session = Session::new(session_id, "test-model");
+    for request in ["first request", "second request", "third request"] {
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        super::run_agent_loop_with_config(
+            &mut session,
+            request.into(),
+            event_tx,
+            provider.clone(),
+            tools.clone(),
+            CancellationToken::new(),
+            runner_metrics_config(&collector),
+        )
+        .await
+        .expect("run with metrics");
+    }
+
+    let detail = wait_for_runner_metrics(
+        storage.as_ref(),
+        session_id,
+        3,
+        bamboo_metrics::types::TokenUsage {
+            prompt_tokens: 1500,
+            completion_tokens: 3,
+            total_tokens: 1503,
+        },
+    )
+    .await;
+    assert_eq!(
+        detail.prefix_cache_usage,
+        Some(bamboo_metrics::types::SessionPrefixCacheUsage {
+            input_tokens: 1000,
+            cache_read_input_tokens: 100,
+            measured_calls: 2,
+        })
+    );
+}
+
+#[tokio::test]
 async fn repeated_execution_of_one_session_keeps_both_metric_rounds() {
     let trace = bamboo_infrastructure::telemetry::test_support::TraceTest::default();
     let session_id = "metrics-repeated-execution";
@@ -2452,15 +2519,71 @@ async fn suspended_session_resume_uses_a_new_metric_round_and_preserves_tool_lin
     );
 }
 
+struct PersistedUsageRoot {
+    data: tempfile::TempDir,
+    store: Arc<bamboo_storage::SessionStoreV2>,
+    binding: bamboo_domain::RootActorExecutionBinding,
+}
+
+impl PersistedUsageRoot {
+    async fn new(session: &Session) -> Self {
+        use bamboo_domain::{RuntimeSessionPersistence, Storage};
+        use bamboo_storage::{LockedSessionStore, SessionStoreV2};
+
+        let data = tempfile::tempdir().unwrap();
+        let store = Arc::new(SessionStoreV2::new(data.path().to_owned()).await.unwrap());
+        store.save_session(session).await.unwrap();
+        let repository = crate::SessionRepository::new(
+            Arc::default(),
+            store.clone(),
+            Arc::new(LockedSessionStore::new(store.clone())),
+        )
+        .with_root_actor_directory(store.clone());
+        let binding = repository
+            .bind_root_actor_execution(session, "root-usage-run")
+            .await
+            .unwrap()
+            .unwrap();
+        Self {
+            data,
+            store,
+            binding,
+        }
+    }
+
+    async fn receipt(
+        &self,
+        event: &bamboo_domain::ModelCallUsage,
+    ) -> bamboo_domain::RootModelCallUsageReceipt {
+        let owner = &self.binding.owner;
+        let call_id = uuid::Uuid::parse_str(&event.call_id).unwrap();
+        let receipt = self
+            .store
+            .load_root_model_call_usage(&owner.fence.actor_id, call_id)
+            .await
+            .unwrap()
+            .expect("the Root call must already be committed");
+        assert_eq!(receipt.root_session_id, owner.fence.actor_id);
+        assert_eq!(receipt.session_created_at, owner.created_at);
+        assert_eq!(receipt.run_id, owner.fence.run_id);
+        assert_eq!(receipt.activation_attempt, owner.fence.attempt);
+        assert_eq!(receipt.call.status, event.status);
+        assert_eq!(call_id.to_string(), event.event_id);
+        receipt
+    }
+}
+
 #[tokio::test]
 async fn synthetic_provider_usage_reaches_read_only_hook_and_same_local_span() {
     use bamboo_agent_core::AgentHook;
-    use bamboo_domain::{AgentHookPoint, HookPayload, HookResult, ModelCallStatus, Storage};
-    use bamboo_storage::{LockedSessionStore, SessionStoreV2};
+    use bamboo_domain::{
+        AgentHookPoint, HookPayload, HookResult, ModelCallStatus, ProviderUsageEvidence,
+    };
 
     struct Capture {
         sender: mpsc::UnboundedSender<bamboo_domain::ModelCallUsage>,
         birth: chrono::DateTime<Utc>,
+        store: Arc<bamboo_storage::SessionStoreV2>,
     }
     #[async_trait]
     impl AgentHook for Capture {
@@ -2478,6 +2601,14 @@ async fn synthetic_provider_usage_reaches_read_only_hook_and_same_local_span() {
             assert_eq!(session.created_at, self.birth);
             assert_eq!(session.root_session_id, "synthetic-usage-hook");
             if let HookPayload::ModelCallUsage { observation } = payload {
+                let id = uuid::Uuid::parse_str(&observation.call_id).unwrap();
+                let committed = self
+                    .store
+                    .load_root_model_call_usage(&session.id, id)
+                    .await
+                    .unwrap()
+                    .expect("an observer must see the durable receipt");
+                assert_eq!(committed.call.status, observation.status);
                 self.sender.send(observation.clone()).unwrap();
             }
             HookResult::Abort {
@@ -2488,19 +2619,13 @@ async fn synthetic_provider_usage_reaches_read_only_hook_and_same_local_span() {
     let trace = bamboo_infrastructure::telemetry::test_support::LocalTraceTest::isolated();
     let mut session = Session::new("synthetic-usage-hook", "synthetic-model");
     let birth = session.created_at;
-    let data = tempfile::tempdir().unwrap();
-    let store = Arc::new(SessionStoreV2::new(data.path().to_owned()).await.unwrap());
-    store.save_session(&session).await.unwrap();
-    let repository = Arc::new(crate::session_repository::SessionRepository::new(
-        Arc::default(),
-        store.clone(),
-        Arc::new(LockedSessionStore::new(store)),
-    ));
+    let root = PersistedUsageRoot::new(&session).await;
     let (observed_tx, mut observed_rx) = mpsc::unbounded_channel();
     let mut hooks = crate::runtime::hooks::HookRunner::new();
     hooks.register(Arc::new(Capture {
         sender: observed_tx,
         birth,
+        store: root.store.clone(),
     }));
     let hooks = Arc::new(hooks);
     let response = || {
@@ -2529,9 +2654,11 @@ async fn synthetic_provider_usage_reaches_read_only_hook_and_same_local_span() {
         let (events, _receiver) = mpsc::channel(128);
         let config = AgentLoopConfig {
             hook_runner: hooks.clone(),
+            provider_name: Some("synthetic-provider".into()),
             model_name: Some("synthetic-model".into()),
             system_prompt: Some("synthetic system prompt".into()),
-            persistence: Some(repository.clone()),
+            guidance_active_run_id: Some(root.binding.owner.fence.run_id.clone()),
+            persistence: Some(root.binding.persistence.clone()),
             ..Default::default()
         };
         trace
@@ -2556,6 +2683,19 @@ async fn synthetic_provider_usage_reaches_read_only_hook_and_same_local_span() {
         assert_eq!(usage.cache_creation_input_tokens, None);
         assert_eq!(usage.cache_write_input_tokens, Some(12));
         assert_eq!(usage.reasoning_tokens, Some(3));
+        let receipt = root.receipt(&event).await;
+        assert_eq!(
+            receipt.call.provider_id.as_deref(),
+            Some("synthetic-provider")
+        );
+        assert_eq!(receipt.call.model_id.as_deref(), Some("synthetic-model"));
+        assert_eq!(
+            receipt.call.usage,
+            ProviderUsageEvidence::Confirmed {
+                counts: usage.clone(),
+                total_tokens: Some(120),
+            }
+        );
         let detail = trace
             .store
             .detail(&session.id, birth, event.trace_id.as_deref().unwrap())
@@ -2580,7 +2720,8 @@ async fn synthetic_provider_usage_reaches_read_only_hook_and_same_local_span() {
     assert_eq!(page.traces.len(), 2);
     assert_ne!(observations[0].call_id, observations[1].call_id);
     if cfg!(any(debug_assertions, feature = "token-usage-log")) {
-        let path = data
+        let path = root
+            .data
             .path()
             .join("sessions")
             .join(&session.id)
@@ -2707,7 +2848,9 @@ async fn unsafe_session_id_keeps_usage_hook_and_local_span_correlated() {
 #[tokio::test]
 async fn partial_provider_failure_reports_one_usage_event_and_matching_error_span() {
     use bamboo_agent_core::AgentHook;
-    use bamboo_domain::{AgentHookPoint, HookPayload, HookResult, ModelCallStatus};
+    use bamboo_domain::{
+        AgentHookPoint, HookPayload, HookResult, ModelCallStatus, ProviderUsageEvidence,
+    };
 
     struct Capture(mpsc::UnboundedSender<bamboo_domain::ModelCallUsage>);
     #[async_trait]
@@ -2726,6 +2869,7 @@ async fn partial_provider_failure_reports_one_usage_event_and_matching_error_spa
     let trace = bamboo_infrastructure::telemetry::test_support::LocalTraceTest::isolated();
     let mut session = Session::new("synthetic-partial-usage", "synthetic-model");
     let birth = session.created_at;
+    let root = PersistedUsageRoot::new(&session).await;
     let (observed_tx, mut observed_rx) = mpsc::unbounded_channel();
     // Keep the channel open after the dispatched observer finishes so that a
     // timeout proves no duplicate event arrived, rather than channel closure.
@@ -2736,6 +2880,8 @@ async fn partial_provider_failure_reports_one_usage_event_and_matching_error_spa
         hook_runner: Arc::new(hooks),
         model_name: Some("synthetic-model".into()),
         system_prompt: Some("synthetic system".into()),
+        guidance_active_run_id: Some(root.binding.owner.fence.run_id.clone()),
+        persistence: Some(root.binding.persistence.clone()),
         ..Default::default()
     };
     let usage = LLMChunk::ProviderUsage {
@@ -2778,11 +2924,19 @@ async fn partial_provider_failure_reports_one_usage_event_and_matching_error_spa
         .unwrap()
         .unwrap();
     assert_eq!(event.status, ModelCallStatus::Error);
+    let receipt = root.receipt(&event).await;
     let usage = event.usage.expect("observed partial provider usage");
     assert_eq!(usage.input_tokens, Some(100));
     assert_eq!(usage.output_tokens, Some(7));
     assert_eq!(usage.reasoning_tokens, Some(2));
     assert_eq!(usage.cache_read_input_tokens, Some(0));
+    assert_eq!(
+        receipt.call.usage,
+        ProviderUsageEvidence::Confirmed {
+            counts: usage.clone(),
+            total_tokens: Some(107),
+        }
+    );
     let detail = trace
         .store
         .detail(&session.id, birth, &event.trace_id.unwrap())
@@ -2825,11 +2979,417 @@ impl bamboo_agent_core::AgentHook for CaptureMessagesUsage {
     }
 }
 
+async fn open_usage_fixture_stream(
+    listener: tokio::net::TcpListener,
+    stream_path: &str,
+    frames: &str,
+) -> tokio::net::TcpStream {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    loop {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut headers = BufReader::new(&mut socket).lines();
+        let request = headers.next_line().await.unwrap().expect("request line");
+        while !headers
+            .next_line()
+            .await
+            .unwrap()
+            .expect("complete request headers")
+            .is_empty()
+        {}
+        if request.starts_with("GET ")
+            && request
+                .split_whitespace()
+                .nth(1)
+                .is_some_and(|path| path.ends_with("/models"))
+        {
+            let body = r#"{"data":[{"id":"synthetic-model","max_tokens":8000}]}"#;
+            socket.write_all(format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
+            ).as_bytes()).await.unwrap();
+            continue;
+        }
+        assert!(
+            request.starts_with("POST ") && request.contains(stream_path),
+            "unexpected fixture request {request:?}"
+        );
+        socket.write_all(format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{frames}"
+        ).as_bytes()).await.unwrap();
+        return socket;
+    }
+}
+
+async fn await_usage_fixture_text(events: &mut mpsc::Receiver<bamboo_agent_core::AgentEvent>) {
+    while let Some(event) = events.recv().await {
+        if matches!(event, bamboo_agent_core::AgentEvent::Token { content } if content == "ready") {
+            return;
+        }
+    }
+    panic!("event stream ended before the synthetic text arrived");
+}
+
+#[tokio::test]
+async fn root_receipt_preserves_buffered_usage_on_watchdog_and_stop() {
+    use bamboo_agent_core::AgentError;
+    use bamboo_domain::{ModelCallStatus, ModelTokenUsage, ProviderUsageEvidence};
+    use bamboo_llm::providers::gemini::GeminiProvider;
+    use futures::StreamExt;
+    use tokio::net::TcpListener;
+
+    struct HoldAfterText(GeminiProvider);
+
+    #[async_trait]
+    impl LLMProvider for HoldAfterText {
+        async fn chat_stream(
+            &self,
+            messages: &[Message],
+            tools: &[bamboo_agent_core::tools::ToolSchema],
+            max_output_tokens: Option<u32>,
+            model: &str,
+        ) -> bamboo_llm::provider::Result<LLMStream> {
+            let upstream = self
+                .0
+                .chat_stream(messages, tools, max_output_tokens, model)
+                .await?;
+            let mut saw_text = false;
+            Ok(Box::pin(upstream.then(move |chunk| {
+                let hold = saw_text;
+                saw_text |= matches!(&chunk, Ok(LLMChunk::Token(text)) if text == "ready");
+                async move {
+                    if hold {
+                        std::future::pending::<()>().await;
+                    }
+                    chunk
+                }
+            })))
+        }
+    }
+
+    let messages_frames = concat!(
+        "event: message_start\ndata: {\"message\":{\"usage\":{\"input_tokens\":10,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":3}}}\n\n",
+        "event: content_block_start\ndata: {\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\ndata: {\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ready\"}}\n\n",
+    );
+    let bodhi_frame = concat!(
+        r#"data: {"candidates":[{"content":{"parts":[{"text":"ready"}],"role":"model"}}],"usageMetadata":{"promptTokenCount":17,"cachedContentTokenCount":0,"candidatesTokenCount":2,"thoughtsTokenCount":0,"totalTokenCount":19}}"#,
+        "\n\n",
+    );
+    let gemini_frames = concat!(
+        r#"data: {"candidates":[],"usageMetadata":{"promptTokenCount":17,"cachedContentTokenCount":4,"candidatesTokenCount":2,"thoughtsTokenCount":0,"totalTokenCount":19}}"#,
+        "\n\n",
+        r#"data: {"candidates":[{"content":{"parts":[{"text":"ready"}],"role":"model"}}],"usageMetadata":{"promptTokenCount":21,"cachedContentTokenCount":-1,"candidatesTokenCount":3,"thoughtsTokenCount":0,"totalTokenCount":24}}"#,
+        "\n\n",
+    );
+
+    for provider_type in ["anthropic", "bodhi", "gemini"] {
+        let stop = provider_type != "anthropic";
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let (provider, endpoint, frames, expected, observed): (Arc<dyn LLMProvider>, _, _, _, _) =
+            match provider_type {
+                "bodhi" => (
+                    Arc::new(
+                        bamboo_llm::providers::bodhi::BodhiProvider::new("synthetic-key")
+                            .with_target_provider("gemini")
+                            .with_base_url(base_url),
+                    ),
+                    ":streamGenerateContent",
+                    bodhi_frame,
+                    ProviderUsageEvidence::Confirmed {
+                        counts: ModelTokenUsage {
+                            input_tokens: Some(17),
+                            output_tokens: Some(2),
+                            reasoning_tokens: Some(0),
+                            cache_read_input_tokens: Some(0),
+                            ..Default::default()
+                        },
+                        total_tokens: Some(19),
+                    },
+                    None,
+                ),
+                "gemini" => (
+                    Arc::new(HoldAfterText(
+                        GeminiProvider::new("synthetic-key").with_base_url(base_url),
+                    )),
+                    ":streamGenerateContent",
+                    gemini_frames,
+                    ProviderUsageEvidence::Confirmed {
+                        counts: ModelTokenUsage {
+                            input_tokens: Some(21),
+                            output_tokens: Some(3),
+                            reasoning_tokens: Some(0),
+                            ..Default::default()
+                        },
+                        total_tokens: Some(24),
+                    },
+                    Some(ModelTokenUsage {
+                        input_tokens: Some(17),
+                        output_tokens: Some(2),
+                        reasoning_tokens: Some(0),
+                        cache_read_input_tokens: Some(4),
+                        ..Default::default()
+                    }),
+                ),
+                _ => (
+                    Arc::new(
+                        bamboo_llm::providers::anthropic::AnthropicProvider::new("synthetic-key")
+                            .with_max_tokens(8_000)
+                            .with_base_url(format!("{base_url}/v1")),
+                    ),
+                    "/v1/messages ",
+                    messages_frames,
+                    ProviderUsageEvidence::Confirmed {
+                        counts: ModelTokenUsage {
+                            input_tokens: Some(13),
+                            cache_creation_input_tokens: Some(0),
+                            cache_read_input_tokens: Some(3),
+                            ..Default::default()
+                        },
+                        total_tokens: None,
+                    },
+                    None,
+                ),
+            };
+        let mut session = Session::new("buffered-root-usage", "synthetic-model");
+        let root = PersistedUsageRoot::new(&session).await;
+        let (capture, mut observations) = mpsc::unbounded_channel();
+        let mut hooks = crate::runtime::hooks::HookRunner::new();
+        hooks.register(Arc::new(CaptureMessagesUsage(capture)));
+        let timeout = if stop {
+            bamboo_config::StreamTimeoutConfig::default()
+        } else {
+            bamboo_config::StreamTimeoutConfig {
+                semantic_idle_timeout_secs: 1,
+                ..Default::default()
+            }
+        };
+        let config = AgentLoopConfig {
+            hook_runner: Arc::new(hooks),
+            provider_type: Some(provider_type.into()),
+            model_name: Some("synthetic-model".into()),
+            system_prompt: Some("synthetic system".into()),
+            stream_timeout: timeout,
+            guidance_active_run_id: Some(root.binding.owner.fence.run_id.clone()),
+            persistence: Some(root.binding.persistence.clone()),
+            ..Default::default()
+        };
+        let (events, mut event_rx) = mpsc::channel(128);
+        let cancel = CancellationToken::new();
+        let run = super::run_agent_loop_with_config(
+            &mut session,
+            "synthetic request".into(),
+            events,
+            provider,
+            Arc::new(bamboo_tools::BuiltinToolExecutor::new()),
+            cancel.clone(),
+            config,
+        );
+        let interrupted_stream = async {
+            let socket = open_usage_fixture_stream(listener, endpoint, frames).await;
+            await_usage_fixture_text(&mut event_rx).await;
+            if stop {
+                cancel.cancel();
+            }
+            // Keep the socket open until the Root exits.
+            socket
+        };
+        let (result, _open_response) =
+            tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                tokio::join!(run, interrupted_stream)
+            })
+            .await
+            .unwrap();
+        let expected_status = match result {
+            Err(AgentError::Cancelled) if stop => ModelCallStatus::Cancelled,
+            Err(AgentError::StreamTimeout(_)) if !stop => ModelCallStatus::Error,
+            other => panic!("unexpected terminal result for {provider_type}: {other:?}"),
+        };
+        let event = tokio::time::timeout(std::time::Duration::from_secs(2), observations.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.status, expected_status);
+        assert_eq!(
+            event.usage, observed,
+            "legacy hook compatibility for {provider_type}"
+        );
+        assert_eq!(
+            root.receipt(&event).await.call.usage,
+            expected,
+            "{provider_type}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn child_terminal_receipt_is_visible_to_the_usage_observer() {
+    use bamboo_agent_core::{AgentError, AgentHook};
+    use bamboo_domain::{
+        ActorActivationClaim, ActorDirectoryPort, AgentHookPoint, ChildActorRuntimeWrite,
+        ChildModelCallUsageReceipt, HookPayload, HookResult, ModelCallStatus, ModelTokenUsage,
+        ProviderUsageEvidence, Storage,
+    };
+    use bamboo_storage::{LockedSessionStore, SessionStoreV2};
+    use tokio::net::TcpListener;
+
+    struct Capture {
+        store: Arc<SessionStoreV2>,
+        sender: mpsc::UnboundedSender<ChildModelCallUsageReceipt>,
+    }
+    #[async_trait]
+    impl AgentHook for Capture {
+        fn point(&self) -> AgentHookPoint {
+            AgentHookPoint::AfterModelCallUsage
+        }
+
+        async fn run(
+            &self,
+            _: AgentHookPoint,
+            payload: &HookPayload,
+            session: &Session,
+        ) -> HookResult {
+            if let HookPayload::ModelCallUsage { observation } = payload {
+                let id = uuid::Uuid::parse_str(&observation.call_id).unwrap();
+                let receipt = self
+                    .store
+                    .load_child_model_call_usage(&session.root_session_id, &session.id, id)
+                    .await
+                    .unwrap()
+                    .expect("the Child receipt must already be durable");
+                assert_eq!(receipt.call.status, observation.status);
+                assert_eq!(receipt.call.call_id.to_string(), observation.event_id);
+                self.sender.send(receipt).unwrap();
+            }
+            HookResult::Continue
+        }
+    }
+
+    let data = tempfile::tempdir().unwrap();
+    let store = Arc::new(SessionStoreV2::new(data.path().into()).await.unwrap());
+    let root = Session::new("terminal-usage-root", "synthetic-model");
+    store.save_session(&root).await.unwrap();
+
+    for (case, stop, reported) in [
+        ("watchdog", false, false),
+        ("stop-without-counts", true, false),
+        ("stop-with-partial-counts", true, true),
+    ] {
+        let id = format!("terminal-usage-{case}");
+        let mut child = Session::new_child_of(&id, &root, "synthetic-model", "test Child");
+        store.save_session(&child).await.unwrap();
+        let now = Utc::now();
+        let activation = store
+            .claim_activation(&ActorActivationClaim {
+                actor_id: child.id.clone(),
+                run_id: format!("{case}-run"),
+                lease_owner: "usage-fixture".into(),
+                lease_expires_at: now + chrono::TimeDelta::minutes(1),
+                inbox_generation: 0,
+                placement_ref: None,
+                now,
+            })
+            .await
+            .unwrap();
+        let owner = ChildActorRuntimeWrite::from_session(activation.fence(), &child).unwrap();
+        store
+            .start_activation(&owner.fence, Utc::now())
+            .await
+            .unwrap();
+        let persistence = LockedSessionStore::new(store.clone())
+            .bind_child_actor_writer(owner.clone(), store.clone(), Arc::new(|_| {}))
+            .unwrap();
+        let (capture, mut observed) = mpsc::unbounded_channel();
+        let mut hooks = crate::runtime::hooks::HookRunner::new();
+        hooks.register(Arc::new(Capture {
+            store: store.clone(),
+            sender: capture,
+        }));
+        let config = AgentLoopConfig {
+            hook_runner: Arc::new(hooks),
+            provider_type: Some("anthropic".into()),
+            model_name: Some("synthetic-model".into()),
+            system_prompt: Some("synthetic system".into()),
+            stream_timeout: bamboo_config::StreamTimeoutConfig {
+                semantic_idle_timeout_secs: if stop { 30 } else { 1 },
+                ..Default::default()
+            },
+            guidance_active_run_id: Some(owner.fence.run_id.clone()),
+            persistence: Some(Arc::new(persistence)),
+            ..Default::default()
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider = bamboo_llm::providers::anthropic::AnthropicProvider::new("synthetic-key")
+            .with_max_tokens(8_000)
+            .with_base_url(format!("http://{}/v1", listener.local_addr().unwrap()));
+        let usage = if reported {
+            r#"{"usage":{"input_tokens":10,"cache_read_input_tokens":0}}"#
+        } else {
+            "{}"
+        };
+        let frames = format!(
+            concat!(
+                "event: message_start\ndata: {{\"message\":{usage}}}\n\n",
+                "event: content_block_start\ndata: {{\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n",
+                "event: content_block_delta\ndata: {{\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"ready\"}}}}\n\n",
+            ),
+            usage = usage,
+        );
+        let (events, mut event_rx) = mpsc::channel(128);
+        let cancel = CancellationToken::new();
+        let run = super::run_agent_loop_with_config(
+            &mut child,
+            "synthetic request".into(),
+            events,
+            Arc::new(provider),
+            Arc::new(bamboo_tools::BuiltinToolExecutor::new()),
+            cancel.clone(),
+            config,
+        );
+        let hold = async {
+            let socket = open_usage_fixture_stream(listener, "/v1/messages ", &frames).await;
+            await_usage_fixture_text(&mut event_rx).await;
+            if stop {
+                cancel.cancel();
+            }
+            socket
+        };
+        let (result, _response) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            tokio::join!(run, hold)
+        })
+        .await
+        .unwrap();
+        let status = match result {
+            Err(AgentError::Cancelled) if stop => ModelCallStatus::Cancelled,
+            Err(AgentError::StreamTimeout(_)) if !stop => ModelCallStatus::Error,
+            other => panic!("unexpected terminal result for {case}: {other:?}"),
+        };
+        let receipt = tokio::time::timeout(std::time::Duration::from_secs(2), observed.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let expected = if reported {
+            // Messages reports uncached input. The total needs both cache
+            // components, and this frame supplies only cache reads.
+            ProviderUsageEvidence::Confirmed {
+                counts: ModelTokenUsage {
+                    cache_read_input_tokens: Some(0),
+                    ..Default::default()
+                },
+                total_tokens: None,
+            }
+        } else {
+            ProviderUsageEvidence::Unavailable
+        };
+        assert_eq!(receipt.run_id, owner.fence.run_id);
+        assert_eq!(receipt.call.status, status, "{case}");
+        assert_eq!(receipt.call.usage, expected, "{case}");
+    }
+}
+
 #[tokio::test]
 async fn cancellation_of_open_messages_stream_keeps_observed_usage_in_hook_and_span() {
-    use bamboo_agent_core::AgentEvent;
-    use bamboo_domain::{ModelCallStatus, ModelTokenUsage};
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use bamboo_domain::{ModelCallStatus, ModelTokenUsage, ProviderUsageEvidence};
     use tokio::net::TcpListener;
 
     let start =
@@ -2873,15 +3433,18 @@ async fn cancellation_of_open_messages_stream_keeps_observed_usage_in_hook_and_s
         let (capture, mut observations) = mpsc::unbounded_channel();
         let mut hooks = crate::runtime::hooks::HookRunner::new();
         hooks.register(Arc::new(CaptureMessagesUsage(capture)));
+        let mut session = Session::new("cancel-open-messages", "synthetic-model");
+        let root = PersistedUsageRoot::new(&session).await;
         let config = AgentLoopConfig {
             hook_runner: Arc::new(hooks),
             provider_type: Some(family.into()),
             model_name: Some("synthetic-model".into()),
             system_prompt: Some("synthetic system".into()),
+            guidance_active_run_id: Some(root.binding.owner.fence.run_id.clone()),
+            persistence: Some(root.binding.persistence.clone()),
             ..Default::default()
         };
         let trace = bamboo_infrastructure::telemetry::test_support::LocalTraceTest::isolated();
-        let mut session = Session::new("cancel-open-messages", "synthetic-model");
         let (events, mut event_rx) = mpsc::channel(128);
         let cancel = CancellationToken::new();
         let run = trace.scope(super::run_agent_loop_with_config(
@@ -2893,46 +3456,17 @@ async fn cancellation_of_open_messages_stream_keeps_observed_usage_in_hook_and_s
             cancel.clone(),
             config,
         ));
+        let frames = format!(
+            "event: message_start\ndata: {{\"message\":{{\"usage\":{start}}}}}\n\n\
+             event: content_block_start\ndata: {{\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n\
+             event: content_block_delta\ndata: {{\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"ready\"}}}}\n\n"
+        );
         let cancel_after_text = async {
-            loop {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut headers = BufReader::new(&mut socket).lines();
-                let request = headers.next_line().await.unwrap().expect("request line");
-                while !headers
-                    .next_line()
-                    .await
-                    .unwrap()
-                    .expect("complete request headers")
-                    .is_empty()
-                {}
-                if request.starts_with("GET /v1/models ")
-                    || request.starts_with("GET /proxy/anthropic/v1/models ")
-                {
-                    let body = r#"{"data":[{"id":"synthetic-model","max_tokens":8000}]}"#;
-                    socket.write_all(format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
-                    ).as_bytes()).await.unwrap();
-                    continue;
-                }
-                assert!(
-                    request.starts_with("POST ") && request.contains("/v1/messages "),
-                    "unexpected fixture request {request:?}"
-                );
-                socket.write_all(format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
-                     event: message_start\ndata: {{\"message\":{{\"usage\":{start}}}}}\n\n\
-                     event: content_block_start\ndata: {{\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n\
-                     event: content_block_delta\ndata: {{\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"ready\"}}}}\n\n"
-                ).as_bytes()).await.unwrap();
-                while let Some(event) = event_rx.recv().await {
-                    if matches!(event, AgentEvent::Token { content } if content == "ready") {
-                        cancel.cancel();
-                        // Keep the response open until the engine has returned from cancellation.
-                        return socket;
-                    }
-                }
-                panic!("event stream ended before the synthetic text arrived");
-            }
+            let socket = open_usage_fixture_stream(listener, "/v1/messages ", &frames).await;
+            await_usage_fixture_text(&mut event_rx).await;
+            cancel.cancel();
+            // Keep the response open until the engine has returned from cancellation.
+            socket
         };
         let (result, _open_response) =
             tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -2950,6 +3484,17 @@ async fn cancellation_of_open_messages_stream_keeps_observed_usage_in_hook_and_s
             .unwrap();
         assert_eq!(event.status, ModelCallStatus::Cancelled);
         assert_eq!(event.usage, expected, "{family} usage at cancellation");
+        let receipt = root.receipt(&event).await;
+        match (&receipt.call.usage, &expected) {
+            (ProviderUsageEvidence::Confirmed { counts, .. }, Some(expected)) => {
+                assert_eq!(counts, expected);
+            }
+            (ProviderUsageEvidence::Unavailable, None) => {}
+            _ => panic!(
+                "unexpected {family} usage receipt: {:?}",
+                receipt.call.usage
+            ),
+        }
         let detail = trace
             .store
             .detail(

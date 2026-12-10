@@ -41,6 +41,9 @@ pub enum AppError {
     #[error("Forbidden: {0}")]
     Forbidden(String),
 
+    #[error("Too many requests: {0}")]
+    RateLimited(String),
+
     #[error("Tool '{0}' not found")]
     ToolNotFound(String),
 
@@ -65,8 +68,20 @@ pub enum AppError {
     #[error("Configuration revision conflict: expected {expected}, actual {actual}")]
     ConfigConflict { expected: u64, actual: u64 },
 
+    #[error("The selected Bamboo Host changed; stop and explicitly select a Host again")]
+    MagpieHostChanged,
+
     #[error("Provider instance is still referenced by model defaults")]
     ProviderInstanceInUse { reference_paths: Vec<String> },
+
+    #[error("Provider create operation already belongs to a different request")]
+    ProviderCreateOperationConflict,
+
+    #[error("The provider created by this operation has been removed")]
+    ProviderCreateOperationGone,
+
+    #[error(transparent)]
+    LegacyCredential(#[from] bamboo_config::config_crypto::LegacyCredentialError),
 
     #[error("Internal server error: {0}")]
     InternalError(#[from] anyhow::Error),
@@ -151,14 +166,18 @@ impl ResponseError for AppError {
             AppError::BadRequest(_) => StatusCode::BAD_REQUEST,
             AppError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             AppError::Forbidden(_) => StatusCode::FORBIDDEN,
+            AppError::RateLimited(_) => StatusCode::TOO_MANY_REQUESTS,
             AppError::ToolNotFound(_) => StatusCode::NOT_FOUND,
             AppError::ToolExecutionError(_) => StatusCode::BAD_REQUEST,
             AppError::ToolApprovalRequired(_) => StatusCode::FORBIDDEN,
             AppError::NotFound(_) => StatusCode::NOT_FOUND,
             AppError::ProxyAuthRequired => StatusCode::PRECONDITION_REQUIRED,
             AppError::ConfigRecoveryPending(_) => StatusCode::CONFLICT,
-            AppError::ConfigConflict { .. } => StatusCode::CONFLICT,
+            AppError::ConfigConflict { .. } | AppError::MagpieHostChanged => StatusCode::CONFLICT,
             AppError::ProviderInstanceInUse { .. } => StatusCode::CONFLICT,
+            AppError::ProviderCreateOperationConflict => StatusCode::CONFLICT,
+            AppError::ProviderCreateOperationGone => StatusCode::GONE,
+            AppError::LegacyCredential(_) => StatusCode::SERVICE_UNAVAILABLE,
             AppError::InternalError(_) => StatusCode::INTERNAL_SERVER_ERROR,
             AppError::StorageError(_) => StatusCode::INTERNAL_SERVER_ERROR,
             AppError::SerializationError(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -171,6 +190,10 @@ impl ResponseError for AppError {
             AppError::ProxyAuthRequired => Some("proxy_auth_required"),
             AppError::ConfigRecoveryPending(_) => Some("config_recovery_pending"),
             AppError::ConfigConflict { .. } => Some("config_revision_conflict"),
+            AppError::MagpieHostChanged => Some("magpie_host_changed"),
+            AppError::ProviderCreateOperationConflict => Some("provider_create_operation_conflict"),
+            AppError::ProviderCreateOperationGone => Some("provider_create_operation_gone"),
+            AppError::LegacyCredential(error) => Some(error.code()),
             AppError::ProviderInstanceInUse { reference_paths } => {
                 return HttpResponse::Conflict().json(serde_json::json!({
                     "error": {

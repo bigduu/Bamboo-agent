@@ -25,6 +25,7 @@ fn fixture(session: &mut Session) -> LoopRunState {
     task_context.task_list_dirty = true;
     LoopRunState {
         session_id: session.id.clone(),
+        final_reply_id: None,
         execution_id: "synthetic-routing-execution".into(),
         current_inputs: None,
         model_name: "main-a".into(),
@@ -52,6 +53,7 @@ fn config(context: &RoutingContext) -> AgentLoopConfig {
         gold_config: Some(GoldConfig {
             enabled: true,
             auto_continue_enabled: true,
+            post_round_evaluation_enabled: true,
             goal: Some("Verify synthetic routing".into()),
             ..Default::default()
         }),
@@ -256,6 +258,7 @@ async fn routing_contract_queued_unmanaged_task_and_gold_keep_their_provider_mod
         let (_, current_gold) = selected_providers(&state, &config, &main);
         start_queued_gold_evaluation_if_idle(
             &mut state,
+            &session,
             &tx,
             current_gold,
             &config,

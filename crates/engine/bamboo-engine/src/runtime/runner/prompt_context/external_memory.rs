@@ -4,8 +4,9 @@ use crate::project_context::ProjectContextResolver;
 use crate::runtime::config::PromptMemoryFlags;
 use bamboo_agent_core::{PromptMemoryObservability, Role, Session};
 use bamboo_domain::ledger::LedgerScope;
+use bamboo_domain::ProjectId;
 use bamboo_memory::ledger_store::{AgendaItem, AgendaSnapshot, LedgerStore};
-use bamboo_memory::memory_store::truncate_chars;
+use bamboo_memory::memory_store::{truncate_chars, MemoryScope, MemoryStore};
 use bamboo_metrics::types::{PromptMemoryExposureObservation, PromptMemoryRecallOutcome};
 
 use super::system_sections::strip_existing_prompt_block;
@@ -19,6 +20,7 @@ pub(crate) const EXTERNAL_MEMORY_RENDERED_KEY: &str = "runtime.ledger_and_usage_
 pub(crate) const PROMPT_MEMORY_OBSERVABILITY_KEY: &str = "runtime_prompt_memory_observability";
 
 const LEDGER_AGENDA_PROMPT_MAX_CHARS: usize = 1_200;
+const PROJECT_DREAM_PROMPT_MAX_CHARS: usize = 2_400;
 const LEDGER_AGENDA_ITEMS_PER_BUCKET: usize = 5;
 const LEDGER_AGENDA_HORIZON_DAYS: i64 = 7;
 const CONTEXT_PRESSURE_WARNING_THRESHOLD: f64 = 70.0;
@@ -87,6 +89,7 @@ pub(crate) async fn refresh_external_memory_context(
     prompt_memory_flags: PromptMemoryFlags,
     project_context_resolver: Option<&ProjectContextResolver>,
     app_data_dir: Option<&Path>,
+    project_dream_store: Option<&MemoryStore>,
 ) -> PromptMemoryExposureProvenance {
     let workspace = session.workspace_path_meta().map(PathBuf::from);
     let project_id = if let Some(resolver) = project_context_resolver {
@@ -124,16 +127,36 @@ pub(crate) async fn refresh_external_memory_context(
             .insert(EXTERNAL_MEMORY_RENDERED_KEY.into(), context.to_string());
     }
 
+    let (project_dream_status, dream) = match (project_dream_store, project_id.as_ref()) {
+        (None, _) => ("disabled", None),
+        (_, None) => ("unassigned", None),
+        (Some(store), Some(project_id)) if session.allows_model_tool_execution("memory") => {
+            read_project_dream(store, project_id).await
+        }
+        _ => ("unavailable", None),
+    };
+    session.project_dream_context = dream;
+    let project_dream_section_chars = session
+        .project_dream_context
+        .as_ref()
+        .map_or(0, |body| body.chars().count());
     let query_present = latest_user_query_text(session).is_some();
     let observability = PromptMemoryObservability {
+        project_first_dream_enabled: project_dream_store.is_some(),
         latest_user_query_present: query_present,
         resolved_project_key: project_key.clone(),
         session_notes_status: "disabled".into(),
         project_memory_index_status: "disabled".into(),
         relevant_memory_status: "disabled".into(),
-        project_dream_status: "disabled".into(),
+        project_dream_status: project_dream_status.into(),
         global_dream_fallback_status: "disabled".into(),
-        dream_source: "none".into(),
+        dream_source: if session.project_dream_context.is_some() {
+            "project"
+        } else {
+            "none"
+        }
+        .into(),
+        project_dream_section_chars,
         context_pressure_warning_chars: context_pressure_warning.chars().count(),
         external_memory_section_chars: context.chars().count(),
         ..Default::default()
@@ -148,6 +171,35 @@ pub(crate) async fn refresh_external_memory_context(
         project_id: project_key,
         query_present,
     }
+}
+
+async fn read_project_dream(
+    store: &MemoryStore,
+    project_id: &ProjectId,
+) -> (&'static str, Option<String>) {
+    let result = match store
+        .for_project(project_id)
+        .read_dream_snapshot(MemoryScope::Project, Some(project_id.as_str()))
+        .await
+    {
+        Ok(result) => result,
+        Err(error) => {
+            tracing::debug!(%project_id, kind = ?error.kind(), "Project Dream could not be read");
+            return ("unavailable", None);
+        }
+    };
+    if result.stale {
+        return ("stale", None);
+    }
+    let Some(snapshot) = result.snapshot else {
+        return ("missing", None);
+    };
+    let (mut body, truncated) =
+        truncate_chars(snapshot.content.trim(), PROJECT_DREAM_PROMPT_MAX_CHARS);
+    if truncated {
+        body.push_str("\n[Snapshot excerpt ends here. Look up missing details in memory.]");
+    }
+    ("loaded", Some(body))
 }
 
 /// Load the agenda from Bamboo's ledger store. Jiandu memory owns a separate

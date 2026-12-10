@@ -134,9 +134,21 @@ pub async fn create_provider_from_instance(
         )));
     }
 
+    let wire_protocol = instance
+        .openai_wire_protocol()
+        .map_err(LLMError::Api)?
+        .unwrap_or_default();
     let overrides = bamboo_config::model_vision_overrides(instance).map_err(LLMError::Api)?;
     let masking_config = config.keyword_masking.clone();
-    let http_client = build_http_client(config)?;
+    let direct_magpie = instance
+        .extra
+        .contains_key(bamboo_config::MAGPIE_MANAGEMENT_KEY);
+    let http_client = if direct_magpie {
+        validate_magpie_transport(instance, wire_protocol)?;
+        crate::http_client::build_direct_gateway_client(false)?
+    } else {
+        build_http_client(config)?
+    };
     validate_litellm_build_support(instance, cfg!(feature = "litellm-wire-types"))?;
     #[cfg(feature = "litellm-wire-types")]
     let use_litellm_wire_types = effective_litellm_wire_types(instance) == Some(true);
@@ -152,6 +164,16 @@ pub async fn create_provider_from_instance(
 
             let mut provider =
                 OpenAIProvider::new(&instance.api_key).with_client(http_client.clone());
+            if wire_protocol != bamboo_config::OpenAiWireProtocol::Legacy {
+                provider = provider.with_pinned_inference_protocol(
+                    wire_protocol,
+                    if direct_magpie {
+                        http_client.clone()
+                    } else {
+                        crate::http_client::build_pinned_inference_client(config)?
+                    },
+                );
+            }
             #[cfg(feature = "litellm-wire-types")]
             if use_litellm_wire_types {
                 provider = provider
@@ -299,7 +321,49 @@ pub async fn create_provider_from_instance(
     Ok(Arc::new(crate::model_vision::ModelVisionProvider {
         inner: provider,
         overrides,
+        direct_magpie,
     }))
+}
+
+fn validate_magpie_transport(
+    instance: &ProviderInstanceConfig,
+    wire_protocol: bamboo_config::OpenAiWireProtocol,
+) -> Result<(), LLMError> {
+    let suffix = match instance.provider_type.as_str() {
+        "openai" if wire_protocol != bamboo_config::OpenAiWireProtocol::Legacy => "/v1",
+        "anthropic" => "/v1",
+        "gemini" => "/v1beta",
+        _ => {
+            return Err(LLMError::Auth(
+                "Managed Magpie providers require a pinned inference protocol".into(),
+            ));
+        }
+    };
+    let local = instance
+        .base_url
+        .as_deref()
+        .and_then(|url| reqwest::Url::parse(url).ok())
+        .is_some_and(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.host_str().is_some_and(|host| {
+                    host.trim_start_matches('[')
+                        .trim_end_matches(']')
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback())
+                })
+                && url.port().is_some_and(|port| port != 0)
+                && url.path() == suffix
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+        });
+    if !local {
+        return Err(LLMError::Auth(
+            "Managed Magpie providers require a literal loopback endpoint with its selected protocol path".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Validate provider configuration without creating the provider
@@ -420,6 +484,105 @@ mod tests {
         config.provider = provider.to_string();
         *config.providers_mut() = providers;
         config
+    }
+
+    #[tokio::test]
+    async fn managed_magpie_inference_uses_direct_local_transport_without_redirects() {
+        use bamboo_domain::Message;
+        use serde_json::json;
+        use wiremock::{
+            matchers::{method, path},
+            Mock, MockServer, ResponseTemplate,
+        };
+
+        let proxy = MockServer::start().await;
+        let redirect = MockServer::start().await;
+        // 127.0.0.2 exposes accidental reliance on the general client's
+        // three-host no-proxy list. Avoid a platform-specific alias on macOS.
+        let host = if cfg!(target_os = "linux") {
+            "127.0.0.2"
+        } else {
+            "127.0.0.1"
+        };
+        let gateway = MockServer::builder()
+            .listener(std::net::TcpListener::bind((host, 0)).unwrap())
+            .start()
+            .await;
+        let mut config = Config::default();
+        config.http_proxy = proxy.uri();
+        let work = crate::work_text::WorkTextClient::from_config(&config).unwrap();
+        let messages = [Message::user("Synthetic gateway fixture")];
+        for (typ, protocol, base, endpoint) in [
+            (
+                "openai",
+                Some("chat_completions"),
+                "/v1",
+                "/v1/chat/completions",
+            ),
+            ("openai", Some("responses"), "/v1", "/v1/responses"),
+            ("anthropic", None, "/v1", "/v1/messages"),
+            (
+                "gemini",
+                None,
+                "/v1beta",
+                "/v1beta/models/same-alias:streamGenerateContent",
+            ),
+        ] {
+            Mock::given(method("POST"))
+                .and(path(endpoint))
+                .respond_with(ResponseTemplate::new(307).insert_header(
+                    "location",
+                    format!("{}/not-the-selected-gateway", redirect.uri()),
+                ))
+                .expect(2)
+                .mount(&gateway)
+                .await;
+            let mut raw = json!({
+                "provider_type": typ,
+                "base_url": format!("{}{base}", gateway.uri()),
+                "api_key": "synthetic-only",
+                "bamboo_magpie_management_v1": {"protocol":"fixture","routing":"reported_native"},
+            });
+            if let Some(protocol) = protocol {
+                raw["openai_wire_protocol"] = json!(protocol);
+            }
+            if typ == "anthropic" {
+                raw["max_tokens"] = json!(1024);
+            }
+            let instance = serde_json::from_value(raw.clone()).unwrap();
+            let provider = create_provider_from_instance(&config, &instance, std::env::temp_dir())
+                .await
+                .unwrap();
+            assert!(provider
+                .chat_stream(&messages, &[], Some(1024), "same-alias")
+                .await
+                .is_err());
+            let admit: crate::work_text::Admission = Arc::new(|| Box::pin(async { Ok(()) }));
+            let result = crate::work_text::complete(
+                &work,
+                provider.as_ref(),
+                crate::work_text::Request {
+                    model: "same-alias",
+                    messages: &messages,
+                    input_cap: 4096,
+                    output_cap: 1024,
+                    remaining: std::time::Duration::from_secs(3),
+                },
+                admit,
+            )
+            .await;
+            assert_eq!(result, crate::work_text::WorkTextReply::Unknown);
+            raw["base_url"] = json!(format!("http://not-loopback.invalid:9562{base}"));
+            let instance = serde_json::from_value(raw).unwrap();
+            assert!(
+                create_provider_from_instance(&config, &instance, std::env::temp_dir())
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(gateway.received_requests().await.unwrap().len(), 8);
+        assert!(proxy.received_requests().await.unwrap().is_empty());
+        assert!(redirect.received_requests().await.unwrap().is_empty());
     }
 
     #[cfg(feature = "litellm-wire-types")]

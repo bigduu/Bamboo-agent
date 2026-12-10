@@ -4,12 +4,46 @@
 //! mismatch requires a complete canonical reload or refusal. Only the future
 //! fenced reset transaction may publish a new ledger; normal writers preserve it.
 
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{ConversationResetState, Session, SessionKind};
 
 /// Main-owned marker. The legacy clear path changes it with the transcript.
 pub const SIDE_CHAT_CLEAR_EPOCH_KEY: &str = "side_chat_clear_epoch";
+
+/// Conversation identity retained by a background producer across Runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionConversationFence {
+    session_created_at: DateTime<Utc>,
+    pub(super) conversation_reset_sha256: Option<String>,
+    legacy_clear_epoch: Option<String>,
+}
+
+impl SessionConversationFence {
+    pub fn capture(session: &Session) -> std::io::Result<Self> {
+        Ok(Self {
+            session_created_at: session.created_at,
+            conversation_reset_sha256: session
+                .conversation_reset_sha256()
+                .map_err(std::io::Error::other)?,
+            legacy_clear_epoch: session.metadata.get(SIDE_CHAT_CLEAR_EPOCH_KEY).cloned(),
+        })
+    }
+
+    pub fn session_created_at(&self) -> DateTime<Utc> {
+        self.session_created_at
+    }
+
+    pub fn matches(&self, session: &Session) -> bool {
+        session.created_at == self.session_created_at
+            && session.metadata.get(SIDE_CHAT_CLEAR_EPOCH_KEY) == self.legacy_clear_epoch.as_ref()
+            && session
+                .conversation_reset_sha256()
+                .is_ok_and(|reset| reset == self.conversation_reset_sha256)
+    }
+}
 
 /// Host-local data captured from the original caller. This is not serializable,
 /// is not a grant and is never refreshed from a new Actor lease. Identity and
@@ -26,6 +60,11 @@ impl ConversationGenerationObservation {
             return Err(ConversationGenerationError::StaleGeneration);
         }
         Ok(())
+    }
+
+    /// Bounded read evidence for the original ledger captured by this writer.
+    pub fn ledger_sha256(&self) -> Result<Option<String>, ConversationGenerationError> {
+        conversation_ledger_sha256(self.0.as_ref())
     }
 }
 
@@ -103,16 +142,21 @@ impl Session {
     /// state stays authoritative; a hash alone is not a replacement ledger.
     pub fn conversation_reset_sha256(&self) -> Result<Option<String>, ConversationGenerationError> {
         self.validate_conversation_state()?;
-        let Some(state) = self.conversation_reset.as_ref() else {
-            return Ok(None);
-        };
-        let bytes =
-            serde_json::to_vec(state).map_err(|_| ConversationGenerationError::InvalidState)?;
-        let mut digest = Sha256::new();
-        digest.update(b"bamboo.conversation-reset.ledger.v1\0");
-        digest.update(bytes);
-        Ok(Some(hex::encode(digest.finalize())))
+        conversation_ledger_sha256(self.conversation_reset.as_ref())
     }
+}
+
+fn conversation_ledger_sha256(
+    state: Option<&ConversationResetState>,
+) -> Result<Option<String>, ConversationGenerationError> {
+    let Some(state) = state else {
+        return Ok(None);
+    };
+    let bytes = serde_json::to_vec(state).map_err(|_| ConversationGenerationError::InvalidState)?;
+    let mut digest = Sha256::new();
+    digest.update(b"bamboo.conversation-reset.ledger.v1\0");
+    digest.update(bytes);
+    Ok(Some(hex::encode(digest.finalize())))
 }
 
 #[cfg(test)]

@@ -64,8 +64,8 @@ async function serveProvider(req, res) {
         (Array.isArray(user?.content) && user.content.some(part => part.text === "Bamboo SDK hold"))) {
       return;
     }
-    // The first token stays live even if a follow-up activates during chat admission.
-    await delay(350);
+    // First turns exercise live Unicode SSE. Follow-ups complete before the clients subscribe.
+    if (!JSON.stringify(user?.content).includes("follow-up")) await delay(500);
     if (res.destroyed) return;
     const writeFrame = (delta, finish_reason) => res.write("data: " + JSON.stringify({
       id: "sdk-fixture", choices: [{ index: 0, delta, finish_reason }],
@@ -80,6 +80,38 @@ async function serveProvider(req, res) {
   }
 }
 
+// Exercise cursor ambiguity deterministically alongside each client's real Host lifecycle.
+const queuedReads = new Map();
+const queuedFixture = createServer(async (req, res) => {
+  const send = data => res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(data));
+  if (req.method === "POST" && req.url === "/api/v1/chat") {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const { message: session } = JSON.parse(Buffer.concat(chunks).toString());
+    queuedReads.set(session, 0);
+    return send({ status: "queued", session_id: session, stream_url: "/events", message_id: "input /🙂" });
+  }
+  const url = new URL(req.url, "http://localhost");
+  const session = /^\/api\/v1\/sessions\/([^/]+)\/history$/.exec(url.pathname)?.[1];
+  if (req.method !== "GET" || !queuedReads.has(session) || url.searchParams.get("since_message_id") !== "input /🙂" || url.searchParams.get("require_cursor") !== "true") {
+    res.writeHead(404).end();
+    return;
+  }
+  const attempt = queuedReads.get(session);
+  queuedReads.set(session, attempt + 1);
+  const assistant = content => ({role:"assistant", content});
+  const successor = [{role:"user", content:""}, assistant("later answer")];
+  const cases = [
+    { is_delta:false, cursor_found:false, total_message_count:0, messages:[] },
+    { is_delta:false, messages:[assistant("earlier answer")] },
+    { is_delta:true, messages:[{...assistant("progress"), phase:"commentary"}, {...assistant("calling"), tool_calls:[{}]}] },
+    { is_delta:true, messages:successor },
+    { is_delta:true, truncated:true, messages:[assistant("truncated tail")] },
+    { is_delta:true, messages:[assistant("queued answer"), ...successor] },
+  ];
+  return send({ session_id:session, truncated:false, ...cases[Math.min(attempt, cases.length - 1)] });
+});
+
 const allocation = createServer();
 const port = await listen(allocation);
 await close(allocation);
@@ -90,6 +122,7 @@ let child;
 let exit;
 try {
   const providerPort = await listen(provider);
+  const queuedPort = await listen(queuedFixture);
   const staticDir = join(dir, "static");
   await mkdir(staticDir);
   await writeFile(join(dir, "config.json"), JSON.stringify({
@@ -136,7 +169,7 @@ try {
     await delay(100);
   }
   assert.equal(bootstrap?.server?.product, "bamboo", "Bamboo fixture must start");
-  assert.ok(bootstrap.capabilities.includes("http.native_receipt_run.v1"));
+  assert.ok(bootstrap.capabilities.includes("http.single_chat_turn.v1"));
   const cases = [
     ["JavaScript", process.execPath, [join(sdk, "tests/javascript.mjs"), baseUrl]],
     ["Python", process.env.BAMBOO_SDK_TEST_PYTHON || "python3", [join(sdk, "tests/python.py"), baseUrl]],
@@ -151,6 +184,7 @@ try {
         ...process.env,
         PYTHONPATH: join(sdk, "python"),
         BAMBOO_SDK_TEST_URL: baseUrl,
+        BAMBOO_SDK_QUEUED_FIXTURE: "http://127.0.0.1:" + queuedPort,
       },
     });
     console.log(language + " passed against Bamboo " + bootstrap.server.version);
@@ -171,5 +205,6 @@ try {
     }
   }
   await close(provider);
+  await close(queuedFixture);
   await rm(dir, { recursive: true, force: true });
 }

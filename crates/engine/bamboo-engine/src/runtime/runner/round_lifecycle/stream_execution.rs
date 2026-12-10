@@ -37,7 +37,8 @@ use bamboo_config::ContextManagementStrategy;
 use bamboo_domain::{
     provider_transcript_boundary_sha256, CapabilityLoadingMode, CompressionEventKind,
     CompressionTriggerType, ModelContextEventKind, ModelContextResetReason, ProviderFamily,
-    ProviderProtocol, ReasoningEffort, DISCOVERY_CONTROL_FALLBACK_TOOL_NAME,
+    ProviderModelCallUsage, ProviderProtocol, ProviderUsageEvidence, ReasoningEffort,
+    RuntimeSessionPersistence, DISCOVERY_CONTROL_FALLBACK_TOOL_NAME,
     MAX_MODEL_CONTEXT_RENDERED_BYTES,
 };
 use bamboo_llm::cache::AnthropicHistoryCache;
@@ -95,22 +96,85 @@ const SESSION_LOOP_CONTROL_GUIDANCE: &str = "Use session_loop when the current u
 const LOADED_BROWSER_ACKNOWLEDGEMENT: &str =
     "Browser loaded. Its complete schema is in the tools for this request.";
 
-struct ModelUsageGuard {
+struct ModelUsageGuard<'a> {
     runner: Arc<crate::runtime::hooks::HookRunner>,
+    selected_output: Option<Arc<crate::runtime::execution::visible_messages::VisibleMessageStream>>,
     snapshot: Option<bamboo_domain::ModelCallUsage>,
     session_birth: chrono::DateTime<chrono::Utc>,
     root_session_id: Option<String>,
+    metrics: Option<&'a bamboo_metrics::MetricsCollector>,
+    metrics_session_id: &'a str,
+    call_id: uuid::Uuid,
+    receipt: Option<ModelUsageWriter<'a>>,
 }
 
-impl ModelUsageGuard {
-    fn finish(
+struct ModelUsageWriter<'a> {
+    persistence: &'a dyn RuntimeSessionPersistence,
+    provider_id: Option<&'a str>,
+    model_id: &'a str,
+}
+
+impl ModelUsageGuard<'_> {
+    async fn finish(
+        &mut self,
+        status: bamboo_domain::ModelCallStatus,
+        usage: Option<crate::runtime::stream::handler::ProviderUsageSnapshot>,
+        completion: &CompletionDiagnostics,
+    ) -> Result<Option<bamboo_domain::ModelCallUsage>, AgentError> {
+        if let Some(writer) = &self.receipt {
+            let receipt_usage = completion.observed_provider_usage().or(usage);
+            let call = ProviderModelCallUsage {
+                call_id: self.call_id,
+                provider_id: writer.provider_id.and_then(usage_identifier),
+                model_id: usage_identifier(writer.model_id),
+                status: status.clone(),
+                usage: provider_usage_evidence(receipt_usage),
+            };
+            writer
+                .persistence
+                .commit_model_call_usage(self.metrics_session_id, self.session_birth, call)
+                .await
+                .map_err(|error| {
+                    AgentError::LLMNonRetryable(format!(
+                        "could not commit provider usage for model call {}: {error}",
+                        self.call_id
+                    ))
+                })?;
+        }
+        Ok(self.publish(status, usage))
+    }
+
+    fn publish(
         &mut self,
         status: bamboo_domain::ModelCallStatus,
         usage: Option<crate::runtime::stream::handler::ProviderUsageSnapshot>,
     ) -> Option<bamboo_domain::ModelCallUsage> {
+        let usage = reported_token_usage(usage);
+        if let Some(output) = self.selected_output.take() {
+            output.record_selected_model_usage(usage.as_ref());
+        }
+        if let (
+            Some(metrics),
+            Some(bamboo_domain::ModelTokenUsage {
+                input_tokens: Some(input_tokens),
+                cache_read_input_tokens: Some(cache_read_input_tokens),
+                ..
+            }),
+        ) = (self.metrics.take(), usage.as_ref())
+        {
+            if *input_tokens > 0 && cache_read_input_tokens <= input_tokens {
+                metrics.model_call_prefix_cache(bamboo_metrics::types::ModelCallPrefixCacheUsage {
+                    call_id: self.call_id.to_string(),
+                    session_id: self.metrics_session_id.to_string(),
+                    completed_at: chrono::Utc::now(),
+                    input_tokens: *input_tokens,
+                    cache_read_input_tokens: *cache_read_input_tokens,
+                });
+            }
+        }
         let mut snapshot = self.snapshot.take()?;
         snapshot.status = status;
-        snapshot.usage = reported_token_usage(usage);
+        snapshot.usage = usage;
         self.runner.notify_model_usage(
             &snapshot,
             self.session_birth,
@@ -120,13 +184,27 @@ impl ModelUsageGuard {
     }
 }
 
-impl Drop for ModelUsageGuard {
+impl Drop for ModelUsageGuard<'_> {
     fn drop(&mut self) {
-        let _ = self.finish(
-            bamboo_infrastructure::telemetry::dropped_model_call_status(),
-            None,
-        );
+        // An abandoned future cannot acknowledge a durable provider call from
+        // Drop. Explicit success, failure and Stop settle before publishing.
+        if self.receipt.is_none() {
+            let _ = self.publish(
+                bamboo_infrastructure::telemetry::dropped_model_call_status(),
+                None,
+            );
+        }
     }
+}
+
+fn usage_identifier(value: &str) -> Option<String> {
+    if value.is_empty() {
+        return None;
+    }
+    Some(
+        bamboo_infrastructure::telemetry::safe_identifier(value)
+            .unwrap_or_else(|| format!("~{}", hex::encode(Sha256::digest(value.as_bytes())))),
+    )
 }
 
 fn usage_status(error: &AgentError) -> bamboo_domain::ModelCallStatus {
@@ -139,17 +217,15 @@ fn usage_status(error: &AgentError) -> bamboo_domain::ModelCallStatus {
 
 fn token_usage(
     value: crate::runtime::stream::handler::ProviderUsageSnapshot,
+    normalize: impl Fn(Option<u64>) -> Option<u64>,
 ) -> bamboo_domain::ModelTokenUsage {
-    fn representable(value: Option<u64>) -> Option<u64> {
-        value.filter(|value| i64::try_from(*value).is_ok())
-    }
     bamboo_domain::ModelTokenUsage {
-        input_tokens: representable(value.input_tokens),
-        output_tokens: representable(value.output_tokens),
-        reasoning_tokens: representable(value.reasoning_tokens),
-        cache_read_input_tokens: representable(value.cache_read_input_tokens),
-        cache_creation_input_tokens: representable(value.cache_creation_input_tokens),
-        cache_write_input_tokens: representable(value.cache_write_input_tokens),
+        input_tokens: normalize(value.input_tokens),
+        output_tokens: normalize(value.output_tokens),
+        reasoning_tokens: normalize(value.reasoning_tokens),
+        cache_read_input_tokens: normalize(value.cache_read_input_tokens),
+        cache_creation_input_tokens: normalize(value.cache_creation_input_tokens),
+        cache_write_input_tokens: normalize(value.cache_write_input_tokens),
     }
 }
 
@@ -157,8 +233,27 @@ fn reported_token_usage(
     value: Option<crate::runtime::stream::handler::ProviderUsageSnapshot>,
 ) -> Option<bamboo_domain::ModelTokenUsage> {
     value
-        .map(token_usage)
+        .map(|value| {
+            token_usage(value, |count| {
+                count.filter(|count| i64::try_from(*count).is_ok())
+            })
+        })
         .filter(|usage| usage != &Default::default())
+}
+
+fn provider_usage_evidence(
+    value: Option<crate::runtime::stream::handler::ProviderUsageSnapshot>,
+) -> ProviderUsageEvidence {
+    if let Some(value) = value {
+        let counts = token_usage(value, std::convert::identity);
+        if counts != Default::default() || value.total_tokens.is_some() {
+            return ProviderUsageEvidence::Confirmed {
+                counts,
+                total_tokens: value.total_tokens,
+            };
+        }
+    }
+    ProviderUsageEvidence::Unavailable
 }
 
 fn context_management_telemetry(
@@ -1522,19 +1617,20 @@ fn build_request_envelope_with_context_hashes<'a>(
     let ledger_context = build_external_memory_context_block(session);
     let has_ledger_context = ledger_context.is_some();
     let mut current_context = ledger_context.into_iter().collect::<Vec<_>>();
+    let mut tool_guidance = Vec::new();
     let mut trimmed_history_reference = None;
     if !standalone_discovery {
         let permission_mode = config.permission_mode.unwrap_or_default();
         trimmed_history_reference =
             build_trimmed_history_reference(session, prepared_context, wire_tool_schemas);
-        current_context.extend(build_memory_usage_context_block(
+        tool_guidance.extend(build_memory_usage_context_block(
             session,
             tool_schemas,
             wire_tool_schemas,
             loading_mode,
             permission_mode,
         ));
-        current_context.extend(build_session_coordination_context_block(
+        tool_guidance.extend(build_session_coordination_context_block(
             session,
             tool_schemas,
             wire_tool_schemas,
@@ -1569,7 +1665,7 @@ fn build_request_envelope_with_context_hashes<'a>(
             } else {
                 None
             };
-            current_context.extend(hint.map(|hint| {
+            tool_guidance.extend(hint.map(|hint| {
                 ContextBlock::new(
                     ContextBlockType::ToolGuide,
                     ContextBlockPriority::High,
@@ -1584,13 +1680,53 @@ fn build_request_envelope_with_context_hashes<'a>(
         if let Some(fixed) = hashes.fixed.as_mut() {
             hash_projection_context_blocks(fixed, &trimmed_history_reference);
         }
-        hash_projection_context_blocks(&mut hashes.live, &current_context);
+        hash_projection_context_blocks(
+            &mut hashes.live,
+            current_context.iter().chain(&tool_guidance),
+        );
+    }
+    let visible_user = |message: &&Message| {
+        message.role == Role::User
+            && !crate::session_app::execute::is_hidden_from_ui(message)
+            && message
+                .metadata
+                .as_ref()
+                .is_none_or(|metadata| metadata.get("runtime_kind").is_none())
+    };
+    if matches!(
+        requested_family,
+        Some(ProviderFamily::OpenAi | ProviderFamily::Copilot)
+    ) && session.kind == bamboo_domain::SessionKind::Root
+        && session.authority_identity.is_ordinary()
+        && !tool_guidance.is_empty()
+    {
+        // Full Responses requests can reuse earlier input when the current tool
+        // guidance stays at the first User boundary. Rebuild it on every
+        // request so a capability change replaces or removes it immediately.
+        let anchor = real_transcript
+            .iter()
+            .find(visible_user)
+            .or_else(|| real_transcript.first());
+        let index = anchor
+            .and_then(|anchor| {
+                model_transcript
+                    .iter()
+                    .position(|message| message.id == anchor.id)
+            })
+            .unwrap_or(0);
+        model_transcript.splice(
+            index..index,
+            tool_guidance
+                .drain(..)
+                .map(|block| block.render_runtime_context_message()),
+        );
     }
     if let Some(reference) = trimmed_history_reference {
         current_context.insert(usize::from(has_ledger_context), reference);
     }
-    // The agenda, tool guidance and omission notice are current context,
-    // outside the generated ledger. Present them before the current user.
+    current_context.extend(tool_guidance);
+    // Live context and omission notices stay outside the generated ledger.
+    // Present them before the current User request.
     let has_current_context = !current_context.is_empty() || protected_history_notice.is_some();
     let external_memory_message_id = if !has_current_context {
         None
@@ -1599,14 +1735,7 @@ fn build_request_envelope_with_context_hashes<'a>(
         let anchor = real_transcript
             .iter()
             .rev()
-            .find(|message| {
-                message.role == Role::User
-                    && !crate::session_app::execute::is_hidden_from_ui(message)
-                    && message
-                        .metadata
-                        .as_ref()
-                        .is_none_or(|metadata| metadata.get("runtime_kind").is_none())
-            })
+            .find(visible_user)
             .or_else(|| real_transcript.first());
         let index = anchor
             .and_then(|anchor| {
@@ -1622,8 +1751,8 @@ fn build_request_envelope_with_context_hashes<'a>(
                 .map(|block| block.render_runtime_context_message())
                 .chain(protected_history_notice),
         );
-        // Anthropic moves this ID to the live tail. The tool guidance
-        // stay with the context that precedes the current user request.
+        // Anthropic moves this ID to the live tail and leaves its tool
+        // guidance with the context preceding the current User request.
         has_ledger_context.then(|| model_transcript[index].id.clone())
     };
     cache_plan.anthropic_history = real_transcript.last().map(|newest| {
@@ -2539,11 +2668,36 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         let cache = bamboo_compression::counter::token_count_cache_stats();
         observation.token_cache_snapshot(cache.hits, cache.misses, cache.entries);
     }
-    let call_id = uuid::Uuid::new_v4().to_string();
+    let call_uuid = uuid::Uuid::new_v4();
+    let call_id = call_uuid.to_string();
     observation.model_call_id(&call_id);
     let trace_ids = observation.trace_ids();
     let mut usage_guard = ModelUsageGuard {
         runner: config.hook_runner.clone(),
+        selected_output: crate::runtime::execution::visible_messages::SELECTED_MODEL_USAGE_OUTPUT
+            .try_with(Arc::clone)
+            .ok(),
+        metrics: config.metrics_collector.as_ref(),
+        metrics_session_id: session_id,
+        call_id: call_uuid,
+        receipt: config
+            .persistence
+            .as_deref()
+            .filter(|persistence| {
+                let managed_child = session.kind == bamboo_domain::SessionKind::Child
+                    && (config.ticket_worker_plan.is_some()
+                        || session
+                            .metadata
+                            .contains_key(crate::ticket_runtime::TICKET_DISPATCH_KEY));
+                persistence.records_model_call_usage()
+                    && !crate::ticket_runtime::is_managed_work_root(session)
+                    && !managed_child
+            })
+            .map(|persistence| ModelUsageWriter {
+                persistence,
+                provider_id: provider_name.or(provider_type),
+                model_id: model,
+            }),
         session_birth: session.created_at,
         root_session_id: bamboo_infrastructure::telemetry::session_reference(
             &session.root_session_id,
@@ -2552,7 +2706,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             |session_id| bamboo_domain::ModelCallUsage {
                 schema_version: 1,
                 event_id: call_id.clone(),
-                call_id,
+                call_id: call_id.clone(),
                 run_id: bamboo_infrastructure::telemetry::current_run_id(&session_id),
                 session_id,
                 provider: provider_type.and_then(bamboo_infrastructure::telemetry::safe_provider),
@@ -2714,7 +2868,9 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     let stream = match stream {
         Ok(stream) => stop_repeated_reasoning(stream, completion.clone()),
         Err(error) => {
-            let _ = usage_guard.finish(usage_status(&error), None);
+            // Bootstrap did not return an accepted stream. Notify the
+            // existing dispatch observer without committing a provider receipt.
+            let _ = usage_guard.publish(usage_status(&error), None);
             observation.finish(crate::runtime::runner::telemetry_error_outcome(&error));
             return Err(error);
         }
@@ -2787,6 +2943,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         thinking_tokens: 0,
         cache_read_input_tokens: previous_cache_read_input_tokens,
         provider_prompt_usage: previous_provider_prompt_usage,
+        context_pressure: budget.context_pressure(final_usage.input_tokens),
     };
 
     session.token_usage = Some(usage.clone());
@@ -2859,10 +3016,12 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                     AgentError::Cancelled => completion.pending_messages_usage().map(Into::into),
                     _ => None,
                 });
+            let _ = usage_guard
+                .finish(usage_status(&failure.error), usage, &completion)
+                .await?;
             if let Some(reported) = reported_token_usage(usage) {
                 observation.model_usage(&reported);
             }
-            let _ = usage_guard.finish(usage_status(&failure.error), usage);
             if update.as_ref().is_some_and(StreamInterruption::committed) {
                 observation.finish(crate::runtime::runner::telemetry_error_outcome(
                     &failure.error,
@@ -2923,9 +3082,6 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         }
     };
 
-    if let Some(usage) = stream_output.provider_usage {
-        observation.model_usage(&token_usage(usage));
-    }
     let finish_reason = completion.finish_reason();
     let incomplete_recovery = recovery.is_some() && !completion.has_recovery_completion();
     let (status, outcome) =
@@ -2940,7 +3096,12 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                 bamboo_infrastructure::telemetry::Outcome::Success,
             )
         };
-    let model_call = usage_guard.finish(status, stream_output.provider_usage);
+    let model_call = usage_guard
+        .finish(status, stream_output.provider_usage, &completion)
+        .await?;
+    if let Some(usage) = reported_token_usage(stream_output.provider_usage) {
+        observation.model_usage(&usage);
+    }
     observation.finish(outcome);
 
     let response_rejected = finish_reason == REASONING_REPETITION_FINISH_REASON

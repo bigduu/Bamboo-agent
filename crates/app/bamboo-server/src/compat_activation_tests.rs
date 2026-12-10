@@ -182,7 +182,7 @@ async fn compat_activation_real_skills_reader_pages_then_action_preserves_curren
     let id = "compat-skills-reader";
     seed(&state, id).await;
     let sibling = chat(&state, id, "NEVER_READ_THIS_SIBLING").await;
-    let (status,mut selected)=http(&state,"/api/v1/chat",json!({"session_id":id,"message":"Read the proof and perform the action","workspace_path":home.path(),"workflow_selection":selection(&state,"native-proof").await})).await;
+    let (status,mut selected)=http(&state,"/__test/chat/admit",json!({"session_id":id,"message":"Read the proof and perform the action","workspace_path":home.path(),"workflow_selection":selection(&state,"native-proof").await})).await;
     assert_eq!(status, StatusCode::CREATED, "{selected}");
     selected["session_created_at"] = json!(
         state
@@ -281,8 +281,8 @@ async fn compat_activation_native_shared_idempotency_cancel_and_retained_prefix(
     let headers = receipt_headers(&selected, "compat-native-key");
     let (status, native, _) = request_headers(
         &state,
-        &format!("/api/v1/execute/{id}"),
-        json!({}),
+        "/api/v1/chat",
+        serde_json::json!({"action":"resume","session_id":id,"execution":{}}),
         &headers,
     )
     .await;
@@ -322,6 +322,7 @@ async fn compat_activation_native_shared_idempotency_cancel_and_retained_prefix(
         .is_cancelled());
     provider.release.notify_one();
     assert!(matches!(done(&state, id).await, AgentStatus::Cancelled));
+    wait_for_output_finalization(&state, id).await;
     let (status, visible) = output(&state, id, run, selected["session_created_at"].as_str()).await;
     assert_eq!(status, StatusCode::OK, "{visible}");
     assert_eq!(visible["runner_status"], "cancelled");
@@ -331,8 +332,7 @@ async fn compat_activation_native_shared_idempotency_cancel_and_retained_prefix(
     assert!(!visible.to_string().contains("PRIVATE_REASONING_NOT_OUTPUT"));
     assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
     assert_eq!(state.session_inbox.inspect(id).await.unwrap().pending, 1);
-    // The only cached operation is the original Native execute. A cached202
-    // does not retain its finite output or create a fresh run after eviction.
+    // The cached activation and retained output both identify the original run.
     state.agent_runners.write().await.remove(id);
     let (status, retry, _) = request_headers(
         &state,
@@ -344,10 +344,8 @@ async fn compat_activation_native_shared_idempotency_cancel_and_retained_prefix(
     assert_eq!(status, StatusCode::ACCEPTED);
     assert_eq!(retry, receipt);
     assert_eq!(
-        output(&state, id, run, selected["session_created_at"].as_str())
-            .await
-            .0,
-        StatusCode::GONE
+        output(&state, id, run, selected["session_created_at"].as_str()).await,
+        (StatusCode::OK, visible)
     );
     assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
 }
@@ -374,7 +372,7 @@ async fn compat_activation_real_coordinator_wins_receipt_race_without_adoption_o
     provider.release.notify_one();
     assert!(matches!(done(&state, id).await, AgentStatus::Completed));
     let birth = first["session_created_at"].as_str().unwrap();
-    committed_output(&state, id, old_run, birth).await;
+    let retained = committed_output(&state, id, old_run, birth).await;
     // Actual default ChildCompletionCoordinator remains installed. Chat may
     // wake and admit its new input before any explicit compatibility request.
     let automatic = chat(&state, id, "COORDINATOR_OWNS_THIS_INPUT").await;
@@ -405,8 +403,8 @@ async fn compat_activation_real_coordinator_wins_receipt_race_without_adoption_o
         StatusCode::GONE
     );
     assert_eq!(
-        output(&state, id, old_run, Some(birth)).await.0,
-        StatusCode::GONE
+        output(&state, id, old_run, Some(birth)).await,
+        (StatusCode::OK, retained)
     );
     let (status, cached, _) = request_headers(
         &state,
@@ -835,3 +833,9 @@ mod responses_activation_tests;
 
 #[path = "gemini_activation_tests.rs"]
 mod gemini_activation_tests;
+
+#[path = "selected_chat_completion_tests.rs"]
+mod selected_chat_completion_tests;
+
+#[path = "native_mcp_task_tests.rs"]
+mod native_mcp_task_tests;

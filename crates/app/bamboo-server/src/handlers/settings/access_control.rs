@@ -288,7 +288,7 @@ pub(crate) fn ensure_password_can_be_cleared(req: &HttpRequest) -> Result<(), Ap
     Ok(())
 }
 
-fn is_local_request(req: &HttpRequest) -> bool {
+pub(crate) fn is_local_request(req: &HttpRequest) -> bool {
     // The managed listener receives Tailnet traffic from the local Tailscale
     // daemon. Its socket address distinguishes it from the desktop listener.
     if server_password_required(req) || crate::server::tailscale::is_ingress(req) {
@@ -604,23 +604,19 @@ fn access_repair_required(config: &Config) -> bool {
         .is_some_and(|access| access.repair_required)
 }
 
-/// Extract a presented device token from a request.
-///
-/// Scheme (documented for clients): the token rides in
-/// `Authorization: Bearer bd1_<...>` and its companion device id in
-/// `X-Device-Id: bamboo_<...>` (the token alone cannot locate its per-device
-/// salt). Returns `(device_id, token)` when both are present and the
-/// Authorization value carries a `bd1_`-prefixed bearer token.
-fn presented_bearer_token(req: &HttpRequest) -> Option<&str> {
-    let auth = req.headers().get(header::AUTHORIZATION)?.to_str().ok()?;
-    Some(
-        auth.strip_prefix("Bearer ")
-            .or_else(|| auth.strip_prefix("bearer "))?
-            .trim(),
-    )
+fn discussion_guest_bearer(req: &HttpRequest) -> bool {
+    presented_bearer_token(req)
+        .is_some_and(|token| token.starts_with(crate::discussions::guests::TOKEN_PREFIX))
 }
 
-fn presented_device_token(req: &HttpRequest) -> Option<(String, String)> {
+pub(crate) fn presented_bearer_token(req: &HttpRequest) -> Option<&str> {
+    let auth = req.headers().get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = auth.split_once(' ')?;
+    scheme.eq_ignore_ascii_case("Bearer").then(|| token.trim())
+}
+
+/// Read the device-scoped bearer and its companion device ID.
+pub(super) fn presented_device_token(req: &HttpRequest) -> Option<(String, String)> {
     let token = presented_bearer_token(req)?;
     if !token.starts_with(DEVICE_TOKEN_PREFIX) {
         return None;
@@ -783,6 +779,10 @@ fn is_public_access_route(path: &str) -> bool {
 /// This MUST stay a pure extraction of the middleware's prior allow expression:
 /// changing it changes the gate for every route at once.
 pub(crate) fn request_is_authorized(req: &HttpRequest, config: &Config) -> bool {
+    if discussion_guest_bearer(req) {
+        // Room tokens have no authority at Host endpoints, including local bypass.
+        return false;
+    }
     if (server_password_required(req) || crate::server::tailscale::is_ingress(req))
         && !has_usable_access_password(config)
     {
@@ -829,7 +829,9 @@ pub(crate) fn bootstrap_access_snapshot(
         BootstrapAuthPolicy::Open
     };
 
-    let request_state = if is_local_request(req) {
+    let request_state = if discussion_guest_bearer(req) {
+        BootstrapRequestState::Unauthenticated
+    } else if is_local_request(req) {
         BootstrapRequestState::LocalBypass
     } else if repair_required {
         // Keep the quarantine fail-closed boundary explicit here rather than
@@ -849,6 +851,22 @@ pub(crate) fn bootstrap_access_snapshot(
         request_state,
         password_enabled,
         device_auth_enabled,
+    }
+}
+
+/// Explicit local settings operations accept the usual open-Host flow, but
+/// do not treat loopback as a credential on a protected Host.
+pub(super) fn authorize_manual_local_integration(req: &HttpRequest, config: &Config) -> bool {
+    if !request_is_authorized(req, config) {
+        return false;
+    }
+    match bootstrap_access_snapshot(config, req).policy {
+        BootstrapAuthPolicy::Open => true,
+        BootstrapAuthPolicy::CredentialRequired => {
+            request_has_verified_access_cookie(req, config)
+                || request_has_valid_device_token(req, config)
+        }
+        BootstrapAuthPolicy::RepairRequired => false,
     }
 }
 
@@ -2704,6 +2722,35 @@ mod tests {
             header::COOKIE,
             format!("{ACCESS_VERIFIED_COOKIE_NAME}={value}"),
         )
+    }
+
+    #[test]
+    fn manual_local_integration_requires_a_credential_when_host_is_protected() {
+        let config = config_with_password();
+        let request = |cookie: Option<&str>| {
+            let mut request = TestRequest::default()
+                .peer_addr("127.0.0.1:34500".parse().unwrap())
+                .insert_header((header::HOST, "127.0.0.1:9562"));
+            if let Some(cookie) = cookie {
+                request = request.insert_header(access_cookie_header(cookie));
+            }
+            request.to_http_request()
+        };
+        assert!(request_is_authorized(&request(None), &config));
+        assert!(!authorize_manual_local_integration(&request(None), &config));
+        assert!(!authorize_manual_local_integration(
+            &request(Some("stale")),
+            &config
+        ));
+        let cookie = access_verification_cookie_value(&config).unwrap();
+        assert!(authorize_manual_local_integration(
+            &request(Some(&cookie)),
+            &config
+        ));
+        assert!(authorize_manual_local_integration(
+            &request(None),
+            &Config::default()
+        ));
     }
 
     #[test]

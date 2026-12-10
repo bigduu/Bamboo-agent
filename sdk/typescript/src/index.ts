@@ -18,11 +18,12 @@ export interface MutationOptions extends RequestOptions {
 export interface ChatRequest extends JsonObject {
   message: string;
   session_id?: string;
+  execution?: TurnOptions;
   model?: string;
   provider?: string;
 }
 
-export interface ExecuteRequest extends JsonObject {
+export interface TurnOptions extends JsonObject {
   model?: string;
   provider?: string;
   no_human_approver?: boolean;
@@ -35,12 +36,17 @@ export interface Bootstrap extends JsonObject {
   capabilities: string[];
 }
 
+export type ChatStatus = "started" | "already_running" | "queued" | "completed" | "accepted" | "local_started" | "start_failed";
+
 export interface ChatResult extends JsonObject {
   session_id: string;
-  status: string;
+  status: ChatStatus;
   stream_url: string;
   message_id?: string;
   ingress_seq?: number;
+  run_id?: string;
+  sync?: JsonObject;
+  start_error?: { message: string; code?: string; http_status: number };
 }
 
 export interface Execution extends JsonObject {
@@ -61,6 +67,7 @@ export interface SessionDetail extends JsonObject {
 export interface History extends JsonObject {
   session_id: string;
   messages: Array<JsonObject & { role: string; content: string }>;
+  is_delta: boolean;
   truncated: boolean;
   total_message_count: number;
 }
@@ -149,9 +156,13 @@ function jsonObject(value: unknown): JsonObject {
   return value as JsonObject;
 }
 
-function sessionPath(id: string): string {
+function validSessionId(id: string): string {
   if (!id || id === "." || id === "..") throw new Error("Invalid Bamboo session ID");
-  return `/sessions/${encodeURIComponent(id)}`;
+  return id;
+}
+
+function sessionPath(id: string): string {
+  return `/sessions/${encodeURIComponent(validSessionId(id))}`;
 }
 
 function mutationHeaders(options: MutationOptions): Headers {
@@ -185,8 +196,8 @@ export class BambooClient {
     return this.#post("/chat", request, options);
   }
 
-  execute(id: string, request: ExecuteRequest = {}, options: MutationOptions = {}): Promise<Execution> {
-    return this.#post(`${sessionPath(id)}/execute`, request, options);
+  resume(id: string, execution: TurnOptions = {}, options: MutationOptions = {}): Promise<Execution> {
+    return this.#post("/chat", { action: "resume", session_id: validSessionId(id), execution }, options);
   }
 
   getSession(id: string, options: RequestOptions = {}): Promise<SessionDetail> {
@@ -199,6 +210,19 @@ export class BambooClient {
 
   history(id: string, options: RequestOptions = {}): Promise<History> {
     return this.#json(`${sessionPath(id)}/history`, { signal: options.signal });
+  }
+
+  /** Read the visible reply after an admitted input. Undefined means it is not visible yet. */
+  async replyTo(id: string, inputId: string, options: RequestOptions = {}): Promise<string | undefined> {
+    if (!inputId) throw new Error("A Bamboo input ID is required");
+    const query = new URLSearchParams({ since_message_id: inputId, require_cursor: "true" });
+    const history = await this.#json<History>(`${sessionPath(id)}/history?${query}`, { signal: options.signal });
+    if (history.session_id !== id || history.is_delta !== true || history.truncated) return;
+    for (const message of history.messages) {
+      if (message.role === "user") break;
+      if (message.role === "assistant" && message.phase !== "commentary" && message.content?.trim() &&
+          !(Array.isArray(message.tool_calls) && message.tool_calls.length)) return message.content;
+    }
   }
 
   async events(id: string, options: RequestOptions = {}): Promise<EventStream> {
@@ -215,7 +239,7 @@ export class BambooClient {
     const bootstrap = await this.bootstrap(options);
     if (bootstrap.server?.product !== "bamboo" ||
         !Array.isArray(bootstrap.capabilities) ||
-        !bootstrap.capabilities.includes("http.native_receipt_run.v1")) {
+        !bootstrap.capabilities.includes("http.single_chat_turn.v1")) {
       throw new Error("Bamboo server does not advertise exact run cancellation");
     }
     const stopped = await this.#json<StopResult>(path, {

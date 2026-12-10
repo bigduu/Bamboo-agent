@@ -1273,6 +1273,11 @@ impl AgentRuntime {
             } else {
                 self.session_inbox.clone()
             },
+            mcp_task_messenger: if managed_root {
+                None
+            } else {
+                self.session_messenger.clone()
+            },
             live_bootstrap_host: self.live_bootstrap_host.clone(),
             interrupted_resume_context: self.interrupted_resume_context,
             gold_target_resolver: self.gold_target_resolver.clone(),
@@ -1350,6 +1355,11 @@ impl AgentRuntime {
                 .as_ref()
                 .map(PromptMemoryFlags::from)
                 .unwrap_or_default(),
+            project_dream_store: config
+                .memory()
+                .as_ref()
+                .is_none_or(|memory| memory.project_dream_on_start)
+                .then(|| self.memory_store.clone()),
             features_dynamic_model_routing: config.features.dynamic_model_routing,
             features_final_evidence_check: config.features.final_evidence_check,
             permission_mode: Some(if active_plan_gate {

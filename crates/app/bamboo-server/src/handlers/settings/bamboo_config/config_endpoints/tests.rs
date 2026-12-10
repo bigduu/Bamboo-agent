@@ -797,6 +797,7 @@ async fn defaults_patch_repairs_unknown_refs_without_persisting_live_core_drift(
                 "api_key": "sk-defaults-repair-secret",
                 "model": "gpt-seed"
             }),
+            operation_id: None,
         }),
     )
     .await

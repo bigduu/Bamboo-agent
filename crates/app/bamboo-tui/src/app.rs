@@ -1259,6 +1259,10 @@ pub struct ChatState {
     pub current_tool_calls: Vec<ToolCallDisplay>,
     pub current_reasoning: String,
     pub current_turn_id: Option<String>,
+    // Clear on a live ExecutionStarted. Otherwise the SSE subscriber may have missed a prefix.
+    late_chat_input: Option<(String, Option<String>)>,
+    queued_chat_input: Option<String>,
+    awaiting_chat: bool,
     pub current_terminal_status: Option<String>,
     pub model: String,
     /// Stored per-session override. `None` deliberately means provider
@@ -1395,6 +1399,9 @@ impl ChatState {
             current_tool_calls: Vec::new(),
             current_reasoning: String::new(),
             current_turn_id: None,
+            late_chat_input: None,
+            queued_chat_input: None,
+            awaiting_chat: false,
             current_terminal_status: None,
             model: String::new(),
             reasoning_effort: None,
@@ -6875,11 +6882,13 @@ impl App {
         match event {
             AppEvent::ClipboardRead { context_id, .. }
             | AppEvent::ChatStarted { context_id, .. }
+            | AppEvent::ChatTurnHistory { context_id, .. }
+            | AppEvent::QueuedChatReply { context_id, .. }
+            | AppEvent::QueuedChatQuestion { context_id, .. }
             | AppEvent::LoopChatFinished { context_id, .. }
             | AppEvent::SessionLoopDiscovered { context_id, .. }
             | AppEvent::SessionLoopObserved { context_id, .. } => Some(Some(*context_id)),
-            AppEvent::ExecuteFailed { session_id, .. }
-            | AppEvent::StopFinished { session_id, .. }
+            AppEvent::StopFinished { session_id, .. }
             | AppEvent::PendingQuestionChecked { session_id, .. }
             | AppEvent::PendingQuestionReconciled { session_id, .. }
             | AppEvent::PendingQuestionRefreshed { session_id, .. }
@@ -7712,16 +7721,16 @@ impl App {
                 self.finish_image_submission(&turn_id, r.is_ok());
                 if !self.chat.streaming
                     || self.chat.current_turn_id.as_deref() != Some(turn_id.as_str())
-                    || self.chat.stop_requested_turn_id.as_deref() == Some(turn_id.as_str())
                 {
                     return Ok(());
                 }
+                self.chat.awaiting_chat = false;
                 match r {
                     Ok(started) => {
                         if self.chat.session_id.is_none() {
                             self.chat.project_id = started.project_id;
                         }
-                        self.accept_chat_start(started.session_id, turn_id);
+                        self.accept_chat_start(started.response);
                     }
                     Err(e) => {
                         // The optimistic user turn already reserved a matching
@@ -7779,8 +7788,8 @@ impl App {
                             if submitted.still_matches(&self.chat) {
                                 self.clear_chat_composer();
                             }
-                            let turn_id = self.begin_chat_turn(message, 0);
-                            self.accept_chat_start(reply.response.session_id, turn_id);
+                            self.begin_chat_turn(message, 0);
+                            self.accept_chat_start(reply.response);
                         }
                     }
                     Err(error) => self.notify(NoticeLevel::Error, error),
@@ -7805,31 +7814,56 @@ impl App {
                 stream_epoch,
                 result,
             } => self.handle_loop_observation(session_id, watch_token, stream_epoch, result),
-            AppEvent::ExecuteFailed {
+            AppEvent::QueuedChatQuestion {
                 session_id,
-                turn_id,
-                message: msg,
+                local_input,
+                input,
+                pending,
+                ..
             } => {
-                if self.chat.session_id.as_deref() != Some(session_id.as_str())
-                    || !self.chat.streaming
-                    || self.chat.current_turn_id.as_deref() != Some(turn_id.as_str())
+                if self.chat.session_id.as_deref() == Some(&session_id)
+                    && self.chat.queued_chat_input.as_deref() == Some(&local_input)
                 {
-                    return Ok(());
+                    self.chat.late_chat_input = Some((local_input, Some(input)));
+                    self.show_confirmed_pending_question(session_id, &pending);
                 }
-                // The POST that starts the run never succeeded, so no SSE
-                // terminal event is ever coming — finalize here or
-                // `chat.streaming` spins forever.
-                self.notify(NoticeLevel::Error, format!("Failed to start run: {msg}"));
-                self.chat.current_terminal_status = Some(format!("failed to start: {msg}"));
-                self.chat
-                    .run_status
-                    .finish(RunPhase::Failed, format!("failed to start: {msg}"));
-                self.record_activity(
-                    ActivityKind::Run,
-                    NoticeLevel::Error,
-                    format!("Run failed to start: {msg}"),
-                );
-                self.finalize_streaming();
+            }
+            AppEvent::QueuedChatReply {
+                session_id,
+                local_input,
+                result,
+                ..
+            } => {
+                if self.chat.session_id.as_deref() == Some(&session_id)
+                    && self.chat.queued_chat_input.as_deref() == Some(&local_input)
+                {
+                    self.chat.queued_chat_input = None;
+                    match result {
+                        Ok(rows) => {
+                            self.finish_parent_terminal("reply received".into());
+                            self.reconcile_turn_history(&local_input, rows);
+                        }
+                        Err(error) => {
+                            self.end_queued_watch();
+                            self.notify(
+                                NoticeLevel::Warn,
+                                format!(
+                                    "Queued message accepted; reading its reply failed: {error}"
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            AppEvent::ChatTurnHistory {
+                session_id,
+                local_input,
+                rows,
+                ..
+            } => {
+                if self.chat.session_id.as_deref() == Some(&session_id) {
+                    self.reconcile_turn_history(&local_input, rows);
+                }
             }
             AppEvent::StopFinished {
                 session_id,
@@ -8118,19 +8152,7 @@ impl App {
                 }
                 match result {
                     Ok(pending) if pending.has_pending_question => {
-                        self.stash_question_drafts();
-                        self.supersede_pending_answer();
-                        let question = self.question_from_pending(session_id.clone(), &pending);
-                        self.pending_question = Some(question);
-                        self.chat.note_update();
-                        // Ctrl+Q may recover a server-side pause after the old
-                        // event stream was detached. Treat it as an active run
-                        // again so Ctrl+C routes to STOP (instead of quitting
-                        // the TUI), and subscribe before any answer can resume.
-                        self.attach_stream(session_id);
-                        self.chat.streaming = true;
-                        self.chat.run_status.restore_summary(false, true, None);
-                        self.status_message = "Question reopened".to_string();
+                        self.show_confirmed_pending_question(session_id, &pending);
                     }
                     Ok(_) => {
                         self.notify(NoticeLevel::Info, "No pending question on the server");
@@ -11592,6 +11614,19 @@ impl App {
             .retain(|key| &key.identity != identity);
     }
 
+    fn show_confirmed_pending_question(&mut self, session_id: String, pending: &PendingQuestion) {
+        self.chat.queued_chat_input = None;
+        self.stash_question_drafts();
+        self.supersede_pending_answer();
+        self.pending_question = Some(self.question_from_pending(session_id.clone(), pending));
+        self.chat.note_update();
+        // An answer can start the successor before its HTTP response returns.
+        self.attach_stream(session_id);
+        self.chat.streaming = true;
+        self.chat.run_status.restore_summary(false, true, None);
+        self.status_message = "Question reopened".to_string();
+    }
+
     fn question_from_pending(
         &mut self,
         session_id: String,
@@ -12521,8 +12556,7 @@ impl App {
 
     /// Send a chat message WITHOUT blocking the event loop: the user turn is
     /// shown immediately (optimistic), and the `chat` POST runs on a task that
-    /// posts `ChatStarted` back — the handler then opens the SSE stream and
-    /// spawns `execute` once the session id is known.
+    /// posts the run receipt back. Subscription is read-only.
     fn send_message(&mut self, message: String, images: Vec<Arc<ClipboardImage>>) {
         let Some(tx) = self.event_tx.clone() else {
             return;
@@ -12548,6 +12582,11 @@ impl App {
             } else {
                 None
             },
+            execution: Some(TurnOptions {
+                model: (!self.chat.model.is_empty()).then(|| self.chat.model.clone()),
+                provider: self.chat.provider.clone(),
+                reasoning_effort: self.chat.reasoning_effort,
+            }),
             model: Some(model),
             provider: self.chat.provider.clone(),
             reasoning_effort: self.chat.reasoning_effort,
@@ -12582,6 +12621,7 @@ impl App {
             return;
         }
         let turn_id = self.begin_chat_turn(message, images.len());
+        self.chat.awaiting_chat = true;
         self.chat.pending_image_composer = if images.is_empty() {
             self.clear_chat_composer();
             None
@@ -12643,6 +12683,9 @@ impl App {
         self.chat.current_turn_child_ids.clear();
         self.chat.current_execution_started = false;
         self.chat.stop_requested_turn_id = None;
+        self.chat.awaiting_chat = false;
+        self.chat.late_chat_input = None;
+        self.chat.queued_chat_input = None;
         // Optimistic UI: show the user's turn and switch to streaming right away.
         let user_message_id = self.chat.allocate_ui_id("user");
         let assistant_turn_id = self.chat.allocate_ui_id("assistant");
@@ -12671,7 +12714,8 @@ impl App {
         assistant_turn_id
     }
 
-    fn accept_chat_start(&mut self, session_id: String, turn_id: String) {
+    fn accept_chat_start(&mut self, response: ChatResponse) {
+        let session_id = response.session_id;
         if self.chat.session_id.as_deref() != Some(session_id.as_str()) {
             self.clear_child_approval_context();
         }
@@ -12680,19 +12724,97 @@ impl App {
         self.chat.observed_activity = None;
         self.rebind_command_palette_to_active_session();
         self.status_message = "Streaming...".to_string();
-        self.start_stream_and_execute(session_id, turn_id);
+        if response.status == "start_failed" {
+            let message = response
+                .start_error
+                .map(|e| e.message)
+                .unwrap_or_else(|| "The server could not start this turn".into());
+            self.chat.current_terminal_status = Some(format!("failed to start: {message}"));
+            self.chat
+                .run_status
+                .finish(RunPhase::Failed, message.clone());
+            self.finalize_streaming();
+            self.notify(
+                NoticeLevel::Error,
+                format!("Message accepted; run failed to start: {message}"),
+            );
+            return;
+        }
+        if self.chat.stop_requested_turn_id.is_some()
+            && !matches!(
+                response.status.as_str(),
+                "completed" | "accepted" | "queued"
+            )
+        {
+            if let Some(run_id) = response.run_id.as_deref().or_else(|| {
+                (response.status == "local_started")
+                    .then_some(response.message_id.as_deref())
+                    .flatten()
+            }) {
+                self.spawn_stop(session_id, Some(run_id.to_owned()));
+                return;
+            }
+            self.notify(
+                NoticeLevel::Warn,
+                "The server has not identified this turn's run for cancellation",
+            );
+        }
+        let observed_input = response.message_id.is_some();
+        self.chat.late_chat_input = self
+            .chat
+            .messages
+            .iter()
+            .rfind(|m| matches!(m.role, MessageRole::User))
+            .map(|m| (m.id.clone(), response.message_id));
+        if response.status == "queued" || (observed_input && response.status == "accepted") {
+            let waiting_to_stop = self.chat.stop_requested_turn_id.is_some();
+            if !waiting_to_stop && observed_input {
+                self.status_message = "Message queued — waiting for its reply".into();
+                self.queued_chat_history();
+            } else {
+                self.end_queued_watch();
+                if !observed_input {
+                    self.notify(
+                        NoticeLevel::Warn,
+                        "Queued message has no input ID to follow",
+                    );
+                }
+            }
+            return;
+        }
+        if response.status == "completed" {
+            self.finish_parent_terminal("completed".into());
+            return;
+        }
+        if response.status == "accepted" {
+            self.chat.late_chat_input = None;
+            self.chat.run_status.phase = RunPhase::Idle;
+            self.chat.streaming = false;
+            self.chat.current_turn_id = None;
+            self.chat.stop_requested_turn_id = None;
+            self.chat.note_update();
+            self.status_message = "Message accepted".into();
+            return;
+        }
+        if !self.attach_stream(session_id) {
+            self.active_needs_history_refresh = true;
+            self.chat.run_status.connection = ConnectionStatus::Offline;
+        }
     }
 
     /// Open the SSE stream for `session_id`, wiring `sse_tx`/`sse_rx` so
     /// `poll_sse`/`run`'s select loop starts receiving events. Shared by a
-    /// freshly-started run (`start_stream_and_execute`, before `execute` so no
-    /// early event is missed) and reattaching to an already-running session on
+    /// freshly submitted turn and reattaching to an already-running session on
     /// resume (`AppEvent::SessionOpened` with `is_running: true`). Successful
     /// retries also trigger an authoritative pending-question reconciliation,
     /// because that state is not part of the server's critical-event replay.
     /// Returns whether the connection was opened; on failure it has already
     /// `notify`'d.
     fn attach_stream(&mut self, session_id: String) -> bool {
+        // A background refresh cannot replace observation of a particular queued input.
+        if self.chat.queued_chat_input.is_some() {
+            return false;
+        }
         self.detach_stream();
         let stream_epoch = self.sse_epoch;
         let (sse_tx, sse_rx) = mpsc::channel(SESSION_SSE_CHANNEL_CAPACITY);
@@ -12734,110 +12856,6 @@ impl App {
         self.sse_ready = None;
         self.sse_tx = None;
         self.sse_rx = None;
-    }
-
-    /// After `chat` returns a session id, open the SSE stream (before execute, so
-    /// no early event is missed) and spawn the agent run.
-    fn start_stream_and_execute(&mut self, session_id: String, turn_id: String) {
-        if !self.attach_stream(session_id.clone()) {
-            self.chat.current_terminal_status =
-                Some("failed to start: SSE unavailable".to_string());
-            self.chat
-                .run_status
-                .finish(RunPhase::Failed, "failed to start: SSE unavailable");
-            self.record_activity(
-                ActivityKind::Run,
-                NoticeLevel::Error,
-                "Run failed to start: SSE unavailable",
-            );
-            self.finalize_streaming();
-            return;
-        }
-        let Some(mut sse_ready) = self.sse_ready.clone() else {
-            self.notify(
-                NoticeLevel::Error,
-                "SSE readiness channel unavailable; run was not started",
-            );
-            self.chat.current_terminal_status =
-                Some("failed to start: SSE readiness unavailable".to_string());
-            self.chat.run_status.finish(
-                RunPhase::Failed,
-                "failed to start: SSE readiness unavailable",
-            );
-            self.record_activity(
-                ActivityKind::Run,
-                NoticeLevel::Error,
-                "Run failed to start: SSE readiness unavailable",
-            );
-            self.finalize_streaming();
-            return;
-        };
-        let Some(tx) = self.event_tx.clone() else {
-            self.chat.current_terminal_status =
-                Some("failed to start: event channel unavailable".to_string());
-            self.chat.run_status.finish(
-                RunPhase::Failed,
-                "failed to start: event channel unavailable",
-            );
-            self.record_activity(
-                ActivityKind::Run,
-                NoticeLevel::Error,
-                "Run failed to start: event channel unavailable",
-            );
-            self.finalize_streaming();
-            return;
-        };
-        let client = self.client.clone();
-        let model = self.chat.model.clone();
-        let provider = self.chat.provider.clone();
-        let reasoning_effort = self.chat.reasoning_effort;
-        tokio::spawn(async move {
-            let execute_session_id = session_id.clone();
-            let execute_turn_id = turn_id.clone();
-            let model = if model.is_empty() { None } else { Some(model) };
-            let ready = if *sse_ready.borrow() {
-                Ok(())
-            } else {
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(15),
-                    sse_ready.wait_for(|ready| *ready),
-                )
-                .await
-                .map_err(|_| "timed out waiting for the event stream".to_string())
-                .and_then(|result| {
-                    result
-                        .map(|_| ())
-                        .map_err(|_| "event stream closed before subscribing".to_string())
-                })
-            };
-            if let Err(error) = ready {
-                let _ = tx.send(AppEvent::ExecuteFailed {
-                    session_id: execute_session_id,
-                    turn_id: execute_turn_id,
-                    message: format!("execute not started: {error}"),
-                });
-                return;
-            }
-            // If this POST fails (server down, 4xx/5xx), no SSE terminal event
-            // will ever arrive for a run that never started — report it back so
-            // the handler can finalize `chat.streaming` instead of spinning
-            // forever waiting for events behind a run that doesn't exist.
-            if let Err(e) = client
-                .execute(
-                    &session_id,
-                    model.as_deref(),
-                    provider.as_deref(),
-                    reasoning_effort,
-                )
-                .await
-            {
-                let _ = tx.send(AppEvent::ExecuteFailed {
-                    session_id,
-                    turn_id,
-                    message: e.to_string(),
-                });
-            }
-        });
     }
 
     /// Resume a session fully off the event loop: fetch its history + summary
@@ -13782,6 +13800,7 @@ impl App {
                 // the previous suspended/reconnected run.
                 self.chat.replay_expected_child_ids.clear();
                 self.chat.current_execution_started = true;
+                self.chat.late_chat_input = None;
                 if self.chat.parent_terminal_pending
                     && self.chat.loop_watch.is_some()
                     && self.chat.session_id.as_deref() == Some(session_id.as_str())
@@ -15079,7 +15098,187 @@ impl App {
         self.chat.clear_replay_reconciliation();
     }
 
+    fn end_queued_watch(&mut self) {
+        self.detach_stream();
+        self.chat.queued_chat_input = None;
+        self.chat.late_chat_input = None;
+        self.chat.stop_requested_turn_id = None;
+        self.chat.current_turn_id = None;
+        self.chat.run_status.phase = RunPhase::Idle;
+        self.chat.streaming = false;
+        self.chat.note_update();
+        self.status_message = "Stopped watching the queued message".into();
+    }
+
+    fn queued_chat_history(&mut self) {
+        let Some((local_input, Some(input))) = self.chat.late_chat_input.take() else {
+            return;
+        };
+        let (Some(session_id), Some(tx)) = (self.chat.session_id.clone(), self.event_tx.clone())
+        else {
+            return;
+        };
+        self.detach_stream();
+        self.chat.queued_chat_input = Some(local_input.clone());
+        let client = self.client.clone();
+        let context_id = self.chat.context_id;
+        self.sse_task = Some(tokio::spawn(async move {
+            let mut interval = Duration::from_millis(250);
+            loop {
+                let result = client
+                    .turn_history(&session_id, Some(&input), "", true)
+                    .await;
+                match result {
+                    Ok(messages)
+                        if messages.iter().any(|m| {
+                            m.role == "assistant"
+                                && m.phase.as_deref() != Some("commentary")
+                                && !m.content.trim().is_empty()
+                                && m.tool_calls.as_ref().is_none_or(Vec::is_empty)
+                        }) =>
+                    {
+                        let _ = tx.send(AppEvent::QueuedChatReply {
+                            context_id,
+                            session_id,
+                            local_input,
+                            result: Ok(crate::history::map_history(messages)),
+                        });
+                        return;
+                    }
+                    Ok(messages)
+                        if messages.iter().any(|m| {
+                            m.tool_calls.as_ref().is_some_and(|calls| !calls.is_empty())
+                        }) =>
+                    {
+                        if let Ok(pending) = client.get_pending_question(&session_id).await {
+                            let own_question = pending.tool_call_id.as_ref().is_some_and(|id| {
+                                messages
+                                    .iter()
+                                    .flat_map(|m| m.tool_calls.iter().flatten())
+                                    .any(|call| &call.id == id)
+                            });
+                            if pending.has_pending_question && own_question {
+                                let _ = tx.send(AppEvent::QueuedChatQuestion {
+                                    context_id,
+                                    session_id,
+                                    local_input,
+                                    input,
+                                    pending: Box::new(pending),
+                                });
+                                return;
+                            }
+                        }
+                    }
+                    Err(error)
+                        if error.downcast_ref::<reqwest::Error>().is_some_and(|e| {
+                            e.is_connect()
+                                || e.is_timeout()
+                                || e.status()
+                                    .is_some_and(|s| s.is_server_error() || s.as_u16() == 429)
+                        }) => {}
+                    Err(error) => {
+                        let _ = tx.send(AppEvent::QueuedChatReply {
+                            context_id,
+                            session_id,
+                            local_input,
+                            result: Err(error.to_string()),
+                        });
+                        return;
+                    }
+                    _ => {}
+                }
+                tokio::time::sleep(interval).await;
+                interval = (interval * 2).min(Duration::from_secs(2));
+            }
+        }));
+    }
+
+    fn recover_late_chat(&mut self) {
+        let Some((local_input, input)) = self.chat.late_chat_input.take() else {
+            return;
+        };
+        let (Some(session_id), Some(tx)) = (self.chat.session_id.clone(), self.event_tx.clone())
+        else {
+            return;
+        };
+        let Some(user) = self.chat.messages.iter().find(|m| m.id == local_input) else {
+            return;
+        };
+        let text = if input.is_none() {
+            user.content.clone()
+        } else {
+            String::new()
+        };
+        let context_id = self.chat.context_id;
+        let client = self.client.clone();
+        tokio::spawn(async move {
+            let mut rows = Vec::new();
+            for attempt in 0..4 {
+                if attempt > 0 {
+                    tokio::time::sleep(Duration::from_millis(50 * attempt)).await;
+                }
+                match client
+                    .turn_history(&session_id, input.as_deref(), &text, false)
+                    .await
+                {
+                    Ok(history) => {
+                        rows = crate::history::map_history(history);
+                        if !rows.is_empty() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = tx.send(AppEvent::ChatTurnHistory {
+                context_id,
+                session_id,
+                local_input,
+                rows,
+            });
+        });
+    }
+
+    fn reconcile_turn_history(&mut self, local_input: &str, mut rows: Vec<ChatMessage>) {
+        let Some(user) = self
+            .chat
+            .messages
+            .iter()
+            .position(|m| matches!(m.role, MessageRole::User) && m.id == local_input)
+        else {
+            return;
+        };
+        if rows.is_empty() {
+            self.active_needs_history_refresh = true;
+            return;
+        }
+        let start = user + 1;
+        let end = self.chat.messages[start..]
+            .iter()
+            .position(|m| matches!(m.role, MessageRole::User))
+            .map_or(self.chat.messages.len(), |offset| start + offset);
+        let previous = &self.chat.messages[start..end];
+        if let Some(last) = rows.last_mut() {
+            last.terminal_status = previous
+                .iter()
+                .rev()
+                .find_map(|m| m.terminal_status.clone());
+            for child in previous.iter().flat_map(|m| &m.sub_agents) {
+                if !last
+                    .sub_agents
+                    .iter()
+                    .any(|old| old.child_session_id == child.child_session_id)
+                {
+                    last.sub_agents.push(child.clone());
+                }
+            }
+        }
+        self.chat.messages.splice(start..end, rows);
+        self.chat.note_update();
+    }
+
     fn finish_parent_terminal(&mut self, status: String) {
+        self.recover_late_chat();
         if !self.chat.run_status.phase.is_terminal() {
             let normalized = status.to_ascii_lowercase();
             let phase = if normalized.contains("error") || normalized.contains("fail") {
@@ -15221,6 +15420,16 @@ impl App {
         // waking later and POSTing into a session the operator already
         // stopped.
         self.supersede_pending_answer();
+        if self.chat.queued_chat_input.is_some() {
+            self.end_queued_watch();
+            return;
+        }
+        if self.chat.awaiting_chat {
+            self.chat.stop_requested_turn_id = self.chat.current_turn_id.clone();
+            self.chat.run_status.mark_stopping();
+            self.status_message = "Stopping...".to_string();
+            return;
+        }
         let Some(sid) = self.chat.session_id.clone() else {
             // Nothing to stop server-side; still clear local streaming state.
             self.chat.current_terminal_status = Some("stopped".to_string());
@@ -15230,6 +15439,10 @@ impl App {
             self.status_message = "Stopped".to_string();
             return;
         };
+        self.spawn_stop(sid, None);
+    }
+
+    fn spawn_stop(&mut self, sid: String, run_id: Option<String>) {
         let Some(tx) = self.event_tx.clone() else {
             self.chat.current_terminal_status = Some("stopped locally".to_string());
             self.chat
@@ -15247,7 +15460,10 @@ impl App {
         let turn_id = self.chat.ensure_current_turn_id();
         self.chat.stop_requested_turn_id = Some(turn_id.clone());
         tokio::spawn(async move {
-            let r = client.stop(&sid).await.map_err(|e| e.to_string());
+            let r = client
+                .stop(&sid, run_id.as_deref())
+                .await
+                .map_err(|e| e.to_string());
             let _ = tx.send(AppEvent::StopFinished {
                 session_id: sid,
                 turn_id,
@@ -30677,36 +30893,193 @@ mod question_tests {
         assert_eq!(tc.phase, "complete");
     }
 
-    /// `AppEvent::ExecuteFailed` (posted when the `execute` POST itself fails)
-    /// must clear `chat.streaming` even though no SSE terminal event ever
-    /// arrived for the run.
-    #[tokio::test]
-    async fn execute_failed_event_clears_streaming() {
-        let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
-        app.chat.streaming = true;
-        app.chat.session_id = Some("s1".to_string());
-        app.chat.current_turn_id = Some("turn-1".to_string());
-        app.chat.current_response = "partial".to_string();
+    fn test_chat_start(session_id: &str, status: &str) -> crate::api::ChatStart {
+        crate::api::ChatStart {
+            response: serde_json::from_value(serde_json::json!({
+                "session_id": session_id, "status": status, "stream_url": "/events",
+                "run_id": "specific-run", "message_id": "input-1",
+                "start_error": { "message": "connection refused", "http_status": 503 }
+            }))
+            .unwrap(),
+            project_id: None,
+        }
+    }
 
-        app.handle_event(AppEvent::ExecuteFailed {
-            session_id: "s1".to_string(),
-            turn_id: "turn-1".to_string(),
-            message: "connection refused".to_string(),
+    #[tokio::test]
+    async fn queued_input_waits_for_its_answer_without_adopting_a_previous_terminal_or_a_successor()
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut app = App::new(BambooClient::new(&format!(
+            "http://{}",
+            listener.local_addr().unwrap()
+        )));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        app.event_tx = Some(tx);
+        app.begin_chat_turn("queued".into(), 0);
+        let server = tokio::spawn(async move {
+            for payload in [
+                r#"{"session_id":"s1","cursor_found":false,"is_delta":false,"truncated":false,"total_message_count":0,"messages":[]}"#,
+                r#"{"session_id":"s1","is_delta":false,"messages":[{"id":"prior","role":"assistant","content":"older"}]}"#,
+                r#"{"session_id":"s1","is_delta":true,"messages":[{"id":"tool","role":"assistant","content":"working","tool_calls":[{"id":"tool","function":{"name":"run","arguments":"{}"}}]}]}"#,
+                r#"{"session_id":"s1","is_delta":true,"messages":[{"id":"answer","role":"assistant","content":"queued answer"},{"id":"later","role":"user","content":""},{"id":"other","role":"assistant","content":"successor answer"}]}"#,
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                assert_eq!(
+                    read_test_http_path(&mut socket).await,
+                    "/api/v1/history/s1?since_message_id=input-1&require_cursor=true"
+                );
+                respond_test_http(&mut socket, "application/json", payload).await;
+                if payload.contains("tool_calls") {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    assert_eq!(
+                        read_test_http_path(&mut socket).await,
+                        "/api/v1/respond/s1/pending"
+                    );
+                    respond_test_http(&mut socket,"application/json", r#"{"has_pending_question":true,"tool_call_id":"older","question":"Previous turn?"}"#).await;
+                }
+            }
+        });
+        let mut receipt = test_chat_start("s1", "queued").response;
+        receipt.run_id = None;
+        app.accept_chat_start(receipt);
+        assert!(app.chat.streaming);
+        assert!(app.sse_rx.is_none());
+        let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        app.handle_event(event).await.unwrap();
+        assert!(!app.chat.streaming);
+        assert_eq!(app.chat.messages.len(), 2);
+        assert_eq!(app.chat.messages[1].content, "queued answer");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn queued_input_reopens_its_own_pending_question() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut app = App::new(BambooClient::new(&format!(
+            "http://{}",
+            listener.local_addr().unwrap()
+        )));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        app.event_tx = Some(tx);
+        app.begin_chat_turn("queued".into(), 0);
+        let server = tokio::spawn(async move {
+            for (path, body) in [
+                (
+                    "/api/v1/history/s1?since_message_id=input-1&require_cursor=true",
+                    r#"{"session_id":"s1","is_delta":true,"messages":[{"role":"assistant","tool_calls":[{"id":"ask-this","function":{"name":"ask_user","arguments":"{}"}}]}]}"#,
+                ),
+                (
+                    "/api/v1/respond/s1/pending",
+                    r#"{"has_pending_question":true,"tool_call_id":"ask-this","question":"Choose a plan","options":["A","B"]}"#,
+                ),
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                assert_eq!(read_test_http_path(&mut socket).await, path);
+                respond_test_http(&mut socket, "application/json", body).await;
+            }
+        });
+        app.accept_chat_start(test_chat_start("s1", "queued").response);
+        let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        app.handle_event(event).await.unwrap();
+        assert!(app.chat.streaming);
+        assert!(app.chat.queued_chat_input.is_none());
+        assert!(app.sse_task.is_some());
+        assert_eq!(
+            app.pending_question
+                .as_ref()
+                .unwrap()
+                .tool_call_id
+                .as_deref(),
+            Some("ask-this")
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stop_while_waiting_for_a_queued_reply_only_detaches_the_observer() {
+        let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.event_tx = Some(tx);
+        app.begin_chat_turn("queued".into(), 0);
+        app.accept_chat_start(test_chat_start("s1", "queued").response);
+        assert!(app.chat.queued_chat_input.is_some());
+        assert!(!app.attach_stream("s1".into()));
+        app.stop_streaming();
+        assert!(!app.chat.streaming);
+        assert!(app.sse_task.is_none());
+        assert!(app.chat.stop_requested_turn_id.is_none());
+        assert_eq!(app.chat.messages.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn receipt_only_chat_reads_its_own_history_without_opening_a_live_stream() {
+        for (status, phase) in [
+            ("completed", RunPhase::Completed),
+            ("accepted", RunPhase::Completed),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut app = App::new(BambooClient::new(&format!(
+                "http://{}",
+                listener.local_addr().unwrap()
+            )));
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            app.event_tx = Some(tx);
+            app.begin_chat_turn("original".into(), 0);
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                assert_eq!(
+                    read_test_http_path(&mut socket).await,
+                    "/api/v1/history/s1?since_message_id=input-1&require_cursor=true"
+                );
+                respond_test_http(&mut socket, "application/json", r#"{"session_id":"s1","is_delta":true,"messages":[{"id":"a","role":"assistant","content":"original receipt answer"}]}"#).await;
+            });
+            let mut receipt = test_chat_start("s1", status).response;
+            receipt.run_id = None;
+            app.accept_chat_start(receipt);
+            assert_eq!(app.chat.streaming, status == "accepted");
+            assert!(app.sse_rx.is_none());
+            let history = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            app.handle_event(history).await.unwrap();
+            assert_eq!(app.chat.run_status.phase, phase);
+            assert_eq!(
+                app.chat.messages.last().unwrap().content,
+                "original receipt answer"
+            );
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn accepted_input_retains_its_session_and_reports_start_failure() {
+        let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+        let turn_id = app.begin_chat_turn("accepted message".into(), 0);
+        app.handle_event(AppEvent::ChatStarted {
+            context_id: app.chat.context_id,
+            turn_id,
+            result: Ok(test_chat_start("s1", "start_failed")),
         })
         .await
         .unwrap();
 
-        assert!(
-            !app.chat.streaming,
-            "streaming must clear on execute failure"
-        );
-        // notify() runs before finalize_streaming() (mirroring the existing
-        // AgentEvent::Error handler), so the transient status line ends up
-        // "Ready" — the failure detail is preserved in the notification log
-        // instead, which is what Ctrl+L surfaces.
-        let last = app.notifications.last().expect("notify logged an entry");
-        assert!(last.text.contains("connection refused"));
-        assert_eq!(last.level, NoticeLevel::Error);
+        assert!(!app.chat.streaming);
+        assert_eq!(app.chat.session_id.as_deref(), Some("s1"));
+        assert_eq!(app.chat.messages[0].content, "accepted message");
+        assert!(app
+            .notifications
+            .last()
+            .unwrap()
+            .text
+            .contains("connection refused"));
+        assert!(app.sse_task.is_none());
     }
 
     #[tokio::test]
@@ -31047,7 +31420,7 @@ mod question_tests {
     }
 
     #[tokio::test]
-    async fn stale_start_and_execute_callbacks_cannot_mutate_a_newer_turn() {
+    async fn stale_chat_receipts_cannot_mutate_a_newer_turn() {
         let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
         app.chat.session_id = Some("current-session".to_string());
         app.chat.streaming = true;
@@ -31059,17 +31432,14 @@ mod question_tests {
         app.handle_event(AppEvent::ChatStarted {
             context_id,
             turn_id: "old-turn".to_string(),
-            result: Ok(crate::api::ChatStart {
-                session_id: "stale-session".to_string(),
-                project_id: None,
-            }),
+            result: Ok(test_chat_start("stale-session", "started")),
         })
         .await
         .unwrap();
-        app.handle_event(AppEvent::ExecuteFailed {
-            session_id: "current-session".to_string(),
+        app.handle_event(AppEvent::ChatStarted {
+            context_id,
             turn_id: "old-turn".to_string(),
-            message: "old execute failed".to_string(),
+            result: Err("old chat failed".into()),
         })
         .await
         .unwrap();
@@ -31083,37 +31453,50 @@ mod question_tests {
     }
 
     #[tokio::test]
-    async fn stop_requested_before_chat_response_prevents_late_execution_start() {
-        let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
-        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    async fn stop_requested_before_chat_response_cancels_only_the_acknowledged_run() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut app = App::new(BambooClient::new(&format!(
+            "http://{}",
+            listener.local_addr().unwrap()
+        )));
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
         app.event_tx = Some(event_tx);
-        app.chat.session_id = Some("existing-session".to_string());
-        app.chat.streaming = true;
-        app.chat.current_turn_id = Some("turn-being-stopped".to_string());
+        let turn_id = app.begin_chat_turn("cancel even a new session".into(), 0);
+        app.chat.awaiting_chat = true;
 
         app.stop_streaming();
         assert_eq!(
             app.chat.stop_requested_turn_id.as_deref(),
-            Some("turn-being-stopped")
+            Some(turn_id.as_str())
         );
-        let context_id = app.chat.context_id;
         app.handle_event(AppEvent::ChatStarted {
-            context_id,
-            turn_id: "turn-being-stopped".to_string(),
-            result: Ok(crate::api::ChatStart {
-                session_id: "existing-session".to_string(),
-                project_id: None,
-            }),
+            context_id: app.chat.context_id,
+            turn_id,
+            result: Ok(test_chat_start("new-session", "started")),
         })
         .await
         .unwrap();
 
         assert!(app.sse_task.is_none());
-        assert_eq!(app.status_message, "Stopping...");
-        assert_eq!(
-            app.chat.current_turn_id.as_deref(),
-            Some("turn-being-stopped")
-        );
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let request = read_test_http_request(&mut socket).await;
+        assert!(request.starts_with("POST /api/v1/stop/new-session "));
+        assert!(request
+            .to_ascii_lowercase()
+            .contains("bamboo-run-id: specific-run"));
+        respond_test_http(
+            &mut socket,
+            "application/json",
+            r#"{"success":true,"session_id":"new-session","run_id":"specific-run"}"#,
+        )
+        .await;
+        app.handle_event(event_rx.recv().await.unwrap())
+            .await
+            .unwrap();
+        assert!(!app.chat.streaming);
     }
 
     /// `StopFinished { result: Err, .. }` must still finalize streaming locally so the
@@ -32159,62 +32542,74 @@ mod question_tests {
     }
 
     #[tokio::test]
-    async fn fresh_execute_waits_for_sse_subscription_handshake() {
-        use tokio::io::AsyncWriteExt;
-
+    async fn single_chat_recovers_a_completed_turn_when_subscription_misses_the_text() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base_url = format!("http://{}", listener.local_addr().unwrap());
-        let (execute_seen_tx, execute_seen_rx) = tokio::sync::oneshot::channel();
+        let mut app = App::new(BambooClient::new(&format!(
+            "http://{}",
+            listener.local_addr().unwrap()
+        )));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        app.event_tx = Some(tx);
+        app.chat.model = "shared".to_owned();
+        app.chat.provider = Some("provider-b".to_owned());
+        app.chat.reasoning_effort = Some(ReasoningEffort::Xhigh);
+        app.chat.textarea.insert_str("quick reply");
         let server = tokio::spawn(async move {
-            let (mut sse_socket, _) = listener.accept().await.unwrap();
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_test_http_request(&mut socket).await;
+            assert!(request.starts_with("POST /api/v1/chat "));
+            let (_, body) = request.split_once("\r\n\r\n").unwrap();
+            let body: serde_json::Value = serde_json::from_str(body).unwrap();
             assert_eq!(
-                read_test_http_path(&mut sse_socket).await,
-                "/api/v1/events/sess-handshake"
+                body["execution"],
+                serde_json::json!({"model":"shared","provider":"provider-b","reasoning_effort":"xhigh"})
             );
-
-            assert!(
-                tokio::time::timeout(std::time::Duration::from_millis(150), listener.accept())
-                    .await
-                    .is_err(),
-                "execute must not reach the server before SSE responds"
-            );
-            sse_socket
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: keep-alive\r\n\r\n",
-                )
-                .await
-                .unwrap();
-            sse_socket.flush().await.unwrap();
-
-            let (mut execute_socket, _) = listener.accept().await.unwrap();
-            assert_eq!(
-                read_test_http_path(&mut execute_socket).await,
-                "/api/v1/execute/sess-handshake"
-            );
-            execute_seen_tx.send(()).ok();
-            respond_test_http(
-                &mut execute_socket,
-                "application/json",
-                r#"{"session_id":"sess-handshake","status":"started","events_url":"/api/v1/events/sess-handshake"}"#,
-            )
-            .await;
+            respond_test_http(&mut socket, "application/json", r#"{"session_id":"fast","status":"started","stream_url":"/events","run_id":"run-1","message_id":"input-1"}"#).await;
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let request = read_test_http_request(&mut socket).await;
+                assert!(request.starts_with("GET "));
+                let path = request.split_whitespace().nth(1).unwrap();
+                if path == "/api/v1/events/fast" {
+                    respond_test_http(&mut socket, "text/event-stream", "data: {\"type\":\"complete\",\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\n").await;
+                } else if path
+                    == "/api/v1/history/fast?since_message_id=input-1&require_cursor=true"
+                {
+                    respond_test_http(&mut socket, "application/json", r#"{"session_id":"fast","is_delta":true,"messages":[{"id":"final","role":"assistant","content":"完整回复"},{"id":"other","role":"user","content":"later"},{"id":"next","role":"assistant","content":"other reply"}]}"#).await;
+                    break;
+                } else {
+                    respond_test_http(
+                        &mut socket,
+                        "application/json",
+                        r#"{"has_pending_question":false}"#,
+                    )
+                    .await;
+                }
+            }
         });
-
-        let mut app = App::new(BambooClient::new(&base_url));
-        let (event_tx, _event_rx) = mpsc::unbounded_channel();
-        app.event_tx = Some(event_tx);
-        app.chat.session_id = Some("sess-handshake".to_string());
-        app.start_stream_and_execute(
-            "sess-handshake".to_string(),
-            "live:assistant:handshake".to_string(),
+        app.handle_key(key(KeyCode::Enter)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                app.poll_sse();
+                if let Ok(event) = rx.try_recv() {
+                    app.handle_event(event).await.unwrap();
+                }
+                if app.chat.messages.iter().any(|m| m.content == "完整回复") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!app.chat.streaming);
+        assert_eq!(app.chat.messages.len(), 2);
+        assert_eq!(app.chat.messages[1].id, "final");
+        assert_eq!(
+            app.chat.messages[1].terminal_status.as_deref(),
+            Some("completed")
         );
-
-        tokio::time::timeout(std::time::Duration::from_secs(5), execute_seen_rx)
-            .await
-            .expect("execute should follow the SSE handshake")
-            .unwrap();
         server.await.unwrap();
-        app.detach_stream();
     }
 
     #[tokio::test]

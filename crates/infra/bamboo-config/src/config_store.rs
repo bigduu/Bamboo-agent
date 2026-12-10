@@ -40,6 +40,8 @@ pub enum ConfigStoreError {
     Conflict { expected: u64, actual: u64 },
     #[error("configuration validation failed: {0}")]
     Validation(String),
+    #[error(transparent)]
+    LegacyCredential(#[from] crate::config_crypto::LegacyCredentialError),
     /// The caller cannot prove whether the durable commit point won. Callers
     /// that own an external side effect must retain it until recovery resolves
     /// the transaction instead of compensating as if commit definitely failed.
@@ -59,6 +61,7 @@ pub(crate) fn repairable_live_lkg_error(error: &ConfigStoreError) -> bool {
         }
         ConfigStoreError::Io(_)
         | ConfigStoreError::Conflict { .. }
+        | ConfigStoreError::LegacyCredential(_)
         | ConfigStoreError::CommitIndeterminate(_)
         | ConfigStoreError::Watch(_) => false,
     }

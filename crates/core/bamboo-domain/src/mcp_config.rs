@@ -100,6 +100,8 @@ struct McpServerConfigFlatDisk {
     allowed_tools: Vec<String>,
     #[serde(default)]
     denied_tools: Vec<String>,
+    #[serde(default)]
+    task_tools: Vec<String>,
 }
 
 fn deserialize_headers<'de, D>(deserializer: D) -> Result<Vec<HeaderConfig>, D::Error>
@@ -205,6 +207,7 @@ impl McpServerConfigFlatDisk {
             reconnect,
             allowed_tools: self.allowed_tools,
             denied_tools: self.denied_tools,
+            task_tools: self.task_tools,
         })
     }
 }
@@ -288,6 +291,8 @@ struct McpServerDiskOut {
     allowed_tools: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     denied_tools: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    task_tools: Vec<String>,
 
     // Supported transports are serialized inline (command/url) for mainstream MCP configurations.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -321,6 +326,7 @@ impl From<&McpServerConfig> for McpServerDiskOut {
             reconnect: server.reconnect.clone(),
             allowed_tools: server.allowed_tools.clone(),
             denied_tools: server.denied_tools.clone(),
+            task_tools: server.task_tools.clone(),
             transport: None,
         };
 
@@ -477,6 +483,9 @@ pub struct McpServerConfig {
     /// List of denied tools
     #[serde(default)]
     pub denied_tools: Vec<String>,
+    /// Exact original names of non-interactive tools eligible for MCP Tasks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub task_tools: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -651,6 +660,7 @@ mod tests {
         assert!(config.reconnect.enabled); // default
         assert!(config.allowed_tools.is_empty());
         assert!(config.denied_tools.is_empty());
+        assert!(config.task_tools.is_empty());
     }
 
     #[test]
@@ -676,7 +686,8 @@ mod tests {
                 "max_attempts": 5
             },
             "allowed_tools": ["tool1", "tool2"],
-            "denied_tools": ["tool3"]
+            "denied_tools": ["tool3"],
+            "task_tools": ["tool1"]
         }"#;
         let config: McpServerConfig = serde_json::from_str(json).unwrap();
         assert_eq!(config.id, "test-server");
@@ -690,6 +701,7 @@ mod tests {
         assert_eq!(config.reconnect.max_attempts, 5);
         assert_eq!(config.allowed_tools, vec!["tool1", "tool2"]);
         assert_eq!(config.denied_tools, vec!["tool3"]);
+        assert_eq!(config.task_tools, vec!["tool1"]);
     }
 
     #[test]
@@ -822,6 +834,7 @@ mod tests {
                 reconnect: ReconnectConfig::default(),
                 allowed_tools: vec![],
                 denied_tools: vec![],
+                task_tools: Vec::new(),
             }],
         };
 
@@ -956,12 +969,15 @@ mod tests {
                 reconnect: ReconnectConfig::default(),
                 allowed_tools: vec![],
                 denied_tools: vec![],
+                task_tools: vec!["lookup".into()],
             }],
         };
 
         let value = serde_json::to_value(&cfg).unwrap();
         assert!(value.get("servers").is_none());
-        assert!(value.get("demo").is_some());
+        assert_eq!(value["demo"]["task_tools"], serde_json::json!(["lookup"]));
+        let restored: McpConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(restored.servers[0].task_tools, vec!["lookup"]);
     }
 
     #[test]
@@ -976,6 +992,7 @@ mod tests {
             reconnect: ReconnectConfig::default(),
             allowed_tools: vec![],
             denied_tools: vec![],
+            task_tools: Vec::new(),
         };
         let cfg = McpConfig {
             version: 1,

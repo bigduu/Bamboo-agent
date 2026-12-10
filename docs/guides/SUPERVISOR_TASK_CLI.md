@@ -25,12 +25,12 @@ environment credentials, install a CLI, start a server or change app settings.
 An existing access denial is exit 4; use an already authorized local connection.
 
 `inspect` first validates Bamboo's bootstrap envelope and requires its explicit
-`http.native_receipt_run.v1` capability before enabling mutations. It then makes a read-only
+`http.single_chat_turn.v1` capability before enabling mutations. It then makes a read-only
 GET to a random nonexistent Root's selected-output route, **without** a birth
 header. The native API's structured 400 (`Exact output requires one
 Bamboo-Session-Created-At header`) also must match. The route alone is insufficient:
 Actor-mode Chat receipts landed later. The composite capability advertises those
-real Chat receipts, receipt-selected execute, birth-selected output and fenced stop. It is
+input-bound Chat startup, birth-selected output and fenced stop. It is
 feature detection for the supported Bamboo implementation, not authentication
 or an attestation of arbitrary servers. Submit/stop repeat this check before
 any POST. A bootstrap version of `0.0.0` or a realtime stop capability alone
@@ -43,17 +43,9 @@ on :9562 with a valid bootstrap, but the selected-output route returned 404.
 That installed backend is unsupported for mutations by this client. No live
 task was submitted and no provider was invoked in this verification.
 
-The installed Bamboo reports `0.0.0`, which gives no source revision. The output
-route first appeared at `c2476c6f0080e786b85023272a36adaaba56194a`;
-`c7d36a5fd68a5e76be4f4754028d07e52342a86d` adds its replacement read lock.
-Fenced stop/receipt execute entered at `403e2c92a68bd7ea3ce2ff7c40f0d7c195b085de`;
-real Actor-mode Root Chat receipts also require the subsequent
-`18f9b6c2552fc007d8cc4c4b6986c82cf6299405`. The explicit composite bootstrap
-capability is introduced with this client in PR1998; prior development binaries
-also remain mutation-disabled. Use a separately built, recorded
-current development source containing these fixes and the Supervisor authority
-contract; no minimum published package version has been established. Legacy
-session stop and SSE cannot supply the same exact-run cancellation/output loop.
+The installed Bamboo reports `0.0.0`, which gives no source revision. Use the
+advertised capability and route probe to identify a compatible backend.
+
 
 ## Submit and track
 
@@ -85,26 +77,25 @@ Omitting them uses existing backend defaults. This does not establish model
 availability, pricing or a free allowance.
 
 The success JSON contains `request_id`, `session_id`, `session_created_at`, the
-server's `message_id`/`ingress_seq`, and its real `run_id`. There is no invented
+server's `message_id`/`ingress_seq`, and the `run_id` when Bamboo identifies one. There is no invented
 task ID. Acceptance is not proof of successful task completion:
 
 | `execution_scope` | Meaning |
 |---|---|
-| `selected_input` | Ordinary Native Root: chat obtains its server-generated receipt; execute sends that receipt and the Root birth and validates all acknowledgement headers. An existing owner/legacy wait is rejected rather than joined. |
-| `session_activation` | Supervisor: chat admits a referenced User input; ordinary execute may start or observe an existing run. The receipt does not prove this input exclusively owns that run. |
+| `selected_input` | Ordinary Native Root. One Chat supplies the observed birth and activation-receipt scope. The Host binds the admitted input to the run. The CLI validates the response against that birth, input ID and ingress sequence. |
+| `session_activation` | Supervisor. One Chat admits the referenced User input and reports session activation. Several inputs may share the run. |
 
 New ordinary Roots are explicitly created first so their birth is known before
 chat. The creation receipt's birth must match the following read; a recreated
 Root receives no chat. Existing ordinary targets can pin the original birth with
 `--session-created-at RFC3339`, including on an operator-directed retry.
 All writes retain the server's authorization, permission and runtime
-guards. A concurrent Root replacement can still accept chat before selected
-execute rejects the old birth; the CLI reports partial admission and never
-deletes that input. Supervisor activation has the existing session-level
-lifetime semantics, not selected-input fencing.
+guards. The Host checks the requested ordinary Root birth before admission.
+A startup failure after admission keeps the message receipt visible. Supervisor
+activation uses the existing session-level lifetime semantics.
 
 `request_id` defaults to a UUID, or accepts an explicit 1–64-character safe ID without `..`.
-The create/chat/execute requests use distinct stable Idempotency-Key values.
+Root creation and Chat each have a stable Idempotency-Key.
 There are no automatic POST retries. Operator-directed retry requires the same
 target, request ID, body and original server process/receipt window; the server
 cache is bounded (currently ten minutes) and not durable across restart.
@@ -136,8 +127,9 @@ backend intentionally rejects this exact-output interface for Supervisor.
 The exact-output endpoint returns its complete retained snapshot even for
 metadata-only status. The client reads and validates that snapshot in memory;
 it imposes no additional output byte cap or truncation. Available memory must
-accommodate the retained output, and the command timeout still applies. Other
-JSON control responses retain a 1 MiB limit. Visible text is printed only with
+accommodate the retained output, and the command timeout still applies. The
+Supervisor history fallback uses a 16 MiB limit. Other JSON control responses
+retain a 1 MiB limit. Visible text is printed only with
 `--include-output`.
 
 Events are bounded NDJSON over **session** SSE. Each record says
@@ -145,20 +137,24 @@ Events are bounded NDJSON over **session** SSE. Each record says
 Untagged tokens and Complete replay must never be attributed to a selected run.
 `--include-output` adds visible Token content only, not reasoning, tool arguments,
 tool results or approval parameters. Defaults omit all those contents.
-Use `submit --watch` for a new submission: it admits chat, connects SSE, then
-executes. An idle session's standalone `events` can immediately replay Complete
-and close, so opening it before submission cannot reserve a future observation.
-The watched flow prints an `execution_receipt` JSON record. For a newly started
-run it skips cached events until that real run's ExecutionStarted is observed;
-missing that start is an explicit error. An `already_running` Supervisor receipt
-instead starts session observation immediately because its earlier start is not
-replayed. A subsequent different ExecutionStarted ends observation with
-`session_generation_changed`. Untagged content still has session scope.
-Already-running Supervisor activation can have emitted text before subscription;
-watch promises no exclusive input/output ownership or complete replay. A session
-terminal is not proof that the newly admitted input completed.
-This is especially relevant to Supervisor, whose exact visible-output API is
-not implemented. Selected ordinary output can instead be polled.
+Use `submit --watch` to submit Chat, print its `execution_receipt`, then observe
+the session. A matching ExecutionStarted confirms live observation of a new run.
+A different ExecutionStarted ends observation with `session_generation_changed`.
+A queued Supervisor input or an accepted replay returns its message ID. With `--watch`, the CLI
+checks that input’s history cursor with `require_cursor=true`. A missing cursor
+returns an empty response. The CLI watches until an assistant reply appears or the
+command deadline expires. It returns `stream_end=input_reply`. The
+`--include-output` flag controls whether the reply text is printed.
+A running Supervisor with an acknowledged run ID can emit session-scoped events immediately.
+For a completed receipt or an already-running acknowledgement without a run ID, the CLI returns
+`stream_end=receipt_only`. With `--include-output` it reads the history delta
+for the submitted message.
+For a new run whose start was missed, the ordinary Root client reads the exact
+run output using its original birth. For Supervisor, `--include-output` reads
+assistant text following the admitted input up to the next user message. The
+CLI requires a complete delta for that exact cursor and labels this history
+as session-scoped. Image-only user messages also end the selected turn. Tokens that arrived before subscription can thus be recovered.
+A session boundary can precede the completion of other work in the same session.
 
 A stream ends at a session terminal, clarification pause, clean EOF, event limit
 (default 1000, maximum 10000), timeout or interrupt. `session_boundary`,

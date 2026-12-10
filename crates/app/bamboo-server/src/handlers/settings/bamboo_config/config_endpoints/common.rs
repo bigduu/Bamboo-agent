@@ -110,6 +110,7 @@ pub(super) async fn write_model_limits(
         .await
         .map_err(|error| match error {
             ConfigSectionMutationError::Store(error) => map_config_store_error(error),
+            ConfigSectionMutationError::Forbidden(message) => AppError::Forbidden(message),
             ConfigSectionMutationError::Invalid(message)
             | ConfigSectionMutationError::Runtime(message) => AppError::BadRequest(message),
         })?;
@@ -129,6 +130,7 @@ fn map_config_store_error(error: bamboo_config::ConfigStoreError) -> AppError {
         bamboo_config::ConfigStoreError::Json(_) => {
             AppError::BadRequest("configuration document is invalid".to_string())
         }
+        bamboo_config::ConfigStoreError::LegacyCredential(error) => error.into(),
         bamboo_config::ConfigStoreError::Watch(error) => {
             AppError::InternalError(anyhow::anyhow!("configuration watch failed: {error}"))
         }
@@ -145,12 +147,10 @@ pub(super) async fn redacted_config_json(
 ) -> Result<Value, AppError> {
     let mut config_for_response = config.clone();
     config_for_response.restore_saved_provider_metadata();
-    config_for_response.refresh_proxy_auth_encrypted()?;
-    config_for_response.refresh_provider_api_keys_encrypted()?;
     // A secret set earlier in THIS request only exists as plaintext on
     // `config` until `save_to_dir` (which clones internally) refreshes it —
     // refresh here too so the immediate response's redaction sees it as
-    // "configured" (mirrors the provider-API-key refresh above).
+    // "configured" for notification and connect channels.
     config_for_response.refresh_notifications_encrypted()?;
     config_for_response.refresh_connect_platform_tokens_encrypted()?;
     // The settings API and public `Serialize for Config` both retain the full

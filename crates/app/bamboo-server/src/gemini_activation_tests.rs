@@ -1,5 +1,8 @@
-//! Actual Gemini receipt activation using the unchanged neutral Native port.
+//! Gemini activation through the production compatibility routes.
 use super::*;
+
+#[path = "selected_gemini_completion_tests.rs"]
+mod selected_gemini_completion_tests;
 
 const GEMINI: &str = "/gemini/v1beta/models/bamboo-agent:generateContent";
 fn gemini_body() -> Value {
@@ -156,7 +159,7 @@ async fn gemini_activation_real_skills_eof_then_action_uses_server_owned_provide
     let id = "gemini-skills";
     seed(&state, id).await;
     let sibling = chat(&state, id, "GEMINI_SKILL_SIBLING").await;
-    let (status,mut input)=http(&state,"/api/v1/chat",json!({"session_id":id,"message":"Read the proof and perform the action","workspace_path":home.path(),"workflow_selection":selection(&state,"native-proof").await})).await;
+    let (status,mut input)=http(&state,"/__test/chat/admit",json!({"session_id":id,"message":"Read the proof and perform the action","workspace_path":home.path(),"workflow_selection":selection(&state,"native-proof").await})).await;
     assert_eq!(status, StatusCode::CREATED, "{input}");
     input["session_created_at"] = json!(
         state
@@ -222,7 +225,7 @@ async fn gemini_activation_real_skills_eof_then_action_uses_server_owned_provide
 }
 
 #[actix_web::test]
-async fn gemini_activation_five_entry_idempotency_cancel_prefix_410_and_proxy_cannot_replay() {
+async fn gemini_activation_five_entry_idempotency_retains_cancel_prefix_after_eviction() {
     use bamboo_engine::external_agents::actor_adapter::CodexRunTokenAuthority as _;
     let _proof = HTTP_PROOF.lock().await;
     let home = tempfile::tempdir().unwrap();
@@ -245,8 +248,8 @@ async fn gemini_activation_five_entry_idempotency_cancel_prefix_410_and_proxy_ca
     let headers = activation_headers(&selected, "five-entry-operation", id);
     let (status, native, _) = request_headers(
         &state,
-        &format!("/api/v1/execute/{id}"),
-        json!({}),
+        "/api/v1/chat",
+        serde_json::json!({"action":"resume","session_id":id,"execution":{}}),
         &receipt_headers(&selected, "five-entry-operation"),
     )
     .await;
@@ -325,6 +328,7 @@ async fn gemini_activation_five_entry_idempotency_cancel_prefix_410_and_proxy_ca
     assert_eq!(status, StatusCode::OK, "{stopped}");
     provider.release.notify_one();
     assert!(matches!(done(&state, id).await, AgentStatus::Cancelled));
+    wait_for_output_finalization(&state, id).await;
     let (status, cancelled) =
         output(&state, id, run, selected["session_created_at"].as_str()).await;
     assert_eq!(status, StatusCode::OK, "{cancelled}");
@@ -342,10 +346,8 @@ async fn gemini_activation_five_entry_idempotency_cancel_prefix_410_and_proxy_ca
     assert_eq!(status, StatusCode::ACCEPTED);
     assert_eq!(replay, receipt);
     assert_eq!(
-        output(&state, id, run, selected["session_created_at"].as_str())
-            .await
-            .0,
-        StatusCode::GONE
+        output(&state, id, run, selected["session_created_at"].as_str()).await,
+        (StatusCode::OK, cancelled)
     );
     assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
 }
@@ -372,7 +374,7 @@ async fn gemini_activation_real_coordinator_409_background_410_and_stale_cancel_
     provider.release.notify_one();
     assert!(matches!(done(&state, id).await, AgentStatus::Completed));
     let birth = first["session_created_at"].as_str().unwrap();
-    committed_output(&state, id, old, birth).await;
+    let retained = committed_output(&state, id, old, birth).await;
     let automatic = chat(&state, id, "GEMINI_AUTOMATIC_OWNER").await;
     tokio::time::timeout(
         std::time::Duration::from_secs(30),
@@ -401,8 +403,8 @@ async fn gemini_activation_real_coordinator_409_background_410_and_stale_cancel_
         StatusCode::GONE
     );
     assert_eq!(
-        output(&state, id, old, Some(birth)).await.0,
-        StatusCode::GONE
+        output(&state, id, old, Some(birth)).await,
+        (StatusCode::OK, retained)
     );
     let (status, replay, _) = request_headers(
         &state,

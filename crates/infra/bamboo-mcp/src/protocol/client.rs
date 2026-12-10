@@ -6,8 +6,10 @@ use crate::manager::log_privacy::diagnostic_id;
 use crate::types::{McpCallResult, McpStructuredContent, McpTool};
 use futures::future::BoxFuture;
 use rmcp::model::{
-    ClientCapabilities, ClientConfig, ClientResult, PaginatedRequestParams, ProtocolVersion,
-    ServerNotification, ServerRequest, SubscriptionFilter,
+    CallToolResult, CancelTaskParams, CancelTaskRequest, ClientCapabilities, ClientConfig,
+    ClientRequest, ClientResult, GetTaskParams, GetTaskRequest, PaginatedRequestParams,
+    ProtocolVersion, RequestMetaObject, ServerNotification, ServerRequest, ServerResult,
+    SubscriptionFilter, Task, TaskPayload, TaskStatus, TASKS_EXTENSION_ID,
 };
 use rmcp::service::{
     ClientCacheConfig, NotificationContext, Peer, PeerRequestOptions, RequestContext,
@@ -19,7 +21,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, Mutex, RwLock};
+use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 
 const NOTIFICATION_CHANNEL_CAPACITY: usize = 100;
 type ClientService = RunningService<RoleClient, BambooClientHandler>;
@@ -307,21 +309,52 @@ impl McpProtocolClient {
         arguments: Value,
         timeout_ms: u64,
     ) -> Result<McpCallResult> {
+        self.call_tool_with_task_support(name, arguments, timeout_ms, false, None)
+            .await
+    }
+
+    pub(crate) async fn call_tool_with_task_support(
+        &self,
+        name: &str,
+        arguments: Value,
+        timeout_ms: u64,
+        allow_tasks: bool,
+        task_started: Option<oneshot::Sender<()>>,
+    ) -> Result<McpCallResult> {
         let arguments = arguments
             .as_object()
             .cloned()
             .ok_or_else(|| McpError::Protocol("MCP tool arguments must be a JSON object".into()))?;
         let peer = self.peer().await?;
-        let response = request(
-            &peer,
-            rmcp::model::ClientRequest::CallToolRequest(rmcp::model::CallToolRequest::new(
-                rmcp::model::CallToolRequestParams::new(name.to_owned()).with_arguments(arguments),
-            )),
-            timeout_ms,
-        )
-        .await?;
-        let rmcp::model::ServerResult::CallToolResult(result) = response else {
-            return Err(McpError::Protocol("SDK returned an unsupported tools/call result; Bamboo advertises no client input capabilities".into()));
+        let call = ClientRequest::CallToolRequest(rmcp::model::CallToolRequest::new(
+            rmcp::model::CallToolRequestParams::new(name.to_owned()).with_arguments(arguments),
+        ));
+        let task_capable = allow_tasks
+            && peer.peer_info().is_some_and(|info| {
+                info.protocol_version >= ProtocolVersion::V_2026_07_28
+                    && info.capabilities.supports_tasks()
+            });
+        let result = if task_capable {
+            let mut terminal_status = None;
+            tokio::time::timeout(
+                Duration::from_millis(timeout_ms),
+                request_task_capable_tool(&peer, call, &mut terminal_status, task_started),
+            )
+            .await
+            .map_err(|_| {
+                McpError::Timeout(task_result_unavailable(
+                    terminal_status,
+                    "tool deadline exceeded",
+                ))
+            })??
+        } else {
+            let ServerResult::CallToolResult(result) = request(&peer, call, timeout_ms).await?
+            else {
+                return Err(McpError::Protocol(
+                    "SDK returned an unsupported tools/call result; Bamboo advertises no client input capabilities".into(),
+                ));
+            };
+            result
         };
         let is_error = result.is_error.unwrap_or(false);
         if let Some(validator) = self.output_validators.read().await.get(name).cloned() {
@@ -406,6 +439,158 @@ impl Drop for McpProtocolClient {
         }
     }
 }
+
+async fn request_task_capable_tool(
+    peer: &Peer<RoleClient>,
+    call: ClientRequest,
+    terminal_status: &mut Option<TaskStatus>,
+    task_started: Option<oneshot::Sender<()>>,
+) -> Result<CallToolResult> {
+    match request_with_options(peer, call, tasks_request_options()).await {
+        Ok(ServerResult::CallToolResult(result)) => Ok(result),
+        Ok(ServerResult::CreateTaskResult(result)) => {
+            if result.task.task_id.is_empty() {
+                return Err(McpError::ToolExecution(task_result_unavailable(
+                    None,
+                    "server returned an empty task ID",
+                )));
+            }
+            *terminal_status = result
+                .task
+                .status
+                .is_terminal()
+                .then_some(result.task.status);
+            await_remote_task(peer, result.task, *terminal_status, task_started).await
+        }
+        Ok(_) => Err(McpError::ToolExecution(task_result_unavailable(
+            None,
+            "server returned an unsupported tools/call result for a non-interactive tool",
+        ))),
+        Err(error @ ServiceError::McpError(_)) => Err(sdk_error(error)),
+        Err(error) => Err(McpError::ToolExecution(task_result_unavailable(
+            None,
+            sdk_error(error),
+        ))),
+    }
+}
+
+fn tasks_request_options() -> PeerRequestOptions {
+    let mut capabilities = ClientCapabilities::default();
+    capabilities.extensions = Some([(TASKS_EXTENSION_ID.to_owned(), Default::default())].into());
+    let mut meta = RequestMetaObject::new();
+    meta.set_client_capabilities(capabilities);
+    PeerRequestOptions::no_options().with_meta(meta)
+}
+
+async fn await_remote_task(
+    peer: &Peer<RoleClient>,
+    mut task: Task,
+    terminal_status: Option<TaskStatus>,
+    task_started: Option<oneshot::Sender<()>>,
+) -> Result<CallToolResult> {
+    let unavailable =
+        |reason: &str| McpError::ToolExecution(task_result_unavailable(terminal_status, reason));
+    let task_id = task.task_id.clone();
+    if task.status == TaskStatus::Cancelled {
+        return Err(cancelled_task());
+    }
+    let mut cancel = TaskCancelOnDrop {
+        peer,
+        task_id: terminal_status.is_none().then(|| task_id.clone()),
+    };
+    // Only a confirmed, nonterminal task can be handed off. The cancel guard
+    // already owns the remote ID if the handoff is declined or dropped.
+    if task.status == TaskStatus::Working {
+        if let Some(started) = task_started {
+            let _ = started.send(());
+        }
+    }
+    loop {
+        match task.status {
+            TaskStatus::Working => {
+                let interval_ms = task.poll_interval_ms.unwrap_or(1_000).max(50);
+                tokio::time::sleep(Duration::from_millis(interval_ms)).await;
+            }
+            TaskStatus::InputRequired => {
+                return Err(unavailable("the selected tool requested client input"));
+            }
+            _ => {}
+        }
+        let get =
+            ClientRequest::GetTaskRequest(GetTaskRequest::new(GetTaskParams::new(task_id.clone())));
+        let response = request_with_options(peer, get, tasks_request_options())
+            .await
+            .map_err(|error| {
+                McpError::ToolExecution(task_result_unavailable(terminal_status, sdk_error(error)))
+            })?;
+        let ServerResult::GetTaskResult(response) = response else {
+            return Err(unavailable("server returned an invalid tasks/get result"));
+        };
+        if response.task.task.task_id != task_id {
+            return Err(unavailable("server replied with a different task ID"));
+        }
+        if terminal_status.is_some_and(|status| status != response.task.task.status) {
+            return Err(unavailable("server changed the terminal status"));
+        }
+        task = response.task.task;
+        if task.status.is_terminal() {
+            cancel.task_id = None;
+        }
+        match response.task.payload {
+            TaskPayload::Completed { result } => {
+                return Ok(serde_json::from_value(Value::Object(result))?);
+            }
+            TaskPayload::Failed { error } => {
+                return Err(sdk_error(ServiceError::McpError(serde_json::from_value(
+                    Value::Object(error),
+                )?)));
+            }
+            TaskPayload::Cancelled => return Err(cancelled_task()),
+            TaskPayload::Working | TaskPayload::InputRequired { .. } => {}
+            _ => return Err(unavailable("server returned an unsupported task status")),
+        }
+    }
+}
+
+fn cancelled_task() -> McpError {
+    McpError::ToolExecution("MCP server reported the task cancelled".into())
+}
+
+fn task_result_unavailable(terminal: Option<TaskStatus>, reason: impl std::fmt::Display) -> String {
+    match terminal {
+        Some(status) => {
+            format!("MCP task reached {status:?}. The final payload is unavailable: {reason}")
+        }
+        None => format!("MCP remote outcome is unconfirmed: {reason}"),
+    }
+}
+
+struct TaskCancelOnDrop<'a> {
+    peer: &'a Peer<RoleClient>,
+    task_id: Option<String>,
+}
+
+impl Drop for TaskCancelOnDrop<'_> {
+    fn drop(&mut self) {
+        if let (Some(task_id), Ok(runtime)) =
+            (self.task_id.take(), tokio::runtime::Handle::try_current())
+        {
+            let peer = self.peer.clone();
+            runtime.spawn(async move {
+                // A cancellation acknowledgement is acceptance of the request only.
+                let cancel = ClientRequest::CancelTaskRequest(CancelTaskRequest::new(
+                    CancelTaskParams::new(task_id),
+                ));
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(250),
+                    request_with_options(&peer, cancel, tasks_request_options()),
+                )
+                .await;
+            });
+        }
+    }
+}
+
 async fn bounded<T>(
     timeout_ms: u64,
     future: impl std::future::Future<Output = std::result::Result<T, ServiceError>>,
@@ -454,21 +639,29 @@ impl Drop for CancelOnDrop {
 }
 async fn request(
     peer: &Peer<RoleClient>,
-    request: rmcp::model::ClientRequest,
+    request: ClientRequest,
     timeout_ms: u64,
-) -> Result<rmcp::model::ServerResult> {
-    let handle = peer
-        .send_cancellable_request(
-            request,
-            PeerRequestOptions::with_timeout(Duration::from_millis(timeout_ms)),
-        )
-        .await
-        .map_err(sdk_error)?;
+) -> Result<ServerResult> {
+    request_with_options(
+        peer,
+        request,
+        PeerRequestOptions::with_timeout(Duration::from_millis(timeout_ms)),
+    )
+    .await
+    .map_err(sdk_error)
+}
+
+async fn request_with_options(
+    peer: &Peer<RoleClient>,
+    request: ClientRequest,
+    options: PeerRequestOptions,
+) -> std::result::Result<ServerResult, ServiceError> {
+    let handle = peer.send_cancellable_request(request, options).await?;
     let mut guard = CancelOnDrop {
         peer: peer.clone(),
         id: Some(handle.id.clone()),
     };
-    let result = handle.await_response().await.map_err(sdk_error);
+    let result = handle.await_response().await;
     guard.id = None;
     result
 }

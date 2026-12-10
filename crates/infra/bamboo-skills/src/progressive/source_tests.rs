@@ -1,8 +1,9 @@
 use super::source::{SourceLimits, SourcePool};
 use crate::store::storage::SkillDirectorySource;
-use crate::{SkillStore, SkillStoreConfig, WorkflowStatus};
+use crate::{SkillStore, SkillStoreConfig, WorkflowCatalogEventKind, WorkflowStatus};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use tokio::sync::broadcast::error::TryRecvError;
 
 const MAIN: &str = "---\nname: source-fixture\ndescription: source fixture\n---\nBody\n";
 
@@ -775,37 +776,148 @@ async fn actual_builtin_materialization_uses_the_same_source_boundary() {
 }
 
 #[tokio::test]
-async fn exhausted_root_capacity_does_not_evict_an_old_publication_consumer() {
+async fn exhausted_root_or_index_budget_defers_publication_without_evicting_old_consumer() {
+    for (roots, index) in [(1, 2), (2, 1)] {
+        let temp = Fixture::new();
+        let base = temp.path().join("skills");
+        bundle(&base);
+        let store = SkillStore::new_with_source_limits(
+            SkillStoreConfig {
+                skills_dir: base.clone(),
+                ..Default::default()
+            },
+            SourceLimits {
+                roots,
+                temporary: 8,
+                index,
+            },
+        );
+        store.reload().await.unwrap();
+        let before = store.command_catalog_snapshots().await;
+        let mut events = store.subscribe_workflow_catalog();
+        let old = store
+            .source_bindings()
+            .await
+            .remove("source-fixture")
+            .unwrap();
+        std::fs::rename(&base, temp.path().join("old")).unwrap();
+        bundle(&base);
+
+        let result = store.reload().await;
+        assert_eq!(row(&store).await.status, WorkflowStatus::Valid);
+        assert_eq!(store.command_catalog_snapshots().await, before);
+        assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
+        let error = result.expect_err("reload must report source pool pressure");
+        assert!(error
+            .to_string()
+            .contains("source retained root/index budget exhausted"));
+        assert!(store.source_bindings().await.is_empty());
+        assert_eq!(store.source_pool().counts().0, 1);
+
+        drop(old);
+        store.reload().await.unwrap();
+        assert_eq!(row(&store).await.status, WorkflowStatus::Valid);
+        assert!(store.source_bindings().await.contains_key("source-fixture"));
+        let event = events.try_recv().unwrap();
+        assert_eq!(event.workflow_id, "source-fixture");
+        assert_eq!(event.kind, WorkflowCatalogEventKind::Changed);
+        assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
+    }
+}
+
+#[tokio::test]
+async fn exhausted_temporary_handles_at_capture_or_validation_do_not_change_catalog() {
+    for after_capture in [false, true] {
+        let temp = Fixture::new();
+        bundle(temp.path());
+        let store = Arc::new(store(temp.path()));
+        store.reload().await.unwrap();
+        let before = store.command_catalog_snapshots().await;
+        let entry = row(&store).await;
+        let selection = crate::WorkflowSelection {
+            id: entry.id,
+            source: entry.source,
+            revision: entry.revision,
+            args: serde_json::json!({}),
+        };
+        let access = crate::progressive::SkillCatalogEligibility {
+            ceiling: None,
+            explicit: [selection.id.clone()].into(),
+            disabled: Default::default(),
+            deny_all: false,
+        };
+        let prepared = store.prepare_current_input_store(None).await.unwrap();
+        let mut events = store.subscribe_workflow_catalog();
+        let pool = store.source_pool();
+        let held = Arc::new(Mutex::new(None));
+        if after_capture {
+            let held = held.clone();
+            store.set_source_snapshot_hook(move || {
+                *held.lock().unwrap() = Some(pool.occupy_temporary_handles());
+            });
+        } else {
+            *held.lock().unwrap() = Some(pool.occupy_temporary_handles());
+        }
+
+        let result = store.reload().await;
+        assert_eq!(store.command_catalog_snapshots().await, before);
+        assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
+        let error = result.expect_err("reload must report source pool pressure");
+        assert!(error
+            .to_string()
+            .contains("source temporary handle budget exhausted"));
+        drop(
+            held.lock()
+                .unwrap()
+                .take()
+                .expect("held temporary capacity"),
+        );
+
+        let selections = [selection];
+        let result: crate::SkillResult<()> = prepared
+            .with_current_inputs(&access, &selections, |_| {
+                panic!("failed refresh granted an Instruction source")
+            })
+            .await;
+        assert!(matches!(result, Err(crate::SkillError::Validation(_))));
+        store.reload().await.unwrap();
+        assert_eq!(store.command_catalog_snapshots().await, before);
+        assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
+        prepared
+            .with_current_inputs(&access, &selections, |publication| {
+                assert_eq!(publication.inputs().len(), 1);
+                Box::pin(async { Ok(()) })
+            })
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn malformed_skill_and_repair_still_publish_invalid_and_recovered() {
     let temp = Fixture::new();
-    let base = temp.path().join("skills");
-    bundle(&base);
-    let store = SkillStore::new_with_source_limits(
-        SkillStoreConfig {
-            skills_dir: base.clone(),
-            ..Default::default()
-        },
-        SourceLimits {
-            roots: 1,
-            temporary: 8,
-            index: 1,
-        },
-    );
+    let main = bundle(temp.path()).join("SKILL.md");
+    let store = store(temp.path());
     store.reload().await.unwrap();
-    let old = store
-        .source_bindings()
-        .await
-        .remove("source-fixture")
-        .unwrap();
-    std::fs::rename(&base, temp.path().join("old")).unwrap();
-    bundle(&base);
+    let mut events = store.subscribe_workflow_catalog();
+
+    std::fs::write(&main, [0xff]).unwrap();
     store.reload().await.unwrap();
     assert_eq!(row(&store).await.status, WorkflowStatus::Invalid);
     assert!(store.source_bindings().await.is_empty());
-    assert_eq!(store.source_pool().counts().0, 1);
-    drop(old);
+    let invalid = events.try_recv().unwrap();
+    assert_eq!(invalid.workflow_id, "source-fixture");
+    assert_eq!(invalid.kind, WorkflowCatalogEventKind::Invalid);
+    assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
+
+    std::fs::write(main, MAIN).unwrap();
     store.reload().await.unwrap();
     assert_eq!(row(&store).await.status, WorkflowStatus::Valid);
     assert!(store.source_bindings().await.contains_key("source-fixture"));
+    let recovered = events.try_recv().unwrap();
+    assert_eq!(recovered.workflow_id, "source-fixture");
+    assert_eq!(recovered.kind, WorkflowCatalogEventKind::Recovered);
+    assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
 }
 
 #[tokio::test]
@@ -1027,4 +1139,181 @@ fn captured_policy_rejects_a_different_aux_snapshot_without_reparsing_permission
             .validate(&pool, &Default::default(), 4096)
             .is_err());
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn linked_skill_catalog_admits_only_opted_in_direct_links_and_tracks_update_and_uninstall() {
+    use std::os::unix::fs::symlink;
+
+    let temp = Fixture::new();
+    let install = temp.path().join("skills");
+    let approved = temp.path().join("approved");
+    let outside = temp.path().join("outside");
+    std::fs::create_dir_all(&install).unwrap();
+    let target = bundle(&approved);
+    let approved = std::fs::canonicalize(&approved).unwrap();
+    let target = std::fs::canonicalize(target).unwrap();
+    let foreign = bundle(&outside);
+    let reference = target.join("references");
+    std::fs::create_dir(&reference).unwrap();
+    std::fs::write(reference.join("fact.txt"), "before").unwrap();
+    symlink(foreign.join("SKILL.md"), reference.join("escape.txt")).unwrap();
+    symlink(&foreign, install.join("outside")).unwrap();
+    symlink(approved.join("missing"), install.join("missing")).unwrap();
+    symlink(&target, install.join("source-fixture")).unwrap();
+    let ordinary = store(&install);
+    ordinary.reload().await.unwrap();
+    assert!(ordinary.get_skill("source-fixture").await.is_err());
+
+    let configured = Arc::new(
+        SkillStore::with_linked_library_root(
+            SkillStoreConfig {
+                skills_dir: install.clone(),
+                ..Default::default()
+            },
+            &approved,
+        )
+        .unwrap(),
+    );
+    configured.reload().await.unwrap();
+    configured.start_live_reload();
+    configured.wait_for_initial_catalog_watch().await;
+    assert_eq!(row(&configured).await.status, WorkflowStatus::Valid);
+    let ids = vec!["source-fixture".to_string()];
+    configured
+        .pin_current_activation("existing", &ids, None)
+        .await
+        .unwrap();
+    let original = configured.get_skill("source-fixture").await.unwrap();
+    assert!(configured.get_skill("missing").await.is_err());
+    assert!(configured.get_skill("outside").await.is_err());
+
+    let pool = configured.source_pool();
+    let approved = pool.approve_linked_library(&approved).unwrap();
+    let capture = pool
+        .capture_linked(&install, Path::new("source-fixture"), &approved, 4096)
+        .unwrap();
+    let resources = capture
+        .binding
+        .linked_resources(&pool, 16, 1024, 4096, 16384)
+        .unwrap();
+    assert_eq!(resources["references/fact.txt"].as_slice(), b"before");
+    assert!(!resources.contains_key("references/escape.txt"));
+    let (_, selected) = capture
+        .binding
+        .selected(
+            &pool,
+            Path::new("references/fact.txt"),
+            Some(b"before"),
+            4096,
+            &super::read::SelectedBudget::default(),
+            true,
+        )
+        .unwrap();
+    assert!(selected.is_some());
+
+    let mut events = configured.subscribe_workflow_catalog();
+    let next = target.join("SKILL.md.next");
+    std::fs::write(&next, MAIN.replace("source fixture", "linked update")).unwrap();
+    std::fs::rename(&next, target.join("SKILL.md")).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while configured
+            .get_skill("source-fixture")
+            .await
+            .unwrap()
+            .description
+            == original.description
+        {
+            events.recv().await.unwrap();
+        }
+    })
+    .await
+    .expect("watcher observes approved target edit without manual reload");
+
+    std::fs::remove_file(install.join("source-fixture")).unwrap();
+    assert!(capture.binding.validate(&pool, &resources, 4096).is_err());
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while configured.get_skill("source-fixture").await.is_ok() {
+            events.recv().await.unwrap();
+        }
+    })
+    .await
+    .expect("watcher observes link removal without manual reload");
+    assert_eq!(
+        configured
+            .read_pinned_skill_resource(
+                "existing",
+                "source-fixture",
+                Path::new("references/fact.txt")
+            )
+            .await
+            .unwrap(),
+        b"before"
+    );
+
+    let ordinary_replacement = bundle(&install);
+    std::fs::write(
+        ordinary_replacement.join("SKILL.md"),
+        MAIN.replace("source fixture", "user-owned ordinary Skill"),
+    )
+    .unwrap();
+    assert!(symlink(&target, &ordinary_replacement).is_err());
+    configured.reload().await.unwrap();
+    assert_eq!(
+        configured
+            .get_skill("source-fixture")
+            .await
+            .unwrap()
+            .description,
+        "user-owned ordinary Skill"
+    );
+    assert!(target.join("SKILL.md").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_skill_authority_rejects_retargeted_alias_and_symlinked_bundle_children() {
+    use std::os::unix::fs::symlink;
+
+    let temp = Fixture::new();
+    let install = temp.path().join("installed");
+    std::fs::create_dir(&install).unwrap();
+    let approved = temp.path().join("approved");
+    let original = bundle(&approved);
+    let original = std::fs::canonicalize(original).unwrap();
+    let approved = original.parent().unwrap();
+    let outside = bundle(&temp.path().join("outside"));
+    let alias = install.join("source-fixture");
+    symlink(&original, &alias).unwrap();
+    let pool = SourcePool::default();
+    let authority = pool.approve_linked_library(approved).unwrap();
+    let capture = pool
+        .capture_linked(&install, Path::new("source-fixture"), &authority, 4096)
+        .unwrap();
+
+    std::fs::rename(&alias, install.join("old-link")).unwrap();
+    symlink(&outside, &alias).unwrap();
+    assert!(capture
+        .binding
+        .validate(&pool, &capture.policies, 4096)
+        .is_err());
+    assert!(pool
+        .capture_linked(&install, Path::new("source-fixture"), &authority, 4096)
+        .is_err());
+
+    std::fs::remove_file(&alias).unwrap();
+    std::fs::rename(&original, approved.join("old-bundle")).unwrap();
+    symlink(&outside, &original).unwrap();
+    symlink(&original, &alias).unwrap();
+    assert!(pool
+        .capture_linked(&install, Path::new("source-fixture"), &authority, 4096)
+        .is_err());
+
+    std::fs::rename(approved, temp.path().join("old-library")).unwrap();
+    bundle(approved);
+    assert!(!authority.is_current(&pool));
+    assert!(pool
+        .capture_linked(&install, Path::new("source-fixture"), &authority, 4096)
+        .is_err());
 }

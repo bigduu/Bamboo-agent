@@ -33,6 +33,7 @@ const LLM_RETRY_CASES = [
 ].map(name => LLM_RETRY_TLS + name).concat(LLM_RETRY_BODY);
 const PROJECT_SHELL_CASES = ["configuration_errors_block_model_commands", "project_shell_uses_real_policy_and_owned_processes"];
 const PROJECT_SHELL_HTTP = ["shell_enforces_the_project_in_real_http_sessions"];
+const MACOS_KEYCHAIN_CASE = "master_key::macos_keychain_probe::native_macos_keychain_probe";
 const ENGINE_RETRY_PREFIX = "runtime::runner::round_lifecycle::stream_execution::tests::";
 const ENGINE_RETRY_CASES = [
   "body_error_with_overflow_words_must_not_be_recovered_as_model_overflow",
@@ -48,6 +49,8 @@ function recipes(platform) {
       { id: "server-default", package: "bamboo-server", targets: ["--lib", "--test", "frontend_build_contract"],
         filters: [TLS, FRONTEND], count: 14 }]
       : [{ id: "macos-unwind", package: "bamboo-server", targets: ["--lib"], filters: [TLS], count: 8, unwind: true },
+        { id: "macos-keychain", package: "bamboo-config", targets: ["--lib"], filters: [MACOS_KEYCHAIN_CASE],
+          exact: true, includeIgnored: true, requiredCases: [MACOS_KEYCHAIN_CASE], count: 1 },
         { id: "frontend-default", package: "bamboo-server", targets: ["--test", "frontend_build_contract"], filters: [], count: 7 }]),
     { id: "recorder-default", package: "bamboo-tool-event-recorder-example", targets: [], filters: [], count: 4, recorder: true },
     ...(windows ? [{ id: "ticket-default", package: "bamboo-tickets", targets: ["--lib"], filters: [TICKET], count: 1, exact: true }] : []),
@@ -58,9 +61,9 @@ function recipes(platform) {
     { id: "engine-retry-native", package: "bamboo-engine", targets: ["--lib"], filters: ENGINE_RETRY_CASES,
       exact: true, requiredCases: ENGINE_RETRY_CASES, count: 3 },
     ...(windows ? [] : [{ id: "project-shell", package: "bamboo-tools", targets: ["--test", "project_shell"],
-      filters: PROJECT_SHELL_CASES, exact: true, requiredCases: PROJECT_SHELL_CASES, count: 2, projectShell: true },
+      filters: PROJECT_SHELL_CASES, exact: true, includeIgnored: true, requiredCases: PROJECT_SHELL_CASES, count: 2, projectShell: true },
       { id: "project-shell-host", package: "bamboo-agent", targets: ["--test", "project_shell_server"],
-        filters: PROJECT_SHELL_HTTP, exact: true, requiredCases: PROJECT_SHELL_HTTP, count: 1, projectShell: true }]),
+      filters: PROJECT_SHELL_HTTP, exact: true, includeIgnored: true, requiredCases: PROJECT_SHELL_HTTP, count: 1, projectShell: true }]),
   ].map(recipe => ({ toolchain: "stable", frontend: "embedded", profile: recipe.unwind ? "dev" : "test", ...recipe }));
 }
 
@@ -126,7 +129,7 @@ function assertRuntime(log, names, recipe) {
 function cargoArguments(recipe) {
   return ["test", "--locked", "--no-fail-fast", "--message-format=json-render-diagnostics", "-p", recipe.package,
     ...(recipe.unwind ? ["--profile", "dev", "--all-features"] : []), ...recipe.targets,
-    "--", ...recipe.filters, ...(recipe.projectShell ? ["--include-ignored"] : []), ...(recipe.exact ? ["--exact"] : []), "--nocapture", "--test-threads=1", "--color=never"];
+    "--", ...recipe.filters, ...(recipe.includeIgnored ? ["--include-ignored"] : []), ...(recipe.exact ? ["--exact"] : []), "--nocapture", "--test-threads=1", "--color=never"];
 }
 
 function observeArtifacts(units, context, seen, serverId) {

@@ -3237,6 +3237,7 @@ fn full_rebuild_marker_line(
 async fn run_auto_dream_once_for_scope(
     ctx: &AutoDreamContext,
     memory: &MemoryStore,
+    ledger: &LedgerStore,
     scope: MemoryScope,
     project_key: Option<&str>,
     require_auto_dream_enabled: bool,
@@ -3351,12 +3352,11 @@ async fn run_auto_dream_once_for_scope(
         project_key,
     )
     .await;
-    let ledger = ledger_store_for_context(ctx);
     let extraction_writes = extract_and_persist_durable_candidates_with_project_resolver(
         ctx,
         &bg_provider,
         memory,
-        &ledger,
+        ledger,
         &model,
         &extraction_sessions,
         project_resolver,
@@ -3470,7 +3470,8 @@ async fn run_auto_dream_once_with_store(
     ctx: &AutoDreamContext,
     memory: &MemoryStore,
 ) -> Result<Option<AutoDreamRunResult>, String> {
-    run_auto_dream_once_for_scope(ctx, memory, MemoryScope::Global, None, true, None).await
+    let ledger = ledger_store_for_context(ctx);
+    run_auto_dream_once_for_scope(ctx, memory, &ledger, MemoryScope::Global, None, true, None).await
 }
 
 pub async fn run_auto_dream_once(
@@ -3485,9 +3486,11 @@ pub async fn run_auto_dream_once_with_project_resolver(
     project_resolver: &ProjectContextResolver,
 ) -> Result<Option<AutoDreamRunResult>, String> {
     let memory = memory_store_for_context(ctx);
+    let ledger = ledger_store_for_context(ctx);
     run_auto_dream_once_for_scope(
         ctx,
         &memory,
+        &ledger,
         MemoryScope::Global,
         None,
         true,
@@ -3501,22 +3504,25 @@ pub async fn run_project_auto_dream_once_for_project(
     ctx: &AutoDreamContext,
     project_id: &bamboo_domain::ProjectId,
 ) -> Result<Option<AutoDreamRunResult>, String> {
-    let memory = memory_store_for_context(ctx).for_project(project_id);
-    run_project_auto_dream_once_with_store(ctx, &memory, project_id.as_str()).await
+    let ledger = ledger_store_for_context(ctx);
+    run_project_auto_dream_once_for_project_with_ledger(ctx, project_id, &ledger).await
 }
 
-async fn run_project_auto_dream_once_with_store(
+pub async fn run_project_auto_dream_once_for_project_with_ledger(
     ctx: &AutoDreamContext,
-    memory: &MemoryStore,
-    project_key: &str,
+    project_id: &bamboo_domain::ProjectId,
+    ledger: &LedgerStore,
 ) -> Result<Option<AutoDreamRunResult>, String> {
+    let memory = memory_store_for_context(ctx).for_project(project_id);
+    let project_key = project_id.as_str();
     let project_key = project_key.trim();
     if project_key.is_empty() {
         return Err("project Dream generation requires a non-empty project_key".to_string());
     }
     run_auto_dream_once_for_scope(
         ctx,
-        memory,
+        &memory,
+        ledger,
         MemoryScope::Project,
         Some(project_key),
         false,
@@ -3595,17 +3601,20 @@ impl MemoryMaintenanceUpdateHold {
 }
 
 pub fn spawn_auto_dream_task(ctx: AutoDreamContext) {
-    spawn_auto_dream_task_inner(ctx, None, MemoryMaintenanceAdmission::default());
+    let ledger = ledger_store_for_context(&ctx);
+    spawn_auto_dream_task_inner(ctx, None, MemoryMaintenanceAdmission::default(), ledger);
 }
 
 pub fn spawn_auto_dream_task_with_project_resolver(
     ctx: AutoDreamContext,
     project_resolver: ProjectContextResolver,
 ) {
+    let ledger = ledger_store_for_context(&ctx);
     spawn_auto_dream_task_inner(
         ctx,
         Some(project_resolver),
         MemoryMaintenanceAdmission::default(),
+        ledger,
     );
 }
 
@@ -3614,13 +3623,24 @@ pub fn spawn_guarded_auto_dream_task(
     project_resolver: ProjectContextResolver,
     admission: MemoryMaintenanceAdmission,
 ) {
-    spawn_auto_dream_task_inner(ctx, Some(project_resolver), admission);
+    let ledger = ledger_store_for_context(&ctx);
+    spawn_guarded_auto_dream_task_with_ledger(ctx, project_resolver, admission, ledger);
+}
+
+pub fn spawn_guarded_auto_dream_task_with_ledger(
+    ctx: AutoDreamContext,
+    project_resolver: ProjectContextResolver,
+    admission: MemoryMaintenanceAdmission,
+    ledger: LedgerStore,
+) {
+    spawn_auto_dream_task_inner(ctx, Some(project_resolver), admission, ledger);
 }
 
 fn spawn_auto_dream_task_inner(
     ctx: AutoDreamContext,
     project_resolver: Option<ProjectContextResolver>,
     admission: MemoryMaintenanceAdmission,
+    ledger: LedgerStore,
 ) {
     tokio::spawn(async move {
         let interval_secs = {
@@ -3639,10 +3659,17 @@ fn spawn_auto_dream_task_inner(
             let Some(_permit) = admission.enter().await else {
                 break;
             };
-            let result = match project_resolver.as_ref() {
-                Some(resolver) => run_auto_dream_once_with_project_resolver(&ctx, resolver).await,
-                None => run_auto_dream_once(&ctx).await,
-            };
+            let memory = memory_store_for_context(&ctx);
+            let result = run_auto_dream_once_for_scope(
+                &ctx,
+                &memory,
+                &ledger,
+                MemoryScope::Global,
+                None,
+                true,
+                project_resolver.as_ref(),
+            )
+            .await;
             if let Err(error) = result {
                 tracing::warn!(
                     target: DREAM_TRACING_TARGET,
@@ -4469,7 +4496,8 @@ mod tests {
         };
         let host = CancellationToken::new();
         let admission = MemoryMaintenanceAdmission::for_host(&host);
-        spawn_auto_dream_task_inner(ctx, None, admission.clone());
+        let ledger = ledger_store_for_context(&ctx);
+        spawn_auto_dream_task_inner(ctx, None, admission.clone(), ledger);
 
         tokio::time::timeout(Duration::from_secs(10), async {
             paused.reached.wait().await;

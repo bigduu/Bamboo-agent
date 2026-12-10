@@ -125,6 +125,8 @@ impl Fixture {
             include_archived: false,
             sprint_filter,
             overdue_as_of: None,
+            order: None,
+            priority: None,
             limit: 100,
             cursor: None,
             fixed_commit: None,

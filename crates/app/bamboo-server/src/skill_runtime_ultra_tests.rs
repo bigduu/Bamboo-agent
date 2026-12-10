@@ -97,11 +97,10 @@ async fn reserve_root(
         request["thinking_mode"] = "ultra".into();
     }
     let (status, body) = http(state, "/api/v1/chat", request).await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let root = state.storage.load_session(id).await.unwrap().unwrap();
     assert!(registered_main(&root));
-    let (status, body) = http(state, &format!("/api/v1/execute/{id}"), json!({})).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["status"], "started", "{body}");
     tokio::time::timeout(
         std::time::Duration::from_secs(30),
         provider.entered.notified(),
@@ -123,6 +122,66 @@ async fn reserve_root(
     assert!(current.execution_id.is_some() && current.current_input_id.is_some());
     drop(current);
     executor
+}
+
+#[actix_web::test]
+async fn native_skill_tools_explain_missing_current_user() {
+    let _proof = HTTP_PROOF.lock().await;
+    let home = tempfile::tempdir().unwrap();
+    write_skill(home.path(), "native-proof", true);
+    let provider = ultra_provider(home.path());
+    let state = state(home.path(), provider.clone()).await;
+    let id = "native-skills-missing-user";
+    seed(&state, id).await;
+    let executor = reserve_root(&state, &provider, id).await;
+    let execution_id = executor
+        .run
+        .current
+        .read()
+        .unwrap()
+        .execution_id
+        .clone()
+        .unwrap();
+    let host = NativeHost {
+        run: executor.run.clone(),
+    };
+    host.observe_current_inputs(id, &execution_id, None)
+        .unwrap();
+
+    let mut results = Vec::new();
+    for (name, args) in [
+        ("skills_list", json!({})),
+        ("skills_read", json!({"package":"native-proof"})),
+    ] {
+        let call = ToolCall {
+            id: format!("missing-user-{name}"),
+            tool_type: "function".into(),
+            function: FunctionCall {
+                name: name.into(),
+                arguments: args.to_string(),
+            },
+        };
+        let result = executor
+            .execute_with_context(
+                &call,
+                ToolExecutionContext {
+                    session_id: Some(id),
+                    ..ToolExecutionContext::none(&call.id)
+                },
+            )
+            .await;
+        results.push((name, result));
+    }
+    let (status, body) = http(&state, &format!("/api/v1/sessions/{id}/stop"), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(matches!(done(&state, id).await, AgentStatus::Cancelled));
+    for (name, result) in results {
+        let error = result.expect_err("Skill tools require an active User input");
+        assert!(
+            error.to_string().contains("Wait for a new User request"),
+            "{name}: {error}"
+        );
+    }
 }
 
 #[actix_web::test]
@@ -207,7 +266,7 @@ async fn native_http_ultra_executes_the_selected_skill() {
     state.storage.save_session(&root).await.unwrap();
     let (status, receipt) = http(
         &state,
-        "/api/v1/chat",
+        "/__test/chat/admit",
         json!({
             "session_id":id,"message":"Use the selected Skill","workspace_path":home.path(),
             "workflow_selection":selection(&state,"native-proof").await,
@@ -233,7 +292,12 @@ async fn native_http_ultra_executes_the_selected_skill() {
     );
     assert!(provider.trace.lock().unwrap().requests.is_empty());
 
-    let (status, body) = http(&state, &format!("/api/v1/execute/{id}"), json!({})).await;
+    let (status, body) = http(
+        &state,
+        "/api/v1/chat",
+        json!({"action":"resume","session_id":id}),
+    )
+    .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert!(matches!(done(&state, id).await, AgentStatus::Completed));
     let trace = provider.trace.lock().unwrap();

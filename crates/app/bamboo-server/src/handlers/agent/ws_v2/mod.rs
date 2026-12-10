@@ -869,6 +869,16 @@ async fn subscribe_with_actor_resume(
             }
             forwarders::spawn_side_chat_forwarder(state, source_id, out_tx, encoding, ch.to_owned())
         }
+        Channel::Agent(sid) if state.local_chats.contains(&sid).await => {
+            forwarders::spawn_local_chat_forwarder(
+                state.clone(),
+                sid,
+                out_tx,
+                encoding,
+                ch.to_owned(),
+                actor_host_owner,
+            )
+        }
         Channel::Agent(sid) => {
             // The session must exist; otherwise ignore (parity with the v1
             // events handler's 404, but here we just skip the subscribe).

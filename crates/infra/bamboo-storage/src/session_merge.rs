@@ -561,6 +561,12 @@ pub(crate) fn adopt_root_publication(
     // session-version compatibility checks below/upstream.
     let mut adopted = committed;
     adopted.resolved_token_budget = session.resolved_token_budget.clone();
+    // Keep the round's orientation only while the committed Project still owns it.
+    adopted.project_dream_context = if adopted.project_id_meta() == session.project_id_meta() {
+        session.project_dream_context.take()
+    } else {
+        None
+    };
     adopted.observed_runtime_session_version = session.observed_runtime_session_version;
     adopted.force_manual_compression = session.force_manual_compression.clone();
     // Carry the exact answer of this live execution through the transcript
@@ -3427,6 +3433,29 @@ impl LockedSessionStore {
 /// not define a separate adapter layer for the same behavior.
 #[async_trait::async_trait]
 impl RuntimeSessionPersistence for LockedSessionStore {
+    fn records_model_call_usage(&self) -> bool {
+        self.child_actor_writer.is_some() && self.storage.supports_child_model_call_usage()
+    }
+
+    async fn commit_model_call_usage(
+        &self,
+        session_id: &str,
+        session_birth: chrono::DateTime<chrono::Utc>,
+        call: bamboo_domain::ProviderModelCallUsage,
+    ) -> std::io::Result<()> {
+        let Some((owner, _, _)) = self.child_actor_writer.as_ref().filter(|(owner, _, _)| {
+            owner.fence.actor_id == session_id && owner.created_at == session_birth
+        }) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Child model call usage requires the bound session lifetime",
+            ));
+        };
+        self.storage
+            .commit_child_model_call_usage(owner, call)
+            .await
+    }
+
     async fn claim_scoped_loop_controls(
         &self,
         session: &Session,
@@ -4753,6 +4782,27 @@ mod tests {
         callback(&committed);
         let error = adopt_root_publication(&mut runner, &duplicate).unwrap_err();
         assert!(!may_publish_runtime_result(&Err(error)));
+    }
+
+    #[test]
+    fn root_publication_keeps_project_dream_only_in_the_same_project() {
+        let mut runner = Session::new("dream-root", "synthetic-model");
+        runner.set_project_id_meta("project-a");
+        let committed = runner.clone();
+        runner.project_dream_context = Some("Project A orientation".into());
+
+        let slot = std::sync::Mutex::new((true, Some(committed.clone())));
+        adopt_root_publication(&mut runner, &slot).unwrap();
+        assert_eq!(
+            runner.project_dream_context.as_deref(),
+            Some("Project A orientation")
+        );
+
+        let mut reassigned = committed;
+        reassigned.set_project_id_meta("project-b");
+        let slot = std::sync::Mutex::new((true, Some(reassigned)));
+        adopt_root_publication(&mut runner, &slot).unwrap();
+        assert!(runner.project_dream_context.is_none());
     }
 
     #[test]
