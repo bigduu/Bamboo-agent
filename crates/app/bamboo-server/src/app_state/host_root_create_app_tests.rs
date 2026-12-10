@@ -1038,10 +1038,10 @@ async fn project_manager_creates_one_independent_root_and_input_across_restart()
         .is_none());
     drop(fence);
     let (after_busy, _, _) = Fixture::open(f.home.path()).await;
-    let one = accepted(create(after_busy, manager_ref.clone(), args.message.clone()).await);
+    let one = accepted(create(after_busy.clone(), manager_ref.clone(), args.message.clone()).await);
     let id = one["target_session_id"].as_str().unwrap();
     assert_eq!(id, reserved);
-    let root = f.creator.store.load_session(id).await.unwrap().unwrap();
+    let root = after_busy.store.load_session(id).await.unwrap().unwrap();
     assert_eq!(root.root_session_id, id);
     assert_eq!(
         root.project_id_meta().as_deref(),
@@ -1055,7 +1055,7 @@ async fn project_manager_creates_one_independent_root_and_input_across_restart()
     assert!(root.supervisor_management.is_none());
     assert!(
         !create(
-            f.creator.clone(),
+            after_busy.clone(),
             manager_ref.clone(),
             "changed message".into()
         )
