@@ -943,6 +943,110 @@ async fn supervisor_can_discover_projects_beyond_the_first_page() {
     state.shutdown().await;
 }
 
+#[actix_web::test]
+async fn project_manager_creates_a_worker_without_a_ticket_or_worktree() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let (requests, mut received) = mpsc::unbounded_channel();
+    let state = web::Data::new(
+        Box::pin(host(
+            &root,
+            Arc::new(LocalProvider {
+                requests,
+                calls: AtomicUsize::new(0),
+                max_requests: 2,
+            }),
+        ))
+        .await,
+    );
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .configure(bamboo_server::configure_routes),
+    )
+    .await;
+    let workspace = root.join("plain-project");
+    std::fs::create_dir(&workspace).unwrap();
+    let project = state
+        .project_store
+        .create_with_project_path(
+            "Direct delegation",
+            None,
+            workspace.to_string_lossy(),
+            Vec::new(),
+        )
+        .unwrap();
+    let opened = owner_post!(
+        app,
+        &format!("/api/v1/projects/{}/manager", project.id),
+        &json!({}),
+        StatusCode::OK
+    );
+    let manager = state
+        .storage
+        .load_session(opened["session_id"].as_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let tool = "project_manager_work";
+    let action = json!({
+        "action": "create_session",
+        "operation_id": uuid::Uuid::new_v4(),
+        "title": "Independent inspection",
+        "message": "Inspect this project for the release-note checklist.",
+    });
+    let mut foreign = action.clone();
+    foreign["project_id"] = json!("foreign-project");
+    project_tool(&state, &manager, tool, foreign, false).await;
+    let before = project_tool(&state, &manager, tool, json!({"action":"list"}), true).await;
+    assert_eq!(before["board"]["data"]["counts"]["total"], 0);
+    let first = project_tool(&state, &manager, tool, action.clone(), true).await;
+    assert_eq!(first["action"], "create_session");
+    let next = project_tool(&state, &manager, tool, action, true).await;
+    assert_eq!(first["target_session_id"], next["target_session_id"]);
+    assert_eq!(first["receipt_id"], next["receipt_id"]);
+    let id = first["target_session_id"].as_str().unwrap();
+    let worker = state.storage.load_session(id).await.unwrap().unwrap();
+    assert_eq!(
+        worker.project_id_meta().as_deref(),
+        Some(project.id.as_str())
+    );
+    assert_eq!(worker.root_session_id, id);
+    assert!(worker.parent_session_id.is_none());
+    assert!(worker.supervisor_management.is_none());
+    let model = tokio::time::timeout(WAIT, received.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(model.messages.iter().any(|message| message
+        .content
+        .contains("Inspect this project for the release-note checklist.")));
+    model
+        .reply
+        .send(LLMChunk::Token("Checked.".into()))
+        .unwrap();
+    let sessions = project_tool(
+        &state,
+        &manager,
+        tool,
+        json!({"action":"list_sessions"}),
+        true,
+    )
+    .await;
+    assert_eq!(
+        sessions["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["session_id"] == id)
+            .count(),
+        1
+    );
+    let after = project_tool(&state, &manager, tool, json!({"action":"list"}), true).await;
+    assert_eq!(after["board"]["data"]["counts"]["total"], 0);
+    state.shutdown().await;
+}
+
 struct CompatibleHistoryProvider(LocalProvider);
 
 #[async_trait::async_trait]
@@ -1114,6 +1218,14 @@ async fn project_manager_reads_old_project_sessions_with_an_empty_work_board() {
         .messages
         .iter()
         .any(|message| message.content.contains(PREVIOUS_MANAGER_PROMPT)));
+    assert!(
+        first
+            .messages
+            .iter()
+            .any(|message| message.content.contains("action=create_session")
+                && message.content.contains("without creating a Ticket")),
+        "existing Managers must get current guidance without overwriting the saved prompt"
+    );
     let schema = first
         .tools
         .iter()

@@ -142,6 +142,103 @@ impl SessionStoreV2 {
         })
     }
 
+    /// Reuse the finite creator's physical locks without installing any generic
+    /// Host capabilities for this Manager. Final authority is its live Project.
+    async fn lock_project_manager_creation(
+        &self,
+        proof: &dyn bamboo_domain::ProjectManagerRootProof,
+        caller: &SessionCallerReference,
+        operation_id: Uuid,
+        candidate: &Session,
+        first_input: bool,
+    ) -> io::Result<super::host_session_scope::HostScopedSessionGuards> {
+        let (_, reserved_id) =
+            host_session_create_identity(caller, operation_id).map_err(denied)?;
+        if candidate.id != reserved_id || candidate.id == caller.session_id {
+            return Err(denied("project_manager_root_reservation_changed"));
+        }
+        let project = super::supervisor_management::new_root_candidate_project(candidate, false)?
+            .ok_or_else(|| denied("Project Manager Root requires a Project"))?;
+        let absence = self
+            .host_scope_registry
+            .retain_never_installed(&caller.session_id)
+            .await?;
+        let manager = self
+            .peer_delivery_session(&caller.session_id, &caller.root_session_id)
+            .await?;
+        let mut observations = vec![HostScopeSessionObservation::capture(&manager, vec![])
+            .map_err(|error| denied(error.to_string()))?];
+        if first_input {
+            observations.push(
+                HostScopeSessionObservation::capture(candidate, vec![])
+                    .map_err(|error| denied(error.to_string()))?,
+            );
+        }
+        let mut guards = self
+            .lock_host_scope_observations(
+                &observations,
+                None,
+                if first_input {
+                    &[]
+                } else {
+                    std::slice::from_ref(&reserved_id)
+                },
+            )
+            .await?;
+        let manager = self
+            .peer_delivery_session(&caller.session_id, &caller.root_session_id)
+            .await?;
+        if !caller.matches_session(&manager)
+            || manager.kind != bamboo_domain::SessionKind::Root
+            || !manager.authority_identity.is_ordinary()
+            || manager.project_id_meta().as_deref() != Some(project.as_str())
+        {
+            return Err(denied("project_manager_root_caller_changed"));
+        }
+        guards.project_proof = Some(proof.retain(&manager, candidate)?);
+        guards.uninstalled_scope = Some(absence);
+        Ok(guards)
+    }
+
+    pub(crate) async fn lock_project_manager_root_first_input(
+        &self,
+        proof: &dyn bamboo_domain::ProjectManagerRootProof,
+        caller: &SessionCallerReference,
+        operation_id: Uuid,
+        candidate: &Session,
+        envelope: &bamboo_domain::SessionMessageEnvelope,
+    ) -> io::Result<HostCreatedRootDeliveryGuards> {
+        root_first_input_request(caller, operation_id, candidate, envelope, false)?;
+        let authority = self
+            .lock_project_manager_creation(proof, caller, operation_id, candidate, true)
+            .await?;
+        self.check_first_input_reserved_root(candidate).await?;
+        Ok(HostCreatedRootDeliveryGuards {
+            inbox_dir: self
+                .abs_path_from_rel(&Self::root_rel_path(&candidate.id))
+                .join("inbox"),
+            caller: caller.clone(),
+            target_id: candidate.id.clone(),
+            target_created_at: candidate.created_at,
+            _authority: authority,
+        })
+    }
+
+    pub async fn create_project_manager_root(
+        &self,
+        proof: &dyn bamboo_domain::ProjectManagerRootProof,
+        caller: &SessionCallerReference,
+        operation_id: Uuid,
+        candidate: &Session,
+        replayed: bool,
+    ) -> io::Result<()> {
+        let guards = self
+            .lock_project_manager_creation(proof, caller, operation_id, candidate, false)
+            .await?;
+        self.publish_reserved_ordinary_root(candidate, replayed, guards)
+            .await
+    }
+
     /// Trusted Host-only final writer. `expected_revision` is required for a new
     /// operation. Only the existing durable, claimed creation reservation may
     /// omit it on an exact retry; the current exact permit is still mandatory.
@@ -184,20 +281,29 @@ impl SessionStoreV2 {
             ));
         }
         let observations = [binding.caller.clone()];
-        let guards = Arc::new(
-            self.lock_host_scope_observations(
+        let guards = self
+            .lock_host_scope_observations(
                 &observations,
                 Some(scope),
                 std::slice::from_ref(&reserved_id),
             )
-            .await?,
-        );
+            .await?;
         let current = self
             .peer_delivery_session(&caller.session_id, &caller.root_session_id)
             .await?;
         if !caller.matches_session(&current) {
             return Err(denied("host_session_operation_caller_changed"));
         }
+        self.publish_reserved_ordinary_root(candidate, expected_revision.is_none(), guards)
+            .await
+    }
+
+    async fn publish_reserved_ordinary_root(
+        &self,
+        candidate: &Session,
+        replayed: bool,
+        guards: super::host_session_scope::HostScopedSessionGuards,
+    ) -> io::Result<()> {
         match self.load_root_authority_unchecked(&candidate.id).await? {
             Some(target)
                 if super::supervisor_management::reserved_root_matches(&target, candidate) =>
@@ -207,7 +313,7 @@ impl SessionStoreV2 {
             Some(_) => Err(denied(
                 "host_session_create_target_lifetime_or_context_changed",
             )),
-            None if expected_revision.is_none() => Err(io::Error::new(
+            None if replayed => Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "host_session_create_pending_root_absent_requires_recovery",
             )),
@@ -215,7 +321,7 @@ impl SessionStoreV2 {
                 // Reuse the canonical ordinary Root writer. It also fences
                 // partial main/runtime/Actor context and retains these complete
                 // physical guards through any owned filesystem job.
-                let writer = DefaultWriterGuards::host_creation(guards);
+                let writer = DefaultWriterGuards::host_creation(Arc::new(guards));
                 self.save_session_after_lock(candidate, Instant::now(), &writer, None)
                     .await
             }
