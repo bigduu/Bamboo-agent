@@ -286,6 +286,94 @@ mod startup_access_password {
         }
     }
 
+    #[tokio::test]
+    async fn named_model_discovery_retries_a_recovered_network_failure() {
+        let _startup = SERVER_STARTUP.lock().await;
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = temp.path();
+        let data = fixture.join("data");
+        fs::create_dir_all(&data).unwrap();
+        let upstream = MockServer::start().await;
+        let recovered = Arc::new(AtomicBool::new(false));
+        let upstream_recovered = Arc::clone(&recovered);
+        Mock::given(method("GET"))
+            .and(path("/models"))
+            .respond_with(move |_: &Request| {
+                if upstream_recovered.load(Ordering::Relaxed) {
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"data":[{"id":"recovered-model"}]}))
+                } else {
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"data":[]}))
+                        .set_delay(Duration::from_secs(3))
+                }
+            })
+            .mount(&upstream)
+            .await;
+        fs::write(
+            data.join("config.json"),
+            serde_json::to_vec(&json!({
+                "headless_auth":true,
+                "features":{"provider_model_ref":true},
+                "default_provider_instance":"retry-catalog",
+                "defaults":{"chat":{"provider":"retry-catalog","model":"chat"}},
+                "provider_instances":{
+                    "retry-catalog":{
+                        "provider_type":"openai","enabled":true,
+                        "api_key":"fixture-key-not-a-real-credential",
+                        "base_url":upstream.uri(),"model":"chat","runtime_models":["chat"]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let (command, base) = command_with_bind(fixture, "127.0.0.1");
+        let mut host = ready(command, &client, &base, fixture).await;
+        let url = format!("{base}/api/v1/bamboo/provider-catalog/fetch-models");
+        let fetch = |body: Value| {
+            let request = client.post(&url).json(&body);
+            async move {
+                let response = request.send().await.unwrap();
+                (response.status(), response.json::<Value>().await.unwrap())
+            }
+        };
+        let named = || json!({"provider":"retry-catalog"});
+        let first = fetch(named()).await;
+        recovered.store(true, Ordering::Relaxed);
+        let bulk = fetch(json!({})).await;
+        let before_retry = upstream.received_requests().await.unwrap().len();
+        let retry = fetch(named()).await;
+        let cached = fetch(named()).await;
+        let after_retry = upstream.received_requests().await.unwrap().len();
+        host.kill().await.unwrap();
+
+        assert_eq!(first.0, StatusCode::BAD_REQUEST, "{first:?}");
+        assert_eq!(first.1["error"]["code"], "model_discovery_network");
+        assert_eq!(bulk.0, StatusCode::OK, "{bulk:?}");
+        assert_eq!(
+            bulk.1["fetched"][0]["error_code"],
+            "model_discovery_network"
+        );
+        assert_eq!(
+            (retry.0, before_retry, after_retry),
+            (StatusCode::OK, 1, 2),
+            "{retry:?}"
+        );
+        assert_eq!(retry.1["fetched"][0]["provider"], "retry-catalog");
+        assert_eq!(
+            retry.1["fetched"][0]["models"][0]["reference"]["model"],
+            "recovered-model"
+        );
+        assert_eq!(cached, retry);
+    }
+
     async fn verify(client: &Client, base: &str, password: &str) -> Response {
         client
             .post(format!("{base}/api/v1/bamboo/access/verify"))

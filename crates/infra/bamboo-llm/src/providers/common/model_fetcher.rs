@@ -12,6 +12,10 @@ use crate::provider::{LLMError, ModelDiscoveryError, ProviderModelInfo, Result};
 
 const MAX_MODEL_CATALOG_BYTES: usize = 4 * 1024 * 1024;
 
+tokio::task_local! {
+    pub(crate) static RETRY_CACHED_NETWORK_FAILURE: ();
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum ModelListFormat {
     Compatible,
@@ -54,10 +58,16 @@ impl ModelInfoCache {
         let requested_at = Instant::now();
         let mut cached = self.0.lock().await;
         if let Some(entry) = cached.as_ref() {
-            // Share an invalid response with callers already waiting on this
-            // fetch. A later lookup must be able to observe a repaired catalog.
-            let reuse = !matches!(&entry.result, Err(ModelDiscoveryError::InvalidResponse))
-                || requested_at <= entry.completed_at;
+            // Callers already waiting on this fetch share its result. Later
+            // named discovery can retry a cached network failure.
+            let retry_failure = match &entry.result {
+                Err(ModelDiscoveryError::InvalidResponse) => true,
+                Err(ModelDiscoveryError::Network) => {
+                    RETRY_CACHED_NETWORK_FAILURE.try_with(|_| ()).is_ok()
+                }
+                _ => false,
+            };
+            let reuse = !retry_failure || requested_at <= entry.completed_at;
             if reuse && entry.route == route && entry.expires_at > Instant::now() {
                 return entry.result.clone().map_err(Into::into);
             }
@@ -329,6 +339,72 @@ mod tests {
             vec![ProviderModelInfo::from_id("recovered")]
         );
         assert_eq!(requests.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn named_model_discovery_coalesces_network_retries_and_reuses_success() {
+        let server = MockServer::start().await;
+        let requests = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&requests);
+        Mock::given(method("GET"))
+            .and(path("/models"))
+            .respond_with(move |_: &Request| {
+                if calls.fetch_add(1, Ordering::Relaxed) < 2 {
+                    ResponseTemplate::new(504).set_delay(Duration::from_millis(20))
+                } else {
+                    ResponseTemplate::new(200).set_body_json(json!({"data":[{"id":"recovered"}]}))
+                }
+            })
+            .expect(3)
+            .mount(&server)
+            .await;
+        let url = format!("{}/models", server.uri());
+        let client = Client::builder().no_proxy().build().unwrap();
+        let cache = ModelInfoCache::default();
+        let fetch = || {
+            cache.get(
+                &client,
+                &url,
+                HeaderMap::new(),
+                "fixture",
+                ModelListFormat::Compatible,
+            )
+        };
+        let assert_network_failure = |result| {
+            assert!(matches!(
+                result,
+                Err(LLMError::ModelDiscovery(ModelDiscoveryError::Network))
+            ));
+        };
+        assert_network_failure(fetch().await);
+        assert_network_failure(fetch().await);
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+
+        let (first, second) = RETRY_CACHED_NETWORK_FAILURE
+            .scope((), async { tokio::join!(fetch(), fetch()) })
+            .await;
+        assert_network_failure(first);
+        assert_network_failure(second);
+        assert_eq!(requests.load(Ordering::Relaxed), 2);
+        assert_network_failure(fetch().await);
+        assert_eq!(requests.load(Ordering::Relaxed), 2);
+
+        let expected = vec![ProviderModelInfo::from_id("recovered")];
+        assert_eq!(
+            RETRY_CACHED_NETWORK_FAILURE
+                .scope((), fetch())
+                .await
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            RETRY_CACHED_NETWORK_FAILURE
+                .scope((), fetch())
+                .await
+                .unwrap(),
+            expected
+        );
+        assert_eq!(requests.load(Ordering::Relaxed), 3);
     }
 
     #[tokio::test]
