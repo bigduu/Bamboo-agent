@@ -1018,8 +1018,7 @@ async fn project_manager_creates_one_independent_root_and_input_across_restart()
         .read(true)
         .write(true)
         .open(
-            f.creator
-                .projects
+            bamboo_projects::ProjectPaths::new(f.home.path())
                 .project_home(f.project_id())
                 .join(".project-manager-admission.lock"),
         )
