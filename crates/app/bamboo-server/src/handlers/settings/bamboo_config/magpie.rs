@@ -912,13 +912,11 @@ mod tests {
             Some(id.as_str())
         );
         assert!(config.features.provider_model_ref);
-        assert!(
-            ownership(&config.provider_instances[&id])
-                .unwrap()
-                .unwrap()
-                .chat
-                .is_none()
-        );
+        assert!(ownership(&config.provider_instances[&id])
+            .unwrap()
+            .unwrap()
+            .chat
+            .is_none());
     }
 
     #[actix_web::test]
