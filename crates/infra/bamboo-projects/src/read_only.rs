@@ -19,7 +19,39 @@ use self::windows as platform;
 #[cfg(any(unix, windows))]
 use platform::{check_at, check_root, open_at, root_at};
 
+/// Existing Project snapshot and shared writer fence. Keep this only across the
+/// final canonical admission, never while resolving paths or starting a run.
+#[cfg(any(unix, windows))]
+pub struct RetainedProjectManifest {
+    pub manifest: ProjectManifest,
+    _lock: FileLock,
+}
+
+#[cfg(not(any(unix, windows)))]
+pub struct RetainedProjectManifest {
+    pub manifest: ProjectManifest,
+}
+
 impl ProjectStore {
+    pub fn retain_read_only(
+        &self,
+        project_id: &ProjectId,
+    ) -> ProjectStoreResult<RetainedProjectManifest> {
+        #[cfg(any(unix, windows))]
+        {
+            retain(self, project_id, || {})
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = project_id;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "retained Project authority is unavailable",
+            )
+            .into())
+        }
+    }
+
     /// Read a current primary under the existing writer's shared lock, without
     /// creating files, consulting the index/backup, or normalizing revisions.
     /// Busy, missing, legacy and inconsistent stores require their normal owner.
@@ -73,6 +105,15 @@ fn read(
     id: &ProjectId,
     after_read: impl FnOnce(),
 ) -> ProjectStoreResult<ProjectManifest> {
+    retain(store, id, after_read).map(|snapshot| snapshot.manifest)
+}
+
+#[cfg(any(unix, windows))]
+fn retain(
+    store: &ProjectStore,
+    id: &ProjectId,
+    after_read: impl FnOnce(),
+) -> ProjectStoreResult<RetainedProjectManifest> {
     let root = root_at(store.paths.data_dir())?;
     check_root(&root, store.paths.data_dir())?;
     let projects = open_at(&root, "projects", true)?;
@@ -107,7 +148,10 @@ fn read(
     check_at(&home, ".project.lock", &lock.0, false)?;
     check_at(&home, "project.json", &primary, false)?;
     check_at(&state, "manifest-revision", &floor, false)?;
-    Ok(decoded.manifest)
+    Ok(RetainedProjectManifest {
+        manifest: decoded.manifest,
+        _lock: lock,
+    })
 }
 
 #[cfg(unix)]

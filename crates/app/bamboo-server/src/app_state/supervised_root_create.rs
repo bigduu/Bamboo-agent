@@ -727,7 +727,7 @@ impl SupervisedRootCreator {
         };
         let config = self.config.read().await;
         let model = model.or_else(|| match authority {
-            CreationAuthority::Supervisor { .. } => {
+            CreationAuthority::Supervisor { .. } | CreationAuthority::ProjectManager { .. } => {
                 config.defaults.as_ref().map(|defaults| &defaults.chat)
             }
             CreationAuthority::Host { .. } => None,
@@ -779,9 +779,14 @@ impl SupervisedRootCreator {
         // management links (which this route deliberately does not mint) and
         // durable across restarts. Metadata is an observation label, never a
         // grant.
+        let origin = if matches!(authority, CreationAuthority::ProjectManager { .. }) {
+            "project_manager_created"
+        } else {
+            "supervisor_created"
+        };
         candidate
             .metadata
-            .insert("session.origin.v1".into(), "supervisor_created".into());
+            .insert("session.origin.v1".into(), origin.into());
         Ok(candidate)
     }
 

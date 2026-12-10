@@ -28,6 +28,7 @@ const PROJECT_MANIFEST_REVISION_FILE: &str = "manifest-revision";
 const PROJECT_INDEX_FILE: &str = "index.json";
 
 mod read_only;
+pub use read_only::RetainedProjectManifest;
 
 #[derive(Debug, Error)]
 pub enum ProjectStoreError {
