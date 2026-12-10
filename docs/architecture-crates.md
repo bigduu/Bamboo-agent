@@ -165,7 +165,9 @@ and complete payload must be reused after an uncertain result. Existing
 Ticket dispatch (`start`) and Session discovery/history remain separate.
 
 SessionStore checks the caller and reserved Root under its canonical locks.
-The Host supplies a read-only Project manifest lease at each final write;
-Storage retains that lease through the physical job without depending on the
-Projects crate or minting a generic Host grant. The lease is not held while
+The Host reads the canonical manifest under a separate Project admission fence.
+Storage retains that fence through the physical job without depending on the
+Projects crate or minting a generic Host grant. Project readers can keep using
+their existing lock; competing manifest writers fail with a retryable result
+instead of blocking on an async Session commit. The fence is not held while
 resolving paths, refreshing prompts, or activating the worker.

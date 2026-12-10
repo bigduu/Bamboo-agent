@@ -19,37 +19,28 @@ use self::windows as platform;
 #[cfg(any(unix, windows))]
 use platform::{check_at, check_root, open_at, root_at};
 
-/// Existing Project snapshot and shared writer fence. Keep this only across the
-/// final canonical admission, never while resolving paths or starting a run.
-#[cfg(any(unix, windows))]
-pub struct RetainedProjectManifest {
+/// The canonical manifest at admission and a fence against competing Project
+/// writes. This does not retain .project.lock, which synchronous reads may
+/// acquire on the same async worker.
+pub struct ProjectManagerAdmissionLease {
     pub manifest: ProjectManifest,
-    _lock: FileLock,
-}
-
-#[cfg(not(any(unix, windows)))]
-pub struct RetainedProjectManifest {
-    pub manifest: ProjectManifest,
+    _fence: crate::FileLock,
 }
 
 impl ProjectStore {
-    pub fn retain_read_only(
+    pub fn retain_for_manager_admission(
         &self,
         project_id: &ProjectId,
-    ) -> ProjectStoreResult<RetainedProjectManifest> {
-        #[cfg(any(unix, windows))]
-        {
-            retain(self, project_id, || {})
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = project_id;
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "retained Project authority is unavailable",
-            )
-            .into())
-        }
+    ) -> ProjectStoreResult<ProjectManagerAdmissionLease> {
+        let home = self.validate_project_home(project_id)?;
+        let fence = crate::lock_manager_admission(&home, true)?;
+        // Nonblocking shared read of the primary under the ordinary writer
+        // lock. It releases that lock before the fence can cross an await.
+        let manifest = self.get_read_only(project_id)?;
+        Ok(ProjectManagerAdmissionLease {
+            manifest,
+            _fence: fence,
+        })
     }
 
     /// Read a current primary under the existing writer's shared lock, without
@@ -105,15 +96,6 @@ fn read(
     id: &ProjectId,
     after_read: impl FnOnce(),
 ) -> ProjectStoreResult<ProjectManifest> {
-    retain(store, id, after_read).map(|snapshot| snapshot.manifest)
-}
-
-#[cfg(any(unix, windows))]
-fn retain(
-    store: &ProjectStore,
-    id: &ProjectId,
-    after_read: impl FnOnce(),
-) -> ProjectStoreResult<RetainedProjectManifest> {
     let root = root_at(store.paths.data_dir())?;
     check_root(&root, store.paths.data_dir())?;
     let projects = open_at(&root, "projects", true)?;
@@ -148,10 +130,7 @@ fn retain(
     check_at(&home, ".project.lock", &lock.0, false)?;
     check_at(&home, "project.json", &primary, false)?;
     check_at(&state, "manifest-revision", &floor, false)?;
-    Ok(RetainedProjectManifest {
-        manifest: decoded.manifest,
-        _lock: lock,
-    })
+    Ok(decoded.manifest)
 }
 
 #[cfg(unix)]

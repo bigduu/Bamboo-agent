@@ -779,8 +779,15 @@ impl bamboo_domain::ProjectManagerRootProof for ProjectManagerRootProof<'_> {
         };
         let lease = self
             .projects
-            .retain_read_only(self.project_id)
-            .map_err(|_| deny())?;
+            .retain_for_manager_admission(self.project_id)
+            .map_err(|error| match error {
+                bamboo_projects::ProjectStoreError::Io(cause)
+                    if cause.kind() == io::ErrorKind::WouldBlock =>
+                {
+                    cause
+                }
+                _ => deny(),
+            })?;
         let project = &lease.manifest;
         if project.status != bamboo_domain::ProjectStatus::Active
             || !super::super::ticket_application::project_manager::manager_matches(project, manager)
