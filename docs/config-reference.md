@@ -410,6 +410,49 @@ Provider settings other than the integration-owned instance and, when claimed,
 the explicit chat binding are left alone. A model change in Magpie's existing
 npm package does not yet call these endpoints automatically.
 
+#### Confirm a Magpie selection in Bamboo (v1)
+
+The Magpie Agent plugin writes a selection to `~/.config/magpie-bamboo/selection.json`
+as specified by its descriptor. Bamboo reads this fixed file but never edits it
+or changes provider settings when it changes. A selected Host exposes
+`magpie.handoff.v1` in bootstrap. This advertises the protocol, not permission.
+Only authorized direct local settings requests are accepted. On a compatible
+Lotus build, the main window offers a review when a new selection arrives.
+Dismissing the notice or canceling review does not apply anything.
+
+- `GET /api/v1/bamboo/settings/magpie/handoff` is read-only and not cacheable.
+  It reports availability, the Host incarnation, the current provider revision,
+  and an existing integration-owned chat binding, if any. A valid selection
+  adds its exact model, loopback gateway origin, native protocol list, optional
+  reported output cap, and selection digest. `reviewed` reports whether that
+  exact selection was already applied, so the notice does not return on reload.
+  An invalid file instead includes
+  a redacted `handoff_error` while still allowing release of an active binding.
+  It returns no credentials.
+- `POST /api/v1/bamboo/settings/magpie/handoff/apply` takes `handoff_digest`,
+  `host_incarnation`, `expected_revision`, `protocol` (`chat`, `responses`,
+  `anthropic`, or `gemini`), `allow_translation`, and `use_for_chat`.
+  Only set `allow_translation` after the operator confirms a route Magpie
+  did not advertise as native. Anthropic Messages uses the advertised output
+  cap or a positive explicit `max_output_tokens` no greater than that cap.
+  Other protocols do not accept a cap override through this transaction.
+  An explicit chat binding can be the first model on a fresh Host; Bamboo
+  will not silently migrate or replace an existing legacy default.
+  If the gateway is protected, supply its optional `gateway_key` directly
+  to Bamboo, not Magpie's handoff file. The documented local attribution key
+  `magpie-bamboo` is used on first setup if no key was supplied.
+- `POST /api/v1/bamboo/settings/magpie/handoff/disconnect` takes the
+  `host_incarnation`, `expected_revision`, and exact `provider_instance_id`.
+  It releases only the integration-owned chat binding, not saved references
+  or credentials. Switching Magpie Off removes its handoff independently;
+  it does not initiate a Bamboo settings mutation.
+
+The apply handler probes the loopback gateway's `/api/hello` without redirects,
+proxies, or credentials; this is a service identification check, not an
+inference or credential acceptance test. A changed selection, changed Host, or
+stale provider revision requires rereading and explicit confirmation; do not
+retry with a new snapshot silently.
+
 #### Authenticated Host-bound automation (v1)
 
 This is a distinct opt-in client contract. Do not upgrade a manual request or
