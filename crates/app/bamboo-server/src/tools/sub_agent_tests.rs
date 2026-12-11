@@ -3248,12 +3248,13 @@ async fn spawn_depth_zero_rejects_legacy_compact_and_direct_creation_before_effe
         )
         .await
         .unwrap_err();
-        if index == 0 {
-            assert!(error.to_string().contains("depth limit (0)"), "{error}");
-        } else {
-            assert!(matches!(error, ToolError::InvalidArguments(ref message)
-                if message == "Invalid SubAgent request or inspection cursor; start a new inspection"));
-        }
+        // Both the legacy and the compact create must report the depth cap
+        // itself: it is a bounded, executable diagnostic, so the compact
+        // facade forwards it instead of the generic chat guidance (#3884).
+        assert!(
+            error.to_string().contains("depth limit (0)"),
+            "index={index}: {error}"
+        );
     }
     let error = child_session::create_child_action(
         h.adapter.as_ref(),
@@ -3316,12 +3317,12 @@ async fn spawn_depth_reload_changes_later_creation_without_rewriting_lineage() {
         )
         .await
         .unwrap_err();
-        if index == 0 {
-            assert!(error.to_string().contains("depth limit (1)"), "{error}");
-        } else {
-            assert!(matches!(error, ToolError::InvalidArguments(ref message)
-                if message == "Invalid SubAgent request or inspection cursor; start a new inspection"));
-        }
+        // Both forms must surface the depth cap: it is bounded and actionable,
+        // so the compact facade no longer replaces it with generic guidance.
+        assert!(
+            error.to_string().contains("depth limit (1)"),
+            "index={index}: {error}"
+        );
     }
     assert_eq!(
         h.adapter.session_store.list_index_entries().await.len(),

@@ -484,18 +484,23 @@ impl ToolPolicyGuard {
         self.standalone_supervisor_spawn = standalone;
     }
 
+    /// Why the delegation circuit exists: a child that keeps failing for a real
+    /// runtime reason must not be retried forever. Argument-shape rejections are
+    /// excluded from this counter, so the message never has to teach a caller
+    /// how to spell a request it already got wrong three times (#3884).
     pub(crate) fn delegation_failure_message(&self) -> Option<String> {
         let failures = *self
             .consecutive_failures
             .get(&ToolCircuitKey::Tool("SubAgent".into()))?;
-        (failures >= self.max_consecutive_failures_per_tool).then(|| format!(
-            "SubAgent delegation stopped after {failures} consecutive failures in this run \
-             (limit {}). Review the tool errors and correct the call before starting a new run. \
-             To create a child use {{\"role\":\"explorer\",\"message\":\"Complete bounded task\"}}; \
-             omit unused target and reply_to. Reply to a pending parent request only with \
-             its exact reply_to id and message, omitting target and role.",
+        (failures >= self.max_consecutive_failures_per_tool).then(|| {
+            format!(
+            "SubAgent delegation stopped after {failures} consecutive execution failures in this \
+             run (limit {}): the child lifecycle itself failed {failures} times, not just its \
+             arguments. Report the blocker to the user or continue with non-delegated work; \
+             delegation is re-armed only in a new run.",
             self.max_consecutive_failures_per_tool
-        ))
+        )
+        })
     }
 
     pub(super) fn observe_raw_observation(
@@ -651,6 +656,16 @@ impl ToolPolicyGuard {
         outcome: &super::per_call::ToolExecutionOutcome,
         admitted_execution_name: Option<&str>,
     ) {
+        // A call rejected before dispatch never exercised the tool. Charging it
+        // to the execution circuit is what let three correctable argument
+        // mistakes terminate a run (#3884). Count only dispatched outcomes here;
+        // repeated identical rejections stay bounded by the caller-facing
+        // argument guidance instead.
+        if outcome.rejected_before_dispatch {
+            self.executed_calls = self.executed_calls.saturating_add(1);
+            self.observation_progress.current = None;
+            return;
+        }
         self.observe_accounted_outcome(
             tool_call,
             &outcome.result,
@@ -736,6 +751,7 @@ mod tests {
                 needs_human: None,
                 post_tool_hook_eligible: true,
                 managed_running_violation: false,
+                rejected_before_dispatch: false,
                 tool_duration: std::time::Duration::ZERO,
             },
         )
@@ -951,6 +967,7 @@ mod tests {
                 }),
                 post_tool_hook_eligible: false,
                 managed_running_violation: false,
+                rejected_before_dispatch: false,
                 tool_duration: std::time::Duration::ZERO,
             };
         let mut guard = ToolPolicyGuard::new(4, 3);
@@ -1008,10 +1025,53 @@ mod tests {
         assert!(guard
             .delegation_failure_message()
             .unwrap()
-            .contains("3 consecutive failures"));
+            .contains("3 consecutive execution failures"));
         assert!(ToolPolicyGuard::new(2, 3)
             .delegation_failure_message()
             .is_none());
+    }
+
+    /// #3884: three argument-shape rejections that never reached the tool must
+    /// not consume the run-scoped delegation circuit or stop the run.
+    #[test]
+    fn precheck_rejections_do_not_spend_the_delegation_circuit() {
+        let mut guard = ToolPolicyGuard::default();
+        let delegation = tool_call("SubAgent", r#"{"role":"explorer","message":"task"}"#);
+        for _ in 0..5 {
+            guard.begin_round(80, 3);
+            guard.observe_execution_outcome(
+                &delegation,
+                &super::super::per_call::ToolExecutionOutcome::rejected_before_dispatch(
+                    "Invalid SubAgent arguments: role selects a new child, so it requires \
+                     intent=chat and no target"
+                        .into(),
+                ),
+                Some("SubAgent"),
+            );
+        }
+        assert!(guard.delegation_failure_message().is_none());
+        assert!(guard.check_before_execution(&delegation, 0).is_ok());
+    }
+
+    /// A dispatched failure still trips the circuit: the exclusion above is
+    /// about non-execution, not about softening real delegation faults.
+    #[test]
+    fn dispatched_delegation_failures_still_open_the_circuit() {
+        let mut guard = ToolPolicyGuard::default();
+        let delegation = tool_call("SubAgent", r#"{"message":"task"}"#);
+        for _ in 0..3 {
+            guard.begin_round(80, 3);
+            guard.observe_outcome(&delegation, &Err("child lifecycle failed".into()));
+        }
+        assert!(guard.check_before_execution(&delegation, 0).is_err());
+        let message = guard.delegation_failure_message().unwrap();
+        assert!(
+            message.contains("3 consecutive execution failures"),
+            "{message}"
+        );
+        // The message must never teach a request shape: that is what made the
+        // old guidance unactionable once a corrected call was already rejected.
+        assert!(!message.contains("role\":\"explorer"), "{message}");
     }
 
     #[test]
