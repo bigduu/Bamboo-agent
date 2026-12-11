@@ -72,6 +72,28 @@ const RECENT_NOTIFICATION_SOURCES: usize = 8;
 const NOTIFICATION_PROOF_BUDGET: Duration = Duration::from_secs(2);
 const HANDOFF_EXCERPT_BYTES: usize = 900;
 
+/// Bound a Worker-authored report to the text a handoff notice may quote.
+///
+/// Every handoff format shares this projection so a rejected summary still
+/// reaches the Supervisor as report data instead of nothing (#3891). The
+/// returned label distinguishes a complete report from a truncated excerpt.
+pub(super) fn bounded_worker_excerpt(text: &str) -> (String, &'static str) {
+    let text = text.trim();
+    let end = text.floor_char_boundary(HANDOFF_EXCERPT_BYTES.min(text.len()));
+    let excerpt: String = text[..end]
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let coverage = if end < text.len() { "excerpt" } else { "text" };
+    (excerpt.trim().to_owned(), coverage)
+}
+
 /// Preserve the exact body used by an already admitted excerpt subscription.
 fn short_handoff_notice(
     outcome: &ObserverSupervisedRootOutcome,
@@ -85,23 +107,11 @@ fn short_handoff_notice(
         outcome.status.observer_status()
     );
     if let (Some(reference), Some(text)) = (reference, committed_text) {
-        let text = text.trim();
-        let end = text.floor_char_boundary(HANDOFF_EXCERPT_BYTES.min(text.len()));
-        let excerpt: String = text[..end]
-            .chars()
-            .map(|ch| {
-                if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
-                    ' '
-                } else {
-                    ch
-                }
-            })
-            .collect();
-        let coverage = if end < text.len() { "excerpt" } else { "text" };
+        let (excerpt, coverage) = bounded_worker_excerpt(text);
         notice.push_str(&format!(
             "- Final message: {}\n- Worker report {coverage}: {}\n",
             serde_json::json!(reference.message_id),
-            serde_json::json!(excerpt.trim()),
+            serde_json::json!(excerpt),
         ));
     } else if outcome.status == bamboo_domain::SupervisedRootOutcomeResult::Completed {
         notice.push_str("- Committed result text: unavailable\n");
