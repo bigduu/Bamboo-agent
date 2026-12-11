@@ -981,8 +981,12 @@ pub(super) fn finish(
         // to "start a new inspection" made every corrected create loop forever:
         // the advice names a field the request does not have, so the same shape
         // was retried until the delegation circuit killed the run (#3884).
-        Err(ToolError::InvalidArguments(_)) if projection == Projection::Chat => {
-            Err(invalid(chat_rejection_hint()))
+        Err(ToolError::InvalidArguments(message)) if projection == Projection::Chat => {
+            if bounded_chat_reason(&message) {
+                Err(ToolError::InvalidArguments(message))
+            } else {
+                Err(invalid(chat_rejection_hint()))
+            }
         }
         Err(ToolError::InvalidArguments(message)) if projection == Projection::Wait => {
             Err(invalid(wait_rejection_hint(&message)))
@@ -1016,6 +1020,28 @@ fn wait_rejection_hint(detail: &str) -> &'static str {
                 active children.";
     }
     "intent=wait accepts only target. Omit message, role, model and reply_to."
+}
+
+/// Bounded, caller-actionable rejections that must reach the model verbatim.
+///
+/// A spawn-depth cap or an unusable parent workspace is not a private runtime
+/// detail: the caller cannot fix the request without being told which limit it
+/// hit. Redaction exists to keep Project paths and internal state out of model
+/// output, so only known bounded diagnostics pass and everything else keeps the
+/// generic chat guidance below.
+fn bounded_chat_reason(detail: &str) -> bool {
+    const BOUNDED_PREFIXES: [&str; 7] = [
+        "spawn depth limit (",
+        "shared_parent_workspace_unavailable",
+        "named_profile_requires_fresh_local_child",
+        "required_child_context_unsupported",
+        "Ticket Creator requires a writable Project Session",
+        "invalid_ticket_creator_context",
+        "invalid_child_context_packet",
+    ];
+    BOUNDED_PREFIXES
+        .iter()
+        .any(|prefix| detail.starts_with(prefix))
 }
 
 #[cfg(test)]

@@ -1044,6 +1044,17 @@ async fn execute_tool_call_only_with_execution_name_inner(
         emitter.events().len()
     );
 
+    // The SubAgent facade validates its compact request inside the executor, so
+    // its rejections arrive here rather than at the pre-dispatch gates. An
+    // argument refusal never ran the tool, so it must not spend a run-scoped
+    // circuit (#3884); real execution failures keep it. Computed before the
+    // struct literal below consumes `result` through `map_err`.
+    let rejected_before_dispatch = execution_name == "SubAgent"
+        && matches!(
+            &result,
+            Err(bamboo_agent_core::ToolError::InvalidArguments(_))
+        );
+
     Ok(ToolExecutionOutcome {
         output_cap: Some(output_cap),
         permission_replay_origin: (ctx.executing_caller.is_some()
@@ -1063,7 +1074,7 @@ async fn execute_tool_call_only_with_execution_name_inner(
         needs_human,
         post_tool_hook_eligible,
         managed_running_violation: false,
-        rejected_before_dispatch: false,
+        rejected_before_dispatch,
         portable_tool: Some(PortableToolExecution {
             name: execution_name.to_owned(),
             input: args,

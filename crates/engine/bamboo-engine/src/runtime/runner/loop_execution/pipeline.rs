@@ -7527,7 +7527,7 @@ mod tests {
             .await
             .unwrap_err();
             assert!(
-                matches!(error,AgentError::Tool(ref reason) if reason.contains("3 consecutive failures"))
+                matches!(error,AgentError::Tool(ref reason) if reason.contains("3 consecutive execution failures"))
             );
             assert_eq!(executor.calls.load(Ordering::SeqCst), 3);
             assert_eq!(provider.calls.load(Ordering::SeqCst), 3);
@@ -10402,8 +10402,12 @@ mod tests {
                     "child created",
                 ))
             } else {
-                Err(bamboo_agent_core::tools::ToolError::InvalidArguments(
-                    "ParentRequest reply requires chat intent and omits target and role".into(),
+                // A real execution fault, not an argument-shape refusal: these
+                // tests assert the run-scoped delegation circuit still stops the
+                // run. Argument refusals are excluded from that circuit (#3884)
+                // and are covered by their own policy tests.
+                Err(bamboo_agent_core::tools::ToolError::Execution(
+                    "worker launch failed: no authorized worker admitted the child".into(),
                 ))
             }
         }
@@ -10469,7 +10473,7 @@ mod tests {
             .await
             .expect_err("delegation circuit must stop before the round budget");
             assert!(
-                matches!(error, AgentError::Tool(ref message) if message.contains("3 consecutive failures") && message.contains("omit unused target and reply_to"))
+                matches!(error, AgentError::Tool(ref message) if message.contains("3 consecutive execution failures"))
             );
             assert_eq!(provider.calls.load(Ordering::SeqCst), 3 * run);
             assert_eq!(executor.calls.load(Ordering::SeqCst), 3 * run);
