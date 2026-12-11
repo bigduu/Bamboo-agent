@@ -495,7 +495,7 @@ impl SupervisedRootCreator {
                 ));
             }
         }
-        if !replayed {
+        if !replayed && !matches!(authority, CreationAuthority::ProjectManager { .. }) {
             // Reserve the same UUID and immutable birth before any Root/link
             // side effect, reusing the normal creation operation store/claim.
             let save = match authority {
@@ -524,7 +524,7 @@ impl SupervisedRootCreator {
             })?;
         }
         let relation = match authority
-            .create_root(self, &request, &candidate, replayed)
+            .create_root(self, &request, &candidate, replayed, &operation)
             .await
         {
             Ok(relation) => relation,

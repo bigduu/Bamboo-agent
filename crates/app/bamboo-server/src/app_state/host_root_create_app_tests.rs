@@ -1010,9 +1010,45 @@ async fn project_manager_creates_one_independent_root_and_input_across_restart()
         .await
         .success
     );
-    let one = accepted(create(f.creator.clone(), manager_ref.clone(), args.message.clone()).await);
+    // An exclusive admission lease models a Project manifest write. The
+    // earlier read-only checks still pass, so this fails at final admission.
+    let fence = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(
+            bamboo_projects::ProjectPaths::new(f.home.path())
+                .project_home(f.project_id())
+                .join(".project-manager-admission.lock"),
+        )
+        .unwrap();
+    fs2::FileExt::lock_exclusive(&fence).unwrap();
+    let busy = create(f.creator.clone(), manager_ref.clone(), args.message.clone()).await;
+    assert!(!busy.success);
+    let busy = value(busy);
+    assert_eq!(busy["code"], "scope_revision_conflict");
+    let reserved = busy["target_session_id"].as_str().unwrap();
+    assert!(f
+        .creator
+        .store
+        .load_session(reserved)
+        .await
+        .unwrap()
+        .is_none());
+    drop(fence);
+    let (after_busy, _, _) = Fixture::open(f.home.path()).await;
+    let one = accepted(
+        create(
+            after_busy.clone(),
+            manager_ref.clone(),
+            args.message.clone(),
+        )
+        .await,
+    );
     let id = one["target_session_id"].as_str().unwrap();
-    let root = f.creator.store.load_session(id).await.unwrap().unwrap();
+    assert_eq!(id, reserved);
+    let root = after_busy.store.load_session(id).await.unwrap().unwrap();
     assert_eq!(root.root_session_id, id);
     assert_eq!(
         root.project_id_meta().as_deref(),
@@ -1026,7 +1062,7 @@ async fn project_manager_creates_one_independent_root_and_input_across_restart()
     assert!(root.supervisor_management.is_none());
     assert!(
         !create(
-            f.creator.clone(),
+            after_busy.clone(),
             manager_ref.clone(),
             "changed message".into()
         )
@@ -1052,6 +1088,13 @@ async fn project_manager_creates_one_independent_root_and_input_across_restart()
             &args.message
         ))
     );
+    // The retry permission only comes from not yet reserving a Root. A
+    // completed reservation must never recreate a subsequently deleted Root.
+    restarted.store.delete_session(id).await.unwrap();
+    let deleted = create(restarted.clone(), manager_ref.clone(), args.message.clone()).await;
+    assert!(!deleted.success);
+    assert_eq!(value(deleted)["code"], "creation_recovery_required");
+    assert!(restarted.store.load_session(id).await.unwrap().is_none());
     let latest = restarted.projects.get(f.project_id()).unwrap();
     restarted
         .projects
