@@ -232,6 +232,10 @@ pub(super) struct ToolExecutionOutcome {
     pub post_tool_hook_eligible: bool,
     /// Host-only typed fault; never inferred from a model/tool result string.
     pub managed_running_violation: bool,
+    /// True when this call was refused before the executor ran: policy blocks
+    /// and argument/permission rejections. Such a call cannot evidence a broken
+    /// tool, so it must not spend the run-scoped delegation circuit (#3884).
+    pub rejected_before_dispatch: bool,
     pub tool_duration: std::time::Duration,
 }
 
@@ -245,6 +249,7 @@ impl ToolExecutionOutcome {
             portable_tool: None,
             post_tool_hook_eligible: false,
             managed_running_violation: false,
+            rejected_before_dispatch: true,
             tool_duration: std::time::Duration::ZERO,
         }
     }
@@ -500,6 +505,7 @@ async fn execute_tool_call_only_with_execution_name_inner(
             portable_tool: None,
             post_tool_hook_eligible: false,
             managed_running_violation: false,
+            rejected_before_dispatch: false,
             result: Err(if framework_unavailable {
                 let code = if execution_name == "spawn_session" {
                     "session_root_port_unavailable"
@@ -653,6 +659,7 @@ async fn execute_tool_call_only_with_execution_name_inner(
                 portable_tool: None,
                 post_tool_hook_eligible: false,
                 managed_running_violation: false,
+                rejected_before_dispatch: false,
                 tool_duration: tool_timer.elapsed(),
             });
         };
@@ -700,6 +707,7 @@ async fn execute_tool_call_only_with_execution_name_inner(
                     portable_tool: None,
                     post_tool_hook_eligible: false,
                     managed_running_violation: false,
+                    rejected_before_dispatch: false,
                     tool_duration: elapsed,
                 });
             }
@@ -731,6 +739,7 @@ async fn execute_tool_call_only_with_execution_name_inner(
                         portable_tool: None,
                         post_tool_hook_eligible: false,
                         managed_running_violation: false,
+                        rejected_before_dispatch: false,
                         tool_duration: tool_timer.elapsed(),
                     });
                 } else if let Some(outcome) = hook_ask_outcome(
@@ -1054,6 +1063,7 @@ async fn execute_tool_call_only_with_execution_name_inner(
         needs_human,
         post_tool_hook_eligible,
         managed_running_violation: false,
+        rejected_before_dispatch: false,
         portable_tool: Some(PortableToolExecution {
             name: execution_name.to_owned(),
             input: args,
@@ -1083,6 +1093,7 @@ async fn hook_ask_outcome(
             needs_human: None,
             portable_tool: None,
             post_tool_hook_eligible: false, managed_running_violation: false,
+            rejected_before_dispatch: false,
             tool_duration: std::time::Duration::ZERO,
         });
     }
@@ -1130,6 +1141,7 @@ async fn hook_ask_outcome(
                 portable_tool: None,
                 post_tool_hook_eligible: false,
                 managed_running_violation: false,
+                rejected_before_dispatch: false,
                 tool_duration: std::time::Duration::ZERO,
             });
         }
@@ -1144,6 +1156,7 @@ async fn hook_ask_outcome(
             portable_tool: None,
             post_tool_hook_eligible: false,
             managed_running_violation: false,
+            rejected_before_dispatch: false,
             tool_duration: std::time::Duration::ZERO,
         });
     }
@@ -1232,6 +1245,7 @@ async fn hook_ask_outcome(
             portable_tool: None,
             post_tool_hook_eligible: false,
             managed_running_violation: false,
+            rejected_before_dispatch: false,
             tool_duration: std::time::Duration::ZERO,
         });
     }
@@ -1247,6 +1261,7 @@ async fn hook_ask_outcome(
         portable_tool: None,
         post_tool_hook_eligible: false,
         managed_running_violation: false,
+        rejected_before_dispatch: false,
         tool_duration: std::time::Duration::ZERO,
     })
 }
@@ -1904,6 +1919,7 @@ mod task_progress_tests {
             }),
             post_tool_hook_eligible: true,
             managed_running_violation: false,
+            rejected_before_dispatch: false,
             tool_duration: std::time::Duration::ZERO,
         };
         let mut session = Session::new("shell-progress", "model");
@@ -2031,6 +2047,7 @@ mod task_progress_tests {
             needs_human: None,
             post_tool_hook_eligible: true,
             managed_running_violation: false,
+            rejected_before_dispatch: false,
             tool_duration: std::time::Duration::ZERO,
         };
         assert!(matches!(
@@ -2753,6 +2770,7 @@ mod hook_tests {
                         needs_human: None,
                         post_tool_hook_eligible: true,
                         managed_running_violation: false,
+                        rejected_before_dispatch: false,
                         tool_duration: std::time::Duration::ZERO,
                     };
                     let (event_tx, _event_rx) = mpsc::channel(64);
@@ -4211,6 +4229,7 @@ mod hook_tests {
             needs_human: None,
             post_tool_hook_eligible: true,
             managed_running_violation: false,
+            rejected_before_dispatch: false,
             tool_duration: std::time::Duration::ZERO,
         };
 
@@ -4407,6 +4426,7 @@ mod hook_tests {
             portable_tool: None,
             post_tool_hook_eligible: false,
             managed_running_violation: false,
+            rejected_before_dispatch: false,
             tool_duration: std::time::Duration::from_millis(1),
         };
 
@@ -5489,6 +5509,7 @@ mod hook_tests {
             portable_tool: None,
             post_tool_hook_eligible: true,
             managed_running_violation: false,
+            rejected_before_dispatch: false,
             tool_duration: std::time::Duration::from_millis(7),
         };
 
@@ -5536,6 +5557,7 @@ mod hook_tests {
             portable_tool: None,
             post_tool_hook_eligible: true,
             managed_running_violation: false,
+            rejected_before_dispatch: false,
             tool_duration: std::time::Duration::from_millis(3),
         };
 
