@@ -468,7 +468,6 @@ fn orchestration_only_root_receives_guidance_without_prompt_only_selection() {
 }
 
 #[cfg(test)]
-#[cfg(test)]
 #[test]
 fn project_manager_never_receives_root_delegation_guidance() {
     use bamboo_domain::session::tool_authority::PROJECT_MANAGER_SESSION_HINT;
