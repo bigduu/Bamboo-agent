@@ -6,11 +6,16 @@
 //!
 //! All three produce the same `bamboo broker-agent serve …` invocation and pass
 //! the Bearer token via the `BAMBOO_BROKER_TOKEN` environment variable (never on
-//! argv, which is visible in `ps`). The returned [`DeployedAgent`] kills the
-//! launched process on drop / `shutdown`.
+//! argv, which is visible in `ps`). Local and Docker set that variable directly
+//! on the child process; SSH cannot, so it stages the token (and any
+//! `ProvisionSpec`) into a `0700` remote directory as `0600` files, has the
+//! remote shell read the token from that file into `BAMBOO_BROKER_TOKEN`, and
+//! unlinks both files before the worker starts — so the secret never reaches
+//! this host's `ps` and never persists on the remote host (#1276). The returned
+//! [`DeployedAgent`] kills the launched process on drop / `shutdown`.
 
 use async_trait::async_trait;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::process::Command;
 
@@ -50,7 +55,9 @@ pub struct AgentDeployment {
     /// self-resolving from its host config (a remote node needs no bamboo config
     /// of its own, and a Docker worker needs no mount of the orchestrator's home
     /// — #46). Delivery is per-deployer: Local and Docker pipe it to stdin
-    /// (`--spec-stdin`); Ssh/Russh upload it to a remote file (`--spec-file`).
+    /// (`--spec-stdin`); Ssh stages it in a private remote directory and feeds
+    /// it on an inherited fd (`--spec-stdin`), unlinking it before launch;
+    /// Russh uploads it to a remote file (`--spec-file`).
     /// `None` keeps the legacy argv+env self-resolve bootstrap (Docker then
     /// falls back to `DockerDeployer::mount_home` if set, or a homeless
     /// container otherwise).
@@ -615,17 +622,57 @@ impl SshDeployer {
         a
     }
 
-    /// Run a one-shot remote command over ssh, returning its stdout (trimmed).
-    async fn ssh_capture(&self, remote_cmd: &str) -> BrokerResult<String> {
+    /// Common scp connection flags — same host-key TOFU, port (`-P`) and
+    /// identity as [`SshDeployer::ssh_conn_flags`].
+    fn scp_conn_flags(&self) -> Vec<String> {
+        let mut a = vec![
+            "-o".to_string(),
+            "StrictHostKeyChecking=accept-new".to_string(),
+        ];
+        if let Some(p) = self.port {
+            a.push("-P".into());
+            a.push(p.to_string());
+        }
+        if let Some(id) = &self.identity_file {
+            a.push("-i".into());
+            a.push(id.clone());
+        }
+        a
+    }
+
+    /// Run a one-shot remote command over ssh and return its full output
+    /// (stdout + exit status) so callers can fail closed on it.
+    async fn ssh_output(&self, remote_cmd: &str) -> BrokerResult<std::process::Output> {
         let mut args = self.ssh_conn_flags();
         args.push(self.host.clone());
         args.push(remote_cmd.to_string());
-        let out = Command::new(&self.ssh_bin)
+        Command::new(&self.ssh_bin)
             .args(args)
             .output()
             .await
-            .map_err(spawn_err)?;
+            .map_err(spawn_err)
+    }
+
+    /// Run a one-shot remote command over ssh, returning its stdout (trimmed).
+    async fn ssh_capture(&self, remote_cmd: &str) -> BrokerResult<String> {
+        let out = self.ssh_output(remote_cmd).await?;
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    /// Run a one-shot remote command and require a zero exit status — used for
+    /// the secret-staging steps, which must fail closed (#1276). Only the
+    /// step label and exit status are surfaced; the command (which names secret
+    /// paths, never secret bytes) is not echoed into the error.
+    async fn ssh_expect_ok(&self, remote_cmd: &str, step: &str) -> BrokerResult<()> {
+        let out = self.ssh_output(remote_cmd).await?;
+        if !out.status.success() {
+            return Err(BrokerError::Transport(format!(
+                "{step} on {} failed (status {}); refusing to launch with unverified \
+                 secret permissions",
+                self.host, out.status
+            )));
+        }
+        Ok(())
     }
 
     /// Upload the binary if the remote copy is absent or its hash differs
@@ -699,9 +746,116 @@ impl SshDeployer {
         Ok(())
     }
 
-    /// `ssh` argv: the host, then a single remote command string (env prefix +
-    /// bamboo + args, each shell-quoted). `-tt` so a local kill propagates.
-    fn argv(&self, d: &AgentDeployment, spec_file: Option<&str>) -> Vec<String> {
+    /// Establish the private remote staging directory and pre-create every
+    /// secret target 0600, then upload the token (and spec) and verify each
+    /// landed owner-only. Any deviation fails the deploy closed; leftovers are
+    /// purged (#1276).
+    async fn stage_remote_secrets(&self, d: &AgentDeployment) -> BrokerResult<RemoteSecrets> {
+        let dir = remote_secrets_dir(&d.id);
+        let token_path = format!("{dir}/token");
+        let spec_path = d.spec_json.as_ref().map(|_| format!("{dir}/spec.json"));
+
+        // Stage locally first, owner-only, so the remote is not touched at all
+        // when the local side cannot establish safe permissions.
+        let staged_token = StagedSecret::write_owner_only(
+            std::env::temp_dir().join(format!("{}-token-{}.txt", BIN_NAME, safe_id(&d.id))),
+            &d.token,
+        )?;
+        let staged_spec = match &d.spec_json {
+            Some(spec_json) => Some(StagedSecret::write_owner_only(
+                std::env::temp_dir().join(format!("{}-spec-{}.json", BIN_NAME, safe_id(&d.id))),
+                spec_json,
+            )?),
+            None => None,
+        };
+
+        // Private dir (0700, owned by us, not a symlink) + 0600 targets, all
+        // created before any secret byte is written.
+        let mut targets = vec![token_path.clone()];
+        if let Some(path) = &spec_path {
+            targets.push(path.clone());
+        }
+        let create = targets
+            .iter()
+            .map(|path| format!(": > {} || exit 21", sh_quote(path)))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let modes = targets
+            .iter()
+            .map(|path| sh_quote(path))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let establish = format!(
+            "umask 077 || exit 11; \
+             [ -L {dir} ] && exit 12; \
+             mkdir -p {dir} || exit 13; \
+             chmod 700 {dir} || exit 14; \
+             [ -O {dir} ] || exit 15; \
+             {create}; \
+             chmod 600 {modes} || exit 22",
+            dir = sh_quote(&dir),
+        );
+        self.ssh_expect_ok(&establish, "create private remote secret staging")
+            .await?;
+
+        let uploaded = async {
+            self.upload_secret(&staged_token.path, &token_path).await?;
+            if let (Some(staged), Some(remote_path)) = (&staged_spec, &spec_path) {
+                self.upload_secret(&staged.path, remote_path).await?;
+            }
+            Ok::<(), BrokerError>(())
+        }
+        .await;
+        if let Err(error) = uploaded {
+            // Nothing will read these now: do not leave credentials behind on
+            // the remote host.
+            self.purge_remote_secrets(&dir).await;
+            return Err(error);
+        }
+
+        Ok(RemoteSecrets {
+            dir,
+            token_path,
+            spec_path,
+        })
+    }
+
+    /// scp one local secret into an already-created remote file, then verify the
+    /// remote mode is still owner-only. `scp` only applies a mode when it
+    /// creates the file, so a 0600 target stays 0600 — but verify rather than
+    /// assume, and fail closed (#1276).
+    async fn upload_secret(&self, local: &Path, remote_path: &str) -> BrokerResult<()> {
+        let mut scp_args = self.scp_conn_flags();
+        scp_args.push(local.to_string_lossy().into_owned());
+        scp_args.push(format!("{}:{}", self.host, remote_path));
+        let status = Command::new(&self.scp_bin)
+            .args(scp_args)
+            .status()
+            .await
+            .map_err(spawn_err)?;
+        if !status.success() {
+            return Err(BrokerError::Transport(format!(
+                "scp secret upload to {} failed (status {status})",
+                self.host
+            )));
+        }
+        let verify = format!(
+            "m=$(stat -c %a {p} 2>/dev/null || stat -f %Lp {p} 2>/dev/null); [ \"$m\" = 600 ]",
+            p = sh_quote(remote_path)
+        );
+        self.ssh_expect_ok(&verify, "verify remote secret permissions")
+            .await
+    }
+
+    /// Best-effort removal of a deployment's staged secret directory.
+    async fn purge_remote_secrets(&self, dir: &str) {
+        let _ = self.ssh_capture(&format!("rm -rf {}", sh_quote(dir))).await;
+    }
+
+    /// `ssh` argv: the host, then a single remote command string (secret
+    /// bootstrap + bamboo + args, each shell-quoted). `-tt` so a local kill
+    /// propagates.
+    fn argv(&self, d: &AgentDeployment, secrets: &RemoteSecrets) -> Vec<String> {
         // Reverse-tunnel the broker port to the remote's loopback (`-R`), so the
         // worker reaches the host broker via 127.0.0.1 over THIS ssh connection —
         // no host-reachable IP and no inbound access to the remote needed (the
@@ -747,70 +901,138 @@ impl SshDeployer {
             let scheme = broker_scheme(&d.broker_endpoint);
             tunneled.broker_endpoint = format!("{scheme}://127.0.0.1:{p}");
         }
-        let mut remote = format!("BAMBOO_BROKER_TOKEN={}", sh_quote(&d.token));
+        // No secret value is interpolated here (#1276): the remote shell reads
+        // the broker token from its staged 0600 file into BAMBOO_BROKER_TOKEN,
+        // exports it, then unlinks the file — so the worker inherits the value
+        // through the environment exactly like a local child, while this host's
+        // `ps` never shows it.
+        let token = sh_quote(&secrets.token_path);
+        let mut remote = format!(
+            "BAMBOO_BROKER_TOKEN=$(cat {token}); export BAMBOO_BROKER_TOKEN; rm -f {token};"
+        );
+        // A staged spec is opened on fd 9 and unlinked *before* the worker
+        // starts, so it exists only between the upload and this launch.
+        if let Some(spec_path) = &secrets.spec_path {
+            let spec = sh_quote(spec_path);
+            remote.push_str(&format!(" exec 9<{spec}; rm -f {spec};"));
+        }
         remote.push(' ');
         remote.push_str(&sh_quote(&self.bamboo_on_remote));
         for arg in agent_argv(&tunneled) {
             remote.push(' ');
             remote.push_str(&sh_quote(&arg));
         }
-        // Parent-resolved spec uploaded to the remote: read it instead of
-        // self-resolving from the remote's (possibly absent) local config.
-        if let Some(path) = spec_file {
-            remote.push_str(" --spec-file ");
-            remote.push_str(&sh_quote(path));
+        // Parent-resolved spec staged on the remote: feed it on the inherited
+        // fd instead of self-resolving from the remote's (possibly absent) config.
+        let staged_spec = secrets.spec_path.is_some();
+        if staged_spec {
+            remote.push_str(" --spec-stdin <&9");
         }
         // Redirect the worker's output to its log file on the remote.
         if let Some(log_path) = &d.log_path {
             remote.push_str(&format!(" > {} 2>&1", sh_quote(log_path)));
         }
+        // Drop the staging fd from the worker; it lives on fd 0 by then.
+        if staged_spec {
+            remote.push_str(" 9<&-");
+        }
         a.push(remote);
         a
     }
+}
 
-    /// scp a parent-built ProvisionSpec (JSON) to a remote temp file and return
-    /// its remote path, for the worker to read via `--spec-file`. Mirrors the
-    /// binary upload (local temp → scp → atomic rename).
-    async fn upload_spec_file(&self, spec_json: &str, id: &str) -> BrokerResult<String> {
-        let local = std::env::temp_dir().join(format!("bamboo-spec-{id}.json"));
-        tokio::fs::write(&local, spec_json)
-            .await
-            .map_err(|e| BrokerError::Transport(format!("write local spec temp: {e}")))?;
-        let remote_path = format!("/tmp/bamboo-spec-{id}.json");
-        let tmp = format!("{remote_path}.upload");
-        let mut scp_args = vec![
-            "-o".to_string(),
-            "StrictHostKeyChecking=accept-new".to_string(),
-        ];
-        if let Some(p) = self.port {
-            scp_args.push("-P".into());
-            scp_args.push(p.to_string());
+/// Binary name used to name staged secret files.
+const BIN_NAME: &str = "bamboo";
+
+/// Secrets staged on the remote host for one launch. Both files live in a
+/// `0700` directory, are created `0600`, and are unlinked by the remote command
+/// before the worker starts (#1276).
+struct RemoteSecrets {
+    /// The staging directory, kept so failure paths can purge it.
+    dir: String,
+    /// `0600` file holding the broker token.
+    token_path: String,
+    /// `0600` file holding the ProvisionSpec, when one was supplied.
+    spec_path: Option<String>,
+}
+
+/// Remote staging directory for one deployment's secrets.
+fn remote_secrets_dir(id: &str) -> String {
+    format!("/tmp/{BIN_NAME}-deploy-{}", safe_id(id))
+}
+
+/// Restrict an id to characters that are safe in a remote path.
+fn safe_id(id: &str) -> String {
+    id.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// A locally staged secret that deletes itself on drop, so a failed, cancelled
+/// or panicking deploy never leaves provider credentials in the orchestrator's
+/// temp directory (#1276).
+struct StagedSecret {
+    path: PathBuf,
+}
+
+impl StagedSecret {
+    /// Create `path` owner-only *before* the secret bytes are written, and fail
+    /// closed if that cannot be established.
+    fn write_owner_only(path: PathBuf, contents: &str) -> BrokerResult<Self> {
+        use std::io::Write;
+
+        // A leftover from a crashed run may have loose permissions; remove it
+        // so the mode below is the one the secret is actually written under.
+        let _ = std::fs::remove_file(&path);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
         }
-        if let Some(idf) = &self.identity_file {
-            scp_args.push("-i".into());
-            scp_args.push(idf.clone());
+        let mut file = options.open(&path).map_err(|error| {
+            BrokerError::Transport(format!(
+                "create owner-only local secret {}: {error}",
+                path.display()
+            ))
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = file
+                .metadata()
+                .map_err(|error| {
+                    BrokerError::Transport(format!("stat local secret {}: {error}", path.display()))
+                })?
+                .permissions()
+                .mode()
+                & 0o777;
+            if mode != 0o600 {
+                let _ = std::fs::remove_file(&path);
+                return Err(BrokerError::Transport(format!(
+                    "local secret {} is {mode:o}, refusing to write credentials",
+                    path.display()
+                )));
+            }
         }
-        scp_args.push(local.to_string_lossy().into_owned());
-        scp_args.push(format!("{}:{}", self.host, tmp));
-        let status = Command::new(&self.scp_bin)
-            .args(scp_args)
-            .status()
-            .await
-            .map_err(spawn_err)?;
-        let _ = tokio::fs::remove_file(&local).await;
-        if !status.success() {
-            return Err(BrokerError::Transport(format!(
-                "scp spec upload to {} failed (status {status})",
-                self.host
-            )));
-        }
-        self.ssh_capture(&format!(
-            "mv -f {tmp} {dst}",
-            tmp = sh_quote(&tmp),
-            dst = sh_quote(&remote_path)
-        ))
-        .await?;
-        Ok(remote_path)
+        file.write_all(contents.as_bytes()).map_err(|error| {
+            BrokerError::Transport(format!("write local secret {}: {error}", path.display()))
+        })?;
+        let _ = file.sync_all();
+        Ok(Self { path })
+    }
+}
+
+impl Drop for StagedSecret {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -819,16 +1041,21 @@ impl Deployer for SshDeployer {
     async fn deploy(&self, d: &AgentDeployment) -> BrokerResult<DeployedAgent> {
         // Upload the binary first (hash-skip) so the remote bamboo exists.
         self.upload_if_needed().await?;
-        // Upload the parent-built spec (if any) so the worker reads it via
-        // --spec-file instead of self-resolving from the remote's config.
-        let remote_spec_path = match &d.spec_json {
-            Some(spec_json) => Some(self.upload_spec_file(spec_json, &d.id).await?),
-            None => None,
-        };
+        // Stage the token (and parent-built spec) in a private remote directory.
+        // The launch command consumes and unlinks both, so nothing secret
+        // survives the moment the worker starts.
+        let secrets = self.stage_remote_secrets(d).await?;
         let mut cmd = Command::new(&self.ssh_bin);
-        cmd.args(self.argv(d, remote_spec_path.as_deref()))
-            .kill_on_drop(true);
-        let child = cmd.spawn().map_err(spawn_err)?;
+        cmd.args(self.argv(d, &secrets)).kill_on_drop(true);
+        let child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                // The launch never happened, so nothing will consume the staged
+                // secrets: purge them instead of leaving them on the remote.
+                self.purge_remote_secrets(&secrets.dir).await;
+                return Err(spawn_err(error));
+            }
+        };
         Ok(DeployedAgent::from_parts(d.id.clone(), child, None))
     }
 
@@ -954,6 +1181,23 @@ mod tests {
         }
     }
 
+    /// Staged secrets for `dep()` — no spec.
+    fn secrets() -> RemoteSecrets {
+        RemoteSecrets {
+            dir: remote_secrets_dir("w1"),
+            token_path: format!("{}/token", remote_secrets_dir("w1")),
+            spec_path: None,
+        }
+    }
+
+    /// Staged secrets for `dep()` including a provision spec.
+    fn secrets_with_spec() -> RemoteSecrets {
+        RemoteSecrets {
+            spec_path: Some(format!("{}/spec.json", remote_secrets_dir("w1"))),
+            ..secrets()
+        }
+    }
+
     #[test]
     fn agent_argv_includes_flags_but_not_token() {
         let a = agent_argv(&dep());
@@ -988,7 +1232,7 @@ mod tests {
     #[test]
     fn ssh_argv_reverse_tunnels_broker_and_quotes_remote() {
         let s = SshDeployer::new("gpu-host");
-        let a = s.argv(&dep(), None); // dep() broker_endpoint = ws://broker:9600
+        let a = s.argv(&dep(), &secrets()); // dep() broker_endpoint = ws://broker:9600
         assert_eq!(a[0], "-tt");
         // Host-key checking: trust-on-first-use (accept new host keys, reject a
         // changed key on a known host) — must always be in the constructed argv.
@@ -1004,7 +1248,16 @@ mod tests {
         assert!(a.contains(&"gpu-host".to_string()));
         // the single remote-command argument is always last.
         let remote = a.last().unwrap();
-        assert!(remote.starts_with("BAMBOO_BROKER_TOKEN='tok'"));
+        // The token is read from its staged 0600 file, never interpolated (#1276).
+        assert!(
+            !remote.contains("BAMBOO_BROKER_TOKEN='"),
+            "the token must never be a literal argv value: {remote}"
+        );
+        assert!(
+            remote.starts_with("BAMBOO_BROKER_TOKEN=$(cat '/tmp/bamboo-deploy-w1/token');"),
+            "got: {remote}"
+        );
+
         assert!(remote.contains("broker-agent"));
         // the worker connects to the tunnel mouth on the remote loopback,
         // not the host-side endpoint.
@@ -1017,7 +1270,7 @@ mod tests {
         // Same-host (localhost) deploy: no -R (it would collide with the broker
         // on the same port); the worker uses the broker endpoint directly.
         let s = SshDeployer::new("localhost");
-        let a = s.argv(&dep(), None);
+        let a = s.argv(&dep(), &secrets());
         assert_eq!(a[0], "-tt");
         // Host-key checking still enforced on same-host deploys.
         assert!(a.windows(2).any(|w| w
@@ -1041,7 +1294,7 @@ mod tests {
         let s = SshDeployer::new("user@gpu-host")
             .with_port(Some(2222))
             .with_identity(Some("/keys/id_ed25519".into()));
-        let a = s.argv(&dep(), None);
+        let a = s.argv(&dep(), &secrets());
         assert!(a
             .windows(2)
             .any(|w| w == ["-p".to_string(), "2222".to_string()]));
@@ -1054,7 +1307,7 @@ mod tests {
     fn with_port_omits_default_22() {
         let s = SshDeployer::new("h").with_port(Some(22));
         assert_eq!(s.port, None, "port 22 is the ssh default; not passed");
-        let a = s.argv(&dep(), None);
+        let a = s.argv(&dep(), &secrets());
         assert!(!a.iter().any(|x| x == "-p"));
     }
 
@@ -1066,7 +1319,7 @@ mod tests {
         }));
         assert_eq!(s.bamboo_on_remote, ".bamboo-deploy/bamboo");
         // The launch command runs the uploaded binary, not a PATH `bamboo`.
-        let remote = s.argv(&dep(), None).last().unwrap().clone();
+        let remote = s.argv(&dep(), &secrets()).last().unwrap().clone();
         assert!(remote.contains("'.bamboo-deploy/bamboo'"));
     }
 
@@ -1081,12 +1334,21 @@ mod tests {
         let s = SshDeployer::new("user@box");
         let mut d = dep();
         d.log_path = Some(".bamboo-deploy/node-x.log".into());
-        let remote = s.argv(&d, Some("/tmp/spec.json")).last().unwrap().clone();
+        let remote = s.argv(&d, &secrets_with_spec()).last().unwrap().clone();
         assert!(
-            remote.contains("--spec-file '/tmp/spec.json'"),
-            "spec-file must be on the remote command: {remote}"
+            remote.contains("--spec-stdin <&9"),
+            "a staged spec must ride the inherited fd, not a lingering path: {remote}"
         );
-        let remote = s.argv(&d, None).last().unwrap().clone();
+        assert!(
+            !remote.contains("--spec-file"),
+            "staged spec must not be left on the remote filesystem: {remote}"
+        );
+        let staged = secrets_with_spec().spec_path.unwrap();
+        assert!(
+            remote.contains(&format!("exec 9<'{staged}'; rm -f '{staged}';")),
+            "the spec must be unlinked before the worker starts: {remote}"
+        );
+        let remote = s.argv(&d, &secrets()).last().unwrap().clone();
         assert!(
             remote
                 .trim_end()
@@ -1344,5 +1606,120 @@ mod tests {
         let _ = std::fs::remove_file(&marker);
         let _ = std::fs::remove_file(&cleanup_marker);
         let _ = std::fs::remove_file(&fake_docker);
+    }
+
+    /// A fake `ssh`/`scp` pair that records every argument it is handed, so a
+    /// deploy can be inspected without a real remote host (#1276).
+    #[cfg(unix)]
+    fn fake_transport(dir: &Path, record: &Path) -> (String, String) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let log = record.display().to_string();
+        let write = |name: &str| {
+            let path = dir.join(name);
+            std::fs::write(
+                &path,
+                format!(
+                    "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> '{log}'; done\nexit 0\n"
+                ),
+            )
+            .expect("write fake transport");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod fake transport");
+            path.display().to_string()
+        };
+        (write("fake-ssh"), write("fake-scp"))
+    }
+
+    /// #1276: a SystemSshConfig deploy must never hand the broker token to a
+    /// local process argv, must stage secrets 0600 in a private remote
+    /// directory, and must leave no local secret behind once `deploy` returns.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ssh_deploy_keeps_secrets_out_of_argv_and_cleans_up() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let record = dir.path().join("argv.log");
+        let (ssh_bin, scp_bin) = fake_transport(dir.path(), &record);
+
+        let mut d = dep();
+        d.token = "super-secret-token".into();
+        d.spec_json = Some(r#"{"secrets":{"provider_credentials":["sk-live"]}}"#.into());
+
+        let deployer = SshDeployer {
+            ssh_bin,
+            scp_bin,
+            ..SshDeployer::new("gpu-host")
+        };
+        let mut deployed = deployer.deploy(&d).await.expect("fake ssh deploy");
+        // The launch is spawned, not awaited: let the fake ssh record its argv
+        // before asserting on it.
+        let DeployedInner::Process { child, .. } = &mut deployed.inner else {
+            panic!("fake ssh deployment must own a child process");
+        };
+        tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("fake ssh did not finish within five seconds")
+            .expect("wait for fake ssh process");
+        deployed.shutdown_with_timeout(Duration::ZERO).await;
+
+        let recorded = std::fs::read_to_string(&record).expect("read recorded argv");
+        assert!(
+            !recorded.contains("super-secret-token"),
+            "broker token reached a local process argv: {recorded}"
+        );
+        assert!(
+            !recorded.contains("sk-live"),
+            "provider credential reached a local process argv: {recorded}"
+        );
+        assert!(
+            recorded.contains("/tmp/bamboo-deploy-w1/token"),
+            "{recorded}"
+        );
+        assert!(
+            recorded.contains("chmod 700 '/tmp/bamboo-deploy-w1'"),
+            "{recorded}"
+        );
+        assert!(
+            recorded.contains("rm -f '/tmp/bamboo-deploy-w1/token'"),
+            "the token file must be unlinked by the remote command: {recorded}"
+        );
+
+        // No locally staged secret survives the deploy.
+        for (name, ext) in [("token", "txt"), ("spec", "json")] {
+            let leftover = std::env::temp_dir().join(format!("bamboo-{name}-{}.{ext}", d.id));
+            assert!(
+                !leftover.exists(),
+                "local secret {} must be removed",
+                leftover.display()
+            );
+        }
+    }
+
+    /// #1276: the locally staged secret is owner-only from creation, a loose
+    /// leftover does not keep its mode, and the file removes itself on drop.
+    #[cfg(unix)]
+    #[test]
+    fn staged_secret_is_owner_only_and_removed_on_drop() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("secret.json");
+        // A stale copy from a crashed run must not survive with loose perms.
+        std::fs::write(&path, "stale").expect("write loose leftover");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        {
+            let staged = StagedSecret::write_owner_only(path.clone(), "{}").expect("stage");
+            let mode = std::fs::metadata(&staged.path)
+                .expect("stat staged secret")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "staged secret must be owner-only");
+            assert_eq!(
+                std::fs::read_to_string(&staged.path).expect("read staged secret"),
+                "{}"
+            );
+        }
+        assert!(!path.exists(), "staged secret must delete itself on drop");
     }
 }
