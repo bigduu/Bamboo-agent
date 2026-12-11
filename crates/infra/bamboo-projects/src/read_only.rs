@@ -19,7 +19,30 @@ use self::windows as platform;
 #[cfg(any(unix, windows))]
 use platform::{check_at, check_root, open_at, root_at};
 
+/// The canonical manifest at admission and a fence against competing Project
+/// writes. This does not retain .project.lock, which synchronous reads may
+/// acquire on the same async worker.
+pub struct ProjectManagerAdmissionLease {
+    pub manifest: ProjectManifest,
+    _fence: crate::FileLock,
+}
+
 impl ProjectStore {
+    pub fn retain_for_manager_admission(
+        &self,
+        project_id: &ProjectId,
+    ) -> ProjectStoreResult<ProjectManagerAdmissionLease> {
+        let home = self.validate_project_home(project_id)?;
+        let fence = crate::lock_manager_admission(&home, true)?;
+        // Nonblocking shared read of the primary under the ordinary writer
+        // lock. It releases that lock before the fence can cross an await.
+        let manifest = self.get_read_only(project_id)?;
+        Ok(ProjectManagerAdmissionLease {
+            manifest,
+            _fence: fence,
+        })
+    }
+
     /// Read a current primary under the existing writer's shared lock, without
     /// creating files, consulting the index/backup, or normalizing revisions.
     /// Busy, missing, legacy and inconsistent stores require their normal owner.

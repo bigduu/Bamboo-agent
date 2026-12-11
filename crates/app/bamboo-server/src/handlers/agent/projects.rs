@@ -500,6 +500,14 @@ fn project_error(error: ProjectStoreError) -> HttpResponse {
         | ProjectStoreError::ProjectPathUnbindConflict { .. } => {
             (StatusCode::CONFLICT, error.to_string())
         }
+        ProjectStoreError::Io(ref cause) if cause.kind() == std::io::ErrorKind::WouldBlock => {
+            return HttpResponse::ServiceUnavailable()
+                .insert_header(("Retry-After", "1"))
+                .json(serde_json::json!({"error": {
+                    "type":"api_error", "code":"project_admission_busy",
+                    "message":"The Project is finishing a Session operation. Retry shortly."
+                }}));
+        }
         ProjectStoreError::Io(_) | ProjectStoreError::Json(_) => {
             tracing::error!(%error, "Project registry operation failed");
             (

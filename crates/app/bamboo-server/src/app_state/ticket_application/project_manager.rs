@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 mod sessions;
 
-const MANAGER_PROMPT: &str = "You are this Project's Project Manager. Use project_manager_work to list Work and its Sections or inspect the exact Work ID. Use list_sessions to find existing Project chats and read_session to load their saved dialogue when relevant, even when the Work board is empty. For a separately tracked follow-up, use SubAgent with role=ticket-creator and wait for the Work receipt. When instructed to start Work, select the requested Section or an existing Section that fits its content. Use list_worktrees to find the Project's isolated Git checkouts and pass the selected path to start. Report the committed dispatch and let the Work Session execute. A submission awaits user acceptance.";
+const MANAGER_PROMPT: &str = "You are this Project's Project Manager. Use project_manager_work to list Work and its Sections or inspect the exact Work ID. Use project_manager_work action create_session to create an independent Session in this Project and send its first instruction, without a Ticket. A Worker is the executor; its Session is separate from tracked Tickets (legacy Work IDs). Use list_sessions to find existing Project chats and read_session to load their saved dialogue, even when the Ticket board is empty. For a separately tracked follow-up, use SubAgent with role=ticket-creator and wait for the Work receipt. When instructed to start Work, select the requested Section or an existing Section that fits its content. Use list_worktrees to find the Project's isolated Git checkouts and pass the selected path to start. Report the committed dispatch and let the Work Session execute. A submission awaits user acceptance.";
 
 pub async fn open(
     state: web::Data<super::super::AppState>,
@@ -37,7 +37,7 @@ pub async fn open(
     ))
 }
 
-pub(super) async fn ensure_manager(
+pub(in crate::app_state) async fn ensure_manager(
     projects: &bamboo_projects::ProjectStore,
     persistence: &bamboo_storage::LockedSessionStore,
     config: &RwLock<Config>,
@@ -175,6 +175,11 @@ pub(crate) enum ManagerRequest {
         session_id: String,
         offset: Option<usize>,
         limit: Option<usize>,
+    },
+    CreateSession {
+        operation_id: uuid::Uuid,
+        title: Option<String>,
+        message: String,
     },
     Start {
         work_id: String,
@@ -480,6 +485,35 @@ impl TicketApplication {
             } => {
                 self.read_project_manager_session(caller, &session_id, offset, limit)
                     .await
+            }
+            ManagerRequest::CreateSession {
+                operation_id,
+                title,
+                message,
+            } => {
+                let project_path = project.project_path.ok_or_else(|| {
+                    Error::ResourceBlocked(
+                        "Set this Project's working directory before starting a Session".into(),
+                    )
+                })?;
+                let result = self
+                    .project_work_host()?
+                    .creator
+                    .create_project_manager_session(
+                        caller.clone(),
+                        project.id,
+                        project_path,
+                        operation_id,
+                        title,
+                        message,
+                    )
+                    .await
+                    .map_err(|error| Error::AuthorityUnavailable(error.to_string()))?;
+                let mut receipt: Value = serde_json::from_str(&result.result)
+                    .map_err(|error| Error::AuthorityUnavailable(error.to_string()))?;
+                receipt["action"] = json!("create_session");
+                receipt["success"] = json!(result.success);
+                Ok(receipt)
             }
             ManagerRequest::Start {
                 work_id,

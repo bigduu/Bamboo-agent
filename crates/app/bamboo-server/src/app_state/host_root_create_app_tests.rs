@@ -965,3 +965,140 @@ async fn observed_supervisor_replay_pins_the_legacy_terminal_receipt_without_red
     assert!(pinned.expires_at.is_none());
     assert_eq!(f.creator.operations.prune_expired().await.unwrap(), 0);
 }
+
+#[tokio::test]
+async fn project_manager_creates_one_independent_root_and_input_across_restart() {
+    let f = Fixture::new().await;
+    let project = f.creator.projects.get(f.project_id()).unwrap();
+    let manager = crate::app_state::ticket_application::project_manager::ensure_manager(
+        &f.creator.projects,
+        &bamboo_storage::LockedSessionStore::new(f.creator.store.clone()),
+        &f.creator.config,
+        &f.creator.account,
+        f.project_id(),
+    )
+    .await
+    .unwrap();
+    let manager_ref = SessionCallerReference::from(&manager);
+    let project_path = project.project_path.unwrap();
+    let args = request(&f);
+    let op = args.operation_id;
+    let create = |owner: SupervisedRootCreator, caller: SessionCallerReference, message: String| {
+        let project_id = f.project_id().clone();
+        let project_path = project_path.clone();
+        async move {
+            owner
+                .create_project_manager_session(
+                    caller,
+                    project_id,
+                    project_path,
+                    op,
+                    Some("Standalone assignment".into()),
+                    message,
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let (ordinary, _) = caller(&f, "root").await;
+    assert!(
+        !create(
+            f.creator.clone(),
+            SessionCallerReference::from(&ordinary),
+            args.message.clone()
+        )
+        .await
+        .success
+    );
+    // An exclusive admission lease models a Project manifest write. The
+    // earlier read-only checks still pass, so this fails at final admission.
+    let fence = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(
+            bamboo_projects::ProjectPaths::new(f.home.path())
+                .project_home(f.project_id())
+                .join(".project-manager-admission.lock"),
+        )
+        .unwrap();
+    fs2::FileExt::lock_exclusive(&fence).unwrap();
+    let busy = create(f.creator.clone(), manager_ref.clone(), args.message.clone()).await;
+    assert!(!busy.success);
+    let busy = value(busy);
+    assert_eq!(busy["code"], "scope_revision_conflict");
+    let reserved = busy["target_session_id"].as_str().unwrap();
+    assert!(f
+        .creator
+        .store
+        .load_session(reserved)
+        .await
+        .unwrap()
+        .is_none());
+    drop(fence);
+    let (after_busy, _, _) = Fixture::open(f.home.path()).await;
+    let one = accepted(
+        create(
+            after_busy.clone(),
+            manager_ref.clone(),
+            args.message.clone(),
+        )
+        .await,
+    );
+    let id = one["target_session_id"].as_str().unwrap();
+    assert_eq!(id, reserved);
+    let root = after_busy.store.load_session(id).await.unwrap().unwrap();
+    assert_eq!(root.root_session_id, id);
+    assert_eq!(
+        root.project_id_meta().as_deref(),
+        Some(f.project_id().as_str())
+    );
+    assert!(root.parent_session_id.is_none());
+    assert!(root
+        .metadata
+        .get(ticket_runtime::TICKET_DISPATCH_KEY)
+        .is_none());
+    assert!(root.supervisor_management.is_none());
+    assert!(
+        !create(
+            after_busy.clone(),
+            manager_ref.clone(),
+            "changed message".into()
+        )
+        .await
+        .success
+    );
+
+    let (restarted, inbox, _) = Fixture::open(f.home.path()).await;
+    let two = accepted(create(restarted.clone(), manager_ref.clone(), args.message.clone()).await);
+    assert_eq!(two["target_session_id"], id);
+    assert_eq!(one["receipt_id"], two["receipt_id"]);
+    assert_eq!(inbox.inspect(id).await.unwrap().generation, 1);
+    let envelope = inbox.claim(id, 1).await.unwrap().remove(0).envelope;
+    assert_eq!(
+        envelope.source,
+        bamboo_domain::SessionMessageSource::Session {
+            session_id: manager.id
+        }
+    );
+    assert_eq!(
+        envelope.body,
+        bamboo_domain::SessionMessageBody::Content(bamboo_domain::SessionMessageContent::text(
+            &args.message
+        ))
+    );
+    // The retry permission only comes from not yet reserving a Root. A
+    // completed reservation must never recreate a subsequently deleted Root.
+    restarted.store.delete_session(id).await.unwrap();
+    let deleted = create(restarted.clone(), manager_ref.clone(), args.message.clone()).await;
+    assert!(!deleted.success);
+    assert_eq!(value(deleted)["code"], "creation_recovery_required");
+    assert!(restarted.store.load_session(id).await.unwrap().is_none());
+    let latest = restarted.projects.get(f.project_id()).unwrap();
+    restarted
+        .projects
+        .archive(f.project_id(), latest.revision)
+        .unwrap();
+    assert!(!create(restarted, manager_ref, args.message).await.success);
+}

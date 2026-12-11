@@ -5708,6 +5708,44 @@ impl SessionInboxPort for FileSessionInbox {
         .await
     }
 
+    async fn deliver_project_manager_root_first_input(
+        &self,
+        proof: &dyn bamboo_domain::ProjectManagerRootProof,
+        caller: &bamboo_domain::SessionCallerReference,
+        operation_id: uuid::Uuid,
+        reserved_root: &bamboo_domain::Session,
+        envelope: &SessionMessageEnvelope,
+    ) -> Result<SessionInboxDeliveryReceipt, SessionInboxError> {
+        let authority = self
+            .sessions
+            .lock_project_manager_root_first_input(
+                proof,
+                caller,
+                operation_id,
+                reserved_root,
+                envelope,
+            )
+            .await
+            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+        let intent = Self::legacy_supervisor_root_intent(
+            SessionInboxActivationIntent::new(SessionActivationPolicy::RespectSpecificWait),
+            caller,
+            reserved_root.created_at,
+            envelope,
+            Some(true),
+            None,
+        )?;
+        self.deliver_with_lifecycle_held_state(
+            envelope,
+            InboxAuthority::HostCreation {
+                _guard: Box::new(authority),
+            },
+            None,
+            Some(intent),
+        )
+        .await
+    }
+
     fn supports_root_creation_material_notifications(&self) -> bool {
         self.material_handoff.get().is_some()
     }

@@ -11,6 +11,7 @@ use futures::{stream, StreamExt};
 
 use crate::provider::ModelDiscoveryError;
 use crate::provider_registry::ProviderRegistry;
+use crate::providers::common::model_fetcher::RETRY_CACHED_NETWORK_FAILURE;
 
 const BULK_MODEL_DISCOVERY_CONCURRENCY: usize = 4;
 
@@ -147,6 +148,16 @@ impl ModelCatalogService {
             });
         }
         Ok(models)
+    }
+
+    /// Discover a single provider's catalog and retry a cached network failure.
+    pub async fn refresh_models_for_provider(
+        &self,
+        provider_name: &str,
+    ) -> Result<Vec<ProviderModelDescriptor>, ModelDiscoveryError> {
+        RETRY_CACHED_NETWORK_FAILURE
+            .scope((), self.discover_models_for_provider(provider_name))
+            .await
     }
 
     /// Fetch model lists from all registered providers.
