@@ -3272,6 +3272,69 @@ async fn spawn_depth_zero_rejects_legacy_compact_and_direct_creation_before_effe
     assert!(bamboo_agent_core::workspace_state::get_workspace("depth-zero-direct").is_none());
 }
 
+/// A *legal* compact create whose parent workspace is unusable must name the
+/// workspace, create nothing, and — because it never ran the tool — not be
+/// charged to the run-scoped delegation circuit (#3884).
+#[tokio::test]
+async fn compact_create_with_unusable_parent_workspace_reports_it_without_side_effects() {
+    let h = build_test_harness_with_storage(None, None, true).await;
+    let mut parent = h
+        .storage
+        .load_session(&h.parent_session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let before = h.adapter.session_store.list_index_entries().await.len();
+
+    let cases = [
+        // A directory the parent points at but that does not exist.
+        h.workspace_path.join("missing-parent-workspace"),
+        // A path that exists but is a file, not a directory.
+        {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let path = file.path().to_path_buf();
+            file.keep().ok();
+            path
+        },
+    ];
+    for (index, selected) in cases.into_iter().enumerate() {
+        parent.set_workspace_path_meta(selected.to_string_lossy());
+        h.storage.save_session(&parent).await.unwrap();
+
+        let error = invoke_completed(
+            &h.tool,
+            json!({"message": "Inspect the assigned scope"}),
+            ctx_for(&parent.id, "unusable-workspace").to_tool_ctx(),
+        )
+        .await
+        .unwrap_err();
+
+        // The reason must be the workspace, not generic shape guidance and not a
+        // cursor instruction the caller could never satisfy.
+        let message = error.to_string();
+        assert!(
+            message.contains("shared_parent_workspace_unavailable"),
+            "index={index}: {message}"
+        );
+        assert!(
+            !message.contains("inspection cursor"),
+            "index={index}: {message}"
+        );
+        // Nothing may be created or activated on a rejected create.
+        assert_eq!(
+            h.adapter.session_store.list_index_entries().await.len(),
+            before,
+            "index={index}"
+        );
+        assert_eq!(
+            h.activation.calls.load(Ordering::SeqCst),
+            0,
+            "index={index}"
+        );
+        assert!(h.agent_runners.read().await.is_empty(), "index={index}");
+    }
+}
+
 #[tokio::test]
 async fn spawn_depth_reload_changes_later_creation_without_rewriting_lineage() {
     let h = build_test_harness_with_storage(None, None, true).await;

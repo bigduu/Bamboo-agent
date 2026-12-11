@@ -10528,6 +10528,99 @@ mod tests {
         assert_eq!(executor.calls.load(Ordering::SeqCst), 5);
     }
 
+    /// Executor for the case where a legal create reaches the tool but no child
+    /// can be built — an unusable parent workspace is the common instance.
+    struct UnusableWorkspaceExecutor {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl bamboo_agent_core::tools::ToolExecutor for UnusableWorkspaceExecutor {
+        async fn execute(
+            &self,
+            _: &bamboo_agent_core::tools::ToolCall,
+        ) -> bamboo_agent_core::tools::executor::Result<bamboo_agent_core::tools::ToolResult>
+        {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(bamboo_agent_core::tools::ToolError::InvalidArguments(
+                "shared_parent_workspace_unavailable: SubAgent requires the parent's existing \
+                 absolute workspace; explicitly select a usable parent workspace before delegating"
+                    .into(),
+            ))
+        }
+
+        fn list_tools(&self) -> Vec<bamboo_agent_core::tools::ToolSchema> {
+            vec![bamboo_agent_core::tools::ToolSchema {
+                schema_type: "function".into(),
+                function: bamboo_agent_core::tools::FunctionSchema {
+                    name: "SubAgent".into(),
+                    description: "Delegate a task".into(),
+                    parameters: serde_json::json!({"type":"object", "properties":{}}),
+                },
+            }]
+        }
+    }
+
+    /// #3884: a create that never built a child because the workspace is
+    /// unusable must not spend the run-scoped delegation circuit. The run keeps
+    /// going, the caller sees the workspace reason every round, and nothing is
+    /// silently created.
+    #[tokio::test]
+    async fn unusable_workspace_refusals_never_stop_the_run_or_spend_the_circuit() {
+        use std::sync::atomic::Ordering;
+        let mut session = Session::new("unusable-workspace-loop", "model");
+        session.add_message(Message::user("Audit worktrees"));
+        let (tx, _rx) = tokio::sync::mpsc::channel(256);
+        // More calls than the circuit limit (3): a counted refusal would stop
+        // the run here, so finishing normally is the assertion.
+        let provider = Arc::new(DelegationLoopProvider {
+            calls: AtomicUsize::new(0),
+            finish_after: Some(5),
+            calls_per_round: 1,
+        });
+        let executor = Arc::new(UnusableWorkspaceExecutor {
+            calls: AtomicUsize::new(0),
+        });
+        let mut config = delegation_loop_config();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let mut state = e2e_loop_state(&session.id);
+        let complete = super::run_pipeline(
+            &mut session,
+            &tx,
+            provider.clone(),
+            executor.clone(),
+            &cancel,
+            &mut config,
+            &mut state,
+        )
+        .await
+        .expect("an argument refusal must not terminate the run");
+        assert!(complete);
+        // Every refused call still produced exactly one durable response, and
+        // each carries the real reason rather than generic shape guidance.
+        let refusals: Vec<_> = session
+            .messages
+            .iter()
+            .filter(|message| message.tool_success == Some(false))
+            .collect();
+        assert_eq!(refusals.len(), 5);
+        for message in &refusals {
+            assert!(
+                message
+                    .content
+                    .contains("shared_parent_workspace_unavailable"),
+                "{}",
+                message.content
+            );
+            assert!(
+                !message.content.contains("inspection cursor"),
+                "{}",
+                message.content
+            );
+        }
+        assert_eq!(executor.calls.load(Ordering::SeqCst), 5);
+    }
+
     struct MixedSubAgentLoopProvider {
         calls: AtomicUsize,
     }
