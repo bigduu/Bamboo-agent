@@ -70,21 +70,21 @@ pub(super) async fn maybe_handle_taskwrite(
         .is_some();
     let default_phase = is_plan_mode.then_some(bamboo_domain::TaskPhase::Planning);
 
-    let candidate = TaskTool::task_list_from_args_with_existing(
+    let candidate = TaskTool::task_list_with_feedback(
         &args,
         &session.id,
         tracked_plan.as_ref().or(existing_task_list),
         default_phase,
     )
-    .map(|mut list| {
+    .map(|(mut list, feedback)| {
         // A persisted Child may still carry a copy of its former shared plan.
         // Keep its items and publish the next revision under the Child's ID.
         list.session_id.clone_from(&session.id);
-        list
+        (list, feedback)
     });
     if status_update {
         let outcome = match candidate {
-            Ok(task_list) => {
+            Ok((task_list, _)) => {
                 apply_status_updates(
                     config,
                     session,
@@ -105,7 +105,7 @@ pub(super) async fn maybe_handle_taskwrite(
         };
         return Some(resolved);
     }
-    let task_list = candidate.ok()?;
+    let (task_list, feedback) = candidate.ok()?;
 
     // Keep the executing session in sync so this run's prompt context remains coherent.
     session.set_task_list(task_list.clone());
@@ -151,7 +151,11 @@ pub(super) async fn maybe_handle_taskwrite(
     } else {
         reinitialize_task_context(task_context, session, session_id, false);
     }
-    None
+    // A saved list may have generated or reused IDs. Return its actual references.
+    let receipt = feedback.receipt(session.task_list.as_ref()?)?;
+    let mut resolved = result.clone();
+    resolved.result = format!("{}\n{receipt}", resolved.result);
+    Some(resolved)
 }
 
 async fn apply_status_updates(

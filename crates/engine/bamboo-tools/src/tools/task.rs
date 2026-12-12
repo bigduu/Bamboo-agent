@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use bamboo_agent_core::{Tool, ToolCtx, ToolError, ToolOutcome, ToolResult};
-use bamboo_domain::{task_status_label, TaskItem, TaskItemStatus, TaskList};
+use bamboo_domain::{task_status_label, TaskEvidence, TaskItem, TaskItemStatus, TaskList};
 use bamboo_domain::{TaskPhase, TaskPriority};
 use serde::Deserialize;
 use serde_json::json;
@@ -18,21 +18,25 @@ enum TaskWrite {
     Update(Vec<TaskStatusUpdate>),
 }
 
+fn invalid_task_args(reason: impl std::fmt::Display) -> ToolError {
+    let details = json!({"schema": TaskTool::new().parameters_schema()});
+    ToolError::InvalidArguments(format!(
+        "Invalid Task args: {reason}. Use tasks for full replacement (content required) or updates for status changes (id required, no content).\n{details}"
+    ))
+}
+
 impl TaskWrite {
     fn parse(args: serde_json::Value) -> Result<Self, ToolError> {
-        let args: TaskArgsRaw = serde_json::from_value(args)
-            .map_err(|error| ToolError::InvalidArguments(format!("Invalid Task args: {error}")))?;
+        let args: TaskArgsRaw = serde_json::from_value(args).map_err(invalid_task_args)?;
         match (args.tasks, args.updates) {
             (Some(tasks), None) if !tasks.is_empty() => Ok(Self::Replace(tasks)),
             (None, Some(updates)) if !updates.is_empty() => Ok(Self::Update(updates)),
-            (Some(_), None) => Err(ToolError::InvalidArguments(
-                "Task requires a non-empty `tasks` array".into(),
+            (Some(_), None) => Err(invalid_task_args("Task requires a non-empty `tasks` array")),
+            (None, Some(_)) => Err(invalid_task_args(
+                "Task requires a non-empty `updates` array",
             )),
-            (None, Some(_)) => Err(ToolError::InvalidArguments(
-                "Task requires a non-empty `updates` array".into(),
-            )),
-            _ => Err(ToolError::InvalidArguments(
-                "Invalid Task args: send exactly one of `tasks` or `updates`".into(),
+            _ => Err(invalid_task_args(
+                "send exactly one of `tasks` or `updates`",
             )),
         }
     }
@@ -45,9 +49,11 @@ struct TaskStatusUpdate {
     status: TaskItemStatus,
     #[serde(default, rename = "criteriaMet", alias = "criteria_met")]
     criteria_met: Vec<String>,
+    evidence: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 struct TaskWriteItem {
     #[serde(default)]
     id: Option<String>,
@@ -151,7 +157,35 @@ fn parse_criterion_ref(value: &str) -> Option<usize> {
     None
 }
 
-fn missing_completion_criteria(required: &[String], criteria_met: &[String]) -> Vec<String> {
+fn criterion_ids(required: &[String]) -> Vec<String> {
+    (1..=required.len())
+        .map(|index| format!("c{index}"))
+        .collect()
+}
+
+struct CompletionGap {
+    expected: Vec<String>,
+    missing: Vec<usize>,
+    unmatched: Vec<usize>,
+}
+
+impl CompletionGap {
+    fn diagnostic(&self) -> serde_json::Value {
+        let missing: Vec<_> = self
+            .missing
+            .iter()
+            .map(|index| format!("c{index}"))
+            .collect();
+        json!({
+            "expected": self.expected,
+            "criterionIds": criterion_ids(&self.expected),
+            "missing": missing,
+            "unmatchedIndices": self.unmatched,
+        })
+    }
+}
+
+fn completion_gap(required: &[String], submitted: &[String]) -> Option<CompletionGap> {
     let mut required_lookup = HashMap::new();
     for (index, criterion) in required.iter().enumerate() {
         if let Some(normalized) = normalize_criterion(criterion) {
@@ -159,30 +193,27 @@ fn missing_completion_criteria(required: &[String], criteria_met: &[String]) -> 
         }
     }
 
-    let mut met_refs = HashSet::new();
-    for criterion in criteria_met {
-        if let Some(index) = parse_criterion_ref(criterion) {
-            met_refs.insert(index);
-            continue;
-        }
-        if let Some(normalized) = normalize_criterion(criterion) {
-            if let Some(index) = required_lookup.get(&normalized).copied() {
-                met_refs.insert(index);
-            }
+    let mut met = HashSet::new();
+    let mut unmatched = Vec::new();
+    for (position, value) in submitted.iter().enumerate() {
+        let index = parse_criterion_ref(value).or_else(|| {
+            normalize_criterion(value).and_then(|text| required_lookup.get(&text).copied())
+        });
+        if let Some(index) = index.filter(|index| *index <= required.len()) {
+            met.insert(index);
+        } else {
+            unmatched.push(position);
         }
     }
 
-    required
-        .iter()
-        .enumerate()
-        .filter_map(|(index, criterion)| {
-            if met_refs.contains(&(index + 1)) {
-                None
-            } else {
-                Some(criterion.trim().to_string())
-            }
-        })
-        .collect()
+    let missing: Vec<_> = (1..=required.len())
+        .filter(|index| !met.contains(index))
+        .collect();
+    (!missing.is_empty()).then(|| CompletionGap {
+        expected: required.to_vec(),
+        missing,
+        unmatched,
+    })
 }
 
 fn update_task_statuses(
@@ -206,21 +237,25 @@ fn update_task_statuses(
                 "Task status update requires a unique step ID: '{id}'"
             )));
         }
-        if item.status == update.status {
-            continue;
-        }
-        if update.status == TaskItemStatus::Completed {
-            let missing =
-                missing_completion_criteria(&item.completion_criteria, &update.criteria_met);
-            if !missing.is_empty() {
+        if item.status != update.status && update.status == TaskItemStatus::Completed {
+            if let Some(gap) = completion_gap(&item.completion_criteria, &update.criteria_met) {
+                let details = gap.diagnostic();
                 return Err(ToolError::InvalidArguments(format!(
-                    "Task step '{id}' is {}. Include missing completion criteria in criteriaMet: {}",
+                    "Task step '{id}' is {}. Include missing completion criteria by ID in criteriaMet. unmatchedIndices are zero-based positions in criteriaMet. Put proof in evidence.\n{details}",
                     task_status_label(&item.status),
-                    missing.join(" | ")
                 )));
             }
         }
         item.transition_to(update.status, None, None);
+        if let Some(summary) = normalize_optional_text(update.evidence) {
+            let note = TaskEvidence {
+                summary,
+                ..Default::default()
+            };
+            if !item.evidence.contains(&note) {
+                item.push_evidence(note);
+            }
+        }
     }
     list.updated_at = chrono::Utc::now();
     Ok(list)
@@ -272,6 +307,40 @@ fn find_next_existing_id_by_position(
 
 pub struct TaskTool;
 
+/// Completion diagnostics for the current write only. Never stored on the plan.
+#[derive(Default)]
+pub struct TaskCompletionFeedback {
+    gaps: HashMap<String, CompletionGap>,
+}
+
+impl TaskCompletionFeedback {
+    /// Describe the saved plan, after step IDs and criteria have been normalized.
+    pub fn receipt(&self, list: &TaskList) -> Option<serde_json::Value> {
+        let steps: Vec<_> = list
+            .items
+            .iter()
+            .filter(|item| !item.completion_criteria.is_empty())
+            .map(|item| {
+                let mut step = json!({
+                    "id": item.id,
+                    "status": task_status_label(&item.status),
+                    "completionCriteria": item.completion_criteria,
+                    "criterionIds": criterion_ids(&item.completion_criteria),
+                });
+                // A save can adopt a newer revision. Never attach a stale rejection to it.
+                if let Some(gap) = self.gaps.get(&item.id).filter(|gap| {
+                    item.status == TaskItemStatus::InProgress
+                        && item.completion_criteria == gap.expected
+                }) {
+                    step["completionGap"] = gap.diagnostic();
+                }
+                step
+            })
+            .collect();
+        (!steps.is_empty()).then(|| json!({"steps":steps}))
+    }
+}
+
 impl TaskTool {
     pub fn new() -> Self {
         Self
@@ -290,7 +359,26 @@ impl TaskTool {
         existing: Option<&TaskList>,
         default_phase: Option<TaskPhase>,
     ) -> Result<TaskList, ToolError> {
-        Self::parse_task_list(args, session_id, existing, default_phase, true)
+        Self::task_list_with_feedback(args, session_id, existing, default_phase)
+            .map(|(list, _)| list)
+    }
+
+    /// Normalize a session plan and retain any rejected completion claims for the caller.
+    pub fn task_list_with_feedback(
+        args: &serde_json::Value,
+        session_id: &str,
+        existing: Option<&TaskList>,
+        default_phase: Option<TaskPhase>,
+    ) -> Result<(TaskList, TaskCompletionFeedback), ToolError> {
+        let mut feedback = TaskCompletionFeedback::default();
+        let list = Self::parse_task_list(
+            args,
+            session_id,
+            existing,
+            default_phase,
+            Some(&mut feedback),
+        )?;
+        Ok((list, feedback))
     }
 
     /// Normalize a private Work plan while preserving each Worker-reported status.
@@ -304,7 +392,7 @@ impl TaskTool {
                 "Private Work plans require the full `tasks` list".into(),
             ));
         }
-        Self::parse_task_list(args, session_id, existing, None, false)
+        Self::parse_task_list(args, session_id, existing, None, None)
     }
 
     fn parse_task_list(
@@ -312,7 +400,7 @@ impl TaskTool {
         session_id: &str,
         existing: Option<&TaskList>,
         default_phase: Option<TaskPhase>,
-        enforce_completion_criteria: bool,
+        mut feedback: Option<&mut TaskCompletionFeedback>,
     ) -> Result<TaskList, ToolError> {
         let items_source = match TaskWrite::parse(args.clone())? {
             TaskWrite::Replace(items) => items,
@@ -414,18 +502,22 @@ impl TaskTool {
 
             let mut effective_status = status;
             let mut gate_note: Option<String> = None;
-            if enforce_completion_criteria
-                && matches!(effective_status, TaskItemStatus::Completed)
-                && !completion_criteria.is_empty()
+            if let Some(report) = feedback
+                .as_deref_mut()
+                .filter(|_| effective_status == TaskItemStatus::Completed)
             {
-                let criteria_met = normalize_string_list(task.criteria_met);
-                let missing = missing_completion_criteria(&completion_criteria, &criteria_met);
-                if !missing.is_empty() {
+                if let Some(gap) = completion_gap(&completion_criteria, &task.criteria_met) {
                     effective_status = TaskItemStatus::InProgress;
+                    let missing: Vec<_> = gap
+                        .missing
+                        .iter()
+                        .map(|index| &completion_criteria[index - 1])
+                        .collect();
                     gate_note = Some(format!(
-                        "Completion criteria not fully met; keeping task in_progress. Missing: {}",
-                        missing.join(" | ")
+                        "Completion criteria not fully met. Keeping task in_progress. Missing: {}",
+                        json!(missing)
                     ));
+                    report.gaps.insert(task_id.clone(), gap);
                 }
             }
 
@@ -489,10 +581,15 @@ impl Tool for TaskTool {
     }
 
     fn description(&self) -> &str {
-        "Manage the current task list. Use updates to change existing step statuses by stable id and keep every other step. Use tasks to create or replace the entire list, including all steps to retain. Send only one of updates or tasks. In tasks, use parentId for groups and dependsOn for acyclic prerequisites. Start steps with satisfied prerequisites and keep one locally executing item in_progress. When completing a step, include each verified completion criterion in criteriaMet."
+        "Manage the current task list. Use updates to change existing step statuses by stable id and keep every other step. Use tasks to create or replace the entire list, including all steps to retain. Send only one of updates or tasks. In tasks, use parentId for groups and dependsOn for acyclic prerequisites. Start steps with satisfied prerequisites and keep one locally executing item in_progress. To complete a step, send all verified criterion IDs (c1, c2, ...) in criteriaMet. Use updates[].evidence for a separate proof note."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
+        let criteria_met = json!({
+            "type": "array",
+            "description": "Verified IDs for this step in the current list (c1 = first completion criterion, c2 = second, etc.) or the matching criterion text.",
+            "items": { "type": "string" }
+        });
         json!({
             "type": "object",
             "properties": {
@@ -528,10 +625,7 @@ impl Tool for TaskTool {
                                 "type": "array",
                                 "items": { "type": "string" }
                             },
-                            "criteriaMet": {
-                                "type": "array",
-                                "items": { "type": "string" }
-                            }
+                            "criteriaMet": criteria_met
                         },
                         "required": ["content", "status"],
                         "additionalProperties": false
@@ -549,10 +643,8 @@ impl Tool for TaskTool {
                                 "type": "string",
                                 "enum": ["pending", "in_progress", "completed", "blocked"]
                             },
-                            "criteriaMet": {
-                                "type": "array",
-                                "items": { "type": "string" }
-                            }
+                            "criteriaMet": criteria_met,
+                            "evidence": {"type":"string", "description":"Optional proof note. Does not satisfy a criterion by itself."}
                         },
                         "required": ["id", "status"],
                         "additionalProperties": false
@@ -643,6 +735,103 @@ mod tests {
         assert!(
             matches!(err, ToolError::InvalidArguments(msg) if msg.contains("Invalid Task args"))
         );
+    }
+
+    fn diagnostic(error: ToolError) -> serde_json::Value {
+        let message = error.to_string();
+        serde_json::from_str(message.lines().last().unwrap())
+            .unwrap_or_else(|_| panic!("{message}"))
+    }
+
+    #[test]
+    fn task_criteria_report_unmatched_input_positions_without_splitting_prose() {
+        let plan = TaskTool::task_list_from_args(
+            &json!({"tasks":[{
+                "id":"step", "content":"检查", "status":"in_progress",
+                "completionCriteria":["说明 | 已完成", "issue 已创建并回填链接"]
+            }]}),
+            "session",
+        )
+        .unwrap();
+        let update = |met| {
+            TaskTool::task_list_from_args_with_existing(
+                &json!({"updates":[{"id":"step","status":"completed","criteriaMet":met}]}),
+                "session",
+                Some(&plan),
+                None,
+            )
+        };
+        let error = diagnostic(
+            update(json!(["c1", "issue 已创建并回填链接：3907/3908", "c9"])).unwrap_err(),
+        );
+        assert_eq!(
+            error["expected"],
+            json!(["说明 | 已完成", "issue 已创建并回填链接"])
+        );
+        assert_eq!(error["unmatchedIndices"], json!([1, 2]));
+        assert_eq!(error["missing"], json!(["c2"]));
+        assert_eq!(error["criterionIds"], json!(["c1", "c2"]));
+        assert_eq!(plan.items[0].status, TaskItemStatus::InProgress);
+        let omitted = diagnostic(update(json!([])).unwrap_err());
+        assert_eq!(omitted["missing"], json!(["c1", "c2"]));
+        assert_eq!(omitted["unmatchedIndices"], json!([]));
+        for met in [
+            error["criterionIds"].clone(),
+            json!(["criterion-2", "说明 | 已完成"]),
+        ] {
+            assert_eq!(
+                update(met).unwrap().items[0].status,
+                TaskItemStatus::Completed
+            );
+        }
+    }
+
+    #[test]
+    fn task_evidence_is_idempotent_and_cannot_replace_a_criterion() {
+        let plan = TaskTool::task_list_from_args(
+            &json!({"tasks":[{
+                "id":"t", "content":"Verify", "status":"pending", "completionCriteria":["tests"]
+            }]}),
+            "session",
+        )
+        .unwrap();
+        let apply = |list: &TaskList, met| {
+            TaskTool::task_list_from_args_with_existing(
+                &json!({"updates":[{"id":"t","status":"completed","criteriaMet":met,"evidence":"  CI #42  "}]}),
+                "session",
+                Some(list),
+                None,
+            )
+        };
+        assert!(apply(&plan, json!([])).is_err());
+        assert!(plan.items[0].evidence.is_empty());
+        let done = apply(&plan, json!(["c1"])).unwrap();
+        let retried = apply(&done, json!(["c1"])).unwrap();
+        assert_eq!(retried.items[0].evidence.len(), 1);
+        assert_eq!(retried.items[0].evidence[0].summary, "CI #42");
+    }
+
+    #[test]
+    fn task_criteria_argument_errors_return_the_published_schema() {
+        let schema = TaskTool::new().parameters_schema();
+        for args in [
+            json!({"updates":[{"id":"t1","content":"proof","status":"completed"}]}),
+            json!({"updates":[{"status":"pending"}]}),
+            json!({"tasks":[{"status":"pending"}]}),
+            json!({"tasks":[{"content":"test","status":"pending","unknown":true}]}),
+        ] {
+            let err = TaskTool::task_list_from_args(&args, "session").unwrap_err();
+            let details = diagnostic(err);
+            assert_eq!(details["schema"], schema);
+        }
+        for field in ["updates", "tasks"] {
+            assert!(
+                schema["properties"][field]["items"]["properties"]["criteriaMet"]["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("c1")
+            );
+        }
     }
 
     #[test]
@@ -931,18 +1120,20 @@ mod tests {
 
     #[test]
     fn task_list_from_args_completion_gate_keeps_task_in_progress_when_criteria_unmet() {
-        let list = TaskTool::task_list_from_args(
+        let (list, feedback) = TaskTool::task_list_with_feedback(
             &json!({
                 "tasks": [
                     {
                         "content": "Release package",
                         "status": "completed",
                         "completionCriteria": ["tests pass", "docs updated"],
-                        "criteriaMet": ["c1"]
+                        "criteriaMet": ["c1", "not done"]
                     }
                 ]
             }),
             "session_7",
+            None,
+            None,
         )
         .expect("task list should parse");
 
@@ -950,6 +1141,16 @@ mod tests {
         assert!(list.items[0]
             .notes
             .contains("Completion criteria not fully met"));
+        assert!(list.items[0].notes.contains("docs updated"));
+        let receipt = feedback.receipt(&list).unwrap();
+        let step = &receipt["steps"][0];
+        assert_eq!(step["status"], "in_progress");
+        assert_eq!(step["completionGap"]["unmatchedIndices"], json!([1]));
+        assert_eq!(step["completionGap"]["missing"], json!(["c2"]));
+        assert_eq!(
+            step["completionGap"]["expected"],
+            json!(["tests pass", "docs updated"])
+        );
     }
 
     #[test]
