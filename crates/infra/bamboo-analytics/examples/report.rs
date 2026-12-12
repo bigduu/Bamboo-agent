@@ -171,6 +171,10 @@ fn main() -> ExitCode {
         }
     };
     println!("Nominal window fractions and steady-state mean prompts. Runtime reserves and partial epochs can change realized costs.");
+    if opts.candidate_ratios.is_empty() {
+        println!("No default sweep candidate exceeds the configured target ratio.");
+        return ExitCode::SUCCESS;
+    }
     match db.threshold_sweep(&opts) {
         Ok(report) => {
             println!(
@@ -263,7 +267,8 @@ fn sweep_options(
                 Err(error) => return Err(error.into()),
             }
         };
-        opts.current_trigger_ratio = settings.context_management.trigger_usage_ratio;
+        opts.current_trigger_ratio =
+            (100.0 * settings.context_management.trigger_usage_ratio).floor() / 100.0;
         let target_percent = (100.0 * settings.context_management.target_usage_ratio).floor();
         opts.candidate_ratios
             .retain(|ratio| (ratio * 100.0).floor() > target_percent);
@@ -286,6 +291,23 @@ fn truncate(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn home_policy_uses_runtime_percent_and_handles_targets_above_the_grid() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join("config.json");
+        for (trigger, target, expected) in [(0.409, 0.25, 0.40), (1.0, 0.95, 1.0)] {
+            let policy = serde_json::json!({"context_management":{
+                "trigger_usage_ratio":trigger, "target_usage_ratio":target
+            }});
+            std::fs::write(&file, policy.to_string()).unwrap();
+            let (opts, _) = sweep_options(home.path().to_str().unwrap(), None).unwrap();
+            assert_eq!(opts.current_trigger_ratio, expected);
+            if target == 0.95 {
+                assert!(opts.candidate_ratios.is_empty());
+            }
+        }
+    }
 
     #[test]
     fn home_policy_controls_baseline_and_eligible_candidates() {

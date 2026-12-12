@@ -178,7 +178,7 @@ mod tests {
 
     #[test]
     fn missing_first_measurement_cannot_be_replaced_by_a_later_call() {
-        for field in ["max_context_tokens", "input_tokens"] {
+        for field in ["max_context_tokens", "input_tokens", "ts"] {
             let mut rows = Vec::new();
             for epoch in 0..4 {
                 for round in 0..10 {
@@ -198,6 +198,52 @@ mod tests {
             assert_eq!(report.groups[0].post_compaction_prompt_tokens, None);
             assert!(report.groups[0].candidates.is_empty());
         }
+    }
+
+    #[test]
+    fn missing_interior_prompts_preserve_rounds_and_growth() {
+        let rows = (0..4).flat_map(|epoch| {
+            (0..10).map(move |round| {
+                let mut row = usage(epoch, round);
+                if (2..=6).contains(&round) {
+                    row["input_tokens"] = Value::Null;
+                    row["cache_read_input_tokens"] = Value::Null;
+                }
+                row
+            })
+        });
+        let report = replay(rows, &Default::default());
+        assert_eq!(report.excluded.rows_without_prompt, 20);
+        let group = &report.groups[0];
+        assert_eq!(group.rounds, 40);
+        assert_eq!(group.growth_tokens_per_round, 1000.0);
+        assert!(matches!(
+            group.recommendation,
+            Recommendation::Band {
+                best_ratio: 0.55,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn an_epoch_without_prompt_measurements_still_vetoes_truncation() {
+        let mut rows: Vec<_> = (0..4)
+            .flat_map(|epoch| (0..10).map(move |round| usage(epoch, round)))
+            .collect();
+        let mut truncated = usage(4, 0);
+        truncated["input_tokens"] = Value::Null;
+        truncated["cache_read_input_tokens"] = Value::Null;
+        truncated["truncation_occurred"] = json!(true);
+        rows.push(truncated);
+        let report = replay(rows, &Default::default());
+        assert_eq!(report.excluded.rows_without_prompt, 1);
+        assert!(matches!(
+            report.groups[0].recommendation,
+            Recommendation::InsufficientSample {
+                reason: "observed truncation or budget overflow"
+            }
+        ));
     }
 
     #[test]

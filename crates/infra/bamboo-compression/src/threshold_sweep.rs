@@ -182,6 +182,7 @@ impl SweepGroup {
         opts: &ThresholdSweepOptions,
         ratios: &[f64],
         veto: bool,
+        measured_rounds: usize,
         sessions: &BTreeMap<String, usize>,
     ) {
         let Some(p0) = self.post_compaction_prompt_tokens else {
@@ -193,7 +194,7 @@ impl SweepGroup {
             };
             return;
         }
-        if self.rounds < 10 || self.epochs < 3 || self.growth_tokens_per_round <= 0.0 {
+        if measured_rounds < 10 || self.epochs < 3 || self.growth_tokens_per_round <= 0.0 {
             return;
         }
         let current = self
@@ -281,11 +282,7 @@ pub fn threshold_sweep(
             excluded.calls_without_epoch += 1;
             continue;
         };
-        if row.session_id.is_empty()
-            || row.ts.is_empty()
-            || row.provider.is_empty()
-            || row.model.is_empty()
-        {
+        if row.session_id.is_empty() || row.provider.is_empty() || row.model.is_empty() {
             excluded.incomplete_identity += 1;
             continue;
         }
@@ -302,7 +299,7 @@ pub fn threshold_sweep(
     #[derive(Default)]
     struct Measurements {
         sessions: BTreeMap<String, usize>,
-        rounds: usize,
+        measured_rounds: usize,
         starts: Vec<u64>,
         peaks: Vec<u64>,
         summaries: Vec<u64>,
@@ -315,7 +312,9 @@ pub fn threshold_sweep(
     for ((provider, model, session, epoch), mut calls) in epochs {
         calls.sort_by(|a, b| a.ts.cmp(&b.ts));
         let reset = &calls[0];
-        let reset_prompt = (reset.reset_reason.as_deref() == Some("compression")
+        let ordered = !reset.ts.is_empty();
+        let reset_prompt = (ordered
+            && reset.reset_reason.as_deref() == Some("compression")
             && reset.window.unwrap_or(0) > 0
             && !reset.retrieval_window)
             .then_some(reset.prompt)
@@ -324,13 +323,11 @@ pub fn threshold_sweep(
         let veto = calls
             .iter()
             .any(|r| !r.retrieval_window && r.truncation_or_overflow);
-        calls.retain(|r| {
-            if r.window.unwrap_or(0) == 0 {
+        calls.retain(|row| {
+            if row.window.unwrap_or(0) == 0 {
                 excluded.rows_without_window += 1;
-            } else if r.retrieval_window {
+            } else if row.retrieval_window {
                 excluded.retrieval_window_calls += 1;
-            } else if r.prompt.unwrap_or(0) == 0 {
-                excluded.rows_without_prompt += 1;
             } else {
                 return true;
             }
@@ -347,33 +344,58 @@ pub fn threshold_sweep(
         });
         previous = Some((identity, epoch));
         let m = groups.entry((provider, model, window)).or_default();
-        let first = &calls[0];
-        let peak = calls.iter().filter_map(|r| r.prompt).max().unwrap();
+        m.veto |= veto;
+        *m.sessions.entry(session).or_default() += calls.len();
         if transition {
             m.starts.extend(reset_prompt);
         }
-        m.rounds += calls.len();
-        *m.sessions.entry(session).or_default() += calls.len();
-        m.peaks.push(peak);
         m.summaries
             .extend(calls.iter().map(|r| r.summary).filter(|&s| s > 0));
-        m.growth += (peak - first.prompt.expect("measured prompt")) as f64;
-        m.intervals += (calls.len() - 1).max(1);
-        m.veto |= veto;
+
+        // Preserve each measurement's round index across gaps in telemetry.
+        let samples: Vec<_> = calls
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| {
+                if row.ts.is_empty() {
+                    excluded.incomplete_identity += 1;
+                    return None;
+                }
+                let prompt = row.prompt.filter(|&tokens| tokens > 0);
+                if prompt.is_none() {
+                    excluded.rows_without_prompt += 1;
+                }
+                prompt.map(|tokens| (index, tokens))
+            })
+            .collect();
+        if let (Some(&(first_index, first)), Some(&(last_index, _))) =
+            (samples.first(), samples.last())
+        {
+            let peak = samples.iter().map(|&(_, tokens)| tokens).max().unwrap();
+            m.peaks.push(peak);
+            m.measured_rounds += samples.len();
+            if ordered {
+                m.growth += (peak - first) as f64;
+                m.intervals += (last_index - first_index).max(1);
+            }
+        }
     }
     let mut reports = Vec::with_capacity(groups.len());
     for ((provider, model, window_tokens), mut measured) in groups {
+        let Some(observed_trigger_tokens) = median(&mut measured.peaks) else {
+            continue;
+        };
         let mut group = SweepGroup {
             provider,
             model,
             window_tokens,
             sessions: measured.sessions.len(),
-            rounds: measured.rounds,
+            rounds: measured.sessions.values().sum(),
             epochs: measured.starts.len(),
             current_trigger_ratio: opts.current_trigger_ratio,
             post_compaction_prompt_tokens: median(&mut measured.starts),
-            growth_tokens_per_round: measured.growth / measured.intervals as f64,
-            observed_trigger_tokens: median(&mut measured.peaks).unwrap(),
+            growth_tokens_per_round: measured.growth / measured.intervals.max(1) as f64,
+            observed_trigger_tokens,
             summary_tokens_p50: median(&mut measured.summaries),
             candidates: Vec::new(),
             recommendation: Recommendation::InsufficientSample {
@@ -381,7 +403,13 @@ pub fn threshold_sweep(
                     "requires ten rounds, three measured compactions and positive prompt growth",
             },
         };
-        group.recommend(opts, &ratios, measured.veto, &measured.sessions);
+        group.recommend(
+            opts,
+            &ratios,
+            measured.veto,
+            measured.measured_rounds,
+            &measured.sessions,
+        );
         reports.push(group);
     }
     Ok(ThresholdSweepReport {
