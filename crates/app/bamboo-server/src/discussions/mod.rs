@@ -16,6 +16,7 @@ mod delivery;
 pub(crate) mod guests;
 mod guide;
 pub(crate) mod http;
+mod management;
 mod mentions;
 mod store;
 #[cfg(test)]
@@ -27,6 +28,7 @@ pub(crate) const FEATURE: &str = "agent_discussions_v1";
 pub(crate) const MULTIPLE_MENTIONS_FEATURE: &str = "agent_discussion_multi_mentions_v1";
 pub(crate) const PARTICIPATION_FEATURE: &str = "agent_discussion_participation_v1";
 pub(crate) const ACTIVITY_FEATURE: &str = "agent_discussion_activity_v1";
+pub(crate) const MANAGEMENT_FEATURE: &str = "agent_discussion_management_v1";
 const MAX_GROUPS: usize = 16;
 const MAX_MEMBERS: usize = 24;
 const MAX_MESSAGES: usize = 1_000;
@@ -87,6 +89,10 @@ pub(super) struct Settings {
 #[derive(Serialize, Deserialize)]
 pub(super) struct Group {
     name: String,
+    #[serde(default)]
+    revision: u64,
+    #[serde(default)]
+    placement: Option<management::Placement>,
     messages: Vec<Message>,
     #[serde(default)]
     guests: guests::Guests,
@@ -126,6 +132,9 @@ impl ParticipationStart {
 
 #[derive(Serialize)]
 pub(super) struct BindingSummary {
+    revision: u64,
+    archived: bool,
+    placement: Option<management::Placement>,
     group_id: Uuid,
     title: String,
     member: Member,
@@ -164,7 +173,14 @@ impl Binding {
 
 fn summary(state: &store::State, primary: &Binding) -> Option<BindingSummary> {
     let group = state.groups.get(&primary.group_id)?;
-    Some(BindingSummary {
+    Some(summary_for(state, primary, group))
+}
+
+fn summary_for(state: &store::State, primary: &Binding, group: &Group) -> BindingSummary {
+    BindingSummary {
+        revision: group.revision,
+        archived: state.archived.contains_key(&primary.group_id),
+        placement: group.placement.clone(),
         group_id: primary.group_id,
         title: group.name.clone(),
         member: primary.member.clone(),
@@ -181,7 +197,7 @@ fn summary(state: &store::State, primary: &Binding) -> Option<BindingSummary> {
                 auto_participate: binding.auto_participate,
             })
             .collect(),
-    })
+    }
 }
 
 fn group_summary(state: &store::State, id: Uuid) -> Result<BindingSummary> {
@@ -526,11 +542,16 @@ impl Discussions {
                     }
                     return Err(invalid("This discussion identity is already in use"));
                 }
-                check_binding_limit(state.groups.len())?;
+                if state.deleted.contains(&id) {
+                    return Err(invalid("This discussion identity has been retired"));
+                }
+                check_binding_limit(state.groups.len() + state.archived.len())?;
                 state.groups.insert(
                     id,
                     Group {
                         name: title.clone(),
+                        revision: 0,
+                        placement: None,
                         messages: Vec::new(),
                         guests: guests::Guests::default(),
                     },
