@@ -278,11 +278,16 @@ fn server_jsonl_scan_matches_duckdb_report_on_the_same_session_file() {
     let mut file = std::fs::File::create(child.join("token-usage.jsonl")).unwrap();
     for epoch in 0..4 {
         for round in 0..10 {
-            let row = serde_json::json!({"session_id":"child","provider":"p","model":"m",
+            let mut row = serde_json::json!({"session_id":"child","provider":"p","model":"m",
                 "ts":format!("2026-12-01T00:{epoch:02}:{round:02}Z"), "model_context_epoch":epoch,
                 "model_context_reset_reason":"compression","max_context_tokens":100000,
                 "input_tokens":500,"cache_read_input_tokens":17000+1000*round,"cache_creation_input_tokens":500,
                 "cache_write_input_tokens":1000,"summary_tokens":if round==0 {1800} else {0}});
+            writeln!(file, "{row}").unwrap();
+            row["model"] = serde_json::json!("undated");
+            if epoch > 0 && round == 0 {
+                row["ts"] = serde_json::Value::Null;
+            }
             writeln!(file, "{row}").unwrap();
         }
     }
@@ -301,6 +306,12 @@ fn server_jsonl_scan_matches_duckdb_report_on_the_same_session_file() {
         .unwrap();
     assert!(!server.groups[0].candidates.is_empty());
     assert_eq!(server.excluded.calls_without_epoch, 1);
+    assert_eq!(server.excluded.incomplete_identity, 3);
+    assert!(server.groups[1].post_compaction_prompt_tokens.is_none());
+    assert!(server.groups[1].candidates.is_empty());
+    let tomorrow = date.succ_opt().unwrap();
+    let empty = scan_session_logs(&sessions, tomorrow, tomorrow, &options).unwrap();
+    assert!(empty.groups.is_empty());
     assert_eq!(
         serde_json::to_value(server).unwrap(),
         serde_json::to_value(offline).unwrap()

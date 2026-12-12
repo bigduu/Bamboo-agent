@@ -8,7 +8,7 @@ use std::path::Path;
 
 #[derive(Deserialize)]
 struct LoggedCall {
-    ts: DateTime<Utc>,
+    ts: Option<DateTime<Utc>>,
     session_id: Option<String>,
     provider: Option<String>,
     model: Option<String>,
@@ -37,7 +37,10 @@ impl LoggedCall {
             session_id: self.session_id.unwrap_or_default(),
             provider: self.provider.unwrap_or_default(),
             model: self.model.unwrap_or_default(),
-            ts: self.ts.to_rfc3339_opts(SecondsFormat::Nanos, true),
+            ts: self
+                .ts
+                .map(|ts| ts.to_rfc3339_opts(SecondsFormat::Nanos, true))
+                .unwrap_or_default(),
             epoch: self.model_context_epoch,
             reset_reason: self.model_context_reset_reason,
             window: self.max_context_tokens,
@@ -65,18 +68,33 @@ fn read_file(
 ) -> io::Result<()> {
     let mut reader = BufReader::new(file);
     let mut line = Vec::new();
+    let first = rows.len();
+    let mut undated = Vec::new();
     loop {
         line.clear();
         if reader.read_until(b'\n', &mut line)? == 0 {
-            return Ok(());
+            break;
         }
         // An interrupted append or malformed older line must not discard other calls.
         if let Ok(call) = serde_json::from_slice::<LoggedCall>(&line) {
-            if (start..=end).contains(&call.ts.date_naive()) {
-                rows.push(call.into_row());
+            match call.ts {
+                Some(ts) if (start..=end).contains(&ts.date_naive()) => rows.push(call.into_row()),
+                None if call.model_context_epoch.is_some() => undated.push(call.into_row()),
+                _ => {}
             }
         }
     }
+    // An undated call makes the reset ambiguous only in its own epoch.
+    // It must never create a group outside the requested range.
+    if !undated.is_empty() {
+        fn key(row: &ThresholdSweepRow) -> (&str, &str, &str, Option<u64>) {
+            (&row.session_id, &row.provider, &row.model, row.epoch)
+        }
+        let included: std::collections::HashSet<_> = rows[first..].iter().map(key).collect();
+        undated.retain(|row| included.contains(&key(row)));
+        rows.extend(undated);
+    }
+    Ok(())
 }
 
 /// Scan root and nested session sidecars over an inclusive UTC date range.

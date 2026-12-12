@@ -27,6 +27,18 @@ struct DateRange {
     end_date: NaiveDate,
 }
 
+// The config floors ratio * 100. The nearest f64 for 29%, 57% or 58%
+// falls just below its own boundary when multiplied back.
+fn ratio_for_percent(percent: u8) -> f64 {
+    let percent = f64::from(percent);
+    let ratio = percent / 100.0;
+    if ratio * 100.0 < percent {
+        ratio.next_up()
+    } else {
+        ratio
+    }
+}
+
 impl SweepQuery {
     fn range(&self) -> Result<DateRange, &'static str> {
         let end_date = self.end_date.unwrap_or_else(|| Utc::now().date_naive());
@@ -156,7 +168,7 @@ pub async fn compression_threshold_sweep(
         .into_iter()
         .filter_map(|r| {
             let percent = (r * 100.0).floor() as u8;
-            (percent > target_percent).then_some(f64::from(percent) / 100.0)
+            (percent > target_percent).then_some(ratio_for_percent(percent))
         })
         .collect();
     ratios.sort_by(f64::total_cmp);
@@ -179,7 +191,7 @@ pub async fn compression_threshold_sweep(
     let sessions = state.app_data_dir.join("sessions");
     let result = tokio::task::spawn_blocking(move || {
         let _gate = gate;
-        let current_trigger_ratio = f64::from(key.trigger_percent) / 100.0;
+        let current_trigger_ratio = ratio_for_percent(key.trigger_percent);
         let no_candidates = key.ratios.is_empty();
         let opts = ThresholdSweepOptions {
             candidate_ratios: if no_candidates {
@@ -228,6 +240,15 @@ pub async fn compression_threshold_sweep(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effective_percent_survives_a_config_round_trip() {
+        for percent in 1..=100 {
+            let encoded = serde_json::to_string(&ratio_for_percent(percent)).unwrap();
+            let decoded: f64 = serde_json::from_str(&encoded).unwrap();
+            assert_eq!((decoded * 100.0).floor() as u8, percent, "{encoded}");
+        }
+    }
 
     #[actix_web::test]
     async fn cached_requests_finish_while_an_unrelated_scan_owns_the_gate() {
