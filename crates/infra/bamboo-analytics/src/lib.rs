@@ -126,6 +126,10 @@ impl TokenUsageDb {
             }
         }
         let optional_columns = [
+            ("session_id", "NULL::VARCHAR"),
+            ("ts", "NULL::VARCHAR"),
+            ("provider", "NULL::VARCHAR"),
+            ("model", "NULL::VARCHAR"),
             ("max_context_tokens", "NULL::BIGINT"),
             ("summary_tokens", "NULL::BIGINT"),
             ("segments_removed", "NULL::BIGINT"),

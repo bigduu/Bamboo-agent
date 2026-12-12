@@ -1021,6 +1021,7 @@ name = "bamboo-analytics"
 version = "0.0.0"
 dependencies = [
  "bamboo-compression",
+ "bamboo-config",
  "duckdb",
  "rusqlite",
  "serde",

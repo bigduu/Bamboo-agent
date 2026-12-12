@@ -10,14 +10,14 @@ impl TokenUsageDb {
                        + coalesce(cache_creation_input_tokens,0) AS billed_prompt
                 FROM token_usage
             )
-            SELECT session_id::VARCHAR, ts::VARCHAR, provider::VARCHAR, model::VARCHAR,
+            SELECT coalesce(session_id::VARCHAR,''), coalesce(ts::VARCHAR,''), coalesce(provider::VARCHAR,''), coalesce(model::VARCHAR,''),
                    try_cast(model_context_epoch AS UBIGINT), model_context_reset_reason::VARCHAR,
                    try_cast(max_context_tokens AS UBIGINT),
-                   greatest(0, CASE WHEN billed_prompt > 0 THEN billed_prompt ELSE coalesce(total_tokens,0) END)::UBIGINT,
+                   try_cast(CASE WHEN billed_prompt > 0 THEN billed_prompt WHEN total_tokens > 0 THEN total_tokens END AS UBIGINT),
                    greatest(0, coalesce(summary_tokens,0))::UBIGINT,
                    coalesce(truncation_occurred,false) OR
-                       (coalesce(budget_limit,0)>0 AND coalesce(total_tokens,0)>budget_limit),
-                   segments_removed
+                       (coalesce(budget_limit,0)>0 AND greatest(coalesce(total_tokens,0),billed_prompt)>budget_limit),
+                   coalesce(context_management_strategy::VARCHAR,'') = 'retrieval_window', segments_removed
             FROM calls ORDER BY session_id, ts
         "#)?;
         let rows = stmt
@@ -33,6 +33,7 @@ impl TokenUsageDb {
                     prompt: row.get(7)?,
                     summary: row.get(8)?,
                     truncation_or_overflow: row.get(9)?,
+                    retrieval_window: row.get(10)?,
                 })
             })?
             .collect::<duckdb::Result<Vec<_>>>()?;
@@ -145,5 +146,76 @@ mod tests {
             0.0
         );
         assert!(best.expected_compaction_seconds.is_none());
+    }
+    #[test]
+    fn repeating_independent_sessions_preserves_the_curve_shape() {
+        let dataset = |copies: usize| {
+            let mut rows = Vec::new();
+            for session in 0..copies {
+                for epoch in 0..4 {
+                    for round in 0..10 {
+                        let mut row = usage(epoch, round);
+                        row["session_id"] = json!(format!("session-{session}"));
+                        rows.push(row);
+                    }
+                }
+            }
+            replay(rows, &Default::default())
+        };
+        let single = dataset(1);
+        let many = dataset(10);
+        for (one, ten) in single.groups[0]
+            .candidates
+            .iter()
+            .zip(&many.groups[0].candidates)
+        {
+            assert!((ten.expected_compactions - 10.0 * one.expected_compactions).abs() < 1e-9);
+            assert!(
+                (ten.total_prompt_equiv_tokens - 10.0 * one.total_prompt_equiv_tokens).abs() < 1e-8
+            );
+        }
+    }
+
+    #[test]
+    fn missing_first_measurement_cannot_be_replaced_by_a_later_call() {
+        for field in ["max_context_tokens", "input_tokens"] {
+            let mut rows = Vec::new();
+            for epoch in 0..4 {
+                for round in 0..10 {
+                    let mut row = usage(epoch, round);
+                    if epoch > 0 && round == 0 {
+                        row[field] = Value::Null;
+                        if field == "input_tokens" {
+                            row["cache_read_input_tokens"] = Value::Null;
+                        }
+                    }
+                    rows.push(row);
+                }
+            }
+            rows.push(json!({"ts":"trailing"}));
+            let report = replay(rows, &Default::default());
+            assert_eq!(report.excluded.calls_without_epoch, 1);
+            assert_eq!(report.groups[0].post_compaction_prompt_tokens, None);
+            assert!(report.groups[0].candidates.is_empty());
+        }
+    }
+
+    #[test]
+    fn retrieval_archives_and_over_budget_provider_usage_do_not_produce_a_band() {
+        let rows: Vec<_> = (0..4)
+            .flat_map(|e| (0..10).map(move |r| usage(e, r)))
+            .collect();
+        let mut retrieval = rows.clone();
+        for row in &mut retrieval {
+            row["context_management_strategy"] = json!("retrieval_window");
+        }
+        let report = replay(retrieval, &Default::default());
+        assert_eq!(report.excluded.retrieval_window_calls, 40);
+        assert!(report.groups.is_empty());
+        let mut overflow = rows;
+        overflow[0]["budget_limit"] = json!(17000);
+        overflow[0]["total_tokens"] = json!(100);
+        let report = replay(overflow, &Default::default());
+        assert!(report.groups[0].candidates.is_empty());
     }
 }

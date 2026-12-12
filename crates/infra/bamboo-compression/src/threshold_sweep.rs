@@ -3,14 +3,18 @@
 //! Expected compactions are max(0,R/rounds_per_epoch-1). The mean prompt is
 //! (P0+T)/2. Each round costs read_price*(mean-g)+g, each compaction costs
 //! T+(write_price-read_price)*P0. Output is valued at 1.0 in this prompt-only
-//! model. Optional timing models only the assumed compaction delay.
+//! model. T is the nominal window fraction. Usage rows do not record the
+//! complete runtime threshold policy. Mean prompt assumes a full epoch even
+//! for a short final epoch, so the curve estimates steady-state costs.
+//! Compaction counts are estimated separately for each independent session.
+//! Optional timing models only the assumed compaction delay.
 //!
 //! A recommendation needs at least 10 rounds, 3 observed compactions and
 //! positive measured growth. The band contains contiguous tested ratios within
 //! 1% of the minimum. Truncation or overflow withholds a recommendation.
 
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 pub const CACHE_READ_MULTIPLIER: f64 = 0.1;
 pub const CACHE_WRITE_1H_MULTIPLIER: f64 = 2.0;
@@ -45,7 +49,8 @@ pub struct ThresholdSweepRow {
     pub epoch: Option<u64>,
     pub reset_reason: Option<String>,
     pub window: Option<u64>,
-    pub prompt: u64,
+    pub prompt: Option<u64>,
+    pub retrieval_window: bool,
     pub summary: u64,
     pub truncation_or_overflow: bool,
 }
@@ -55,12 +60,28 @@ pub struct ThresholdSweepRow {
 pub struct ExcludedRows {
     pub calls_without_epoch: usize,
     pub rows_without_window: usize,
+    pub rows_without_prompt: usize,
+    pub incomplete_identity: usize,
+    pub retrieval_window_calls: usize,
 }
 
 #[derive(Debug, Serialize)]
 pub struct ThresholdSweepReport {
+    /// Forecast assumptions accompany serialized reports as well as the CLI.
+    pub assumptions: SweepAssumptions,
     pub excluded: ExcludedRows,
     pub groups: Vec<SweepGroup>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SweepAssumptions {
+    pub cache_read_multiplier: f64,
+    pub cache_write_multiplier: f64,
+    pub output_multiplier: f64,
+    pub threshold_basis: &'static str,
+    pub mean_prompt_basis: &'static str,
+    pub assumed_compaction_seconds: Option<f64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -75,6 +96,7 @@ pub struct SweepGroup {
     pub current_trigger_ratio: f64,
     pub post_compaction_prompt_tokens: Option<f64>,
     pub growth_tokens_per_round: f64,
+    /// Median of all observed epoch peaks, including the open final epoch.
     pub observed_trigger_tokens: f64,
     pub summary_tokens_p50: Option<f64>,
     pub candidates: Vec<SweepCandidate>,
@@ -129,11 +151,20 @@ fn median(values: &mut [u64]) -> Option<f64> {
 }
 
 impl SweepGroup {
-    fn candidate(&self, ratio: f64, p0: f64, latency: Option<f64>) -> SweepCandidate {
+    fn candidate(
+        &self,
+        ratio: f64,
+        p0: f64,
+        latency: Option<f64>,
+        sessions: &BTreeMap<String, usize>,
+    ) -> SweepCandidate {
         let trigger = (ratio * self.window_tokens as f64).round().max(1.0);
         let growth = self.growth_tokens_per_round;
         let duration = ((trigger - p0) / growth).max(1.0);
-        let count = (self.rounds as f64 / duration - 1.0).max(0.0);
+        let count: f64 = sessions
+            .values()
+            .map(|&rounds| (rounds as f64 / duration - 1.0).max(0.0))
+            .sum();
         let round_cost = CACHE_READ_MULTIPLIER * ((p0 + trigger) / 2.0 - growth) + growth;
         let reset_cost = trigger + (CACHE_WRITE_1H_MULTIPLIER - CACHE_READ_MULTIPLIER) * p0;
         SweepCandidate {
@@ -146,7 +177,13 @@ impl SweepGroup {
             expected_compaction_seconds: latency.map(|s| count * s),
         }
     }
-    fn recommend(&mut self, opts: &ThresholdSweepOptions, ratios: &[f64], veto: bool) {
+    fn recommend(
+        &mut self,
+        opts: &ThresholdSweepOptions,
+        ratios: &[f64],
+        veto: bool,
+        sessions: &BTreeMap<String, usize>,
+    ) {
         let Some(p0) = self.post_compaction_prompt_tokens else {
             return;
         };
@@ -160,17 +197,31 @@ impl SweepGroup {
             return;
         }
         let current = self
-            .candidate(opts.current_trigger_ratio, p0, None)
+            .candidate(opts.current_trigger_ratio, p0, None, sessions)
             .total_prompt_equiv_tokens;
+        let reachable = |ratio: f64| (ratio * self.window_tokens as f64).round() > p0;
+        if !reachable(opts.current_trigger_ratio) {
+            self.recommendation = Recommendation::InsufficientSample {
+                reason: "current trigger is below the measured reset prompt",
+            };
+            return;
+        }
         self.candidates = ratios
             .iter()
+            .filter(|&&ratio| reachable(ratio))
             .map(|&ratio| {
-                let mut row = self.candidate(ratio, p0, opts.assumed_compaction_seconds);
+                let mut row = self.candidate(ratio, p0, opts.assumed_compaction_seconds, sessions);
                 row.delta_vs_current_percent =
                     100.0 * (row.total_prompt_equiv_tokens - current) / current;
                 row
             })
             .collect();
+        if self.candidates.is_empty() {
+            self.recommendation = Recommendation::InsufficientSample {
+                reason: "no candidate exceeds the measured reset prompt",
+            };
+            return;
+        }
         let (idx, best) = self
             .candidates
             .iter()
@@ -186,7 +237,8 @@ impl SweepGroup {
         while lo > 0 && self.candidates[lo - 1].total_prompt_equiv_tokens <= ceiling {
             lo -= 1;
         }
-        while hi + 1 < ratios.len() && self.candidates[hi + 1].total_prompt_equiv_tokens <= ceiling
+        while hi + 1 < self.candidates.len()
+            && self.candidates[hi + 1].total_prompt_equiv_tokens <= ceiling
         {
             hi += 1;
         }
@@ -194,8 +246,8 @@ impl SweepGroup {
             best_ratio: best.trigger_ratio,
             best_tokens: best.trigger_tokens,
             band: RatioBand {
-                from_ratio: ratios[lo],
-                to_ratio: ratios[hi],
+                from_ratio: self.candidates[lo].trigger_ratio,
+                to_ratio: self.candidates[hi].trigger_ratio,
             },
             saving_vs_current_percent: -best.delta_vs_current_percent,
         };
@@ -229,8 +281,12 @@ pub fn threshold_sweep(
             excluded.calls_without_epoch += 1;
             continue;
         };
-        if row.window.unwrap_or(0) == 0 {
-            excluded.rows_without_window += 1;
+        if row.session_id.is_empty()
+            || row.ts.is_empty()
+            || row.provider.is_empty()
+            || row.model.is_empty()
+        {
+            excluded.incomplete_identity += 1;
             continue;
         }
         epochs
@@ -245,7 +301,7 @@ pub fn threshold_sweep(
     }
     #[derive(Default)]
     struct Measurements {
-        sessions: BTreeSet<String>,
+        sessions: BTreeMap<String, usize>,
         rounds: usize,
         starts: Vec<u64>,
         peaks: Vec<u64>,
@@ -258,6 +314,31 @@ pub fn threshold_sweep(
     let mut previous = None;
     for ((provider, model, session, epoch), mut calls) in epochs {
         calls.sort_by(|a, b| a.ts.cmp(&b.ts));
+        let reset = &calls[0];
+        let reset_prompt = (reset.reset_reason.as_deref() == Some("compression")
+            && reset.window.unwrap_or(0) > 0
+            && !reset.retrieval_window)
+            .then_some(reset.prompt)
+            .flatten()
+            .filter(|&tokens| tokens > 0);
+        let veto = calls
+            .iter()
+            .any(|r| !r.retrieval_window && r.truncation_or_overflow);
+        calls.retain(|r| {
+            if r.window.unwrap_or(0) == 0 {
+                excluded.rows_without_window += 1;
+            } else if r.retrieval_window {
+                excluded.retrieval_window_calls += 1;
+            } else if r.prompt.unwrap_or(0) == 0 {
+                excluded.rows_without_prompt += 1;
+            } else {
+                return true;
+            }
+            false
+        });
+        if calls.is_empty() {
+            continue;
+        }
         let mut windows: Vec<_> = calls.iter().filter_map(|r| r.window).collect();
         let window = median(&mut windows).unwrap().round() as u64;
         let identity = (provider.clone(), model.clone(), session.clone());
@@ -267,18 +348,18 @@ pub fn threshold_sweep(
         previous = Some((identity, epoch));
         let m = groups.entry((provider, model, window)).or_default();
         let first = &calls[0];
-        let peak = calls.iter().map(|r| r.prompt).max().unwrap();
-        if transition && first.reset_reason.as_deref() == Some("compression") {
-            m.starts.push(first.prompt);
+        let peak = calls.iter().filter_map(|r| r.prompt).max().unwrap();
+        if transition {
+            m.starts.extend(reset_prompt);
         }
         m.rounds += calls.len();
-        m.sessions.insert(session);
+        *m.sessions.entry(session).or_default() += calls.len();
         m.peaks.push(peak);
         m.summaries
             .extend(calls.iter().map(|r| r.summary).filter(|&s| s > 0));
-        m.growth += (peak - first.prompt) as f64;
+        m.growth += (peak - first.prompt.expect("measured prompt")) as f64;
         m.intervals += (calls.len() - 1).max(1);
-        m.veto |= calls.iter().any(|r| r.truncation_or_overflow);
+        m.veto |= veto;
     }
     let mut reports = Vec::with_capacity(groups.len());
     for ((provider, model, window_tokens), mut measured) in groups {
@@ -300,10 +381,18 @@ pub fn threshold_sweep(
                     "requires ten rounds, three measured compactions and positive prompt growth",
             },
         };
-        group.recommend(opts, &ratios, measured.veto);
+        group.recommend(opts, &ratios, measured.veto, &measured.sessions);
         reports.push(group);
     }
     Ok(ThresholdSweepReport {
+        assumptions: SweepAssumptions {
+            cache_read_multiplier: CACHE_READ_MULTIPLIER,
+            cache_write_multiplier: CACHE_WRITE_1H_MULTIPLIER,
+            output_multiplier: 1.0,
+            threshold_basis: "nominal_window_fraction_before_runtime_reserves",
+            mean_prompt_basis: "steady_state_full_epoch",
+            assumed_compaction_seconds: opts.assumed_compaction_seconds,
+        },
         excluded,
         groups: reports,
     })
@@ -324,7 +413,8 @@ mod tests {
                     epoch: Some(epoch),
                     reset_reason: Some("compression".into()),
                     window: Some(100_000),
-                    prompt: 18_000 + round * 1_000,
+                    prompt: Some(18_000 + round * 1_000),
+                    retrieval_window: false,
                     summary: 0,
                     truncation_or_overflow: false,
                 })

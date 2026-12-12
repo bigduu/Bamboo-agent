@@ -16,4 +16,5 @@ rusqlite = { version = "0.41", features = ["bundled"] }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+bamboo-config = { path = "../bamboo-config" }
 tempfile = "3"
