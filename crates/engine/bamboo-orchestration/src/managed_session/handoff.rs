@@ -13,6 +13,7 @@ use std::borrow::Cow;
 const SUMMARY_START: &str = "<!-- bamboo-handoff:v1 -->";
 const SUMMARY_END: &str = "<!-- /bamboo-handoff:v1 -->";
 const DISPLAYED_SOURCES: usize = 3;
+const UNAVAILABLE: &str = "- Worker summary: unavailable";
 
 pub const DISPATCH_CONFIRMATION: &str = concat!(
     "The first input and delivery subscription are recorded. ",
@@ -52,11 +53,14 @@ pub fn project_managed_notice(
     if *status != SupervisedRootOutcomeResult::Completed {
         return None;
     }
-    let body = if let Some(body) = canonical_handoff {
+    // Historical summary receipts participate in the Inbox delivery digest.
+    // Recover a rejected summary only in the presentation, using the same
+    // verified message lookup as current-user follow-ups.
+    let body = if let Some(body) =
+        canonical_handoff.filter(|body| !body.lines().any(|line| line == UNAVAILABLE))
+    {
         Cow::Borrowed(body)
     } else {
-        // Current-user follow-ups retain the original status receipt.
-        // Project their exact committed result only into presentation.
         let reference = fact.verified_final_message(target);
         let text = reference.and_then(|reference| {
             target
@@ -71,7 +75,7 @@ pub fn project_managed_notice(
             status,
             reference,
             text,
-            false,
+            ManagedRootHandoffFormat::PresentationSummary,
         ))
     };
     Some(SessionProviderMessage {
@@ -144,27 +148,32 @@ struct WorkerSummary {
 }
 
 impl WorkerSummary {
-    fn parse(text: &str, strict_sources: bool) -> Option<Self> {
+    fn parse(text: &str, format: ManagedRootHandoffFormat) -> Result<Self, &'static str> {
         let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
-        lines.by_ref().find(|line| *line == SUMMARY_START)?;
+        lines
+            .by_ref()
+            .find(|line| *line == SUMMARY_START)
+            .ok_or("start")?;
+        let mut read = |label, limit| lines.next().and_then(|line| field(line, label, limit));
         let summary = Self {
-            task: field(lines.next()?, "- **Task** ", 200)?.to_owned(),
-            conclusion: field(lines.next()?, "- **Conclusion** ", 720)?.to_owned(),
-            evidence: source_locations(
-                field(lines.next()?, "- **Evidence** ", 750)?,
-                strict_sources,
-            )?
-            .into_iter()
-            .map(str::to_owned)
-            .collect(),
-            risk: field(lines.next()?, "- **Risk** ", 480)?.to_owned(),
+            task: read("- **Task** ", 200).ok_or("task")?.to_owned(),
+            conclusion: read("- **Conclusion** ", 720)
+                .ok_or("conclusion")?
+                .to_owned(),
+            evidence: read("- **Evidence** ", 750)
+                .and_then(|line| source_locations(line, format))
+                .ok_or("evidence")?
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            risk: read("- **Risk** ", 480).ok_or("risk")?.to_owned(),
         };
-        if lines.next()? != SUMMARY_END
+        if lines.next() != Some(SUMMARY_END)
             || lines.any(|line| matches!(line, SUMMARY_START | SUMMARY_END))
         {
-            return None;
+            return Err("end");
         }
-        Some(summary)
+        Ok(summary)
     }
 
     fn delivery_update(self) -> String {
@@ -229,10 +238,23 @@ pub fn completed_delivery_update(
                     .map(|report| format!("Worker report\n\n> {report}"))
             })
         });
+    let target_session_id = body["data"]["target_session_id"].as_str()?;
+    let run_id = body["data"]["run_id"].as_str()?;
+    let report = report.unwrap_or_else(|| {
+        let mut text = format!(
+            "Worker run completed. Its report is unavailable.\n\nSession {} · Run {}",
+            json!(target_session_id),
+            json!(run_id)
+        );
+        if let Some(id) = body["data"]["final_message"]["message_id"].as_str() {
+            text.push_str(&format!(" · Final message {}", json!(id)));
+        }
+        text
+    });
     Some(CompletedDeliveryUpdate {
-        target_session_id: body["data"]["target_session_id"].as_str()?.to_owned(),
-        run_id: body["data"]["run_id"].as_str()?.to_owned(),
-        report: report.unwrap_or_else(|| "Worker run completed. Its report is unavailable.".into()),
+        target_session_id: target_session_id.to_owned(),
+        run_id: run_id.to_owned(),
+        report,
     })
 }
 
@@ -246,14 +268,20 @@ fn field<'a>(line: &'a str, label: &str, limit: usize) -> Option<&'a str> {
     .then_some(value)
 }
 
-fn source_locations(mut text: &str, strict_sources: bool) -> Option<Vec<&str>> {
+// Preserve both historical parsers exactly for canonical Inbox retries.
+// The presentation can handle additional evidence forms and trim long lists.
+fn source_locations(mut text: &str, format: ManagedRootHandoffFormat) -> Option<Vec<&str>> {
+    let presentation = format == ManagedRootHandoffFormat::PresentationSummary;
     let mut locations = Vec::new();
-    if text == "n/a" {
+    if text == "n/a" || (presentation && explained_absence(text)) {
         return Some(locations);
     }
     loop {
         let (location, rest) = text.strip_prefix('`')?.split_once('`')?;
-        if !valid_location(location) || (strict_sources && locations.len() == DISPLAYED_SOURCES) {
+        if !valid_location(location, presentation)
+            || (format == ManagedRootHandoffFormat::StrictSummary
+                && locations.len() == DISPLAYED_SOURCES)
+        {
             return None;
         }
         if locations.len() < DISPLAYED_SOURCES {
@@ -267,13 +295,33 @@ fn source_locations(mut text: &str, strict_sources: bool) -> Option<Vec<&str>> {
     }
 }
 
-fn valid_location(location: &str) -> bool {
+fn explained_absence(text: &str) -> bool {
+    text.strip_prefix("`n/a`")
+        .or_else(|| text.strip_prefix("n/a"))
+        .is_some_and(|suffix| {
+            suffix.is_empty()
+                || suffix.starts_with(char::is_whitespace)
+                || suffix.starts_with(['(', '（', ':', '：', '—', '-'])
+        })
+}
+
+fn valid_location(location: &str, presentation: bool) -> bool {
     let Some((path, line)) = location.rsplit_once(':') else {
         return false;
     };
+    if path.len() > 240 {
+        return false;
+    }
+    let path = if presentation {
+        match path.as_bytes() {
+            [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => &path[3..],
+            _ => path.strip_prefix(['/', '\\']).unwrap_or(path),
+        }
+    } else {
+        path
+    };
     let (first, last) = line.split_once(['-', '–']).unwrap_or((line, line));
-    path.len() <= 240
-        && !path.contains(':')
+    !path.contains(':')
         && path
             .split(['/', '\\'])
             .all(|part| !matches!(part, "" | "." | ".."))
@@ -297,7 +345,7 @@ pub fn project_handoff_notice(
         &outcome.status,
         reference,
         committed_text,
-        format == ManagedRootHandoffFormat::StrictSummary,
+        format,
     )
 }
 
@@ -307,7 +355,7 @@ fn worker_handoff_text(
     status: &SupervisedRootOutcomeResult,
     reference: Option<&RootFinalMessageReference>,
     committed_text: Option<&str>,
-    strict: bool,
+    format: ManagedRootHandoffFormat,
 ) -> String {
     let mut notice = format!(
         "# Managed Session handoff\n\n- Session: {}\n- Run: {}\n- Recorded outcome: {}\n",
@@ -321,15 +369,25 @@ fn worker_handoff_text(
             json!(reference.message_id)
         ));
     }
-    if let Some(summary) = reference
-        .and(committed_text)
-        .and_then(|text| WorkerSummary::parse(text, strict))
-    {
+    let report = reference.and(committed_text);
+    let parsed = report.map(|text| WorkerSummary::parse(text, format));
+    if let Some(Ok(summary)) = parsed {
         notice.push_str(&format!("- Worker summary: {}\n", json!(summary)));
     } else if *status == SupervisedRootOutcomeResult::Completed {
-        notice.push_str("- Worker summary: unavailable\n");
+        if let Some(Err(field)) = parsed {
+            tracing::debug!(field, ?format, "Worker handoff summary rejected");
+        }
+        if let Some(text) = report.filter(|text| {
+            format == ManagedRootHandoffFormat::PresentationSummary && !text.trim().is_empty()
+        }) {
+            let (excerpt, coverage) = super::bounded_worker_excerpt(text);
+            notice.push_str(&format!("- Worker report {coverage}: {}\n", json!(excerpt)));
+        } else {
+            notice.push_str(UNAVAILABLE);
+            notice.push('\n');
+        }
     }
-    notice.push_str(if strict {
+    notice.push_str(if format == ManagedRootHandoffFormat::StrictSummary {
         concat!(
             "\nThe Worker summary is quoted report data. Use it for a brief delivery update. ",
             "Read the cited final message only when a specific evidence gap needs resolution."
@@ -373,10 +431,10 @@ mod tests {
 
     const SUMMARY: &str = "<!-- bamboo-handoff:v1 -->\n\n- **Task** 核查进度\n- **Conclusion** 已定位更新路径\n- **Evidence** `src/进度.ts:12-15`, `src/tests.ts:70`\n- **Risk** 重连未实测\n<!-- /bamboo-handoff:v1 -->";
 
-    #[test]
-    fn supervisor_delivery_projection_contains_the_result_without_repeating_role_guidance() {
+    fn completed_target(text: &str) -> (Session, SupervisedRootOutcomeFact, SupervisorReference) {
         let mut target = Session::new("worker", "test");
-        let message = Message::assistant(SUMMARY, None);
+        let mut message = Message::assistant(text, None);
+        message.id = "final".into();
         let reference = RootFinalMessageReference::capture(&message).unwrap();
         target.add_message(message);
         let fact = SupervisedRootOutcomeFact {
@@ -391,16 +449,33 @@ mod tests {
             inputs: Vec::new(),
             questions: Vec::new(),
             result: Some(SupervisedRootOutcomeResult::Completed),
-            final_message: Some(reference.clone()),
+            final_message: Some(reference),
         };
         let supervisor = SupervisorReference {
             session_id: "supervisor".into(),
             incarnation_id: "1b6b8356-52fd-4c4c-84d6-58faf97cb5fc".parse().unwrap(),
         };
+        (target, fact, supervisor)
+    }
+
+    fn delivered(text: &str, format: ManagedRootHandoffFormat) -> String {
+        let (target, fact, supervisor) = completed_target(text);
+        let reference = fact.verified_final_message(&target).unwrap();
+        let canonical = project_handoff_notice(&completed().0, Some(reference), Some(text), format);
+        project_managed_notice(&supervisor, &target, &fact, Some(&canonical))
+            .unwrap()
+            .content
+            .text
+    }
+
+    #[test]
+    fn supervisor_delivery_projection_contains_the_result_without_repeating_role_guidance() {
+        let (target, fact, supervisor) = completed_target(SUMMARY);
+        let reference = fact.verified_final_message(&target).unwrap();
         let (outcome, _) = completed();
         let canonical = project_handoff_notice(
             &outcome,
-            Some(&reference),
+            Some(reference),
             Some(SUMMARY),
             ManagedRootHandoffFormat::WorkerSummary,
         );
@@ -433,8 +508,13 @@ mod tests {
         assert!(!notice.contains("Long execution evidence"));
     }
 
+    /// A notice carries either the complete report text or its bounded excerpt.
+    fn carries_report(notice: &str) -> bool {
+        notice.contains("- Worker report text: ") || notice.contains("- Worker report excerpt: ")
+    }
+
     #[test]
-    fn absent_or_invalid_summary_preserves_status_without_pasting_raw_text() {
+    fn absent_or_invalid_summary_keeps_the_status_and_the_report_text() {
         let (outcome, reference) = completed();
         for text in [
             "private detailed report".to_owned(),
@@ -442,17 +522,11 @@ mod tests {
             SUMMARY.replace("重连未实测", &"风险".repeat(200)),
             format!("{SUMMARY}\n{SUMMARY}"),
         ] {
-            let notice = project_handoff_notice(
-                &outcome,
-                Some(&reference),
-                Some(&text),
-                ManagedRootHandoffFormat::WorkerSummary,
-            );
-            assert!(notice.contains("- Worker summary: unavailable"));
+            let notice = delivered(&text, ManagedRootHandoffFormat::WorkerSummary);
+            assert!(!notice.contains("- Worker summary: unavailable"));
+            assert!(carries_report(&notice), "{notice}");
             assert!(notice.contains("- Recorded outcome: completed"));
             assert!(notice.contains("\"final\""));
-            assert!(!notice.contains("private detailed report"));
-            assert!(!notice.contains("已定位更新路径"));
         }
         let unavailable = project_handoff_notice(
             &outcome,
@@ -468,6 +542,80 @@ mod tests {
             ManagedRootHandoffFormat::Excerpt,
         );
         assert!(legacy.contains("- Worker report text: \"Old result\""));
+    }
+
+    /// #3891: the report must survive on every format that projects a summary,
+    /// and the delivered text stays bounded.
+    #[test]
+    fn rejected_summary_delivers_bounded_report_text_on_every_format() {
+        let (outcome, reference) = completed();
+        let report = "`sudo -n` failed and JAVA_HOME now dangles";
+        for text in [
+            SUMMARY.replace("src/tests.ts:70", "../tests.ts:0"),
+            report.to_owned(),
+            SUMMARY.replace("重连未实测", &"风险".repeat(300)),
+        ] {
+            for format in [
+                ManagedRootHandoffFormat::Excerpt,
+                ManagedRootHandoffFormat::WorkerSummary,
+                ManagedRootHandoffFormat::StrictSummary,
+                ManagedRootHandoffFormat::PresentationSummary,
+            ] {
+                let notice = delivered(&text, format);
+                assert!(
+                    !notice.contains("- Worker summary: unavailable"),
+                    "{format:?}: {notice}"
+                );
+                assert!(carries_report(&notice), "{format:?}: {notice}");
+            }
+        }
+
+        let verbatim = project_handoff_notice(
+            &outcome,
+            Some(&reference),
+            Some(report),
+            ManagedRootHandoffFormat::PresentationSummary,
+        );
+        assert!(verbatim.contains(report), "{verbatim}");
+
+        let long = format!("A\nB\u{2028}C{}", "长".repeat(2000));
+        let bounded = delivered(&long, ManagedRootHandoffFormat::PresentationSummary);
+        let excerpt = bounded
+            .lines()
+            .find_map(|line| line.strip_prefix("- Worker report excerpt: "))
+            .unwrap();
+        let excerpt: String = serde_json::from_str(excerpt).unwrap();
+        assert!(excerpt.starts_with("A B C长"));
+        assert!(excerpt.len() <= super::super::HANDOFF_EXCERPT_BYTES);
+    }
+
+    #[test]
+    fn evidence_accepts_absolute_home_relative_and_explained_absence() {
+        for evidence in [
+            "`C:\\Users\\example\\repo\\lib.rs:22`",
+            "n/a（无适用位置）",
+            "`/Users/example/Work/repo/src/a.ts:12`, `~/repo/src/b.rs:7-9`",
+            "`n/a`",
+            "n/a (documentation only)",
+        ] {
+            let text = SUMMARY.replace("`src/进度.ts:12-15`, `src/tests.ts:70`", evidence);
+            let notice = delivered(&text, ManagedRootHandoffFormat::StrictSummary);
+            assert!(
+                notice.contains("- Worker summary: "),
+                "{evidence}: {notice}"
+            );
+            assert!(notice.contains("已定位更新路径"), "{evidence}: {notice}");
+        }
+
+        // A structurally escaping location and a zero line stay rejected.
+        for invalid in ["../tests.ts:1", "src/tests.ts:0-4", "/tmp/../tests.ts:3"] {
+            let text = SUMMARY.replace("src/tests.ts:70", invalid);
+            let notice = delivered(&text, ManagedRootHandoffFormat::StrictSummary);
+            assert!(
+                !notice.contains("- Worker summary: "),
+                "{invalid}: {notice}"
+            );
+        }
     }
 
     #[test]
@@ -495,15 +643,52 @@ mod tests {
         assert!(!notice.contains("src/fourth.rs"));
         assert!(!notice.contains("src/fifth.rs"));
 
-        // A receipt from the original strict format is replayed byte-for-byte.
-        let old = project_handoff_notice(
+        let canonical = project_handoff_notice(
             &outcome,
             Some(&reference),
             Some(&text),
             ManagedRootHandoffFormat::StrictSummary,
         );
-        assert!(old.contains("- Worker summary: unavailable"));
-        assert!(!old.contains("src/third.rs"));
+        assert!(canonical.contains("- Worker summary: unavailable"));
+        let presented = delivered(&text, ManagedRootHandoffFormat::StrictSummary);
+        assert_eq!(presented, notice);
+    }
+
+    #[test]
+    fn a_retry_keeps_the_original_receipt_and_only_presents_verified_text() {
+        let (outcome, reference) = completed();
+        for format in [
+            ManagedRootHandoffFormat::StrictSummary,
+            ManagedRootHandoffFormat::WorkerSummary,
+        ] {
+            let original = project_handoff_notice(&outcome, Some(&reference), None, format);
+            assert!(original.contains("- Worker summary: unavailable"));
+            for text in [
+                "unstructured report".to_owned(),
+                SUMMARY.replace("src/tests.ts:70", "/tmp/tests.ts:70"),
+                SUMMARY.replace("`src/进度.ts:12-15`, `src/tests.ts:70`", "`n/a`"),
+            ] {
+                let (mut target, fact, supervisor) = completed_target(&text);
+                let exact = fact.verified_final_message(&target).unwrap();
+                let canonical = project_handoff_notice(&outcome, Some(exact), Some(&text), format);
+                assert_eq!(canonical, original);
+                let present = |target: &Session| {
+                    project_managed_notice(&supervisor, target, &fact, Some(&canonical))
+                        .unwrap()
+                        .content
+                        .text
+                };
+                assert_eq!(
+                    present(&target),
+                    delivered(&text, ManagedRootHandoffFormat::PresentationSummary)
+                );
+                target.messages[0].content = "edited report".into();
+                assert!(fact.verified_final_message(&target).is_none());
+                let stale = present(&target);
+                assert!(stale.contains("- Worker summary: unavailable"));
+                assert!(!stale.contains("edited report"));
+            }
+        }
     }
 
     #[test]
@@ -585,6 +770,24 @@ mod tests {
         let failed = envelope(summary, "failed").to_provider_message().unwrap();
         assert!(completed_delivery_update(&failed, "supervisor").is_none());
 
+        let mut missing = envelope(
+            "# Managed Session handoff\n- Worker summary: unavailable".into(),
+            "completed",
+        );
+        let SessionMessageBody::RuntimeInstruction(instruction) = &mut missing.body else {
+            unreachable!()
+        };
+        instruction.data.as_mut().unwrap()["final_message"] = json!({ "message_id": "final-123" });
+        let missing = missing.to_provider_message().unwrap();
+        let update = completed_delivery_update(&missing, "supervisor").unwrap();
+        for id in [
+            "Session \"worker\"",
+            "Run \"run\"",
+            "Final message \"final-123\"",
+        ] {
+            assert!(update.report.contains(id), "{}", update.report);
+        }
+
         let excerpt = project_handoff_notice(
             &outcome,
             Some(&reference),
@@ -600,5 +803,32 @@ mod tests {
                 .report,
             "Worker report\n\n> Legacy result"
         );
+
+        // The old receipt and the retry have the same delivery identity,
+        // even though only the new presentation carries the report.
+        let text = "The migration finished with one warning.";
+        let (target, fact, supervisor) = completed_target(text);
+        for format in [
+            ManagedRootHandoffFormat::StrictSummary,
+            ManagedRootHandoffFormat::WorkerSummary,
+        ] {
+            let canonical = project_handoff_notice(
+                &outcome,
+                fact.verified_final_message(&target),
+                Some(text),
+                format,
+            );
+            let mut retry = envelope(canonical.clone(), "completed");
+            let original = retry.idempotency_semantics();
+            let SessionMessageBody::RuntimeInstruction(instruction) = &mut retry.body else {
+                unreachable!()
+            };
+            instruction.provider_message =
+                project_managed_notice(&supervisor, &target, &fact, Some(&canonical));
+            assert_eq!(original, retry.idempotency_semantics());
+            let committed = retry.to_provider_message().unwrap();
+            let update = completed_delivery_update(&committed, "supervisor").unwrap();
+            assert_eq!(update.report, format!("Worker report\n\n> {text}"));
+        }
     }
 }
