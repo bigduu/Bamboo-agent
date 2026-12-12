@@ -95,6 +95,10 @@ pub enum ChildSessionError {
     NotRootSession(String),
     #[error("session is not a child session: {0}")]
     NotChildSession(String),
+    #[error("Child stop is unconfirmed. Replacement is blocked.")]
+    StopUnconfirmed,
+    #[error("Timed out waiting for the Child to stop after cancellation")]
+    StopTimeout,
     #[error("child session {child_id} does not belong to parent {parent_id}")]
     NotChildOfParent { child_id: String, parent_id: String },
     #[error("{0}")]
@@ -712,6 +716,9 @@ pub trait ChildSessionPort: Send + Sync {
         Ok(AdmissionCommit::Committed(()))
     }
     async fn cancel_child_run_and_wait(&self, child_id: &str) -> Result<(), ChildSessionError>;
+    /// Give a missed completion another chance to settle an existing wait.
+    /// Only the Host that owns the parent resume path can perform this step.
+    async fn reconcile_cancelled_child_wait(&self, _child: &Session) {}
     async fn delete_child_session(
         &self,
         parent_id: &str,

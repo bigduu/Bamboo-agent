@@ -1124,10 +1124,10 @@ impl Tool for SubAgentTool {
             return facade::finish(projection, result);
         }
         if action == Some("cancel") {
-            let result = self.invoke_cancel(args, ctx).await;
+            let result = self.invoke_cancel(args, ctx, projection).await;
             #[cfg(feature = "test-utils")]
             test_diagnostics::record(&diagnostic, &result);
-            return facade::finish(projection, result);
+            return result;
         }
         if projection == Some(Projection::Content) {
             // Retry only this read with a smaller slice when JSON escaping makes
@@ -1253,6 +1253,7 @@ impl SubAgentTool {
         &'a self,
         args: serde_json::Value,
         ctx: ToolCtx,
+        projection: Option<Projection>,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<ToolOutcome, ToolError>> + Send + 'a>,
     > {
@@ -1261,7 +1262,17 @@ impl SubAgentTool {
                 parent_session_id,
                 parsed,
                 ..
-            } = parse_subagent_invocation(args, &ctx)?;
+            } = match parse_subagent_invocation(args, &ctx) {
+                Ok(parsed) => parsed,
+                Err(error) => return facade::finish(projection, Err(error)),
+            };
+            // Keep the typed reason until the compact facade has selected a
+            // bounded response. Legacy actions retain their existing errors.
+            let reject = if projection == Some(Projection::Cancel) {
+                facade::cancel_rejection
+            } else {
+                tool_error_from_child_session
+            };
             let SubAgentArgs::Cancel { child_session_id } = parsed else {
                 unreachable!("cancel route is selected only for normalized cancel args");
             };
@@ -1270,15 +1281,15 @@ impl SubAgentTool {
                 .as_ref()
                 .load_parent_session(parent_session_id)
                 .await
-                .map_err(tool_error_from_child_session)?;
+                .map_err(reject)?;
             let result = child_session::cancel_child_action(
                 self.sessions.as_ref(),
                 &parent.id,
                 child_session_id,
             )
             .await
-            .map_err(tool_error_from_child_session)?;
-            tool_result(result).map(ToolOutcome::Completed)
+            .map_err(reject)?;
+            facade::finish(projection, tool_result(result).map(ToolOutcome::Completed))
         })
     }
 

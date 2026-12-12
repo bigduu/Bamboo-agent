@@ -53,7 +53,8 @@ pub(super) enum Projection {
     ForcedPermissionAudit,
     ParentRequestReply,
     ParentQuestionAsk,
-    Control,
+    Cancel,
+    Retry,
     Wait,
 }
 
@@ -397,7 +398,11 @@ pub(super) fn normalize(mut args: Value) -> Result<NormalizedCall, ToolError> {
             };
             (
                 json!({"action":action, "child_session_id":target}),
-                Projection::Control,
+                if action == "cancel" {
+                    Projection::Cancel
+                } else {
+                    Projection::Retry
+                },
             )
         }
     };
@@ -463,7 +468,7 @@ fn project(projection: Projection, input: &Value) -> Value {
                 .collect();
             output = json!({"default_provider":input["default_provider"], "providers":providers});
         }
-        Projection::Chat | Projection::Control => {
+        Projection::Chat | Projection::Cancel | Projection::Retry => {
             let status = if input["status"] == "already_terminal" {
                 &input["last_run_status"]
             } else {
@@ -954,6 +959,20 @@ pub(super) async fn inspect_forced_permission_audit(
     )
 }
 
+pub(super) fn cancel_rejection(error: child_session::ChildSessionError) -> ToolError {
+    use child_session::ChildSessionError::*;
+    let reason = match error {
+        NotFound(_) | NotChildSession(_) | NotChildOfParent { .. } | NotRootSession(_) =>
+            "SubAgent cancel requires an available direct child of this session.",
+        StopTimeout =>
+            "SubAgent cancel was requested but the stop is still unconfirmed after the timeout. Wait for completion before replacing the child.",
+        StopUnconfirmed =>
+            "SubAgent cancel left the child stop unconfirmed. Wait for confirmation before starting a replacement.",
+        _ => "SubAgent cancel failed because the Host could not confirm the operation. Do not assume the child stopped.",
+    };
+    ToolError::Execution(reason.into())
+}
+
 pub(super) fn finish(
     projection: Option<Projection>,
     result: Result<ToolOutcome, ToolError>,
@@ -991,6 +1010,15 @@ pub(super) fn finish(
         Err(ToolError::InvalidArguments(message)) if projection == Projection::Wait => {
             Err(invalid(wait_rejection_hint(&message)))
         }
+        Err(_) if projection == Projection::Cancel => {
+            Err(invalid("SubAgent cancel requires a direct child target and the current parent session."))
+        }
+        Err(ToolError::InvalidArguments(_)) if projection == Projection::Retry => {
+            Err(invalid("SubAgent retry was rejected. Use an eligible direct child target."))
+        }
+        Err(_) if projection == Projection::Retry => Err(ToolError::Execution(
+            "SubAgent retry failed. The Host could not confirm a new child run.".into(),
+        )),
         Err(ToolError::InvalidArguments(_)) => {
             Err(invalid("Invalid SubAgent request or inspection cursor; start a new inspection"))
         }
@@ -1848,6 +1876,62 @@ mod tests {
 
     /// Non-chat projections keep their existing cursor redaction: only the
     /// chat route was giving wrong advice.
+    #[test]
+    fn control_failures_identify_the_operation_without_forwarding_port_details() {
+        use child_session::ChildSessionError;
+        for (error, reason) in [
+            (ChildSessionError::StopTimeout, "timeout"),
+            (ChildSessionError::StopUnconfirmed, "unconfirmed"),
+            (
+                ChildSessionError::NotChildOfParent {
+                    child_id: "private child".into(),
+                    parent_id: "private parent".into(),
+                },
+                "direct child",
+            ),
+            (
+                ChildSessionError::NotFound("private id".into()),
+                "direct child",
+            ),
+            (
+                ChildSessionError::Execution("private host detail".into()),
+                "Host",
+            ),
+        ] {
+            let message = cancel_rejection(error).to_string();
+            assert!(
+                message.contains("cancel") && message.contains(reason),
+                "{message}"
+            );
+            assert!(
+                !message.contains("private") && !message.contains("Inspect"),
+                "{message}"
+            );
+        }
+        for action in ["cancel", "retry"] {
+            let projection =
+                normalize(json!({"intent":"control", "target":"child", "message":action}))
+                    .unwrap()
+                    .projection;
+            for error in [
+                ToolError::InvalidArguments("private path".into()),
+                ToolError::Execution("private host detail".into()),
+            ] {
+                let Err(error) = finish(projection, Err(error)) else {
+                    panic!("expected rejection")
+                };
+                let message = error.to_string();
+                assert!(message.contains(action), "{message}");
+                assert!(
+                    !message.contains("private")
+                        && !message.contains("inspection")
+                        && !message.contains("Inspect"),
+                    "{message}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn inspection_rejections_keep_the_cursor_guidance() {
         let budget = bamboo_domain::ChildContextPacketError::Budget.to_string();

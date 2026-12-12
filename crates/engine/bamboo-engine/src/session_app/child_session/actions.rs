@@ -1822,8 +1822,8 @@ async fn cancel_child_action_inner(
     parent_id: &str,
     child_session_id: String,
 ) -> Result<serde_json::Value, ChildSessionError> {
-    // Validate ownership before doing anything.
-    let _ = port
+    // Keep the lifetime and generation that authorized this cancellation.
+    let original = port
         .load_child_for_parent(parent_id, &child_session_id)
         .await?;
     port.cancel_child_run_and_wait(&child_session_id).await?;
@@ -1835,13 +1835,14 @@ async fn cancel_child_action_inner(
     let mut child = port
         .load_child_for_parent(parent_id, &child_session_id)
         .await?;
-    let latest_status = child.last_run_status().unwrap_or_default();
-    if latest_status == "cancelled" {
-        return Ok(json!({
-            "child_session_id": child_session_id,
-            "status": "cancelled",
-        }));
+    if child.created_at != original.created_at
+        || child.parent_created_at != original.parent_created_at
+        || child.child_launch_generation() != original.child_launch_generation()
+        || child.host_run_id() != original.host_run_id()
+    {
+        return Err(ChildSessionError::StopUnconfirmed);
     }
+    let latest_status = child.last_run_status().unwrap_or_default();
     if matches!(
         latest_status.as_str(),
         "completed" | "error" | "timeout" | "skipped"
@@ -1852,10 +1853,13 @@ async fn cancel_child_action_inner(
             "note": "Child reached a natural terminal state while the cancel was in flight; its real outcome was kept.",
         }));
     }
-    child.set_last_run_status("cancelled");
-    child.set_last_run_error("Cancelled by parent");
-    child.synchronize_terminal_runtime_status();
-    port.save_child_session(&mut child).await?;
+    if latest_status != "cancelled" {
+        child.set_last_run_status("cancelled");
+        child.set_last_run_error("Cancelled by parent");
+        child.synchronize_terminal_runtime_status();
+        port.save_child_session(&mut child).await?;
+    }
+    port.reconcile_cancelled_child_wait(&child).await;
     Ok(json!({
         "child_session_id": child_session_id,
         "status": "cancelled",

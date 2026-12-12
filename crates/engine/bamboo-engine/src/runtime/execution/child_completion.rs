@@ -481,6 +481,10 @@ pub struct ChildCompletion {
 pub trait ChildCompletionHandler: Send + Sync {
     async fn on_child_completed(&self, completion: ChildCompletion);
 
+    /// Repair a missed callback after a confirmed cancellation, without
+    /// broadcasting another completion or admitting an unsolicited outcome.
+    async fn reconcile_cancelled_child_wait(&self, _child: &Session) {}
+
     /// Host account publication is independent of the completion callback.
     #[doc(hidden)]
     fn child_completion_account_sink(&self) -> Option<&Arc<crate::events::AccountEventSink>> {

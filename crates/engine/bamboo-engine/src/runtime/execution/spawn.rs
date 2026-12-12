@@ -983,6 +983,12 @@ impl SpawnScheduler {
         self.launch_locks.acquire(child_id).await
     }
 
+    pub async fn reconcile_cancelled_child_wait(&self, child: &Session) {
+        if let Some(handler) = &self.ctx.completion_handler {
+            handler.reconcile_cancelled_child_wait(child).await;
+        }
+    }
+
     pub async fn publish_queued_child_cancellation(&self, parent_id: &str, child_id: &str) {
         let publisher = self.ctx.replayable_event_publisher();
         publish_child_completion_parts(

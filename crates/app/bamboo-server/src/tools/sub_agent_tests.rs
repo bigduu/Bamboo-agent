@@ -7319,6 +7319,161 @@ async fn enqueue_child_run_starts_the_notification_relay_for_the_child() {
     );
 }
 
+async fn parent_inbox_generation(h: &TestHarness) -> u64 {
+    h.session_inbox
+        .inspect(&h.parent_session_id)
+        .await
+        .unwrap()
+        .generation
+}
+
+async fn compact_cancel(h: &TestHarness, call: &str) -> Result<serde_json::Value, ToolError> {
+    let result = invoke_completed(
+        &h.tool,
+        json!({"intent": "control", "target": h.child_session_id, "message": "cancel"}),
+        subagent_test_ctx(&h.parent_session_id, call),
+    )
+    .await?;
+    Ok(serde_json::from_str(&result.result).unwrap())
+}
+
+async fn arm_cancel_wait(h: &TestHarness) {
+    h.adapter
+        .register_parent_wait_for_child(&h.parent_session_id, &h.child_session_id, None)
+        .await
+        .unwrap();
+    assert!(h
+        .parent()
+        .await
+        .agent_runtime_state
+        .unwrap()
+        .waiting_for_children
+        .unwrap()
+        .child_session_ids
+        .contains(&h.child_session_id));
+}
+
+#[tokio::test]
+async fn compact_cancel_recovers_a_missed_completion_and_repeats_without_a_second_wake() {
+    let h = build_running_child_harness().await;
+    // A live runner acknowledges the token and commits cancellation, but its
+    // completion callback never arrives. No watchdog runs in this fixture.
+    let waiter = install_interruptible_child_with_actor(&h, true).await;
+    arm_cancel_wait(&h).await;
+    let before = parent_inbox_generation(&h).await;
+    let receipt = compact_cancel(&h, "stop").await.unwrap();
+    waiter.await.unwrap();
+    assert_eq!(receipt["observed_status"], "cancelled");
+    assert_eq!(
+        h.child().await.last_run_status().as_deref(),
+        Some("cancelled")
+    );
+    let parent = h.parent().await;
+    assert!(
+        parent
+            .agent_runtime_state
+            .unwrap()
+            .waiting_for_children
+            .is_none(),
+        "confirmed cancellation left the parent waiting"
+    );
+    let resumed = parent_inbox_generation(&h).await;
+    assert!(
+        resumed > before,
+        "cancellation must admit a parent resume message"
+    );
+    assert_eq!(compact_cancel(&h, "repeat").await.unwrap(), receipt);
+    assert_eq!(parent_inbox_generation(&h).await, resumed);
+}
+
+#[tokio::test]
+async fn compact_cancel_reports_unconfirmed_stop_and_keeps_the_parent_wait() {
+    let h = build_running_child_harness().await;
+    let mut child = h.child().await;
+    child
+        .metadata
+        .insert("runtime.local_task.state".into(), "running".into());
+    h.storage.save_session(&child).await.unwrap();
+    let waiter = install_interruptible_child(&h).await;
+    arm_cancel_wait(&h).await;
+    let before = parent_inbox_generation(&h).await;
+    let first = compact_cancel(&h, "stop").await.unwrap_err().to_string();
+    waiter.await.unwrap();
+    assert_eq!(
+        compact_cancel(&h, "repeat").await.unwrap_err().to_string(),
+        first
+    );
+    assert!(
+        first.contains("cancel") && first.contains("unconfirmed"),
+        "{first}"
+    );
+    assert!(!first.contains("Inspect") && !first.contains(&h.child_session_id));
+    assert!(h
+        .parent()
+        .await
+        .agent_runtime_state
+        .unwrap()
+        .waiting_for_children
+        .unwrap()
+        .child_session_ids
+        .contains(&h.child_session_id));
+    assert_eq!(parent_inbox_generation(&h).await, before);
+}
+
+#[tokio::test]
+async fn compact_cancel_does_not_resume_over_a_running_sibling() {
+    let h = build_running_child_harness().await;
+    let mut sibling = Session::new_child_of("sibling", &h.parent().await, "gpt-5", "Sibling");
+    sibling.set_last_run_status("running");
+    h.storage.save_session(&sibling).await.unwrap();
+    let waiter = install_interruptible_child(&h).await;
+    arm_cancel_wait(&h).await;
+    h.adapter
+        .register_parent_wait_for_child(&h.parent_session_id, &sibling.id, None)
+        .await
+        .unwrap();
+    let receipt = compact_cancel(&h, "stop-first").await.unwrap();
+    waiter.await.unwrap();
+    assert_eq!(receipt["observed_status"], "cancelled");
+    let wait = h
+        .parent()
+        .await
+        .agent_runtime_state
+        .unwrap()
+        .waiting_for_children
+        .unwrap();
+    assert!(wait.child_session_ids.contains(&sibling.id));
+    let before = parent_inbox_generation(&h).await;
+    assert_eq!(compact_cancel(&h, "repeat-first").await.unwrap(), receipt);
+    assert_eq!(parent_inbox_generation(&h).await, before);
+}
+
+#[tokio::test]
+async fn compact_cancel_stale_receipt_cannot_release_a_successor_wait() {
+    let h = build_running_child_harness().await;
+    let mut child = h.child().await;
+    child.set_last_run_status("cancelled");
+    child.cancel_child_launch_generation();
+    h.storage.save_session(&child).await.unwrap();
+    let cancelled = h.child().await;
+    child.advance_child_launch_generation().unwrap();
+    child.set_last_run_status("running");
+    h.storage.save_session(&child).await.unwrap();
+    arm_cancel_wait(&h).await;
+    let before = parent_inbox_generation(&h).await;
+    h.adapter.reconcile_cancelled_child_wait(&cancelled).await;
+    assert!(h
+        .parent()
+        .await
+        .agent_runtime_state
+        .unwrap()
+        .waiting_for_children
+        .unwrap()
+        .child_session_ids
+        .contains(&h.child_session_id));
+    assert_eq!(parent_inbox_generation(&h).await, before);
+}
+
 #[tokio::test]
 async fn cancel_stops_running_child() {
     let harness = build_test_harness().await;
@@ -9111,13 +9266,19 @@ async fn compact_owned_inspection_correction_and_control_keep_one_logical_child(
         .await
         .unwrap()
         .unwrap();
-    assert!(invoke_completed(
+    let rejection = invoke_completed(
         &h.tool,
         json!({"intent":"control", "target":h.child_session_id, "message":"cancel"}),
-        subagent_test_ctx(&foreign.id, "foreign-cancel")
+        subagent_test_ctx(&foreign.id, "foreign-cancel"),
     )
     .await
-    .is_err());
+    .unwrap_err()
+    .to_string();
+    assert!(
+        rejection.contains("cancel") && rejection.contains("direct child"),
+        "{rejection}"
+    );
+    assert!(!rejection.contains(&h.child_session_id));
     let after = h
         .storage
         .load_session(&h.child_session_id)
