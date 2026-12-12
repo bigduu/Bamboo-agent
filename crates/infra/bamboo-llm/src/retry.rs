@@ -616,8 +616,17 @@ fn is_retryable_reqwest_error(err: &reqwest::Error) -> bool {
             return false;
         }
         if let Some(io) = cause.downcast_ref::<std::io::Error>() {
-            known_transient_connect_io |= retryable_io(io);
-            opaque_connect_io |= !retryable_io(io);
+            // A lost route is transient for a connect. The fallback for
+            // failures at other stages keeps its existing narrower criteria.
+            let transient = retryable_io(io)
+                || matches!(
+                    io.kind(),
+                    std::io::ErrorKind::NetworkDown
+                        | std::io::ErrorKind::NetworkUnreachable
+                        | std::io::ErrorKind::HostUnreachable
+                );
+            known_transient_connect_io |= transient;
+            opaque_connect_io |= !transient;
         }
         tls_source = cause.source();
     }

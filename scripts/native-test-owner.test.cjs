@@ -82,7 +82,7 @@ test("retry native owners select every real source witness and keep distinct def
   ];
   for (const [file, declaration] of engineModules) assert.match(fs.readFileSync(path.join(__dirname, file), "utf8"), declaration);
   for (const platform of ["win32", "darwin"]) {
-    for (const [id, owner, expected] of [["llm-retry-native", "bamboo-llm", 12], ["engine-retry-native", "bamboo-engine", 3]]) {
+    for (const [id, owner, expected] of [["llm-retry-native", "bamboo-llm", 13], ["engine-retry-native", "bamboo-engine", 3]]) {
       const recipe = recipes(platform).find(item => item.id === id);
       assert.ok(recipe); assert.equal(recipe.package, owner); assert.deepEqual(recipe.targets, ["--lib"]);
       assert.equal(recipe.toolchain, "stable"); assert.equal(recipe.profile, "test"); assert.equal(recipe.frontend, "embedded");
@@ -234,7 +234,7 @@ function fixture(t, platform, fault) {
   return { root, target, temporary, revision, tree, calls, execute };
 }
 
-for (const [platform, expected] of [["win32", 160], ["darwin", 126]]) test(`fixed ${platform} owner proves ${expected} named cases in one target with real freshness bindings`, t => {
+for (const [platform, expected] of [["win32", 161], ["darwin", 127]]) test(`fixed ${platform} owner proves ${expected} named cases in one target with real freshness bindings`, t => {
   const f = fixture(t, platform);
   const result = runNativeOwner({ root: f.root, platform, execute: f.execute, environment: { RUNNER_TEMP: f.temporary, GITHUB_SHA: f.revision,
     GITHUB_TOKEN: "private", BAMBOO_RELEASE_SIGNING_KEY: "private", HTTP_PROXY: "private" } });

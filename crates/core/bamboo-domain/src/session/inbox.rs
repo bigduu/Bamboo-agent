@@ -2389,6 +2389,20 @@ pub trait SessionInboxPort: Send + Sync {
         ))
     }
 
+    /// First input for a canonical Project Manager's reserved Project Root.
+    async fn deliver_project_manager_root_first_input(
+        &self,
+        _proof: &dyn crate::ProjectManagerRootProof,
+        _caller: &crate::SessionCallerReference,
+        _operation_id: uuid::Uuid,
+        _reserved_root: &super::Session,
+        _envelope: &SessionMessageEnvelope,
+    ) -> Result<SessionInboxDeliveryReceipt, SessionInboxError> {
+        Err(SessionInboxError::Storage(
+            "Project Manager first-input admission is unsupported".into(),
+        ))
+    }
+
     /// Generic-caller Root creation through the never-installed Supervisor
     /// namespace. Retain its existing relationship authority and the original
     /// full caller/reserved Root observations. Return actual pending state;

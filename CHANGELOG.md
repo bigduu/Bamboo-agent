@@ -24,6 +24,8 @@ the SemVer sections below are retained for the historical `0.x` releases.
 
 ### Fixed
 
+- Let a Project Manager start an independent Session with its first instruction,
+  without creating or dispatching a Ticket (#3798).
 - Reject Responses requests with more than 128 tool entries before conversion
   output reservation or tool processing (#1799).
 
