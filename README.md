@@ -28,7 +28,7 @@ cargo install bamboo-agent --locked
 
 ### Run your first task
 
-On first use, choose a provider and enter its API key in the setup wizard. To specify a model available to your account, run `bamboo init --model YOUR_MODEL_ID`.
+On first use, choose a provider and enter its API key in the setup wizard. New accounts on the built-in OpenAI endpoint default to `gpt-6.3-astra`. To select another model available to your account, run `bamboo init --model YOUR_MODEL_ID`.
 
 ```bash
 bamboo init

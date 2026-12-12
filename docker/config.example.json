@@ -10,7 +10,7 @@
     "openai": {
       "api_key": "your-openai-api-key-here",
       "base_url": "https://api.openai.com/v1",
-      "model": "gpt-4o-mini"
+      "model": "gpt-6.3-astra"
     }
   }
 }

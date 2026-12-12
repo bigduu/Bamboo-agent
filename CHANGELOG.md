@@ -19,6 +19,9 @@ the SemVer sections below are retained for the historical `0.x` releases.
 
 ### Changed
 
+- New OpenAI setups and the Docker example use `gpt-6.3-astra`. Unpinned
+  OpenAI accounts use Responses for this model so agent tools work on the
+  first request (#3918).
 - Raised the minimum supported Rust version from 1.84 to 1.95 to match the
   locked dependency graph, with an explicit MSRV CI lane and graph audit.
 
