@@ -152,3 +152,22 @@ flowchart LR
 Future moves this sets up: **L2** sink handler orchestration into
 `engine::session_app` use-cases; **L5** lift the whole `schedule_app` slice
 (incl. its tool) into a `bamboo-schedule` crate.
+
+### Project Manager independent Session creation
+
+A Project Manager's `project_manager_work.create_session` uses the current
+Project's working directory. The Host resolves the canonical Manager binding
+and does not accept a model-supplied Project, directory, permission mode,
+or Ticket. It starts a Standard ordinary Root with default permissions and
+reuses the same durable Root creation claim, account event, and first-input
+Inbox admission as the other independent creation paths. The operation UUID
+and complete payload must be reused after an uncertain result. Existing
+Ticket dispatch (`start`) and Session discovery/history remain separate.
+
+SessionStore checks the caller and reserved Root under its canonical locks.
+The Host reads the canonical manifest under a separate Project admission fence.
+Storage retains that fence through the physical job without depending on the
+Projects crate or minting a generic Host grant. Project readers can keep using
+their existing lock; competing manifest writers fail with a retryable result
+instead of blocking on an async Session commit. The fence is not held while
+resolving paths, refreshing prompts, or activating the worker.

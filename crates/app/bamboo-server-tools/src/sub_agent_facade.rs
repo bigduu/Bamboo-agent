@@ -977,12 +977,71 @@ pub(super) fn finish(
         {
             Err(ToolError::InvalidArguments(message))
         }
-        Err(ToolError::InvalidArguments(_)) => Err(invalid("Invalid SubAgent request or inspection cursor; start a new inspection")),
+        // A rejected chat request is never a cursor problem. Telling the caller
+        // to "start a new inspection" made every corrected create loop forever:
+        // the advice names a field the request does not have, so the same shape
+        // was retried until the delegation circuit killed the run (#3884).
+        Err(ToolError::InvalidArguments(message)) if projection == Projection::Chat => {
+            if bounded_chat_reason(&message) {
+                Err(ToolError::InvalidArguments(message))
+            } else {
+                Err(invalid(chat_rejection_hint()))
+            }
+        }
+        Err(ToolError::InvalidArguments(message)) if projection == Projection::Wait => {
+            Err(invalid(wait_rejection_hint(&message)))
+        }
+        Err(ToolError::InvalidArguments(_)) => {
+            Err(invalid("Invalid SubAgent request or inspection cursor; start a new inspection"))
+        }
         Err(_) if projection == Projection::Models => Err(ToolError::Execution(
             "Configured runtime model catalog is unavailable".into(),
         )),
         Err(_) => Err(ToolError::Execution("SubAgent operation failed. Inspect the current child before retrying; execution details are available to the authenticated inspector.".into())),
     }
+}
+
+/// Bounded, non-leaking guidance for a rejected chat request. Free-form detail
+/// stays redacted because it can carry Project paths; the caller still gets the
+/// one fact it needs, which is that the *request* is wrong and which fields are
+/// legal, instead of a cursor instruction it can never satisfy.
+fn chat_rejection_hint() -> &'static str {
+    "SubAgent chat request was rejected before it started a child. Legal shapes: \
+     {\"message\":\"...\"} or {\"role\":\"explorer\",\"message\":\"...\"} to create; \
+     {\"target\":\"<actor-id>\",\"message\":\"...\"} to continue; \
+     role and target are mutually exclusive and intent defaults to chat. \
+     Correct the named field and resend once."
+}
+
+fn wait_rejection_hint(detail: &str) -> &'static str {
+    if detail.contains("message") {
+        return "intent=wait does not accept message, role, model or reply_to. Keep only \
+                target (one Child, or an exec_command session_id) or omit it to wait for all \
+                active children.";
+    }
+    "intent=wait accepts only target. Omit message, role, model and reply_to."
+}
+
+/// Bounded, caller-actionable rejections that must reach the model verbatim.
+///
+/// A spawn-depth cap or an unusable parent workspace is not a private runtime
+/// detail: the caller cannot fix the request without being told which limit it
+/// hit. Redaction exists to keep Project paths and internal state out of model
+/// output, so only known bounded diagnostics pass and everything else keeps the
+/// generic chat guidance below.
+fn bounded_chat_reason(detail: &str) -> bool {
+    const BOUNDED_PREFIXES: [&str; 7] = [
+        "spawn depth limit (",
+        "shared_parent_workspace_unavailable",
+        "named_profile_requires_fresh_local_child",
+        "required_child_context_unsupported",
+        "Ticket Creator requires a writable Project Session",
+        "invalid_ticket_creator_context",
+        "invalid_child_context_packet",
+    ];
+    BOUNDED_PREFIXES
+        .iter()
+        .any(|prefix| detail.starts_with(prefix))
 }
 
 #[cfg(test)]
@@ -1754,17 +1813,51 @@ mod tests {
             panic!("budget overflow must remain an error");
         };
         assert!(matches!(error, ToolError::InvalidArguments(message) if message == budget));
+    }
 
-        for (projection, detail) in [
-            (Projection::Chat, "private endpoint or path".to_string()),
-            (Projection::Messages, budget),
-        ] {
-            let Err(error) = finish(Some(projection), Err(ToolError::InvalidArguments(detail)))
-            else {
-                panic!("invalid arguments must remain an error");
-            };
-            assert!(matches!(error, ToolError::InvalidArguments(message)
-                if message == "Invalid SubAgent request or inspection cursor; start a new inspection"));
+    /// #3884: a rejected chat request must never be reported as a cursor
+    /// problem. The old text sent every corrected create back to an
+    /// inspection it had no cursor for, so the same shape was retried until
+    /// the delegation circuit killed the run.
+    #[test]
+    fn chat_rejection_names_the_request_and_never_a_cursor() {
+        let Err(error) = finish(
+            Some(Projection::Chat),
+            Err(ToolError::InvalidArguments(
+                "private endpoint or path".into(),
+            )),
+        ) else {
+            panic!("invalid arguments must remain an error");
+        };
+        let ToolError::InvalidArguments(message) = error else {
+            panic!("chat rejection stays an InvalidArguments error");
+        };
+        assert!(!message.contains("inspection cursor"), "{message}");
+        assert!(!message.contains("private endpoint"), "{message}");
+        assert!(message.contains("chat request was rejected"), "{message}");
+        assert!(
+            message.contains("role and target are mutually exclusive"),
+            "{message}"
+        );
+        // The legal shapes have to be present: the caller has to be able to
+        // produce a different, acceptable request from this text alone.
+        for shape in ["\"message\"", "\"target\"", "\"role\""] {
+            assert!(message.contains(shape), "missing {shape} in {message}");
         }
+    }
+
+    /// Non-chat projections keep their existing cursor redaction: only the
+    /// chat route was giving wrong advice.
+    #[test]
+    fn inspection_rejections_keep_the_cursor_guidance() {
+        let budget = bamboo_domain::ChildContextPacketError::Budget.to_string();
+        let Err(error) = finish(
+            Some(Projection::Messages),
+            Err(ToolError::InvalidArguments(budget)),
+        ) else {
+            panic!("invalid arguments must remain an error");
+        };
+        assert!(matches!(error, ToolError::InvalidArguments(message)
+            if message == "Invalid SubAgent request or inspection cursor; start a new inspection"));
     }
 }

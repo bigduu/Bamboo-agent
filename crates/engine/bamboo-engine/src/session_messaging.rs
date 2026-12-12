@@ -623,6 +623,41 @@ impl SessionMessenger {
         .await
     }
 
+    pub async fn send_project_manager_root_first_input(
+        &self,
+        proof: &dyn bamboo_domain::ProjectManagerRootProof,
+        caller: &SessionCallerReference,
+        operation_id: uuid::Uuid,
+        reserved_root: &Session,
+        message: &str,
+    ) -> Result<SessionPeerDeliveryReceipt, SessionMessengerError> {
+        let envelope =
+            Self::root_first_input_envelope(caller, operation_id, reserved_root, message)?;
+        let started = Instant::now();
+        let delivery = self
+            .inbox
+            .deliver_project_manager_root_first_input(
+                proof,
+                caller,
+                operation_id,
+                reserved_root,
+                &envelope,
+            )
+            .await
+            .map_err(|error| {
+                let error = SessionMessengerError::Inbox(error);
+                self.record_rejection(&error);
+                error
+            })?;
+        self.finish_peer_delivery(
+            envelope,
+            delivery,
+            started,
+            Some(SessionMessageDeliveryIntent::TriggerTurn),
+        )
+        .await
+    }
+
     /// Canonical generic-caller Supervisor creation keeps its old wire but
     /// uses current pending state, unlike the independent legacy followup API.
     pub async fn supervisor_root_first_input_observed(

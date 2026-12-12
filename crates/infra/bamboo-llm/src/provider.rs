@@ -101,6 +101,8 @@ pub enum ModelDiscoveryError {
     Endpoint,
     #[error("Model discovery could not reach the provider or timed out")]
     Network,
+    #[error("The provider returned an invalid model catalog")]
+    InvalidResponse,
     #[error("Provider not found")]
     ProviderNotFound,
     #[error("Provider model discovery failed")]
@@ -114,6 +116,7 @@ impl ModelDiscoveryError {
             Self::Authentication => "model_discovery_authentication",
             Self::Endpoint => "model_discovery_endpoint",
             Self::Network => "model_discovery_network",
+            Self::InvalidResponse => "model_discovery_invalid_response",
             Self::ProviderNotFound | Self::Unknown => "model_discovery_unknown",
         }
     }

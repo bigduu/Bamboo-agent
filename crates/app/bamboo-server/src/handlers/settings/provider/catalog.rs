@@ -19,7 +19,7 @@ pub async fn get_provider_catalog(
 
 /// Fetch model lists from one or all providers.
 ///
-/// If `provider` is specified, fetches models for that single provider.
+/// A named provider retries a cached network failure on the next request.
 /// If omitted, fetches models from all configured providers.
 #[derive(Debug, serde::Deserialize)]
 pub struct FetchModelsRequest {
@@ -39,7 +39,7 @@ pub async fn fetch_catalog_models(
         Some(provider_name) => {
             let models = match app_state
                 .model_catalog
-                .discover_models_for_provider(provider_name)
+                .refresh_models_for_provider(provider_name)
                 .await
             {
                 Ok(models) => models,
