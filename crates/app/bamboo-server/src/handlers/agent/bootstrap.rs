@@ -47,6 +47,7 @@ const CAPABILITIES: &[&str] = &[
     // This describes implemented transport support, never owner authority.
     "http.single_chat_turn.v1",
     "http.session_message_fork.v1",
+    "magpie.handoff.v1",
     "sessions.manual_categories.v1",
     "sessions.create_category.v1",
     PROJECT_CATEGORY_LIST_FEATURE,
@@ -209,6 +210,7 @@ mod tests {
                     "realtime.stop_control.v1",
                     "http.single_chat_turn.v1",
                     "http.session_message_fork.v1",
+                    "magpie.handoff.v1",
                     "sessions.manual_categories.v1",
                     "sessions.create_category.v1",
                     "sessions.project_category_list.v1",
