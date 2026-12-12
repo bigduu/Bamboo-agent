@@ -1027,7 +1027,7 @@ async fn native_total_timeout_reports_unknown_stop_with_a_verified_sibling() {
 }
 
 #[tokio::test]
-async fn native_total_timeout_notice_does_not_shadow_the_sole_owned_wait_expiry() {
+async fn native_total_timeout_notice_wakes_the_sole_waiter_and_preserves_expiry() {
     assert_native_total_timeout_notice(false).await;
 }
 
@@ -1202,33 +1202,33 @@ async fn assert_native_total_timeout_notice(with_sibling: bool) {
         .coordinator
         .sweep_child_wait_at_for_test(&root.id, wait.clone(), after_grace)
         .await;
-    assert_eq!(harness.inbox.inspect(&root.id).await.unwrap().pending, 1);
-    assert!(
-        control.calls.try_recv().is_err(),
-        "the notice cannot wake a different wait or replace a Child outcome"
-    );
-    let saved_root = harness.store.load_session(&root.id).await.unwrap().unwrap();
-    assert_eq!(
-        saved_root.agent_runtime_state.unwrap().waiting_for_children,
-        Some(wait.clone())
-    );
-
-    harness
-        .coordinator
-        .sweep_child_wait_at_for_test(&root.id, wait.clone(), after_grace)
-        .await;
-    assert_eq!(harness.inbox.inspect(&root.id).await.unwrap().pending, 1);
-    let readiness = harness
-        .inbox
-        .inspect_wake_readiness(&root.id, Utc::now())
-        .await
-        .unwrap();
-    assert!(
-        readiness.ready.is_none(),
-        "a queued observation has no wake permission"
-    );
-
     if let Some((healthy, healthy_call)) = healthy.zip(healthy_call) {
+        assert_eq!(harness.inbox.inspect(&root.id).await.unwrap().pending, 1);
+        assert!(
+            control.calls.try_recv().is_err(),
+            "the notice cannot wake a different wait or replace a Child outcome"
+        );
+        let saved_root = harness.store.load_session(&root.id).await.unwrap().unwrap();
+        assert_eq!(
+            saved_root.agent_runtime_state.unwrap().waiting_for_children,
+            Some(wait.clone())
+        );
+
+        harness
+            .coordinator
+            .sweep_child_wait_at_for_test(&root.id, wait.clone(), after_grace)
+            .await;
+        assert_eq!(harness.inbox.inspect(&root.id).await.unwrap().pending, 1);
+        let readiness = harness
+            .inbox
+            .inspect_wake_readiness(&root.id, Utc::now())
+            .await
+            .unwrap();
+        assert!(
+            readiness.ready.is_none(),
+            "a queued observation has no wake permission"
+        );
+
         healthy_call.complete("verified sibling result");
         let (completed, status, _) = harness.completion().await;
         assert_eq!(completed, healthy.id);
@@ -1237,42 +1237,69 @@ async fn assert_native_total_timeout_notice(with_sibling: bool) {
             .coordinator
             .sweep_child_wait_at_for_test(&root.id, wait.clone(), after_grace)
             .await;
-        let sibling_turn = tokio::time::timeout(WAIT, control.calls.recv())
-            .await
-            .expect("the verified sibling wakes the Root")
-            .unwrap();
-        assert!(sibling_turn
-            .messages
-            .iter()
-            .any(|message| message.content.contains("verified sibling result")));
-        assert_eq!(
-            sibling_turn
-                .messages
-                .iter()
-                .filter(|message| {
-                    message.content.contains("The Host could not confirm")
-                        && message.content.contains(&child.id)
-                })
-                .count(),
-            1
-        );
-        assert!(!sibling_turn.sees("unconfirmed child output"));
-        sibling_turn.complete("Healthy sibling recorded; the other stop is unconfirmed.");
-        tokio::time::timeout(WAIT, async {
-            loop {
-                let actor = harness.store.inspect_actor(&root.id).await.unwrap();
-                if actor.activation.is_some_and(|activation| {
-                    activation.run_id != root_run
-                        && activation.status == ActorActivationStatus::Succeeded
-                }) {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the Root continuation settled");
     }
+    let turn = tokio::time::timeout(WAIT, control.calls.recv())
+        .await
+        .expect("the sole stop notice or a verified sibling must wake the parent before expiry")
+        .unwrap();
+    assert_eq!(
+        turn.messages
+            .iter()
+            .any(|message| message.content.contains("verified sibling result")),
+        with_sibling
+    );
+    assert_eq!(
+        turn.messages
+            .iter()
+            .filter(|message| {
+                message.content.contains("The Host could not confirm")
+                    && message.content.contains(&child.id)
+                    && message.content.contains("Check the child's current status")
+            })
+            .count(),
+        1
+    );
+    assert!(!turn
+        .messages
+        .iter()
+        .any(|message| message.content.contains("unconfirmed child output")));
+    assert!(!turn
+        .messages
+        .iter()
+        .any(|message| message.content.contains("The child wait expired")));
+    turn.complete("Checking the remaining child before any replacement.");
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let actor = harness.store.inspect_actor(&root.id).await.unwrap();
+            if actor.activation.is_some_and(|activation| {
+                activation.run_id != root_run
+                    && activation.status == ActorActivationStatus::Succeeded
+            }) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the Root continuation settled");
+    let saved_root = harness.store.load_session(&root.id).await.unwrap().unwrap();
+    assert_eq!(
+        saved_root.agent_runtime_state.unwrap().waiting_for_children,
+        Some(wait.clone())
+    );
+    harness
+        .coordinator
+        .sweep_child_wait_at_for_test(
+            &root.id,
+            wait.clone(),
+            after_grace + chrono::TimeDelta::seconds(122),
+        )
+        .await;
+    assert_eq!(harness.inbox.inspect(&root.id).await.unwrap().pending, 0);
+    assert!(
+        control.calls.try_recv().is_err(),
+        "a later sweep must not start another turn"
+    );
 
     harness
         .coordinator
@@ -2511,6 +2538,14 @@ async fn local_unstarted_cleanup_failure_records_durable_unknown_stop() {
         .await
         .unwrap();
     let execution = harness.runner.execution(&child, run_id).unwrap();
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(std::sync::Mutex::new(log.reopen().unwrap()))
+        .finish();
+    let capture = tracing::subscriber::set_default(subscriber);
     execution
         .resources
         .record_unconfirmed("owned setup resource stop cannot be confirmed");
@@ -2519,6 +2554,19 @@ async fn local_unstarted_cleanup_failure_records_durable_unknown_stop() {
         .abandon_child_execution(&child, run_id)
         .await
         .is_err());
+    assert!(execution.resources.close_and_drain().await.is_err());
+    drop(capture);
+    let warnings = std::fs::read_to_string(log.path()).unwrap();
+    let mut reports = warnings
+        .lines()
+        .filter(|line| line.contains("local task resource drain failed"));
+    let report = reports.next().expect("drain failure must be visible");
+    assert!(report.contains("WARN") && report.contains(&child.id) && report.contains(run_id));
+    assert!(report.contains("owned setup resource stop cannot be confirmed"));
+    assert!(
+        reports.next().is_none(),
+        "re-reading a failed drain must not log twice"
+    );
     let cold = bamboo_storage::SessionStoreV2::new(home.path().to_path_buf())
         .await
         .unwrap();

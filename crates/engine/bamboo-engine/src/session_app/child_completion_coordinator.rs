@@ -5274,6 +5274,16 @@ impl UnconfirmedChildStop {
         })
     }
 
+    fn permits_notice(&self, child: &Session, wait: &WaitingForChildrenState) -> bool {
+        !wait.provisional_deliveries.contains_key(&self.child_id)
+            && child.subagent_type().as_deref() != Some("guardian")
+            && !child.metadata.contains_key("ticket.runtime.dispatch.v1")
+            && !child
+                .metadata
+                .get(bamboo_subagent::proto::WORKFLOW_USAGE_REQUESTED_KEY)
+                .is_some_and(|value| value == "true")
+    }
+
     fn notice(
         &self,
         parent: &Session,
@@ -5766,13 +5776,7 @@ impl ChildCompletionCoordinator {
                 if age
                     .to_std()
                     .is_ok_and(|age| age >= CHILD_REPLAY_RETRY_INTERVAL)
-                    && !wait.provisional_deliveries.contains_key(child_id)
-                    && child.subagent_type().as_deref() != Some("guardian")
-                    && !child.metadata.contains_key("ticket.runtime.dispatch.v1")
-                    && !child
-                        .metadata
-                        .get(bamboo_subagent::proto::WORKFLOW_USAGE_REQUESTED_KEY)
-                        .is_some_and(|value| value == "true")
+                    && stop.permits_notice(child, wait)
                 {
                     let observed = ChildReplayObservation::read(child, status.unwrap_or_default());
                     let now = tokio::time::Instant::now();
@@ -6151,12 +6155,10 @@ impl ChildCompletionCoordinator {
             .storage
             .load_child_wait_session(&current, &stop.child_id, false)
             .await?;
-        if child
-            .as_ref()
-            .and_then(|child| UnconfirmedChildStop::observe(&current, child))
-            .as_ref()
-            != Some(stop)
-        {
+        if !child.as_ref().is_some_and(|child| {
+            UnconfirmedChildStop::observe(&current, child).as_ref() == Some(stop)
+                && stop.permits_notice(child, wait)
+        }) {
             return Ok(());
         }
         let mut observed = current.clone();
@@ -6173,11 +6175,32 @@ impl ChildCompletionCoordinator {
         {
             return Ok(());
         }
-        // An observed stop does not grant the wake authority of a verified
-        // outcome. The next eligible continuation will admit this notice.
-        inbox
-            .queue_runtime_for_target(&envelope, current.created_at)
-            .await?;
+        let runtime = read_runtime_state(&observed);
+        let sole_waiter = matches!(wait.child_session_ids.as_slice(), [id] if id == &stop.child_id)
+            && runtime.status == AgentStatusState::Suspended
+            && runtime.suspension.as_ref().is_some_and(|suspension| {
+                suspension.resumable && suspension.reason == "waiting_for_children"
+            });
+        if let Some(messenger) = self.agent.session_messenger().filter(|_| sole_waiter) {
+            // Authorize only this observation for one reasoning turn. The
+            // Child is still owed and the original wait retains its deadline.
+            let admission = messenger
+                .admit_runtime_for_target(envelope, current.created_at)
+                .await?;
+            messenger
+                .prepare_message_activation(
+                    &admission,
+                    SessionActivationPolicy::InterruptSpecificWait,
+                )
+                .await?;
+            drop(_held);
+            messenger.activate_prepared(&admission).await?;
+        } else {
+            // A verified sibling still owns the wake for a multi-Child wait.
+            inbox
+                .queue_runtime_for_target(&envelope, current.created_at)
+                .await?;
+        }
         Ok(())
     }
 
@@ -8168,6 +8191,78 @@ mod tests {
             error: None,
             completed_at: child.updated_at,
             source: test_child_source(store, child_id).await,
+        }
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_stop_notice_skips_guardian_ticket_and_workflow_children() {
+        let (_temp, store, inbox, coordinator, _, launches) = completion_inbox_fixture().await;
+        for kind in ["guardian", "ticket", "workflow"] {
+            let parent_id = format!("waiting-{kind}");
+            let child_id = format!("unconfirmed-{kind}");
+            save_waiting_test_parent(
+                &store,
+                &parent_id,
+                vec![child_id.clone()],
+                ChildWaitPolicy::All,
+            )
+            .await;
+            let parent = store.load_session(&parent_id).await.unwrap().unwrap();
+            let wait = read_runtime_state(&parent).waiting_for_children.unwrap();
+            let mut child = Session::new_child_of(&child_id, &parent, "model", "Child");
+            child.set_host_run_id("local-run");
+            let now = Utc::now();
+            child.metadata.extend([
+                ("runtime.local_task.state".into(), "stop_unconfirmed".into()),
+                (
+                    "runtime.local_task.reason".into(),
+                    "execution_stop_unconfirmed".into(),
+                ),
+                ("runtime.local_task.run_id".into(), "local-run".into()),
+                (
+                    "runtime.local_task.child_birth".into(),
+                    child.created_at.to_rfc3339(),
+                ),
+                ("runtime.local_task.observed_at".into(), now.to_rfc3339()),
+            ]);
+            let stop = UnconfirmedChildStop::observe(&parent, &child).unwrap();
+            assert!(stop.permits_notice(&child, &wait));
+            match kind {
+                "guardian" => child.set_subagent_type("guardian"),
+                "ticket" => {
+                    child
+                        .metadata
+                        .insert("ticket.runtime.dispatch.v1".into(), "{}".into());
+                }
+                _ => {
+                    child.metadata.insert(
+                        bamboo_subagent::proto::WORKFLOW_USAGE_REQUESTED_KEY.into(),
+                        "true".into(),
+                    );
+                }
+            }
+            assert!(!stop.permits_notice(&child, &wait));
+            store.save_session(&child).await.unwrap();
+            coordinator
+                .sweep_child_wait_at_for_test(
+                    &parent_id,
+                    wait.clone(),
+                    now + chrono::TimeDelta::seconds(121),
+                )
+                .await;
+            // Also exercise a role change after the sweep selected a notice.
+            coordinator
+                .notify_unconfirmed_child_stop(&parent, &wait, &stop)
+                .await
+                .unwrap();
+            assert_eq!(
+                inbox.inspect(&parent_id).await.unwrap().pending,
+                0,
+                "{kind}"
+            );
+            assert_eq!(launches.load(Ordering::SeqCst), 0, "{kind}");
+            let saved = store.load_session(&parent_id).await.unwrap().unwrap();
+            assert_eq!(read_runtime_state(&saved).waiting_for_children, Some(wait));
         }
     }
 
