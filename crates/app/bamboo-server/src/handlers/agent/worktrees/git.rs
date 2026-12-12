@@ -33,24 +33,17 @@ fn git_command_timeout() -> Duration {
     }
 }
 
-/// Wall-clock budget for inspecting all entries of one repository during a
-/// `list` call. The listing itself (`git worktree list`) is metadata-only;
-/// per-entry inspection shells out repeatedly and is what can stall. Once
-/// the budget is spent, remaining entries keep metadata with unknown dirty
-/// state instead of blocking the inventory response.
-fn list_inspect_budget() -> Duration {
-    if cfg!(test) {
-        Duration::from_millis(4000)
-    } else {
-        Duration::from_secs(60)
-    }
+/// Shared across discovery, listing, checkout inspection and session probes.
+/// Keep this identical in tests and production. Lotus gives the whole HTTP
+/// request 30 seconds, including queueing and transfer of the response.
+pub const fn inventory_budget() -> Duration {
+    Duration::from_secs(20)
 }
 
-/// Wall-clock budget for one complete inventory request, covering every
-/// repository it scans. The HTTP response must always return, so this is the
-/// bound the caller shares across repositories.
-pub fn inventory_budget() -> Duration {
-    list_inspect_budget()
+/// Creation and dispatch revalidate the selected checkout. Keep their
+/// original allowance independent of the panel's response deadline.
+pub(super) const fn validation_budget() -> Duration {
+    Duration::from_secs(if cfg!(test) { 4 } else { 60 })
 }
 
 /// Runs one Git child process to completion, or kills it at the deadline.
@@ -68,6 +61,11 @@ pub fn inventory_budget() -> Duration {
 /// as a normal `Err` string so callers degrade that one entry instead of
 /// hanging the whole inventory.
 fn bounded_output(mut command: Command, deadline_at: Instant) -> Result<Output, String> {
+    // A late session lookup or second probe must not start a new process
+    // after an earlier command consumed the shared deadline.
+    if Instant::now() >= deadline_at {
+        return Err("Git inspection budget exhausted".into());
+    }
     let mut child = command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -474,7 +472,7 @@ const DISCOVERY_BUDGET_EXHAUSTED: &str =
 /// Each root is bounded to 12 levels and 20,000 directory entries, including
 /// ignored entries. Truncation is reported rather than presented as complete.
 pub fn discover_repositories(root: &Path) -> Discovery {
-    discover_until(root, Instant::now() + inventory_budget())
+    discover_until(root, Instant::now() + validation_budget())
 }
 
 /// Discovery under the caller's inventory deadline. Every Git probe inside the
@@ -985,7 +983,7 @@ pub fn root(path: &Path) -> Result<PathBuf, String> {
 /// shares one deadline across repositories through `list_until`.
 #[cfg(test)]
 pub fn list(repo: &Path) -> Result<Vec<Worktree>, String> {
-    list_until(repo, Instant::now() + list_inspect_budget())
+    list_until(repo, Instant::now() + inventory_budget())
 }
 
 /// Outcome of inspecting one checkout.
@@ -1090,15 +1088,18 @@ fn inspect_checkout(checkout: &Path, common: &Path, deadline: Instant) -> Inspec
 }
 
 pub fn list_until(repo: &Path, overall_deadline: Instant) -> Result<Vec<Worktree>, String> {
-    list_matching_until(repo, overall_deadline, |_| true)
+    let deadline = overall_deadline.min(Instant::now() + inventory_budget());
+    // A cluster of slow checkouts must not occupy all workers for the
+    // entire scan. Leave time for healthy checkouts later in the list.
+    list_matching_until(repo, deadline, Some(Duration::from_secs(2)), |_| true)
 }
 
 pub(super) fn list_matching_until(
     repo: &Path,
-    overall_deadline: Instant,
+    deadline: Instant,
+    checkout_budget: Option<Duration>,
     include: impl Fn(&Path) -> bool,
 ) -> Result<Vec<Worktree>, String> {
-    let deadline = overall_deadline.min(Instant::now() + list_inspect_budget());
     let common = repository_by(repo, deadline)?;
     let listing = git_bytes_by(repo, &["worktree", "list", "--porcelain", "-z"], deadline)?;
     let mut result = Vec::new();
@@ -1137,16 +1138,38 @@ pub(super) fn list_matching_until(
     // Phase 1 (serial, no per-entry Git): drop entries that cannot be inspected,
     // resolve a separate-metadata main checkout to its real path, and collect
     // the checkouts that still need Git.
+    const NON_UTF8_PATH: &str = "Worktree path contains non-UTF-8 bytes and is displayed as an escaped label. This UI cannot open it; use a Git client. No files were changed.";
     let mut pending: Vec<(usize, PathBuf)> = Vec::new();
     for (index, entry) in result.iter_mut().enumerate() {
         if entry.bare {
             entry.error = Some("Bare repository metadata has no working checkout".into());
             continue;
         }
+        if entry.prunable {
+            entry.error = Some(if entry.path.to_str().is_none() {
+                NON_UTF8_PATH.into()
+            } else {
+                "Git marks this worktree as prunable. Dirty state is unknown.".into()
+            });
+            continue;
+        }
+        if Instant::now() >= deadline {
+            entry.error = Some(
+                "Inspection budget exhausted; dirty state is unknown for this checkout".into(),
+            );
+            continue;
+        }
         // Native Git represents a submodule/separate-git-dir main checkout by
         // its metadata path. Never expose that path as an openable workspace.
         // Linked entries have their own registry paths and are left unchanged.
-        if fs::canonicalize(&entry.path).is_ok_and(|path| path == common) {
+        let canonical = match fs::canonicalize(&entry.path) {
+            Ok(path) => path,
+            Err(error) => {
+                entry.error = Some(format!("{} is unavailable: {error}", entry.path.display()));
+                continue;
+            }
+        };
+        if canonical == common {
             match main_worktree_by(repo, &common, deadline) {
                 Ok(path) => entry.path = path,
                 Err(error) => {
@@ -1155,8 +1178,10 @@ pub(super) fn list_matching_until(
                 }
             }
         }
+        // A separate Git metadata directory may have a byte-valued name.
+        // Only the resolved checkout path needs to be representable in the UI.
         if entry.path.to_str().is_none() {
-            entry.error = Some("Worktree path contains non-UTF-8 bytes and is displayed as an escaped label. This UI cannot open it; use a Git client. No files were changed.".into());
+            entry.error = Some(NON_UTF8_PATH.into());
             continue;
         }
         pending.push((index, entry.path.clone()));
@@ -1186,7 +1211,9 @@ pub(super) fn list_matching_until(
                     let Some((index, path)) = pending_ref.get(next) else {
                         break;
                     };
-                    let outcome = inspect_checkout(path, common_ref, deadline);
+                    let until = checkout_budget
+                        .map_or(deadline, |budget| deadline.min(Instant::now() + budget));
+                    let outcome = inspect_checkout(path, common_ref, until);
                     if let Ok(mut rows) = collected_ref.lock() {
                         rows.push((*index, outcome));
                     }
@@ -1900,6 +1927,13 @@ mod tests {
     }
 
     #[test]
+    fn expired_inventory_probe_stops_before_spawning() {
+        let command = Command::new("unreachable-worktree-test-command");
+        let error = bounded_output(command, Instant::now()).unwrap_err();
+        assert!(error.contains("budget exhausted"), "{error}");
+    }
+
+    #[test]
     fn unavailable_checkout_is_listed_with_unknown_dirty_state() {
         let f = Fixture::new();
         let path = create(&f.repo(), &f.roots(), "offline", "offline").unwrap();
@@ -2445,6 +2479,27 @@ mod tests {
         }
     }
 
+    // Linux allows byte-valued filenames that APFS cannot represent.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn non_utf8_metadata_does_not_hide_a_utf8_main_worktree() {
+        use std::os::unix::ffi::OsStrExt;
+        let f = Fixture::new();
+        let repo = f.repo();
+        let metadata = f.0.join(std::ffi::OsStr::from_bytes(b"metadata-\xff"));
+        let init = git_command(&repo)
+            .args(["init", "--separate-git-dir"])
+            .arg(&metadata)
+            .output()
+            .unwrap();
+        assert!(init.status.success(), "{init:?}");
+        let rows = list(&repo).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].path, repo);
+        assert!(rows[0].openable);
+        assert_eq!(rows[0].dirty, Some(false));
+    }
+
     #[cfg(unix)]
     #[test]
     fn non_utf8_cli_worktree_does_not_hide_other_inventory() {
@@ -2570,9 +2625,9 @@ mod tests {
         let entries = list(&f.repo()).expect("inventory must return despite the stalled entry");
         let elapsed = started.elapsed();
         assert!(
-            elapsed < list_inspect_budget() + git_command_timeout(),
+            elapsed < inventory_budget() + git_command_timeout(),
             "list took {elapsed:?}, beyond budget {:?} + ceiling {:?}",
-            list_inspect_budget(),
+            inventory_budget(),
             git_command_timeout()
         );
         assert_eq!(entries.len(), 3, "main + healthy + stalled all present");
