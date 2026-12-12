@@ -5669,12 +5669,14 @@ impl ChildCompletionCoordinator {
         // kill children — child runners own child liveness; the parent is
         // resumed with a verify-don't-assume note.
         if !state.force_resume_rejected {
-            let forced_resume = if wait.child_session_ids.is_empty() {
-                Some(empty_child_wait_message())
-            } else if wait.timeout_at.is_some_and(|deadline| now >= deadline) {
-                Some(child_wait_lease_expired_message(&wait.child_session_ids))
-            } else {
-                None
+            use super::child_wait_policy::{self, WatchdogAction};
+
+            let forced_resume = match child_wait_policy::watchdog_action(wait, now) {
+                WatchdogAction::EmptyWait => Some(empty_child_wait_message()),
+                WatchdogAction::LeaseExpired => {
+                    Some(child_wait_lease_expired_message(&wait.child_session_ids))
+                }
+                WatchdogAction::ObserveChildren => None,
             };
             if let Some(message) = forced_resume {
                 let Some(parent) = self.load_control_plane(parent_session_id).await else {

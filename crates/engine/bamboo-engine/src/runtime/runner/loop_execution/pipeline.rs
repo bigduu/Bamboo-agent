@@ -1424,7 +1424,7 @@ async fn suspend_to_wait_for_children(
 ) -> TurnOutcome {
     let now = Utc::now();
     let count = child_session_ids.len();
-    runtime_state.waiting_for_children = Some(WaitingForChildrenState::for_children(
+    runtime_state.waiting_for_children = Some(crate::session_app::child_wait_policy::runner_wait(
         child_session_ids,
         wait_for,
         now,
