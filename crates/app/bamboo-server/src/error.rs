@@ -65,6 +65,9 @@ pub enum AppError {
     #[error("Config recovery pending confirmation: {0}")]
     ConfigRecoveryPending(String),
 
+    #[error("Discussion or Project changed. Refresh before trying again.")]
+    DiscussionChanged,
+
     #[error("Configuration revision conflict: expected {expected}, actual {actual}")]
     ConfigConflict { expected: u64, actual: u64 },
 
@@ -176,7 +179,8 @@ impl ResponseError for AppError {
             AppError::NotFound(_) => StatusCode::NOT_FOUND,
             AppError::ProxyAuthRequired => StatusCode::PRECONDITION_REQUIRED,
             AppError::ConfigRecoveryPending(_) => StatusCode::CONFLICT,
-            AppError::ConfigConflict { .. }
+            AppError::DiscussionChanged
+            | AppError::ConfigConflict { .. }
             | AppError::MagpieHostChanged
             | AppError::MagpieHandoffChanged => StatusCode::CONFLICT,
             AppError::ProviderInstanceInUse { .. } => StatusCode::CONFLICT,
@@ -194,6 +198,7 @@ impl ResponseError for AppError {
         let code = match self {
             AppError::ProxyAuthRequired => Some("proxy_auth_required"),
             AppError::ConfigRecoveryPending(_) => Some("config_recovery_pending"),
+            AppError::DiscussionChanged => Some("discussion_revision_conflict"),
             AppError::ConfigConflict { .. } => Some("config_revision_conflict"),
             AppError::MagpieHostChanged => Some("magpie_host_changed"),
             AppError::MagpieHandoffChanged => Some("magpie_handoff_changed"),

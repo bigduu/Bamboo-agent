@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -16,6 +16,10 @@ use super::{internal, Activity, Binding, Group, Result};
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct State {
     pub groups: BTreeMap<Uuid, Group>,
+    #[serde(default)]
+    pub archived: BTreeMap<Uuid, Group>,
+    #[serde(default)]
+    pub deleted: BTreeSet<Uuid>,
     // The primary binding supplies the member identity for posts from the local UI.
     pub bindings: BTreeMap<Uuid, Binding>,
     #[serde(default)]
@@ -153,6 +157,7 @@ impl Store {
                         .write_bytes_if_hash(&digest(&previous), &bytes)
                         .map_err(internal)?
                 {
+                    *store.activity_cache.lock().map_err(internal)? = None;
                     return Ok(result);
                 }
             }
