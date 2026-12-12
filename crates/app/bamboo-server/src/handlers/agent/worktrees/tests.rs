@@ -482,6 +482,123 @@ async fn external_core_worktree_reload_publishes_and_clears_live_preferences() {
     }
 }
 
+#[cfg(unix)]
+#[actix_web::test]
+async fn large_inventory_returns_partial_rows_before_the_lotus_request_deadline() {
+    use std::time::{Duration, Instant};
+
+    // Lotus transport.ts applies this deadline to the entire logical request.
+    let client_deadline = Duration::from_secs(30);
+    assert!(git::inventory_budget() < INVENTORY_RESPONSE_BUDGET);
+    assert!(INVENTORY_RESPONSE_BUDGET < client_deadline);
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let repo = base.join("repo");
+    fs::create_dir(&repo).unwrap();
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(
+        &repo,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "fixture",
+        ],
+    );
+    // Populate the disposable registry directly. Native Git still produces the
+    // porcelain listing and performs every identity and dirty-state check.
+    let head = fs::read(repo.join(".git/refs/heads/main")).unwrap();
+    let mut fifo = Command::new("mkfifo");
+    for n in 0..730 {
+        let name = format!("linked-{n:03}");
+        let checkout = base.join(&name);
+        let admin = repo.join(".git/worktrees").join(name);
+        fs::create_dir_all(&admin).unwrap();
+        fs::write(admin.join("HEAD"), &head).unwrap();
+        fs::write(admin.join("commondir"), "../..\n").unwrap();
+        fs::write(
+            admin.join("gitdir"),
+            format!("{}/.git\n", checkout.display()),
+        )
+        .unwrap();
+        if n < 476 {
+            fs::create_dir(&checkout).unwrap();
+            let target = if n < 217 {
+                admin.clone()
+            } else {
+                base.join("offline")
+            };
+            fs::write(
+                checkout.join(".git"),
+                format!("gitdir: {}\n", target.display()),
+            )
+            .unwrap();
+            if n < 8 {
+                fifo.arg(admin.join("index"));
+            }
+        } else if n < 515 {
+            fs::write(admin.join("locked"), "temporarily offline").unwrap();
+        } else if n == 515 {
+            // The directory survived but its Git link did not. Git marks
+            // this entry prunable even though canonicalization succeeds.
+            fs::create_dir(&checkout).unwrap();
+        }
+    }
+    assert!(fifo.status().unwrap().success());
+
+    let state = web::Data::new(AppState::new(base.join("data")).await.unwrap());
+    let project = state
+        .project_store
+        .create_with_project_path("Inventory", None, repo.to_str().unwrap(), vec![])
+        .unwrap();
+    let app = test::init_service(
+        App::new()
+            .app_data(state)
+            .route("/projects/{project_id}/worktrees", web::get().to(list)),
+    )
+    .await;
+    let req = test::TestRequest::get()
+        .uri(&format!("/projects/{}/worktrees", project.id))
+        .to_request();
+    let start = Instant::now();
+    let body: Value =
+        tokio::time::timeout(client_deadline, test::call_and_read_body_json(&app, req))
+            .await
+            .expect("the inventory must arrive before the client times out");
+    assert!(start.elapsed() < client_deadline);
+    let rows = body["repositories"][0]["worktrees"].as_array().unwrap();
+    assert_eq!(rows.len(), 731);
+    assert_eq!(rows.iter().filter(|r| r["prunable"] == true).count(), 215);
+    assert_eq!(rows.iter().filter(|r| r["locked"] == true).count(), 39);
+    for row in rows
+        .iter()
+        .filter(|r| r["prunable"] == true || r["locked"] == true)
+    {
+        assert!(row["dirty"].is_null() && row["openable"] == false && row["error"].is_string());
+    }
+    let row = |name: &str| {
+        rows.iter()
+            .find(|row| row["path"] == base.join(name).to_str().unwrap())
+            .unwrap()
+    };
+    assert_eq!(row("repo")["dirty"], false);
+    assert!(row("linked-515")["error"]
+        .as_str()
+        .unwrap()
+        .contains("prunable"));
+    assert!(row("linked-000")["dirty"].is_null());
+    assert_eq!(
+        row("linked-008")["dirty"],
+        false,
+        "healthy checkouts after slow ones must still be inspected"
+    );
+}
+
 #[actix_web::test]
 async fn inventory_scopes_and_deduplicates_session_git_queries_without_losing_shared_checkouts() {
     let temp = tempfile::tempdir().unwrap();

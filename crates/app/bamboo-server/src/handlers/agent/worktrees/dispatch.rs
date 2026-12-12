@@ -31,7 +31,7 @@ pub(crate) fn dispatch_worktrees(
     };
     let eligible_checkout =
         |path: &Path| owned_checkout(path, project, requested).filter(|path| is_owned(path));
-    let deadline = Instant::now() + git::inventory_budget();
+    let deadline = Instant::now() + git::validation_budget();
     let mut incomplete = false;
     let sources = if let Some(requested) = requested {
         let path = Path::new(requested);
@@ -67,9 +67,9 @@ pub(crate) fn dispatch_worktrees(
         }
         // The native registry can include checkouts in other Projects. Limit
         // Git identity and status probes to the selected Project's paths.
-        let Ok(entries) =
-            git::list_matching_until(&source, deadline, |path| eligible_checkout(path).is_some())
-        else {
+        let Ok(entries) = git::list_matching_until(&source, deadline, None, |path| {
+            eligible_checkout(path).is_some()
+        }) else {
             incomplete = true;
             continue;
         };
