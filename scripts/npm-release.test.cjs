@@ -418,3 +418,58 @@ test('staging uploads only natives and the same workflow can publish the launche
     'lookup bamboo-agent', 'publish bamboo-agent', 'lookup bamboo-agent',
   ])
 })
+
+test('automatic npm handoff follows the manifest and preserves the original publisher identity', async () => {
+  const { handoff } = require('./npm-handoff.cjs')
+  const source = 'a'.repeat(40)
+  const env = { GITHUB_REPOSITORY: 'bigduu/Bamboo-agent', GITHUB_REF: 'refs/heads/dev',
+    GITHUB_REF_PROTECTED: 'true', GITHUB_EVENT_NAME: 'workflow_run', INPUT_VERSION: '2026.12.10',
+    INPUT_SOURCE: source, INPUT_PUBLISHER_RUN_ID: '123456', INPUT_PUBLISHER_ATTEMPT: '2' }
+  const release = { tag_name: 'v2026.12.10', target_commitish: source, draft: false, prerelease: false,
+    assets: [{ name: 'bamboo-desktop-browser-runtimes-v1.json', state: 'uploaded' }] }
+  const writes = []
+  const run = (action, changes = {}, overrides = {}, published = '2026.12.9', runs = []) =>
+    handoff(action, { ...env, ...changes }, (...args) => {
+      if (args[0] === 'workflow') return writes.push(args)
+      assert.equal(args[0], 'api')
+      if (args.at(-1).endsWith('releases/latest')) return JSON.stringify({ ...release, ...overrides })
+      assert.match(args.at(-1), /publish-npm\.yml\/runs\?branch=dev&event=workflow_dispatch/)
+      return JSON.stringify({ workflow_runs: runs })
+    }, async () => ({ name: '@bigduu/bamboo-agent', version: published }))
+
+  for (const bad of [{ GITHUB_REF_PROTECTED: 'false' }, { GITHUB_REF: 'refs/heads/main' },
+    { INPUT_SOURCE: 'head' }, { INPUT_PUBLISHER_RUN_ID: '0' }, { INPUT_PUBLISHER_ATTEMPT: '' }]) {
+    await assert.rejects(run('request', bad))
+  }
+  for (const bad of [{ assets: [] }, { prerelease: true }, { draft: true }, { target_commitish: 'b'.repeat(40) }]) {
+    await assert.rejects(run('request', {}, bad))
+  }
+  assert.equal(await run('request', {}, { tag_name: 'v2026.12.11' }), false)
+  assert.equal(await run('request', {}, {}, '2026.12.10'), false)
+  assert.equal(await run('request', {}, {}, '2026.12.11'), false)
+  assert.equal(await run('request', {}, {}, '2026.12.9', [{ display_title: 'Publish Bamboo npm 2026.12.10', id: 10 }]), false)
+  const queued = { GITHUB_EVENT_NAME: 'workflow_dispatch' }
+  assert.equal(await run('verify', queued), true)
+  assert.equal(await run('verify', queued, {}, '2026.12.11'), false)
+  assert.equal(writes.length, 0)
+  assert.equal(await run('request'), true)
+  assert.deepEqual(writes, [['workflow', 'run', 'publish-npm.yml', '--repo', 'bigduu/Bamboo-agent', '--ref', 'dev',
+    '-f', 'operation=publish', '-f', 'automatic=true', '-f', 'version=2026.12.10', '-f', 'source=' + source,
+    '-f', 'publisher_run_id=123456', '-f', 'publisher_attempt=2']])
+})
+
+test('only the successful protected runtime publisher can request a new npm release', () => {
+  const workflow = fs.readFileSync(path.join(root, '.github/workflows/publish-desktop-browser.yml'), 'utf8')
+  const [build, handoff] = workflow.split('\n  request-npm:\n')
+  assert.match(build, /version: \$\{\{ steps.release.outputs.version \}\}/)
+  assert.match(handoff, /needs: \[plan, publish\]/)
+  assert.match(handoff, /needs.publish.result == 'success'/)
+  assert.match(handoff, /github.ref_protected/)
+  assert.match(handoff, /BAMBOO_PAUSE_NPM_HANDOFF/)
+  assert.match(handoff, /INPUT_SOURCE: \$\{\{ needs.plan.outputs.source \}\}/)
+  assert.match(handoff, /INPUT_PUBLISHER_RUN_ID: \$\{\{ github.event.workflow_run.id \}\}/)
+  assert.match(handoff, /INPUT_PUBLISHER_ATTEMPT: \$\{\{ github.event.workflow_run.run_attempt \}\}/)
+  assert.doesNotMatch(handoff, /id-token:|contents: write|secrets\.|npm publish|github.run_id/)
+  const publisher = fs.readFileSync(path.join(root, '.github/workflows/publish-npm.yml'), 'utf8')
+  assert.match(publisher, /if: inputs.automatic[\s\S]*npm-handoff\.cjs verify[\s\S]*npm-release\.py assemble/)
+})

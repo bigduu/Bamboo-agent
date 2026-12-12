@@ -149,9 +149,13 @@ release-selection and Docker packaging contracts.
 
 ## npm CLI package
 
-[Publish Bamboo CLI to npm](../../.github/workflows/publish-npm.yml) runs by manual
-dispatch on protected Dev. Supply a completed v3 release version and frozen
-source, plus the original successful Publish Crate run and attempt.
+[Publish Bamboo CLI to npm](../../.github/workflows/publish-npm.yml) runs on
+protected Dev. After publishing the verified desktop manifest, the consumer
+requests npm publication for the current stable release with the frozen source
+and original Publish Crate run and attempt. The queued publisher checks again
+that the version still advances npm. Set `BAMBOO_PAUSE_NPM_HANDOFF=true` to
+suspend requests. A duplicate request leaves the original npm run in charge.
+For manual recovery use the same version, source, publisher run and attempt.
 The preparation job downloads the five original executables and verifies their
 size and SHA-256 against the publisher's authenticated manifest. It packs one
 archive per `@bigduu/bamboo-agent-<platform>-<arch>` package. The launcher
@@ -216,8 +220,8 @@ gh workflow run publish-npm.yml -R bigduu/Bamboo-agent --ref dev \
 On npmjs.com, open **Settings** → **Trusted Publishing** for the launcher and
 each platform package and choose **GitHub Actions**. Enter owner `bigduu`,
 repository `Bamboo-agent`, workflow filename `publish-npm.yml`, and environment
-`bamboo-release`. Enable **Allow npm publish**. Dispatch `operation=publish`
-against each subsequent completed v3 release. npm supplies the workflow with
+`bamboo-release`. Enable **Allow npm publish**. The automatic handoff uses
+`operation=publish` for subsequent completed v3 releases. npm supplies the workflow with
 short-lived OIDC credentials and a provenance attestation.
 [npm Trusted Publishing](https://docs.npmjs.com/trusted-publishers/)
 
