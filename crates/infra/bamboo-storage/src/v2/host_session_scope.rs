@@ -91,12 +91,14 @@ pub(super) fn validate_project_root_peer_pair(
 /// Publication → lifecycle → Task → canonical depth/ID Sessions → sorted trees.
 /// The same set is retained by any owned physical Inbox job using this scope.
 pub(crate) struct HostScopedSessionGuards {
+    pub(super) project_proof: Option<Box<dyn Send + Sync>>,
     trees: Vec<ActorTreeWriteGuard>,
     tree_roots: BTreeSet<String>,
     sessions: Vec<SessionWriteGuard>,
     _task: RuntimeTaskTransactionReadGuard,
     _lifecycle: LifecycleGuard,
     _scope: Option<HostSessionScopeUse>,
+    pub(super) uninstalled_scope: Option<HostSessionScopeAbsence>,
 }
 
 impl HostScopedSessionGuards {
@@ -113,6 +115,7 @@ impl HostScopedSessionGuards {
 
 impl Drop for HostScopedSessionGuards {
     fn drop(&mut self) {
+        drop(self.project_proof.take());
         while let Some(guard) = self.trees.pop() {
             drop(guard);
         }
@@ -533,6 +536,8 @@ impl SessionStoreV2 {
             tree_roots.insert(root);
         }
         Ok(HostScopedSessionGuards {
+            project_proof: None,
+            uninstalled_scope: None,
             trees,
             tree_roots,
             sessions,

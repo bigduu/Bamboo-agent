@@ -308,6 +308,7 @@ async fn json_rows_runtime_child() {
             needs_human: None,
             post_tool_hook_eligible: true,
             managed_running_violation: false,
+            rejected_before_dispatch: false,
             tool_duration: std::time::Duration::ZERO,
         };
         let output = output_compressor::maybe_compress(

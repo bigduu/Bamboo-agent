@@ -5,6 +5,17 @@ use uuid::Uuid;
 
 use crate::{SessionAuthorityIdentity, SessionCallerReference, DEFAULT_SUPERVISOR_SESSION_ID};
 
+/// Internal Host proof for a Project Manager's one reserved Root. Storage calls
+/// it with canonical Sessions after taking its Session locks and retains the
+/// returned Project guard through the final filesystem write.
+pub trait ProjectManagerRootProof: Send + Sync {
+    fn retain(
+        &self,
+        manager: &crate::Session,
+        reserved_root: &crate::Session,
+    ) -> std::io::Result<Box<dyn Send + Sync>>;
+}
+
 /// Pure first-input address, never a creation or target grant. Scope changes
 /// cannot allocate a second message for the same reserved Root operation.
 pub fn host_root_first_input_identity(

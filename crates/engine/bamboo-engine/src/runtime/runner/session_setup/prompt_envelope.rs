@@ -277,6 +277,13 @@ Use SubAgent only for auxiliary planning, review or verification. Select the exp
 Use discovery for a discoverable route. Tool exposure describes the catalog. Use Host admission to verify target scope and worker readiness. When no authorized route or worker fits, report the specific blocker. Inspect the existing assignment or receipt before retrying. Reuse the complete request and operation UUID on an uncertain response.";
 
 pub(crate) fn build_root_orchestration_context_block(session: &Session) -> Option<ContextBlock> {
+    // The Project Manager is a worker, not a coordinating Root. Every
+    // delegation-first and Ultra block below tells a Root to route execution
+    // through children, which contradicts the Manager's own prompt and made it
+    // delegate work it can do itself. It keeps its Manager prompt only.
+    if session.is_project_manager_session() {
+        return None;
+    }
     if session.supervisor_incarnation_id().is_some() {
         let routing = bamboo_orchestration::managed_session::SUPERVISOR_SESSION_ROUTING_GUIDANCE;
         let handoff = bamboo_orchestration::managed_session::SUPERVISOR_HANDOFF_GUIDANCE;
@@ -458,6 +465,33 @@ fn orchestration_only_root_receives_guidance_without_prompt_only_selection() {
     let prompt_only = build_root_orchestration_context_block(&disabled).unwrap();
     assert!(!prompt_only.content.contains("Ultra Root thinking mode"));
     assert!(prompt_only.content.contains(ROOT_PLANNING_GUIDANCE));
+}
+
+#[cfg(test)]
+#[test]
+fn project_manager_never_receives_root_delegation_guidance() {
+    use bamboo_domain::session::tool_authority::PROJECT_MANAGER_SESSION_HINT;
+    use bamboo_domain::ProjectId;
+
+    let mut manager = Session::new("manager", "model");
+    manager.set_project_id_meta(ProjectId::new().to_string());
+    manager
+        .metadata
+        .insert(PROJECT_MANAGER_SESSION_HINT.to_string(), manager.id.clone());
+    // The Manager is a Root, so Ultra or the orchestration prompt would
+    // otherwise inject "delegate execution" directly against its own prompt.
+    for ultra in [false, true] {
+        manager.set_root_orchestration_only(ultra).unwrap();
+        manager.set_root_orchestration_prompt_enabled(true);
+        assert!(
+            build_root_orchestration_context_block(&manager).is_none(),
+            "Project Manager must work directly, ultra={ultra}"
+        );
+    }
+    // A non-Manager Root in the same position still receives its contract.
+    let mut ordinary = Session::new("ordinary", "model");
+    ordinary.set_root_orchestration_prompt_enabled(true);
+    assert!(build_root_orchestration_context_block(&ordinary).is_some());
 }
 
 #[cfg(test)]
