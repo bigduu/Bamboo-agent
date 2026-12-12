@@ -68,7 +68,7 @@ pub struct ThresholdSweepReport {
 pub struct SweepGroup {
     pub provider: String,
     pub model: String,
-    pub window_tokens: f64,
+    pub window_tokens: u64,
     pub sessions: usize,
     pub rounds: usize,
     pub epochs: usize,
@@ -130,7 +130,7 @@ fn median(values: &mut [u64]) -> Option<f64> {
 
 impl SweepGroup {
     fn candidate(&self, ratio: f64, p0: f64, latency: Option<f64>) -> SweepCandidate {
-        let trigger = (ratio * self.window_tokens).round().max(1.0);
+        let trigger = (ratio * self.window_tokens as f64).round().max(1.0);
         let growth = self.growth_tokens_per_round;
         let duration = ((trigger - p0) / growth).max(1.0);
         let count = (self.rounds as f64 / duration - 1.0).max(0.0);
@@ -280,16 +280,33 @@ pub fn threshold_sweep(
         m.intervals += (calls.len() - 1).max(1);
         m.veto |= calls.iter().any(|r| r.truncation_or_overflow);
     }
-    let groups = groups.into_iter().map(|((provider,model,window),mut m)|{
-        let mut g = SweepGroup { provider,model, window_tokens:window as f64,sessions:m.sessions.len(),rounds:m.rounds,epochs:m.starts.len(),
-            current_trigger_ratio:opts.current_trigger_ratio,post_compaction_prompt_tokens:median(&mut m.starts),
-            growth_tokens_per_round:m.growth/m.intervals as f64,observed_trigger_tokens:median(&mut m.peaks).unwrap(),
-            summary_tokens_p50:median(&mut m.summaries),candidates:vec![],
-            recommendation: Recommendation::InsufficientSample {reason:"requires ten rounds, three measured compactions and positive prompt growth"} };
-        g.recommend(opts,&ratios,m.veto);
-        g
-    }).collect();
-    Ok(ThresholdSweepReport { excluded, groups })
+    let mut reports = Vec::with_capacity(groups.len());
+    for ((provider, model, window_tokens), mut measured) in groups {
+        let mut group = SweepGroup {
+            provider,
+            model,
+            window_tokens,
+            sessions: measured.sessions.len(),
+            rounds: measured.rounds,
+            epochs: measured.starts.len(),
+            current_trigger_ratio: opts.current_trigger_ratio,
+            post_compaction_prompt_tokens: median(&mut measured.starts),
+            growth_tokens_per_round: measured.growth / measured.intervals as f64,
+            observed_trigger_tokens: median(&mut measured.peaks).unwrap(),
+            summary_tokens_p50: median(&mut measured.summaries),
+            candidates: Vec::new(),
+            recommendation: Recommendation::InsufficientSample {
+                reason:
+                    "requires ten rounds, three measured compactions and positive prompt growth",
+            },
+        };
+        group.recommend(opts, &ratios, measured.veto);
+        reports.push(group);
+    }
+    Ok(ThresholdSweepReport {
+        excluded,
+        groups: reports,
+    })
 }
 
 #[cfg(test)]
