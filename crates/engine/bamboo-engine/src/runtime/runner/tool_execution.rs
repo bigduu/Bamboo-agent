@@ -786,6 +786,7 @@ async fn execute_round_tool_calls_inner(
 
     let mut state = RoundExecutionState {
         single_tool_call: tool_calls.len() == 1,
+        defer_question: tool_calls.len() > 1,
         checkpointed_failed_arguments: failed_arguments,
         ..RoundExecutionState::default()
     };
@@ -863,7 +864,7 @@ async fn execute_round_tool_calls_inner(
             });
 
             if policy_precheck_error.is_some() {
-                for batch_call in batch {
+                for (offset, batch_call) in batch.iter().enumerate() {
                     let control = execute_and_apply_single_tool_call(
                         vision_support,
                         batch_call,
@@ -898,6 +899,7 @@ async fn execute_round_tool_calls_inner(
                     .await;
 
                     if control.should_break || control.stop_round {
+                        next_index = batch_start + offset + 1;
                         break 'tool_calls;
                     }
                 }
@@ -1166,6 +1168,9 @@ async fn execute_round_tool_calls_inner(
                 }))
                 .await;
 
+            // Every future in this batch has already returned. Apply each
+            // outcome once before stopping dispatch at the next boundary.
+            let mut stop_after_batch = false;
             for ((batch_call, (outcome, fingerprint)), tool_start_emitted) in
                 batch.iter().zip(compressed).zip(tool_starts)
             {
@@ -1211,9 +1216,10 @@ async fn execute_round_tool_calls_inner(
                 )
                 .await;
 
-                if should_break {
-                    break 'tool_calls;
-                }
+                stop_after_batch |= should_break;
+            }
+            if stop_after_batch {
+                break;
             }
 
             continue;
@@ -1259,6 +1265,37 @@ async fn execute_round_tool_calls_inner(
         }
     }
 
+    // The assistant's entire batch is already durable. Pair only the tail
+    // we never dispatched. Invalid arguments already have a checkpointed result.
+    for call in &tool_calls[next_index..] {
+        if state
+            .checkpointed_failed_arguments
+            .contains(&call.function.arguments)
+        {
+            continue;
+        }
+        let reason = if state.awaiting_clarification {
+            "the batch paused for a decision"
+        } else {
+            "the round stopped before dispatch"
+        };
+        let error = format!(
+            "Tool '{}' was not executed because {reason}. Request it again if still needed.",
+            call.function.name
+        );
+        session.add_message(bamboo_agent_core::Message::tool_result_with_status(
+            &call.id, &error, false,
+        ));
+        let _ = event_tx
+            .send(AgentEvent::ToolError {
+                tool_call_id: call.id.clone(),
+                error,
+            })
+            .await;
+    }
+    if state.awaiting_clarification && state.defer_question {
+        clarification::publish_question(config, session, event_tx, session_id).await;
+    }
     Ok(state.into_result())
 }
 
@@ -1740,7 +1777,26 @@ mod tests {
             if call.function.name == self.transition_on {
                 self.storage.apply(self.transition);
             }
-            if matches!(call.function.name.as_str(), "mutation" | "after_batch") {
+            if call.function.name == "agentic_question" {
+                let question = bamboo_agent_core::tools::AgenticToolResult::NeedClarification {
+                    question: "Which input?".into(),
+                    options: Some(vec!["A".into(), "B".into()]),
+                };
+                return Ok(ToolOutcome::Completed(ToolResult::text(
+                    true,
+                    serde_json::to_string(&question).unwrap(),
+                )));
+            }
+            if call.function.name == "legacy_question" {
+                let mut result =
+                    ToolResult::text(true, r#"{"question":"Approve?","options":["Yes","No"]}"#);
+                result.display_preference = Some("request_permissions".into());
+                return Ok(ToolOutcome::Completed(result));
+            }
+            if matches!(
+                call.function.name.as_str(),
+                "mutation" | "after_batch" | "parallel_question" | "parallel_second_question"
+            ) {
                 if ctx.auto_approve_permissions {
                     self.mutations.fetch_add(1, Ordering::SeqCst);
                 } else {
@@ -1772,6 +1828,10 @@ mod tests {
                 "mutation",
                 "parallel_a",
                 "parallel_b",
+                "legacy_question",
+                "agentic_question",
+                "parallel_question",
+                "parallel_second_question",
                 "after_batch",
             ]
             .into_iter()
@@ -1846,7 +1906,7 @@ mod tests {
     }
 
     async fn run_permission_boundary_calls(
-        storage: Arc<BoundaryStorage>,
+        storage: Arc<dyn Storage>,
         executor: Arc<PermissionBoundaryExecutor>,
         session: Session,
         calls: &[ToolCall],
@@ -1871,7 +1931,7 @@ mod tests {
     }
 
     async fn run_permission_boundary_calls_with_set(
-        storage: Arc<BoundaryStorage>,
+        storage: Arc<dyn Storage>,
         executor: Arc<PermissionBoundaryExecutor>,
         mut session: Session,
         calls: &[ToolCall],
@@ -1884,10 +1944,12 @@ mod tests {
         AgentRuntimeState,
         Vec<AgentEvent>,
     ) {
-        let storage_port: Arc<dyn Storage> = storage;
         let tools: Arc<dyn ToolExecutor> = executor;
         let config = crate::runtime::config::AgentLoopConfig {
-            storage: Some(storage_port),
+            persistence: Some(Arc::new(bamboo_storage::LockedSessionStore::new(
+                storage.clone(),
+            ))),
+            storage: Some(storage),
             ..Default::default()
         };
         let (event_tx, mut event_rx) = mpsc::channel(64);
@@ -1924,6 +1986,126 @@ mod tests {
         .await;
         let events = std::iter::from_fn(|| event_rx.try_recv().ok()).collect();
         (result, session, runtime_state, events)
+    }
+
+    async fn suspended_batch(
+        calls: &[ToolCall],
+    ) -> (Session, Vec<AgentEvent>, Arc<PermissionBoundaryExecutor>) {
+        let mut session = permission_session("suspended-batch", SessionPermissionMode::Default, 1);
+        session.add_message(Message::assistant("", Some(calls.to_vec())));
+        let home = tempfile::tempdir().unwrap();
+        let storage = Arc::new(
+            bamboo_storage::SessionStoreV2::new(home.path().into())
+                .await
+                .unwrap(),
+        );
+        storage.save_session(&session).await.unwrap();
+        let executor = Arc::new(PermissionBoundaryExecutor::new(
+            Arc::new(BoundaryStorage::new(session.clone())),
+            "unused",
+            BoundaryTransition::Mode(SessionPermissionMode::Auto, 2),
+        ));
+        let (result, session, _, events) =
+            run_permission_boundary_calls(storage, executor.clone(), session, calls).await;
+        assert!(result.unwrap().awaiting_clarification);
+        assert_eq!(
+            session.pending_question.as_ref().unwrap().tool_call_id,
+            "ask"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, AgentEvent::NeedClarification { .. }))
+                .count(),
+            1
+        );
+        let reopened = bamboo_storage::SessionStoreV2::new(home.path().into())
+            .await
+            .unwrap();
+        let saved = reopened.load_session(&session.id).await.unwrap().unwrap();
+        assert_eq!(saved.messages.len(), session.messages.len());
+        assert_eq!(saved.pending_question.as_ref().unwrap().tool_call_id, "ask");
+        assert!(
+            crate::session_app::truncation::unresolved_tool_call_ids(&saved.messages).is_empty()
+        );
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::NeedClarification { .. })
+        ));
+        let unresolved =
+            crate::session_app::truncation::unresolved_tool_call_ids(&session.messages);
+        assert!(unresolved.is_empty(), "unpaired calls: {unresolved:?}");
+        for call in calls {
+            assert_eq!(
+                session
+                    .messages
+                    .iter()
+                    .filter(|m| m.tool_call_id.as_deref() == Some(&call.id))
+                    .count(),
+                1
+            );
+        }
+        (session, events, executor)
+    }
+
+    #[tokio::test]
+    async fn suspended_batch_checkpoints_legacy_and_agentic_questions_with_their_tail() {
+        for name in ["legacy_question", "agentic_question"] {
+            let (_, _, executor) =
+                suspended_batch(&[named_call("ask", name), named_call("later", "after_batch")])
+                    .await;
+            assert!(!executor.entered("after_batch"));
+        }
+    }
+
+    #[tokio::test]
+    async fn suspended_batch_pairs_the_unstarted_tail_without_dispatching_it() {
+        let (session, _, executor) = suspended_batch(&[
+            named_call("ask", "mutation"),
+            named_call("read", "parallel_a"),
+            named_call("write", "after_batch"),
+        ])
+        .await;
+        assert!(!executor.entered("parallel_a"));
+        assert!(!executor.entered("after_batch"));
+        for id in ["read", "write"] {
+            let skipped = session
+                .messages
+                .iter()
+                .find(|m| m.tool_call_id.as_deref() == Some(id))
+                .unwrap();
+            assert_eq!(skipped.tool_success, Some(false));
+            assert!(
+                skipped.content.contains("not executed"),
+                "{}",
+                skipped.content
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn suspended_batch_retains_completed_parallel_results_and_the_first_question() {
+        let (session, events, executor) = suspended_batch(&[
+            named_call("ask", "parallel_question"),
+            named_call("read", "parallel_a"),
+            named_call("other", "parallel_second_question"),
+            named_call("later", "after_batch"),
+        ])
+        .await;
+        assert!(executor.entered("parallel_a"));
+        assert!(executor.entered("parallel_second_question"));
+        assert!(!executor.entered("after_batch"));
+        let result = |id: &str| {
+            session
+                .messages
+                .iter()
+                .find(|m| m.tool_call_id.as_deref() == Some(id))
+                .unwrap()
+        };
+        assert!(result("read").content.contains("parallel_a complete"));
+        assert_eq!(result("other").tool_success, Some(false));
+        assert_eq!(result("later").tool_success, Some(false));
+        assert!(events.iter().any(|event| matches!(event, AgentEvent::ToolComplete { tool_call_id, .. } if tool_call_id == "read")));
     }
 
     #[tokio::test]

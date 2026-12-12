@@ -17,7 +17,7 @@ use super::events::send_event_with_metrics;
 mod payload;
 mod session_effects;
 
-use payload::{parse_user_question_payload, should_handle_user_question_tool, UserQuestionPayload};
+use payload::{parse_user_question_payload, should_handle_user_question_tool};
 use session_effects::{
     append_waiting_tool_result_message, emit_clarification_persistence_error,
     emit_need_clarification_event, persist_session_after_question,
@@ -261,6 +261,7 @@ pub(super) async fn suspend_for_pending_question(
     metrics_collector: Option<&MetricsCollector>,
     session_id: &str,
     round_id: &str,
+    defer_question: bool,
     config: &AgentLoopConfig,
 ) {
     // The runner's ToolCall is the authoritative identity. A third-party tool
@@ -303,33 +304,49 @@ pub(super) async fn suspend_for_pending_question(
     )
     .await;
 
-    let payload = UserQuestionPayload {
-        question: pq.question.clone(),
-        options: pq.options.clone(),
-        allow_custom: pq.allow_custom,
-    };
-    let source = pq.source.clone();
     session.set_pending_question_with_source(
-        tool_call_id.clone(),
-        tool_name.clone(),
+        tool_call_id,
+        tool_name,
         pq.question,
         pq.options,
         pq.allow_custom,
-        source,
+        pq.source,
     );
     session.metadata.insert(
         "runtime.suspend_reason".to_string(),
         "awaiting_clarification".to_string(),
     );
 
+    if !defer_question {
+        publish_question(config, session, event_tx, session_id).await;
+    }
+}
+
+pub(super) async fn publish_question(
+    config: &AgentLoopConfig,
+    session: &mut Session,
+    event_tx: &mpsc::Sender<AgentEvent>,
+    session_id: &str,
+) {
     if let Err(error) = persist_session_after_question(config, session, session_id).await {
         emit_clarification_persistence_error(event_tx, session_id, &error).await;
         return;
     }
-    emit_need_clarification_event(event_tx, &payload, &tool_call_id, &tool_name, pq.source).await;
+    if session
+        .metadata
+        .get("runtime.suspend_reason")
+        .map(String::as_str)
+        == Some("awaiting_parent_approval")
+    {
+        return;
+    }
+    if let Some(question) = &session.pending_question {
+        emit_need_clarification_event(event_tx, question).await;
+    }
 }
 
 pub(super) struct UserQuestionToolContext<'a> {
+    pub(super) defer_question: bool,
     pub(super) permission_replay_origin:
         Option<&'a crate::session_app::approval_replay::PermissionReplayOrigin>,
     pub(super) tool_call: &'a ToolCall,
@@ -344,6 +361,7 @@ pub(super) struct UserQuestionToolContext<'a> {
 
 pub(super) async fn maybe_handle_user_question_tool(context: UserQuestionToolContext<'_>) -> bool {
     let UserQuestionToolContext {
+        defer_question,
         permission_replay_origin,
         tool_call,
         result,
@@ -440,8 +458,8 @@ pub(super) async fn maybe_handle_user_question_tool(context: UserQuestionToolCon
             "runtime.suspend_reason".to_string(),
             "awaiting_parent_approval".to_string(),
         );
-        if let Err(error) = persist_session_after_question(config, session, session_id).await {
-            emit_clarification_persistence_error(event_tx, session_id, &error).await;
+        if !defer_question {
+            publish_question(config, session, event_tx, session_id).await;
         }
         return true;
     }
@@ -449,8 +467,8 @@ pub(super) async fn maybe_handle_user_question_tool(context: UserQuestionToolCon
     session.set_pending_question_with_source(
         tool_call.id.clone(),
         tool_call.function.name.clone(),
-        question_payload.question.clone(),
-        question_payload.options.clone(),
+        question_payload.question,
+        question_payload.options,
         question_payload.allow_custom,
         bamboo_agent_core::PendingQuestionSource::PauseTool,
     );
@@ -459,18 +477,9 @@ pub(super) async fn maybe_handle_user_question_tool(context: UserQuestionToolCon
         "awaiting_clarification".to_string(),
     );
 
-    if let Err(error) = persist_session_after_question(config, session, session_id).await {
-        emit_clarification_persistence_error(event_tx, session_id, &error).await;
-        return true;
+    if !defer_question {
+        publish_question(config, session, event_tx, session_id).await;
     }
-    emit_need_clarification_event(
-        event_tx,
-        &question_payload,
-        &tool_call.id,
-        &tool_call.function.name,
-        bamboo_agent_core::PendingQuestionSource::PauseTool,
-    )
-    .await;
 
     true
 }

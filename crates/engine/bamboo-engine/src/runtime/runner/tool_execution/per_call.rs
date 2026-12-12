@@ -1447,6 +1447,22 @@ async fn apply_tool_execution_outcome_inner(
     {
         counted_loop::record_test_shell_receipt(ctx.session, ctx.config, receipt)?;
     }
+    // Parallel tools can independently ask for a decision. Only the first
+    // question owns the suspension and the replay target.
+    if ctx.state.awaiting_clarification
+        && (outcome.needs_human.is_some()
+            || outcome.result.as_ref().is_ok_and(|result| {
+                super::clarification::requires_suspension(ctx.tool_call, result)
+                    || matches!(
+                        bamboo_agent_core::tools::try_parse_agentic_result(result),
+                        Some(bamboo_agent_core::tools::AgenticToolResult::NeedClarification { .. })
+                    )
+            }))
+    {
+        outcome.needs_human = None;
+        outcome.result = Err("Another call in this batch is already awaiting a decision. Request this call again after resolving it.".into());
+        outcome.post_tool_hook_eligible = false;
+    }
     // Normalize before post hooks, policy accounting or any question/wait write.
     // An already checkpointed loop receipt never has a waiting result shape.
     if !bamboo_agent_core::tools::suspension_allowed()
@@ -1731,6 +1747,7 @@ async fn apply_completed_tool_execution_outcome(
             ctx.metrics_collector,
             ctx.session_id,
             ctx.round_id,
+            ctx.state.defer_question,
             ctx.config,
         )
         .await;

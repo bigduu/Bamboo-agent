@@ -8,6 +8,8 @@ pub(super) struct RoundExecutionState {
     /// checkpoint. Their positions still participate in normal dispatch policy.
     pub checkpointed_failed_arguments: std::collections::HashSet<String>,
     pub single_tool_call: bool,
+    /// Finish pairing a multi-call turn before checkpointing and publishing its question.
+    pub defer_question: bool,
     pub quiet_exec_handle: Option<String>,
     pub explicit_exec_waits: Vec<String>,
     pub awaiting_clarification: bool,
@@ -22,6 +24,7 @@ impl Default for RoundExecutionState {
         Self {
             checkpointed_failed_arguments: Default::default(),
             single_tool_call: false,
+            defer_question: false,
             quiet_exec_handle: None,
             explicit_exec_waits: Vec::new(),
             awaiting_clarification: false,

@@ -328,13 +328,47 @@ pub async fn handle_tool_result_with_agentic_support_and_persistence(
     composition_executor: Option<Arc<CompositionExecutor>>,
     clarification_persistence: Option<&Arc<dyn bamboo_domain::RuntimeSessionPersistence>>,
 ) -> ToolHandlingOutcome {
+    handle_tool_result_with_clarification(
+        result,
+        tool_call,
+        event_tx,
+        session,
+        tools,
+        session_flags,
+        composition_executor,
+        ClarificationDelivery::Immediate(clarification_persistence),
+    )
+    .await
+}
+
+/// Controls when a clarification can become visible to the session owner.
+#[derive(Clone, Copy)]
+pub enum ClarificationDelivery<'a> {
+    Immediate(Option<&'a Arc<dyn bamboo_domain::RuntimeSessionPersistence>>),
+    /// The caller checkpoints the whole batch before publishing the question.
+    AfterBatch,
+    /// A parallel sibling owns the question. Do not dispatch further actions.
+    QuestionPending,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_tool_result_with_clarification(
+    result: &ToolResult,
+    tool_call: &ToolCall,
+    event_tx: &mpsc::Sender<AgentEvent>,
+    session: &mut Session,
+    tools: &dyn ToolExecutor,
+    session_flags: ToolExecutionSessionFlags,
+    composition_executor: Option<Arc<CompositionExecutor>>,
+    delivery: ClarificationDelivery<'_>,
+) -> ToolHandlingOutcome {
     if !crate::tools::suspension_allowed() && tool_result_requires_suspension(result) {
         refuse_suspension_result(session, tool_call, event_tx).await;
         return ToolHandlingOutcome::Continue;
     }
     let should_wait_for_children = is_waiting_for_children_control(result)
         && (result.success || crate::tools::suspension_allowed());
-    if should_wait_for_children {
+    if should_wait_for_children && !matches!(delivery, ClarificationDelivery::QuestionPending) {
         session.metadata.insert(
             "runtime.suspend_reason".to_string(),
             "waiting_for_children".to_string(),
@@ -396,14 +430,19 @@ pub async fn handle_tool_result_with_agentic_support_and_persistence(
 
             ToolHandlingOutcome::Continue
         }
+        AgenticToolResult::NeedClarification { .. } | AgenticToolResult::NeedMoreActions { .. }
+            if matches!(delivery, ClarificationDelivery::QuestionPending) =>
+        {
+            session.add_message(Message::tool_result_with_status(
+                tool_call.id.clone(),
+                "Follow-up actions were not executed because another tool is awaiting a decision.",
+                false,
+            ));
+            ToolHandlingOutcome::Continue
+        }
         AgenticToolResult::NeedClarification { question, options } => {
             persist_and_publish_agentic_clarification(
-                event_tx,
-                session,
-                tool_call,
-                question,
-                options,
-                clarification_persistence,
+                event_tx, session, tool_call, question, options, delivery,
             )
             .await;
 
@@ -425,7 +464,7 @@ pub async fn handle_tool_result_with_agentic_support_and_persistence(
                 tools,
                 session_flags,
                 composition_executor,
-                clarification_persistence,
+                delivery,
             )
             .await
         }
@@ -438,10 +477,13 @@ async fn persist_and_publish_agentic_clarification(
     tool_call: &ToolCall,
     question: String,
     options: Option<Vec<String>>,
-    clarification_persistence: Option<&Arc<dyn bamboo_domain::RuntimeSessionPersistence>>,
+    delivery: ClarificationDelivery<'_>,
 ) -> bool {
     persist_agentic_clarification(session, tool_call, question.clone(), options.clone());
-    if let Some(persistence) = clarification_persistence {
+    let ClarificationDelivery::Immediate(persistence) = delivery else {
+        return true;
+    };
+    if let Some(persistence) = persistence {
         if let Err(error) = persistence.save_runtime_session(session).await {
             tracing::error!(
                 session_id = %session.id,
@@ -528,7 +570,7 @@ pub async fn execute_sub_actions(
         tools,
         session_flags,
         composition_executor,
-        None,
+        ClarificationDelivery::Immediate(None),
     )
     .await
 }
@@ -540,7 +582,7 @@ async fn execute_sub_actions_with_persistence(
     tools: &dyn ToolExecutor,
     session_flags: ToolExecutionSessionFlags,
     composition_executor: Option<Arc<CompositionExecutor>>,
-    clarification_persistence: Option<&Arc<dyn bamboo_domain::RuntimeSessionPersistence>>,
+    delivery: ClarificationDelivery<'_>,
 ) -> ToolHandlingOutcome {
     // One executing lifetime owns the complete queue, including NeedMoreActions
     // appended after an awaited tool. Configuration reloads cannot rebind it.
@@ -753,12 +795,7 @@ async fn execute_sub_actions_with_persistence(
                     }
                     Some(AgenticToolResult::NeedClarification { question, options }) => {
                         persist_and_publish_agentic_clarification(
-                            event_tx,
-                            session,
-                            &action,
-                            question,
-                            options,
-                            clarification_persistence,
+                            event_tx, session, &action, question, options, delivery,
                         )
                         .await;
                         return ToolHandlingOutcome::AwaitingClarification;
