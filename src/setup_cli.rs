@@ -28,7 +28,7 @@ const KNOWN_PROVIDERS: [&str; 4] = ["anthropic", "openai", "gemini", "bodhi"];
 fn default_model_for(provider: &str) -> Option<&'static str> {
     match provider {
         "anthropic" => Some("claude-sonnet-4-6"),
-        "openai" => Some("gpt-4o-mini"),
+        "openai" => Some(bamboo_llm::providers::openai::GPT_6_3_ASTRA),
         "gemini" => Some("gemini-2.0-flash-exp"),
         _ => None,
     }

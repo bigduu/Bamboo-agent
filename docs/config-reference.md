@@ -111,7 +111,7 @@ or Gemini. Existing Bodhi gateway configurations remain readable and editable.
 
 | Protocol served by the endpoint | `--provider` for the built-in account | Process environment | Built-in base URL | Suggested model from `bamboo init` with the built-in endpoint |
 |---|---|---|---|---|
-| OpenAI-compatible | `openai` | `BAMBOO_OPENAI_API_KEY`, `BAMBOO_OPENAI_BASE_URL`, `BAMBOO_OPENAI_MODEL` | `https://api.openai.com/v1` | `gpt-4o-mini` |
+| OpenAI-compatible | `openai` | `BAMBOO_OPENAI_API_KEY`, `BAMBOO_OPENAI_BASE_URL`, `BAMBOO_OPENAI_MODEL` | `https://api.openai.com/v1` | `gpt-6.3-astra` |
 | Anthropic Messages | `anthropic` | `BAMBOO_ANTHROPIC_API_KEY`, `BAMBOO_ANTHROPIC_BASE_URL`, `BAMBOO_ANTHROPIC_MODEL` | `https://api.anthropic.com/v1` | `claude-sonnet-4-6` |
 | Gemini | `gemini` | `BAMBOO_GEMINI_API_KEY`, `BAMBOO_GEMINI_BASE_URL`, `BAMBOO_GEMINI_MODEL` | `https://generativelanguage.googleapis.com/v1beta` | `gemini-2.0-flash-exp` |
 | Existing Bodhi proxy | Configured instance ID | Configure the existing account in provider settings | `http://localhost:8080` | Configured model, with `target_provider` selecting the upstream protocol |
@@ -193,12 +193,32 @@ OpenAI provider **instances** can set `openai_wire_protocol` to
 of the model alias. A pinned instance does not switch protocols on rejection
 or follow inference redirects. Use the final base URL for hosted endpoints
 that return redirects. Model catalog discovery keeps its prior behavior.
-Omission or `legacy` preserves the existing `responses_only_models`
-matching and Chat-to-Responses compatibility fallback on an unpinned instance.
+With the field omitted or set to `legacy`, Bamboo routes `gpt-6.3-astra` and
+models matching `responses_only_models` directly to Responses. Other model
+IDs keep the Chat-to-Responses compatibility fallback.
 Omitting the field from an existing instance settings update preserves its
 pin; set `legacy` explicitly to opt out and reactivate the saved model patterns. To use the same alias on both
 wire protocols, configure two instances and choose the desired instance in
 the Session/model role binding.
+
+For an existing built-in OpenAI account, select `gpt-6.3-astra` in Settings
+or use the command matching the account's saved location.
+
+| Account | Command |
+|---|---|
+| Provider instance | `bamboo config set provider_instances.openai.model gpt-6.3-astra` |
+| Legacy provider | `bamboo config set providers.openai.model gpt-6.3-astra` |
+
+Update `defaults.chat` as well if it selects the chat model. Use Responses
+for [Astra tool calls](https://developers.openai.com/api/docs/guides/deployment-checklist).
+Run `bamboo doctor` to check the effective model.
+
+Astra supports [reasoning efforts](https://developers.openai.com/api/docs/guides/reasoning#reasoning-effort)
+of `low`, `medium`, `high`, `xhigh` and `max`. Bamboo uses `low` for draft
+completion, side chat and session category suggestions on Astra. If you
+explicitly selected `none` for chat, change it to `low`. For custom request
+overrides, follow the [OpenAI migration guide](https://developers.openai.com/api/docs/guides/latest-model#gpt-6.3-astra-migration-quickstart)
+to remove Pro mode and replace `ultrafast` with `fast` or omit the tier.
 
 The Anthropic, OpenAI and Gemini compatible inference endpoints forward
 end-to-end HTTP headers in both directions for JSON and streaming calls.

@@ -476,7 +476,10 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // four feature contexts and 20 additive cases are unchanged.
 // #3895 shares the existing debug/token-usage-log condition between Engine's
 // writer and the metrics response. Both remain covered by their default suites.
-const FEATURE_SOURCE_SHA256 = "59d56633f1ad1ca7607c0ba04a486649c38602a7d351f1bbe7f155f19a5da615";
+// #3918 covers Astra routing and effort in default bamboo-llm (packages-2)
+// and the CLI tool round trip in headless_cli_config (agent-tests-1).
+// The existing feature contexts and additive cases are unchanged.
+const FEATURE_SOURCE_SHA256 = "c63fab1a4595c6159df55bd4275024179da1bbb9493a40bc29d4d08f1be9d97b";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

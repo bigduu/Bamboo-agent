@@ -28,7 +28,7 @@ cargo install bamboo-agent --locked
 
 ### 运行第一个任务
 
-首次使用时，在配置引导中选择提供方并填写 API 密钥。要指定账户可用的模型，可用 `bamboo init --model YOUR_MODEL_ID`。
+首次使用时，在配置引导中选择提供方并填写 API 密钥。使用内置 OpenAI 地址的新账户默认选择 `gpt-6.3-astra`。要选择账户可用的其他模型，可运行 `bamboo init --model YOUR_MODEL_ID`。
 
 ```bash
 bamboo init
