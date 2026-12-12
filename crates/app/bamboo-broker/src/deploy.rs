@@ -852,6 +852,17 @@ impl SshDeployer {
         let _ = self.ssh_capture(&format!("rm -rf {}", sh_quote(dir))).await;
     }
 
+    /// The same purge as a ready-to-run command line, so a spawned deployment can
+    /// carry it as its cleanup step and remove the staged secrets whenever the
+    /// deployment ends (#1276).
+    fn purge_argv(&self, dir: &str) -> Vec<String> {
+        let mut args = vec![self.ssh_bin.clone()];
+        args.extend(self.ssh_conn_flags());
+        args.push(self.host.clone());
+        args.push(format!("rm -rf {}", sh_quote(dir)));
+        args
+    }
+
     /// `ssh` argv: the host, then a single remote command string (secret
     /// bootstrap + bamboo + args, each shell-quoted). `-tt` so a local kill
     /// propagates.
@@ -987,6 +998,20 @@ impl StagedSecret {
     fn write_owner_only(path: PathBuf, contents: &str) -> BrokerResult<Self> {
         use std::io::Write;
 
+        Self::write_owner_only_with(path, |file| file.write_all(contents.as_bytes()))
+    }
+
+    /// [`Self::write_owner_only`], with the payload write injected so a failed
+    /// write can be exercised directly.
+    ///
+    /// The cleanup guard is built the moment the file exists and before the
+    /// first fallible write: a partial `write_all` (full disk, quota, file-size
+    /// limit) then leaves no secret bytes behind, because the early return drops
+    /// the guard and the guard removes the file (#1276).
+    fn write_owner_only_with<F>(path: PathBuf, write: F) -> BrokerResult<Self>
+    where
+        F: FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+    {
         // A leftover from a crashed run may have loose permissions; remove it
         // so the mode below is the one the secret is actually written under.
         let _ = std::fs::remove_file(&path);
@@ -1003,30 +1028,38 @@ impl StagedSecret {
                 path.display()
             ))
         })?;
+        // The file exists now: own it before any fallible step, so every early
+        // return below (including a short write) removes it.
+        let staged = Self { path };
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = file
                 .metadata()
                 .map_err(|error| {
-                    BrokerError::Transport(format!("stat local secret {}: {error}", path.display()))
+                    BrokerError::Transport(format!(
+                        "stat local secret {}: {error}",
+                        staged.path.display()
+                    ))
                 })?
                 .permissions()
                 .mode()
                 & 0o777;
             if mode != 0o600 {
-                let _ = std::fs::remove_file(&path);
                 return Err(BrokerError::Transport(format!(
                     "local secret {} is {mode:o}, refusing to write credentials",
-                    path.display()
+                    staged.path.display()
                 )));
             }
         }
-        file.write_all(contents.as_bytes()).map_err(|error| {
-            BrokerError::Transport(format!("write local secret {}: {error}", path.display()))
+        write(&mut file).map_err(|error| {
+            BrokerError::Transport(format!(
+                "write local secret {}: {error}",
+                staged.path.display()
+            ))
         })?;
         let _ = file.sync_all();
-        Ok(Self { path })
+        Ok(staged)
     }
 }
 
@@ -1056,7 +1089,17 @@ impl Deployer for SshDeployer {
                 return Err(spawn_err(error));
             }
         };
-        Ok(DeployedAgent::from_parts(d.id.clone(), child, None))
+        // The remote command unlinks the secrets only once its bootstrap runs.
+        // A launch that dies first (auth, missing shell, a killed worker before
+        // the bootstrap line) would otherwise strand the broker token and spec
+        // until the next deploy of the same id, so keep the purge attached to
+        // the deployment's own shutdown lifecycle rather than to this call
+        // frame. `rm -rf` on an already-consumed directory is a no-op.
+        Ok(DeployedAgent::from_parts(
+            d.id.clone(),
+            child,
+            Some(self.purge_argv(&secrets.dir)),
+        ))
     }
 
     /// `uname -s -m` over ssh (proves reachability + the key/agent authenticate).
@@ -1683,6 +1726,12 @@ mod tests {
             recorded.contains("rm -f '/tmp/bamboo-deploy-w1/token'"),
             "the token file must be unlinked by the remote command: {recorded}"
         );
+        // The spawned deployment owns the remote purge, so ending it removes the
+        // staging directory even when the bootstrap never consumed the secrets.
+        assert!(
+            recorded.contains("rm -rf '/tmp/bamboo-deploy-w1'"),
+            "the deployment must purge its staged secret directory on shutdown: {recorded}"
+        );
 
         // No locally staged secret survives the deploy.
         for (name, ext) in [("token", "txt"), ("spec", "json")] {
@@ -1721,5 +1770,37 @@ mod tests {
             );
         }
         assert!(!path.exists(), "staged secret must delete itself on drop");
+    }
+
+    /// #1276: a write that fails *after* it has already put bytes on disk (full
+    /// disk, quota, file-size limit) must not leave a partial secret behind.
+    /// The guard exists before the payload write, so the early return removes
+    /// the file together with whatever was written.
+    #[cfg(unix)]
+    #[test]
+    fn failed_partial_write_leaves_no_secret_bytes() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("partial-secret.txt");
+
+        // ENOSPC (28) after a real partial write: the file holds secret bytes
+        // when the write fails, which is exactly the case the guard must cover.
+        let staged = StagedSecret::write_owner_only_with(path.clone(), |file| {
+            file.write_all(b"half-a-broker-token")?;
+            Err(std::io::Error::from_raw_os_error(28))
+        });
+        let Err(error) = staged else {
+            panic!("a failed payload write must not return a staged secret");
+        };
+        assert!(
+            error.to_string().contains("write local secret"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            !path.exists(),
+            "a partially written secret must be removed: {}",
+            path.display()
+        );
     }
 }
