@@ -178,10 +178,12 @@ the upload slot. A separate readback phase polls all ten exact versions in
 parallel. The launcher publishes only after every version and integrity passes.
 Separate releases queue to serialize updates to `latest`.
 
-For an absent version the publisher attempts one upload and checks the
-registry every 15 seconds for up to 30 minutes in the readback phase, including when the upload
-result is uncertain. An existing version must match the prepared integrity.
-A failed platform check fails the job and blocks the launcher.
+For an absent platform version the upload phase attempts one upload. The
+readback phase then checks the registry every 15 seconds for up to 30
+minutes, including when the upload result is uncertain. The launcher runs
+the same bounded check inline after its own publish. An existing version
+must match the prepared integrity. A failed platform check fails the job
+and blocks the launcher.
 
 If the wait expires, inspect the exact public version before retrying. A
 matching public version completes verification and needs no further upload.
