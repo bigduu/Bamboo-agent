@@ -50,10 +50,8 @@ pub use retrieval_rollout::{
     RETRIEVAL_ROLLOUT_SCHEMA_VERSION,
 };
 
-/// Relative cost of a cache-read token (vs normal input = 1.0).
-pub const CACHE_READ_MULTIPLIER: f64 = 0.1;
-/// Relative cost of writing a cache token at the 1-hour TTL (vs normal input).
-pub const CACHE_WRITE_1H_MULTIPLIER: f64 = 2.0;
+mod threshold_sweep;
+pub use threshold_sweep::*;
 
 /// A pause longer than the default 5-minute prompt-cache TTL. Reads that stay
 /// non-zero across a gap larger than this — but within an hour — show the
@@ -62,6 +60,8 @@ pub const DEFAULT_TTL_SECONDS: f64 = 300.0;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AnalyticsError {
+    #[error(transparent)]
+    Sweep(#[from] SweepOptionsError),
     #[error("duckdb error: {0}")]
     Duck(#[from] duckdb::Error),
     #[error("sqlite metrics error: {0}")]
@@ -126,6 +126,19 @@ impl TokenUsageDb {
             }
         }
         let optional_columns = [
+            ("session_id", "NULL::VARCHAR"),
+            ("ts", "NULL::VARCHAR"),
+            ("provider", "NULL::VARCHAR"),
+            ("model", "NULL::VARCHAR"),
+            ("max_context_tokens", "NULL::BIGINT"),
+            ("summary_tokens", "NULL::BIGINT"),
+            ("segments_removed", "NULL::BIGINT"),
+            ("input_tokens", "NULL::BIGINT"),
+            ("cache_creation_input_tokens", "NULL::BIGINT"),
+            ("cache_read_input_tokens", "NULL::BIGINT"),
+            ("total_tokens", "NULL::BIGINT"),
+            ("budget_limit", "NULL::BIGINT"),
+            ("truncation_occurred", "NULL::BOOLEAN"),
             ("cache_write_input_tokens", "NULL::BIGINT"),
             ("context_management_strategy", "NULL::VARCHAR"),
             ("model_context_epoch", "NULL::BIGINT"),

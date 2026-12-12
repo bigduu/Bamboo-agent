@@ -7,6 +7,7 @@ description = "DuckDB-backed offline analytics over Bamboo session token-usage l
 license = "MIT"
 
 [dependencies]
+bamboo-compression = { path = "../bamboo-compression" }
 serde = { workspace = true }
 thiserror = { workspace = true }
 # Bundle the native engine and JSON extension in this crate for offline reports.
@@ -15,4 +16,5 @@ rusqlite = { version = "0.41", features = ["bundled"] }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+bamboo-config = { path = "../bamboo-config" }
 tempfile = "3"
