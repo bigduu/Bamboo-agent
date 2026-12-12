@@ -3403,8 +3403,7 @@ fn assert_message_only_child_outcome(
     };
     assert_eq!(outcome.child_session_id, child.id);
     assert_eq!(outcome.status, "completed");
-    // The preserved plain-text Child answer is not a structured report.
-    // Its typed projection must say unavailable, never invent report success.
+    // The projected answer remains plain text and has no invented report outcome.
     assert!(outcome.result.is_none());
     assert!(outcome.error.is_none());
     let projection: Value = serde_json::from_str(
@@ -3418,11 +3417,15 @@ fn assert_message_only_child_outcome(
             .unwrap(),
     )
     .unwrap();
+    assert_eq!(projection["view"], "typed_result");
+    assert_eq!(projection["version"], 1);
+    assert_eq!(projection["available"], true);
+    assert_eq!(projection["format"], "unstructured");
+    assert_eq!(projection["child_text"], "F2_CHILD_COMPLETED");
+    assert!(projection.get("child_report").is_none());
     assert_eq!(
-        projection,
-        json!({
-            "view":"typed_result", "version":1, "available":false, "reason":"report_malformed"
-        })
+        projection["host_observation"]["last_run_status"],
+        "completed"
     );
     assert_eq!(child.parent_session_id.as_deref(), Some(root.id.as_str()));
     assert_eq!(child.root_session_id, root.id);
@@ -3433,7 +3436,7 @@ fn assert_message_only_child_outcome(
     assert_eq!(metadata["runtime_kind"], "child_completion_resume");
     assert_eq!(metadata["child_session_id"], child.id);
     assert_eq!(metadata["child_status"], "completed");
-    assert_eq!(metadata["child_final_response_included"], false);
+    assert_eq!(metadata["child_final_response_included"], true);
     assert_eq!(metadata["child_typed_result_included"], true);
     use sha2::{Digest, Sha256};
     assert_eq!(

@@ -1,4 +1,4 @@
-//! Pure strict projection of child-reported content. No reported reference is read.
+//! Bounded projection of child-reported content. No reported reference is read.
 use bamboo_domain::{ChildContextBinding, Message, MessagePhase, Session};
 use serde::{
     de::{self, MapAccess, SeqAccess, Visitor},
@@ -35,9 +35,39 @@ pub(crate) fn child_result_identity(
         "optional_source_count":binding.payload.sources.iter().filter(|s|!s.required).count()})
 }
 
-pub(crate) fn project_child_report(report: Value, host_observation: Value) -> Value {
-    json!({"view":"typed_result","version":1,"available":true,
-        "child_report":report,"host_observation":host_observation})
+/// Only a validated structured report can populate child_report. A completed
+/// ordinary Child can also deliver its exact prose as a separate, opaque field.
+/// Callers still bound the serialized provider message or tool result.
+pub(crate) fn project_child_report(
+    child: &Session,
+    content: &str,
+    host_observation: Value,
+) -> Value {
+    match decode_report(content) {
+        Ok(report) => json!({"view":"typed_result","version":1,"available":true,
+            "child_report":report,"host_observation":host_observation}),
+        Err("report_malformed")
+            if child.last_run_status().as_deref() == Some("completed")
+                && child.subagent_type().as_deref() != Some("guardian")
+                && !super::planner_artifact::uses_artifact_contract(child)
+                && !super::named_profile::is_ticket_creator(child)
+                && is_plain_answer(content) =>
+        {
+            json!({"view":"typed_result","version":1,"available":true,
+                "format":"unstructured","child_text":content,"host_observation":host_observation})
+        }
+        Err(reason) => unavailable_child_result("typed_result", reason),
+    }
+}
+
+fn is_plain_answer(content: &str) -> bool {
+    let text = content.trim();
+    // Keep broken report objects and fenced JSON on the strict error path.
+    // Never extract a structured report from a substring of a Child answer.
+    !text.is_empty()
+        && !text.starts_with(['{', '['])
+        && !text.starts_with("```")
+        && serde_json::from_str::<de::IgnoredAny>(text).is_err()
 }
 
 pub(crate) fn plain_child_report_message(message: &Message) -> bool {
@@ -261,6 +291,48 @@ mod tests {
             assert!(decode_report(&bad.to_string()).is_err(), "{path}");
         }
     }
+    #[test]
+    fn plain_answers_cannot_replace_invalid_reports_or_specialized_results() {
+        let mut child = Session::new_child("child", "parent", "model", "Worker");
+        child.set_last_run_status("completed");
+        for content in [
+            r#"{"version":1,"version":1}"#,
+            r#"{"version":1,"verified":true}"#,
+            "{broken",
+            "[1,2]",
+            "null",
+            "   ",
+        ] {
+            assert_eq!(
+                project_child_report(&child, content, json!({})),
+                unavailable_child_result("typed_result", "report_malformed")
+            );
+        }
+        let prose = "Work complete";
+        for status in ["error", "cancelled", "timeout", "skipped"] {
+            child.set_last_run_status(status);
+            assert_eq!(
+                project_child_report(&child, prose, json!({}))["available"],
+                false
+            );
+        }
+        child.set_last_run_status("completed");
+        child.set_subagent_type("guardian");
+        assert_eq!(
+            project_child_report(&child, prose, json!({}))["available"],
+            false
+        );
+        child.set_subagent_type("planner");
+        use super::super::planner_artifact::{CONTRACT_KEY, CONTRACT_VERSION};
+        child
+            .metadata
+            .insert(CONTRACT_KEY.into(), CONTRACT_VERSION.into());
+        assert_eq!(
+            project_child_report(&child, prose, json!({}))["available"],
+            false
+        );
+    }
+
     #[test]
     fn strict_child_report_rejects_duplicates_unknowns_and_extraction() {
         let text = report().to_string();
