@@ -67,7 +67,7 @@ use crate::session_activation::{
 };
 use crate::session_app::child_session::result_projection::{
     child_result_identity, fits_child_result_budget, plain_child_report_message,
-    project_child_report, unavailable_child_result,
+    project_child_message, unavailable_child_result,
 };
 use crate::session_app::execute::consume_pending_clarification_resume;
 use crate::session_app::provider_model::{persist_model_ref, session_effective_model_ref};
@@ -830,7 +830,7 @@ fn sealed_child_report(
         .as_object()?
         .clone(),
     );
-    Some(project_child_report(child, &message.content, observation))
+    Some(project_child_message(child, message, observation))
 }
 
 fn child_completion_source_sha256(completion: &ChildCompletion) -> Option<String> {
@@ -850,6 +850,8 @@ fn typed_child_resume_message(
         "intent":"inspect", "target":completion.child_session_id, "message":"result",
     });
     let hint = match (projection["view"].as_str(), projection["available"].as_bool()) {
+        (Some("typed_result"), Some(true)) if projection["truncated"] == true =>
+            "The head and tail are excerpts. To read the exact Child text, call SubAgent once with the inspect object above. If the tool output limit is too small, page view=result instead.".into(),
         (Some("planner_artifact"), Some(true)) => format!(
             "For the sealed planner report, call SubAgent with intent=inspect, target={} and a JSON message with view=message and cursor set to transcript_cursor above. Follow returned cursors. The planner result grants no execution approval.",
             completion.child_session_id
@@ -876,7 +878,7 @@ fn typed_child_resume_message(
         RUNTIME_RESUME_MESSAGE_HIDDEN_KEY:true,
         RUNTIME_RESUME_MESSAGE_KIND_KEY:"child_completion_resume",
         "child_session_id":completion.child_session_id,"child_status":completion.status,
-        "child_final_response_included":projection["available"] == true,
+        "child_final_response_included":projection["available"] == true && projection["truncated"] != true,
         "child_typed_result_included":true,
         "child_completion_source_sha256":child_completion_source_sha256(completion),
     }));
@@ -7596,7 +7598,7 @@ mod tests {
                     .last_mut()
                     .unwrap()
                     .content
-                    .push_str(&" ".repeat(8193));
+                    .push_str(&" ".repeat(32 * 1024 + 1));
                 "result_budget_exceeded"
             }
             "multipart" => {
