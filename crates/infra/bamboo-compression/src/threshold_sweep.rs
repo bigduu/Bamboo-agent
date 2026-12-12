@@ -13,6 +13,8 @@
 //! positive measured growth. The band contains contiguous tested ratios within
 //! 1% of the minimum. Truncation or overflow withholds a recommendation.
 
+pub mod jsonl;
+
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -79,6 +81,7 @@ pub struct SweepAssumptions {
     pub cache_read_multiplier: f64,
     pub cache_write_multiplier: f64,
     pub output_multiplier: f64,
+    pub time_axis: &'static str,
     pub threshold_basis: &'static str,
     pub mean_prompt_basis: &'static str,
     pub assumed_compaction_seconds: Option<f64>,
@@ -426,6 +429,11 @@ pub fn threshold_sweep(
             cache_read_multiplier: CACHE_READ_MULTIPLIER,
             cache_write_multiplier: CACHE_WRITE_1H_MULTIPLIER,
             output_multiplier: 1.0,
+            time_axis: if opts.assumed_compaction_seconds.is_some() {
+                "assumed"
+            } else {
+                "unavailable"
+            },
             threshold_basis: "nominal_window_fraction_before_runtime_reserves",
             mean_prompt_basis: "steady_state_full_epoch",
             assumed_compaction_seconds: opts.assumed_compaction_seconds,

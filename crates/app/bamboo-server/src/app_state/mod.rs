@@ -446,6 +446,7 @@ pub struct AppState {
     /// Tracks token usage, costs, and performance metrics
     /// across all sessions.
     pub metrics_service: Arc<MetricsService>,
+    pub(crate) compression_sweep_cache: crate::handlers::agent::metrics::SweepCache,
 
     /// Active agent runners indexed by session ID
     ///

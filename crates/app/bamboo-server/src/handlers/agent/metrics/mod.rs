@@ -1,5 +1,8 @@
 use actix_web::HttpResponse;
 
+mod compression_sweep;
+pub(crate) use compression_sweep::SweepCache;
+pub use compression_sweep::{compression_threshold_sweep, SweepQuery};
 mod core_handlers;
 mod types;
 mod unified_handlers;

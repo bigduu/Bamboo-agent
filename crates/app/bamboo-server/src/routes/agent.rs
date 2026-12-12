@@ -687,6 +687,10 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
         )
         .route("/health", web::get().to(agent::health::handler))
         // Metrics routes (agent metrics)
+        .route(
+            "/metrics/compression-threshold-sweep",
+            web::get().to(agent::metrics::compression_threshold_sweep),
+        )
         .route("/metrics/summary", web::get().to(agent::metrics::summary))
         .route("/metrics/by-model", web::get().to(agent::metrics::by_model))
         .route("/metrics/sessions", web::get().to(agent::metrics::sessions))
