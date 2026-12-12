@@ -1,8 +1,13 @@
 name: Publish Bamboo CLI to npm
+run-name: ${{ inputs.operation == 'publish' && format('Publish Bamboo npm {0}', inputs.version) || format('Bamboo npm {0} {1}', inputs.operation, inputs.version) }}
 
 on:
   workflow_dispatch:
     inputs:
+      automatic:
+        description: Require the current release after a desktop runtime handoff
+        type: boolean
+        default: false
       operation:
         description: Verify the packages, stage the first platform versions, or publish through npm OIDC
         type: choice
@@ -61,6 +66,15 @@ jobs:
           node-version: '24'
           registry-url: https://registry.npmjs.org
           package-manager-cache: false
+      - name: Refuse a superseded automatic publication after queueing
+        if: inputs.automatic
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_SOURCE: ${{ inputs.source }}
+          INPUT_PUBLISHER_RUN_ID: ${{ inputs.publisher_run_id }}
+          INPUT_PUBLISHER_ATTEMPT: ${{ inputs.publisher_attempt }}
+        run: node scripts/npm-handoff.cjs verify
       - &npm-cli
         name: Select npm CLI
         run: npm install --global npm@11.20.0 --ignore-scripts --no-audit --no-fund
