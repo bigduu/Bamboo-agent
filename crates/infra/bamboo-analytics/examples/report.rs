@@ -187,14 +187,17 @@ fn main() -> ExitCode {
                 let p0 = group
                     .post_compaction_prompt_tokens
                     .map_or_else(|| "unavailable".to_string(), |p| format!("{p:.0}"));
+                let peak = group
+                    .observed_trigger_tokens
+                    .map_or_else(|| "unavailable".to_string(), |p| format!("{p:.0}"));
                 print!(
-                    "{} {} window={} P0={} growth/round={:.1} observed epoch peak p50={:.0} ",
+                    "{} {} window={} P0={} growth/round={:.1} observed epoch peak p50={} ",
                     group.provider,
                     group.model,
                     group.window_tokens,
                     p0,
                     group.growth_tokens_per_round,
-                    group.observed_trigger_tokens
+                    peak
                 );
                 match group.recommendation {
                     Recommendation::InsufficientSample {reason} => println!("insufficient_sample ({reason})"),

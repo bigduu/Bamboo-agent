@@ -3216,7 +3216,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     // `token-usage-log` feature is enabled. `cfg!(...)` keeps the code compiled
     // either way (no unused-binding churn); the compiler eliminates the block in
     // a release build with the feature off, so nothing is written.
-    if cfg!(any(debug_assertions, feature = "token-usage-log")) {
+    if crate::token_usage_log::COLLECTION_ENABLED {
         if let Some(persistence) = config.persistence.as_ref() {
             let record = crate::token_usage_log::TokenUsageRecord::new(
                 chrono::Utc::now().to_rfc3339(),
