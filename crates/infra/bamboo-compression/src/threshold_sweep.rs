@@ -337,7 +337,7 @@ pub fn threshold_sweep(
         let mut veto = false;
         for call in calls
             .iter()
-            .filter(|r| !r.retrieval_window && r.truncation_or_overflow)
+            .filter(|r| !r.ts.is_empty() && !r.retrieval_window && r.truncation_or_overflow)
         {
             veto = true;
             if let Some(window) = call.window.filter(|&w| w > 0) {
@@ -515,6 +515,24 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn undated_truncation_cannot_veto_windows_in_other_sessions() {
+        let mut rows = calls();
+        let mut other = rows[0].clone();
+        other.session_id = "other".into();
+        other.window = Some(200_000);
+        rows.push(other.clone());
+        other.ts.clear();
+        other.window = Some(100_000);
+        other.truncation_or_overflow = true;
+        rows.push(other);
+
+        let report = threshold_sweep(rows, &Default::default()).unwrap();
+        assert_eq!(report.excluded.incomplete_identity, 1);
+        assert_eq!(report.groups[0].window_tokens, 100_000);
+        assert!(!report.groups[0].candidates.is_empty());
     }
 
     #[test]
