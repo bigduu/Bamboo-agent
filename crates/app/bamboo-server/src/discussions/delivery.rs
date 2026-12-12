@@ -185,6 +185,9 @@ impl Discussions {
         let Some(binding) = self
             .store
             .read(move |state| {
+                if !state.groups.contains_key(&group_id) {
+                    return Ok(None);
+                }
                 Ok(state
                     .group_bindings(group_id)
                     .find(|binding| binding.member.id == member_id)
@@ -204,6 +207,8 @@ impl Discussions {
                 json!({"group_id": group_id, "group_title": binding.title}),
                 true,
             ),
+            Delivery::Mention(message) | Delivery::GroupMessage(message)
+                if message.sequence <= binding.delivery_cursor => return Ok(false),
             Delivery::Mention(message) => (
                 SessionMessageId::stable("discussion-mention:v1", &json!([group_id, member_id, message.sequence])),
                 message.created_at,
@@ -309,6 +314,8 @@ mod tests {
         };
         let group = Group {
             name: "Collaboration".into(),
+            revision: 0,
+            placement: None,
             guests: Default::default(),
             messages: vec![
                 post(1, AuthorKind::Human, None, None),

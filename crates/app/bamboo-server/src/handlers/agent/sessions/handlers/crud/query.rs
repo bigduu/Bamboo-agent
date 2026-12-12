@@ -241,6 +241,7 @@ pub async fn list_sessions(
                 crate::discussions::MULTIPLE_MENTIONS_FEATURE,
                 crate::discussions::PARTICIPATION_FEATURE,
                 crate::discussions::ACTIVITY_FEATURE,
+                crate::discussions::MANAGEMENT_FEATURE,
                 crate::discussions::guests::FEATURE,
                 "work_session_binding",
                 PROJECT_CATEGORY_LIST_FEATURE,

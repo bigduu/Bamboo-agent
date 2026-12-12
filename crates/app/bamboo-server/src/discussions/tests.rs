@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 use super::*;
 use crate::AppState;
 
+mod management;
 mod roster;
 
 struct Reviewer {
@@ -1034,6 +1035,15 @@ async fn exercise_guest_discussion() {
     assert_eq!(member["member"]["guest_kind"], "human");
     expect_status(
         client.get(host.owner_url("/activity")).bearer_auth(token),
+        StatusCode::UNAUTHORIZED,
+    )
+    .await;
+
+    expect_status(
+        client
+            .post(host.owner_url(&format!("/{group}/manage")))
+            .bearer_auth(token)
+            .json(&json!({"revision":0,"operation":{"action":"archive"}})),
         StatusCode::UNAUTHORIZED,
     )
     .await;

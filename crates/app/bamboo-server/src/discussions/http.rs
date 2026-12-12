@@ -23,6 +23,8 @@ pub(crate) fn local_scope() -> impl HttpServiceFactory {
         .route("", web::get().to(list))
         .route("", web::post().to(create))
         .route("/activity", web::get().to(activity))
+        .route("/archived", web::get().to(archived))
+        .route("/{id}/manage", web::post().to(manage))
         .route("/{id}", web::get().to(read))
         .route("/{id}/members", web::post().to(add_member))
         .route("/{id}/members/{member_id}", web::patch().to(update_member))
@@ -82,6 +84,20 @@ async fn list(state: web::Data<AppState>) -> Result<HttpResponse> {
 
 async fn activity(state: web::Data<AppState>) -> Result<HttpResponse> {
     Ok(private_json(state.discussions.activity().await?))
+}
+
+async fn archived(state: web::Data<AppState>) -> Result<HttpResponse> {
+    Ok(private_json(super::management::archives(&state).await?))
+}
+
+async fn manage(
+    state: web::Data<AppState>,
+    id: web::Path<Uuid>,
+    change: web::Json<super::management::Change>,
+) -> Result<HttpResponse> {
+    Ok(private_json(
+        super::management::change(&state, id.into_inner(), change.into_inner()).await?,
+    ))
 }
 
 async fn create(state: web::Data<AppState>, request: web::Json<Create>) -> Result<HttpResponse> {
