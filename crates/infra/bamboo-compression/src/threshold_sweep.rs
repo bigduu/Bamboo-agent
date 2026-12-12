@@ -13,6 +13,8 @@
 //! positive measured growth. The band contains contiguous tested ratios within
 //! 1% of the minimum. Truncation or overflow withholds a recommendation.
 
+pub mod jsonl;
+
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -79,6 +81,7 @@ pub struct SweepAssumptions {
     pub cache_read_multiplier: f64,
     pub cache_write_multiplier: f64,
     pub output_multiplier: f64,
+    pub time_axis: &'static str,
     pub threshold_basis: &'static str,
     pub mean_prompt_basis: &'static str,
     pub assumed_compaction_seconds: Option<f64>,
@@ -97,7 +100,7 @@ pub struct SweepGroup {
     pub post_compaction_prompt_tokens: Option<f64>,
     pub growth_tokens_per_round: f64,
     /// Median of all observed epoch peaks, including the open final epoch.
-    pub observed_trigger_tokens: f64,
+    pub observed_trigger_tokens: Option<f64>,
     pub summary_tokens_p50: Option<f64>,
     pub candidates: Vec<SweepCandidate>,
     pub recommendation: Recommendation,
@@ -151,6 +154,15 @@ fn median(values: &mut [u64]) -> Option<f64> {
 }
 
 impl SweepGroup {
+    fn trigger_tokens(&self, ratio: f64) -> u64 {
+        // Whole percentages use the same integer division as TokenBudget.
+        let percent = (ratio * 100.0).round();
+        if (ratio - percent / 100.0).abs() <= f64::EPSILON {
+            return (u128::from(self.window_tokens) * percent as u128 / 100) as u64;
+        }
+        (ratio * self.window_tokens as f64).floor() as u64
+    }
+
     fn candidate(
         &self,
         ratio: f64,
@@ -158,7 +170,7 @@ impl SweepGroup {
         latency: Option<f64>,
         sessions: &BTreeMap<String, usize>,
     ) -> SweepCandidate {
-        let trigger = (ratio * self.window_tokens as f64).round().max(1.0);
+        let trigger = self.trigger_tokens(ratio) as f64;
         let growth = self.growth_tokens_per_round;
         let duration = ((trigger - p0) / growth).max(1.0);
         let count: f64 = sessions
@@ -200,7 +212,7 @@ impl SweepGroup {
         let current = self
             .candidate(opts.current_trigger_ratio, p0, None, sessions)
             .total_prompt_equiv_tokens;
-        let reachable = |ratio: f64| (ratio * self.window_tokens as f64).round() > p0;
+        let reachable = |ratio: f64| self.trigger_tokens(ratio) as f64 > p0;
         if !reachable(opts.current_trigger_ratio) {
             self.recommendation = Recommendation::InsufficientSample {
                 reason: "current trigger is below the measured reset prompt",
@@ -319,10 +331,13 @@ pub fn threshold_sweep(
             .then_some(reset.prompt)
             .flatten()
             .filter(|&tokens| tokens > 0);
+        let ordered = !calls.iter().any(|row| {
+            row.ts.is_empty() && !row.retrieval_window && row.window.unwrap_or_default() > 0
+        });
         let mut veto = false;
         for call in calls
             .iter()
-            .filter(|r| !r.retrieval_window && r.truncation_or_overflow)
+            .filter(|r| !r.ts.is_empty() && !r.retrieval_window && r.truncation_or_overflow)
         {
             veto = true;
             if let Some(window) = call.window.filter(|&w| w > 0) {
@@ -333,7 +348,9 @@ pub fn threshold_sweep(
             }
         }
         calls.retain(|row| {
-            if row.window.unwrap_or(0) == 0 {
+            if row.ts.is_empty() {
+                excluded.incomplete_identity += 1;
+            } else if row.window.unwrap_or(0) == 0 {
                 excluded.rows_without_window += 1;
             } else if row.retrieval_window {
                 excluded.retrieval_window_calls += 1;
@@ -366,10 +383,6 @@ pub fn threshold_sweep(
             .iter()
             .enumerate()
             .filter_map(|(index, row)| {
-                if row.ts.is_empty() {
-                    excluded.incomplete_identity += 1;
-                    return None;
-                }
                 let prompt = row.prompt.filter(|&tokens| tokens > 0);
                 if prompt.is_none() {
                     excluded.rows_without_prompt += 1;
@@ -382,7 +395,7 @@ pub fn threshold_sweep(
         {
             let peak = samples.iter().map(|&(_, tokens)| tokens).max().unwrap();
             m.peaks.push(peak);
-            if !calls[0].ts.is_empty() {
+            if ordered {
                 m.measured_rounds += samples.len();
                 m.growth += (peak - first) as f64;
                 m.intervals += (last_index - first_index).max(1);
@@ -391,9 +404,9 @@ pub fn threshold_sweep(
     }
     let mut reports = Vec::with_capacity(groups.len());
     for ((provider, model, window_tokens), mut measured) in groups {
-        let Some(observed_trigger_tokens) = median(&mut measured.peaks) else {
+        if measured.sessions.is_empty() {
             continue;
-        };
+        }
         let mut group = SweepGroup {
             provider,
             model,
@@ -404,7 +417,7 @@ pub fn threshold_sweep(
             current_trigger_ratio: opts.current_trigger_ratio,
             post_compaction_prompt_tokens: median(&mut measured.starts),
             growth_tokens_per_round: measured.growth / measured.intervals.max(1) as f64,
-            observed_trigger_tokens,
+            observed_trigger_tokens: median(&mut measured.peaks),
             summary_tokens_p50: median(&mut measured.summaries),
             candidates: Vec::new(),
             recommendation: Recommendation::InsufficientSample {
@@ -426,6 +439,11 @@ pub fn threshold_sweep(
             cache_read_multiplier: CACHE_READ_MULTIPLIER,
             cache_write_multiplier: CACHE_WRITE_1H_MULTIPLIER,
             output_multiplier: 1.0,
+            time_axis: if opts.assumed_compaction_seconds.is_some() {
+                "assumed"
+            } else {
+                "unavailable"
+            },
             threshold_basis: "nominal_window_fraction_before_runtime_reserves",
             mean_prompt_basis: "steady_state_full_epoch",
             assumed_compaction_seconds: opts.assumed_compaction_seconds,
@@ -460,6 +478,20 @@ mod tests {
     }
 
     #[test]
+    fn fractional_token_thresholds_do_not_exceed_the_runtime_boundary() {
+        let mut rows = calls();
+        for row in &mut rows {
+            row.window = Some(131_072);
+            row.prompt = row.prompt.map(|p| p + 72_089 - 18_000);
+        }
+        let report = threshold_sweep(rows, &Default::default()).unwrap();
+        let group = &report.groups[0];
+        assert_eq!(group.trigger_tokens(0.55), 72_089);
+        assert!(group.candidates.iter().all(|c| c.trigger_tokens > 72_089));
+        assert_eq!(group.candidates[0].trigger_ratio, 0.60);
+    }
+
+    #[test]
     fn uses_explicit_latency_and_prices_the_current_ratio_outside_the_grid() {
         let opts = ThresholdSweepOptions {
             candidate_ratios: vec![0.75, 0.55, 0.55],
@@ -483,6 +515,24 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn undated_truncation_cannot_veto_windows_in_other_sessions() {
+        let mut rows = calls();
+        let mut other = rows[0].clone();
+        other.session_id = "other".into();
+        other.window = Some(200_000);
+        rows.push(other.clone());
+        other.ts.clear();
+        other.window = Some(100_000);
+        other.truncation_or_overflow = true;
+        rows.push(other);
+
+        let report = threshold_sweep(rows, &Default::default()).unwrap();
+        assert_eq!(report.excluded.incomplete_identity, 1);
+        assert_eq!(report.groups[0].window_tokens, 100_000);
+        assert!(!report.groups[0].candidates.is_empty());
     }
 
     #[test]
