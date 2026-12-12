@@ -100,7 +100,7 @@ pub struct SweepGroup {
     pub post_compaction_prompt_tokens: Option<f64>,
     pub growth_tokens_per_round: f64,
     /// Median of all observed epoch peaks, including the open final epoch.
-    pub observed_trigger_tokens: f64,
+    pub observed_trigger_tokens: Option<f64>,
     pub summary_tokens_p50: Option<f64>,
     pub candidates: Vec<SweepCandidate>,
     pub recommendation: Recommendation,
@@ -394,9 +394,9 @@ pub fn threshold_sweep(
     }
     let mut reports = Vec::with_capacity(groups.len());
     for ((provider, model, window_tokens), mut measured) in groups {
-        let Some(observed_trigger_tokens) = median(&mut measured.peaks) else {
+        if measured.sessions.is_empty() {
             continue;
-        };
+        }
         let mut group = SweepGroup {
             provider,
             model,
@@ -407,7 +407,7 @@ pub fn threshold_sweep(
             current_trigger_ratio: opts.current_trigger_ratio,
             post_compaction_prompt_tokens: median(&mut measured.starts),
             growth_tokens_per_round: measured.growth / measured.intervals.max(1) as f64,
-            observed_trigger_tokens,
+            observed_trigger_tokens: median(&mut measured.peaks),
             summary_tokens_p50: median(&mut measured.summaries),
             candidates: Vec::new(),
             recommendation: Recommendation::InsufficientSample {

@@ -10,7 +10,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -61,8 +61,6 @@ impl SweepQuery {
                 .ok_or("candidate ratios must be greater than zero and at most one")?;
             ratios.push(ratio);
         }
-        ratios.sort_by(f64::total_cmp);
-        ratios.dedup();
         Ok(ratios)
     }
 }
@@ -86,7 +84,21 @@ struct Entry {
 /// the initiating HTTP client disconnects.
 #[derive(Default)]
 pub(crate) struct SweepCache {
-    entries: Arc<Mutex<VecDeque<Entry>>>,
+    entries: RwLock<VecDeque<Entry>>,
+    scan: Arc<Mutex<()>>,
+}
+
+impl SweepCache {
+    async fn cached_response(&self, key: &ScanKey) -> Option<HttpResponse> {
+        let (scanned_at, report) = self
+            .entries
+            .read()
+            .await
+            .iter()
+            .find(|entry| entry.expires > Instant::now() && entry.key == *key)
+            .map(|entry| (entry.scanned_at, Arc::clone(&entry.report)))?;
+        Some(response(key.range, scanned_at, true, &report))
+    }
 }
 
 #[derive(Serialize)]
@@ -94,9 +106,25 @@ pub(crate) struct SweepCache {
 struct Response<'a> {
     scanned_at: DateTime<Utc>,
     cached: bool,
+    local_usage_logging_enabled: bool,
     range: DateRange,
     #[serde(flatten)]
     report: &'a ThresholdSweepReport,
+}
+
+fn response(
+    range: DateRange,
+    scanned_at: DateTime<Utc>,
+    cached: bool,
+    report: &ThresholdSweepReport,
+) -> HttpResponse {
+    HttpResponse::Ok().json(Response {
+        scanned_at,
+        cached,
+        range,
+        report,
+        local_usage_logging_enabled: bamboo_engine::token_usage_log::COLLECTION_ENABLED,
+    })
 }
 
 pub async fn compression_threshold_sweep(
@@ -124,7 +152,15 @@ pub async fn compression_threshold_sweep(
             (policy.target_usage_ratio * 100.0).floor() as u8,
         )
     };
-    ratios.retain(|ratio| (ratio * 100.0).floor() > f64::from(target_percent));
+    ratios = ratios
+        .into_iter()
+        .filter_map(|r| {
+            let percent = (r * 100.0).floor() as u8;
+            (percent > target_percent).then_some(f64::from(percent) / 100.0)
+        })
+        .collect();
+    ratios.sort_by(f64::total_cmp);
+    ratios.dedup();
     let key = ScanKey {
         range,
         ratios,
@@ -132,27 +168,17 @@ pub async fn compression_threshold_sweep(
         target_percent,
     };
 
-    let mut entries = state
-        .compression_sweep_cache
-        .entries
-        .clone()
-        .lock_owned()
-        .await;
-    let now = Instant::now();
-    entries.retain(|item| item.expires > now);
-    if let Some(entry) = entries.iter().find(|e| e.key == key) {
-        let scanned_at = entry.scanned_at;
-        let report = Arc::clone(&entry.report);
-        drop(entries);
-        return HttpResponse::Ok().json(Response {
-            scanned_at,
-            cached: true,
-            range,
-            report: &report,
-        });
+    let cache = &state.compression_sweep_cache;
+    if let Some(hit) = cache.cached_response(&key).await {
+        return hit;
+    }
+    let gate = cache.scan.clone().lock_owned().await;
+    if let Some(hit) = cache.cached_response(&key).await {
+        return hit;
     }
     let sessions = state.app_data_dir.join("sessions");
     let result = tokio::task::spawn_blocking(move || {
+        let _gate = gate;
         let current_trigger_ratio = f64::from(key.trigger_percent) / 100.0;
         let no_candidates = key.ratios.is_empty();
         let opts = ThresholdSweepOptions {
@@ -177,6 +203,9 @@ pub async fn compression_threshold_sweep(
         }
         let scanned_at = Utc::now();
         let report = Arc::new(report);
+        let mut entries = state.compression_sweep_cache.entries.blocking_write();
+        let now = Instant::now();
+        entries.retain(|entry| entry.expires > now);
         if entries.len() == 16 {
             entries.pop_front();
         }
@@ -190,13 +219,38 @@ pub async fn compression_threshold_sweep(
     })
     .await;
     match result {
-        Ok(Ok((scanned_at, report))) => HttpResponse::Ok().json(Response {
-            scanned_at,
-            cached: false,
-            range,
-            report: &report,
-        }),
+        Ok(Ok((scanned_at, report))) => response(range, scanned_at, false, &report),
         Ok(Err(err)) => super::internal_error(err),
         Err(err) => super::internal_error(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[actix_web::test]
+    async fn cached_requests_finish_while_an_unrelated_scan_owns_the_gate() {
+        let home = tempfile::tempdir().unwrap();
+        let state = web::Data::new(AppState::new(home.path().to_owned()).await.unwrap());
+        let query = || {
+            web::Query(SweepQuery {
+                start_date: None,
+                end_date: None,
+                candidates: None,
+            })
+        };
+        assert!(compression_threshold_sweep(state.clone(), query())
+            .await
+            .status()
+            .is_success());
+        let _other_scan = state.compression_sweep_cache.scan.lock().await;
+        let hit = tokio::time::timeout(
+            Duration::from_secs(2),
+            compression_threshold_sweep(state.clone(), query()),
+        )
+        .await
+        .unwrap();
+        assert!(hit.status().is_success());
     }
 }

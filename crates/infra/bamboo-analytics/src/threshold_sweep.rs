@@ -99,7 +99,7 @@ mod tests {
         assert_eq!((g.rounds, g.sessions, g.epochs), (4, 1, 1));
         assert_eq!(g.post_compaction_prompt_tokens, Some(18000.0));
         assert_eq!(g.growth_tokens_per_round, 1500.0);
-        assert_eq!(g.observed_trigger_tokens, 19500.0);
+        assert_eq!(g.observed_trigger_tokens, Some(19500.0));
         assert_eq!(g.summary_tokens_p50, Some(1800.0));
         assert!(matches!(
             g.recommendation,
