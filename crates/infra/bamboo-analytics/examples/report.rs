@@ -6,11 +6,11 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use bamboo_analytics::{TokenUsageDb, DEFAULT_TTL_SECONDS};
+use bamboo_analytics::{Recommendation, ThresholdSweepOptions, TokenUsageDb, DEFAULT_TTL_SECONDS};
 
 fn main() -> ExitCode {
     let Some(arg) = std::env::args().nth(1) else {
-        eprintln!("usage: report <bamboo_home_dir | jsonl_glob>");
+        eprintln!("usage: report <bamboo_home_dir | jsonl_glob> [current_trigger_ratio]");
         return ExitCode::from(2);
     };
 
@@ -162,6 +162,62 @@ fn main() -> ExitCode {
         Err(error) => eprintln!("pause_survival failed: {error}"),
     }
 
+    println!("\n== Compression trigger sweep ==");
+    let mut opts = ThresholdSweepOptions::default();
+    if let Some(ratio) = std::env::args().nth(2) {
+        let Ok(parsed) = ratio.parse() else {
+            eprintln!("current trigger ratio must be a number");
+            return ExitCode::from(2);
+        };
+        opts.current_trigger_ratio = parsed;
+    }
+    match db.threshold_sweep(&opts) {
+        Ok(report) => {
+            println!(
+                "current ratio={:.2}  excluded without epoch={} without window={}",
+                opts.current_trigger_ratio,
+                report.excluded.calls_without_epoch,
+                report.excluded.rows_without_window
+            );
+            for group in report.groups {
+                let p0 = group
+                    .post_compaction_prompt_tokens
+                    .map_or_else(|| "unavailable".to_string(), |p| format!("{p:.0}"));
+                print!(
+                    "{} {} window={:.0} P0={} growth/round={:.1} observed trigger={:.0} ",
+                    group.provider,
+                    group.model,
+                    group.window_tokens,
+                    p0,
+                    group.growth_tokens_per_round,
+                    group.observed_trigger_tokens
+                );
+                match group.recommendation {
+                    Recommendation::InsufficientSample {reason} => println!("insufficient_sample ({reason})"),
+                    Recommendation::Band {best_ratio,best_tokens,band,saving_vs_current_percent} =>
+                        println!("best={best_ratio:.2} ({best_tokens} tokens) band={:.2}..{:.2} saving={saving_vs_current_percent:.1}%", band.from_ratio,band.to_ratio),
+                }
+                if !group.candidates.is_empty() {
+                    println!("  ratio   tokens  rounds/epoch  compactions  prompt-equivalent cost  delta vs current");
+                }
+                for row in group.candidates {
+                    println!(
+                        "  {:.2} {:>8} {:>13.1} {:>12.2} {:>22.0} {:>16.1}%",
+                        row.trigger_ratio,
+                        row.trigger_tokens,
+                        row.expected_rounds_per_epoch,
+                        row.expected_compactions,
+                        row.total_prompt_equiv_tokens,
+                        row.delta_vs_current_percent
+                    );
+                }
+            }
+        }
+        Err(error) => {
+            eprintln!("threshold sweep failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    }
     ExitCode::SUCCESS
 }
 
