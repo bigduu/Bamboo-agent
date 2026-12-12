@@ -6148,6 +6148,8 @@ impl ChildCompletionCoordinator {
             return Ok(());
         }
         let envelope = stop.notice(&current, wait)?;
+        // Only a transcript ACK ends retries. A crash between staging and
+        // granting the wake leaves the same receipt available for preparation.
         if inbox.was_admitted(&current.id, &envelope.id).await? {
             return Ok(());
         }
@@ -8194,6 +8196,86 @@ mod tests {
         }
     }
 
+    fn unconfirmed_local_child(
+        parent: &Session,
+        child_id: &str,
+    ) -> (Session, UnconfirmedChildStop) {
+        let mut child = Session::new_child_of(child_id, parent, "model", "Child");
+        child.set_host_run_id("local-run");
+        let now = Utc::now();
+        child.metadata.extend([
+            ("runtime.local_task.state".into(), "stop_unconfirmed".into()),
+            (
+                "runtime.local_task.reason".into(),
+                "execution_stop_unconfirmed".into(),
+            ),
+            ("runtime.local_task.run_id".into(), "local-run".into()),
+            (
+                "runtime.local_task.child_birth".into(),
+                child.created_at.to_rfc3339(),
+            ),
+            ("runtime.local_task.observed_at".into(), now.to_rfc3339()),
+        ]);
+        let stop = UnconfirmedChildStop::observe(parent, &child).unwrap();
+        (child, stop)
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_stop_notice_retries_staged_wake_after_reopen() {
+        let (temp, store, inbox, coordinator, _, _) = completion_inbox_fixture().await;
+        let id = "staged-parent";
+        save_waiting_test_parent(&store, id, vec!["child".into()], ChildWaitPolicy::All).await;
+        let parent = store.load_session(id).await.unwrap().unwrap();
+        let wait = read_runtime_state(&parent).waiting_for_children.unwrap();
+        let (child, stop) = unconfirmed_local_child(&parent, "child");
+        store.save_session(&child).await.unwrap();
+        let envelope = stop.notice(&parent, &wait).unwrap();
+        let staged = coordinator
+            .agent
+            .session_messenger()
+            .unwrap()
+            .admit_runtime_for_target(envelope.clone(), parent.created_at)
+            .await
+            .unwrap();
+        assert!(!inbox.inspect(id).await.unwrap().activation_pending());
+        drop((coordinator, inbox, store));
+
+        let (_, inbox, restarted, _, launches) =
+            open_completion_inbox_fixture(temp.path(), Default::default()).await;
+        assert!(!inbox.was_admitted(id, &envelope.id).await.unwrap());
+        assert_eq!(
+            inbox.existing_staged_delivery(&envelope).await.unwrap(),
+            Some(staged.delivery.clone())
+        );
+        restarted
+            .sweep_child_wait_at_for_test(
+                id,
+                wait.clone(),
+                stop.observed_at + chrono::TimeDelta::seconds(242),
+            )
+            .await;
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+        let claims = inbox.claim(id, 8).await.unwrap();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].envelope, envelope);
+        assert_eq!(claims[0].generation, staged.delivery.generation);
+        assert_eq!(
+            claims[0].activation_policy,
+            SessionActivationPolicy::InterruptSpecificWait
+        );
+        inbox.ack(id, &claims[0]).await.unwrap();
+        assert!(inbox.was_admitted(id, &envelope.id).await.unwrap());
+        restarted
+            .sweep_child_wait_at_for_test(
+                id,
+                wait,
+                stop.observed_at + chrono::TimeDelta::seconds(363),
+            )
+            .await;
+        assert_eq!(inbox.inspect(id).await.unwrap().pending, 0);
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+    }
+
     #[tokio::test]
     async fn unconfirmed_stop_notice_skips_guardian_ticket_and_workflow_children() {
         let (_temp, store, inbox, coordinator, _, launches) = completion_inbox_fixture().await;
@@ -8209,23 +8291,8 @@ mod tests {
             .await;
             let parent = store.load_session(&parent_id).await.unwrap().unwrap();
             let wait = read_runtime_state(&parent).waiting_for_children.unwrap();
-            let mut child = Session::new_child_of(&child_id, &parent, "model", "Child");
-            child.set_host_run_id("local-run");
-            let now = Utc::now();
-            child.metadata.extend([
-                ("runtime.local_task.state".into(), "stop_unconfirmed".into()),
-                (
-                    "runtime.local_task.reason".into(),
-                    "execution_stop_unconfirmed".into(),
-                ),
-                ("runtime.local_task.run_id".into(), "local-run".into()),
-                (
-                    "runtime.local_task.child_birth".into(),
-                    child.created_at.to_rfc3339(),
-                ),
-                ("runtime.local_task.observed_at".into(), now.to_rfc3339()),
-            ]);
-            let stop = UnconfirmedChildStop::observe(&parent, &child).unwrap();
+            let (mut child, stop) = unconfirmed_local_child(&parent, &child_id);
+            let now = stop.observed_at;
             assert!(stop.permits_notice(&child, &wait));
             match kind {
                 "guardian" => child.set_subagent_type("guardian"),
