@@ -472,8 +472,24 @@ impl LocalTaskResources {
                     // concurrent record_unconfirmed must never be overwritten
                     // by a stale successful drain snapshot.
                     let state = scope.0.state.lock().unwrap_or_else(|e| e.into_inner());
-                    let result = state.failure.clone().map_or(Ok(()), Err);
-                    scope.0.drained.send_replace(Some(result));
+                    let failure = state.failure.clone();
+                    scope
+                        .0
+                        .drained
+                        .send_replace(Some(failure.clone().map_or(Ok(()), Err)));
+                    drop(state);
+                    // Only the finalizer reports the failure. Multiple drain callers
+                    // can observe the same result, including during shutdown.
+                    if let Some(error) = failure {
+                        let owner = scope.identity();
+                        tracing::warn!(
+                            session_id = %owner.session_id,
+                            run_id = %owner.run_id,
+                            resource_owner = %owner.owner_id,
+                            %error,
+                            "local task resource drain failed"
+                        );
+                    }
                 });
             }
         }
@@ -866,8 +882,10 @@ fn owned_group_error(pid: u32, phase: &str, error: io::Error) -> io::Error {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (pid, phase);
-        error
+        io::Error::new(
+            error.kind(),
+            format!("owned process group {pid} {phase}: {error}"),
+        )
     }
 }
 
