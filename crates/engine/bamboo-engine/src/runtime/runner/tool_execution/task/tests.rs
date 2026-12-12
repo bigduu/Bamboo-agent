@@ -340,7 +340,7 @@ async fn task_status_updates_publish_the_executing_sessions_plan() {
         assert_eq!(live.evidence.len(), 4);
         assert_eq!(inferred.status, TaskItemStatus::Completed);
         let args = json!({ "updates": [
-            {"id":"step1","status":"completed","criteriaMet":["c1"]},
+            {"id":"step1","status":"completed","criteriaMet":["c1"], "evidence":"Verified inputs"},
             {"id":"step2","status":"in_progress"}
         ] });
         let (mut tool_call, _) = task_call_and_result();
@@ -374,6 +374,10 @@ async fn task_status_updates_publish_the_executing_sessions_plan() {
         assert_eq!(task_list.created_at, original.created_at);
         assert_eq!(task_list.items[0].status, TaskItemStatus::Completed);
         assert_eq!(task_list.items[0].completion_criteria, ["Inputs reviewed"]);
+        assert_eq!(
+            task_list.items[0].evidence.last().unwrap().summary,
+            "Verified inputs"
+        );
         assert_eq!(task_list.items[1].status, TaskItemStatus::InProgress);
         assert_eq!(task_list.items[1].depends_on, ["step1"]);
         assert_eq!(
@@ -1133,4 +1137,69 @@ async fn maybe_handle_taskwrite_ignores_non_task_calls() {
     assert!(session.task_list.is_none());
     assert!(task_context.is_none());
     assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn task_write_returns_refs_for_saved_steps_and_accepts_separate_evidence() {
+    use bamboo_agent_core::{Tool, ToolCtx, ToolOutcome};
+    use bamboo_tools::TaskTool;
+    use serde_json::json;
+
+    let mut session = Session::new("session-1", "model");
+    let mut context = None;
+    let (tx, mut rx) = mpsc::channel(4);
+    let config = AgentLoopConfig::default();
+    let (mut call, _) = task_call_and_result();
+    let mut args = json!({"tasks":[{
+        "content":"Verify", "status":"pending",
+        "completionCriteria":["  中文 | 条件  ", "", "中文 | 条件", "tests passed"]
+    }]});
+    for round in 0..2 {
+        call.function.arguments = args.to_string();
+        let ToolOutcome::Completed(validated) = TaskTool::new()
+            .invoke(args.clone(), ToolCtx::none(call.id.as_str()))
+            .await
+            .unwrap()
+        else {
+            panic!("invalid Task result")
+        };
+        let saved = maybe_handle_taskwrite(
+            &call,
+            &validated,
+            &mut session,
+            "session-1",
+            &tx,
+            &config,
+            &mut context,
+        )
+        .await
+        .expect("saved Task result");
+        assert!(saved.success, "{}", saved.result);
+        let AgentEvent::TaskListUpdated { task_list, .. } = rx.try_recv().unwrap() else {
+            panic!("missing plan")
+        };
+        let item = &task_list.items[0];
+        if round == 0 {
+            let details: serde_json::Value =
+                serde_json::from_str(saved.result.lines().last().unwrap()).unwrap();
+            let step = &details["steps"][0];
+            assert_eq!(step["id"], item.id);
+            assert_eq!(step["criterionIds"], json!(["c1", "c2"]));
+            assert_eq!(
+                step["completionCriteria"],
+                json!(["中文 | 条件", "tests passed"])
+            );
+            args = json!({"updates":[{
+                "id":step["id"], "status":"completed", "criteriaMet":step["criterionIds"], "evidence":"CI #42"
+            }]});
+        } else {
+            assert_eq!(item.status, TaskItemStatus::Completed);
+            assert_eq!(item.evidence.len(), 1);
+            assert_eq!(item.evidence[0].summary, "CI #42");
+            assert_eq!(
+                session.task_list.as_ref().unwrap().items[0].evidence,
+                item.evidence
+            );
+        }
+    }
 }
