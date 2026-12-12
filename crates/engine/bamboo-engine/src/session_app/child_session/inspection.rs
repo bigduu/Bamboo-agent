@@ -465,8 +465,8 @@ async fn inspect_child_report_action_inner(
     arguments: &Value,
 ) -> Result<Value, ChildSessionError> {
     use super::result_projection::{
-        child_result_identity, lowercase_sha256, plain_child_report_message, project_child_report,
-        unavailable_child_result as unavailable,
+        child_result_identity, lowercase_sha256, plain_child_report_message, project_child_message,
+        recover_child_message, unavailable_child_result as unavailable,
     };
     use crate::project_context::{ProjectContextResolver, SessionProjectIdentity};
     use bamboo_domain::ChildContextBinding;
@@ -477,16 +477,28 @@ async fn inspect_child_report_action_inner(
         "view",
         "expected_child_created_at",
         "expected_assignment_sha256",
+        "cursor",
     ];
     let invalid =
         || ChildSessionError::InvalidArguments("invalid required-child result arguments".into());
-    if !matches!(view, "result_binding" | "typed_result")
+    if !matches!(view, "result_binding" | "typed_result" | "full_result")
+        || (view != "full_result" && arguments.get("cursor").is_some())
         || arguments
             .as_object()
             .is_none_or(|o| o.keys().any(|k| !allowed.contains(&k.as_str())))
     {
         return Err(invalid());
     }
+    let recovery = if view == "full_result" {
+        Some(
+            arguments["cursor"]
+                .as_str()
+                .filter(|s| lowercase_sha256(s))
+                .ok_or_else(invalid)?,
+        )
+    } else {
+        None
+    };
     let selectors = if view == "typed_result" {
         let birth = arguments["expected_child_created_at"]
             .as_str()
@@ -578,7 +590,19 @@ async fn inspect_child_report_action_inner(
             .expect("snapshot object")
             .clone(),
         );
-    Ok(project_child_report(&child, &message.content, observation))
+    if message.content.len() > super::MAX_CHILD_RESULT_BYTES || recovery.is_some() {
+        use crate::runtime::execution::ChildCompletionSource;
+        if ChildCompletionSource::has_source_record(&child)
+            && ChildCompletionSource::read_committed_result(&child, &parent)
+                != Some(message.content.as_str())
+        {
+            return Ok(unavailable(view, "report_not_current_final"));
+        }
+    }
+    if let Some(cursor) = recovery {
+        return Ok(recover_child_message(&child, message, &observation, cursor));
+    }
+    Ok(project_child_message(&child, message, observation))
 }
 
 #[cfg(test)]

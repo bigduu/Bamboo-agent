@@ -10123,6 +10123,103 @@ async fn typed_child_result_checks_authority_selectors_and_durable_context() {
 }
 
 #[tokio::test]
+async fn typed_child_result_recovers_one_large_structured_answer_only_for_its_parent() {
+    let (h, parent, mut child, binding) = required_result_harness().await;
+    let mut report = child_report_fixture();
+    report["proposals"] = json!(vec!["🪷".repeat(250); 16]);
+    report["open_decisions"] = json!(vec!["quoted \"claim\"".repeat(64); 5]);
+    let text = report.to_string();
+    assert!((20 * 1024..32 * 1024).contains(&text.len()));
+    child.messages.last_mut().unwrap().content = text.clone();
+    h.storage.save_session(&child).await.unwrap();
+    let selectors = result_args(&child, &binding);
+    let preview = inspect_child(&h.tool, &parent.id, selectors.clone()).await;
+    assert_eq!(preview["available"], true, "{preview}");
+    assert_eq!(preview["format"], "structured");
+    assert_eq!(preview["truncated"], true);
+    assert_eq!(preview["total_bytes"], text.len());
+    assert!(preview.get("child_report").is_none());
+    let call = preview["inspect"].clone();
+    let full = inspect_child(&h.tool, &parent.id, call.clone()).await;
+    assert_eq!(full["text"], text);
+    assert_eq!(full["truncated"], false);
+    assert!(full.get("next_cursor").is_none());
+    assert!(invoke_completed(
+        &h.tool,
+        call.clone(),
+        child_inspection_ctx("foreign-parent")
+    )
+    .await
+    .is_err());
+
+    let call_id = "bounded-full-result";
+    let error = bamboo_agent_core::tools::scope_tool_output_cap(
+        &parent.id,
+        call_id,
+        Some(64),
+        invoke_completed(
+            &h.tool,
+            call.clone(),
+            subagent_test_ctx(&parent.id, call_id),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("max_tool_output_tokens"),
+        "{error}"
+    );
+
+    // Neither a replacement message with the same bytes nor new content
+    // under the original ID can satisfy a cursor for the previous answer.
+    for replace_id in [false, true] {
+        let mut changed = child.clone();
+        let message = changed.messages.last_mut().unwrap();
+        if replace_id {
+            message.id = "replacement-message".into();
+        } else {
+            message.content.push(' ');
+        }
+        h.storage.save_session(&changed).await.unwrap();
+        let stale = inspect_child(&h.tool, &parent.id, call.clone()).await;
+        assert_eq!(stale["available"], false);
+        assert_eq!(stale["reason"], "stale_result_selector");
+        assert!(stale.get("text").is_none());
+    }
+    child.messages.last_mut().unwrap().content = "x".repeat(32 * 1024 + 1);
+    h.storage.save_session(&child).await.unwrap();
+    assert_result_unavailable(&h, selectors, "result_budget_exceeded").await;
+    let over = inspect_child(&h.tool, &parent.id, call).await;
+    assert_eq!(over["available"], false);
+    assert!(over.get("text").is_none());
+}
+
+#[tokio::test]
+async fn typed_child_result_excerpts_preserve_utf8_and_escaped_wire_limits() {
+    let (h, parent, mut child, binding) = required_result_harness().await;
+    let text = format!("a{}{}", "🪷".repeat(5000), "\0".repeat(190));
+    child.messages.last_mut().unwrap().content = text.clone();
+    h.storage.save_session(&child).await.unwrap();
+    let result = invoke_completed(
+        &h.tool,
+        result_args(&child, &binding),
+        child_inspection_ctx(&parent.id),
+    )
+    .await
+    .unwrap();
+    assert!(serde_json::to_vec(&result).unwrap().len() <= 8192);
+    let preview: serde_json::Value = serde_json::from_str(&result.result).unwrap();
+    let ranges = preview["kept_ranges"].as_array().unwrap();
+    for (range, field) in ranges.iter().zip(["head", "tail"]) {
+        let start = range[0].as_u64().unwrap() as usize;
+        let end = range[1].as_u64().unwrap() as usize;
+        assert_eq!(preview[field], &text[start..end]);
+    }
+    let full = inspect_child(&h.tool, &parent.id, preview["inspect"].clone()).await;
+    assert_eq!(full["text"], text);
+}
+
+#[tokio::test]
 async fn typed_child_result_enforces_actual_double_escaped_tool_budget() {
     let (h, _, child, binding) = required_result_harness().await;
     let args = result_args(&child, &binding);

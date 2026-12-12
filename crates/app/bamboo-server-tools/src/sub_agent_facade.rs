@@ -25,6 +25,9 @@ use std::{
 use uuid::Uuid;
 
 const MAX_RESULT_BYTES: usize = child_session::MAX_CHILD_RESULT_BYTES;
+// Explicit reads only. A control byte can become seven bytes after the
+// logical JSON is escaped again in ToolResult. Include the wrapper as well.
+pub(super) const FULL_RESULT_WIRE_BYTES: usize = 8 * child_session::MAX_RECOVERABLE_RESULT_BYTES;
 pub(super) const OBSERVATION_LIMIT_ERROR: &str =
     "SubAgent observation exceeds its limit; request a smaller history slice";
 pub(super) const MODEL_NOT_ADMITTED_ERROR: &str =
@@ -48,6 +51,7 @@ pub(super) enum Projection {
     Diagnostics,
     Messages,
     Content,
+    FullResult,
     Error,
     Tree,
     ForcedPermissionAudit,
@@ -118,7 +122,7 @@ pub(super) fn parameters_schema() -> Value {
             },
             "model": {"type":"string", "maxLength":256, "description":"Only chat creating a new Worker on the built-in Bamboo runtime, without target, role or reply_to. Use an exact configured provider:model from intent=inspect, message=models. Unavailable and profile-managed routes fail before launch."},
             "reasoning_effort": {"type":"string", "enum":["none","low","medium","high","xhigh","max"], "description":"Optional reasoning effort for a new Worker with an explicit model."},
-            "message": {"type":"string", "description":"Chat: complete natural-language task or correction. Inspect without target: models for the locally admitted provider:model catalog, tree, a JSON {view:tree,cursor} page request, or forced_permission_audit (Root-only read-only audit). Inspect with target: overview, diagnostics, messages, message, result, error, or a JSON query for pagination. Creation and overview model fields describe stored Session selection. Pass next_cursor unchanged with the same view; do not decode or edit it. Only view=message accepts message_id. Supply it when starting a read without a cursor. With a cursor, it is optional and must match if supplied. Omit message_id for view=result. Control: cancel or retry. No host, physical worker, or mailbox identifiers."},
+            "message": {"type":"string", "description":"Chat: complete natural-language task or correction. Inspect without target: models for the locally admitted provider:model catalog, tree, a JSON {view:tree,cursor} page request, or forced_permission_audit (Root-only read-only audit). Inspect with target: overview, diagnostics, messages, message, result, error, or a JSON query for pagination. For a truncated Child answer, pass its inspect object unchanged to read full_result once (up to 32 KiB of original text). Creation and overview model fields describe stored Session selection. Pass next_cursor unchanged with the same view; do not decode or edit it. Only view=message accepts message_id. Supply it when starting a read without a cursor. With a cursor, it is optional and must match if supplied. Omit message_id for view=result. Control: cancel or retry. No host, physical worker, or mailbox identifiers."},
             "reply_to": {"type":"string", "description":"Exact pending direct-parent ParentRequest id. For forced permission use message exactly approve_once or deny; for a clarification use message as a bounded answer. Omit target and role. The Host checks the canonical request kind and deadline."}
         }
     })
@@ -356,9 +360,12 @@ pub(super) fn normalize(mut args: Value) -> Result<NormalizedCall, ToolError> {
                 "diagnostics" => Projection::Diagnostics,
                 "messages" => Projection::Messages,
                 "message" | "result" => Projection::Content,
+                "full_result" if query.cursor.is_some() && query.message_id.is_none() =>
+                    Projection::FullResult,
+                "full_result" => return Err(invalid("full_result requires the supplied cursor and no message_id")),
                 "error" => Projection::Error,
                 _ => return Err(invalid(
-                    "inspect supports overview, diagnostics, messages, message, result, or error",
+                    "inspect supports overview, diagnostics, messages, message, result, full_result, or error",
                 )),
             };
             if projection == Projection::Diagnostics
@@ -616,6 +623,22 @@ fn project(projection: Projection, input: &Value) -> Value {
                 output["observed_status"] = json!(observed_status(&input["last_run_status"]));
             }
         }
+        Projection::FullResult => {
+            output = json!({});
+            copy_fields(
+                &mut output,
+                input,
+                &[
+                    "view",
+                    "version",
+                    "available",
+                    "reason",
+                    "text",
+                    "content_utf8_bytes",
+                    "truncated",
+                ],
+            );
+        }
         Projection::Error => {
             output["has_error"] =
                 json!(input["content_utf8_bytes"].as_u64().unwrap_or_default() > 0);
@@ -637,10 +660,18 @@ fn project(projection: Projection, input: &Value) -> Value {
     output
 }
 
-fn bounded_result(mut result: ToolResult, value: Value) -> Result<ToolOutcome, ToolError> {
+fn bounded_result(result: ToolResult, value: Value) -> Result<ToolOutcome, ToolError> {
+    bounded_result_with_limit(result, value, MAX_RESULT_BYTES)
+}
+
+fn bounded_result_with_limit(
+    mut result: ToolResult,
+    value: Value,
+    limit: usize,
+) -> Result<ToolOutcome, ToolError> {
     result.result = value.to_string();
     result.images.clear();
-    if serde_json::to_vec(&result).map_or(true, |bytes| bytes.len() > MAX_RESULT_BYTES) {
+    if serde_json::to_vec(&result).map_or(true, |bytes| bytes.len() > limit) {
         return Err(invalid(OBSERVATION_LIMIT_ERROR));
     }
     Ok(ToolOutcome::Completed(result))
@@ -984,7 +1015,8 @@ pub(super) fn finish(
         Ok(ToolOutcome::Completed(result)) => {
             let value: Value = serde_json::from_str(&result.result)
                 .map_err(|_| ToolError::Execution("SubAgent returned an invalid logical observation".into()))?;
-            bounded_result(result, project(projection, &value))
+            let limit = if projection == Projection::FullResult { FULL_RESULT_WIRE_BYTES } else { MAX_RESULT_BYTES };
+            bounded_result_with_limit(result, project(projection, &value), limit)
         }
         Ok(_) => Err(ToolError::Execution("Unexpected SubAgent operation disposition".into())),
         // These bounded, caller-actionable errors contain no internal state.

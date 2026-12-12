@@ -43,7 +43,9 @@ pub use helpers::{
     truncate_after_index, truncate_after_last_user,
 };
 pub use inspection::{inspect_child_action, inspect_child_report_action};
-pub use result_projection::{unavailable_child_result, MAX_CHILD_RESULT_BYTES};
+pub use result_projection::{
+    unavailable_child_result, MAX_CHILD_RESULT_BYTES, MAX_RECOVERABLE_RESULT_BYTES,
+};
 pub use shared_workspace::resolve_shared_child_workspace;
 
 /// One idle assignment to an existing resident. Both the workspace and task

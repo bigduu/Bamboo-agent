@@ -166,6 +166,19 @@ async fn response(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
                     "tool_calls",
                 )
             }
+            2 if probe.case == Case::LargeProse => {
+                let projection = body["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|m| m["role"] == "user")
+                    .find_map(|m| resume_typed_projection(m["content"].as_str()?))
+                    .expect("parent provider received the typed result");
+                (
+                    tool_delta("packet-recover", projection["inspect"].clone()),
+                    "tool_calls",
+                )
+            }
             _ => (json!({"content":"REAL_ROOT_PACKET_FINISHED"}), "stop"),
         }
     } else {
@@ -568,21 +581,10 @@ async fn fixture(case: Case) {
                 .unwrap();
             assert_eq!(stored.content, large_prose_report());
             assert!(stored.content.len() > 8192);
-            assert_unavailable_parent_resume(
-                &requests,
-                &completed,
-                &child,
-                "result_budget_exceeded",
-            );
+            let recovery =
+                assert_excerpt_parent_resume(&requests, &completed, &child, &stored.content);
             drop(host);
-            cold_typed_inspection(
-                &data,
-                &child,
-                &binding,
-                &stored.content,
-                Some("result_budget_exceeded"),
-            )
-            .await;
+            cold_typed_inspection(&data, &child, &binding, &stored.content, Some(&recovery)).await;
         } else if case == Case::TypedReport {
             assert_eq!(child.last_run_status().as_deref(), Some("completed"));
             assert_eq!(child_requests.len(), 1);
@@ -667,10 +669,16 @@ fn typed_report() -> Value {
 }
 
 fn large_prose_report() -> String {
-    format!(
-        "REAL_CHILD_PACKET_EVIDENCE {}",
-        "quoted \"claim\" \\ 用户 🪷\n".repeat(1024)
-    )
+    let mut content = String::from("REAL_CHILD_PACKET_EVIDENCE 🪷\n");
+    let body = "quoted \"claim\" \\ 用户 🪷\n";
+    let tail = "END_OF_REPORT 🪷";
+    while content.len() + body.len() + tail.len() <= 20 * 1024 {
+        content.push_str(body);
+    }
+    content.push_str(&"x".repeat(20 * 1024 - content.len() - tail.len()));
+    content.push_str(tail);
+    assert_eq!(content.len(), 20 * 1024);
+    content
 }
 
 fn resume_typed_projection(content: &str) -> Option<Value> {
@@ -783,12 +791,12 @@ fn assert_typed_parent_resume(
     assert!(runtime_message.content.contains("SubAgent"));
 }
 
-fn assert_unavailable_parent_resume(
+fn assert_excerpt_parent_resume(
     requests: &[Value],
     parent: &bamboo_domain::Session,
     child: &bamboo_domain::Session,
-    reason: &str,
-) {
+    content: &str,
+) -> Value {
     let source: Value =
         serde_json::from_str(&child.metadata["runtime.child_completion_source_v1"]).unwrap();
     assert_eq!(source["status"], "completed");
@@ -796,15 +804,44 @@ fn assert_unavailable_parent_resume(
         .iter()
         .filter(|request| request["model"] == "root-packet-test")
         .collect();
-    assert!(root_requests
+    // The model gets the excerpt first and sends its inspect object back as
+    // one actual tool call. Check the next provider request, including any
+    // runtime output limits and prompt-side tool output processing.
+    let recovery_requests: Vec<_> = root_requests
         .iter()
-        .all(|request| !request.to_string().contains("REAL_CHILD_PACKET_EVIDENCE")));
-    assert!(parent
-        .messages
+        .filter(|request| {
+            request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["role"] == "tool" && m["tool_call_id"] == "packet-recover")
+        })
+        .collect();
+    assert_eq!(
+        recovery_requests.len(),
+        1,
+        "one provider request after recovery"
+    );
+    let recovered = recovery_requests[0]["messages"]
+        .as_array()
+        .unwrap()
         .iter()
-        .all(|message| !message.content.contains("REAL_CHILD_PACKET_EVIDENCE")));
+        .find(|m| m["role"] == "tool" && m["tool_call_id"] == "packet-recover")
+        .unwrap();
+    let full: Value = serde_json::from_str(recovered["content"].as_str().unwrap())
+        .expect("intact full_result JSON");
+    assert_eq!(full["available"], true, "{full}");
+    assert_eq!(full["text"].as_str().unwrap().len(), content.len());
+    assert_eq!(full["text"], content);
     let provider_messages: Vec<_> = root_requests
         .iter()
+        .filter(|request| {
+            !request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["tool_call_id"] == "packet-recover")
+        })
         .flat_map(|request| request["messages"].as_array().unwrap())
         .filter(|message| message["role"] == "user")
         .filter_map(|message| {
@@ -817,14 +854,29 @@ fn assert_unavailable_parent_resume(
     assert_eq!(
         provider_messages.len(),
         1,
-        "one actual unavailable provider resume"
+        "one actual excerpt in the provider resume"
     );
     let (provider_message, projection) = &provider_messages[0];
     assert!(serde_json::to_vec(provider_message).unwrap().len() <= 8192);
     assert_eq!(
-        projection,
-        &json!({"view":"typed_result","version":1,"available":false,"reason":reason})
+        projection["available"], true,
+        "20 KiB report unavailable: {projection}"
     );
+    assert_eq!(projection["truncated"], true);
+    assert_eq!(projection["format"], "unstructured");
+    assert_eq!(projection["total_bytes"], content.len());
+    let head = projection["head"].as_str().unwrap();
+    let tail = projection["tail"].as_str().unwrap();
+    assert!(head.starts_with("REAL_CHILD_PACKET_EVIDENCE") && content.starts_with(head));
+    assert!(tail.ends_with("END_OF_REPORT 🪷") && content.ends_with(tail));
+    assert_eq!(
+        projection["kept_ranges"],
+        json!([[0, head.len()], [content.len() - tail.len(), content.len()]])
+    );
+    assert!(projection.get("child_text").is_none() && projection.get("child_report").is_none());
+    assert_eq!(projection["host_observation"]["terminal_source"], source);
+    assert_eq!(projection["inspect"]["target"], child.id);
+    assert_eq!(projection["inspect"]["intent"], "inspect");
     let runtime_messages: Vec<_> = parent
         .messages
         .iter()
@@ -836,7 +888,7 @@ fn assert_unavailable_parent_resume(
                 })
         })
         .collect();
-    assert_eq!(runtime_messages.len(), 1, "one durable unavailable resume");
+    assert_eq!(runtime_messages.len(), 1, "one durable excerpt");
     let message = runtime_messages[0];
     assert!(serde_json::to_vec(message).unwrap().len() <= 8192);
     assert_eq!(
@@ -856,11 +908,8 @@ fn assert_unavailable_parent_resume(
         false
     );
     assert!(message.content.contains("Resume the parent task"));
-    assert!(message.content.contains(&format!(
-        "SubAgent with {}",
-        json!({"intent":"inspect","target":child.id,"message":"result"})
-    )));
-    assert!(message.content.contains("follow returned cursors"));
+    assert!(message.content.contains("inspect object"));
+    projection["inspect"].clone()
 }
 
 async fn cold_typed_inspection(
@@ -868,7 +917,7 @@ async fn cold_typed_inspection(
     child: &bamboo_domain::Session,
     binding: &ChildContextBinding,
     content: &str,
-    unavailable_reason: Option<&str>,
+    recovery: Option<&Value>,
 ) {
     use bamboo_agent::server::{
         app_state::AppState,
@@ -927,23 +976,32 @@ async fn cold_typed_inspection(
             pre_parsed_args: None,
         }
         .to_tool_ctx();
+        if let Some(call) = recovery.filter(|_| view == "typed_result") {
+            // Use only the public inspect object delivered before restart.
+            let ToolOutcome::Completed(full) =
+                tool.invoke(call.clone(), ctx.clone()).await.unwrap()
+            else {
+                panic!("one explicit read must complete");
+            };
+            let full: Value = serde_json::from_str(&full.result).unwrap();
+            assert_eq!(full["view"], "full_result");
+            assert_eq!(full["available"], true, "{full}");
+            assert_eq!(full["text"], content);
+            assert_eq!(full["content_utf8_bytes"], content.len());
+            assert_eq!(full["truncated"], false);
+            assert!(full.get("next_cursor").is_none());
+        }
         let ToolOutcome::Completed(result) = tool.invoke(args, ctx).await.unwrap() else {
             panic!("explicit read must complete");
         };
         assert!(serde_json::to_vec(&result).unwrap().len() <= 8192);
         let value: Value = serde_json::from_str(&result.result).unwrap();
-        if view == "typed_result" {
-            if let Some(reason) = unavailable_reason {
-                assert_eq!(
-                    value,
-                    json!({"view":view,"version":1,"available":false,"reason":reason})
-                );
-                continue;
-            }
-        }
         assert_eq!(value["available"], true);
         if view == "typed_result" {
-            if content == "REAL_CHILD_PACKET_EVIDENCE" {
+            if let Some(call) = recovery {
+                assert_eq!(&value["inspect"], call);
+                assert_eq!(value["truncated"], true);
+            } else if content == "REAL_CHILD_PACKET_EVIDENCE" {
                 assert_unstructured(&value, content);
             } else {
                 assert_eq!(value["child_report"], typed_report());

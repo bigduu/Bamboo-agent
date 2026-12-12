@@ -304,9 +304,13 @@ fn tool_result(value: serde_json::Value) -> Result<ToolResult, ToolError> {
 
 fn bounded_child_result(view: &str, value: serde_json::Value) -> Result<ToolResult, ToolError> {
     let result = tool_result(value)?;
-    if result.result.len() <= child_session::MAX_CHILD_RESULT_BYTES
-        && serde_json::to_vec(&result)
-            .is_ok_and(|bytes| bytes.len() <= child_session::MAX_CHILD_RESULT_BYTES)
+    let limit = if view == "full_result" {
+        facade::FULL_RESULT_WIRE_BYTES
+    } else {
+        child_session::MAX_CHILD_RESULT_BYTES
+    };
+    if result.result.len() <= limit
+        && serde_json::to_vec(&result).is_ok_and(|bytes| bytes.len() <= limit)
     {
         return Ok(result);
     }
@@ -1129,8 +1133,13 @@ impl Tool for SubAgentTool {
             test_diagnostics::record(&diagnostic, &result);
             return result;
         }
-        if projection == Some(Projection::Content) {
-            // Retry only this read with a smaller slice when JSON escaping makes
+        if matches!(
+            projection,
+            Some(Projection::Content | Projection::FullResult)
+        ) {
+            // A full_result request has no max_bytes. It must either fit in
+            // one call or fail explicitly without returning a partial answer.
+            // Retry only a paged read with a smaller slice when JSON escaping makes
             // the projected result exceed the wire budget or this dispatch's
             // configured output cap using the runtime's own token counter.
             // Each attempt repeats authorization and cursor/snapshot checks;
@@ -1153,9 +1162,17 @@ impl Tool for SubAgentTool {
                 let over_output = matches!(&projected,
                     Ok(ToolOutcome::Completed(result))
                         if output_cap.is_some_and(|cap| counter.count_text(&result.result) > cap));
-                if (over_wire || over_output) && current > 4 {
+                if projection == Some(Projection::Content)
+                    && (over_wire || over_output)
+                    && current > 4
+                {
                     page_args["max_bytes"] = json!((current / 2).max(4));
                     continue;
+                }
+                if over_output && projection == Some(Projection::FullResult) {
+                    return Err(ToolError::Execution(
+                        "Full Child result exceeds max_tool_output_tokens. Use inspect with view=result and follow next_cursor.".into(),
+                    ));
                 }
                 if over_output {
                     return Err(ToolError::Execution(
@@ -1214,7 +1231,7 @@ fn parse_subagent_invocation<'a>(
     }
     let report_args = matches!(
         args["view"].as_str(),
-        Some("result_binding" | "typed_result")
+        Some("result_binding" | "typed_result" | "full_result")
     )
     .then(|| args.clone());
     let has_result_selectors = args.get("expected_child_created_at").is_some()

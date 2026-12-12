@@ -8,6 +8,8 @@ use serde_json::{json, Value};
 use std::fmt;
 
 pub const MAX_CHILD_RESULT_BYTES: usize = 8192;
+/// Raw UTF-8 limit for one explicit read. Ordinary notices keep the smaller budget.
+pub const MAX_RECOVERABLE_RESULT_BYTES: usize = 32 * 1024;
 
 pub fn unavailable_child_result(view: &str, reason: &str) -> Value {
     json!({"view":view,"version":1,"available":false,"reason":reason})
@@ -35,24 +37,93 @@ pub(crate) fn child_result_identity(
         "optional_source_count":binding.payload.sources.iter().filter(|s|!s.required).count()})
 }
 
+fn ordinary_completed_child(child: &Session) -> bool {
+    child.last_run_status().as_deref() == Some("completed")
+        && child.subagent_type().as_deref() != Some("guardian")
+        && !super::planner_artifact::uses_artifact_contract(child)
+        && !super::named_profile::is_ticket_creator(child)
+}
+
+/// A cursor identifies one final answer. It grants no access. Every read
+/// repeats parent, binding, project and finality checks against the store.
+fn recovery_cursor(child: &Session, message: &Message, identity: &Value) -> String {
+    use crate::runtime::execution::ChildCompletionSource;
+    use sha2::{Digest, Sha256};
+    let key = (
+        "child-result-v1",
+        &identity["parent_session_id"],
+        &identity["parent_created_at"],
+        &identity["current_project_id"],
+        &identity["assignment_sha256"],
+        &child.id,
+        child.created_at,
+        &message.id,
+        &message.content,
+        ChildCompletionSource::replay_record_fingerprint(child),
+    );
+    hex::encode(Sha256::digest(
+        serde_json::to_vec(&key).expect("result cursor serializes"),
+    ))
+}
+
+pub(crate) fn project_child_message(
+    child: &Session,
+    message: &Message,
+    observation: Value,
+) -> Value {
+    let content = message.content.as_str();
+    if content.len() <= MAX_CHILD_RESULT_BYTES {
+        return project_child_report(child, content, observation);
+    }
+    if content.len() > MAX_RECOVERABLE_RESULT_BYTES || !ordinary_completed_child(child) {
+        return unavailable_child_result("typed_result", "result_budget_exceeded");
+    }
+    let format = match decode_report_with_limit(content, MAX_RECOVERABLE_RESULT_BYTES) {
+        Ok(_) => "structured",
+        Err("report_malformed") if is_plain_answer(content) => "unstructured",
+        Err(reason) => return unavailable_child_result("typed_result", reason),
+    };
+    // Keep space for the completion seal, provider wrapper, envelope and
+    // repeated JSON escaping. The outer serialized checks remain authoritative.
+    const EDGE: usize = 192;
+    let end = content.floor_char_boundary(EDGE);
+    let start = content.ceil_char_boundary(content.len() - EDGE);
+    let query =
+        json!({"view":"full_result","cursor":recovery_cursor(child, message, &observation)});
+    json!({"view":"typed_result","version":1,"available":true,"format":format,
+        "truncated":true,"total_bytes":content.len(),
+        "kept_ranges":[[0,end],[start,content.len()]],
+        "head":&content[..end],"tail":&content[start..],
+        "inspect":{"intent":"inspect","target":child.id,"message":query.to_string()},
+        "host_observation":observation})
+}
+
+pub(super) fn recover_child_message(
+    child: &Session,
+    message: &Message,
+    observation: &Value,
+    cursor: &str,
+) -> Value {
+    let content = message.content.as_str();
+    if content.len() <= MAX_CHILD_RESULT_BYTES
+        || content.len() > MAX_RECOVERABLE_RESULT_BYTES
+        || !ordinary_completed_child(child)
+        || recovery_cursor(child, message, observation) != cursor
+    {
+        return unavailable_child_result("full_result", "stale_result_selector");
+    }
+    json!({"view":"full_result","version":1,"available":true,"text":content,
+        "content_utf8_bytes":content.len(),"truncated":false})
+}
+
 /// Only a validated structured report can populate child_report. A completed
 /// ordinary Child can also deliver its exact prose as a separate, opaque field.
 /// Callers still bound the serialized provider message or tool result.
-pub(crate) fn project_child_report(
-    child: &Session,
-    content: &str,
-    host_observation: Value,
-) -> Value {
+fn project_child_report(child: &Session, content: &str, host_observation: Value) -> Value {
     match decode_report(content) {
         Ok(report) => json!({"view":"typed_result","version":1,"available":true,
             "child_report":report,"host_observation":host_observation}),
-        Err("report_malformed")
-            if child.last_run_status().as_deref() == Some("completed")
-                && child.subagent_type().as_deref() != Some("guardian")
-                && !super::planner_artifact::uses_artifact_contract(child)
-                && !super::named_profile::is_ticket_creator(child)
-                && is_plain_answer(content) =>
-        {
+        Err("report_malformed") if ordinary_completed_child(child) && is_plain_answer(content) => {
             json!({"view":"typed_result","version":1,"available":true,
                 "format":"unstructured","child_text":content,"host_observation":host_observation})
         }
