@@ -315,25 +315,34 @@ impl WaitingForChildrenState {
         ChildDeliveryWaitOutcome::Settled
     }
 
-    /// Construct a parent wait over `child_session_ids` with the default
-    /// 6-hour wait lease (`timeout_at = now + 6h`) and no registering tool
-    /// call. Callers needing a specific lease or originating tool-call id set
-    /// those fields on the returned value afterward.
-    ///
-    /// Centralizes the wait-record defaults so every runner-initiated suspend
-    /// (the orphaned-children safety net, the guardian review gate, ...) and the
-    /// adapter's merge default-branch build the record identically.
+    /// Compatibility constructor for callers using the historical six-hour
+    /// default lease. New runtime policies can provide the deadline explicitly.
     pub fn for_children(
         child_session_ids: Vec<String>,
         wait_for: ChildWaitPolicy,
         now: DateTime<Utc>,
     ) -> Self {
+        Self::with_deadline(
+            child_session_ids,
+            wait_for,
+            now,
+            Some(now + chrono::Duration::hours(6)),
+        )
+    }
+
+    /// Construct a durable wait record without deciding its lease policy.
+    pub fn with_deadline(
+        child_session_ids: Vec<String>,
+        wait_for: ChildWaitPolicy,
+        registered_at: DateTime<Utc>,
+        timeout_at: Option<DateTime<Utc>>,
+    ) -> Self {
         Self {
             child_session_ids,
             provisional_deliveries: BTreeMap::new(),
             wait_for,
-            registered_at: now,
-            timeout_at: Some(now + chrono::Duration::hours(6)),
+            registered_at,
+            timeout_at,
             registered_by_tool_call_id: None,
         }
     }
