@@ -1145,13 +1145,12 @@ pub(super) fn list_matching_until(
             entry.error = Some("Bare repository metadata has no working checkout".into());
             continue;
         }
-        if entry.path.to_str().is_none() {
-            entry.error = Some(NON_UTF8_PATH.into());
-            continue;
-        }
         if entry.prunable {
-            entry.error =
-                Some("Git marks this worktree as prunable. Dirty state is unknown.".into());
+            entry.error = Some(if entry.path.to_str().is_none() {
+                NON_UTF8_PATH.into()
+            } else {
+                "Git marks this worktree as prunable. Dirty state is unknown.".into()
+            });
             continue;
         }
         if Instant::now() >= deadline {
@@ -1172,16 +1171,18 @@ pub(super) fn list_matching_until(
         };
         if canonical == common {
             match main_worktree_by(repo, &common, deadline) {
-                Ok(path) if path.to_str().is_none() => {
-                    entry.error = Some(NON_UTF8_PATH.into());
-                    continue;
-                }
                 Ok(path) => entry.path = path,
                 Err(error) => {
                     entry.error = Some(error);
                     continue;
                 }
             }
+        }
+        // A separate Git metadata directory may have a byte-valued name.
+        // Only the resolved checkout path needs to be representable in the UI.
+        if entry.path.to_str().is_none() {
+            entry.error = Some(NON_UTF8_PATH.into());
+            continue;
         }
         pending.push((index, entry.path.clone()));
     }
@@ -2476,6 +2477,27 @@ mod tests {
                 );
             }
         }
+    }
+
+    // Linux allows byte-valued filenames that APFS cannot represent.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn non_utf8_metadata_does_not_hide_a_utf8_main_worktree() {
+        use std::os::unix::ffi::OsStrExt;
+        let f = Fixture::new();
+        let repo = f.repo();
+        let metadata = f.0.join(std::ffi::OsStr::from_bytes(b"metadata-\xff"));
+        let init = git_command(&repo)
+            .args(["init", "--separate-git-dir"])
+            .arg(&metadata)
+            .output()
+            .unwrap();
+        assert!(init.status.success(), "{init:?}");
+        let rows = list(&repo).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].path, repo);
+        assert!(rows[0].openable);
+        assert_eq!(rows[0].dirty, Some(false));
     }
 
     #[cfg(unix)]
