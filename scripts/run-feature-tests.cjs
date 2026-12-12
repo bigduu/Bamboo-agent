@@ -474,7 +474,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // (Engine tool_execution/prompt_envelope, domain tool_authority, and
 // server-tools/server). No feature-gated target gained or lost a case, and the
 // four feature contexts and 20 additive cases are unchanged.
-const FEATURE_SOURCE_SHA256 = "258127e0eb985871c120e3d1b03f501bf804f56d7ebe95f0d10aad06db3de3c7";
+// #3895 shares the existing debug/token-usage-log condition between Engine's
+// writer and the metrics response. Both remain covered by their default suites.
+const FEATURE_SOURCE_SHA256 = "59d56633f1ad1ca7607c0ba04a486649c38602a7d351f1bbe7f155f19a5da615";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
