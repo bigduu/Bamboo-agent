@@ -66,7 +66,7 @@ use crate::session_activation::{
     SessionActivationLaunch, SessionActivationReserveOutcome, SessionActivationSpawner,
 };
 use crate::session_app::child_session::result_projection::{
-    child_result_identity, decode_report, fits_child_result_budget, plain_child_report_message,
+    child_result_identity, fits_child_result_budget, plain_child_report_message,
     project_child_report, unavailable_child_result,
 };
 use crate::session_app::execute::consume_pending_clarification_resume;
@@ -781,7 +781,7 @@ fn runtime_resume_message(
 }
 
 /// A current sealed required-packet completion always uses the bounded route.
-/// Unusable reports are unavailable, never a reason to import legacy raw text.
+/// Plain answers stay inside the same envelope and never use the legacy raw path.
 /// Unbound children, Guardian verdicts and resident completions retain their paths.
 fn sealed_child_report(
     completion: &ChildCompletion,
@@ -822,10 +822,6 @@ fn sealed_child_report(
             "report_not_current_final",
         ));
     }
-    let report = match decode_report(&message.content) {
-        Ok(report) => report,
-        Err(reason) => return Some(unavailable_child_result("typed_result", reason)),
-    };
     let mut observation =
         child_result_identity(parent, child, &binding, source.project_id.as_deref());
     observation.as_object_mut()?.extend(
@@ -834,7 +830,7 @@ fn sealed_child_report(
         .as_object()?
         .clone(),
     );
-    Some(project_child_report(report, observation))
+    Some(project_child_report(child, &message.content, observation))
 }
 
 fn child_completion_source_sha256(completion: &ChildCompletion) -> Option<String> {
@@ -7584,8 +7580,9 @@ mod tests {
         let mut child = typed_test_child(parent, id, &typed_test_report().to_string());
         let mut prior = Default::default();
         let reason = match case {
-            "prose" => {
-                child.messages.last_mut().unwrap().content = "UNUSABLE_RAW_PROSE".repeat(64);
+            "fenced" => {
+                child.messages.last_mut().unwrap().content =
+                    "```json\n{\"version\":1,\"extra\":\"UNUSABLE_RAW_JSON\"}\n```".into();
                 "report_malformed"
             }
             "malformed" => {
@@ -7645,7 +7642,7 @@ mod tests {
         let mut parent = Session::new("unavailable-parent", "model");
         parent.add_message(Message::user("required source"));
         for case in [
-            "prose",
+            "fenced",
             "malformed",
             "oversized",
             "multipart",
@@ -7906,7 +7903,10 @@ mod tests {
         large["summary"] = serde_json::json!("\"\\\n".repeat(500));
         large["proposals"] = serde_json::json!(["\"\\\n".repeat(250)]);
         let child = typed_test_child(&parent, "escaped-child", &large.to_string());
-        assert!(decode_report(&large.to_string()).is_ok());
+        assert!(
+            crate::session_app::child_session::result_projection::decode_report(&large.to_string())
+                .is_ok()
+        );
         let completion = typed_test_completion(&child);
         let mut projection = sealed_child_report(&completion, &child, &parent).unwrap();
         let mut message = typed_child_resume_message(&completion, 0, &projection);
@@ -7988,6 +7988,7 @@ mod tests {
         for case in [
             "valid",
             "prose",
+            "fenced",
             "malformed",
             "oversized",
             "multipart",
@@ -8008,10 +8009,10 @@ mod tests {
                 store.save_session(&parent).await.unwrap();
                 let mut completions = Vec::new();
                 for id in &ids {
-                    let child = if case == "valid" {
-                        typed_test_child(&parent, id, &typed_test_report().to_string())
-                    } else {
-                        unusable_typed_test_child(&parent, id, case).0
+                    let child = match case {
+                        "valid" => typed_test_child(&parent, id, &typed_test_report().to_string()),
+                        "prose" => typed_test_child(&parent, id, &format!("Answer for {id}")),
+                        _ => unusable_typed_test_child(&parent, id, case).0,
                     };
                     store.save_session(&child).await.unwrap();
                     completions.push(typed_test_completion(&child));
@@ -8062,7 +8063,19 @@ mod tests {
                             .unwrap(),
                     )
                     .unwrap();
-                    if case != "valid" {
+                    if case == "prose" {
+                        assert_eq!(projection["available"], true);
+                        assert_eq!(projection["format"], "unstructured");
+                        assert_eq!(
+                            projection["child_text"],
+                            format!("Answer for {}", outcome.child_session_id)
+                        );
+                        assert!(projection.get("child_report").is_none());
+                        assert!(outcome.result.is_none());
+                        assert!(outcome.error.is_none());
+                    } else if case == "valid" {
+                        assert_eq!(projection["child_report"], typed_test_report());
+                    } else {
                         let expected =
                             unusable_typed_test_child(&parent, &outcome.child_session_id, case).1;
                         assert_eq!(
@@ -8074,7 +8087,6 @@ mod tests {
                         assert!(fits_child_result_budget(&outcome.provider_message));
                         continue;
                     }
-                    assert_eq!(projection["child_report"], typed_test_report());
                     assert_eq!(
                         projection["host_observation"]["terminal_source"]["child_session_id"],
                         outcome.child_session_id

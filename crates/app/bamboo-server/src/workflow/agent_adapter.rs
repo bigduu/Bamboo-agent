@@ -143,8 +143,8 @@ impl WorkflowAgentAdapter {
                         child.as_ref(), &parent.id, &attempt.child_id, "typed_result",
                         &json!({"expected_child_created_at":created.created_at,"expected_assignment_sha256":binding.assignment_sha256}),
                     ).await.map_err(|_| "workflow Agent report readback unavailable")?;
-                    if projected["available"] == true {
-                        (projected["child_report"].clone(), None)
+                    if let Some(report) = workflow_child_report(&projected) {
+                        (report.clone(), None)
                     } else {
                         (
                             Value::Null,
@@ -519,6 +519,14 @@ impl AgentStepPort for WorkflowAgentAdapter {
     }
 }
 
+// Parent conversations can receive prose. Workflow steps still require the
+// structured report validated by the Engine.
+fn workflow_child_report(projection: &Value) -> Option<&Value> {
+    projection
+        .get("child_report")
+        .filter(|report| projection["available"] == true && report.is_object())
+}
+
 fn agent_failure(code: WorkflowFailureCode, message: &str) -> WorkflowFailure {
     WorkflowFailure {
         code,
@@ -533,6 +541,18 @@ mod tests {
     use bamboo_agent_core::Message;
 
     use bamboo_llm::{LLMError, LLMProvider, LLMStream};
+
+    #[test]
+    fn workflow_agent_requires_structured_output_even_if_prose_is_available() {
+        let prose = json!({"available":true,"format":"unstructured","child_text":"done"});
+        assert!(workflow_child_report(&prose).is_none());
+        let structured = json!({"available":true,"child_report":{"outcome":"blocked"}});
+        assert_eq!(
+            workflow_child_report(&structured),
+            Some(&structured["child_report"])
+        );
+        assert!(workflow_child_report(&json!({"available":false,"child_report":{}})).is_none());
+    }
 
     struct NeverProvider;
     #[async_trait]

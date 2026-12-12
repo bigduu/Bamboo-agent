@@ -465,8 +465,8 @@ async fn inspect_child_report_action_inner(
     arguments: &Value,
 ) -> Result<Value, ChildSessionError> {
     use super::result_projection::{
-        child_result_identity, decode_report, lowercase_sha256, plain_child_report_message,
-        project_child_report, unavailable_child_result as unavailable,
+        child_result_identity, lowercase_sha256, plain_child_report_message, project_child_report,
+        unavailable_child_result as unavailable,
     };
     use crate::project_context::{ProjectContextResolver, SessionProjectIdentity};
     use bamboo_domain::ChildContextBinding;
@@ -562,10 +562,6 @@ async fn inspect_child_report_action_inner(
     {
         return Ok(unavailable(view, "report_not_current_final"));
     }
-    let report = match decode_report(&message.content) {
-        Ok(report) => report,
-        Err(reason) => return Ok(unavailable(view, reason)),
-    };
     let project_id = match parent_project {
         SessionProjectIdentity::Assigned(id) => Some(id.to_string()),
         _ => None,
@@ -582,7 +578,7 @@ async fn inspect_child_report_action_inner(
             .expect("snapshot object")
             .clone(),
         );
-    Ok(project_child_report(report, observation))
+    Ok(project_child_report(&child, &message.content, observation))
 }
 
 #[cfg(test)]

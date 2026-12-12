@@ -9849,6 +9849,34 @@ async fn assert_result_unavailable(h: &TestHarness, args: serde_json::Value, rea
 }
 
 #[tokio::test]
+async fn typed_child_result_preserves_only_current_bounded_prose() {
+    let (h, _, mut child, binding) = required_result_harness().await;
+    let args = result_args(&child, &binding);
+    let text = "  检查完成 🪷\nA \"claim\" with a backslash \\ and a trailing space. ";
+    child.add_message(Message::assistant(text, None));
+    h.storage.save_session(&child).await.unwrap();
+    let value = inspect_child(&h.tool, &h.parent_session_id, args.clone()).await;
+    assert_eq!(value["available"], true);
+    assert_eq!(value["format"], "unstructured");
+    assert_eq!(value["child_text"], text);
+    assert!(value.get("child_report").is_none());
+    assert_eq!(value["host_observation"]["last_run_status"], "completed");
+    assert_eq!(
+        value["host_observation"]["assignment_sha256"],
+        binding.assignment_sha256
+    );
+    assert_eq!(
+        value["host_observation"]["content_sha256"],
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(text.as_bytes()))
+    );
+
+    child.add_message(Message::assistant("quoted \"".repeat(800), None));
+    assert!(child.messages.last().unwrap().content.len() < 8192);
+    h.storage.save_session(&child).await.unwrap();
+    assert_result_unavailable(&h, args, "result_budget_exceeded").await;
+}
+
+#[tokio::test]
 async fn typed_child_result_rejects_latest_nonfinal_without_older_winner() {
     let (h, _, child, binding) = required_result_harness().await;
     let args = result_args(&child, &binding);
@@ -9858,7 +9886,7 @@ async fn typed_child_result_rejects_latest_nonfinal_without_older_winner() {
     for variant in 0..10 {
         let mut changed = child.clone();
         match variant {
-            0 => changed.add_message(Message::assistant("Newest malformed report", None)),
+            0 => changed.add_message(Message::assistant("{\"version\":1,", None)),
             1 => changed.add_message(Message::user("Later task")),
             2 => {
                 changed.messages.last_mut().unwrap().phase =

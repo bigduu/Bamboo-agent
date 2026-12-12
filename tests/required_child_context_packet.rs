@@ -553,16 +553,10 @@ async fn fixture(case: Case) {
                 .messages
                 .iter()
                 .any(|message| message.content.contains("REAL_CHILD_PACKET_EVIDENCE")));
-            assert_unavailable_parent_resume(&requests, &completed, &child, "report_malformed");
+            assert_typed_parent_resume(&requests, &completed, &child, &binding, Case::Complete);
             drop(host);
-            cold_typed_inspection(
-                &data,
-                &child,
-                &binding,
-                "REAL_CHILD_PACKET_EVIDENCE",
-                Some("report_malformed"),
-            )
-            .await;
+            cold_typed_inspection(&data, &child, &binding, "REAL_CHILD_PACKET_EVIDENCE", None)
+                .await;
         } else if case == Case::LargeProse {
             assert_eq!(child.last_run_status().as_deref(), Some("completed"));
             assert_eq!(child_requests.len(), 1);
@@ -621,7 +615,7 @@ async fn fixture(case: Case) {
                 serde_json::from_str::<Value>(&stored.content).unwrap(),
                 typed_report()
             );
-            assert_typed_parent_resume(&requests, &completed, &child, &binding);
+            assert_typed_parent_resume(&requests, &completed, &child, &binding, Case::TypedReport);
             // Stop the real host before observing through a cold adapter/tool.
             drop(host);
             cold_typed_inspection(&data, &child, &binding, &stored.content, None).await;
@@ -686,11 +680,19 @@ fn resume_typed_projection(content: &str) -> Option<Value> {
     serde_json::from_str(projection.lines().next()?).ok()
 }
 
+fn assert_unstructured(projection: &Value, content: &str) {
+    assert_eq!(projection["format"], "unstructured");
+    assert_eq!(projection["child_text"], content);
+    assert!(projection.get("child_report").is_none());
+    assert!(projection.get("reason").is_none());
+}
+
 fn assert_typed_parent_resume(
     requests: &[Value],
     parent: &bamboo_domain::Session,
     child: &bamboo_domain::Session,
     binding: &ChildContextBinding,
+    case: Case,
 ) {
     let terminal_source: Value = serde_json::from_str(
         child
@@ -718,7 +720,6 @@ fn assert_typed_parent_resume(
     assert!(serde_json::to_vec(provider_message).unwrap().len() <= 8192);
     assert_eq!(projection["view"], "typed_result");
     assert_eq!(projection["available"], true);
-    assert_eq!(projection["child_report"], typed_report());
     assert_eq!(
         projection["host_observation"]["kind"],
         "committed_terminal_source"
@@ -740,13 +741,18 @@ fn assert_typed_parent_resume(
         "completed"
     );
     assert_eq!(terminal_source["status"], "completed");
-    // Runtime completion is independently observed. The model's blocked
-    // outcome and not_run verification remain its own unverified claims.
-    assert_eq!(projection["child_report"]["outcome"], "blocked");
-    assert_eq!(
-        projection["child_report"]["reported_verification"][0]["reported_status"],
-        "not_run"
-    );
+    if case == Case::Complete {
+        assert_unstructured(projection, "REAL_CHILD_PACKET_EVIDENCE");
+    } else {
+        assert_eq!(projection["child_report"], typed_report());
+        // Runtime completion is independently observed. The model's blocked
+        // outcome and not_run verification remain its own unverified claims.
+        assert_eq!(projection["child_report"]["outcome"], "blocked");
+        assert_eq!(
+            projection["child_report"]["reported_verification"][0]["reported_status"],
+            "not_run"
+        );
+    }
     let runtime_messages: Vec<_> = parent
         .messages
         .iter()
@@ -767,6 +773,10 @@ fn assert_typed_parent_resume(
     );
     assert_eq!(
         runtime_message.metadata.as_ref().unwrap()["child_typed_result_included"],
+        true
+    );
+    assert_eq!(
+        runtime_message.metadata.as_ref().unwrap()["child_final_response_included"],
         true
     );
     assert!(runtime_message.content.contains("Resume the parent task"));
@@ -933,7 +943,11 @@ async fn cold_typed_inspection(
         }
         assert_eq!(value["available"], true);
         if view == "typed_result" {
-            assert_eq!(value["child_report"], typed_report());
+            if content == "REAL_CHILD_PACKET_EVIDENCE" {
+                assert_unstructured(&value, content);
+            } else {
+                assert_eq!(value["child_report"], typed_report());
+            }
             assert_eq!(value["host_observation"]["last_run_status"], "completed");
             assert_eq!(
                 value["host_observation"]["content_sha256"],
