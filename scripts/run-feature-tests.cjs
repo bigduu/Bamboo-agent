@@ -466,7 +466,17 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // in default server-other. The feature contexts and additive cases do not change.
 // #3804 tests current guidance in the default Engine owner and exact Responses
 // input in actor_recovery's session-permissions group. Additive cases are unchanged.
-const FEATURE_SOURCE_SHA256 = "122de542e16e3778b63758b1cd9851572b1efd716ad936a962969e33487f56bc";
+// #3798 keeps native Project Manager worker/old-prompt acceptance in server-tests-1
+// and canonical creation/Inbox retry in server-app-state. The Engine guidance
+// is not feature-gated; all additive target selections are unchanged.
+// #3884 keeps the rejection-before-dispatch outcome, the Project Manager tool
+// contract and the Manager prompt suppression in their existing default owners
+// (Engine tool_execution/prompt_envelope, domain tool_authority, and
+// server-tools/server). No feature-gated target gained or lost a case, and the
+// four feature contexts and 20 additive cases are unchanged.
+// #3895 shares the existing debug/token-usage-log condition between Engine's
+// writer and the metrics response. Both remain covered by their default suites.
+const FEATURE_SOURCE_SHA256 = "59d56633f1ad1ca7607c0ba04a486649c38602a7d351f1bbe7f155f19a5da615";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

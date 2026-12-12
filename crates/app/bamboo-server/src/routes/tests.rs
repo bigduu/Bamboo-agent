@@ -2636,3 +2636,5 @@ async fn local_install_target_does_not_bypass_required_bamboo_access() {
     .await;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }
+
+mod compression_sweep;

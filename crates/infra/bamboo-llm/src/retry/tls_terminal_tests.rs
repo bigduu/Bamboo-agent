@@ -2,6 +2,7 @@
 use super::*;
 use std::error::Error;
 use std::fs;
+use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -411,17 +412,22 @@ async fn anthropic_consumer_stops_on_untrusted_certificate() {
 }
 
 struct SyntheticResolver {
-    transient: bool,
+    failure: Option<ErrorKind>,
+    recovered_address: Option<SocketAddr>,
     calls: Arc<AtomicUsize>,
 }
 
 impl reqwest::dns::Resolve for SyntheticResolver {
     fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        let error: Box<dyn Error + Send + Sync> = if self.transient {
-            Box::new(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
-        } else {
-            Box::new(std::fmt::Error)
+        let previous_calls = self.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(address) = self.recovered_address.filter(|_| previous_calls > 0) {
+            return Box::pin(async move {
+                Ok(Box::new(std::iter::once(address)) as reqwest::dns::Addrs)
+            });
+        }
+        let error: Box<dyn Error + Send + Sync> = match self.failure {
+            Some(kind) => Box::new(io::Error::from(kind)),
+            None => Box::new(std::fmt::Error),
         };
         Box::pin(async move { Err(error) })
     }
@@ -430,7 +436,8 @@ impl reqwest::dns::Resolve for SyntheticResolver {
 async fn synthetic_dns_failure(transient: bool) {
     let calls = Arc::new(AtomicUsize::new(0));
     let resolver = SyntheticResolver {
-        transient,
+        failure: transient.then_some(ErrorKind::ConnectionRefused),
+        recovered_address: None,
         calls: calls.clone(),
     };
     let client = reqwest::Client::builder()
@@ -474,6 +481,53 @@ async fn dns_unknown_permanent_error_is_terminal() {
 #[tokio::test]
 async fn dns_explicit_transient_error_remains_retryable() {
     synthetic_dns_failure(true).await;
+}
+
+#[tokio::test]
+async fn initial_provider_request_continues_after_typed_network_route_failures() {
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_string("provider ready"))
+        .expect(3)
+        .mount(&server)
+        .await;
+    let url = format!("http://synthetic.invalid:{}/", server.address().port());
+
+    for kind in [
+        ErrorKind::NetworkDown,
+        ErrorKind::NetworkUnreachable,
+        ErrorKind::HostUnreachable,
+    ] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .dns_resolver(Arc::new(SyntheticResolver {
+                failure: Some(kind),
+                recovered_address: Some(*server.address()),
+                calls: calls.clone(),
+            }))
+            .build()
+            .unwrap();
+        let response = tokio::time::timeout(
+            Duration::from_secs(5),
+            send_provider_request(&retry_config(), "synthetic-network-route", || {
+                client.post(&url).body("pending model request")
+            }),
+        )
+        .await
+        .expect("bounded provider request timed out")
+        .unwrap_or_else(|error| panic!("{kind:?} should retry before headers: {error}"));
+
+        assert_eq!(response.text().await.unwrap(), "provider ready");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    assert!(server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .all(|request| request.body == b"pending model request"));
 }
 
 #[tokio::test]

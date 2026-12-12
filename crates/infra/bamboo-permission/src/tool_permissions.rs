@@ -1507,7 +1507,16 @@ pub fn check_permissions(
 }
 
 fn subagent_permission_action(args: &Value) -> Result<Option<String>, PermissionError> {
-    let invalid = || PermissionError::CheckFailed("Invalid SubAgent routing arguments".into());
+    // Every branch names the field that has to change. A single opaque
+    // "Invalid SubAgent routing arguments" left the caller with nothing to
+    // correct, so it resent the same shape until the delegation circuit opened
+    // and killed the run (#3884).
+    let invalid = || {
+        PermissionError::CheckFailed(
+            "Invalid SubAgent arguments: correct the named field and resend once".into(),
+        )
+    };
+    let reject = |reason: &str| PermissionError::CheckFailed(reason.to_string());
     if !args.is_object() {
         return Err(invalid());
     }
@@ -1518,7 +1527,10 @@ fn subagent_permission_action(args: &Value) -> Result<Option<String>, Permission
         .any(|key| args.get(key).is_some());
     if args.get("action").is_some() || (!compact_fields && args.get("prompt").is_some()) {
         if compact_fields {
-            return Err(invalid());
+            return Err(reject(
+                "Invalid SubAgent arguments: do not mix legacy action/prompt with compact \
+                 intent/target/role/reply_to; pick one form",
+            ));
         }
         return Ok(Some(
             args.get("action")
@@ -1530,14 +1542,23 @@ fn subagent_permission_action(args: &Value) -> Result<Option<String>, Permission
     }
     let intent = match args.get("intent") {
         None => "chat",
-        Some(value) => value.as_str().ok_or_else(invalid)?,
+        Some(value) => value.as_str().ok_or_else(|| {
+            reject(
+                "Invalid SubAgent arguments: intent must be chat, inspect, control, ask_parent \
+                 or wait",
+            )
+        })?,
     };
     for field in ["target", "role", "reply_to"] {
         if args
             .get(field)
             .is_some_and(|value| !value.is_null() && !value.is_string())
         {
-            return Err(invalid());
+            return Err(reject(match field {
+                "target" => "Invalid SubAgent arguments: target must be a string ActorId",
+                "role" => "Invalid SubAgent arguments: role must be a string catalog name",
+                _ => "Invalid SubAgent arguments: reply_to must be a string ParentRequest id",
+            }));
         }
     }
     let present = |field| {
@@ -1551,36 +1572,50 @@ fn subagent_permission_action(args: &Value) -> Result<Option<String>, Permission
         return if intent == "chat" && !has_target && !has_role {
             Ok(None)
         } else {
-            Err(invalid())
+            Err(reject(
+                "Invalid SubAgent arguments: reply_to requires intent=chat and omits target and \
+                 role",
+            ))
         };
     }
     if has_role && (intent != "chat" || has_target) {
-        return Err(invalid());
+        return Err(reject(
+            "Invalid SubAgent arguments: role selects a new child, so it requires intent=chat \
+             and no target",
+        ));
     }
-    let action = match intent {
-        "chat" if has_target => "send_message",
-        "chat" => "create",
-        "inspect" => return Ok(None),
-        "ask_parent" if !has_target => return Ok(None),
-        "wait"
-            if ["message", "model", "reasoning_effort"]
-                .iter()
-                .all(|field| {
-                    args.get(field)
-                        .is_none_or(|value| value.is_null() || value.as_str() == Some(""))
-                }) =>
-        {
+    let action =
+        match intent {
+            "chat" if has_target => "send_message",
+            "chat" => "create",
+            "inspect" => return Ok(None),
+            "ask_parent" if !has_target => return Ok(None),
             "wait"
-        }
-        "control" if has_target => {
-            match args.get("message").and_then(Value::as_str).map(str::trim) {
-                Some("cancel") => "cancel",
-                Some("retry") => "run",
-                _ => return Err(invalid()),
+                if ["message", "model", "reasoning_effort"]
+                    .iter()
+                    .all(|field| {
+                        args.get(field)
+                            .is_none_or(|value| value.is_null() || value.as_str() == Some(""))
+                    }) =>
+            {
+                "wait"
             }
-        }
-        _ => return Err(invalid()),
-    };
+            "control" if has_target => {
+                match args.get("message").and_then(Value::as_str).map(str::trim) {
+                    Some("cancel") => "cancel",
+                    Some("retry") => "run",
+                    _ => return Err(reject(
+                        "Invalid SubAgent arguments: control requires message exactly cancel or \
+                         retry, and a target",
+                    )),
+                }
+            }
+            "wait" => return Err(reject(
+                "Invalid SubAgent arguments: intent=wait does not accept message, role, model or \
+                 reply_to; keep only target",
+            )),
+            _ => return Err(invalid()),
+        };
     Ok(Some(action.into()))
 }
 

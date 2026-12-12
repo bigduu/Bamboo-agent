@@ -327,6 +327,7 @@ async fn execute_and_apply_single_tool_call(
             ),
             post_tool_hook_eligible: false,
             managed_running_violation: false,
+            rejected_before_dispatch: false,
             result: Ok(suppressed.expect("checked suppression")),
             tool_duration: std::time::Duration::ZERO,
         },
@@ -395,6 +396,7 @@ async fn execute_and_apply_single_tool_call(
                             ),
                             post_tool_hook_eligible: !violation,
                             managed_running_violation: violation,
+                            rejected_before_dispatch: false,
                             result: Err(if violation {
                                 crate::runtime::loop_control::suspension::RUNNING_REFUSAL.into()
                             } else {
@@ -429,6 +431,7 @@ async fn execute_and_apply_single_tool_call(
                 portable_tool: None,
                 post_tool_hook_eligible: false,
                 managed_running_violation: false,
+                rejected_before_dispatch: false,
                 result: Err(message),
                 tool_duration: std::time::Duration::ZERO,
             }
@@ -1037,6 +1040,7 @@ async fn execute_round_tool_calls_inner(
                                 ),
                                 post_tool_hook_eligible: true,
                                 managed_running_violation: false,
+                                rejected_before_dispatch: false,
                                 result: Err(format!(
                                     "Tool '{}' timed out after {:?}",
                                     tool_call.function.name, timeout
@@ -1074,6 +1078,7 @@ async fn execute_round_tool_calls_inner(
                             ),
                             post_tool_hook_eligible: true,
                             managed_running_violation: false,
+                            rejected_before_dispatch: false,
                             result: Err(format!(
                                 "Parallel batch timed out after {:?}",
                                 batch_timeout

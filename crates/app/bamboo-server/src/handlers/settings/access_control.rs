@@ -870,6 +870,55 @@ pub(super) fn authorize_manual_local_integration(req: &HttpRequest, config: &Con
     }
 }
 
+/// Captures just enough of a verified local settings request to recheck it
+/// when a detached provider transaction acquires its transaction lock.
+pub(super) enum ManualLocalIntegrationGrant {
+    Open,
+    Cookie(String),
+    Device(String, String),
+}
+
+impl ManualLocalIntegrationGrant {
+    pub(super) fn still_authorized(&self, config: &Config) -> bool {
+        !access_repair_required(config)
+            && match self {
+                Self::Open => {
+                    !config
+                        .access_control
+                        .as_ref()
+                        .is_some_and(|access| access.password_enabled)
+                        && !has_active_devices(config)
+                }
+                Self::Cookie(value) => {
+                    access_verification_cookie_value(config).as_ref() == Some(value)
+                }
+                Self::Device(id, token) => verify_device_token(config, id, token),
+            }
+    }
+}
+
+pub(super) fn manual_local_integration_grant(
+    req: &HttpRequest,
+    config: &Config,
+) -> Option<ManualLocalIntegrationGrant> {
+    if !authorize_manual_local_integration(req, config) {
+        return None;
+    }
+    if matches!(
+        bootstrap_access_snapshot(config, req).policy,
+        BootstrapAuthPolicy::Open
+    ) {
+        return Some(ManualLocalIntegrationGrant::Open);
+    }
+    if request_has_verified_access_cookie(req, config) {
+        return presented_access_cookie(req)
+            .map(|cookie| ManualLocalIntegrationGrant::Cookie(cookie.value().to_owned()));
+    }
+    let (id, token) = presented_device_token(req)?;
+    verify_device_token(config, &id, &token)
+        .then_some(ManualLocalIntegrationGrant::Device(id, token))
+}
+
 pub async fn enforce_access_password_middleware<B: MessageBody + 'static>(
     req: ServiceRequest,
     next: Next<B>,

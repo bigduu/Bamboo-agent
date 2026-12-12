@@ -6,18 +6,18 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use bamboo_analytics::{TokenUsageDb, DEFAULT_TTL_SECONDS};
+use bamboo_analytics::{Recommendation, ThresholdSweepOptions, TokenUsageDb, DEFAULT_TTL_SECONDS};
 
 fn main() -> ExitCode {
     let Some(arg) = std::env::args().nth(1) else {
-        eprintln!("usage: report <bamboo_home_dir | jsonl_glob>");
+        eprintln!("usage: report <bamboo_home_dir | jsonl_glob> [current_trigger_ratio]");
         return ExitCode::from(2);
     };
 
-    let db = if arg.contains('*') {
-        TokenUsageDb::open_glob(&arg)
-    } else {
+    let db = if Path::new(&arg).is_dir() {
         TokenUsageDb::open_home(Path::new(&arg))
+    } else {
+        TokenUsageDb::open_glob(&arg)
     };
     let db = match db {
         Ok(db) => db,
@@ -162,7 +162,128 @@ fn main() -> ExitCode {
         Err(error) => eprintln!("pause_survival failed: {error}"),
     }
 
+    println!("\n== Compression trigger sweep ==");
+    let (opts, source) = match sweep_options(&arg, std::env::args().nth(2)) {
+        Ok(options) => options,
+        Err(error) => {
+            eprintln!("compression policy: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    println!("Nominal window fractions and steady-state mean prompts. Runtime reserves and partial epochs can change realized costs.");
+    if opts.candidate_ratios.is_empty() {
+        println!("No default sweep candidate exceeds the configured target ratio.");
+        return ExitCode::SUCCESS;
+    }
+    match db.threshold_sweep(&opts) {
+        Ok(report) => {
+            println!(
+                "current ratio={:.2} ({source})  excluded without epoch={} without window={} without prompt={} incomplete identity={} retrieval archive={}",
+                opts.current_trigger_ratio,
+                report.excluded.calls_without_epoch,
+                report.excluded.rows_without_window, report.excluded.rows_without_prompt, report.excluded.incomplete_identity, report.excluded.retrieval_window_calls
+            );
+            for group in report.groups {
+                let p0 = group
+                    .post_compaction_prompt_tokens
+                    .map_or_else(|| "unavailable".to_string(), |p| format!("{p:.0}"));
+                let peak = group
+                    .observed_trigger_tokens
+                    .map_or_else(|| "unavailable".to_string(), |p| format!("{p:.0}"));
+                print!(
+                    "{} {} window={} P0={} growth/round={:.1} observed epoch peak p50={} ",
+                    group.provider,
+                    group.model,
+                    group.window_tokens,
+                    p0,
+                    group.growth_tokens_per_round,
+                    peak
+                );
+                match group.recommendation {
+                    Recommendation::InsufficientSample {reason} => println!("insufficient_sample ({reason})"),
+                    Recommendation::Band {best_ratio,best_tokens,band,saving_vs_current_percent} =>
+                        println!("best={best_ratio:.2} ({best_tokens} tokens) band={:.2}..{:.2} estimated saving={saving_vs_current_percent:.1}%", band.from_ratio,band.to_ratio),
+                }
+                if !group.candidates.is_empty() {
+                    println!("  ratio   tokens  rounds/epoch  compactions  prompt-equivalent cost  delta vs current");
+                }
+                for row in group.candidates {
+                    println!(
+                        "  {:.2} {:>8} {:>13.1} {:>12.2} {:>22.0} {:>16.1}%",
+                        row.trigger_ratio,
+                        row.trigger_tokens,
+                        row.expected_rounds_per_epoch,
+                        row.expected_compactions,
+                        row.total_prompt_equiv_tokens,
+                        row.delta_vs_current_percent
+                    );
+                }
+            }
+        }
+        Err(error) => {
+            eprintln!("threshold sweep failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    }
     ExitCode::SUCCESS
+}
+
+/// Select the same section and legacy ratio migration as Bamboo without opening
+/// a writable store or running configuration recovery during an offline report.
+fn sweep_options(
+    input: &str,
+    explicit: Option<String>,
+) -> Result<(ThresholdSweepOptions, &'static str), Box<dyn std::error::Error>> {
+    use bamboo_config::config::ContextManagementConfig;
+    use bamboo_config::section_facade::{
+        modular_authority_boundary_present, section_layout_is_active,
+    };
+    use serde::Deserialize;
+
+    #[derive(Default, Deserialize)]
+    struct Settings {
+        #[serde(default)]
+        context_management: ContextManagementConfig,
+    }
+    #[derive(Deserialize)]
+    struct Core {
+        data: Settings,
+    }
+
+    let mut opts = ThresholdSweepOptions::default();
+    let mut source = "assumed default";
+    if Path::new(input).is_dir() {
+        let home = Path::new(input);
+        let settings: Settings = if modular_authority_boundary_present(home)? {
+            if !section_layout_is_active(home)? {
+                return Err("configuration layout is incomplete".into());
+            }
+            source = "core.json";
+            serde_json::from_reader::<_, Core>(std::fs::File::open(home.join("core.json"))?)?.data
+        } else {
+            match std::fs::File::open(home.join("config.json")) {
+                Ok(file) => {
+                    source = "config.json";
+                    serde_json::from_reader(file)?
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Settings::default(),
+                Err(error) => return Err(error.into()),
+            }
+        };
+        opts.current_trigger_ratio =
+            (100.0 * settings.context_management.trigger_usage_ratio).floor() / 100.0;
+        let target_percent = (100.0 * settings.context_management.target_usage_ratio).floor();
+        opts.candidate_ratios
+            .retain(|ratio| (ratio * 100.0).floor() > target_percent);
+    }
+    if let Some(raw) = explicit {
+        opts.current_trigger_ratio = raw.parse()?;
+        if !(opts.current_trigger_ratio > 0.0 && opts.current_trigger_ratio <= 1.0) {
+            return Err("current trigger ratio must be greater than zero and at most one".into());
+        }
+        source = "explicit";
+    }
+    Ok((opts, source))
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -170,5 +291,46 @@ fn truncate(s: &str, max: usize) -> String {
         s.to_string()
     } else {
         format!("{}…", &s[..max.saturating_sub(1)])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn home_policy_uses_runtime_percent_and_handles_targets_above_the_grid() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join("config.json");
+        for (trigger, target, expected) in [(0.409, 0.25, 0.40), (1.0, 0.95, 1.0)] {
+            let policy = serde_json::json!({"context_management":{
+                "trigger_usage_ratio":trigger, "target_usage_ratio":target
+            }});
+            std::fs::write(&file, policy.to_string()).unwrap();
+            let (opts, _) = sweep_options(home.path().to_str().unwrap(), None).unwrap();
+            assert_eq!(opts.current_trigger_ratio, expected);
+            if target == 0.95 {
+                assert!(opts.candidate_ratios.is_empty());
+                for invalid in ["1.1", "NaN", "-0.1", "0"] {
+                    assert!(
+                        sweep_options(home.path().to_str().unwrap(), Some(invalid.into())).is_err()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn home_policy_controls_baseline_and_eligible_candidates() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.json");
+        let bytes =
+            br#"{"context_management":{"trigger_usage_ratio":0.85,"target_usage_ratio":0.60}}"#;
+        std::fs::write(&file, bytes).unwrap();
+        let (opts, source) = sweep_options(dir.path().to_str().unwrap(), None).unwrap();
+        assert_eq!(source, "config.json");
+        assert_eq!(opts.current_trigger_ratio, 0.85);
+        assert_eq!(opts.candidate_ratios.first(), Some(&0.65));
+        assert_eq!(std::fs::read(file).unwrap(), bytes);
     }
 }
