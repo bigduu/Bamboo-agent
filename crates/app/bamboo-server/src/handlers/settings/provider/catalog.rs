@@ -1,10 +1,13 @@
 //! Provider catalog API — aggregated view of all providers and their models.
 
-use actix_web::{web, HttpResponse};
+use actix_web::{http::StatusCode, web, HttpResponse};
 
 use bamboo_llm::model_catalog::ProviderFetchResult;
 
-use crate::{app_state::AppState, error::AppError};
+use crate::{
+    app_state::AppState,
+    error::{json_error_with_code, AppError},
+};
 
 /// Return the aggregated provider catalog.
 pub async fn get_provider_catalog(
@@ -16,7 +19,7 @@ pub async fn get_provider_catalog(
 
 /// Fetch model lists from one or all providers.
 ///
-/// If `provider` is specified, fetches models for that single provider.
+/// A named provider retries a cached network failure on the next request.
 /// If omitted, fetches models from all configured providers.
 #[derive(Debug, serde::Deserialize)]
 pub struct FetchModelsRequest {
@@ -34,15 +37,25 @@ pub async fn fetch_catalog_models(
 ) -> Result<HttpResponse, AppError> {
     let results = match &body.provider {
         Some(provider_name) => {
-            let models = app_state
+            let models = match app_state
                 .model_catalog
-                .list_models_for_provider(provider_name)
+                .refresh_models_for_provider(provider_name)
                 .await
-                .map_err(|e: String| AppError::BadRequest(e))?;
+            {
+                Ok(models) => models,
+                Err(error) => {
+                    return Ok(json_error_with_code(
+                        StatusCode::BAD_REQUEST,
+                        error.to_string(),
+                        Some(error.code()),
+                    ))
+                }
+            };
             vec![ProviderFetchResult {
                 provider: provider_name.clone(),
                 models: Some(models),
                 error: None,
+                error_code: None,
             }]
         }
         None => {

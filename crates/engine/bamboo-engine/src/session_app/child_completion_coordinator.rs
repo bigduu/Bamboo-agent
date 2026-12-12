@@ -169,6 +169,7 @@ async fn prepare_session_inbox_activation(
     child_scheduler_available: bool,
 ) -> std::io::Result<Option<(Session, bool)>> {
     let mut eligible = false;
+    let mut child_launch_exhausted = false;
     let saved = persistence
         .update_runtime_config(session_id, |latest| {
             // Inbox steering never answers a human question. Check under the
@@ -204,8 +205,24 @@ async fn prepare_session_inbox_activation(
                 return;
             }
             eligible = true;
-            if latest.kind == SessionKind::Child && !child_scheduler_available {
-                return;
+            if latest.kind == SessionKind::Child {
+                if !child_scheduler_available {
+                    return;
+                }
+                if latest
+                    .last_run_status()
+                    .as_deref()
+                    .is_some_and(is_terminal_child_status)
+                {
+                    // The Inbox already has eligible work. Publish it as pending
+                    // before the activation receipt lets the parent wait.
+                    if latest.advance_child_launch_generation().is_none() {
+                        child_launch_exhausted = true;
+                        return;
+                    }
+                    latest.set_last_run_status("pending");
+                    latest.clear_last_run_error();
+                }
             }
             // Explicit steering interrupts only this reasoning gate. The
             // durable child/Bash wait remains owned so later terminal events
@@ -219,6 +236,9 @@ async fn prepare_session_inbox_activation(
             latest.updated_at = Utc::now();
         })
         .await?;
+    if child_launch_exhausted {
+        return Err(std::io::Error::other("Child launch generation exhausted"));
+    }
     Ok(saved.map(|session| (session, eligible)))
 }
 
@@ -5649,12 +5669,14 @@ impl ChildCompletionCoordinator {
         // kill children — child runners own child liveness; the parent is
         // resumed with a verify-don't-assume note.
         if !state.force_resume_rejected {
-            let forced_resume = if wait.child_session_ids.is_empty() {
-                Some(empty_child_wait_message())
-            } else if wait.timeout_at.is_some_and(|deadline| now >= deadline) {
-                Some(child_wait_lease_expired_message(&wait.child_session_ids))
-            } else {
-                None
+            use super::child_wait_policy::{self, WatchdogAction};
+
+            let forced_resume = match child_wait_policy::watchdog_action(wait, now) {
+                WatchdogAction::EmptyWait => Some(empty_child_wait_message()),
+                WatchdogAction::LeaseExpired => {
+                    Some(child_wait_lease_expired_message(&wait.child_session_ids))
+                }
+                WatchdogAction::ObserveChildren => None,
             };
             if let Some(message) = forced_resume {
                 let Some(parent) = self.load_control_plane(parent_session_id).await else {

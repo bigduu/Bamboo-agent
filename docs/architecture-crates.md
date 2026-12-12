@@ -139,6 +139,18 @@ flowchart LR
   not a subsystem-independent capability. Keeping it co-located preserves
   cohesion and makes `schedule_app` a clean slice ready to become its own crate.
 
+## Child wait ownership
+
+- **Engine** decides the lease on runner-created waits and what the watchdog
+  should do with an observed wait. Keep that policy in the owning use case,
+  rather than adding another shared trait or a published crate.
+- **Domain** defines the durable wait and expiry receipt, and permits a caller
+  to supply the deadline explicitly. Its historical six-hour constructor stays
+  available to existing callers, including the Storage registration path.
+- **Storage** remains authoritative for the commit. It revalidates the
+  observed wait, deadline, generation and activation under the existing
+  locks. An Engine watchdog decision is not permission to skip these checks.
+
 ## 3. What L1 changed
 
 | | Before | After |
@@ -152,3 +164,22 @@ flowchart LR
 Future moves this sets up: **L2** sink handler orchestration into
 `engine::session_app` use-cases; **L5** lift the whole `schedule_app` slice
 (incl. its tool) into a `bamboo-schedule` crate.
+
+### Project Manager independent Session creation
+
+A Project Manager's `project_manager_work.create_session` uses the current
+Project's working directory. The Host resolves the canonical Manager binding
+and does not accept a model-supplied Project, directory, permission mode,
+or Ticket. It starts a Standard ordinary Root with default permissions and
+reuses the same durable Root creation claim, account event, and first-input
+Inbox admission as the other independent creation paths. The operation UUID
+and complete payload must be reused after an uncertain result. Existing
+Ticket dispatch (`start`) and Session discovery/history remain separate.
+
+SessionStore checks the caller and reserved Root under its canonical locks.
+The Host reads the canonical manifest under a separate Project admission fence.
+Storage retains that fence through the physical job without depending on the
+Projects crate or minting a generic Host grant. Project readers can keep using
+their existing lock; competing manifest writers fail with a retryable result
+instead of blocking on an async Session commit. The fence is not held while
+resolving paths, refreshing prompts, or activating the worker.

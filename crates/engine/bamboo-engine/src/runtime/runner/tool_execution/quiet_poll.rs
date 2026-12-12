@@ -219,6 +219,7 @@ mod tests {
             post_tool_hook_eligible: true,
             needs_human: None,
             managed_running_violation: false,
+            rejected_before_dispatch: false,
             tool_duration: std::time::Duration::ZERO,
             result: Ok(ToolResult::text(
                 true,

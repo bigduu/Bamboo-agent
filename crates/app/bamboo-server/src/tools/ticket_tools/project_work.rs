@@ -37,7 +37,12 @@ impl ProjectWorkTool {
             .app
             .upgrade()
             .ok_or_else(|| Error::AuthorityUnavailable("Ticket Host unavailable".into()))?;
-        if ctx.plan_read_only && matches!(args["action"].as_str(), Some("start" | "send")) {
+        if ctx.plan_read_only
+            && matches!(
+                args["action"].as_str(),
+                Some("start" | "send" | "create_session")
+            )
+        {
             return Err(Error::ScopeDenied("Plan mode is read-only".into()));
         }
         if self.name == CONTACT {
@@ -60,7 +65,7 @@ impl Tool for ProjectWorkTool {
         if self.name == CONTACT {
             "Supervisor only. Find Projects by name or ID, or continue a list with next_offset. Inspect a Project's Work or send a durable instruction to its Project Manager."
         } else {
-            "Project Manager only. List or inspect this Project's Work and Sections. Pass board.next_cursor for the next Work page. Use list_sessions to find existing Project chats, including completed chats without Work. Use read_session to read their saved visible dialogue. Check sessions separately when asked about chats or past activity. Use list_worktrees to find eligible isolated Git checkouts. Start Work only on explicit user instruction with a matching Section and the selected worktree path."
+            "Project Manager only. List or inspect this Project's Work and Sections. Pass board.next_cursor for the next Work page. Use list_sessions to find existing Project chats, including completed chats without Work. Use read_session to read their saved visible dialogue. When asked to start an independent Session, call create_session with operation_id and the first instruction in message; no Ticket or Work ID is needed. Reuse the complete call on uncertain outcomes. A Worker runs in the new Session; dispatching a tracked Ticket is a separate start action. Check sessions separately when asked about chats or past activity. Use list_worktrees to find eligible isolated Git checkouts. Start Work only on explicit user instruction with a matching Section and the selected worktree path."
         }
     }
 
@@ -89,7 +94,7 @@ impl Tool for ProjectWorkTool {
             json!({
                 "type": "object", "additionalProperties": false,
                 "properties": {
-                    "action":{"type":"string","enum":["list","inspect","list_worktrees","list_sessions","read_session","start"]},
+                    "action":{"type":"string","enum":["list","inspect","list_worktrees","list_sessions","read_session","create_session","start"]},
                     "cursor":cursor,
                     "fixed_commit":{"type":["string","null"],"description":"Optional fixed board snapshot for list"},
                     "query":{"type":["string","null"],"maxLength":128,"description":"Filter list_sessions by title or session ID"},
@@ -103,7 +108,9 @@ impl Tool for ProjectWorkTool {
                     "work_id":{"type":"string","description":"Exact Work ID for inspect or start"},
                     "section_id":{"type":["string","null"],"description":"Existing Section ID for start, required when this Project has sections"},
                     "worktree":{"type":["string","null"],"description":"Exact path from list_worktrees for start. May be omitted when the Project has one eligible worktree"},
-                    "operation_id":{"type":"string","format":"uuid","description":"Required for start; reuse after an uncertain result"}
+                    "title":{"type":"string","maxLength":256,"description":"Optional title for create_session"},
+                    "message":{"type":"string","maxLength":16384,"description":"First instruction for create_session. No Ticket is created"},
+                    "operation_id":{"type":"string","format":"uuid","description":"Required for create_session and start; reuse after an uncertain result"}
                 },
                 "required":["action"]
             })
@@ -134,7 +141,7 @@ impl Tool for ProjectWorkTool {
         ctx: ToolCtx,
     ) -> std::result::Result<ToolOutcome, ToolError> {
         let (success, result) = match self.call(args, &ctx).await {
-            Ok(result) => (true, result),
+            Ok(result) => (result["success"].as_bool().unwrap_or(true), result),
             Err(error) => (
                 false,
                 json!({"error":error.to_string(), "status_code":error.status_code()}),

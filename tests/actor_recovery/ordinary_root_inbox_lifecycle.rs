@@ -3,6 +3,8 @@
 
 #[path = "../support/ordinary_root_host.rs"]
 mod host_startup;
+#[path = "../support/responses_prefix_flow.rs"]
+mod responses_prefix_flow;
 #[path = "../support/session_coordination_flow.rs"]
 mod session_coordination_flow;
 

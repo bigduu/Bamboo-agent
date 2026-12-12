@@ -9,7 +9,9 @@ use bamboo_domain::provider_catalog::{
 use bamboo_domain::ProviderModelRef;
 use futures::{stream, StreamExt};
 
+use crate::provider::ModelDiscoveryError;
 use crate::provider_registry::ProviderRegistry;
+use crate::providers::common::model_fetcher::RETRY_CACHED_NETWORK_FAILURE;
 
 const BULK_MODEL_DISCOVERY_CONCURRENCY: usize = 4;
 
@@ -98,10 +100,25 @@ impl ModelCatalogService {
         &self,
         provider_name: &str,
     ) -> Result<Vec<ProviderModelDescriptor>, String> {
+        self.discover_models_for_provider(provider_name)
+            .await
+            .map_err(|error| match error {
+                ModelDiscoveryError::ProviderNotFound => {
+                    format!("Provider '{provider_name}' not found")
+                }
+                _ => error.to_string(),
+            })
+    }
+
+    /// Discover models with a client-safe failure category.
+    pub async fn discover_models_for_provider(
+        &self,
+        provider_name: &str,
+    ) -> Result<Vec<ProviderModelDescriptor>, ModelDiscoveryError> {
         let provider = self
             .registry
             .get(provider_name)
-            .ok_or_else(|| format!("Provider '{}' not found", provider_name))?;
+            .ok_or(ModelDiscoveryError::ProviderNotFound)?;
         let provider_display_name = self
             .registry
             .get_metadata(provider_name)
@@ -111,7 +128,7 @@ impl ModelCatalogService {
         let info_list = provider
             .list_model_info()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|error| ModelDiscoveryError::from_provider_error(&error))?;
 
         let mut models = Vec::new();
         for info in info_list {
@@ -133,6 +150,16 @@ impl ModelCatalogService {
         Ok(models)
     }
 
+    /// Discover a single provider's catalog and retry a cached network failure.
+    pub async fn refresh_models_for_provider(
+        &self,
+        provider_name: &str,
+    ) -> Result<Vec<ProviderModelDescriptor>, ModelDiscoveryError> {
+        RETRY_CACHED_NETWORK_FAILURE
+            .scope((), self.discover_models_for_provider(provider_name))
+            .await
+    }
+
     /// Fetch model lists from all registered providers.
     ///
     /// Returns a result per provider, preserving individual success/failure status
@@ -141,16 +168,18 @@ impl ModelCatalogService {
         let names = self.registry.provider_names();
         let mut results = stream::iter(names.into_iter().enumerate())
             .map(|(index, name)| async move {
-                let result = match self.list_models_for_provider(&name).await {
+                let result = match self.discover_models_for_provider(&name).await {
                     Ok(models) => ProviderFetchResult {
                         provider: name,
                         models: Some(models),
                         error: None,
+                        error_code: None,
                     },
                     Err(error) => ProviderFetchResult {
                         provider: name,
                         models: None,
-                        error: Some(error),
+                        error: Some(error.to_string()),
+                        error_code: Some(error.code()),
                     },
                 };
                 (index, result)
@@ -174,6 +203,8 @@ pub struct ProviderFetchResult {
     pub models: Option<Vec<ProviderModelDescriptor>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<&'static str>,
 }
 
 fn display_name_for_provider(id: &str) -> String {

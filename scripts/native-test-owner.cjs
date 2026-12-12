@@ -28,6 +28,7 @@ const LLM_RETRY_CASES = [
   "anthropic_consumer_stops_on_untrusted_certificate",
   "dns_unknown_permanent_error_is_terminal",
   "dns_explicit_transient_error_remains_retryable",
+  "initial_provider_request_continues_after_typed_network_route_failures",
   "plain_tcp_reset_before_headers_remains_retryable",
 ].map(name => LLM_RETRY_TLS + name).concat(LLM_RETRY_BODY);
 const PROJECT_SHELL_CASES = ["configuration_errors_block_model_commands", "project_shell_uses_real_policy_and_owned_processes"];
@@ -56,7 +57,7 @@ function recipes(platform) {
     { id: "skills-default", package: "bamboo-skills", targets: ["--lib"], filters: SKILLS, count: windows ? 39 : 41 },
     { id: "skill-tool-default", package: "bamboo-server-tools", targets: ["--lib"], filters: ["skill_runtime::catalog_tests::"], count: windows ? 46 : 47 },
     { id: "llm-retry-native", package: "bamboo-llm", targets: ["--lib"], filters: LLM_RETRY_CASES,
-      exact: true, requiredCases: LLM_RETRY_CASES, count: 12 },
+      exact: true, requiredCases: LLM_RETRY_CASES, count: 13 },
     { id: "engine-retry-native", package: "bamboo-engine", targets: ["--lib"], filters: ENGINE_RETRY_CASES,
       exact: true, requiredCases: ENGINE_RETRY_CASES, count: 3 },
     ...(windows ? [] : [{ id: "project-shell", package: "bamboo-tools", targets: ["--test", "project_shell"],

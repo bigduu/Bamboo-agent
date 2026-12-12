@@ -1,3 +1,4 @@
+use super::project_scan::{Permit, ScanStart, Selection};
 use super::*;
 use crate::handlers::agent::worktrees::{dispatch_worktrees, Worktree};
 
@@ -14,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 mod sessions;
 
-const MANAGER_PROMPT: &str = "You are this Project's Project Manager. Use project_manager_work to list Work and its Sections or inspect the exact Work ID. Use list_sessions to find existing Project chats and read_session to load their saved dialogue when relevant, even when the Work board is empty. For a separately tracked follow-up, use SubAgent with role=ticket-creator and wait for the Work receipt. When instructed to start Work, select the requested Section or an existing Section that fits its content. Use list_worktrees to find the Project's isolated Git checkouts and pass the selected path to start. Report the committed dispatch and let the Work Session execute. A submission awaits user acceptance.";
+const MANAGER_PROMPT: &str = "You are this Project's Project Manager. You are a worker first: do the work yourself with your own tools. Use project_manager_work to list Work and its Sections or inspect the exact Work ID. Use project_manager_work action create_session to create an independent Session in this Project and send its first instruction, without a Ticket. A Worker is the executor; its Session is separate from tracked Tickets (legacy Work IDs). Use list_sessions to find existing Project chats and read_session to load their saved dialogue, even when the Ticket board is empty. When instructed to start Work, select the requested Section or an existing Section that fits its content. Use list_worktrees to find the Project's isolated Git checkouts and pass the selected path to start. Report the committed dispatch and let the Work Session execute. SubAgent is an auxiliary option, not your default: use it for a parallel or context-heavy slice, a separately tracked follow-up with role=ticket-creator, or a bounded read-only investigation you would otherwise serialize. Never delegate just to avoid doing the work, and never retry the same rejected shape — correct the field the error names. A submission awaits user acceptance.";
 
 pub async fn open(
     state: web::Data<super::super::AppState>,
@@ -36,7 +37,7 @@ pub async fn open(
     ))
 }
 
-pub(super) async fn ensure_manager(
+pub(in crate::app_state) async fn ensure_manager(
     projects: &bamboo_projects::ProjectStore,
     persistence: &bamboo_storage::LockedSessionStore,
     config: &RwLock<Config>,
@@ -174,6 +175,11 @@ pub(crate) enum ManagerRequest {
         session_id: String,
         offset: Option<usize>,
         limit: Option<usize>,
+    },
+    CreateSession {
+        operation_id: uuid::Uuid,
+        title: Option<String>,
+        message: String,
     },
     Start {
         work_id: String,
@@ -480,6 +486,35 @@ impl TicketApplication {
                 self.read_project_manager_session(caller, &session_id, offset, limit)
                     .await
             }
+            ManagerRequest::CreateSession {
+                operation_id,
+                title,
+                message,
+            } => {
+                let project_path = project.project_path.ok_or_else(|| {
+                    Error::ResourceBlocked(
+                        "Set this Project's working directory before starting a Session".into(),
+                    )
+                })?;
+                let result = self
+                    .project_work_host()?
+                    .creator
+                    .create_project_manager_session(
+                        caller.clone(),
+                        project.id,
+                        project_path,
+                        operation_id,
+                        title,
+                        message,
+                    )
+                    .await
+                    .map_err(|error| Error::AuthorityUnavailable(error.to_string()))?;
+                let mut receipt: Value = serde_json::from_str(&result.result)
+                    .map_err(|error| Error::AuthorityUnavailable(error.to_string()))?;
+                receipt["action"] = json!("create_session");
+                receipt["success"] = json!(result.success);
+                Ok(receipt)
+            }
             ManagerRequest::Start {
                 work_id,
                 section_id,
@@ -557,6 +592,15 @@ pub(super) fn execution_workspace(
         },
     ))
 }
+
+struct ProjectWorkStart<'a> {
+    work_id: &'a str,
+    section_id: Option<&'a str>,
+    requested_worktree: Option<&'a str>,
+    key: String,
+    scan: Option<ScanStart<'a>>,
+}
+
 impl TicketApplication {
     async fn start_project_work(
         &self,
@@ -567,7 +611,6 @@ impl TicketApplication {
         requested_worktree: Option<&str>,
         operation_id: uuid::Uuid,
     ) -> Result<Value> {
-        self.require_managed_work_enabled().await?;
         let manager = self
             .storage
             .load_session(&caller.session_id)
@@ -597,9 +640,59 @@ impl TicketApplication {
             &project.id,
             operation_id,
         )?;
-        let key = scan
-            .as_ref()
-            .map_or(key, super::project_scan::Permit::start_key);
+        let key = scan.as_ref().map_or(key, Permit::start_key);
+        self.start_scoped_project_work(
+            caller,
+            project,
+            ProjectWorkStart {
+                work_id,
+                section_id,
+                requested_worktree,
+                key,
+                scan: scan.as_ref().map(ScanStart::Notice),
+            },
+        )
+        .await
+    }
+
+    pub(super) async fn start_scanned_project_work(
+        &self,
+        caller: &SessionCallerReference,
+        selection: &Selection,
+    ) -> Result<Value> {
+        let project = self.verify_project_manager(caller).await?;
+        if project.revision != selection.target.project_revision {
+            return Err(Error::RevisionConflict);
+        }
+        let permit = selection.permit();
+        self.start_scoped_project_work(
+            caller,
+            project,
+            ProjectWorkStart {
+                work_id: permit.work_id(),
+                section_id: selection.target.section_id.as_deref(),
+                requested_worktree: Some(&selection.target.workspace.worktree),
+                key: permit.start_key(),
+                scan: Some(ScanStart::Host(selection)),
+            },
+        )
+        .await
+    }
+
+    async fn start_scoped_project_work(
+        &self,
+        caller: &SessionCallerReference,
+        project: ProjectManifest,
+        request: ProjectWorkStart<'_>,
+    ) -> Result<Value> {
+        let ProjectWorkStart {
+            work_id,
+            section_id,
+            requested_worktree,
+            key,
+            scan,
+        } = request;
+        self.require_managed_work_enabled().await?;
         let (service, _) = self.authority(coordinator()).await?;
         let mut snapshot = service.published()?.1;
         if snapshot.project.links.get(work_id) != Some(&project.id) {
@@ -627,8 +720,9 @@ impl TicketApplication {
                 .enqueue_receipt(&service, &stored, receipt.clone())
                 .await;
         }
-        if let Some(scan) = &scan {
-            scan.validate_work(&project.id, &snapshot, ticket)?;
+        if let Some(scan) = scan {
+            scan.permit()
+                .validate_work(&project.id, &snapshot, ticket)?;
         }
         if let Some(assignment) = &ticket.active_assignment {
             return Ok(
@@ -669,9 +763,13 @@ impl TicketApplication {
         })
         .await
         .map_err(|error| Error::AuthorityUnavailable(error.to_string()))??;
+        if matches!(scan, Some(ScanStart::Host(selection)) if workspace != selection.target.workspace)
+        {
+            return Err(Error::RevisionConflict);
+        }
         bamboo_engine::ticket_worker_plan::files::verify_workspace(workspace.clone()).await?;
         super::project_scan::verify_required_inputs(&service, ticket, &workspace).await?;
-        let _scan_guard = match &scan {
+        let _scan_guard = match scan {
             Some(scan) => Some(self.scan_start_guard(scan).await?),
             None => None,
         };
