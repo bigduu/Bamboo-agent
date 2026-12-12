@@ -361,9 +361,7 @@ impl ChildSessionAdapter {
                 })
             || (local_state.is_some() && actor.is_err())
         {
-            return Err(ChildSessionError::Execution(
-                "local Child physical stop is unconfirmed; replacement is blocked".into(),
-            ));
+            return Err(ChildSessionError::StopUnconfirmed);
         }
         if child
             .metadata
@@ -372,9 +370,7 @@ impl ChildSessionAdapter {
             && !admission.is_some_and(|gate| gate.is_cancelled())
             && !self.workflow_child_stop_confirmed(&child).await
         {
-            return Err(ChildSessionError::Execution(
-                "Workflow child terminal stop unconfirmed".into(),
-            ));
+            return Err(ChildSessionError::StopUnconfirmed);
         }
         Ok(())
     }
@@ -491,19 +487,15 @@ impl ChildSessionAdapter {
             token.cancel();
         }
         drop(launch_guard);
-        if let Some(parent_id) = queued_parent {
-            scheduler
-                .publish_queued_child_cancellation(&parent_id, child_session_id)
-                .await;
-            return self
-                .confirm_workflow_child_stop(child_session_id, admission)
-                .await;
-        }
-
         if running_token.is_none() {
-            return self
-                .confirm_workflow_child_stop(child_session_id, admission)
-                .await;
+            self.confirm_workflow_child_stop(child_session_id, admission)
+                .await?;
+            if let Some(parent_id) = queued_parent {
+                scheduler
+                    .publish_queued_child_cancellation(&parent_id, child_session_id)
+                    .await;
+            }
+            return Ok(());
         }
 
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -521,9 +513,7 @@ impl ChildSessionAdapter {
                     .await;
             }
             if Instant::now() >= deadline {
-                return Err(ChildSessionError::Execution(format!(
-                    "timed out waiting for child session {child_session_id} to stop after cancellation"
-                )));
+                return Err(ChildSessionError::StopTimeout);
             }
             sleep(Duration::from_millis(50)).await;
         }
@@ -2382,6 +2372,12 @@ impl ChildSessionPort for ChildSessionAdapter {
     ) -> Result<(), ChildSessionError> {
         self.cancel_child_run_and_wait_inner(child_session_id, None, None)
             .await
+    }
+
+    async fn reconcile_cancelled_child_wait(&self, child: &Session) {
+        if let Some(scheduler) = self.scheduler.acquire() {
+            scheduler.reconcile_cancelled_child_wait(child).await;
+        }
     }
 
     async fn delete_child_session(

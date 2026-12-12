@@ -479,7 +479,10 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #3918 covers Astra routing and effort in default bamboo-llm (packages-2)
 // and the CLI tool round trip in headless_cli_config (agent-tests-1).
 // The existing feature contexts and additive cases are unchanged.
-const FEATURE_SOURCE_SHA256 = "c63fab1a4595c6159df55bd4275024179da1bbb9493a40bc29d4d08f1be9d97b";
+// #3899 keeps cancellation coverage in server-tools, server-settings
+// (tools::sub_agent_tests) and Engine. The test-utils gates on diagnostics
+// and completion source fixtures and the additive contexts are unchanged.
+const FEATURE_SOURCE_SHA256 = "869ceb66a3f2149eff77432daf86f7db4eb7b723b705cb5f90476b6395d2f5fd";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

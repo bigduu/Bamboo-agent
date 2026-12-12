@@ -1742,7 +1742,41 @@ impl ChildCompletionHandler for ChildCompletionCoordinator {
     }
 
     async fn on_child_completed(&self, completion: ChildCompletion) {
-        self.handle_child_completion(completion, None, None).await;
+        self.handle_child_completion(completion, None, None, None)
+            .await;
+    }
+
+    async fn reconcile_cancelled_child_wait(&self, child: &Session) {
+        let Some(parent_id) = child.parent_session_id.as_ref() else {
+            return;
+        };
+        if child.last_run_status().as_deref() != Some("cancelled") {
+            return;
+        }
+        let source = ChildCompletionSource::from_committed_session(child);
+        // The SDK may still own publication after marking its runner terminal.
+        // Leave that delivery to its owner, just like the wait watchdog.
+        if let Some(source) = &source {
+            if self
+                .agent_runners
+                .read()
+                .await
+                .get(&child.id)
+                .is_some_and(|runner| runner.child_completion_publication_is_live(source))
+            {
+                return;
+            }
+        }
+        let completion = ChildCompletion {
+            parent_session_id: parent_id.clone(),
+            child_session_id: child.id.clone(),
+            status: "cancelled".into(),
+            error: child.last_run_error(),
+            completed_at: child.updated_at,
+            source,
+        };
+        let expected = ChildReplayObservation::read(child, "cancelled");
+        Box::pin(self.handle_child_completion(completion, None, None, Some(&expected))).await;
     }
 }
 
@@ -1787,6 +1821,7 @@ impl ChildCompletionCoordinator {
         completion: ChildCompletion,
         replay: Option<&mut ChildReplayCheck<'_>>,
         mut released_replay: Option<&mut ReleasedChildReplay>,
+        cancelled_child: Option<&ChildReplayObservation>,
     ) {
         // A suspended child may be awaiting approval, a shell, or children of
         // its own. Only a terminal callback can satisfy the parent's wait.
@@ -1844,6 +1879,9 @@ impl ChildCompletionCoordinator {
                 wait.child_session_ids
                     .contains(&completion.child_session_id)
             });
+            if cancelled_child.is_some() && !tracked_wait {
+                return;
+            }
             if !tracked_wait {
                 if completion
                     .source
@@ -2017,6 +2055,18 @@ impl ChildCompletionCoordinator {
                 None
             };
 
+            // A repeated cancel can race a relaunch or a replacement parent.
+            // Recheck even a source-less legacy receipt under the resume lock.
+            if let Some(expected) = cancelled_child {
+                let Some(child) = loaded_child.as_ref() else {
+                    return;
+                };
+                if !waited_child_matches_parent(child, &parent)
+                    || ChildReplayObservation::read(child, "cancelled") != *expected
+                {
+                    return;
+                }
+            }
             if loaded_child
                 .as_ref()
                 .is_some_and(|child| UnconfirmedChildStop::observe(&parent, child).is_some())
@@ -6097,7 +6147,7 @@ impl ChildCompletionCoordinator {
             self.publish_completion(completion, |completion| {
                 // Keep the full coordinator future out of the watchdog's
                 // polling stack, as on the ordinary boxed callback path.
-                Box::pin(self.handle_child_completion(completion, replay, None))
+                Box::pin(self.handle_child_completion(completion, replay, None, None))
             })
             .await;
             if let Some(acknowledged) = check.acknowledged {

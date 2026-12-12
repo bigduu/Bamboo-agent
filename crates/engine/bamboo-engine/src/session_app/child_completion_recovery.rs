@@ -234,8 +234,13 @@ impl ChildCompletionCoordinator {
         }
 
         let mut disposition = ReleasedChildReplay::Retry;
-        Box::pin(self.handle_child_completion(completion.clone(), None, Some(&mut disposition)))
-            .await;
+        Box::pin(self.handle_child_completion(
+            completion.clone(),
+            None,
+            Some(&mut disposition),
+            None,
+        ))
+        .await;
         if disposition == ReleasedChildReplay::PreparedNewOutcome {
             self.publish_completion(completion, |_| async {}).await;
         }
