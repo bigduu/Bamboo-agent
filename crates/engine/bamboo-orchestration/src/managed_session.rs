@@ -73,11 +73,7 @@ const NOTIFICATION_PROOF_BUDGET: Duration = Duration::from_secs(2);
 const HANDOFF_EXCERPT_BYTES: usize = 900;
 
 /// Bound a Worker-authored report to the text a handoff notice may quote.
-///
-/// Every handoff format shares this projection so a rejected summary still
-/// reaches the Supervisor as report data instead of nothing (#3891). The
-/// returned label distinguishes a complete report from a truncated excerpt.
-pub(super) fn bounded_worker_excerpt(text: &str) -> (String, &'static str) {
+fn bounded_worker_excerpt(text: &str) -> (String, &'static str) {
     let text = text.trim();
     let end = text.floor_char_boundary(HANDOFF_EXCERPT_BYTES.min(text.len()));
     let excerpt: String = text[..end]
