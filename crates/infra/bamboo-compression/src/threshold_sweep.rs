@@ -312,17 +312,26 @@ pub fn threshold_sweep(
     for ((provider, model, session, epoch), mut calls) in epochs {
         calls.sort_by(|a, b| a.ts.cmp(&b.ts));
         let reset = &calls[0];
-        let ordered = !reset.ts.is_empty();
-        let reset_prompt = (ordered
+        let reset_prompt = (!reset.ts.is_empty()
             && reset.reset_reason.as_deref() == Some("compression")
             && reset.window.unwrap_or(0) > 0
             && !reset.retrieval_window)
             .then_some(reset.prompt)
             .flatten()
             .filter(|&tokens| tokens > 0);
-        let veto = calls
+        let mut veto = false;
+        for call in calls
             .iter()
-            .any(|r| !r.retrieval_window && r.truncation_or_overflow);
+            .filter(|r| !r.retrieval_window && r.truncation_or_overflow)
+        {
+            veto = true;
+            if let Some(window) = call.window.filter(|&w| w > 0) {
+                groups
+                    .entry((provider.clone(), model.clone(), window))
+                    .or_default()
+                    .veto = true;
+            }
+        }
         calls.retain(|row| {
             if row.window.unwrap_or(0) == 0 {
                 excluded.rows_without_window += 1;
@@ -373,8 +382,8 @@ pub fn threshold_sweep(
         {
             let peak = samples.iter().map(|&(_, tokens)| tokens).max().unwrap();
             m.peaks.push(peak);
-            m.measured_rounds += samples.len();
-            if ordered {
+            if !calls[0].ts.is_empty() {
+                m.measured_rounds += samples.len();
                 m.growth += (peak - first) as f64;
                 m.intervals += (last_index - first_index).max(1);
             }
@@ -474,6 +483,43 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn veto_applies_to_the_logged_window_and_the_epoch_median() {
+        let mut rows = calls();
+        let mut flagged = rows[0].clone();
+        flagged.epoch = Some(4);
+        flagged.truncation_or_overflow = true;
+        rows.push(flagged.clone());
+        for round in 1..=2 {
+            let mut sparse = flagged.clone();
+            sparse.truncation_or_overflow = false;
+            sparse.ts = format!("04:{round:02}");
+            sparse.window = Some(200_000);
+            sparse.prompt = None;
+            rows.push(sparse);
+        }
+        let report = threshold_sweep(rows, &Default::default()).unwrap();
+        assert_eq!(report.groups.len(), 2);
+        assert!(report
+            .groups
+            .iter()
+            .all(|group| group.candidates.is_empty()));
+    }
+
+    #[test]
+    fn only_ordered_summary_samples_qualify_for_the_growth_fit() {
+        let mut rows = calls();
+        rows.retain(|row| row.epoch == Some(0) || row.ts.ends_with("00") || row.ts.ends_with("01"));
+        rows[0].ts.clear();
+        let report = threshold_sweep(rows.clone(), &Default::default()).unwrap();
+        assert!(report.groups[0].candidates.is_empty());
+        // An undated retrieval archive cannot invalidate the ordered summary calls.
+        rows[0].retrieval_window = true;
+        let report = threshold_sweep(rows, &Default::default()).unwrap();
+        assert_eq!(report.groups[0].growth_tokens_per_round, 1000.0);
+        assert!(!report.groups[0].candidates.is_empty());
     }
 
     #[test]

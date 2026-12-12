@@ -275,6 +275,9 @@ fn sweep_options(
     }
     if let Some(raw) = explicit {
         opts.current_trigger_ratio = raw.parse()?;
+        if !(opts.current_trigger_ratio > 0.0 && opts.current_trigger_ratio <= 1.0) {
+            return Err("current trigger ratio must be greater than zero and at most one".into());
+        }
         source = "explicit";
     }
     Ok((opts, source))
@@ -305,6 +308,11 @@ mod tests {
             assert_eq!(opts.current_trigger_ratio, expected);
             if target == 0.95 {
                 assert!(opts.candidate_ratios.is_empty());
+                for invalid in ["1.1", "NaN", "-0.1", "0"] {
+                    assert!(
+                        sweep_options(home.path().to_str().unwrap(), Some(invalid.into())).is_err()
+                    );
+                }
             }
         }
     }
