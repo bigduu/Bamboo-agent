@@ -2,9 +2,7 @@ use tokio::sync::mpsc;
 
 use crate::runtime::config::AgentLoopConfig;
 use bamboo_agent_core::tools::ToolCall;
-use bamboo_agent_core::{AgentEvent, PendingQuestionSource, Session};
-
-use super::payload::UserQuestionPayload;
+use bamboo_agent_core::{AgentEvent, PendingQuestion, Session};
 
 pub(super) fn append_waiting_tool_result_message(
     session: &mut Session,
@@ -32,10 +30,7 @@ pub(super) fn append_waiting_tool_result_message(
 
 pub(super) async fn emit_need_clarification_event(
     event_tx: &mpsc::Sender<AgentEvent>,
-    payload: &UserQuestionPayload,
-    tool_call_id: &str,
-    tool_name: &str,
-    source: PendingQuestionSource,
+    payload: &PendingQuestion,
 ) {
     let _ = event_tx
         .send(AgentEvent::NeedClarification {
@@ -45,10 +40,10 @@ pub(super) async fn emit_need_clarification_event(
             } else {
                 Some(payload.options.clone())
             },
-            tool_call_id: Some(tool_call_id.to_string()),
-            tool_name: Some(tool_name.to_string()),
+            tool_call_id: Some(payload.tool_call_id.clone()),
+            tool_name: Some(payload.tool_name.clone()),
             allow_custom: payload.allow_custom,
-            source: Some(source),
+            source: Some(payload.source.clone()),
         })
         .await;
 }

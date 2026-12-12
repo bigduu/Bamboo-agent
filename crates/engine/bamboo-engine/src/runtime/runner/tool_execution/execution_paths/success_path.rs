@@ -1,6 +1,7 @@
-use bamboo_agent_core::tools::{
-    handle_tool_result_with_agentic_support_and_persistence, ToolHandlingOutcome,
+use bamboo_agent_core::tools::result_handler::{
+    handle_tool_result_with_clarification, ClarificationDelivery,
 };
+use bamboo_agent_core::tools::ToolHandlingOutcome;
 use bamboo_agent_core::AgentEvent;
 
 use super::super::{clarification, events, task, tool_error_collector};
@@ -90,6 +91,7 @@ pub(super) async fn handle_successful_tool_result(mut ctx: SuccessPathContext<'_
     goal::maybe_apply_goal_update(ctx.session, ctx.tool_call, result, ctx.config, ctx.round);
 
     if clarification::maybe_handle_user_question_tool(clarification::UserQuestionToolContext {
+        defer_question: ctx.state.defer_question,
         tool_call: ctx.tool_call,
         permission_replay_origin: ctx.permission_replay_origin,
         result,
@@ -150,7 +152,14 @@ pub(super) async fn handle_successful_tool_result(mut ctx: SuccessPathContext<'_
         return false;
     }
 
-    let outcome = handle_tool_result_with_agentic_support_and_persistence(
+    let delivery = if ctx.state.awaiting_clarification {
+        ClarificationDelivery::QuestionPending
+    } else if ctx.state.defer_question {
+        ClarificationDelivery::AfterBatch
+    } else {
+        ClarificationDelivery::Immediate(ctx.config.persistence.as_ref())
+    };
+    let outcome = handle_tool_result_with_clarification(
         result,
         ctx.tool_call,
         ctx.event_tx,
@@ -161,7 +170,7 @@ pub(super) async fn handle_successful_tool_result(mut ctx: SuccessPathContext<'_
         // in the agent runtime. Catalog-pinned workflow_run is the single
         // production orchestration authority (#578).
         None,
-        ctx.config.persistence.as_ref(),
+        delivery,
     )
     .await;
 
