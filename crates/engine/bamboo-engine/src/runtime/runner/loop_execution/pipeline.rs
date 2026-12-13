@@ -17614,6 +17614,7 @@ mod tests {
         use bamboo_agent_core::GoldCheckpoint;
         use bamboo_domain::ProviderModelRef;
         use bamboo_llm::{Config, ProviderRegistry};
+        use bamboo_tools::local_task_resources::spawn_cancellable;
         use tokio::sync::oneshot;
 
         let session_id = "scoped-gold-relay-race";
@@ -17674,9 +17675,9 @@ mod tests {
         let eval_tx = tx.clone();
         let terminal_claimed = Arc::new(GoldEvaluationTerminal::default());
         let eval_terminal_claimed = terminal_claimed.clone();
-        let join_handle = resources
+        let in_flight = resources
             .scope(async move {
-                bamboo_tools::local_task_resources::spawn_cancellable(async move {
+                let join_handle = spawn_cancellable(async move {
                     let outcome = execute_async_gold_evaluation_with_terminal(
                         eval_request,
                         eval_provider,
@@ -17690,15 +17691,16 @@ mod tests {
                     // holds the completed evaluation result before handoff.
                     let _ = release_rx.await;
                     Some(outcome)
-                })
+                });
+                InFlightGoldEvaluation {
+                    request,
+                    terminal_claimed,
+                    join_handle,
+                }
             })
             .await;
         let mut state = e2e_loop_state(session_id);
-        state.gold_evaluation.in_flight = Some(InFlightGoldEvaluation {
-            request,
-            terminal_claimed,
-            join_handle,
-        });
+        state.gold_evaluation.in_flight = Some(in_flight);
         let started = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .unwrap()

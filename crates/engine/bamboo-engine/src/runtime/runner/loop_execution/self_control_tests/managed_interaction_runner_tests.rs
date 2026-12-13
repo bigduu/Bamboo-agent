@@ -241,7 +241,8 @@ async fn run_interaction_fixture(
     let (tx, rx) = mpsc::channel(512);
     let storage = fixture.storage.clone();
     let config = fixture.config.take().expect("one activation per fixture");
-    let run = run_agent_loop_with_config(
+    // Match Fixture::run so the observer join and timeout only carry a pinned pointer.
+    let run = Box::pin(run_agent_loop_with_config(
         &mut fixture.session,
         INITIAL_PROMPT.into(),
         tx,
@@ -249,7 +250,7 @@ async fn run_interaction_fixture(
         tools,
         CancellationToken::new(),
         config,
-    );
+    ));
     drive_interaction_and_observe(run, storage, rx).await
 }
 
