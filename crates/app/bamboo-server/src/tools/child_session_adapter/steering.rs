@@ -123,6 +123,14 @@ impl ChildSessionAdapter {
             .steering_sessions(&key)
             .await?
             .ok_or_else(|| steering_input("Child steering target changed before admission"))?;
+        if latest_child
+            .metadata
+            .contains_key(bamboo_engine::ticket_runtime::TICKET_DISPATCH_KEY)
+        {
+            return Err(steering_input(
+                "tracked_work: use the Ticket for this Child",
+            ));
+        }
         self.validate_child_model(&latest_child).await?;
         let predecessor_actor = self
             .session_store
@@ -224,6 +232,15 @@ impl ChildSessionAdapter {
         let Some((mut parent, mut child)) = self.steering_sessions(&record.key).await? else {
             return finish_failure(journal, record, ChildSteeringFailure::TargetChanged).await;
         };
+        // A previous Host may have saved a draft before recording delivery.
+        // The guarded draft writer can verify it without publishing new input.
+        if child
+            .metadata
+            .contains_key(bamboo_engine::ticket_runtime::TICKET_DISPATCH_KEY)
+            && (record.auto_run || !matches!(record.phase, ChildSteeringPhase::Stopped { .. }))
+        {
+            return finish_failure(journal, record, ChildSteeringFailure::TargetChanged).await;
+        }
         if let ChildSteeringPhase::Accepted { message } = &record.phase {
             if child.child_launch_generation() != record.predecessor_generation {
                 return finish_failure(journal, record, ChildSteeringFailure::TargetChanged).await;
@@ -354,13 +371,6 @@ impl ChildSessionAdapter {
         else {
             return Ok(None);
         };
-        // Recovery also checks this before cancelling a predecessor.
-        if child
-            .metadata
-            .contains_key(bamboo_engine::ticket_runtime::TICKET_DISPATCH_KEY)
-        {
-            return Ok(None);
-        }
         Ok(key
             .matches_sessions(&parent, &child)
             .then_some((parent, child)))
