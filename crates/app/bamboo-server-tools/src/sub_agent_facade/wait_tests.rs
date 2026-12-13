@@ -84,3 +84,29 @@ fn compact_wait_preserves_native_suspension_and_bounds_many_child_observations()
     assert_eq!(legacy.projection, None);
     assert_eq!(legacy.args["wait_for"], "any");
 }
+
+#[test]
+fn compact_wait_offers_only_scheduling_fields_without_suspension() {
+    let native = json!({"status":"work_available", "ready_task_ids":["next"], "ready_count":1,
+        "blocked_task_ids":["later"], "blocked_count":1, "active_count":1, "reusable_targets":["fast"],
+        "child_result":"private child transcript", "parent_session_id":"private parent"});
+    let ToolOutcome::Completed(result) = finish(
+        Some(Projection::Wait),
+        Ok(ToolOutcome::Completed(ToolResult::text(
+            true,
+            native.to_string(),
+        ))),
+    )
+    .unwrap() else {
+        panic!("work observation must complete")
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(&result.result).unwrap(),
+        json!({
+            "status":"work_available", "ready_task_ids":["next"], "ready_count":1,
+            "blocked_task_ids":["later"], "blocked_count":1, "active_count":1, "reusable_targets":["fast"],
+            "waiting_on":0, "already_terminal_count":0
+        })
+    );
+    assert!(result.display_preference.is_none());
+}

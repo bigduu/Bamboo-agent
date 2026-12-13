@@ -89,10 +89,13 @@ pub use background_exec_stop::BackgroundExecStopOutcome;
 
 #[path = "child_completion_recovery.rs"]
 mod child_completion_recovery;
+#[path = "parent_work.rs"]
+mod parent_work;
 use child_completion_recovery::{
     can_replay_after_child_wait, ordinary_child_replay_candidate, ReleasedChildReplay,
     ReleasedWaitEvidence,
 };
+pub use parent_work::parent_work_before_wait;
 
 enum ResumeOrigin {
     Legacy,

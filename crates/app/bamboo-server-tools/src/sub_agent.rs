@@ -2126,6 +2126,7 @@ impl SubAgentTool {
                     }
                 }
                 let policy = wait_for.unwrap_or(ChildWaitPolicy::All);
+                let broad_wait = compact && child_session_ids.is_none() && policy == ChildWaitPolicy::All;
                 // Default to every currently-active child; honor an explicit
                 // subset when provided. Explicit ids the index POSITIVELY
                 // reports terminal are dropped (issue #546): a terminal child
@@ -2194,6 +2195,14 @@ impl SubAgentTool {
                         "note": note,
                     }))
                     .map(ToolOutcome::Completed);
+                }
+
+                if broad_wait {
+                    if let Some(work) = bamboo_engine::session_app::child_completion_coordinator::parent_work_before_wait(
+                        self.sessions.as_ref(), &parent, &targets
+                    ).await {
+                        return tool_result(work).map(ToolOutcome::Completed);
+                    }
                 }
 
                 let count = self

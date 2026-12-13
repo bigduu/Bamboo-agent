@@ -75,7 +75,7 @@ pub(super) fn can_replay_after_child_wait(parent: &Session) -> bool {
         && !parent.has_pending_question()
 }
 
-fn inbox_envelope(message: &Message) -> Option<SessionMessageEnvelope> {
+pub(super) fn inbox_envelope(message: &Message) -> Option<SessionMessageEnvelope> {
     let marker = message.metadata.as_ref()?.get("session_message")?;
     serde_json::from_value(marker.clone()).ok()
 }

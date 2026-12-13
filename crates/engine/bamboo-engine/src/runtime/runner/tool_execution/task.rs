@@ -55,6 +55,15 @@ pub(super) async fn track_task_progress(
     result: &ToolResult,
     round: usize,
 ) {
+    // A wait or a scheduling suggestion is coordination, not successful
+    // execution of the active Task. Do not infer completion from either.
+    if result.success
+        && tool_call.function.name == "SubAgent"
+        && serde_json::from_str::<serde_json::Value>(&tool_call.function.arguments)
+            .is_ok_and(|args| args["intent"] == "wait")
+    {
+        return;
+    }
     // The provisional acknowledgement for a status-only update does not
     // count as work on the active step.
     if tool_call.function.name == "Task"

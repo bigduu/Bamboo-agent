@@ -1,5 +1,5 @@
 //! Hold one Child at its provider and prove that the Parent can use both
-//! sibling results before that Child returns.
+//! sibling results and reuse an idle Child before the last lane returns.
 use super::*;
 
 async fn next_turn(
@@ -9,6 +9,22 @@ async fn next_turn(
         .await
         .expect("Parent or Child model turn")
         .unwrap()
+}
+
+async fn parent_and_child_turns(
+    requests: &mut mpsc::UnboundedReceiver<native_work::ModelRequest>,
+    call_id: &str,
+) -> (native_work::ModelRequest, native_work::ModelRequest) {
+    let a = next_turn(requests).await;
+    let b = next_turn(requests).await;
+    if a.messages
+        .iter()
+        .any(|m| m.tool_call_id.as_deref() == Some(call_id))
+    {
+        (a, b)
+    } else {
+        (b, a)
+    }
 }
 
 async fn wait_for_suspension(state: &AppState, id: &str) {
@@ -41,13 +57,13 @@ async fn parent_uses_two_child_results_while_third_is_still_running() {
     let provider = Arc::new(LocalProvider {
         requests: send,
         calls: AtomicUsize::new(0),
-        max_requests: 15,
+        max_requests: 24,
     });
     let state = web::Data::new(
         Box::pin(native_work::host_with_limits(
             &path,
             provider.clone(),
-            14,
+            20,
             3,
         ))
         .await,
@@ -83,17 +99,7 @@ async fn parent_uses_two_child_results_while_third_is_still_running() {
             "SubAgent",
             json!({"message":format!("Review lane {lane}.")}),
         );
-        let a = next_turn(&mut requests).await;
-        let b = next_turn(&mut requests).await;
-        let (receipt, child) = if a
-            .messages
-            .iter()
-            .any(|m| m.tool_call_id.as_deref() == Some(&launch))
-        {
-            (a, b)
-        } else {
-            (b, a)
-        };
+        let (receipt, child) = parent_and_child_turns(&mut requests, &launch).await;
         let response = model_tool_result(&receipt, &launch);
         let id = response["actor_id"].as_str().unwrap().to_owned();
         children.push((id, child));
@@ -133,7 +139,12 @@ async fn parent_uses_two_child_results_while_third_is_still_running() {
         resumed,
         "apply-first",
         "Task",
-        json!({"tasks":[{"id":"one","content":"Check the first result","status":"completed"}]}),
+        json!({"tasks":[
+            {"id":"one","content":"Check the first result","status":"completed"},
+            {"id":"slow","content":"Collect the third result","status":"in_progress"},
+            {"id":"apply","content":"Verify the first finding","status":"pending","depends_on":["one"]},
+            {"id":"combine","content":"Compare all results","status":"pending","depends_on":["slow"]}
+        ]}),
     );
     let second_turn = next_turn(&mut requests).await;
     let new_result = second_turn
@@ -154,8 +165,94 @@ async fn parent_uses_two_child_results_while_third_is_still_running() {
             .as_deref(),
         Some("running")
     );
+    let saved = state.storage.load_session(&root.id).await.unwrap().unwrap();
+    let armed = saved
+        .agent_runtime_state
+        .unwrap()
+        .waiting_for_children
+        .unwrap();
+    assert!(armed.child_session_ids.contains(&three));
     model_tool(
         second_turn,
+        "wait-broad",
+        "SubAgent",
+        json!({"intent":"wait"}),
+    );
+    let offered = next_turn(&mut requests).await;
+    let work = model_tool_result(&offered, "wait-broad");
+    assert_eq!(work["status"], "work_available", "{work}");
+    assert_eq!(work["ready_task_ids"], json!(["apply"]));
+    assert_eq!(work["blocked_task_ids"], json!(["combine"]));
+    assert_eq!(work["active_count"], 1);
+    assert_eq!(work["waiting_on"], 0);
+    assert!(work.get("runtime_control").is_none());
+    let targets = work["reusable_targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 2, "{work}");
+    assert!(targets.contains(&json!(two)));
+    let target = targets.iter().find(|id| *id == &one).unwrap();
+    let saved = state.storage.load_session(&root.id).await.unwrap().unwrap();
+    assert_eq!(
+        saved
+            .agent_runtime_state
+            .unwrap()
+            .waiting_for_children
+            .as_ref(),
+        Some(&armed)
+    );
+
+    // The Parent selects the assignment. The Host must actually deliver it to
+    // the same Child with its history and no fourth child or extra capacity.
+    model_tool(
+        offered,
+        "reuse-one",
+        "SubAgent",
+        json!({
+            "target":target, "message":"Verify the first finding against its source (verify-937)."
+        }),
+    );
+    let (receipt, followup) = parent_and_child_turns(&mut requests, "reuse-one").await;
+    let delivery = model_tool_result(&receipt, "reuse-one");
+    assert_eq!(delivery["actor_id"], one);
+    assert!(delivery["delivery_message_id"].is_string(), "{delivery}");
+    for token in ["first-ready-732", "verify-937"] {
+        assert!(followup.messages.iter().any(|m| m.content.contains(token)));
+    }
+    assert_eq!(
+        state
+            .storage
+            .list_child_run_statuses(&root.id)
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        state
+            .storage
+            .load_session(&three)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_run_status()
+            .as_deref(),
+        Some("running")
+    );
+
+    // No new result. The second completed Child is still available, but the
+    // same Task cannot cause another turn until a fresh outcome arrives.
+    model_tool(receipt, "wait-again", "SubAgent", json!({"intent":"wait"}));
+    wait_for_suspension(&state, &root.id).await;
+    followup
+        .reply
+        .send(LLMChunk::Token("verified-ready-486".into()))
+        .unwrap();
+    let verified = next_turn(&mut requests).await;
+    assert!(verified
+        .messages
+        .iter()
+        .any(|m| m.content.contains("verified-ready-486")));
+    model_tool(
+        verified,
         "wait-last",
         "SubAgent",
         json!({"intent":"wait","target":three}),
@@ -165,7 +262,12 @@ async fn parent_uses_two_child_results_while_third_is_still_running() {
         .send(LLMChunk::Token("third-ready-165".into()))
         .unwrap();
     let done = next_turn(&mut requests).await;
-    for token in ["first-ready-732", "second-ready-384", "third-ready-165"] {
+    for token in [
+        "first-ready-732",
+        "second-ready-384",
+        "verified-ready-486",
+        "third-ready-165",
+    ] {
         assert_eq!(
             done.messages
                 .iter()
