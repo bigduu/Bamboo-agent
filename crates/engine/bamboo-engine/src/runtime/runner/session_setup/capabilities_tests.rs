@@ -196,8 +196,14 @@ fn ticket_navigation_requires_both_supervisor_inspection_routes() {
         schema("session_history", &["inspect"]),
         schema("work_project_manager", &["projects", "inspect", "send"]),
         schema("work_inspect", &[]),
+        schema("SubAgent", &["chat", "wait", "inspect"]),
     ];
-    for schemas in [&tools[..2], &tools[..], &tools[1..]] {
+    for (schemas, can_navigate) in [
+        (&tools[..2], false),
+        (&tools[..3], true),
+        (&tools[..], true),
+        (&tools[1..], false),
+    ] {
         let view = guidance(
             &session,
             &config(2),
@@ -211,7 +217,7 @@ fn ticket_navigation_requires_both_supervisor_inspection_routes() {
                 .unwrap()
                 .content
                 .contains("ticket_link.ticket_id"),
-            schemas.len() == 3
+            can_navigate
         );
     }
 }

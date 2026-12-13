@@ -363,7 +363,7 @@ pub(crate) fn guidance(
         )
         && matches!(routes.route("work_inspect", None), Callable | Discoverable)
     {
-        content.push_str(" For tracked_work in session_history inspect, use work_inspect with ticket_link.ticket_id if present. Otherwise report the unverified binding. Skip direct follow-up.");
+        content.push_str(" For tracked_work, use work_inspect with ticket_link.ticket_id or report a missing link. Skip direct follow-up.");
     }
     if supervisor
         && ["projects", "inspect", "send"].into_iter().all(|action| {
@@ -373,7 +373,7 @@ pub(crate) fn guidance(
             )
         })
     {
-        content.push_str(" Use work_project_manager to inspect boards and send plans or requests to the Project Manager. Coordinate Tickets and Sessions directly for standalone assignments or on explicit request.");
+        content.push_str(" Use work_project_manager for boards and Manager requests. Coordinate directly for standalone or user-assigned execution.");
     }
     if !supervisor {
         if facts
