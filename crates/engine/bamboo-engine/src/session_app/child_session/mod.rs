@@ -421,6 +421,11 @@ pub trait ChildSessionPort: Send + Sync {
     ) -> Result<Session, ChildSessionError> {
         self.load_child_for_parent(caller_id, child_id).await
     }
+    /// Prove the Child has no outstanding inbox work or activation owner.
+    /// This is a snapshot only. Sending a follow-up still requires Host admission.
+    async fn is_child_idle_for_followup(&self, _child_id: &str) -> bool {
+        false
+    }
     /// Inspect the current physical stop observation for an authorized Child.
     async fn is_child_stop_unconfirmed(&self, _child: &Session) -> bool {
         false

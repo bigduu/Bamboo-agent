@@ -1,14 +1,40 @@
 //! Hold one Child at its provider and prove that the Parent can use both
-//! sibling results before that Child returns.
+//! sibling results and reuse an idle Child before the last lane returns.
 use super::*;
 
 async fn next_turn(
     requests: &mut mpsc::UnboundedReceiver<native_work::ModelRequest>,
 ) -> native_work::ModelRequest {
-    tokio::time::timeout(WAIT, requests.recv())
-        .await
-        .expect("Parent or Child model turn")
-        .unwrap()
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let request = requests.recv().await.unwrap();
+            // An in-progress Task starts a separate evaluator on the same
+            // provider. Leave the plan unchanged whichever request arrives first.
+            if matches!(request.tools.as_slice(), [tool] if tool.function.name == "update_task_item") {
+                let _ = request.reply.send(LLMChunk::Token("Still in progress.".into()));
+                continue;
+            }
+            return request;
+        }
+    })
+    .await
+    .expect("Parent or Child model turn")
+}
+
+async fn parent_and_child_turns(
+    requests: &mut mpsc::UnboundedReceiver<native_work::ModelRequest>,
+    call_id: &str,
+) -> (native_work::ModelRequest, native_work::ModelRequest) {
+    let a = next_turn(requests).await;
+    let b = next_turn(requests).await;
+    if a.messages
+        .iter()
+        .any(|m| m.tool_call_id.as_deref() == Some(call_id))
+    {
+        (a, b)
+    } else {
+        (b, a)
+    }
 }
 
 async fn wait_for_suspension(state: &AppState, id: &str) {
@@ -33,21 +59,44 @@ async fn wait_for_suspension(state: &AppState, id: &str) {
     .expect("Parent suspended with its durable wait");
 }
 
+async fn wait_for_idle_child(state: &AppState, id: &str) {
+    tokio::time::timeout(WAIT, async {
+        while state
+            .session_activation_router
+            .has_activation_owner_or_reservation(id)
+            .await
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Child released its activation");
+}
+
 #[actix_web::test]
 async fn parent_uses_two_child_results_while_third_is_still_running() {
+    exercise_parent(false).await;
+}
+
+#[actix_web::test]
+async fn parent_uses_two_child_results_with_queued_input_and_two_waits_in_one_batch() {
+    exercise_parent(true).await;
+}
+
+async fn exercise_parent(queued_and_batched: bool) {
     let home = tempfile::tempdir().unwrap();
     let path = home.path().canonicalize().unwrap();
     let (send, mut requests) = mpsc::unbounded_channel();
     let provider = Arc::new(LocalProvider {
         requests: send,
         calls: AtomicUsize::new(0),
-        max_requests: 15,
+        max_requests: 24,
     });
     let state = web::Data::new(
         Box::pin(native_work::host_with_limits(
             &path,
             provider.clone(),
-            14,
+            20,
             3,
         ))
         .await,
@@ -83,17 +132,7 @@ async fn parent_uses_two_child_results_while_third_is_still_running() {
             "SubAgent",
             json!({"message":format!("Review lane {lane}.")}),
         );
-        let a = next_turn(&mut requests).await;
-        let b = next_turn(&mut requests).await;
-        let (receipt, child) = if a
-            .messages
-            .iter()
-            .any(|m| m.tool_call_id.as_deref() == Some(&launch))
-        {
-            (a, b)
-        } else {
-            (b, a)
-        };
+        let (receipt, child) = parent_and_child_turns(&mut requests, &launch).await;
         let response = model_tool_result(&receipt, &launch);
         let id = response["actor_id"].as_str().unwrap().to_owned();
         children.push((id, child));
@@ -133,7 +172,12 @@ async fn parent_uses_two_child_results_while_third_is_still_running() {
         resumed,
         "apply-first",
         "Task",
-        json!({"tasks":[{"id":"one","content":"Check the first result","status":"completed"}]}),
+        json!({"tasks":[
+            {"id":"one","content":"Check the first result","status":"completed"},
+            {"id":"slow","content":"Collect the third result","status":"in_progress"},
+            {"id":"apply","content":"Verify the first finding","status":"pending","depends_on":["one"]},
+            {"id":"combine","content":"Compare all results","status":"pending","depends_on":["slow"]}
+        ]}),
     );
     let second_turn = next_turn(&mut requests).await;
     let new_result = second_turn
@@ -154,18 +198,157 @@ async fn parent_uses_two_child_results_while_third_is_still_running() {
             .as_deref(),
         Some("running")
     );
+    let saved = state.storage.load_session(&root.id).await.unwrap().unwrap();
+    let plan = saved.task_list.unwrap();
+    assert_eq!(plan.session_id, root.id);
+    assert_eq!(plan.items.len(), 4);
+    let armed = saved
+        .agent_runtime_state
+        .unwrap()
+        .waiting_for_children
+        .unwrap();
+    assert!(armed.child_session_ids.contains(&three));
+    wait_for_idle_child(&state, &one).await;
+    wait_for_idle_child(&state, &two).await;
+    if queued_and_batched {
+        // Stage an assignment without activating it. The previous run still
+        // says completed, but its Child is already spoken for.
+        state
+            .session_inbox
+            .deliver(&bamboo_domain::SessionMessageEnvelope::user_input(
+                &two,
+                "A different assignment is waiting.",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(state.session_inbox.inspect(&two).await.unwrap().pending, 1);
+    }
     model_tool(
         second_turn,
-        "wait-last",
+        "wait-broad",
         "SubAgent",
-        json!({"intent":"wait","target":three}),
+        json!({"intent":"wait"}),
     );
+    let offered = next_turn(&mut requests).await;
+    let work = model_tool_result(&offered, "wait-broad");
+    assert_eq!(work["status"], "work_available", "{work}");
+    assert_eq!(work["ready_task_ids"], json!(["apply"]));
+    assert_eq!(work["blocked_task_ids"], json!(["combine"]));
+    assert_eq!(work["active_count"], 1);
+    assert_eq!(work["waiting_on"], 0);
+    assert!(work.get("runtime_control").is_none());
+    let targets = work["reusable_targets"].as_array().unwrap();
+    assert_eq!(
+        targets.len(),
+        if queued_and_batched { 1 } else { 2 },
+        "{work}"
+    );
+    assert_eq!(targets.contains(&json!(two)), !queued_and_batched);
+    let target = targets.iter().find(|id| *id == &one).unwrap();
+    let saved = state.storage.load_session(&root.id).await.unwrap().unwrap();
+    assert_eq!(
+        saved.task_list.unwrap().items[2].status,
+        bamboo_domain::TaskItemStatus::Pending
+    );
+    assert_eq!(
+        saved
+            .agent_runtime_state
+            .unwrap()
+            .waiting_for_children
+            .as_ref(),
+        Some(&armed)
+    );
+
+    // The Parent selects the assignment. The Host must actually deliver it to
+    // the same Child with its history and no fourth child or extra capacity.
+    model_tool(
+        offered,
+        "reuse-one",
+        "SubAgent",
+        json!({
+            "target":target, "message":"Verify the first finding against its source (verify-937)."
+        }),
+    );
+    let (receipt, followup) = parent_and_child_turns(&mut requests, "reuse-one").await;
+    let delivery = model_tool_result(&receipt, "reuse-one");
+    assert_eq!(delivery["actor_id"], one);
+    assert!(delivery["delivery_message_id"].is_string(), "{delivery}");
+    for token in ["first-ready-732", "verify-937"] {
+        assert!(followup.messages.iter().any(|m| m.content.contains(token)));
+    }
+    assert_eq!(
+        state
+            .storage
+            .list_child_run_statuses(&root.id)
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        state
+            .storage
+            .load_session(&three)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_run_status()
+            .as_deref(),
+        Some("running")
+    );
+
+    // No new result. The second completed Child is still available, but the
+    // same Task cannot cause another turn until a fresh outcome arrives.
+    model_tool(receipt, "wait-again", "SubAgent", json!({"intent":"wait"}));
+    wait_for_suspension(&state, &root.id).await;
+    followup
+        .reply
+        .send(LLMChunk::Token("verified-ready-486".into()))
+        .unwrap();
+    let verified = next_turn(&mut requests).await;
+    assert!(verified
+        .messages
+        .iter()
+        .any(|m| m.content.contains("verified-ready-486")));
+    if queued_and_batched {
+        wait_for_idle_child(&state, &one).await;
+        let calls = ["offer-new", "wait-last"].map(|id| ToolCall {
+            id: id.to_owned(),
+            tool_type: "function".into(),
+            function: FunctionCall {
+                name: "SubAgent".into(),
+                arguments: json!({"intent":"wait"}).to_string(),
+            },
+        });
+        verified
+            .reply
+            .send(LLMChunk::ToolCalls(calls.into()))
+            .unwrap();
+    } else {
+        model_tool(
+            verified,
+            "wait-last",
+            "SubAgent",
+            json!({"intent":"wait","target":three}),
+        );
+    }
     wait_for_suspension(&state, &root.id).await;
     last.reply
         .send(LLMChunk::Token("third-ready-165".into()))
         .unwrap();
     let done = next_turn(&mut requests).await;
-    for token in ["first-ready-732", "second-ready-384", "third-ready-165"] {
+    if queued_and_batched {
+        let fresh = model_tool_result(&done, "offer-new");
+        assert_eq!(fresh["status"], "work_available", "{fresh}");
+        assert_eq!(fresh["reusable_targets"], json!([one]));
+        assert_eq!(model_tool_result(&done, "wait-last")["status"], "waiting");
+    }
+    for token in [
+        "first-ready-732",
+        "second-ready-384",
+        "verified-ready-486",
+        "third-ready-165",
+    ] {
         assert_eq!(
             done.messages
                 .iter()

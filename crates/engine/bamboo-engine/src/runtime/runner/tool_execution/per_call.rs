@@ -1650,9 +1650,22 @@ async fn apply_completed_tool_execution_outcome(
             ctx.state.explicit_exec_waits.push(handle.to_owned());
         }
     }
-    // Read the shell envelope before post-hook feedback appends prose. Only
-    // the admitted exact identity selects command-specific task accounting.
-    let task_progress_result = task_progress_result_for_outcome(&outcome);
+    // A successful broad wait consumes the scheduling decision for the
+    // preceding outcomes. Bind it to the actual dispatch, even if its display
+    // is truncated, extended by a hook, or invoked through an alias.
+    let subagent_wait = outcome.portable_tool.as_ref().filter(|tool| {
+        tool.execution_name() == "SubAgent"
+            && tool.input()["intent"] == "wait"
+            && outcome.result.as_ref().is_ok_and(|result| result.success)
+    });
+    let considered_work =
+        subagent_wait.is_some_and(|tool| tool.input()["target"].as_str().is_none_or(str::is_empty));
+    let task_progress_result = if subagent_wait.is_some() {
+        // Neither waiting nor reporting ready work advances the active Task.
+        execution_paths::TaskProgressResult::Skip
+    } else {
+        task_progress_result_for_outcome(&outcome)
+    };
     if loop_result_checkpointed {
         let result = outcome.result.as_ref().expect("checkpointed owner result");
         let feedback = crate::runtime::loop_control::output_limits::feedback_context(
@@ -1838,6 +1851,13 @@ async fn apply_completed_tool_execution_outcome(
             });
             let metadata = msg.metadata.get_or_insert_with(|| serde_json::json!({}));
             if let Some(object) = metadata.as_object_mut() {
+                if considered_work {
+                    object.insert(
+                        crate::session_app::child_completion_coordinator::PARENT_WORK_CONSIDERED
+                            .into(),
+                        serde_json::Value::Bool(true),
+                    );
+                }
                 object.extend(
                     metadata_value
                         .as_object()
@@ -1915,12 +1935,17 @@ mod task_progress_tests {
         needs_human: bool,
         round: usize,
     ) -> TaskLoopContext {
+        let input = if status == "work_available" {
+            serde_json::json!({"intent":"wait"})
+        } else {
+            serde_json::json!({})
+        };
         let call = ToolCall {
             id: format!("shell-progress-{round}"),
             tool_type: "function".into(),
             function: FunctionCall {
                 name: requested_name.into(),
-                arguments: "{}".into(),
+                arguments: input.to_string(),
             },
         };
         let result = ToolResult::text(
@@ -1932,7 +1957,7 @@ mod task_progress_tests {
             output_cap: None,
             portable_tool: Some(PortableToolExecution {
                 name: execution_name.into(),
-                input: serde_json::json!({}),
+                input,
                 test_shell_receipt: None,
             }),
             permission_replay_origin: None,
@@ -1991,7 +2016,44 @@ mod task_progress_tests {
             "public transport success must be unchanged"
         );
         assert_eq!(completed.result, expected_result);
+        if status == "work_available" {
+            let recorded = session.messages.last().unwrap().metadata.as_ref().unwrap();
+            assert_eq!(
+                recorded[crate::session_app::child_completion_coordinator::PARENT_WORK_CONSIDERED]
+                    == true,
+                execution_name == "SubAgent"
+            );
+        }
         context.unwrap()
+    }
+
+    #[tokio::test]
+    async fn parent_work_wait_accounting_uses_the_admitted_subagent() {
+        for reference in ["SubAgent", "default::SubAgent", "sub_session_manager"] {
+            let task = apply_result(
+                active_task(&[true; 3]),
+                reference,
+                "SubAgent",
+                "work_available",
+                None,
+                false,
+                4,
+            )
+            .await;
+            assert_eq!(task.items[0].status, TaskItemStatus::InProgress);
+            assert_eq!(task.items[0].tool_calls.len(), 3);
+        }
+        let task = apply_result(
+            active_task(&[]),
+            "sub_session_manager",
+            "sub_session_manager",
+            "work_available",
+            None,
+            false,
+            1,
+        )
+        .await;
+        assert_eq!(task.items[0].tool_calls.len(), 1);
     }
 
     #[tokio::test]

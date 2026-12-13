@@ -119,6 +119,7 @@ async fn host_run(
         activation_run_id: Some(run_id.clone()),
         execution_epoch: epoch,
         forwarded_idle_drafts: false,
+        forwarded_parent_work: false,
         session_peer_discovery: false,
         session_peer_send: false,
         initial_session_messages: envelope

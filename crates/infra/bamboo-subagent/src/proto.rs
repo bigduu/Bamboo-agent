@@ -69,6 +69,10 @@ pub struct RunSpec {
     /// this Worker. An older Host omits the capability during rolling upgrades.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub forwarded_idle_drafts: bool,
+    /// A new Host can validate a Worker's selection of recent Child outcomes
+    /// for an advisory broad wait. Older Hosts keep the normal wait protocol.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forwarded_parent_work: bool,
     /// This remote Run can query its canonical same-tree peer listing.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub session_peer_discovery: bool,
@@ -1340,6 +1344,21 @@ mod tests {
     }
 
     #[test]
+    fn parent_work_capability_is_independent_of_legacy_draft_support() {
+        let mut old =
+            serde_json::json!({"assignment":"work", "forwarded_idle_drafts":true, "secrets":{}});
+        let parsed: RunSpec = serde_json::from_value(old.clone()).unwrap();
+        assert!(!parsed.forwarded_parent_work);
+        assert!(serde_json::to_value(parsed)
+            .unwrap()
+            .get("forwarded_parent_work")
+            .is_none());
+        old["forwarded_parent_work"] = serde_json::json!(true);
+        let current: RunSpec = serde_json::from_value(old).unwrap();
+        assert!(current.forwarded_parent_work);
+    }
+
+    #[test]
     fn parent_frames_round_trip() {
         for f in [
             ParentFrame::Run(RunSpec {
@@ -1352,6 +1371,7 @@ mod tests {
                 activation_run_id: None,
                 execution_epoch: 0,
                 forwarded_idle_drafts: false,
+                forwarded_parent_work: false,
                 session_peer_discovery: false,
                 session_peer_send: false,
                 initial_session_messages: Vec::new(),
@@ -1469,6 +1489,7 @@ mod tests {
             activation_run_id: None,
             execution_epoch: 0,
             forwarded_idle_drafts: false,
+            forwarded_parent_work: false,
             session_peer_discovery: false,
             session_peer_send: false,
             initial_session_messages: Vec::new(),
@@ -1502,6 +1523,7 @@ mod tests {
             activation_run_id: None,
             execution_epoch: 0,
             forwarded_idle_drafts: false,
+            forwarded_parent_work: false,
             session_peer_discovery: false,
             session_peer_send: false,
             initial_session_messages: Vec::new(),
@@ -1537,6 +1559,7 @@ mod tests {
             activation_run_id: None,
             execution_epoch: 0,
             forwarded_idle_drafts: false,
+            forwarded_parent_work: false,
             session_peer_discovery: false,
             session_peer_send: false,
             initial_session_messages: Vec::new(),
@@ -1626,6 +1649,7 @@ mod tests {
             activation_run_id: None,
             execution_epoch: 0,
             forwarded_idle_drafts: false,
+            forwarded_parent_work: false,
             session_peer_discovery: false,
             session_peer_send: false,
             initial_session_messages: Vec::new(),
@@ -1662,6 +1686,7 @@ mod tests {
             activation_run_id: Some("activation-1".into()),
             execution_epoch: 4,
             forwarded_idle_drafts: false,
+            forwarded_parent_work: false,
             session_peer_discovery: false,
             session_peer_send: false,
             initial_session_messages: Vec::new(),

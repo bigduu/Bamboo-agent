@@ -2562,6 +2562,12 @@ impl SessionActivationRouter {
 
 #[async_trait]
 impl SessionActivationPort for SessionActivationRouter {
+    async fn is_idle_for_followup(&self, target_session_id: &str) -> bool {
+        !self
+            .has_activation_owner_or_reservation(target_session_id)
+            .await
+    }
+
     fn scoped_transport_runtime_instance(&self) -> Option<Arc<()>> {
         Some(self.runtime_instance.clone())
     }
