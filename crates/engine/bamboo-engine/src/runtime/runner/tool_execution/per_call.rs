@@ -1935,7 +1935,8 @@ mod task_progress_tests {
         needs_human: bool,
         round: usize,
     ) -> TaskLoopContext {
-        let input = if status == "work_available" {
+        let advisory_wait = matches!(status, "work_available" | "results_available");
+        let input = if advisory_wait {
             serde_json::json!({"intent":"wait"})
         } else {
             serde_json::json!({})
@@ -2016,7 +2017,7 @@ mod task_progress_tests {
             "public transport success must be unchanged"
         );
         assert_eq!(completed.result, expected_result);
-        if status == "work_available" {
+        if advisory_wait {
             let recorded = session.messages.last().unwrap().metadata.as_ref().unwrap();
             assert_eq!(
                 recorded[crate::session_app::child_completion_coordinator::PARENT_WORK_CONSIDERED]
@@ -2029,12 +2030,17 @@ mod task_progress_tests {
 
     #[tokio::test]
     async fn parent_work_wait_accounting_uses_the_admitted_subagent() {
-        for reference in ["SubAgent", "default::SubAgent", "sub_session_manager"] {
+        for (reference, status) in [
+            ("SubAgent", "work_available"),
+            ("default::SubAgent", "work_available"),
+            ("sub_session_manager", "work_available"),
+            ("SubAgent", "results_available"),
+        ] {
             let task = apply_result(
                 active_task(&[true; 3]),
                 reference,
                 "SubAgent",
-                "work_available",
+                status,
                 None,
                 false,
                 4,
