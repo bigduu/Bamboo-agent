@@ -7239,33 +7239,52 @@ fn remote_peer_send_allowed(
 }
 
 /// A reactivated Worker can be seeded with old admitted outcomes but without
-/// its previous tool receipts. Keep scheduling within the current activation's
-/// canonical inbox sequence, including initial inputs confirmed by this run.
-struct ForwardedWaitWindow(u64);
+/// its previous tool receipts. Use the last checkpointed ID at activation or
+/// successful wait, because a deferred message may have a smaller generation.
+struct ForwardedWaitWindow(Option<bamboo_domain::SessionMessageId>);
 
 impl ForwardedWaitWindow {
     fn begin(session: &Session) -> Self {
         Self(
             session
                 .session_inbox_admission()
-                .map_or(0, |state| state.last_admitted_sequence),
+                .and_then(|state| state.latest_admitted_id())
+                .cloned(),
         )
     }
 
-    fn take_new(&mut self, session: &Session, ids: &mut Vec<bamboo_domain::SessionMessageId>) {
-        let mut newest = self.0;
-        ids.retain(|id| {
-            let Some(receipt) = session
-                .session_inbox_admission()
-                .and_then(|state| state.receipt_for(id.as_str()))
-            else {
-                return false;
-            };
-            newest = newest.max(receipt.generation);
-            receipt.generation > self.0
+    fn retain_new(&self, session: &Session, ids: &mut Vec<bamboo_domain::SessionMessageId>) {
+        let Some(state) = session.session_inbox_admission() else {
+            ids.clear();
+            return;
+        };
+        ids.retain(|id| match &self.0 {
+            None => state.receipt_for(id.as_str()).is_some(),
+            Some(last) => {
+                last != id
+                    && state
+                        .admissions_since(last)
+                        .any(|entry| entry.sequence != 0 && &entry.id == id)
+            }
         });
-        self.0 = newest;
     }
+}
+
+fn requests_nested_wait(args: &serde_json::Value) -> bool {
+    args["intent"] == "wait"
+        || args["action"] == "wait"
+        || (args["action"] == "create" && args["wait"] == true)
+}
+
+/// The last grandchild may finish and clear the durable wait before the
+/// Worker's terminal frame. Preserve the handoff only for actual suspensions.
+fn registered_nested_wait(requested: bool, result: &serde_json::Value) -> bool {
+    requested
+        && result["result"]["success"] == true
+        && result["result"]["result"]
+            .as_str()
+            .and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok())
+            .is_some_and(|value| value["status"] == "waiting")
 }
 
 async fn invoke_active_subagent(
@@ -7301,7 +7320,7 @@ async fn invoke_active_subagent(
             }) else {
                 return serde_json::json!({"error":"invalid forwarded wait selection"});
             };
-            window.take_new(caller, &mut ids);
+            window.retain_new(caller, &mut ids);
             Some(ids)
         } else {
             None
@@ -7337,6 +7356,7 @@ async fn invoke_active_subagent(
     } else {
         None
     };
+    let compact_wait = args == serde_json::json!({"intent":"wait"});
     let output_cap = caller
         .effective_token_budget()
         .map(|budget| budget.max_tool_output_tokens);
@@ -7355,6 +7375,9 @@ async fn invoke_active_subagent(
             if result.images.is_empty()
                 && serde_json::to_vec(&result).is_ok_and(|bytes| bytes.len() <= 16 * 1024) =>
         {
+            if result.success && compact_wait {
+                *window = ForwardedWaitWindow::begin(caller);
+            }
             serde_json::json!({"result":result})
         }
         Err(ToolError::InvalidArguments(message))
@@ -8758,10 +8781,7 @@ async fn drive(context: ActorDriveContext<'_>) -> crate::runtime::runner::Result
                             && args.is_object()
                             && serde_json::to_vec(&args)
                                 .is_ok_and(|bytes| bytes.len() <= 64 * 1024);
-                        let registers_wait = matches!(args.get("action").and_then(|value| value.as_str()),
-                            Some("wait"))
-                            || (args.get("action").and_then(|value| value.as_str()) == Some("create")
-                                && args.get("wait").and_then(|value| value.as_bool()) == Some(true));
+                        let registers_wait = requests_nested_wait(&args);
                         let checkpoint_payload = args.get(PARENT_QUESTION_CHECKPOINT_ACTION).cloned();
                         let ticket_bootstrap_pending = valid_shape
                             && logical_session.metadata.contains_key(crate::ticket_worker_plan::TICKET_LOCAL_PLAN_KEY)
@@ -8901,15 +8921,7 @@ async fn drive(context: ActorDriveContext<'_>) -> crate::runtime::runner::Result
                         } else {
                             serde_json::json!({"error":"canonical SubAgent request rejected"})
                         };
-                        if registers_wait
-                            && result["result"]["success"] == true
-                            && result["result"]["result"]
-                                .as_str()
-                                .and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok())
-                                .is_some_and(|value| value["status"] == "waiting")
-                        {
-                            nested_wait_registered_this_run = true;
-                        }
+                        nested_wait_registered_this_run |= registered_nested_wait(registers_wait, &result);
                         if cancel_token.is_cancelled() {
                             if assistant_message_id.is_some() {
                                 continue;
@@ -9653,7 +9665,10 @@ mod tests {
                 assert!(ctx.executing_caller_for(id).is_none());
                 let offered = bamboo_agent_core::tools::context::claim_parent_work_offer(id);
                 return Ok(bamboo_agent_core::tools::ToolOutcome::Completed(
-                    bamboo_agent_core::tools::ToolResult::text(true, offered.to_string()),
+                    bamboo_agent_core::tools::ToolResult::text(
+                        ctx.tool_call_id.as_ref() != "fail-wait",
+                        offered.to_string(),
+                    ),
                 ));
             }
             let checkpoint = ctx.session_id().and_then(|id| {
@@ -9704,6 +9719,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn compact_wait_preserves_a_registered_handoff_after_the_last_grandchild_finishes() {
+        let reply = |status: &str| {
+            serde_json::json!({"result":{"success": true, "result":
+            serde_json::json!({"status": status}).to_string()}})
+        };
+        for args in [
+            serde_json::json!({"intent":"wait"}),
+            serde_json::json!({"intent":"wait","target":"slow"}),
+            serde_json::json!({"intent":"wait","parent_work_outcomes":["event"]}),
+            serde_json::json!({"action":"wait"}),
+            serde_json::json!({"action":"create","wait":true}),
+        ] {
+            let requested = requests_nested_wait(&args);
+            assert!(registered_nested_wait(requested, &reply("waiting")));
+            assert!(!registered_nested_wait(requested, &reply("work_available")));
+            assert!(!registered_nested_wait(requested, &reply("completed")));
+            assert!(!registered_nested_wait(
+                requested,
+                &serde_json::json!({"error":"timeout"})
+            ));
+        }
+        assert!(!registered_nested_wait(
+            requests_nested_wait(&serde_json::json!({"action":"create"})),
+            &reply("waiting")
+        ));
+    }
+
     #[tokio::test]
     async fn parent_work_forwarding_scopes_only_a_checkpointed_untargeted_wait() {
         let mut caller = Session::new_child("nested", "parent", "model", "Child");
@@ -9723,7 +9766,8 @@ mod tests {
             .await;
             assert_eq!(reply["result"]["result"], "false");
         }
-        for (seq, event) in [(1, "event-1"), (2, "event-2")] {
+        // A deferred result can arrive after a higher enqueue generation.
+        for (seq, event) in [(11, "event-1"), (10, "event-2")] {
             // The second activation receives only the canonical snapshot. A
             // fresh assistant or missing Worker tool history cannot re-offer it.
             window = ForwardedWaitWindow::begin(&caller);
@@ -9740,17 +9784,19 @@ mod tests {
             caller
                 .session_inbox_admission_mut()
                 .record(bamboo_domain::SessionMessageId::parse(event).unwrap(), seq);
-            for expected in ["true", "false"] {
+            // A failed wait leaves this evidence eligible for a retry.
+            for (call, expected) in [("fail-wait", "true"), ("wait", "true"), ("wait", "false")] {
                 let next_id = bamboo_domain::SessionMessageId::new();
                 let reply = invoke_active_subagent(
                     &SubAgentCapProbe,
                     &caller,
                     request(event),
-                    "wait",
+                    call,
                     Some(&next_id),
                     &mut window,
                 )
                 .await;
+                assert_eq!(reply["result"]["success"], call != "fail-wait");
                 assert_eq!(reply["result"]["result"], expected);
             }
         }

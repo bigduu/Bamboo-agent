@@ -1204,6 +1204,12 @@ impl SessionInboxAdmissionState {
             })
     }
 
+    /// The last checkpointed ID follows admission order, including when an
+    /// older deferred input is accepted after a newer one.
+    pub fn latest_admitted_id(&self) -> Option<&SessionMessageId> {
+        self.admitted.back().map(|entry| &entry.id)
+    }
+
     /// Checkpoint order can differ from enqueue order when a caller selects
     /// a receipt. Start at the earliest retained entry if the input aged out.
     pub fn admissions_since(
