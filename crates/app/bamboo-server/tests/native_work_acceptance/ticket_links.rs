@@ -94,6 +94,29 @@ pub(super) async fn running(
         .await
         .unwrap()
         .unwrap();
+    // Authorize the exact tool action in this fixture so that the call
+    // reaches the Ticket admission check instead of pausing for permission.
+    use bamboo_tools::permission::{PermissionMatcher, PermissionMatcherKind, PermissionType};
+    state
+        .permission_checker
+        .permission_config()
+        .unwrap()
+        .grant_typed_scoped_session_permission(
+            &caller.id,
+            PermissionType::ExecuteCommand,
+            PermissionMatcher {
+                id: "ticket-followup-target".into(),
+                kind: PermissionMatcherKind::ExactResource,
+                value: format!("session_control followup {}", session.id),
+            },
+        )
+        .unwrap();
+    let generation = state
+        .session_inbox
+        .inspect(&session.id)
+        .await
+        .unwrap()
+        .generation;
     let denied = invoke_project_tool(
         state,
         &caller,
@@ -105,10 +128,21 @@ pub(super) async fn running(
         }),
     )
     .await;
-    let Err(error) = denied else {
-        panic!("Supervisor bypassed the Ticket")
+    let detail = match denied {
+        Err(error) => error.to_string(),
+        Ok(ToolOutcome::Completed(result)) if !result.success => result.result,
+        other => panic!("expected a Ticket denial, received {other:?}"),
     };
-    assert!(error.to_string().contains("tracked_work"), "{error}");
+    assert!(detail.contains("tracked_work"), "{detail}");
+    assert_eq!(
+        state
+            .session_inbox
+            .inspect(&session.id)
+            .await
+            .unwrap()
+            .generation,
+        generation
+    );
     worker_followups::grant_batch(state, manager);
     let denied = project_tool(state, manager, MANAGER, json!({
         "action":"followup_sessions",
