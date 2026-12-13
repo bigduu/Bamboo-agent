@@ -2683,8 +2683,15 @@ mod tests {
                 "reasoning_effort",
                 "message",
                 "reply_to",
+                "until",
+                "write_paths",
             ])
         );
+        assert_eq!(
+            schema["properties"]["until"]["required"],
+            json!(["conditions", "deadline_ms"])
+        );
+        assert_eq!(schema["properties"]["write_paths"]["maxItems"], 16);
         for physical_or_runtime in ["workspace", "worker_bin", "endpoint", "action", "auto_run"] {
             assert!(schema["properties"].get(physical_or_runtime).is_none());
         }

@@ -819,6 +819,15 @@ async fn condition_wait_exposes_its_deadline_and_duplicate_boot_recovery_resumes
     .unwrap();
     assert_eq!(snapshot["wait"]["reason"], "conditions");
     assert_eq!(snapshot["wait"]["waited_on"], json!(["proof"]));
+    let saved = state.storage.load_session(&root.id).await.unwrap().unwrap();
+    let summary = bamboo_orchestration::status::bounded_wait(&saved, chrono::Utc::now()).unwrap();
+    assert_eq!(summary["wait"]["reason"], "conditions");
+    assert_eq!(
+        summary["wait"]["next_deadline"],
+        snapshot["wait"]["next_deadline"]
+    );
+    assert!(!summary.to_string().contains("proof"));
+    assert!(summary["wait"].get("until").is_none());
     assert!(snapshot["wait"]["next_deadline"].is_string());
     assert_eq!(snapshot["delivery_status"], "awaiting_evidence");
     let stop = tokio_util::sync::CancellationToken::new();

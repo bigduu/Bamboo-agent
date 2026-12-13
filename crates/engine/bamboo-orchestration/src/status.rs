@@ -140,6 +140,17 @@ pub fn wait_state(session: &Session, now: DateTime<Utc>) -> Option<Value> {
     )
 }
 
+/// A manager can follow wait timing without seeing targets, evidence, or a worker's checkout.
+pub fn bounded_wait(session: &Session, now: DateTime<Utc>) -> Option<Value> {
+    let state = wait_state(session, now)?;
+    Some(json!({"wait":{
+        "reason":state["reason"],
+        "started_at":state["started_at"],
+        "elapsed_seconds":state["elapsed_seconds"],
+        "next_deadline":state["next_deadline"]
+    }}))
+}
+
 pub fn snapshot(session: &Session, now: DateTime<Utc>) -> Value {
     checked_snapshot(session, now, Binding::Unavailable)
 }

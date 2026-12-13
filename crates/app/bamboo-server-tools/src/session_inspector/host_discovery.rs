@@ -170,12 +170,16 @@ impl HostSessionDiscovery {
             .load_host_scoped_target(token, caller, &request.session_id)
             .await
             .map_err(authority_unavailable)?;
-        Ok(progress_observation(
+        let mut result = progress_observation(
             &session,
             token.binding().revision,
             request.max_chars.unwrap_or(2_000),
-        )
-        .await)
+        );
+        if session.id == caller.session_id && session.created_at == caller.created_at {
+            result.orchestration =
+                Some(bamboo_engine::session_app::delivery::snapshot(&session).await);
+        }
+        Ok(result)
     }
 }
 
@@ -291,7 +295,11 @@ impl SessionDiscoveryPort for SessionDiscoveryRouter {
                     .load_current_user_peer_session(caller, &request.session_id)
                     .await
                     .map_err(authority_unavailable)?;
-                Ok(progress_observation(&session, 0, request.max_chars.unwrap_or(2_000)).await)
+                Ok(progress_observation(
+                    &session,
+                    0,
+                    request.max_chars.unwrap_or(2_000),
+                ))
             }
             None => {
                 require_legacy_supervisor(ctx)?;

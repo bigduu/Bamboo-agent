@@ -1407,6 +1407,24 @@ mod tests {
     }
 
     #[test]
+    fn condition_waits_and_write_declarations_require_distinct_routes() {
+        let wait =
+            json!({"deadline_ms":5000,"conditions":[{"kind":"task_completed","target":"proof"}]});
+        let paths = json!(["src/lib.rs"]);
+        assert!(normalize(json!({"intent":"wait","until":wait})).is_ok());
+        assert!(normalize(json!({"message":"Implement the task", "write_paths":paths})).is_ok());
+        for args in [
+            json!({"message":"Implement the task","until":wait}),
+            json!({"intent":"wait","target":"child","until":wait}),
+            json!({"intent":"wait","until":wait,"write_paths":paths}),
+            json!({"message":"Correction","target":"child","write_paths":paths}),
+            json!({"message":"Implement the task","write_paths":["../lib.rs"]}),
+        ] {
+            assert!(normalize(args.clone()).is_err(), "{args}");
+        }
+    }
+
+    #[test]
     fn provider_empty_optional_fields_do_not_become_parent_replies() {
         let message = "  Audit Bamboo worktrees.\nPreserve the full assignment.  ";
         let captured = normalize(json!({

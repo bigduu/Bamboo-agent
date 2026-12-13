@@ -493,7 +493,7 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #3963-3965 change the SubAgent and TicketService sources. Their test-utils
 // gates stay in place. Default Engine, Orchestration, Server, Tools and
 // native_work_acceptance own the new cases. Additive ownership is unchanged.
-const FEATURE_SOURCE_SHA256 = "cb34dd0d374d5b3f02433ed187a385530e66b078d1b09cb0a969fde072abc7c4";
+const FEATURE_SOURCE_SHA256 = "780b5d34832413c06d3017a73642b8ceb24fe66671ffb71789ce6d1afc2a6cbc";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
