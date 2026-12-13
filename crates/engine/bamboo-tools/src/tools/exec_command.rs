@@ -623,7 +623,10 @@ pub async fn condition_status(owner: &str, handle: &str) -> Option<(bool, Option
     let output = shell.polled.as_ref()?.output.lock().await;
     Some((
         output.completion.is_some(),
-        output.completion.and_then(|(_, code)| code),
+        output.completion.and_then(|(status, code)| match status {
+            "completed" if output.error.is_none() => code,
+            _ => None,
+        }),
     ))
 }
 

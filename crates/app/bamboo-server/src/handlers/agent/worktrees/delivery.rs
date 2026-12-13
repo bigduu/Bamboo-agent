@@ -57,7 +57,20 @@ fn verdict(plan: &ConditionWait, kind: Kind, node: &Value) -> Obs {
         Kind::PrMerged if node["state"] == "CLOSED" => Obs::Failed,
         Kind::PrMerged => Obs::Pending,
         Kind::ReviewPassed => match node["reviewDecision"].as_str() {
-            Some("APPROVED") => Obs::Satisfied,
+            // The repository decision can survive a later push. An old
+            // approval cannot be reused as evidence for the requested head.
+            Some("APPROVED")
+                if node["latestReviews"]["nodes"]
+                    .as_array()
+                    .is_some_and(|reviews| {
+                        reviews.iter().any(|review| {
+                            review["state"] == "APPROVED"
+                                && review["commit"]["oid"].as_str() == plan.head.as_deref()
+                        })
+                    }) =>
+            {
+                Obs::Satisfied
+            }
             Some("CHANGES_REQUESTED") => Obs::Failed,
             _ => Obs::Pending,
         },
@@ -127,7 +140,7 @@ pub(crate) async fn observe(
             query.push_str(&format!("i{i}:issue(number:{number}){{closed closedAt}} "));
         } else if !pr {
             query.push_str(&format!("pr:pullRequest(number:{number})"));
-            query.push_str("{state createdAt headRefOid baseRefName merged mergedAt mergeCommit{oid} reviewDecision commits(last:1){nodes{commit{oid statusCheckRollup{state}}}}} ");
+            query.push_str("{state createdAt headRefOid baseRefName merged mergedAt mergeCommit{oid} reviewDecision latestReviews(first:50){nodes{state commit{oid}}} commits(last:1){nodes{commit{oid statusCheckRollup{state}}}}} ");
             pr = true;
         }
     }
@@ -240,6 +253,12 @@ mod tests {
         assert_eq!(verdict(&plan, Kind::PrCreated, &node), Obs::Satisfied);
         assert_eq!(verdict(&plan, Kind::PrMerged, &node), Obs::Pending);
         assert_eq!(verdict(&plan, Kind::CiPassed, &node), Obs::Satisfied);
+        node["reviewDecision"] = json!("APPROVED");
+        node["latestReviews"] =
+            json!({"nodes":[{"state":"APPROVED","commit":{"oid":"b".repeat(40)}}]});
+        assert_eq!(verdict(&plan, Kind::ReviewPassed, &node), Obs::Pending);
+        node["latestReviews"]["nodes"][0]["commit"]["oid"] = json!(sha);
+        assert_eq!(verdict(&plan, Kind::ReviewPassed, &node), Obs::Satisfied);
         node["commits"]["nodes"][0]["commit"]["oid"] = json!("b".repeat(40));
         assert_eq!(verdict(&plan, Kind::CiPassed, &node), Obs::RevisionChanged);
         node["headRefOid"] = json!("b".repeat(40));

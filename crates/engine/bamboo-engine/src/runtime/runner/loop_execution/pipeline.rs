@@ -4803,7 +4803,10 @@ async fn run_pipeline_inner(
                     } else {
                         stream_output.content
                     };
-                    let message = Message::assistant(content, None);
+                    let mut message = Message::assistant(content, None);
+                    // Persist the stop reason on this exact answer. A later
+                    // run can clear the session-level reason before replay.
+                    message.metadata=Some(serde_json::json!({"round_limit_summary":true}));
                     let answer_id = message.id.clone();
                     publish_buffered_message(event_tx, &message).await;
                     session.add_message(message);

@@ -713,10 +713,24 @@ pub(crate) fn build_task_list_context_block(session: &Session) -> Option<Context
         ContextBlockPriority::High,
         ContextBlockStability::RoundDynamic,
         title,
-        format!(
-            "{trimmed}\nTask revision (expected_version): {}",
-            session.task_list_version_meta().as_deref().unwrap_or("0")
-        ),
+        // Only mutable steps need a replan version. Bumping the version of a
+        // terminal snapshot would append a synthetic user message after every
+        // identical Task result and obscure the Worker's actual tool receipt.
+        if session.task_list.as_ref().is_some_and(|list| {
+            list.items.iter().any(|item| {
+                matches!(
+                    item.status,
+                    bamboo_domain::TaskItemStatus::Pending | bamboo_domain::TaskItemStatus::Blocked
+                )
+            })
+        }) {
+            format!(
+                "{trimmed}\nTask revision (expected_version): {}",
+                session.task_list_version_meta().as_deref().unwrap_or("0")
+            )
+        } else {
+            trimmed.to_string()
+        },
     ))
 }
 
@@ -1197,6 +1211,20 @@ mod tests {
         assert_eq!(block.priority, ContextBlockPriority::High);
         assert!(block.content.contains("Current Task List"));
         assert!(block.content.contains("Implement prompt envelope"));
+        session.task_list.as_mut().unwrap().items[0].status = TaskItemStatus::Pending;
+        assert!(build_task_list_context_block(&session)
+            .unwrap()
+            .content
+            .contains("expected_version"));
+        session.task_list.as_mut().unwrap().items[0].status = TaskItemStatus::Completed;
+        let finished = build_task_list_context_block(&session).unwrap().content;
+        session
+            .metadata
+            .insert("task_list_version".into(), "99".into());
+        assert_eq!(
+            finished,
+            build_task_list_context_block(&session).unwrap().content
+        );
     }
 
     #[test]
