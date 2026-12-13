@@ -73,6 +73,7 @@ use crate::session_app::execute::consume_pending_clarification_resume;
 use crate::session_app::provider_model::{persist_model_ref, session_effective_model_ref};
 use crate::session_app::resume::{ResumeExecutionPort, ResumeSpawnRequest};
 use crate::session_app::types::{ResumeConfigSnapshot, ResumeOutcome};
+use crate::session_messaging::{ChildResultKind, ChildResultSample};
 
 const AGENT_RUNTIME_STATE_METADATA_KEY: &str = "agent.runtime.state";
 const RUNTIME_RESUME_MESSAGE_HIDDEN_KEY: &str = "hidden_from_ui";
@@ -889,6 +890,37 @@ fn typed_child_resume_message(
     }));
     message.never_compress = false;
     message
+}
+
+// Classify only the final presentation after every wrapper budget check.
+// The sample owns no message, report, assignment or delivery identifier.
+fn child_result_sample(
+    child: &Session,
+    result: Option<&serde_json::Value>,
+) -> Option<ChildResultSample> {
+    let result = result?;
+    if result["view"] != "typed_result"
+        || !super::child_session::result_projection::ordinary_completed_child(child)
+    {
+        return None;
+    }
+    let kind = if result["available"] != true {
+        ChildResultKind::Unavailable
+    } else if result["truncated"] == true {
+        ChildResultKind::Truncated
+    } else if result["format"] == "unstructured" {
+        ChildResultKind::Unstructured
+    } else {
+        ChildResultKind::Structured
+    };
+    let model = session_effective_model_ref(child);
+    Some(ChildResultSample::new(
+        model
+            .as_ref()
+            .map_or(child.model.as_str(), |m| m.model.as_str()),
+        child.subagent_type().as_deref().unwrap_or("unknown"),
+        kind,
+    ))
 }
 
 /// The result, metadata, provider wrapper and final correlation all count.
@@ -2495,7 +2527,8 @@ impl ChildCompletionCoordinator {
                                 "cannot verify existing sibling delivery; leaving wait armed");
                             return;
                         }
-                        sibling_envelopes.push((child_id.clone(), envelope));
+                        let sample = child_result_sample(&sibling, typed_result.as_ref());
+                        sibling_envelopes.push((child_id.clone(), envelope, sample));
                     }
                 }
             }
@@ -2554,7 +2587,10 @@ impl ChildCompletionCoordinator {
                         "cannot verify existing Child delivery; leaving wait armed");
                     return;
                 }
-                match messenger.admit(envelope).await {
+                let sample = loaded_child
+                    .as_ref()
+                    .and_then(|child| child_result_sample(child, typed_result.as_ref()));
+                match messenger.admit_child_outcome(envelope, sample).await {
                     Ok(admission) => {
                         if !should_resume && !guardian_control_changed {
                             let mut observed = expected_parent.clone();
@@ -2623,8 +2659,8 @@ impl ChildCompletionCoordinator {
             let mut child_admissions = child_admission.iter().cloned().collect::<Vec<_>>();
 
             if let Some(messenger) = messenger.as_ref() {
-                for (child_id, envelope) in sibling_envelopes {
-                    match messenger.admit(envelope).await {
+                for (child_id, envelope, sample) in sibling_envelopes {
+                    match messenger.admit_child_outcome(envelope, sample).await {
                         Ok(admission) => {
                             if let Err(error) = messenger
                                 .prepare_message_activation(
@@ -8058,6 +8094,7 @@ mod tests {
         for case in [
             "valid",
             "prose",
+            "truncated",
             "fenced",
             "malformed",
             "oversized",
@@ -8081,6 +8118,7 @@ mod tests {
                 for id in &ids {
                     let child = match case {
                         "valid" => typed_test_child(&parent, id, &typed_test_report().to_string()),
+                        "truncated" => typed_test_child(&parent, id, &"x".repeat(20000)),
                         "prose" => typed_test_child(&parent, id, &format!("Answer for {id}")),
                         _ => unusable_typed_test_child(&parent, id, case).0,
                     };
@@ -8104,6 +8142,25 @@ mod tests {
                 for completion in completions {
                     coordinator.on_child_completed(completion).await;
                 }
+                let messenger = coordinator.agent.session_messenger().unwrap();
+                let groups = messenger.metrics().child_result_availability();
+                if case == "error" {
+                    assert!(groups.is_empty());
+                } else {
+                    assert_eq!(groups.len(), 1, "{case}, cold={cold_watchdog}");
+                    let counts = groups[&("model".into(), "unknown".into())];
+                    assert_eq!(counts.total(), 2, "{case}, cold={cold_watchdog}");
+                    match case {
+                        "valid" => assert_eq!(counts.structured, 2),
+                        "prose" => assert_eq!(counts.unstructured, 2),
+                        "truncated" => assert_eq!(counts.truncated, 2),
+                        _ => assert_eq!(counts.unavailable, 2),
+                    }
+                    assert_eq!(
+                        counts.availability_rate(),
+                        Some(if counts.unavailable == 0 { 1.0 } else { 0.0 })
+                    );
+                }
                 let claims = inbox.claim(&parent.id, 8).await.unwrap();
                 assert_eq!(claims.len(), 2);
                 assert_eq!(reservations.load(Ordering::SeqCst), 1);
@@ -8114,6 +8171,7 @@ mod tests {
                         &claim.envelope.to_provider_message().unwrap()
                     ));
                     let actual = claim.envelope.to_provider_message().unwrap();
+                    let original_envelope = claim.envelope.clone();
                     assert!(!actual.content.contains("UNUSABLE_RAW"));
                     let SessionMessageBody::ChildOutcome(outcome) = claim.envelope.body else {
                         panic!("child outcome");
@@ -8133,7 +8191,24 @@ mod tests {
                             .unwrap(),
                     )
                     .unwrap();
-                    if case == "prose" {
+                    let child = store
+                        .load_session(&outcome.child_session_id)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let sample = child_result_sample(&child, Some(&projection));
+                    messenger
+                        .admit_child_outcome(original_envelope, sample)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        messenger.metrics().child_result_availability(),
+                        groups,
+                        "exact Inbox replay"
+                    );
+                    if case == "truncated" {
+                        assert_eq!(projection["truncated"], true);
+                    } else if case == "prose" {
                         assert_eq!(projection["available"], true);
                         assert_eq!(projection["format"], "unstructured");
                         assert_eq!(

@@ -9950,6 +9950,11 @@ async fn typed_child_result_identifies_the_exact_sealed_text_and_rejects_replace
         hex::encode(Sha256::digest(report.to_string().as_bytes()))
     );
     assert_ne!(updated["result_sha256"], observed["result_sha256"]);
+    let messenger = h.adapter.session_messenger.as_ref().unwrap();
+    assert!(
+        messenger.metrics().child_result_availability().is_empty(),
+        "repeated direct inspection must not count as a new delivery"
+    );
 }
 
 #[tokio::test]

@@ -4960,14 +4960,26 @@ impl SessionInboxPort for FileSessionInbox {
         &self,
         envelope: &SessionMessageEnvelope,
     ) -> Result<SessionInboxReceipt, SessionInboxError> {
+        self.deliver_with_freshness(envelope)
+            .await
+            .map(|(receipt, _)| receipt)
+    }
+
+    async fn deliver_with_freshness(
+        &self,
+        envelope: &SessionMessageEnvelope,
+    ) -> Result<(SessionInboxReceipt, bool), SessionInboxError> {
         let lifecycle = self.lock_lifecycle().await?;
-        self.deliver_with_lifecycle_held(
-            envelope,
-            InboxAuthority::Lifecycle { _guard: lifecycle },
-            None,
-            None,
-        )
-        .await
+        let state = self
+            .deliver_with_lifecycle_held_run(
+                envelope,
+                InboxAuthority::Lifecycle { _guard: lifecycle },
+                None,
+                None,
+                None,
+            )
+            .await?;
+        Ok((state.receipt.delivery, !state.replayed))
     }
 
     fn supports_runtime_target_lifetime(&self) -> bool {

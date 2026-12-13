@@ -37,7 +37,7 @@ pub(crate) fn child_result_identity(
         "optional_source_count":binding.payload.sources.iter().filter(|s|!s.required).count()})
 }
 
-fn ordinary_completed_child(child: &Session) -> bool {
+pub(crate) fn ordinary_completed_child(child: &Session) -> bool {
     child.last_run_status().as_deref() == Some("completed")
         && child.subagent_type().as_deref() != Some("guardian")
         && !super::planner_artifact::uses_artifact_contract(child)
