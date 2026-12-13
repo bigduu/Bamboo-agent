@@ -348,7 +348,7 @@ impl TicketApplication {
             "worker_match": assess(session, route, None, None),
             "intervention": bamboo_orchestration::supervision::intervention(session, Default::default(), chrono::Utc::now()),
             "ticket_link": ticket_link,
-            "orchestration":bamboo_orchestration::status::snapshot(session,chrono::Utc::now()),
+            "orchestration":bamboo_engine::session_app::delivery::snapshot(session).await,
             "followup_ref": reference.as_ref().ok(),
             "followup_blocker": reference.as_ref().err(),
             "running_run_id": running_run_id,

@@ -21,10 +21,7 @@ pub async fn orchestration(
     };
     Ok(HttpResponse::Ok()
         .insert_header(("Cache-Control", "no-store"))
-        .json(bamboo_orchestration::status::snapshot(
-            &session,
-            chrono::Utc::now(),
-        )))
+        .json(bamboo_engine::session_app::delivery::snapshot(&session).await))
 }
 
 /// Get task list for a session.

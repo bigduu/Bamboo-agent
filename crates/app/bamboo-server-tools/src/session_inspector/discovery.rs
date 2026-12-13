@@ -392,7 +392,8 @@ impl SessionDiscoveryPort for SupervisorSessionDiscovery {
             &session,
             caller.binding.scope_revision,
             request.max_chars.unwrap_or(2_000),
-        );
+        )
+        .await;
         if session.metadata.contains_key(TICKET_DISPATCH_KEY) {
             result.followup_blocker = Some("tracked_work".into());
             result.ticket_link =
@@ -429,7 +430,7 @@ impl SessionDiscoveryPort for SupervisorSessionDiscovery {
     }
 }
 
-pub(super) fn progress_observation(
+pub(super) async fn progress_observation(
     session: &Session,
     scope_revision: u64,
     max_chars: usize,
@@ -491,7 +492,7 @@ pub(super) fn progress_observation(
         status_is_live: false,
         input_specific: false,
         completion_verified: false,
-        orchestration: Some(bamboo_orchestration::status::snapshot(session, Utc::now())),
+        orchestration: Some(bamboo_engine::session_app::delivery::snapshot(session).await),
         ticket_link: None,
         worker_match: None,
         intervention: None,

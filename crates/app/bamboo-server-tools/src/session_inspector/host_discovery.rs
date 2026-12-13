@@ -174,7 +174,8 @@ impl HostSessionDiscovery {
             &session,
             token.binding().revision,
             request.max_chars.unwrap_or(2_000),
-        ))
+        )
+        .await)
     }
 }
 
@@ -290,11 +291,7 @@ impl SessionDiscoveryPort for SessionDiscoveryRouter {
                     .load_current_user_peer_session(caller, &request.session_id)
                     .await
                     .map_err(authority_unavailable)?;
-                Ok(progress_observation(
-                    &session,
-                    0,
-                    request.max_chars.unwrap_or(2_000),
-                ))
+                Ok(progress_observation(&session, 0, request.max_chars.unwrap_or(2_000)).await)
             }
             None => {
                 require_legacy_supervisor(ctx)?;

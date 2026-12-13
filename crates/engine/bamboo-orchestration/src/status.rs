@@ -5,7 +5,38 @@ use bamboo_domain::{ConditionKind, Observation, Session, TaskItemStatus, WaitRec
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
-pub fn delivery_open(session: &Session) -> bool {
+/// A receipt is evidence about a particular checkout. An unprobed or
+/// inaccessible Git workspace cannot establish that it is still current.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Binding {
+    Unavailable,
+    Changed,
+    Current,
+}
+
+pub fn repository_matches(raw: &str, expected: &str) -> bool {
+    let normalized = raw
+        .strip_prefix("git@github.com:")
+        .map(|suffix| format!("ssh://git@github.com/{suffix}"));
+    let Ok(parsed) = url::Url::parse(normalized.as_deref().unwrap_or(raw)) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https" | "ssh" | "git")
+        || !parsed
+            .host_str()
+            .is_some_and(|host| host.eq_ignore_ascii_case("github.com"))
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return false;
+    }
+    let path = parsed.path().trim_matches('/');
+    path.strip_suffix(".git")
+        .unwrap_or(path)
+        .eq_ignore_ascii_case(expected)
+}
+
+pub fn delivery_open(session: &Session, binding: Binding) -> bool {
     if session
         .agent_runtime_state
         .as_ref()
@@ -16,14 +47,18 @@ pub fn delivery_open(session: &Session) -> bool {
         return true;
     }
     session.metadata.get(DELIVERY).is_some_and(|data| {
-        serde_json::from_str::<WaitReceipt>(data).map_or(true, |r| !verified(session, &r))
+        serde_json::from_str::<WaitReceipt>(data).map_or(true, |r| !verified(session, &r, binding))
     })
 }
 
 /// A fallback (e.g. "the PR exists") must not silently erase a stronger
 /// unfulfilled commitment. A new head for the same PR can be rechecked.
-pub fn retains_requirements(session: &Session, next: &bamboo_domain::ConditionWait) -> bool {
-    if !next.delivery || !delivery_open(session) {
+pub fn retains_requirements(
+    session: &Session,
+    next: &bamboo_domain::ConditionWait,
+    binding: Binding,
+) -> bool {
+    if !next.delivery || !delivery_open(session, binding) {
         return true;
     }
     let Some(raw) = session.metadata.get(DELIVERY) else {
@@ -49,11 +84,12 @@ pub fn retains_requirements(session: &Session, next: &bamboo_domain::ConditionWa
         })
 }
 
-fn verified(session: &Session, receipt: &WaitReceipt) -> bool {
+fn verified(session: &Session, receipt: &WaitReceipt, binding: Binding) -> bool {
     let w = &receipt.request;
     receipt.satisfied
         && !receipt.timed_out
         && w.delivery
+        && (w.repository.is_none() || binding == Binding::Current)
         && validate(w).is_ok()
         && w.conditions.len() == receipt.observations.len()
         && w.conditions
@@ -105,14 +141,38 @@ pub fn wait_state(session: &Session, now: DateTime<Utc>) -> Option<Value> {
 }
 
 pub fn snapshot(session: &Session, now: DateTime<Utc>) -> Value {
+    checked_snapshot(session, now, Binding::Unavailable)
+}
+
+pub fn checked_snapshot(session: &Session, now: DateTime<Utc>, binding: Binding) -> Value {
     let read = |key| {
         session
             .metadata
             .get(key)
             .and_then(|raw| serde_json::from_str::<WaitReceipt>(raw).ok())
     };
-    let delivery = read(DELIVERY);
-    let open = delivery_open(session);
+    let mut delivery = read(DELIVERY);
+    let open = delivery_open(session, binding);
+    if let Some(receipt) = delivery
+        .as_mut()
+        .filter(|r| r.request.repository.is_some() && binding != Binding::Current)
+    {
+        receipt.satisfied = false;
+        for (c, v) in receipt
+            .request
+            .conditions
+            .iter()
+            .zip(&mut receipt.observations)
+        {
+            if c.kind.forge() && *v == Observation::Satisfied {
+                *v = if binding == Binding::Changed {
+                    Observation::RevisionChanged
+                } else {
+                    Observation::Unavailable
+                };
+            }
+        }
+    }
     let state = if open && session.last_run_status().as_deref() == Some("completed") {
         "completed_with_open_loops"
     } else if open {
@@ -210,11 +270,11 @@ mod tests {
         );
         let mut plan: bamboo_domain::ConditionWait =
             serde_json::from_value(receipt["request"].clone()).unwrap();
-        assert!(retains_requirements(&session, &plan));
+        assert!(retains_requirements(&session, &plan, Binding::Unavailable));
         plan.conditions[0].target = "other".into();
-        assert!(!retains_requirements(&session, &plan));
+        assert!(!retains_requirements(&session, &plan, Binding::Unavailable));
         plan.delivery = false;
-        assert!(retains_requirements(&session, &plan));
+        assert!(retains_requirements(&session, &plan, Binding::Unavailable));
         receipt["observations"] = json!(["satisfied"]);
         session
             .metadata

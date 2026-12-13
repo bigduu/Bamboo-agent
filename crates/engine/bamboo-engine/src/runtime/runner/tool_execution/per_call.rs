@@ -1657,8 +1657,9 @@ async fn apply_completed_tool_execution_outcome(
         {
             outcome.result=Ok(ToolResult::text(false,"Conditional wait needs one call, a durable Host and no conflicting wait. Finish other work first.".to_string()));
         } else {
+            let binding = crate::session_app::delivery::binding(ctx.session).await;
             if until.as_ref().is_some_and(|w| {
-                !bamboo_orchestration::status::retains_requirements(ctx.session, w)
+                !bamboo_orchestration::status::retains_requirements(ctx.session, w, binding)
             }) {
                 outcome.result=Ok(ToolResult::text(false,"Retain every open delivery requirement for the same repository, base and targets. For an unrelated wait omit delivery.".to_string()));
             } else {
