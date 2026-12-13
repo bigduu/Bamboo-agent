@@ -658,6 +658,8 @@ pub struct SubAgentTool {
     /// Per-run, read-only canonical Host path for a logical Worker Child.
     owned_tree_host: Option<(bamboo_subagent::executor::HostBridge, String, bool)>,
     forwarded_parent_work: bool,
+    /// Private, single-activation receipt. Never expose it to the model.
+    parent_work_recheck: Arc<std::sync::Mutex<Option<bamboo_domain::SessionMessageId>>>,
     /// Server-owned direct-parent resolver; absent in unbound tools.
     parent_request_replies: Option<Arc<dyn ParentRequestReplyPort>>,
 }
@@ -674,6 +676,7 @@ impl SubAgentTool {
             synchronous_launch_locks: Arc::new(DashMap::new()),
             owned_tree_host: None,
             forwarded_parent_work: false,
+            parent_work_recheck: Arc::default(),
             parent_request_replies: None,
         }
     }
@@ -693,6 +696,7 @@ impl SubAgentTool {
         forwarded_idle_drafts: bool,
     ) -> Self {
         self.owned_tree_host = Some((bridge, actor_id, forwarded_idle_drafts));
+        self.parent_work_recheck = Arc::default();
         self
     }
 
@@ -971,6 +975,16 @@ impl Tool for SubAgentTool {
                     let checkpoint =
                         facade::forwarded_wait_checkpoint(actor_id, &ctx.tool_call_id)?;
                     host_args = json!({"intent":"wait", "parent_work_outcomes":ids});
+                    if work["newly_ready"] == true {
+                        // An old Host never issued a receipt. Leave its wire
+                        // request unchanged and let its normal wait fence win.
+                        if let Some(receipt) = self.parent_work_recheck.lock().ok().and_then(|slot| slot.clone()) {
+                            host_args["parent_work_recheck"] = json!({
+                                "receipt": receipt,
+                                "readiness": bamboo_domain::SessionMessageId::stable("worker-ready", &work["ready_task_ids"])
+                            });
+                        }
+                    }
                     local_work = Some(work);
                     Some(checkpoint)
                 })
@@ -985,6 +999,11 @@ impl Tool for SubAgentTool {
                 )
                 .await
                 .map_err(ToolError::Execution)?;
+            if local_work.is_some() && result["success"] == true {
+                if let Ok(mut slot) = self.parent_work_recheck.lock() {
+                    *slot = serde_json::from_value(result["parent_work_recheck"].clone()).ok();
+                }
+            }
             let result: ToolResult = serde_json::from_value(result).map_err(|_| {
                 ToolError::Execution("canonical SubAgent returned an invalid result".into())
             })?;

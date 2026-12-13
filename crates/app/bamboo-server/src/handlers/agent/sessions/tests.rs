@@ -54,7 +54,23 @@ fn session_summary_from_entry_includes_last_run_fields() {
         placement: None,
     };
 
+    let mut root = entry.clone();
+    root.kind = SessionKind::Root;
+    root.parent_session_id = None;
+    root.root_session_id = root.id.clone();
+    for (origin, expected) in [
+        ("project_manager_created", Some("project_manager")),
+        ("supervisor_created", Some("supervisor")),
+        ("other", None),
+    ] {
+        root.session_origin = Some(origin.into());
+        assert_eq!(
+            SessionSummary::from_entry(root.clone(), false).worker_origin,
+            expected
+        );
+    }
     let summary = SessionSummary::from_entry(entry, false);
+    assert_eq!(summary.worker_origin, None);
 
     assert_eq!(summary.last_run_status.as_deref(), Some("completed"));
     assert!(summary.title_generated);

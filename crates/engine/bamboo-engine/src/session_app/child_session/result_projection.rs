@@ -38,8 +38,11 @@ pub(crate) fn child_result_identity(
 }
 
 pub(crate) fn ordinary_completed_child(child: &Session) -> bool {
-    child.last_run_status().as_deref() == Some("completed")
-        && child.subagent_type().as_deref() != Some("guardian")
+    child.last_run_status().as_deref() == Some("completed") && ordinary_result_contract(child)
+}
+
+pub(crate) fn ordinary_result_contract(child: &Session) -> bool {
+    child.subagent_type().as_deref() != Some("guardian")
         && !super::planner_artifact::uses_artifact_contract(child)
         && !super::named_profile::is_ticket_creator(child)
 }

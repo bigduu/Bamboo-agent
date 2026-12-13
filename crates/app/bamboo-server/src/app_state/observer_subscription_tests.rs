@@ -1692,8 +1692,14 @@ pub(in crate::app_state) async fn exercise_managed_wait_outcomes() {
         Some(second_run.as_str())
     );
     let result = {
-        let waiter =
-            invoke_managed_control(&f.state, &f.reference, "managed-wait-live", request(0, 0));
+        // The third selection has no exact live owner. It must not suppress a
+        // verified event from B or redirect the remaining watch of A.
+        let mut group = request(0, 0);
+        let mut stale = group["outcome_targets"][0].clone();
+        stale["target_ref"]["session_id"] = json!("unavailable-third-root");
+        stale["target_ref"]["root_session_id"] = json!("unavailable-third-root");
+        group["outcome_targets"].as_array_mut().unwrap().push(stale);
+        let waiter = invoke_managed_control(&f.state, &f.reference, "managed-wait-live", group);
         tokio::pin!(waiter);
         assert!(
             tokio::time::timeout(Duration::from_millis(100), &mut waiter)

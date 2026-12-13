@@ -17,7 +17,8 @@ use bamboo_domain::{
     SupervisorCurrentUserTarget, SupervisorReference,
 };
 use bamboo_orchestration::managed_session::{
-    read_when_verified, wait_for_outcome, ManagedRunHint, ManagedRunSignals, SUPERVISOR_WAIT_YIELD,
+    first_verified_event, read_when_verified, ManagedRunHint, ManagedRunSignals,
+    SUPERVISOR_WAIT_YIELD,
 };
 use bamboo_server_tools::session_control::root_run::{ManagedOutcomeTarget, SupervisedRootRunPort};
 use bamboo_storage::{FileSessionInbox, SessionStoreV2};
@@ -563,36 +564,32 @@ impl SupervisedRootRunPort for SupervisedRootRunController {
     async fn wait_outcomes(
         &self,
         caller: &SessionCallerReference,
-        targets: &[ManagedOutcomeTarget; 2],
+        targets: &[ManagedOutcomeTarget],
     ) -> Result<ToolResult, ToolError> {
+        bamboo_server_tools::session_control::root_run::validate_outcome_targets(targets)?;
         let supervisor = original_supervisor(caller)?;
         // Subscribe before inspecting Main to cover completion during the read.
         // A signal is only a hint. The read revalidates the exact authority and ACK.
-        let [first_signals, second_signals] = {
+        let signals = {
             let runners = self.runners.read().await;
-            targets.each_ref().map(|target| {
-                runners
-                    .get(&target.target_ref.session_id)
-                    .filter(|runner| runner.run_id == target.expected_run_id)
-                    .map(|runner| RootRunSignals {
-                        finalized: Box::pin(runner.wait_for_exact_finalization()),
-                        task_events: target
-                            .after_blocker_cursor
-                            .map(|_| runner.event_sender.subscribe()),
-                    })
-            })
+            targets
+                .iter()
+                .map(|target| {
+                    runners
+                        .get(&target.target_ref.session_id)
+                        .filter(|runner| runner.run_id == target.expected_run_id)
+                        .map(|runner| RootRunSignals {
+                            finalized: Box::pin(runner.wait_for_exact_finalization()),
+                            task_events: target
+                                .after_blocker_cursor
+                                .map(|_| runner.event_sender.subscribe()),
+                        })
+                })
+                .collect::<Vec<_>>()
         };
-        let [first, second] = targets;
-        let outcome = wait_for_outcome(
-            read_when_verified(
-                || self.read_event(caller, &supervisor, first),
-                first_signals,
-            ),
-            read_when_verified(
-                || self.read_event(caller, &supervisor, second),
-                second_signals,
-            ),
-        )
+        let outcome = first_verified_event(targets.iter().zip(signals).map(|(target, signal)| {
+            read_when_verified(|| self.read_event(caller, &supervisor, target), signal)
+        }))
         .await?;
         let response = match outcome {
             Some(ManagedRootEvent::Outcome(outcome)) => {

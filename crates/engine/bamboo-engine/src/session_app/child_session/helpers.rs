@@ -277,7 +277,7 @@ pub fn compute_status_guidance(
                     if secs < 30 {
                         parts.push("Progress event received very recently. Do not create a replacement; wait 30-60s.".to_string());
                     } else if secs > 120 {
-                        parts.push("No progress event for 120s. Consider send_message or cancel if stalled.".to_string());
+                        parts.push("Check current progress before intervening. A quiet interval alone cannot establish failure.".to_string());
                     }
                 }
             }

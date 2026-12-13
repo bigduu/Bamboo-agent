@@ -16,7 +16,7 @@ use bamboo_domain::{
 use bamboo_storage::ChildOutcomeBudget;
 
 use crate::execution::child_completion::{
-    CHILD_STOP_UNCONFIRMED_INSTRUCTION, CHILD_WAIT_WATCHDOG_SUBSYSTEM,
+    CHILD_PROGRESS_INSTRUCTION, CHILD_STOP_UNCONFIRMED_INSTRUCTION, CHILD_WAIT_WATCHDOG_SUBSYSTEM,
 };
 
 const METADATA_KEY: &str = "agent.runtime.state";
@@ -347,8 +347,10 @@ fn project_new_committed_inputs(
                             && source.get("subsystem")?.as_str()?
                                 == CHILD_WAIT_WATCHDOG_SUBSYSTEM
                             && body.get("type")?.as_str()? == "runtime_instruction"
-                            && body.get("instruction")?.as_str()?
-                                == CHILD_STOP_UNCONFIRMED_INSTRUCTION
+                            && matches!(
+                                body.get("instruction")?.as_str()?,
+                                CHILD_STOP_UNCONFIRMED_INSTRUCTION | CHILD_PROGRESS_INSTRUCTION
+                            )
                             && body.get("data").is_none_or(serde_json::Value::is_null)
                             && body.get("content")?.get("text")?.is_string()
                             && body.get("content")?.get("skill_request").is_none() =>
