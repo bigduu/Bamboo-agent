@@ -126,7 +126,7 @@ async fn host_for_scan(
     .unwrap()
 }
 
-fn create_work(
+pub(super) fn create_work(
     service: &TicketService,
     owner: &Authority,
     project: &ProjectId,

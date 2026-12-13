@@ -1335,6 +1335,16 @@ pub fn check_permissions(
             // Classify the resulting operation, not every missing `action` as
             // a legacy create. Canonical lineage/request checks still run in
             // the tool for parent questions, replies and inspections.
+            if args["intent"] == "wait" && args.get("until").is_some_and(Value::is_object) {
+                let wait: bamboo_domain::ConditionWait =
+                    serde_json::from_value(args["until"].clone()).map_err(|_| {
+                        PermissionError::CheckFailed("Invalid condition wait".into())
+                    })?;
+                if wait.conditions.iter().any(|c| c.kind.forge()) {
+                    return Ok(Some(vec![PermissionContext::new(PermissionType::HttpRequest,
+                        "https://api.github.com/graphql","Observe GitHub delivery status for the current workspace origin until the wait deadline")]));
+                }
+            }
             let Some(action) = subagent_permission_action(args)? else {
                 return Ok(None);
             };
@@ -1498,6 +1508,13 @@ pub fn check_permissions(
                 PermissionType::ExecuteCommand,
                 format!("session_control followup {target}"),
                 "session_control followup: continue an existing independent Root",
+            )]))
+        }
+        "project_manager_work" if required_string_arg(args, "action")? == "replan" => {
+            Ok(Some(vec![PermissionContext::new(
+                PermissionType::ExecuteCommand,
+                "project_manager_work replan",
+                "Add prerequisites to a Project Ticket",
             )]))
         }
         "project_manager_work" if required_string_arg(args, "action")? == "followup_sessions" => {

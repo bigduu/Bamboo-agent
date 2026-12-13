@@ -1,0 +1,267 @@
+//! Resolve the same trusted workspace origin as the worktree inspector. The
+//! model supplies only target numbers, never an API endpoint or a GraphQL query.
+use super::{forge, git};
+use bamboo_domain::{ConditionKind as Kind, ConditionWait, Observation as Obs, Session};
+use serde_json::{json, Value};
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
+
+fn workspace(path: &str, plan: &ConditionWait) -> Option<(forge::Remote, String)> {
+    let dir = Path::new(path);
+    if !dir.is_absolute() {
+        return None;
+    }
+    let end = Instant::now() + Duration::from_secs(3);
+    let origin = forge::github_remote(dir, end).ok()?;
+    let name = format!("{}/{}", origin.owner, origin.repo);
+    if !plan.repository.as_deref()?.eq_ignore_ascii_case(&name) {
+        return None;
+    }
+    if let Some(expected) = &plan.head {
+        let output = git::command_by(dir, &["rev-parse", "--verify", "HEAD"], end).ok()?;
+        if !output.status.success() || std::str::from_utf8(&output.stdout).ok()?.trim() != expected
+        {
+            return None;
+        }
+    }
+    Some((origin, forge::credential_token()?))
+}
+
+fn verdict(plan: &ConditionWait, kind: Kind, node: &Value) -> Obs {
+    if !node.is_object() {
+        return Obs::Unavailable;
+    }
+    if kind == Kind::IssueClosed {
+        return match node["closed"].as_bool() {
+            Some(true) if node["closedAt"].is_string() => Obs::Satisfied,
+            Some(false) => Obs::Pending,
+            _ => Obs::Unavailable,
+        };
+    }
+    if node["headRefOid"].as_str() != plan.head.as_deref()
+        || node["baseRefName"].as_str() != plan.base.as_deref()
+    {
+        return Obs::RevisionChanged;
+    }
+    match kind {
+        Kind::PrCreated if node["createdAt"].is_string() => Obs::Satisfied,
+        Kind::PrMerged
+            if node["merged"] == true
+                && node["mergedAt"].is_string()
+                && node["mergeCommit"]["oid"].is_string() =>
+        {
+            Obs::Satisfied
+        }
+        Kind::PrMerged if node["state"] == "CLOSED" => Obs::Failed,
+        Kind::PrMerged => Obs::Pending,
+        Kind::ReviewPassed => match node["reviewDecision"].as_str() {
+            // The repository decision can survive a later push. An old
+            // approval cannot be reused as evidence for the requested head.
+            Some("APPROVED")
+                if node["latestReviews"]["nodes"]
+                    .as_array()
+                    .is_some_and(|reviews| {
+                        reviews.iter().any(|review| {
+                            review["state"] == "APPROVED"
+                                && review["commit"]["oid"].as_str() == plan.head.as_deref()
+                        })
+                    }) =>
+            {
+                Obs::Satisfied
+            }
+            Some("CHANGES_REQUESTED") => Obs::Failed,
+            _ => Obs::Pending,
+        },
+        Kind::CiPassed => {
+            let commit = &node["commits"]["nodes"][0]["commit"];
+            if commit["oid"].as_str() != plan.head.as_deref() {
+                return Obs::RevisionChanged;
+            }
+            match commit["statusCheckRollup"]["state"].as_str() {
+                Some("SUCCESS") => Obs::Satisfied,
+                Some("FAILURE" | "ERROR") => Obs::Failed,
+                _ => Obs::Pending,
+            }
+        }
+        _ => Obs::Unavailable,
+    }
+}
+
+fn proof(repository: &str, target: &str, kind: Kind, node: &Value) -> bamboo_domain::ForgeProof {
+    let segment = if kind == Kind::IssueClosed {
+        "issues"
+    } else {
+        "pull"
+    };
+    bamboo_domain::ForgeProof {
+        url: format!("https://github.com/{repository}/{segment}/{target}"),
+        merged_at: serde_json::from_value(node["mergedAt"].clone()).ok(),
+        merge_commit: node["mergeCommit"]["oid"]
+            .as_str()
+            .filter(|v| v.len() == 40 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_owned),
+        closed_at: serde_json::from_value(node["closedAt"].clone()).ok(),
+    }
+}
+
+pub(crate) async fn observe(
+    session: &Session,
+    plan: &ConditionWait,
+    values: &mut [Obs],
+    evidence: &mut std::collections::BTreeMap<usize, bamboo_domain::ForgeProof>,
+) {
+    let Some(path) = session
+        .workspace_path_meta()
+        .or_else(|| session.workspace.clone())
+    else {
+        return;
+    };
+    let owned = plan.clone();
+    let Ok(Some((remote, token))) =
+        tokio::task::spawn_blocking(move || workspace(&path, &owned)).await
+    else {
+        return;
+    };
+    let mut query =
+        String::from("query($owner:String!, $repo:String!){repository(owner:$owner,name:$repo){");
+    let mut pr = false;
+    for (i, c) in plan
+        .conditions
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.kind.forge())
+    {
+        let Ok(number) = c.target.parse::<i32>() else {
+            return;
+        };
+        if c.kind == Kind::IssueClosed {
+            query.push_str(&format!("i{i}:issue(number:{number}){{closed closedAt}} "));
+        } else if !pr {
+            query.push_str(&format!("pr:pullRequest(number:{number})"));
+            query.push_str("{state createdAt headRefOid baseRefName merged mergedAt mergeCommit{oid} reviewDecision latestReviews(first:50){nodes{state commit{oid}}} commits(last:1){nodes{commit{oid statusCheckRollup{state}}}}} ");
+            pr = true;
+        }
+    }
+    query.push_str("}}");
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(8))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    else {
+        return;
+    };
+    let result = client
+        .post("https://api.github.com/graphql")
+        .bearer_auth(token)
+        .header("User-Agent", "bamboo-delivery")
+        .json(&json!({"query":query,"variables":{"owner":remote.owner,"repo":remote.repo}}))
+        .send()
+        .await;
+    let Ok(mut response) = result else {
+        for (c, v) in plan.conditions.iter().zip(values) {
+            if c.kind.forge() {
+                *v = Obs::Pending;
+            }
+        }
+        return;
+    };
+    if response.status().is_server_error()
+        || response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+    {
+        for (c, v) in plan
+            .conditions
+            .iter()
+            .zip(values)
+            .filter(|(c, _)| c.kind.forge())
+        {
+            let _ = c;
+            *v = Obs::Pending
+        }
+        return;
+    }
+    if !response.status().is_success() {
+        return;
+    }
+    let mut bytes = Vec::new();
+    while let Ok(Some(chunk)) = response.chunk().await {
+        if bytes.len() + chunk.len() > 64 * 1024 {
+            return;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let Ok(reply) = serde_json::from_slice::<Value>(&bytes) else {
+        return;
+    };
+    if reply.get("errors").is_some() {
+        return;
+    }
+    let repo = &reply["data"]["repository"];
+    for (i, c) in plan
+        .conditions
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.kind.forge())
+    {
+        let node = if c.kind == Kind::IssueClosed {
+            &repo[format!("i{i}")]
+        } else {
+            &repo["pr"]
+        };
+        values[i] = verdict(plan, c.kind, node);
+        let Some(repo) = plan.repository.as_deref() else {
+            continue;
+        };
+        let item = proof(repo, &c.target, c.kind, node);
+        if values[i] == Obs::Satisfied
+            && ((c.kind == Kind::PrMerged
+                && (item.merged_at.is_none() || item.merge_commit.is_none()))
+                || (c.kind == Kind::IssueClosed && item.closed_at.is_none()))
+        {
+            values[i] = Obs::Unavailable;
+        }
+        evidence.insert(i, item);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn evidence_carries_exact_merge_and_issue_times_without_arbitrary_response_text() {
+        let now = "2026-12-12T09:00:00Z";
+        let node = json!({"mergedAt":now,"mergeCommit":{"oid":"a".repeat(40)},"body":"secret"});
+        let merged = proof("owner/repo", "15", Kind::PrMerged, &node);
+        let value = json!(merged);
+        assert_eq!(value["url"], "https://github.com/owner/repo/pull/15");
+        assert_eq!(value["mergedAt"], now);
+        assert!(!value.to_string().contains("secret"));
+        let issue = proof(
+            "owner/repo",
+            "27",
+            Kind::IssueClosed,
+            &json!({"closedAt":now}),
+        );
+        assert_eq!(json!(issue)["closedAt"], now);
+    }
+    #[test]
+    fn the_current_pr_head_and_the_checks_commit_must_both_match() {
+        let sha = "a".repeat(40);
+        let plan=serde_json::from_value(json!({"deadline_ms":5000,"conditions":[{"kind":"ci_passed","target":"42"}],"head":sha,"base":"dev","repository":"example/repo"})).unwrap();
+        let mut node = json!({"headRefOid":sha,"baseRefName":"dev","createdAt":"now","merged":false,"commits":{"nodes":[{"commit":{"oid":sha,"statusCheckRollup":{"state":"SUCCESS"}}}]}});
+        assert_eq!(verdict(&plan, Kind::PrCreated, &node), Obs::Satisfied);
+        assert_eq!(verdict(&plan, Kind::PrMerged, &node), Obs::Pending);
+        assert_eq!(verdict(&plan, Kind::CiPassed, &node), Obs::Satisfied);
+        node["reviewDecision"] = json!("APPROVED");
+        node["latestReviews"] =
+            json!({"nodes":[{"state":"APPROVED","commit":{"oid":"b".repeat(40)}}]});
+        assert_eq!(verdict(&plan, Kind::ReviewPassed, &node), Obs::Pending);
+        node["latestReviews"]["nodes"][0]["commit"]["oid"] = json!(sha);
+        assert_eq!(verdict(&plan, Kind::ReviewPassed, &node), Obs::Satisfied);
+        node["commits"]["nodes"][0]["commit"]["oid"] = json!("b".repeat(40));
+        assert_eq!(verdict(&plan, Kind::CiPassed, &node), Obs::RevisionChanged);
+        node["headRefOid"] = json!("b".repeat(40));
+        assert_eq!(verdict(&plan, Kind::PrMerged, &node), Obs::RevisionChanged);
+    }
+}

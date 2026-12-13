@@ -29,7 +29,7 @@ pub const WORK_HANDOFF_GUIDANCE: &str = concat!(
 pub fn validate_start(spec: &DispatchSpec) -> Result<()> {
     if spec.workspace.is_none() || !supports_contract(&spec.contract) {
         return Err(Error::ScopeDenied(
-            "Managed Work requires an explicit worktree and a Task or Read/Task contract".into(),
+            "Managed Work requires an explicit worktree and Task, optionally Read and bounded Write".into(),
         ));
     }
     Ok(())
@@ -40,7 +40,7 @@ pub(crate) fn supports_contract(contract: &Contract) -> bool {
         && contract
             .allowed_tools
             .iter()
-            .all(|tool| matches!(tool.as_str(), "Read" | "Task"))
+            .all(|tool| matches!(tool.as_str(), "Read" | "Task" | "Write"))
 }
 
 pub fn first_instruction(
@@ -62,7 +62,12 @@ pub fn format_instruction(
     } else {
         ""
     };
-    let guidance = format!("{PLAN_GUIDANCE}{read_guidance}{HANDOFF_GUIDANCE}\n\n");
+    let write_guidance = if packet.contract.allowed_tools.contains("Write") {
+        "Write can only create the declared new files inside this worktree. Use absolute paths. Existing files cannot be overwritten. "
+    } else {
+        ""
+    };
+    let guidance = format!("{PLAN_GUIDANCE}{read_guidance}{write_guidance}{HANDOFF_GUIDANCE}\n\n");
     let mut context = serde_json::to_string(packet)?;
     if guidance.len() + context.len() > max_bytes && packet.rework_hint.is_some() {
         let mut required = packet.clone();
@@ -322,6 +327,26 @@ pub fn reconcile_stopped_result(
 
 /// Resolve the sealed reply for an exact managed Work attempt in canonical
 /// Main. A newer assistant message or an old Session birth cannot substitute.
+fn can_submit(main: &Session, message: &Message) -> bool {
+    // Older runs only retained the latest completion reason. Do not infer
+    // success from a provider summary or the Host's text fallback.
+    if message
+        .metadata
+        .as_ref()
+        .is_some_and(|v| v["round_limit_summary"] == true)
+    {
+        return false;
+    }
+    !(main
+        .messages
+        .last()
+        .is_some_and(|last| last.id == message.id)
+        && main
+            .metadata
+            .get("runtime.completion_reason")
+            .is_some_and(|v| v == "max_rounds_reached"))
+}
+
 pub fn terminal_reply<'a>(
     intent: &DispatchIntent,
     receipt: &RuntimeReceipt,
@@ -361,6 +386,7 @@ pub fn terminal_reply<'a>(
                 main.messages
                     .iter()
                     .find(|message| message.id == reference.message_id)
+                    .filter(|message| can_submit(main, message))
             }))
         }
         Some(
@@ -414,6 +440,24 @@ fn publish_reply(
 mod tests {
     use super::*;
     use bamboo_tickets::{ExecutionWorkspace, ScopeBinding, WorkContextPacket};
+
+    #[test]
+    fn round_limit_summaries_never_become_ticket_submissions() {
+        let mut session = Session::new("worker", "model");
+        let mut progress = Message::assistant("partial", None);
+        session.add_message(progress.clone());
+        assert!(can_submit(&session, &progress));
+        session.metadata.insert(
+            "runtime.completion_reason".into(),
+            "max_rounds_reached".into(),
+        );
+        assert!(!can_submit(&session, &progress));
+        session.metadata.clear();
+        progress.metadata = Some(serde_json::json!({"round_limit_summary":true}));
+        assert!(!can_submit(&session, &progress));
+        let delivered = Message::assistant("verified", None);
+        assert!(can_submit(&session, &delivered));
+    }
 
     #[test]
     fn first_instruction_respects_allowed_tools_and_the_byte_budget() {

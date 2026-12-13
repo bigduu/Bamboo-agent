@@ -49,6 +49,14 @@ impl TicketApplication {
         }
         let mut detail = json!({
             "ticket": ticket,
+            "capabilities":{
+                "scope":"project",
+                "execution_tools":ticket.contract.allowed_tools,
+                "requires_owner_for":["update_contract","set_artifact_verification","accept"],
+                "may_add_prerequisite":supervisor.is_none() && ticket.kind==TicketKind::Work && matches!(ticket.state,WorkState::Draft|WorkState::Ready) && !ticket.paused && !ticket.archived && ticket.active_assignment.is_none(),
+                "dispatch_blocker":bamboo_orchestration::project_scan::blocker(&snapshot,ticket),
+                "write_policy":"declared_new_files_only"
+            },
             "execution": {
                 "commit": commit,
                 "current": current,

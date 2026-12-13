@@ -41,7 +41,21 @@ pub(super) async fn maybe_handle_taskwrite(
     }
 
     let args = serde_json::from_str::<serde_json::Value>(&tool_call.function.arguments).ok()?;
-    let status_update = args["updates"].is_array();
+    let revision = args["replan"].is_object();
+    if revision {
+        let current = session
+            .task_list_version_meta()
+            .as_deref()
+            .unwrap_or("0")
+            .parse::<u64>();
+        if !current.is_ok_and(|v| Some(v) == args["replan"]["expected_version"].as_u64()) {
+            return Some(ToolResult::text(
+                false,
+                "Stale Task revision. Reload the current plan and expected_version.".to_string(),
+            ));
+        }
+    }
+    let status_update = args["updates"].is_array() || revision;
     let existing_task_list = session.task_list.as_ref();
     // Use the same plan projection that normal finalization persists. Its
     // local tracker may be ahead of the durable plan the write compares.
@@ -100,6 +114,10 @@ pub(super) async fn maybe_handle_taskwrite(
         let mut resolved = result.clone();
         resolved.success = outcome.is_ok();
         resolved.result = match outcome {
+            Ok(total) if revision => format!(
+                "Replanned {total} steps. Current version {}.",
+                session.task_list_version_meta().unwrap_or_default()
+            ),
             Ok(total) => format!("Task status updates saved. The plan contains {total} steps."),
             Err(message) => message,
         };
