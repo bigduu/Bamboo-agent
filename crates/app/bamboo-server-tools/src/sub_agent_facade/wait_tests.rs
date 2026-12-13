@@ -110,3 +110,38 @@ fn compact_wait_offers_only_scheduling_fields_without_suspension() {
     );
     assert!(result.display_preference.is_none());
 }
+
+#[tokio::test]
+async fn compact_wait_forwards_one_scheduling_claim_per_original_worker_batch() {
+    use bamboo_agent_core::tools::{context::AssistantToolCallBatch, FunctionCall, ToolCall};
+    let mut child = Session::new_child("worker", "root", "model", "review");
+    let calls = ["specific", "first", "second"].map(|id| ToolCall {
+        id: id.into(),
+        tool_type: "function".into(),
+        function: FunctionCall {
+            name: "SubAgent".into(),
+            arguments: if id == "specific" {
+                json!({"intent":"wait","target":"grandchild"})
+            } else {
+                json!({"intent":"wait"})
+            }
+            .to_string(),
+        },
+    });
+    let message = Message::assistant("", Some(calls.to_vec()));
+    let anchor = message.id.clone();
+    child.add_message(message);
+    let batch = AssistantToolCallBatch::capture(&child, &calls, |name| Some(name.to_owned()));
+    AssistantToolCallBatch::scope(batch, async {
+        assert!(forwarded_wait_checkpoint("worker", "specific").is_none());
+        assert!(forwarded_wait_checkpoint("unrelated", "first").is_none());
+        assert_eq!(
+            forwarded_wait_checkpoint("worker", "first")
+                .unwrap()
+                .as_str(),
+            anchor
+        );
+        assert!(forwarded_wait_checkpoint("worker", "second").is_none());
+    })
+    .await;
+}

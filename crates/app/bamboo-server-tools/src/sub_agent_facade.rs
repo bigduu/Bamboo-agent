@@ -67,6 +67,23 @@ pub(super) struct NormalizedCall {
     pub projection: Option<Projection>,
 }
 
+/// A forwarded call has a new Host dispatch scope. Only the first eligible
+/// occurrence in the Worker's original batch can carry its scheduling claim.
+pub(super) fn forwarded_wait_checkpoint(actor_id: &str, call_id: &str) -> Option<SessionMessageId> {
+    use bamboo_agent_core::tools::context::{
+        assistant_tool_call_for_dispatch, claim_parent_work_offer,
+    };
+    let (message_id, raw) = assistant_tool_call_for_dispatch(actor_id, call_id, "SubAgent")?;
+    let original = normalize(bamboo_agent_core::tools::parse_tool_args_best_effort(&raw).0).ok()?;
+    if original.projection != Some(Projection::Wait)
+        || original.args.get("child_session_ids").is_some()
+    {
+        return None;
+    }
+    let message_id = SessionMessageId::parse(message_id.as_ref()).ok()?;
+    claim_parent_work_offer(actor_id).then_some(message_id)
+}
+
 #[derive(Deserialize, Default, PartialEq)]
 #[serde(rename_all = "snake_case")]
 enum Intent {

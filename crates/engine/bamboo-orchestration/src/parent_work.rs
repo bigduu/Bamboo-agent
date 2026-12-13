@@ -1,6 +1,6 @@
 //! Advisory scheduling for the Parent's own Task list. Only a Task update can
 //! satisfy a dependency. A Child finishing never advances a Task by itself.
-use bamboo_domain::{TaskItem, TaskItemStatus, TaskPriority};
+use bamboo_domain::{TaskBlockerKind, TaskItem, TaskItemStatus, TaskPriority};
 use std::collections::HashSet;
 
 /// Bound the observation independently of parallelism and the number of Tasks.
@@ -44,7 +44,13 @@ pub fn select_parent_work(items: &[TaskItem]) -> Option<ParentWork> {
         match item.status {
             TaskItemStatus::InProgress | TaskItemStatus::Completed => continue,
             TaskItemStatus::Pending
-                if item.blockers.is_empty() && item.dependencies_ready(&completed) =>
+                if item.dependencies_ready(&completed)
+                    // Dependency history survives a reset to pending. A
+                    // multi-dependency blocker has no single waiting_on ID.
+                    && item.blockers.iter().all(|blocker| {
+                        blocker.kind == TaskBlockerKind::Dependency
+                            && blocker.waiting_on.as_ref().map_or(!item.depends_on.is_empty(), |id| completed.contains(id))
+                    }) =>
             {
                 ready.push(item);
             }
@@ -108,6 +114,31 @@ mod tests {
             ["waiting", "blocked", "missing", "external"]
         );
         tasks[7].status = TaskItemStatus::InProgress;
+        assert_eq!(select_parent_work(&tasks), None);
+    }
+
+    #[test]
+    fn pending_work_can_resume_after_recorded_dependencies_finish() {
+        let mut tasks = ["input", "next"].map(task);
+        tasks[1].depends_on.push("input".into());
+        for waiting_on in [Some("input".into()), None] {
+            tasks[1].blockers.push(TaskBlocker {
+                kind: TaskBlockerKind::Dependency,
+                summary: "Inputs required".into(),
+                waiting_on,
+            });
+        }
+        tasks[0].status = TaskItemStatus::InProgress;
+        assert_eq!(select_parent_work(&tasks), None);
+        tasks[0].status = TaskItemStatus::Completed;
+        tasks[1].status = TaskItemStatus::Blocked;
+        assert_eq!(select_parent_work(&tasks), None);
+        tasks[1].transition_to(TaskItemStatus::Pending, None, None);
+        assert_eq!(select_parent_work(&tasks).unwrap().ready_task_ids, ["next"]);
+        tasks[1].blockers[0].waiting_on = Some("missing".into());
+        assert_eq!(select_parent_work(&tasks), None);
+        tasks[1].blockers[0].kind = TaskBlockerKind::UserInput;
+        tasks[1].blockers[0].waiting_on = Some("input".into());
         assert_eq!(select_parent_work(&tasks), None);
     }
 

@@ -7247,14 +7247,20 @@ async fn invoke_active_subagent(
     let mut ctx = ToolCtx::none(tool_call_id.to_owned());
     ctx.session_id = Some(Arc::from(caller.id.as_str()));
     let checkpoint = if let Some(message_id) = assistant_message_id {
+        let broad_wait = args == serde_json::json!({"intent":"wait"});
         if caller.kind != bamboo_domain::SessionKind::Child
             || !caller.authority_identity.is_ordinary()
-            || args.get("intent").is_some_and(|intent| !intent.is_null())
-            || !bamboo_domain::IdleChildDraftCall::is_idle_create_request(&args, false)
+            || (!broad_wait
+                && (args.get("intent").is_some_and(|intent| !intent.is_null())
+                    || !bamboo_domain::IdleChildDraftCall::is_idle_create_request(&args, false)))
         {
-            return serde_json::json!({"error":"checkpoint requires an idle one-shot Child create"});
+            return serde_json::json!({"error":"checkpoint requires an idle one-shot Child create or untargeted wait"});
         }
-        ctx.executing_caller = Some(Arc::new(caller.into()));
+        // An advisory wait only restores batch scope. Keep the draft writer's
+        // caller capability exclusive to the validated idle create path.
+        if !broad_wait {
+            ctx.executing_caller = Some(Arc::new(caller.into()));
+        }
         let call = bamboo_domain::ToolCall {
             id: tool_call_id.to_owned(),
             tool_type: "function".into(),
@@ -9573,11 +9579,19 @@ mod tests {
 
         async fn invoke(
             &self,
-            _args: serde_json::Value,
+            args: serde_json::Value,
             ctx: bamboo_agent_core::tools::ToolCtx,
         ) -> Result<bamboo_agent_core::tools::ToolOutcome, bamboo_agent_core::tools::ToolError>
         {
             let cap = bamboo_agent_core::tools::observed_tool_output_cap(&ctx);
+            if args["intent"] == "wait" {
+                let id = ctx.session_id().unwrap();
+                assert!(ctx.executing_caller_for(id).is_none());
+                let offered = bamboo_agent_core::tools::context::claim_parent_work_offer(id);
+                return Ok(bamboo_agent_core::tools::ToolOutcome::Completed(
+                    bamboo_agent_core::tools::ToolResult::text(true, offered.to_string()),
+                ));
+            }
             let checkpoint = ctx.session_id().and_then(|id| {
                 ctx.executing_caller_for(id)?;
                 bamboo_agent_core::tools::context::assistant_tool_call_for_dispatch(
@@ -9626,6 +9640,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn parent_work_forwarding_scopes_only_a_checkpointed_untargeted_wait() {
+        let caller = Session::new_child("nested", "parent", "model", "Child");
+        let id = bamboo_domain::SessionMessageId::new();
+        for anchor in [Some(&id), None] {
+            let reply = invoke_active_subagent(
+                &SubAgentCapProbe,
+                &caller,
+                serde_json::json!({"intent":"wait"}),
+                "wait",
+                anchor,
+            )
+            .await;
+            assert_eq!(reply["result"]["result"], anchor.is_some().to_string());
+        }
+        for args in [
+            serde_json::json!({"intent":"wait","target":"child"}),
+            serde_json::json!({"intent":"wait","message":"start"}),
+        ] {
+            let reply =
+                invoke_active_subagent(&SubAgentCapProbe, &caller, args, "wait", Some(&id)).await;
+            assert!(reply["error"].is_string());
+        }
+    }
+
+    #[tokio::test]
     async fn host_subagent_dispatch_binds_the_forwarded_idle_create_occurrence() {
         let mut caller = Session::new_child("draft-child", "draft-root", "model", "Child");
         caller.token_budget = Some(bamboo_domain::TokenBudget {
@@ -9656,7 +9695,7 @@ mod tests {
             invoke_active_subagent(&SubAgentCapProbe, &caller, live, "unrelated", Some(&id)).await;
         assert_eq!(
             rejected["error"],
-            "checkpoint requires an idle one-shot Child create"
+            "checkpoint requires an idle one-shot Child create or untargeted wait"
         );
     }
 

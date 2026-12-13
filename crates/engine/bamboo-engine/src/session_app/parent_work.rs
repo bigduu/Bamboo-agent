@@ -1,7 +1,7 @@
 //! One scheduling opportunity after admitted partial results. The original
 //! wait stays armed. A later broad wait can suspend on unchanged evidence.
 use super::child_completion_recovery::{inbox_envelope, ordinary_child_replay_candidate};
-use crate::session_app::child_session::{owned_tree, ChildSessionPort};
+use crate::session_app::child_session::{owned_tree, result_projection, ChildSessionPort};
 use bamboo_domain::{
     ChildWaitPolicy, Role, Session, SessionMessageBody, SessionMessageKind, SessionMessageSource,
 };
@@ -96,7 +96,7 @@ fn reusable_child(parent: &Session, child: &Session) -> bool {
             .is_some_and(|state| state.classifies_observer(parent, child))
         && ordinary_child_replay_candidate(child)
         && !child.has_pending_question()
-        && child.last_run_status().as_deref() == Some("completed")
+        && result_projection::ordinary_completed_child(child)
 }
 
 /// Advisory only. A follow-up still needs an explicit assignment, ordinary

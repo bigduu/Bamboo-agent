@@ -423,6 +423,19 @@ mod tests {
     }
 
     #[test]
+    fn parent_work_excludes_a_completed_builtin_ticket_creator() {
+        let home = tempfile::tempdir().unwrap();
+        let mut parent = Session::new("parent", "model");
+        parent.set_project_id_meta("assigned-project");
+        let mut creator = bound(selected(home.path(), TICKET_CREATOR_ROLE, &parent), &parent);
+        creator.set_last_run_status("completed");
+        assert!(is_ticket_creator(&creator));
+        assert!(!super::super::result_projection::ordinary_completed_child(
+            &creator
+        ));
+    }
+
+    #[test]
     fn exact_selection_composes_custom_base_and_survives_source_reload() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().canonicalize().unwrap();

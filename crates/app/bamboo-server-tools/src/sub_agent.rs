@@ -780,7 +780,7 @@ impl Tool for SubAgentTool {
     ) -> Result<ToolOutcome, ToolError> {
         #[cfg(feature = "test-utils")]
         let diagnostic = test_diagnostics::capture(&ctx);
-        let host_args = args.clone();
+        let mut host_args = args.clone();
         let normalized = facade::normalize(args)?;
         let args = normalized.args;
         let projection = normalized.projection;
@@ -948,6 +948,13 @@ impl Tool for SubAgentTool {
                     bamboo_domain::SessionMessageId::parse(message_id.as_ref())
                         .map_err(|error| ToolError::Execution(error.to_string()))?,
                 )
+            } else if projection == Some(Projection::Wait)
+                && args.get("child_session_ids").is_none()
+            {
+                // Forward only the normalized broad wait. An unanchored call
+                // still gets the ordinary durable wait on the Host.
+                host_args = json!({"intent":"wait"});
+                facade::forwarded_wait_checkpoint(actor_id, &ctx.tool_call_id)
             } else {
                 None
             };
