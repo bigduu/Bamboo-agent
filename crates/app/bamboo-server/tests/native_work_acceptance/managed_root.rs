@@ -346,6 +346,12 @@ async fn managed_work_root_submits_owned_result(ultra: bool) {
             .collect::<BTreeSet<_>>(),
         BTreeSet::from(["Read", "Task"])
     );
+    let facts = capabilities(&request);
+    assert_eq!(facts["role"], "ticket_worker");
+    assert_eq!(facts["scope"], "ticket_assignment");
+    assert_eq!(facts["thinking"], if ultra { "ultra" } else { "standard" });
+    assert_eq!(facts["delegate_child"], "unavailable");
+    assert!(facts.get("project_manager_work").is_none());
     assert!(request
         .messages
         .iter()
@@ -850,6 +856,26 @@ async fn invoke_project_tool(
     .await
 }
 
+fn capabilities(request: &native_work::ModelRequest) -> Value {
+    let mut blocks = request.messages.iter().filter_map(|m| {
+        m.content
+            .split_once("Current Session capabilities: ")
+            .map(|(_, data)| data)
+    });
+    let data = blocks.next().expect("Session capability observation");
+    assert!(
+        blocks.next().is_none(),
+        "old capability observation replayed"
+    );
+    let facts = serde_json::Deserializer::from_str(data)
+        .into_iter::<Value>()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert!(facts.to_string().len() < 640);
+    facts
+}
+
 fn model_tool(request: native_work::ModelRequest, id: &str, name: &str, arguments: Value) {
     assert!(
         request.tools.iter().any(|tool| tool.function.name == name),
@@ -1299,6 +1325,12 @@ async fn project_manager_reads_old_project_sessions_with_an_empty_work_board() {
                 && message.content.contains("without creating a Ticket")),
         "existing Managers must get current guidance without overwriting the saved prompt"
     );
+    let facts = capabilities(&first);
+    assert_eq!(facts["role"], "project_manager");
+    assert_eq!(facts["scope"], "this_project");
+    for action in ["list", "start", "create_session", "followup_sessions"] {
+        assert_eq!(facts["actions"][action], "callable", "{facts}");
+    }
     let schema = first
         .tools
         .iter()
@@ -2199,7 +2231,13 @@ async fn ordinary_project_session_drafts_work_through_the_named_ticket_creator()
         tool.function.name.as_str(),
         "project_manager_work" | "project_ticket_create"
     )));
+    let facts = capabilities(&admission);
+    assert_eq!(facts["role"], "root");
+    assert_eq!(facts["scope"], "project_session");
+    assert!(facts.get("project_manager_work").is_none());
+    assert!(facts.get("actions").is_none());
     let admission = discover_project_tool(&mut requests, admission, "SubAgent").await;
+    assert_eq!(capabilities(&admission)["SubAgent.create"], "callable");
     model_tool(
         admission,
         "launch-ticket-creator",

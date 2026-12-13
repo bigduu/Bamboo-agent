@@ -1362,6 +1362,10 @@ impl AgentRuntime {
                 .then(|| self.memory_store.clone()),
             features_dynamic_model_routing: config.features.dynamic_model_routing,
             features_final_evidence_check: config.features.final_evidence_check,
+            capability_observations: bamboo_orchestration::session_capabilities::HostObservations {
+                max_spawn_depth: Some(config.subagents().effective_max_spawn_depth()),
+                ..Default::default()
+            },
             permission_mode: Some(if active_plan_gate {
                 PermissionMode::Plan
             } else {

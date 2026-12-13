@@ -1,0 +1,312 @@
+use super::*;
+use bamboo_agent_core::tools::FunctionSchema;
+use bamboo_domain::{PermissionMode, SessionPermissionMode, PROJECT_MANAGER_SESSION_HINT};
+use bamboo_orchestration::session_capabilities::HostObservations;
+
+fn schema(name: &str, actions: &[&str]) -> ToolSchema {
+    let key = if name == "SubAgent" {
+        "intent"
+    } else {
+        "action"
+    };
+    ToolSchema {
+        schema_type: "function".into(),
+        function: FunctionSchema {
+            name: name.into(),
+            description: "NOT_MODEL_GUIDANCE".repeat(2000),
+            parameters: json!({"type":"object", "properties":{key:{"enum":actions}}}),
+        },
+    }
+}
+
+fn config(limit: u32) -> AgentLoopConfig {
+    AgentLoopConfig {
+        capability_observations: HostObservations {
+            max_spawn_depth: Some(limit),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+fn facts(view: &SessionGuidance) -> Value {
+    let block = view.routes.as_ref().unwrap();
+    assert_eq!(block.stability, ContextBlockStability::RoundDynamic);
+    assert!(block.content.len() <= 768, "{}", block.content);
+    assert!(!block.content.contains("NOT_MODEL_GUIDANCE"));
+    assert!(!block.content.contains("PRIVATE"));
+    let data = block.content.split_once(": ").unwrap().1;
+    serde_json::Deserializer::from_str(data)
+        .into_iter::<Value>()
+        .next()
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn child_creation_has_a_separate_depth_gate_in_both_thinking_modes() {
+    let mut session = Session::new("PRIVATE_ROOT", "model");
+    session.set_project_id_meta("PRIVATE_PROJECT");
+    let tools = [schema("SubAgent", &["chat", "inspect", "wait"])];
+    for ultra in [false, true] {
+        session.set_root_orchestration_only(ultra).unwrap();
+        let view = |config: &AgentLoopConfig| {
+            guidance(
+                &session,
+                config,
+                &tools,
+                &tools,
+                CapabilityLoadingMode::LegacyFullCatalog,
+            )
+        };
+        let allowed = view(&config(2));
+        assert_eq!(facts(&allowed)["role"], "root");
+        assert_eq!(facts(&allowed)["SubAgent.create"], "callable");
+        assert!(allowed.project.unwrap().content.contains("ticket-creator"));
+        let at_limit = view(&config(0));
+        assert_eq!(
+            facts(&at_limit)["SubAgent.create"]["blocked"],
+            "depth_limit"
+        );
+        assert_eq!(facts(&at_limit)["SubAgent.wait"], "callable");
+        assert!(at_limit.project.is_none());
+    }
+}
+
+#[test]
+fn fallback_and_native_use_exact_eligible_tools_and_current_loading_state() {
+    let mut session = Session::new("PRIVATE_ROOT", "model");
+    session.set_project_id_meta("PRIVATE_PROJECT");
+    let tools = [
+        schema("SubAgent", &["chat", "wait"]),
+        schema("vendor::SubAgent", &["chat"]),
+    ];
+    let config = config(3);
+    let native = guidance(
+        &session,
+        &config,
+        &tools,
+        &tools,
+        CapabilityLoadingMode::Progressive,
+    );
+    assert_eq!(facts(&native)["SubAgent.create"], "discoverable");
+    assert!(native.project.unwrap().content.contains("tool discovery"));
+    let wire = [bamboo_domain::discovery_control_fallback_schema()];
+    let fallback = |catalog: &[ToolSchema], wire: &[ToolSchema]| {
+        guidance(
+            &session,
+            &config,
+            catalog,
+            wire,
+            CapabilityLoadingMode::StickyFallback,
+        )
+    };
+    let offered = fallback(&tools, &wire);
+    assert_eq!(facts(&offered)["SubAgent.create"], "discoverable");
+    assert!(offered
+        .project
+        .unwrap()
+        .content
+        .contains("discover_capabilities"));
+    for absent in [fallback(&tools[1..], &wire), fallback(&tools, &[])] {
+        assert_eq!(facts(&absent)["delegate_child"], "unavailable");
+        assert!(absent.project.is_none());
+        assert!(!absent
+            .routes
+            .unwrap()
+            .content
+            .contains("discover_capabilities"));
+    }
+}
+
+#[test]
+fn only_observed_manager_actions_are_recommended_and_plan_wins_over_auto() {
+    let mut session = Session::new("PRIVATE_MANAGER", "model");
+    session.set_project_id_meta("PRIVATE_PROJECT");
+    session
+        .metadata
+        .insert(PROJECT_MANAGER_SESSION_HINT.into(), session.id.clone());
+    session
+        .agent_runtime_state
+        .get_or_insert_default()
+        .set_permission_mode(SessionPermissionMode::Auto);
+    let tools = [schema("project_manager_work", &["list", "create_session"])];
+    let view = |config: &AgentLoopConfig| {
+        guidance(
+            &session,
+            config,
+            &tools,
+            &tools,
+            CapabilityLoadingMode::LegacyFullCatalog,
+        )
+    };
+    let mut config = config(2);
+    let stale = view(&config);
+    assert_eq!(facts(&stale)["board"]["blocked"], "project_binding");
+    assert_ne!(facts(&stale)["role"], "project_manager");
+    assert!(stale.project.is_none());
+    config.capability_observations.manager_verified = true;
+    let current = view(&config);
+    assert_eq!(facts(&current)["role"], "project_manager");
+    assert_eq!(
+        facts(&current)["actions"]["followup_sessions"],
+        "unavailable"
+    );
+    let tips = current.project.unwrap().content;
+    assert!(tips.contains("action=create_session"));
+    assert!(!tips.contains("followup_sessions"));
+    config.permission_mode = Some(PermissionMode::Plan);
+    let plan = view(&config);
+    assert_eq!(facts(&plan)["permission"], "plan");
+    assert_eq!(facts(&plan)["project_manager_work"]["blocked"], "read_only");
+    assert!(plan.project.is_none());
+}
+
+#[test]
+fn native_leaf_and_read_only_children_do_not_inherit_their_parents_routes() {
+    let parent = Session::new("PRIVATE_PARENT", "model");
+    let mut child = Session::new_child_of("PRIVATE_CHILD", &parent, "model", "Review");
+    let tools = [
+        schema("SubAgent", &["chat", "ask_parent", "wait"]),
+        schema("session_message", &["list_targets"]),
+    ];
+    let config = config(2);
+    let view = |session: &Session| {
+        facts(&guidance(
+            session,
+            &config,
+            &tools,
+            &tools,
+            CapabilityLoadingMode::LegacyFullCatalog,
+        ))
+    };
+    let unrestricted = view(&child);
+    assert_eq!(unrestricted["SubAgent.ask_parent"], "callable");
+    assert_eq!(unrestricted["SubAgent.create"], "callable");
+    assert!(unrestricted.get("session_message.send").is_none());
+    child
+        .metadata
+        .insert(NATIVE_LEAF_ROLE_HINT.into(), "PRIVATE\n".repeat(512));
+    let limited = view(&child);
+    assert_eq!(limited["role"], "restricted_child");
+    assert_eq!(limited["SubAgent.create"]["blocked"], "role_limit");
+    assert!(limited.get("profile").is_none());
+    child
+        .metadata
+        .insert(NATIVE_LEAF_ROLE_HINT.into(), "explorer".into());
+    child.agent_runtime_state.get_or_insert_default().read_only = true;
+    assert_eq!(view(&child)["permission"], "plan");
+    assert_eq!(view(&child)["profile"], "explorer");
+    assert_eq!(view(&child)["SubAgent.create"]["blocked"], "read_only");
+}
+
+#[tokio::test]
+async fn catalog_rechecks_disabled_names_and_does_not_invent_host_scope() {
+    let mut session = Session::new("PRIVATE_ROOT", "model");
+    let tools = crate::session_app::approval_replay::framework_fixture::FixtureTools::new(&[
+        "spawn_session",
+        "session_control",
+        "project_manager_work",
+        "SubAgent",
+        "work_dispatch",
+    ]);
+    let mut config = config(4);
+    let catalog = round_schemas(&mut session, &mut config, tools.as_ref()).await;
+    assert!(catalog.iter().all(|s| !matches!(
+        s.function.name.as_str(),
+        "project_manager_work" | "session_control" | "work_dispatch"
+    )));
+    let view = guidance(
+        &session,
+        &config,
+        &catalog,
+        &catalog,
+        CapabilityLoadingMode::LegacyFullCatalog,
+    );
+    assert_eq!(facts(&view)["spawn_session"]["blocked"], "host_scope");
+    config.disabled_tools = ["spawn_session".into(), "SubAgent".into()].into();
+    let disabled = round_schemas(&mut session, &mut config, tools.as_ref()).await;
+    let view = guidance(
+        &session,
+        &config,
+        &disabled,
+        &disabled,
+        CapabilityLoadingMode::Progressive,
+    );
+    assert!(facts(&view).get("spawn_session").is_none());
+    assert_eq!(facts(&view)["delegate_child"], "unavailable");
+    assert!(!view.routes.unwrap().content.contains("SubAgent"));
+    session.set_project_id_meta("PRIVATE_PROJECT");
+    session
+        .metadata
+        .insert(PROJECT_MANAGER_SESSION_HINT.into(), session.id.clone());
+    assert!(round_schemas(&mut session, &mut config, tools.as_ref())
+        .await
+        .iter()
+        .all(|schema| schema.function.name != "project_manager_work"));
+}
+
+#[test]
+fn supervised_worker_observation_ends_with_its_own_run() {
+    use bamboo_domain::{
+        ActorActivationFence, SessionMessageId, SupervisedRootOutcomeInput,
+        SupervisedRootOutcomeInputOrigin, SupervisedRootOutcomes, SupervisorCurrentUserTarget,
+        SupervisorReference, ACTOR_DIRECTORY_SCHEMA_VERSION, DEFAULT_SUPERVISOR_SESSION_ID,
+    };
+    let mut session = Session::new("worker-1", "model");
+    let target = SupervisorCurrentUserTarget::capture(&session).unwrap();
+    let supervisor = SupervisorReference {
+        session_id: DEFAULT_SUPERVISOR_SESSION_ID.into(),
+        incarnation_id: uuid::Uuid::new_v4(),
+    };
+    let operation_id = SessionMessageId::parse("PRIVATE_OPERATION").unwrap();
+    let fence = ActorActivationFence {
+        schema_version: ACTOR_DIRECTORY_SCHEMA_VERSION,
+        actor_id: session.id.clone(),
+        activation_id: "activation".into(),
+        attempt: 1,
+        run_id: "worker-run".into(),
+        lease_owner: "owner".into(),
+        lease_epoch: 1,
+    };
+    let mut outcomes = SupervisedRootOutcomes::new(&session.id, session.created_at).unwrap();
+    outcomes.reserve(&fence, None).unwrap();
+    outcomes
+        .record_input(
+            &fence,
+            SupervisedRootOutcomeInput {
+                receipt_id: bamboo_domain::supervisor_current_user_message_id(
+                    &supervisor,
+                    &target,
+                    operation_id.as_str(),
+                ),
+                generation: 1,
+                supervisor_origin: Some(SupervisedRootOutcomeInputOrigin::CurrentUser {
+                    supervisor,
+                    supervisor_created_at: session.created_at,
+                    caller: None,
+                    requires_host_scope: None,
+                    notify_on_material_event: true,
+                    target,
+                    operation_id,
+                }),
+            },
+        )
+        .unwrap();
+    session
+        .runtime_metadata
+        .get_or_insert_default()
+        .supervised_root_outcomes = Some(outcomes);
+    let mut config = config(3);
+    for (run, role) in [("worker-run", "worker"), ("next-human-turn", "root")] {
+        config.guidance_active_run_id = Some(run.to_owned());
+        let view = guidance(
+            &session,
+            &config,
+            &[],
+            &[],
+            CapabilityLoadingMode::LegacyFullCatalog,
+        );
+        assert_eq!(facts(&view)["role"], role);
+    }
+}

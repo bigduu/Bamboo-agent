@@ -620,6 +620,34 @@ impl ProjectStoreContextSource {
 
 #[async_trait]
 impl ProjectContextSource for ProjectStoreContextSource {
+    async fn is_current_manager(&self, id: &ProjectId, session: &Session) -> bool {
+        // Only read this Project. Do not open a Manager, load the board or
+        // enumerate Sessions to describe an existing binding.
+        let Some(storage) = &self.storage else {
+            return false;
+        };
+        let Ok(Some(current)) = storage.load_execution_admission_snapshot(&session.id).await else {
+            return false;
+        };
+        if !bamboo_domain::SessionCallerReference::from(session).matches_session(&current)
+            || !current.is_project_manager_session()
+            || current.project_id_meta().as_deref() != Some(id.as_str())
+        {
+            return false;
+        }
+        let store = self.store.clone();
+        let requested = id.clone();
+        let Ok(Ok(project)) = tokio::task::spawn_blocking(move || store.get(&requested)).await
+        else {
+            return false;
+        };
+        project.id == *id
+            && project.status == bamboo_domain::ProjectStatus::Active
+            && crate::app_state::ticket_application::project_manager::manager_matches(
+                &project, session,
+            )
+    }
+
     async fn workspace_facts(
         &self,
         project_id: &ProjectId,
@@ -685,6 +713,60 @@ impl ProjectContextSource for ProjectStoreContextSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn manager_observation_requires_active_project_and_exact_current_lifetime() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(ProjectStore::open(home.path()).unwrap());
+        let project = store.create("Current", None).unwrap();
+        let other = store.create("Other", None).unwrap();
+        let storage = Arc::new(
+            bamboo_storage::SessionStoreV2::new(home.path().to_owned())
+                .await
+                .unwrap(),
+        );
+        let source =
+            ProjectStoreContextSource::new(store.clone()).with_session_storage(storage.clone());
+        let id = uuid::Uuid::new_v4();
+        let mut session = Session::new(id.to_string(), "model");
+        session.set_project_id_meta(project.id.to_string());
+        session.metadata.insert(
+            bamboo_domain::PROJECT_MANAGER_SESSION_HINT.into(),
+            session.id.clone(),
+        );
+        storage.save_session(&session).await.unwrap();
+        assert!(!source.is_current_manager(&project.id, &session).await);
+        let registered = store
+            .update(&project.id, project.revision, |project| {
+                project.project_manager = Some(bamboo_domain::ProjectManagerBinding {
+                    session_id: id,
+                    created_at: session.created_at,
+                });
+                Ok(())
+            })
+            .unwrap();
+        assert!(source.is_current_manager(&project.id, &session).await);
+        assert!(!source.is_current_manager(&other.id, &session).await);
+        let mut stale = session.clone();
+        stale.created_at -= chrono::Duration::seconds(1);
+        assert!(!source.is_current_manager(&project.id, &stale).await);
+        let moved = store
+            .update(&project.id, registered.revision, |project| {
+                project.project_manager.as_mut().unwrap().session_id = uuid::Uuid::new_v4();
+                Ok(())
+            })
+            .unwrap();
+        assert!(!source.is_current_manager(&project.id, &session).await);
+        let restored = store
+            .update(&project.id, moved.revision, |project| {
+                project.project_manager.as_mut().unwrap().session_id = id;
+                Ok(())
+            })
+            .unwrap();
+        assert!(source.is_current_manager(&project.id, &session).await);
+        store.archive(&project.id, restored.revision).unwrap();
+        assert!(!source.is_current_manager(&project.id, &session).await);
+    }
 
     #[test]
     fn work_workspace_facts_reject_project_changes_during_owner_lookup() {

@@ -194,6 +194,12 @@ pub trait ProjectContextSource: Send + Sync {
         project_id: &ProjectId,
     ) -> Result<Option<ProjectDescriptor>, ProjectContextError>;
 
+    /// Bounded, read-only observation for the current model request. A Project
+    /// descriptor alone supplies no evidence of Manager ownership.
+    async fn is_current_manager(&self, _id: &ProjectId, _session: &Session) -> bool {
+        false
+    }
+
     async fn find_session_project(
         &self,
         project_id: &ProjectId,
@@ -242,6 +248,26 @@ pub enum SessionProjectIdentity {
 }
 
 impl ProjectContextResolver {
+    pub(crate) async fn is_current_manager(&self, session: &Session) -> bool {
+        if !session.is_project_manager_session()
+            || session.parent_session_id.is_some()
+            || !bamboo_domain::SessionCallerReference::from(session).is_ordinary_root()
+        {
+            return false;
+        }
+        let SessionProjectIdentity::Assigned(id) = Self::session_project_identity(session) else {
+            return false;
+        };
+        if session
+            .metadata
+            .get(PROJECT_ID_METADATA_KEY)
+            .is_some_and(|legacy| legacy.trim() != id.as_str())
+        {
+            return false;
+        }
+        self.source.is_current_manager(&id, session).await
+    }
+
     pub fn new(source: Arc<dyn ProjectContextSource>) -> Self {
         Self {
             source,
