@@ -9,6 +9,7 @@ use bamboo_domain::{
 use bamboo_orchestration::parent_work::{
     decide_parent_wait, select_parent_work, ParentWaitDecision,
 };
+use bamboo_orchestration::worker_matching::{assess, Route};
 use serde_json::{json, Value};
 
 const RECENT_MESSAGES: usize = 64;
@@ -220,7 +221,15 @@ pub async fn parent_work_before_wait(
             scheduling_decision(parent, plan_event || !candidates.is_empty())?
         };
     let mut completed = Vec::new();
-    let mut reusable = Vec::new();
+    let preferred = work["ready_task_ids"][0].as_str().and_then(|task_id| {
+        parent
+            .task_list
+            .as_ref()?
+            .items
+            .iter()
+            .find(|item| item.id == task_id)
+    });
+    let mut matches = Vec::new();
     let mut failed = Vec::new();
     for (id, completed_at, status) in candidates {
         let Ok(child) = port.load_child_for_parent(&parent.id, &id).await else {
@@ -238,13 +247,29 @@ pub async fn parent_work_before_wait(
         }
         // Queued input, a reservation or an outstanding question blocks
         // reuse, but does not invalidate an already admitted result.
-        if !child.has_runtime_wait()
-            && !port.is_child_running(&id).await
-            && !port.is_child_stop_unconfirmed(&child).await
-            && port.is_child_idle_for_followup(&id).await
+        let profile =
+            crate::session_app::child_session::named_profile::named_profile_tool_names(&child);
+        let workspace = |s: &Session| s.workspace_path_meta().or_else(|| s.workspace.clone());
+        let route = if profile.is_err() {
+            Route::CheckTools
+        } else if workspace(parent) != workspace(&child) {
+            Route::WorkspaceChanged
+        } else if child.has_runtime_wait()
+            || port.is_child_running(&id).await
+            || port.is_child_stop_unconfirmed(&child).await
+            || !port.is_child_idle_for_followup(&id).await
         {
-            reusable.push(id.clone());
-        }
+            Route::Busy
+        } else {
+            Route::ContinueAssignment
+        };
+        let fit = assess(
+            &child,
+            route,
+            preferred,
+            profile.as_ref().ok().and_then(|p| p.as_deref()),
+        );
+        matches.push((id.clone(), fit));
         completed.push(id);
     }
     if completed.is_empty() && failed.is_empty() && !plan_event {
@@ -260,7 +285,17 @@ pub async fn parent_work_before_wait(
         work["note"] = json!("Advance a ready Task within your authority. Only listed reusable targets are candidates for a follow-up via SubAgent chat. Unfinished children remain tracked. Wait for a specific target or repeat wait to suspend.");
     }
     work["completed_targets"] = json!(completed);
+    matches.sort_by_key(|(_, fit)| std::cmp::Reverse(fit.priority()));
+    let reusable: Vec<_> = matches
+        .iter()
+        .filter(|(_, fit)| fit.route == Route::ContinueAssignment)
+        .map(|(id, _)| id)
+        .collect();
     work["reusable_targets"] = json!(reusable);
+    work["worker_matches"] = json!(matches
+        .iter()
+        .map(|(id, fit)| json!({"target":id,"match":fit}))
+        .collect::<Vec<_>>());
     work["active_count"] = json!(active.len());
     Some(work)
 }

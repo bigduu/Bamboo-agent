@@ -14,6 +14,7 @@ pub mod session_capabilities;
 pub mod ticket_links;
 pub mod work_lifetime;
 pub mod work_review;
+pub mod worker_matching;
 
 use std::{
     collections::{BTreeMap, BTreeSet},

@@ -294,6 +294,10 @@ async fn exercise_parent(queued_and_batched: bool) {
         "{work}"
     );
     assert_eq!(targets.contains(&json!(two)), !queued_and_batched);
+    let matches = work["worker_matches"].as_array().unwrap();
+    assert_eq!(matches.len(), 2);
+    let selected = matches.iter().find(|row| row["target"] == one).unwrap();
+    assert_eq!(selected["match"]["route"], "continue_assignment");
     let target = targets.iter().find(|id| *id == &one).unwrap();
     let saved = state.storage.load_session(&root.id).await.unwrap().unwrap();
     assert_eq!(

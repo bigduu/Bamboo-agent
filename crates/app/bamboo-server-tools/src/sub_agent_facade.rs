@@ -520,6 +520,7 @@ fn project(projection: Projection, input: &Value) -> Value {
                         "failed_targets",
                         "newly_ready",
                         "reusable_targets",
+                        "worker_matches",
                         "active_count",
                         "note",
                     ],

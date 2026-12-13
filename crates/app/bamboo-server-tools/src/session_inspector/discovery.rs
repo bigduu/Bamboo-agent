@@ -16,6 +16,7 @@ use bamboo_engine::ticket_runtime::{
     links::{supervisor_link, TicketLink, TicketSource},
     TICKET_DISPATCH_KEY,
 };
+use bamboo_orchestration::worker_matching::{assess, Route, WorkerMatch};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -135,6 +136,8 @@ pub struct SessionProgressObservation {
     pub completion_verified: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ticket_link: Option<TicketLink>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_match: Option<WorkerMatch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub followup_blocker: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -391,6 +394,27 @@ impl SessionDiscoveryPort for SupervisorSessionDiscovery {
             result.ticket_link =
                 supervisor_link(&self.tickets, &caller.binding.reference, &session);
         }
+        if target.is_some() {
+            // This is persisted history, not a live idle check or an implicit
+            // invitation to reuse user-opened Sessions.
+            let route = if result.followup_blocker.is_some() {
+                Route::InspectTicket
+            } else if session
+                .metadata
+                .get("session.origin.v1")
+                .is_some_and(|s| s == "supervisor_created")
+                && session.kind == bamboo_domain::SessionKind::Root
+                && !session
+                    .agent_runtime_state
+                    .as_ref()
+                    .is_some_and(|s| s.last_human_input.is_some())
+            {
+                Route::VerifyOwner
+            } else {
+                Route::OutsideScope
+            };
+            result.worker_match = Some(assess(&session, route, None, None));
+        }
         result.current_user_target = target;
         Ok(result)
     }
@@ -459,6 +483,7 @@ pub(super) fn progress_observation(
         input_specific: false,
         completion_verified: false,
         ticket_link: None,
+        worker_match: None,
         followup_blocker: None,
         current_user_target: None,
     }

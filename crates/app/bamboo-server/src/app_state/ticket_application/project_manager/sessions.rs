@@ -1,4 +1,5 @@
 use super::*;
+use bamboo_orchestration::worker_matching::{assess, Route};
 
 use bamboo_server_tools::session_inspector::visible_dialogue_page;
 use std::io::ErrorKind;
@@ -244,7 +245,34 @@ impl TicketApplication {
         } else {
             None
         };
+        let route = match &reference {
+            Err("tracked_work") => Route::InspectTicket,
+            Err("workspace_changed") => Route::WorkspaceChanged,
+            Err("parked_for_update" | "awaiting_response") => Route::Blocked,
+            Err(_) => Route::OutsideScope,
+            Ok(_) if running_run_id.is_some() => Route::Busy,
+            Ok(_) => {
+                let backlog = match self.project_work_host() {
+                    Ok(host) => host
+                        .creator
+                        .messenger
+                        .inbox()
+                        .inspect(&session.id)
+                        .await
+                        .ok(),
+                    Err(_) => None,
+                };
+                match backlog {
+                    Some(queue) if queue.pending == 0 && queue.claimed == 0 => {
+                        Route::ContinueAssignment
+                    }
+                    Some(_) => Route::Busy,
+                    None => Route::VerifyOwner,
+                }
+            }
+        };
         json!({
+            "worker_match": assess(session, route, None, None),
             "ticket_link": ticket_link,
             "followup_ref": reference.as_ref().ok(),
             "followup_blocker": reference.as_ref().err(),
