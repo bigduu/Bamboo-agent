@@ -125,6 +125,11 @@ fn temporary_checkout(path: &Path) -> bool {
     ]
     .iter()
     .any(|prefix| path.starts_with(prefix))
+        // Both dispatch paths already require canonical checkout paths.
+        // Canonicalize the OS temp directory too, including Windows prefixes.
+        || std::env::temp_dir()
+            .canonicalize()
+            .is_ok_and(|temp| path.starts_with(temp))
 }
 
 pub(crate) fn dispatch_root<'a>(
@@ -249,11 +254,10 @@ mod tests {
         assert!(!temporary_checkout(Path::new("/var/folders2/task")));
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_configured_temporary_root_does_not_admit_a_managed_start() {
-        let root = tempfile::tempdir_in("/tmp").unwrap();
-        let root = root.path().canonicalize().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
         let settings = WorktreeSettings {
             default_root: Some(root.to_string_lossy().into_owned()),
             ..Default::default()
