@@ -486,7 +486,11 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // reads. They retain their test-utils conditions. Default Storage, Engine,
 // Server and native_work_acceptance cover the new cases. Additive ownership
 // is unchanged.
-const FEATURE_SOURCE_SHA256 = "c995a34a9dea9e3708a483aff31c932618331a7caf410b361c8c353b06d8c51f";
+// #3959-3961 keep the existing ticket-runtime-fixtures and test-utils gates
+// in ticket_application and child_completion. Matching and supervision are
+// ordinary library cases. Host coverage stays in Server and native_work_acceptance.
+// No feature-only cases or additive owners changed.
+const FEATURE_SOURCE_SHA256 = "16313b3622330d38e3e8b0b9e3bcfb869f3fcaa130021b02d21f5102183fbef2";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

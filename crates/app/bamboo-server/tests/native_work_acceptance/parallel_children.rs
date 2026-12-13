@@ -575,6 +575,8 @@ async fn exercise_local_progress(plan: LocalPlan) {
             assert_eq!(reply["ready_task_ids"], json!(["publish"]), "{reply}");
             assert_eq!(reply["newly_ready"], true);
             assert_eq!(reply["completed_targets"], json!([]));
+            assert_eq!(reply["worker_matches"].as_array().unwrap().len(), 2);
+            assert_eq!(reply["reusable_targets"], json!([]));
             assert_eq!(reply["blocked_task_ids"], json!(["combine"]));
             followup
         } else {

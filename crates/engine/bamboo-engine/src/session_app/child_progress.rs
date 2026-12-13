@@ -29,9 +29,10 @@ impl ProgressCheck {
         activity: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Option<Self> {
-        // A single selected target is an explicit instruction to wait.
+        // A single remaining lane needs proof that the wait was broad.
+        // Read that receipt only after confirming an actionable observation.
         if wait.wait_for != ChildWaitPolicy::All
-            || wait.child_session_ids.len() < 2
+            || (wait.child_session_ids.len() == 1 && wait.registered_by_tool_call_id.is_none())
             || !wait.child_session_ids.contains(&child.id)
             || wait.provisional_deliveries.contains_key(&child.id)
             || !matches!(runner.status, AgentStatus::Running)
@@ -67,7 +68,13 @@ impl ProgressCheck {
             birth: child.created_at,
             launch: child.child_launch_generation(),
             run: runner.run_id.clone(),
-            activity,
+            // New activity ends a quiet interval. It must not create another
+            // notification for the same blocker or budget in a live run.
+            activity: if action == Intervention::CheckProgress {
+                activity
+            } else {
+                runner.started_at
+            },
             action,
         })
     }
@@ -126,6 +133,18 @@ impl ChildCompletionCoordinator {
         child: &Session,
         check: &ProgressCheck,
     ) -> bool {
+        if wait.child_session_ids.len() == 1 {
+            let Some(snapshot) = self.load_session(&parent.id).await else {
+                return false;
+            };
+            if snapshot.created_at != parent.created_at
+                || snapshot.check_conversation_generation(parent).is_err()
+                || read_runtime_state(&snapshot).waiting_for_children.as_ref() != Some(wait)
+                || !parent_work::has_broad_wait_receipt(&snapshot, wait)
+            {
+                return false;
+            }
+        }
         let Some(runner) = self.agent_runners.read().await.get(&child.id).cloned() else {
             return false;
         };

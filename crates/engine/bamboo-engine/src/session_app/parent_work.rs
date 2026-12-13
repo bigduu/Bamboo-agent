@@ -29,6 +29,33 @@ pub(crate) fn ready_ids(parent: &Session) -> Vec<String> {
         .unwrap_or_default()
 }
 
+pub(super) fn has_broad_wait_receipt(
+    parent: &Session,
+    wait: &bamboo_domain::WaitingForChildrenState,
+) -> bool {
+    let Some(call_id) = wait
+        .registered_by_tool_call_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+    else {
+        return false;
+    };
+    parent
+        .messages
+        .iter()
+        .rev()
+        .take(RECENT_MESSAGES)
+        .find(|msg| msg.role == Role::Tool && msg.tool_call_id.as_deref() == Some(call_id))
+        .is_some_and(|msg| {
+            msg.created_at >= wait.registered_at
+                && msg.tool_success == Some(true)
+                && msg
+                    .metadata
+                    .as_ref()
+                    .is_some_and(|meta| meta[PARENT_WORK_CONSIDERED] == true)
+        })
+}
+
 // Only a newly visible ready ID matters. Activity, note edits and repeating
 // an unchanged Task update cannot keep a Parent awake.
 fn newly_ready(parent: &Session) -> bool {
@@ -72,6 +99,14 @@ fn terminal_siblings(
     parent: &Session,
     active: &[String],
 ) -> Vec<(String, chrono::DateTime<chrono::Utc>, String)> {
+    sibling_outcomes(parent, active, false)
+}
+
+fn sibling_outcomes(
+    parent: &Session,
+    active: &[String],
+    include_handled: bool,
+) -> Vec<(String, chrono::DateTime<chrono::Utc>, String)> {
     let Some(wait) = parent
         .agent_runtime_state
         .as_ref()
@@ -89,7 +124,7 @@ fn terminal_siblings(
     }
     let forwarded = bamboo_agent_core::tools::context::forwarded_parent_outcomes(&parent.id);
     let mut completed = Vec::new();
-    for envelope in recent_outcomes(parent, false) {
+    for envelope in recent_outcomes(parent, include_handled) {
         let SessionMessageBody::ChildOutcome(outcome) = &envelope.body else {
             continue;
         };
@@ -229,9 +264,20 @@ pub async fn parent_work_before_wait(
             .iter()
             .find(|item| item.id == task_id)
     });
+    // A new Task may match a previously considered Worker. Recheck that
+    // Worker without repeating its outcome or presenting it as newly done.
     let mut matches = Vec::new();
     let mut failed = Vec::new();
-    for (id, completed_at, status) in candidates {
+    let observations = if plan_event {
+        sibling_outcomes(parent, active, true)
+    } else {
+        candidates.clone()
+    };
+    for (id, completed_at, status) in observations {
+        let fresh = candidates.iter().any(|(target, _, _)| target == &id);
+        if !fresh && status != "completed" {
+            continue;
+        }
         let Ok(child) = port.load_child_for_parent(&parent.id, &id).await else {
             continue;
         };
@@ -269,8 +315,10 @@ pub async fn parent_work_before_wait(
             preferred,
             profile.as_ref().ok().and_then(|p| p.as_deref()),
         );
-        matches.push((id.clone(), fit));
-        completed.push(id);
+        if fresh {
+            completed.push(id.clone());
+        }
+        matches.push((id, fit));
     }
     if completed.is_empty() && failed.is_empty() && !plan_event {
         return None;
@@ -469,6 +517,8 @@ mod tests {
         let mut restored: Session =
             serde_json::from_slice(&serde_json::to_vec(&parent).unwrap()).unwrap();
         assert!(newly_ready(&restored));
+        assert!(terminal_siblings(&restored, &["slow".into()]).is_empty());
+        assert_eq!(sibling_outcomes(&restored, &["slow".into()], true).len(), 1);
         assert_eq!(
             worker_parent_work(&restored).unwrap().1["ready_task_ids"],
             json!(["apply"])

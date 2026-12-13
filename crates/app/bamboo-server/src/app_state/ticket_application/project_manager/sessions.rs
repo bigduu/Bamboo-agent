@@ -1,4 +1,5 @@
 use super::*;
+use bamboo_orchestration::supervision::ObservedWrites;
 use bamboo_orchestration::worker_matching::{assess, Route};
 
 use bamboo_server_tools::session_inspector::visible_dialogue_page;
@@ -108,26 +109,15 @@ impl TicketApplication {
         let project = self.verify_project_manager(caller).await?;
         let tickets = TicketPage::new();
         let mut sessions = Vec::with_capacity(targets.len());
+        let mut writes = Vec::new();
         for (_, session) in &targets {
-            let mut row = self
+            let row = self
                 .session_summary(caller, &project, session, &tickets)
                 .await;
-            let conflicts: Vec<_> = targets
-                .iter()
-                .filter(|(_, peer)| {
-                    session.id != peer.id
-                        && session.last_run_status().as_deref() == Some("running")
-                        && peer.last_run_status().as_deref() == Some("running")
-                        && bamboo_orchestration::supervision::overlapping_writes(session, peer)
-                })
-                .map(|(_, peer)| &peer.id)
-                .take(4)
-                .collect();
-            if !conflicts.is_empty() {
-                row["coordinate_writes_with"] = json!(conflicts);
-            }
+            collect_writes(&mut writes, &sessions, session);
             sessions.push(row);
         }
+        annotate_conflicts(&mut sessions, &writes);
         Ok(json!({
             "project_id": project.id,
             "sessions": sessions,
@@ -151,6 +141,7 @@ impl TicketApplication {
         }
         let tickets = TicketPage::new();
         let mut sessions = Vec::with_capacity(ids.len());
+        let mut writes = Vec::new();
         for (index, id) in ids.into_iter().enumerate() {
             if validate_session_target(&id).is_err() {
                 sessions.push(json!({"index":index,"available":false,"code":"invalid_session_id"}));
@@ -171,8 +162,10 @@ impl TicketApplication {
             row["available"] = json!(true);
             row["latest_visible_message"] =
                 visible_dialogue_page(&session, None, Some(1))["messages"][0].clone();
+            collect_writes(&mut writes, &sessions, &session);
             sessions.push(row);
         }
+        annotate_conflicts(&mut sessions, &writes);
         if self.verify_project_manager(caller).await?.id != project.id {
             return Err(Error::ScopeDenied("Project Manager binding changed".into()));
         }
@@ -201,6 +194,33 @@ impl TicketApplication {
             "session": self.session_summary(caller, &project, &session, &TicketPage::new()).await,
             "history": visible_dialogue_page(&session, offset, Some(limit)),
         }))
+    }
+}
+
+fn collect_writes(
+    writes: &mut Vec<(usize, String, ObservedWrites)>,
+    rows: &[Value],
+    session: &Session,
+) {
+    if let Some(evidence) = ObservedWrites::current(session) {
+        writes.push((rows.len(), session.id.clone(), evidence));
+    }
+}
+
+fn annotate_conflicts(rows: &mut [Value], writes: &[(usize, String, ObservedWrites)]) {
+    for (index, id, current) in writes {
+        let mut conflicts = Vec::new();
+        for (_, other_id, other) in writes {
+            if other_id != id && !conflicts.contains(&other_id) && current.overlaps(other) {
+                conflicts.push(other_id);
+                if conflicts.len() == 4 {
+                    break;
+                }
+            }
+        }
+        if !conflicts.is_empty() {
+            rows[*index]["coordinate_writes_with"] = json!(conflicts);
+        }
     }
 }
 

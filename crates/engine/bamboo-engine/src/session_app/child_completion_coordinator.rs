@@ -8629,6 +8629,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn progress_check_for_last_lane_requires_this_broad_wait_receipt() {
+        for (receipt_id, broad, expected) in [
+            ("current", true, 1),
+            ("current", false, 0),
+            ("other", true, 0),
+        ] {
+            let (_home, store, inbox, coordinator, _, launches) = completion_inbox_fixture().await;
+            let id = "last-lane-parent";
+            save_waiting_test_parent(&store, id, vec!["last".into()], ChildWaitPolicy::All).await;
+            let mut parent = store.load_session(id).await.unwrap().unwrap();
+            let mut runtime = read_runtime_state(&parent);
+            let wait = runtime.waiting_for_children.as_mut().unwrap();
+            wait.registered_by_tool_call_id = Some("current".into());
+            let wait = wait.clone();
+            write_runtime_state(&mut parent, &runtime);
+            let mut msg = bamboo_domain::Message::tool_result(receipt_id, "waiting");
+            msg.metadata = Some(serde_json::json!({(PARENT_WORK_CONSIDERED): broad}));
+            parent.messages.push(msg);
+            store.save_session(&parent).await.unwrap();
+            let now = Utc::now();
+            let mut child = Session::new_child_of("last", &parent, "model", "Child");
+            let mut runner = AgentRunner::new();
+            runner.status = AgentStatus::Running;
+            runner.started_at = now - chrono::TimeDelta::seconds(160);
+            runner.last_event_at = Some(now - chrono::TimeDelta::seconds(140));
+            child.set_host_run_id(&runner.run_id);
+            child.set_last_run_status("running");
+            store.save_session(&child).await.unwrap();
+            coordinator
+                .agent_runners
+                .write()
+                .await
+                .insert(child.id, runner);
+            coordinator
+                .sweep_child_wait_at_for_test(
+                    id,
+                    wait.clone(),
+                    now + chrono::TimeDelta::seconds(30),
+                )
+                .await;
+            assert_eq!(
+                launches.load(Ordering::SeqCst),
+                expected,
+                "{receipt_id}, broad={broad}"
+            );
+            assert_eq!(inbox.claim(id, 8).await.unwrap().len(), expected);
+            assert_eq!(
+                read_runtime_state(&store.load_session(id).await.unwrap().unwrap())
+                    .waiting_for_children,
+                Some(wait)
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn unconfirmed_stop_notice_retries_staged_wake_after_reopen() {
         let (temp, store, inbox, coordinator, _, _) = completion_inbox_fixture().await;
         let id = "staged-parent";

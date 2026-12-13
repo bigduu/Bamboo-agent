@@ -140,13 +140,29 @@ pub fn intervention(worker: &Session, live: Activity, now: DateTime<Utc>) -> Opt
         .map(|_| CheckProgress)
 }
 
-/// Exact evidence only. Never send file names or filesystem paths back to a
-/// coordinator, and never infer write intent from sharing a repository.
-pub fn overlapping_writes(left: &Session, right: &Session) -> bool {
-    fn writes(s: &Session) -> std::collections::HashSet<&str> {
-        s.task_list
+/// Exact evidence only. Retain bounded references, never transcripts, and
+/// expose peer IDs only. Sharing a repository alone does not imply a conflict.
+pub struct ObservedWrites {
+    project: Option<String>,
+    workspace: String,
+    files: std::collections::HashSet<String>,
+}
+
+impl ObservedWrites {
+    pub fn current(session: &Session) -> Option<Self> {
+        if session.last_run_status().as_deref() != Some("running") {
+            return None;
+        }
+        let workspace = session
+            .workspace_path_meta()
+            .or_else(|| session.workspace.clone())?;
+        if workspace.trim().is_empty() {
+            return None;
+        }
+        let mut files = session
+            .task_list
             .iter()
-            .filter(|list| list.session_id == s.id)
+            .filter(|list| list.session_id == session.id)
             .flat_map(|list| &list.items)
             .filter(|task| task.status == TaskItemStatus::InProgress)
             .flat_map(|task| &task.evidence)
@@ -159,13 +175,61 @@ pub fn overlapping_writes(left: &Session, right: &Session) -> bool {
                     )
             })
             .filter_map(|item| item.reference.as_deref())
-            .filter(|r| !r.trim().is_empty())
+            .filter(|r| !r.trim().is_empty() && r.len() <= 4096)
             .take(64)
-            .collect()
+            .map(str::to_owned)
+            .collect::<std::collections::HashSet<_>>();
+
+        // Compact lists may omit messages. Explicit session inspections can
+        // additionally use the Host's structured Edit/Write receipts.
+        #[derive(Deserialize)]
+        struct Receipt {
+            operation: String,
+            file_path: String,
+        }
+        for msg in session
+            .messages
+            .iter()
+            .rev()
+            .take(64)
+            .take_while(|msg| msg.role != bamboo_domain::Role::User)
+            .filter(|msg| {
+                msg.role == bamboo_domain::Role::Tool
+                    && msg.tool_success == Some(true)
+                    && !msg.compressed
+                    && msg.content.len() <= 128 * 1024
+                    && msg.metadata.as_ref().is_some_and(|meta| {
+                        meta["success"] == true
+                            && matches!(meta["tool_name"].as_str(), Some("Edit" | "Write"))
+                    })
+            })
+            .take(8)
+        {
+            let Ok(receipt) = serde_json::from_str::<Receipt>(&msg.content) else {
+                continue;
+            };
+            if msg
+                .metadata
+                .as_ref()
+                .is_some_and(|meta| meta["tool_name"] == receipt.operation)
+                && !receipt.file_path.trim().is_empty()
+                && receipt.file_path.len() <= 4096
+            {
+                files.insert(receipt.file_path);
+            }
+        }
+        (!files.is_empty()).then(|| Self {
+            project: session.project_id_meta(),
+            workspace,
+            files,
+        })
     }
-    let workspace = |s: &Session| s.workspace_path_meta().or_else(|| s.workspace.clone());
-    workspace(left).is_some_and(|path| !path.is_empty() && workspace(right).as_ref() == Some(&path))
-        && !writes(left).is_disjoint(&writes(right))
+
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.project == other.project
+            && self.workspace == other.workspace
+            && !self.files.is_disjoint(&other.files)
+    }
 }
 
 #[cfg(test)]
@@ -215,10 +279,44 @@ mod tests {
         );
     }
 
+    fn overlapping_writes(a: &Session, b: &Session) -> bool {
+        ObservedWrites::current(a)
+            .zip(ObservedWrites::current(b))
+            .is_some_and(|(a, b)| a.overlaps(&b))
+    }
+
+    #[test]
+    fn write_receipts_require_a_matching_successful_tool_in_the_active_turn() {
+        let mut a = Session::new("a", "local");
+        a.set_last_run_status("running");
+        a.set_workspace_path_meta("/project");
+        let mut receipt = bamboo_domain::Message::tool_result(
+            "call",
+            r#"{"operation":"Edit","file_path":"/project/lib.rs"}"#,
+        );
+        receipt.metadata = Some(serde_json::json!({"tool_name":"Edit","success":true}));
+        a.messages.push(receipt);
+        let mut b = a.clone();
+        b.id = "b".into();
+        assert!(overlapping_writes(&a, &b));
+        b.messages[0].tool_success = Some(false);
+        assert!(!overlapping_writes(&a, &b));
+        b.messages[0].tool_success = Some(true);
+        b.messages[0].metadata.as_mut().unwrap()["tool_name"] = "Read".into();
+        assert!(!overlapping_writes(&a, &b));
+        b.messages[0].metadata.as_mut().unwrap()["tool_name"] = "Edit".into();
+        b.messages.push(bamboo_domain::Message::user("next"));
+        assert!(!overlapping_writes(&a, &b));
+        b.messages.pop();
+        b.set_last_run_status("completed");
+        assert!(!overlapping_writes(&a, &b));
+    }
+
     #[test]
     fn workspace_and_file_evidence_must_both_match() {
         let mut a = Session::new("a", "local");
         a.set_workspace_path_meta("/project");
+        a.set_last_run_status("running");
         let now = Utc::now();
         a.task_list = Some(bamboo_domain::TaskList {
             session_id: a.id.clone(),
