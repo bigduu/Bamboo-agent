@@ -379,6 +379,18 @@ async fn project_manager_continues_three_workers_without_replacing_or_repeating_
         pending["results"][0]["activation"], "activation_retry_required",
         "{pending}"
     );
+    let mut old_selection = queued.clone();
+    old_selection["instructions"][0]["target_ref"] =
+        progress["sessions"][3]["followup_ref"].clone();
+    let observed = project_tool(&state, &manager, TOOL, old_selection, true).await;
+    assert_eq!(
+        observed["results"][0]["message_id"],
+        pending["results"][0]["message_id"]
+    );
+    assert_eq!(
+        observed["results"][0]["activation"], "pending_activation_deferred",
+        "{observed}"
+    );
     let mut paused = state.storage.load_session(&ids[2]).await.unwrap().unwrap();
     paused.set_pending_question(
         "question".into(),
@@ -416,6 +428,30 @@ async fn project_manager_continues_three_workers_without_replacing_or_repeating_
         blocked["results"][0]["code"], "awaiting_response",
         "{blocked}"
     );
+    // A lost response can be recovered under a new Plan overlay. The same
+    // stale selection must not publish a new instruction or wake the Worker.
+    let mut planned = state.storage.load_session(&ids[0]).await.unwrap().unwrap();
+    planned
+        .agent_runtime_state
+        .get_or_insert_default()
+        .plan_mode = Some(
+        serde_json::from_value(
+            json!({"entered_at":chrono::Utc::now(),"pre_permission_mode":"default"}),
+        )
+        .unwrap(),
+    );
+    state.storage.save_session(&planned).await.unwrap();
+    let mut stale = batch["instructions"][0].clone();
+    stale["operation_id"] = json!(uuid::Uuid::new_v4());
+    let rejected = project_tool(
+        &state,
+        &manager,
+        TOOL,
+        json!({"action":"followup_sessions","instructions":[stale]}),
+        false,
+    )
+    .await;
+    assert_eq!(rejected["results"][0]["code"], "stale_target", "{rejected}");
     let replay = project_tool(&state, &manager, TOOL, batch.clone(), true).await;
     for i in [0, 2] {
         assert_eq!(

@@ -1365,6 +1365,10 @@ pub enum ProjectWorkerDelivery {
 /// Worker under the final writer's Session locks. A creation permit and a
 /// same-Project listing grant no continuation authority.
 pub trait ProjectWorkerFollowupProof: Send + Sync {
+    /// A stale selection can still recover a matching receipt, but cannot
+    /// publish new input or request activation.
+    fn receipt_only(&self) -> bool;
+
     fn retain(
         &self,
         manager: &super::Session,

@@ -245,7 +245,10 @@ Peer send and legacy followup restrictions apply to every valid target.
 Run-bound corrections also honor peer steering restrictions. A Deny blocks
 the batch and an Ask requires approval for the original call. Queued and
 claimed interactive input blocks new Manager instructions. An exact retry
-can still recover a committed receipt while the Worker awaits a human answer.
+can still recover a committed receipt while the Worker awaits a human answer
+or after the selection becomes stale. Retrieval requires current authority
+and a match on the original operation, message, intent and Worker lifetime.
+A stale selection cannot publish new input or reactivate the Worker.
 A receipt marked `pending_activation_deferred` remains queued until the block
 clears. Keep its original UUID when retrying.
 

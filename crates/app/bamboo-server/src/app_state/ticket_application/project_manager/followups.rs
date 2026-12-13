@@ -131,10 +131,15 @@ struct WorkerProof<'a> {
     manager: ProjectManagerRootProof<'a>,
     caller: &'a SessionCallerReference,
     project: &'a ProjectManifest,
-    target_ref: &'a str,
+    current_ref: &'a str,
+    requested_ref: &'a str,
 }
 
 impl ProjectWorkerFollowupProof for WorkerProof<'_> {
+    fn receipt_only(&self) -> bool {
+        self.current_ref != self.requested_ref
+    }
+
     fn retain(&self, manager: &Session, worker: &Session) -> io::Result<Box<dyn Send + Sync>> {
         let lease = self.manager.retain(manager, worker)?;
         if !self.caller.matches_session(manager)
@@ -143,7 +148,7 @@ impl ProjectWorkerFollowupProof for WorkerProof<'_> {
                 .as_ref()
                 .is_some_and(|state| state.plan_mode.is_some())
             || !worker_reference(self.caller, self.project, worker)
-                .is_ok_and(|current| current.as_str() == self.target_ref)
+                .is_ok_and(|current| current.as_str() == self.current_ref)
         {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -248,11 +253,10 @@ async fn send(
     else {
         return rejected("target_unavailable");
     };
-    match admitted_worker_reference(host, caller, project, &worker).await {
+    let current = match admitted_worker_reference(host, caller, project, &worker).await {
         Err(code) => return rejected(code),
-        Ok(reference) if reference.as_str() != item.target_ref => return rejected("stale_target"),
-        Ok(_) => {}
-    }
+        Ok(reference) => reference,
+    };
     let Some(project_path) = project.project_path.as_deref() else {
         return rejected("workspace_unavailable");
     };
@@ -264,7 +268,8 @@ async fn send(
         },
         caller,
         project,
-        target_ref: &item.target_ref,
+        current_ref: current.as_str(),
+        requested_ref: &item.target_ref,
     };
     let delivery = host
         .creator
@@ -304,7 +309,7 @@ async fn send(
         Err(SessionMessengerError::Inbox(SessionInboxError::InvalidClaim(reason)))
             if matches!(
                 reason.as_str(),
-                "awaiting_response" | "parked_for_update" | "pending_human_input"
+                "awaiting_response" | "parked_for_update" | "pending_human_input" | "stale_target"
             ) =>
         {
             return rejected(&reason)

@@ -47,6 +47,16 @@ pub fn followup_reference(
         Some(first) => json!([identity, first]),
         None => identity,
     };
+    // Respond records the concrete tool-result occurrence for each answer,
+    // including Plan approval. A completed enter/exit cycle must not revive
+    // the observation from before that decision.
+    let identity = match worker
+        .metadata
+        .get(bamboo_domain::CONSUMED_RESPONSE_OCCURRENCES_KEY)
+    {
+        Some(answers) => json!([identity, {"answered": answers}]),
+        None => identity,
+    };
     // Plan is a read-only overlay independent of the requested permission
     // mode. Bind the entry, not the changing plan phase or file contents.
     let identity = match runtime.and_then(|state| state.plan_mode.as_ref()) {
@@ -144,6 +154,17 @@ mod tests {
             .take()
             .unwrap();
         assert_ne!(select(&worker), planning);
+        // Respond checkpoints the exit approval together with the overlay.
+        worker.metadata.insert(
+            bamboo_domain::CONSUMED_RESPONSE_OCCURRENCES_KEY.into(),
+            json!([bamboo_domain::ResponseOccurrence {
+                tool_call_id: "exit".into(),
+                tool_result_message_id: "answer".into(),
+                permission_generation: None,
+            }])
+            .to_string(),
+        );
+        assert_ne!(select(&worker), before);
         plan.entered_at += chrono::Duration::seconds(1);
         worker.agent_runtime_state.as_mut().unwrap().plan_mode = Some(plan);
         assert_ne!(select(&worker), planning);

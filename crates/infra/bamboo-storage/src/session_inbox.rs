@@ -3647,11 +3647,9 @@ impl FileSessionInbox {
                 _ => None,
             });
         let worker_admission = match general_authority {
-            Some(InboxAuthority::ProjectPeer { _guard }) if _guard.is_manager_followup() => Some(
-                bamboo_domain::session::inbox::ProjectWorkerInstruction::admission_blocker(
-                    &_guard.target,
-                ),
-            ),
+            Some(InboxAuthority::ProjectPeer { _guard }) if _guard.is_manager_followup() => {
+                Some(_guard.worker_blocker())
+            }
             _ => None,
         };
         let supervisor_guard = general_authority.and_then(GuardedSupervisorRoot::from_authority);
@@ -3759,7 +3757,7 @@ impl FileSessionInbox {
         // This closes the legacy-migration crash window (deliver succeeded,
         // source clear did not) without letting deterministic retries fill the
         // bounded backlog.
-        let mode = if expected.is_some() {
+        let mode = if expected.is_some() || matches!(worker_admission, Some(Some(_))) {
             ReceiptLookupMode::Observe {
                 max_bytes: self.max_transport_bytes(),
             }
@@ -5736,11 +5734,7 @@ impl SessionInboxPort for FileSessionInbox {
                 SessionInboxError::Storage(error.to_string())
             }
         })?;
-        let defer_activation =
-            bamboo_domain::session::inbox::ProjectWorkerInstruction::admission_blocker(
-                &guard.target,
-            )
-            .is_some();
+        let defer_activation = guard.worker_blocker().is_some();
         let authority = InboxAuthority::ProjectPeer {
             _guard: Box::new(guard),
         };
