@@ -69,6 +69,37 @@ fn legacy_first_input(
     })
 }
 
+async fn recover_legacy_input(
+    host: &managed_work::ManagedWorkHost,
+    caller: &SessionCallerReference,
+    worker: &Session,
+) -> std::result::Result<SessionMessageId, &'static str> {
+    if let Some(id) = host
+        .creator
+        .operations
+        .legacy_root_first_input(&worker.id, worker.created_at)
+        .await
+        .map_err(|_| "first_input_unavailable")?
+    {
+        return Ok(id);
+    }
+    // receipt_pending: the Inbox may have checkpointed the original
+    // message before the creator could save its outer delivery receipt.
+    if let Some(first) = legacy_first_input(caller, worker) {
+        return Ok(first);
+    }
+    let history = host
+        .creator
+        .store
+        .load_same_project_root_history(caller, &worker.id)
+        .await
+        .map_err(|_| "first_input_unavailable")?;
+    if history.created_at != worker.created_at {
+        return Err("stale_target");
+    }
+    legacy_first_input(caller, &history).ok_or("first_input_pending")
+}
+
 pub(super) async fn admitted_worker_reference(
     host: &managed_work::ManagedWorkHost,
     caller: &SessionCallerReference,
@@ -78,19 +109,8 @@ pub(super) async fn admitted_worker_reference(
     let reference = worker_reference(caller, project, worker)?;
     let first = if let Some(id) = worker.metadata.get(project_worker::FIRST_INPUT_KEY) {
         SessionMessageId::parse(id.clone()).map_err(|_| "first_input_unavailable")?
-    } else if let Some(first) = legacy_first_input(caller, worker) {
-        first
     } else {
-        let history = host
-            .creator
-            .store
-            .load_same_project_root_history(caller, &worker.id)
-            .await
-            .map_err(|_| "first_input_unavailable")?;
-        if history.created_at != worker.created_at {
-            return Err("stale_target");
-        }
-        legacy_first_input(caller, &history).ok_or("first_input_pending")?
+        recover_legacy_input(host, caller, worker).await?
     };
     // This permanent receipt is recorded only after a durable transcript
     // checkpoint. The final proof rechecks the address and Worker lifetime.

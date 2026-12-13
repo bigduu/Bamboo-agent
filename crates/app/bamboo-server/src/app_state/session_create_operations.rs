@@ -5,6 +5,7 @@
 //! never contain the raw idempotency key, title, prompt, workspace path, or
 //! provider configuration.
 
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -144,6 +145,9 @@ impl SessionCreateOperationRecord {
 pub(crate) struct SessionCreateOperationStore {
     root: PathBuf,
     locks: Vec<Arc<Mutex<()>>>,
+    // Older Project Workers predate the embedded first-input address.
+    // Reuse the existing startup scan to locate retained reservations.
+    legacy_roots: tokio::sync::RwLock<HashMap<Uuid, String>>,
 }
 
 pub(crate) struct SessionCreateOperationGuard {
@@ -162,6 +166,7 @@ impl SessionCreateOperationStore {
         Self {
             root: app_data_dir.join("session-create-operations").join("v1"),
             locks: (0..LOCK_SHARDS).map(|_| Arc::new(Mutex::new(()))).collect(),
+            legacy_roots: tokio::sync::RwLock::default(),
         }
     }
 
@@ -342,6 +347,7 @@ impl SessionCreateOperationStore {
             }
         }
 
+        let mut legacy_roots = HashMap::new();
         let mut deleted = 0;
         for digest in candidates {
             match self.load_raw(&digest).await {
@@ -363,6 +369,15 @@ impl SessionCreateOperationStore {
                         }
                     }
                 }
+                Ok(Some(record)) if record.expires_at.is_none() => {
+                    // host_session_create_identity reserves the UUID from
+                    // the digest prefix. Include pending reservations too.
+                    if let Ok(id) = Uuid::parse_str(&record.session_id) {
+                        if digest.starts_with(&id.simple().to_string()) {
+                            legacy_roots.insert(id, digest);
+                        }
+                    }
+                }
                 Ok(_) => {}
                 Err(error) if error.kind() == io::ErrorKind::InvalidData => {
                     tracing::warn!(
@@ -376,7 +391,72 @@ impl SessionCreateOperationStore {
                 Err(error) => return Err(error),
             }
         }
+        self.legacy_roots.write().await.extend(legacy_roots);
         Ok(deleted)
+    }
+
+    // An older process may have created the reservation since startup, or
+    // cleanup may have stopped on an unrelated I/O error. Only a matching
+    // filename is read. Keep subsequent lookups independent of directory size.
+    async fn legacy_root_digest(&self, id: Uuid) -> io::Result<Option<String>> {
+        if let Some(digest) = self.legacy_roots.read().await.get(&id) {
+            return Ok(Some(digest.clone()));
+        }
+        let prefix = id.simple().to_string();
+        let mut entries = match tokio::fs::read_dir(&self.root).await {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        while let Some(entry) = entries.next_entry().await? {
+            let name = entry.file_name();
+            let Some(digest) = name.to_str().and_then(|name| name.strip_suffix(".json")) else {
+                continue;
+            };
+            if digest.starts_with(&prefix)
+                && validate_digest(digest).is_ok()
+                && entry.file_type().await?.is_file()
+            {
+                self.legacy_roots
+                    .write()
+                    .await
+                    .insert(id, digest.to_owned());
+                return Ok(Some(digest.to_owned()));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The index is a locator only. Check the actual record for the reserved
+    /// lifetime on each read, including a pending creation repaired by retry.
+    pub(super) async fn legacy_root_first_input(
+        &self,
+        session_id: &str,
+        birth: DateTime<Utc>,
+    ) -> io::Result<Option<bamboo_domain::SessionMessageId>> {
+        let id = Uuid::parse_str(session_id).map_err(io::Error::other)?;
+        let Some(digest) = self.legacy_root_digest(id).await? else {
+            return Ok(None);
+        };
+        let Some(record) = self.load(&digest).await? else {
+            return Ok(None);
+        };
+        if record.session_id != session_id
+            || record.created_at != birth
+            || record.expires_at.is_some()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Root reservation changed",
+            ));
+        }
+        record
+            .supervised_delivery
+            .map(|delivery| {
+                bamboo_domain::SessionMessageId::parse(delivery.receipt_id)
+                    .map_err(io::Error::other)
+            })
+            .transpose()
     }
 
     fn path_for(&self, key_digest: &str) -> PathBuf {
@@ -508,6 +588,51 @@ mod tests {
             payload_fingerprint(&left).unwrap(),
             payload_fingerprint(&right).unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn legacy_root_receipt_tracks_the_reserved_lifetime_without_the_creator() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionCreateOperationStore::new(dir.path());
+        let digest = key_digest("old Project Manager reservation");
+        let id = Uuid::parse_str(&digest[..32]).unwrap().to_string();
+        let mut record =
+            SessionCreateOperationRecord::pending(digest, key_digest("payload"), id.clone());
+        let birth = record.created_at;
+        store.save(&record).await.unwrap();
+        let reopened = SessionCreateOperationStore::new(dir.path());
+        reopened.prune_expired().await.unwrap();
+        assert!(reopened
+            .legacy_root_first_input(&id, birth)
+            .await
+            .unwrap()
+            .is_none());
+        record.supervised_delivery = Some(SupervisedRootDelivery {
+            receipt_id: "first-message".into(),
+            generation: 1,
+            activation: "activation_pending".into(),
+        });
+        store.save(&record).await.unwrap();
+        assert_eq!(
+            reopened
+                .legacy_root_first_input(&id, birth)
+                .await
+                .unwrap()
+                .unwrap()
+                .as_str(),
+            "first-message"
+        );
+        // A second process without the startup index can locate the same receipt.
+        let cold = SessionCreateOperationStore::new(dir.path());
+        assert!(cold
+            .legacy_root_first_input(&id, birth)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(reopened
+            .legacy_root_first_input(&id, birth + Duration::seconds(1))
+            .await
+            .is_err());
     }
 
     #[tokio::test]

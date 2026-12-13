@@ -32,19 +32,24 @@ pub fn followup_reference(
     let runtime = worker.agent_runtime_state.as_ref();
     // Changes to dialogue and progress are expected. A new lifetime, reset,
     // permission change or Human takeover requires a fresh observation.
+    let identity = json!([
+        caller.session_id,
+        caller.created_at,
+        caller.conversation_reset,
+        project,
+        target,
+        worker.workspace_path_meta(),
+        runtime.map(|s| s.effective_permission_mode()),
+        runtime.and_then(|s| s.last_human_input.as_ref())
+    ]);
+    // Keep the original v1 selector for Workers without an embedded address.
+    let identity = match worker.metadata.get(FIRST_INPUT_KEY) {
+        Some(first) => json!([identity, first]),
+        None => identity,
+    };
     Ok(SessionMessageId::stable(
         "project-worker-followup:v1",
-        &json!([
-            caller.session_id,
-            caller.created_at,
-            caller.conversation_reset,
-            project,
-            target,
-            worker.metadata.get(FIRST_INPUT_KEY),
-            worker.workspace_path_meta(),
-            runtime.map(|s| s.effective_permission_mode()),
-            runtime.and_then(|s| s.last_human_input.as_ref())
-        ]),
+        &identity,
     ))
 }
 
