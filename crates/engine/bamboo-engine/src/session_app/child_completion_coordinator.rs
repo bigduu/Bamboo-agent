@@ -7645,6 +7645,69 @@ mod tests {
     }
 
     #[test]
+    fn malformed_child_report_diagnostics_reach_the_sealed_parent_notice() {
+        use serde_json::json;
+        let mut parent = Session::new("parent", "model");
+        parent.add_message(Message::user("required source"));
+        let report = typed_test_report();
+        let mut missing = report.clone();
+        missing.as_object_mut().unwrap().remove("summary");
+        let mut wrong = report.clone();
+        wrong["summary"] = json!({"UNTRUSTED_FIELD":"UNTRUSTED_TEXT"});
+        let mut hash = report.clone();
+        hash["reported_evidence"][0]["sha256"] = json!("UNTRUSTED_HASH");
+        let mut unknown = report.clone();
+        unknown["UNTRUSTED_KEY"] = json!(42);
+        for (content, field, observed) in [
+            (missing.to_string(), "summary", "missing"),
+            (wrong.to_string(), "summary", "object"),
+            (
+                format!("{}{}", " ".repeat(8193), wrong),
+                "summary",
+                "object",
+            ),
+            (
+                hash.to_string(),
+                "reported_evidence.sha256",
+                "invalid_format",
+            ),
+            (unknown.to_string(), "report", "unknown_field"),
+            (
+                r#"{"summary":"UNTRUSTED_TEXT","summary":42}"#.into(),
+                "report",
+                "duplicate_key",
+            ),
+            ("{UNTRUSTED_JSON".into(), "report", "invalid_json"),
+        ] {
+            let child = typed_test_child(&parent, "malformed-child", &content);
+            let completion = typed_test_completion(&child);
+            let value = sealed_child_report(&completion, &child, &parent).unwrap();
+            assert_eq!(value["available"], false);
+            assert_eq!(value["reason"], "report_malformed");
+            assert_eq!(value["diagnostic"]["field"], field, "{value}");
+            assert_eq!(value["diagnostic"]["observed"], observed);
+            assert!(!value["diagnostic"]["expected"].as_str().unwrap().is_empty());
+            assert!(!value.to_string().contains("UNTRUSTED"));
+            assert!(value.get("child_report").is_none());
+            assert!(value.get("host_observation").is_none());
+            let notice = typed_child_resume_message(&completion, 0, &value);
+            assert!(fits_child_result_budget(&notice));
+            assert!(notice.content.contains(observed));
+            assert!(!notice.content.contains("UNTRUSTED"));
+        }
+    }
+
+    fn expected_unavailable_projection(reason: &str) -> serde_json::Value {
+        let mut value = unavailable_child_result("typed_result", reason);
+        if reason == "report_malformed" {
+            value["diagnostic"] = serde_json::json!({
+                "field":"report", "expected":"valid JSON object", "observed":"invalid_json"
+            });
+        }
+        value
+    }
+
+    #[test]
     fn sealed_unusable_reports_keep_current_source_boundary_and_escape_budget() {
         let mut parent = Session::new("unavailable-parent", "model");
         parent.add_message(Message::user("required source"));
@@ -7665,7 +7728,7 @@ mod tests {
             let mut projection = sealed_child_report(&completion, &child, &parent).unwrap();
             assert_eq!(
                 projection,
-                unavailable_child_result("typed_result", reason),
+                expected_unavailable_projection(reason),
                 "{case}"
             );
             let mut message = typed_child_resume_message(&completion, 0, &projection);
@@ -8085,10 +8148,7 @@ mod tests {
                     } else {
                         let expected =
                             unusable_typed_test_child(&parent, &outcome.child_session_id, case).1;
-                        assert_eq!(
-                            projection,
-                            unavailable_child_result("typed_result", expected)
-                        );
+                        assert_eq!(projection, expected_unavailable_projection(expected));
                         assert!(outcome.result.is_none());
                         assert!(outcome.error.is_none());
                         assert!(fits_child_result_budget(&outcome.provider_message));

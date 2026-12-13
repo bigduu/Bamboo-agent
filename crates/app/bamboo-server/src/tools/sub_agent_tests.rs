@@ -9851,6 +9851,61 @@ async fn assert_result_unavailable(h: &TestHarness, args: serde_json::Value, rea
 }
 
 #[tokio::test]
+async fn malformed_child_report_diagnostics_reach_direct_inspection() {
+    let (h, parent, mut child, binding) = required_result_harness().await;
+    let report = child_report_fixture();
+    let mut missing = report.clone();
+    missing.as_object_mut().unwrap().remove("summary");
+    let mut wrong = report.clone();
+    wrong["summary"] = json!({"UNTRUSTED_FIELD":"UNTRUSTED_TEXT"});
+    let mut hash = report.clone();
+    hash["reported_evidence"][0]["sha256"] = json!("UNTRUSTED_HASH");
+    let mut unknown = report.clone();
+    unknown["UNTRUSTED_KEY"] = json!(42);
+    for (content, field, observed) in [
+        (missing.to_string(), "summary", "missing"),
+        (wrong.to_string(), "summary", "object"),
+        (
+            format!("{}{}", " ".repeat(8193), wrong),
+            "summary",
+            "object",
+        ),
+        (
+            hash.to_string(),
+            "reported_evidence.sha256",
+            "invalid_format",
+        ),
+        (unknown.to_string(), "report", "unknown_field"),
+        (
+            r#"{"summary":"UNTRUSTED_TEXT","summary":42}"#.into(),
+            "report",
+            "duplicate_key",
+        ),
+        ("{UNTRUSTED_JSON".into(), "report", "invalid_json"),
+    ] {
+        child.messages.last_mut().unwrap().content = content;
+        h.storage.save_session(&child).await.unwrap();
+        let result = invoke_completed(
+            &h.tool,
+            result_args(&child, &binding),
+            child_inspection_ctx(&parent.id),
+        )
+        .await
+        .unwrap();
+        assert!(serde_json::to_vec(&result).unwrap().len() <= 8192);
+        let value: serde_json::Value = serde_json::from_str(&result.result).unwrap();
+        assert_eq!(value["available"], false);
+        assert_eq!(value["reason"], "report_malformed");
+        assert_eq!(value["diagnostic"]["field"], field, "{value}");
+        assert_eq!(value["diagnostic"]["observed"], observed);
+        assert!(!value["diagnostic"]["expected"].as_str().unwrap().is_empty());
+        assert!(!value.to_string().contains("UNTRUSTED"));
+        assert!(value.get("child_report").is_none());
+        assert!(value.get("host_observation").is_none());
+    }
+}
+
+#[tokio::test]
 async fn typed_child_result_identifies_the_exact_sealed_text_and_rejects_replacement() {
     use bamboo_engine::execution::ChildCompletionSource;
     use sha2::{Digest, Sha256};
